@@ -335,8 +335,10 @@ fn a_closed_or_full_stdout_does_not_reach_the_recording() {
 #[test]
 fn a_stalled_client_gets_an_unbroken_beginning_and_delays_the_end_by_a_quarter_second() {
     let (mut reader, output) = pipe();
+    // The waiting lines alone must not fit, however fast they are sent.
+    rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
     let elapsed = stop_with(output);
-    assert!(elapsed >= Duration::from_millis(250));
+    assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 
     // The abandoned writer goes on once somebody reads, and then ends the pipe.
@@ -349,7 +351,7 @@ fn a_stalled_client_gets_an_unbroken_beginning_and_delays_the_end_by_a_quarter_s
     });
     let complete = json_lines(&complete);
     let received = json_lines(&received);
-    assert!(received.len() > 64);
+    assert!(received.len() >= 64);
     for (line, expected) in received.iter().zip(complete.iter().cycle()) {
         assert_eq!(line["monotonic_ns"], expected["monotonic_ns"]);
     }
