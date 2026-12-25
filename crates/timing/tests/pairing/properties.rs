@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use cam_recorder_timing::{FrameRate, PairingFaultCause, PairingMonitor};
+use cam_recorder_timing::{
+    FrameRate, PairingFaultCause, PairingMonitor, SegmentProof, judge_segment,
+};
 use proptest::prelude::*;
 
 use crate::simulator::{Camera, Rig};
@@ -196,10 +198,16 @@ proptest! {
             camera.skipped.insert(pulse);
         }
         let groups = rig.groups().len();
-        let (_, stopped) = check_claims(&rig)?;
+        let (monitor, stopped) = check_claims(&rig)?;
         let torn = (START..groups).find(|&group| rig.is_torn(group));
         if let Some(torn) = torn && torn + LONGEST_DELAY < groups {
             prop_assert!(stopped.is_some_and(|group| group <= torn + LONGEST_DELAY));
+        }
+        // With the audit nothing torn is ever published.
+        let audit = rig.audit();
+        for group in START..monitor.received_groups() as usize {
+            let proof = judge_segment(group as u64..group as u64 + 1, &monitor, Some(&audit));
+            prop_assert!(proof != Ok(SegmentProof::Proven) || !rig.is_torn(group));
         }
     }
 

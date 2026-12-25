@@ -1,8 +1,11 @@
 //! A camera group that answers pulses, for tests of the pairing monitor.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
-use cam_recorder_timing::{CameraTiming, Delivery, FrameRate, PairingMonitor};
+use cam_recorder_timing::{
+    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, Delivery, FrameRate,
+    PairingMonitor, PulseAudit, QuietBoundary,
+};
 
 /// Transfer end of a frame, relative to its pulse, beyond the expected time.
 pub type Deviation = i64;
@@ -120,5 +123,25 @@ impl Rig {
     /// Whether the frames of a group show different pulses.
     pub fn is_torn(&self, group: usize) -> bool {
         (0..self.cameras.len()).any(|camera| self.pulse(camera, group) != self.pulse(0, group))
+    }
+
+    /// Audits the whole run with a counter that wraps on the way.
+    pub fn audit(&self) -> AuditDecision {
+        let boundary = |pulses: usize, received: Vec<usize>| {
+            let cameras = received.into_iter().map(|received| CameraDeliveries {
+                received: received as u64,
+                queued: 0,
+            });
+            let reading = BoundaryReading {
+                pulse_count: (65_530 + pulses as u64) % 65_536,
+                cameras: cameras.collect(),
+            };
+            QuietBoundary::settled(&reading, reading.clone()).unwrap()
+        };
+        let pulses = self.cameras[0].deviations.len();
+        let received = self.cameras.iter().map(|c| c.answered().len()).collect();
+        let duration = Duration::from_secs_f64(pulses as f64 / self.rate_hz);
+        PulseAudit::begin(self.rate(), boundary(0, vec![0; self.cameras.len()]))
+            .finish(Ok(boundary(pulses, received)), duration)
     }
 }

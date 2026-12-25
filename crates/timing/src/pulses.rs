@@ -1,6 +1,6 @@
 use std::{fmt, time::Duration};
 
-use crate::FrameRate;
+use crate::{FrameRate, PairingFault};
 
 /// The generator counts its pulses in 16 bits and starts again at 0. Measured:
 /// 30001 pulses after 37475 read 1940.
@@ -204,7 +204,8 @@ pub enum AuditDecision {
     /// Every camera delivered exactly one frame per pulse, so all groups since
     /// the baseline are paired correctly.
     Agreed { pulses: u64, cameras: usize },
-    /// Some cameras delivered fewer or more frames.
+    /// Some cameras delivered fewer or more frames. Unless the monitor already
+    /// found out why, nothing since the baseline can be trusted.
     Mismatch {
         pulses: u64,
         cameras: Vec<FrameMismatch>,
@@ -214,6 +215,25 @@ pub enum AuditDecision {
 }
 
 impl AuditDecision {
+    /// Whether this is a mismatch that `fault`, the fault of the same run, does
+    /// not account for. It is accounted for if exactly the frames are missing
+    /// that the fault proves to be missing: the same number of the same cameras.
+    pub fn is_integrity_fault(&self, fault: Option<&PairingFault>) -> bool {
+        let Self::Mismatch { pulses, cameras } = self else {
+            return false;
+        };
+        let missing: Option<Vec<FramesMissing>> = cameras
+            .iter()
+            .map(|mismatch| {
+                Some(FramesMissing {
+                    camera: mismatch.camera,
+                    frames: pulses.checked_sub(mismatch.received)?,
+                })
+            })
+            .collect();
+        fault.is_none_or(|fault| Some(&fault.missing) != missing.as_ref())
+    }
+
     /// The result in one sentence. `names` holds one name per camera.
     pub fn summary<S: AsRef<str>>(&self, names: &[S]) -> String {
         match self {
@@ -483,7 +503,7 @@ mod tests {
         // Frames without a pulse are a contradiction, not an empty run.
         let audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
         let decision = audit.finish(Ok(quiet(9, &[5])), SECOND);
-        assert!(matches!(decision, AuditDecision::Mismatch { .. }));
+        assert!(decision.is_integrity_fault(None));
         assert_eq!(
             QuietBoundary::settled(&reading(9, &[]), reading(9, &[])),
             Err(Unsettled::NoCameras)

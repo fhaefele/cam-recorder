@@ -1,37 +1,89 @@
+use std::{fmt, ops::Range};
+
 use crate::{AuditDecision, PairingMonitor};
 
-/// Whether the groups of a recorded segment are known to be paired correctly.
+/// What is known now about the pairing of a recorded segment.
+///
+/// The answer can change. The comparison at the stop may refute a segment that
+/// its timestamps had proven, so ask again immediately before publishing. The
+/// verdict is final only for a segment that has been published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum SegmentProof {
-    /// The segment may be published as valid, as far as pairing is concerned.
+    /// Nothing speaks against publishing the segment as valid at this moment.
     Proven,
-    /// Neither confirmed nor refuted. Wait for the next group or for the audit
-    /// at the stop. If neither comes, the segment is not valid.
+    /// Neither proven nor refuted. Wait for the next group or for the audit at
+    /// the stop. If neither comes, the segment is not valid.
     Open,
     /// The segment must not be published as valid.
     Refuted,
 }
 
-/// Decides about a segment whose last group has the index `last_group` in
-/// `pairing`. `audit` is the comparison at the stop, if it has taken place.
+/// The groups cannot be those of a segment, so there is nothing to judge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidSegment {
+    Empty,
+    /// The segment contains groups from before the expected time was known.
+    Settling,
+    /// The monitor has not seen all groups of the segment.
+    NotReceived,
+}
+
+impl fmt::Display for InvalidSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "the segment has no groups",
+            Self::Settling => "the segment contains groups that were received while settling",
+            Self::NotReceived => "the segment contains groups that were not received",
+        })
+    }
+}
+
+impl std::error::Error for InvalidSegment {}
+
+/// Decides about the segment with these groups of `pairing`, counted from the
+/// start of the pulses. `audit` is the comparison of the same run, if it has
+/// taken place.
 ///
-/// - A fault inside the segment refutes it.
-/// - A mismatch between pulses and frames refutes it, unless the monitor
-///   explains the mismatch by a fault after a segment it had confirmed.
-/// - Confirmed groups prove it without waiting for the stop.
-/// - An agreeing audit proves groups that no later group could confirm.
+/// - A fault inside the segment or before it refutes it.
+/// - A mismatch between pulses and frames refutes it, even if its groups are
+///   confirmed. The only exception is a mismatch that a later fault accounts
+///   for, with the same cameras and the same number of missing frames.
+/// - Confirmed groups prove it.
+/// - An audit that agrees about all received groups proves groups that no later
+///   group could confirm.
+///
+/// A mismatch that no fault accounts for is an integrity fault of its own. It
+/// also casts doubt on segments of this run that are already published.
 pub fn judge_segment(
-    last_group: u64,
+    groups: Range<u64>,
     pairing: &PairingMonitor,
     audit: Option<&AuditDecision>,
-) -> SegmentProof {
-    let confirmed = pairing.confirmed().contains(&last_group);
-    match (pairing.fault(), audit) {
-        (Some(fault), _) if last_group >= fault.first_group() => SegmentProof::Refuted,
-        (None, Some(AuditDecision::Mismatch { .. })) => SegmentProof::Refuted,
-        _ if confirmed => SegmentProof::Proven,
-        (_, Some(AuditDecision::Agreed { .. })) => SegmentProof::Proven,
-        _ => SegmentProof::Open,
+) -> Result<SegmentProof, InvalidSegment> {
+    if groups.is_empty() {
+        return Err(InvalidSegment::Empty);
     }
+    if groups.start < PairingMonitor::SETTLING_GROUPS {
+        return Err(InvalidSegment::Settling);
+    }
+    let fault = pairing.fault();
+    if fault.is_some_and(|fault| groups.end > fault.first_group()) {
+        return Ok(SegmentProof::Refuted);
+    }
+    if groups.end > pairing.received_groups() {
+        return Err(InvalidSegment::NotReceived);
+    }
+    if audit.is_some_and(|audit| audit.is_integrity_fault(fault)) {
+        return Ok(SegmentProof::Refuted);
+    }
+    let covered = matches!(
+        audit,
+        Some(&AuditDecision::Agreed { pulses, cameras })
+            if pulses == pairing.received_groups() && cameras == pairing.camera_count()
+    );
+    Ok(if groups.end <= pairing.confirmed().end || covered {
+        SegmentProof::Proven
+    } else {
+        SegmentProof::Open
+    })
 }

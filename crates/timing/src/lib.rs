@@ -5,8 +5,8 @@
 //! consecutive, so equal numbers prove nothing. This crate judges the transfer
 //! timestamps while capturing ([`PairingMonitor`]) and compares generated
 //! pulses with delivered frames once the pulses are stopped ([`PulseAudit`]).
-//! [`judge_segment`] combines both into the decision whether a recording may be
-//! called valid.
+//! [`judge_segment`] combines both and is the only place that decides whether the
+//! pairing of a recording may be called valid.
 //!
 //! Cameras are identified by their position in the camera group. Nothing here
 //! performs I/O or reads a clock. All evidence concerns transfers and does not
@@ -29,7 +29,7 @@ pub use pulses::{
     AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, FramesMissing, Inconclusive,
     PulseAudit, PulseCountError, QuietBoundary, Unsettled,
 };
-pub use segment::{SegmentProof, judge_segment};
+pub use segment::{InvalidSegment, SegmentProof, judge_segment};
 pub use transport::{
     CounterIncrease, CounterReading, CounterSample, EventCount, PulseRole, TransportCounter,
     TransportFault, TransportMonitor, TransportReport, Unobservable, UnobservableReason,
