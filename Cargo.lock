@@ -109,7 +109,10 @@ dependencies = [
 name = "cam-recorder-viewer"
 version = "1.0.0-dev"
 dependencies = [
+ "cam-recorder-recording",
  "clap",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
