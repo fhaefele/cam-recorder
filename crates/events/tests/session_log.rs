@@ -1,0 +1,405 @@
+mod common;
+
+use cam_recorder_events::{
+    Decoded, EventBody, FrameLoss, LineProblem, LogFailure, LogReader, LogStorage, ReadLimits,
+    RecordingSummary, SessionEnd, SessionLog, UnknownEnd,
+};
+use common::{SESSION, event, events};
+use proptest::prelude::*;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Cursor},
+    path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const LONG: Duration = Duration::from_secs(20);
+
+fn create(path: &Path) -> File {
+    OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(path)
+        .unwrap()
+}
+
+/// Reads everything and returns how the session ended.
+fn end_of(log: impl AsRef<[u8]>) -> SessionEnd {
+    let mut reader = LogReader::new(log.as_ref());
+    reader.by_ref().for_each(drop);
+    reader.session_end()
+}
+
+#[test]
+fn a_written_session_reads_back_in_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("runtime.jsonl");
+    let log = SessionLog::start(create(&path)).unwrap();
+    let session = events(SESSION);
+    for event in &session {
+        log.append(event).unwrap();
+    }
+    let report = log.close(LONG);
+    assert_eq!((report.written, report.lost), (session.len() as u64, 0));
+    assert!(report.failure.is_none() && report.synced);
+
+    let written = fs::read_to_string(&path).unwrap();
+    assert_eq!(events(&written), session);
+    assert_eq!(
+        end_of(&written),
+        SessionEnd::Stopped(RecordingSummary {
+            saved_valid: 1,
+            saved_invalid: 1,
+            incomplete: 1,
+            publication_failures: 1,
+            rejected: 2,
+        })
+    );
+}
+
+/// A disk that takes a number of lines and then half a line.
+struct FillingDisk {
+    room: usize,
+    file: File,
+}
+
+impl LogStorage for FillingDisk {
+    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+        if self.room == 0 {
+            self.file.append(&line[..line.len() / 2])?;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.room -= 1;
+        self.file.append(line)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.file.sync()
+    }
+}
+
+#[test]
+fn a_full_disk_ends_the_log_and_is_reported_with_the_lost_events() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("runtime.jsonl");
+    let log = SessionLog::start(FillingDisk {
+        room: 3,
+        file: create(&path),
+    })
+    .unwrap();
+    let session = events(SESSION);
+    for event in &session[..4] {
+        log.append(event).unwrap();
+    }
+    let started = Instant::now();
+    while log.failure().is_none() {
+        assert!(started.elapsed() < LONG);
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        log.append(session.last().unwrap()),
+        Err(LogFailure::Write(error)) if error.kind() == io::ErrorKind::StorageFull
+    ));
+    let report = log.close(LONG);
+    assert_eq!((report.written, report.lost), (3, 2));
+    assert!(matches!(report.failure, Some(LogFailure::Write(_))));
+    assert!(!report.synced);
+
+    let written = fs::read(&path).unwrap();
+    let mut reader = LogReader::new(&written[..]);
+    let entries: Vec<_> = reader.by_ref().collect();
+    assert_eq!(entries.len(), 4);
+    assert!(entries[..3].iter().all(|entry| entry.content.is_ok()));
+    assert!(matches!(entries[3].content, Err(LineProblem::Truncated)));
+    assert_eq!(
+        reader.session_end(),
+        SessionEnd::Unknown(UnknownEnd::Truncated)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_error_of_a_full_device_reaches_the_session() {
+    let full = OpenOptions::new().append(true).open("/dev/full").unwrap();
+    let log = SessionLog::start(full).unwrap();
+    log.append(&event("session-start")).unwrap();
+    let report = log.close(LONG);
+    assert_eq!((report.written, report.lost), (0, 1));
+    let failure = report.failure.unwrap().to_string();
+    assert!(failure.contains("No space left on device"), "{failure}");
+}
+
+/// A disk that hangs until the sender is dropped.
+struct HangingDisk(mpsc::Receiver<()>);
+
+impl LogStorage for HangingDisk {
+    fn append(&mut self, _: &[u8]) -> io::Result<()> {
+        let _ = self.0.recv();
+        Ok(())
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_hanging_disk_delays_neither_the_session_nor_its_end() {
+    let (release, disk) = mpsc::channel();
+    let log = SessionLog::start(HangingDisk(disk)).unwrap();
+    let event = event("startup");
+    let line = event.to_json().len() as u64 + 1;
+    let started = Instant::now();
+    let mut accepted = 0;
+    let failure = loop {
+        match log.append(&event) {
+            Ok(()) => accepted += 1,
+            Err(failure) => break failure,
+        }
+    };
+    assert!(matches!(failure, LogFailure::TooSlow));
+    assert_eq!(accepted, 8 * 1024 * 1024 / line);
+    let report = log.close(Duration::from_millis(20));
+    assert_eq!((report.written, report.lost), (0, accepted + 1));
+    assert!(matches!(report.failure, Some(LogFailure::TooSlow)));
+    assert!(started.elapsed() < LONG);
+    drop(release);
+}
+
+#[test]
+fn events_that_a_hanging_disk_holds_at_the_end_count_as_lost() {
+    let (_release, disk) = mpsc::channel();
+    let log = SessionLog::start(HangingDisk(disk)).unwrap();
+    log.append(&event("shutdown-complete")).unwrap();
+    let report = log.close(Duration::from_millis(20));
+    assert_eq!((report.written, report.lost), (0, 1));
+    assert!(matches!(report.failure, Some(LogFailure::Unfinished)));
+}
+
+#[test]
+fn thousands_of_losses_fit_into_one_readable_line() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("runtime.jsonl");
+    let log = SessionLog::start(create(&path)).unwrap();
+    let mut large = event("frame-loss");
+    let EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) = &mut large.body else {
+        unreachable!()
+    };
+    summary.valid = false;
+    summary.losses = (0..16_384)
+        .map(|frame| {
+            format!(
+                "kind=dropped_frame; expected_position={frame}; {}",
+                "x".repeat(200)
+            )
+        })
+        .collect();
+    log.append(&large).unwrap();
+    assert_eq!(log.close(LONG).lost, 0);
+
+    let read = events(&fs::read_to_string(&path).unwrap());
+    let EventBody::FrameLoss(FrameLoss::SegmentSummary(read)) = &read[0].body else {
+        unreachable!()
+    };
+    assert!(read.losses[0].starts_with("kind=dropped_frame; expected_position=0;"));
+    assert_eq!(read.losses.len() as u64 + read.losses_omitted, 16_384);
+    assert!(read.losses.len() > 1000);
+}
+
+#[test]
+fn an_event_that_fits_no_line_ends_the_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("runtime.jsonl");
+    let log = SessionLog::start(create(&path)).unwrap();
+    let mut large = event("preview-failure");
+    let EventBody::PreviewFailure(failure) = &mut large.body else {
+        unreachable!()
+    };
+    failure.message = "x".repeat(1024 * 1024);
+    log.append(&event("session-start")).unwrap();
+    assert!(matches!(log.append(&large), Err(LogFailure::EventTooLarge)));
+    assert!(log.append(&event("shutdown-complete")).is_err());
+    let report = log.close(LONG);
+    assert_eq!((report.written, report.lost), (1, 2));
+    assert_eq!(events(&fs::read_to_string(&path).unwrap()).len(), 1);
+}
+
+#[test]
+fn damaged_and_unknown_lines_do_not_hide_the_others() {
+    let session = SESSION.lines().next().unwrap();
+    let shutdown = SESSION.lines().last().unwrap();
+    let unknown = r#"{"event":"lens-changed","event_version":2,"monotonic_ns":5,"acquisition_index":1,"configuration_revision":0,"lens":{"focal_length_mm":35}}"#;
+    let extended = session.replace(
+        "\"run_directory\"",
+        "\"operator\":\"syn\",\"run_directory\"",
+    );
+    let later = session.replace("\"event_version\":2", "\"event_version\":3");
+    let log = [
+        session.as_bytes(),
+        b"{\"event\":\"lifecy",
+        b"\xff\xfe\x00",
+        b"",
+        b"[1]",
+        br#"{"event":"lifecycle","event_version":2,"monotonic_ns":NaN}"#,
+        "[".repeat(5000).as_bytes(),
+        unknown.as_bytes(),
+        extended.as_bytes(),
+        later.as_bytes(),
+        shutdown.as_bytes(),
+    ]
+    .map(|line| [line, b"\n"].concat())
+    .concat();
+
+    let mut reader = LogReader::new(&log[..]);
+    let entries: Vec<_> = reader.by_ref().collect();
+    assert_eq!(
+        entries.iter().map(|entry| entry.line).collect::<Vec<_>>(),
+        (1..=11).collect::<Vec<_>>()
+    );
+    for entry in &entries[1..7] {
+        assert!(
+            matches!(entry.content, Err(LineProblem::Malformed(_))),
+            "{entry:?}"
+        );
+    }
+    let unknown = entries[7].content.as_ref().unwrap();
+    assert_eq!(unknown.body, Decoded::Unknown);
+    assert_eq!(unknown.name, "lens-changed");
+    assert_eq!(unknown.fields["lens"]["focal_length_mm"], 35);
+    let extended = entries[8].content.as_ref().unwrap();
+    assert!(matches!(extended.body, Decoded::Event(_)));
+    assert_eq!(extended.fields["operator"], "syn");
+    assert!(matches!(
+        &entries[9].content,
+        Err(LineProblem::UnsupportedVersion(Some(version))) if version == 3
+    ));
+    assert!(matches!(reader.session_end(), SessionEnd::Stopped(_)));
+}
+
+#[test]
+fn a_log_of_another_version_is_refused_with_its_version() {
+    let refused = |log: String| {
+        let mut reader = LogReader::new(log.as_bytes());
+        let entries: Vec<_> = reader.by_ref().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            reader.session_end(),
+            SessionEnd::Unknown(UnknownEnd::NotRead)
+        );
+        entries[0].content.as_ref().unwrap_err().to_string()
+    };
+    assert_eq!(
+        refused(SESSION.replace("\"event_version\":2", "\"event_version\":1")),
+        "unsupported event_version 1, this version reads 2"
+    );
+    assert_eq!(
+        refused(SESSION.replace("\"event_version\":2,", "")),
+        "unsupported event without event_version, this version reads 2"
+    );
+}
+
+#[test]
+fn only_a_final_shutdown_event_proves_the_outcome() {
+    let without_last = &SESSION[..SESSION.trim_end().rfind('\n').unwrap() + 1];
+    let last = &SESSION[without_last.len()..];
+    let unknown = SessionEnd::Unknown;
+    assert_eq!(end_of(""), unknown(UnknownEnd::NoShutdown));
+    assert_eq!(end_of(without_last), unknown(UnknownEnd::NoShutdown));
+    // Complete JSON without its line end was still cut off.
+    assert_eq!(end_of(SESSION.trim_end()), unknown(UnknownEnd::Truncated));
+    assert_eq!(
+        end_of([SESSION, "garbage\n"].concat()),
+        unknown(UnknownEnd::LinesAfterShutdown)
+    );
+    assert_eq!(
+        end_of([SESSION, "{\"event\""].concat()),
+        unknown(UnknownEnd::Truncated)
+    );
+    assert_eq!(
+        LogReader::new(last.as_bytes()).session_end(),
+        unknown(UnknownEnd::NotRead)
+    );
+}
+
+#[test]
+fn long_lines_are_skipped_and_long_logs_are_cut() {
+    let first = SESSION.lines().next().unwrap().to_owned() + "\n";
+    let shutdown = SESSION.lines().last().unwrap().to_owned() + "\n";
+    let limits = ReadLimits {
+        line_bytes: shutdown.len() as u64,
+        total_bytes: 4000,
+    };
+    let read = |log: &str| {
+        // A small buffer spreads a long line over many reads.
+        let input = io::BufReader::with_capacity(7, Cursor::new(log.to_owned()));
+        let mut reader = LogReader::with_limits(input, limits);
+        let entries: Vec<_> = reader.by_ref().collect();
+        (entries, reader.session_end())
+    };
+
+    let long = "x".repeat(shutdown.len()) + "\n";
+    let (entries, end) = read(&[&*first, &long, &shutdown].concat());
+    assert!(matches!(
+        entries[1].content,
+        Err(LineProblem::TooLong { limit }) if limit == limits.line_bytes
+    ));
+    assert!(entries[2].content.is_ok());
+    assert!(matches!(end, SessionEnd::Stopped(_)));
+
+    let (entries, end) = read(&"x".repeat(1000));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(end, SessionEnd::Unknown(UnknownEnd::Truncated));
+
+    for log in [first.repeat(40), "x".repeat(5000)] {
+        let (entries, end) = read(&log);
+        assert!(matches!(
+            entries.last().unwrap().content,
+            Err(LineProblem::LogTooLong { limit: 4000 })
+        ));
+        assert_eq!(end, SessionEnd::Unknown(UnknownEnd::NotRead));
+    }
+
+    let exact = first.repeat(4000 / first.len());
+    let exact_limits = ReadLimits {
+        total_bytes: exact.len() as u64,
+        ..limits
+    };
+    let mut reader = LogReader::with_limits(exact.as_bytes(), exact_limits);
+    assert!(reader.by_ref().all(|entry| entry.content.is_ok()));
+    assert_eq!(
+        reader.session_end(),
+        SessionEnd::Unknown(UnknownEnd::NoShutdown)
+    );
+}
+
+proptest! {
+    #[test]
+    fn every_intact_line_survives_any_damage_around_it(
+        damage in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..80), 1..12),
+    ) {
+        let intact = SESSION.lines().next().unwrap();
+        let mut log = Vec::new();
+        let mut lines = 0;
+        for noise in &damage {
+            log.extend(noise);
+            log.push(b'\n');
+            log.extend(intact.as_bytes());
+            log.push(b'\n');
+            lines += 2 + noise.iter().filter(|&&byte| byte == b'\n').count();
+        }
+        let entries: Vec<_> = LogReader::new(&log[..]).collect();
+        prop_assert_eq!(entries.len(), lines);
+        let read = entries.iter().filter(|entry| entry.content.is_ok()).count();
+        prop_assert_eq!(read, damage.len());
+    }
+
+    #[test]
+    fn a_log_cut_at_any_byte_keeps_its_complete_lines(cut in 0..SESSION.len()) {
+        let part = &SESSION.as_bytes()[..cut];
+        let mut reader = LogReader::new(part);
+        let read = reader.by_ref().filter(|entry| entry.content.is_ok()).count();
+        prop_assert_eq!(read, part.iter().filter(|&&byte| byte == b'\n').count());
+        prop_assert!(matches!(reader.session_end(), SessionEnd::Unknown(_)));
+    }
+}
