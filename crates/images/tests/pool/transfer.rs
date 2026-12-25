@@ -8,8 +8,8 @@ use std::{
 };
 
 use cam_recorder_images::{
-    AllocateError, BeginError, CameraPool, Grant, ImageLease, ImagePool, InvalidMessage,
-    PageResidence, ReceiveError, Usage, WrongImageSize,
+    AllocateError, BeginError, CameraImage, CameraPool, Grant, ImageLease, ImagePool,
+    InvalidMessage, PageResidence, ReceiveError, Usage, WrongImageSize,
 };
 use cam_recorder_model::{
     CameraName::{Camera1, Camera2, Camera3, Camera4},
@@ -93,6 +93,44 @@ fn a_slot_returns_only_after_the_last_lease() {
         .accept(fill(&camera_side, 6, &[Camera1, Camera3]))
         .unwrap();
     assert_holds(&next, 6);
+}
+
+#[test]
+fn images_of_single_cameras_share_their_slot() {
+    let pool = small_pool(1);
+    let camera_side = connect(&pool);
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    let lease = pool
+        .accept(fill(&camera_side, 9, &[Camera1, Camera3]))
+        .unwrap();
+    let [first, third] = [Camera1, Camera3].map(|camera| lease.camera_image(camera).unwrap());
+    assert!(lease.camera_image(Camera2).is_none());
+    drop(lease);
+
+    // Every camera can be written on a thread of its own.
+    let check = |handle: CameraImage, camera| {
+        assert_eq!(handle.camera(), camera);
+        assert_eq!(handle.image().shape(), handle.shape());
+        let mut read = vec![0; handle.shape().bytes()];
+        handle
+            .image()
+            .copy_rows(0..handle.shape().height(), &mut read);
+        assert_eq!(read, stored(9, camera, handle.shape()));
+    };
+    thread::spawn(move || check(first, Camera1)).join().unwrap();
+    assert_eq!(pool.usage().retained, 1);
+    check(third, Camera3);
+    assert_eq!(pool.usage().free, 1);
+}
+
+#[test]
+fn a_camera_without_an_image_has_no_handle() {
+    let pool = small_pool(1);
+    let camera_side = connect(&pool);
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    let lease = pool.accept(fill(&camera_side, 9, &[Camera3])).unwrap();
+    assert!(lease.camera_image(Camera1).is_none());
+    assert!(lease.camera_image(Camera3).is_some());
 }
 
 #[test]

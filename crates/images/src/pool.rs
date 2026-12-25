@@ -15,7 +15,7 @@ use cam_recorder_model::CameraName;
 
 use crate::{
     grant::{FilledSlot, Grant, InvalidMessage},
-    layout::{ImageShape, PAGE_BYTES, SlotLayout, TooLarge},
+    layout::{ImageShape, PAGE_BYTES, Placement, SlotLayout, TooLarge},
     ledger::{Ledger, Usage},
     mapping::{self, Mapping},
     samples,
@@ -215,7 +215,6 @@ impl SharedLedger {
 #[derive(Clone, Debug)]
 pub struct ImageLease(Arc<RetainedSlot>);
 
-#[derive(Debug)]
 struct RetainedSlot {
     slots: Arc<Slots>,
     cameras: BTreeSet<CameraName>,
@@ -237,29 +236,76 @@ impl Drop for LedgerEntry {
     }
 }
 
+impl fmt::Debug for RetainedSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetainedSlot")
+            .field("generation", &self.slots.generation)
+            .field("slot", &self.entry.slot)
+            .field("cameras", &self.cameras)
+            .finish()
+    }
+}
+
+impl RetainedSlot {
+    /// Where the image of a camera is, or `None` if the group has none.
+    fn placement(&self, camera: CameraName) -> Option<Placement> {
+        self.cameras
+            .contains(&camera)
+            .then(|| self.slots.layout.placement(camera))?
+    }
+
+    fn image(&self, placement: Placement) -> Image<'_> {
+        let range = self.slots.layout.image_range(self.entry.slot, placement);
+        Image {
+            shape: placement.shape,
+            words: self.slots.mapping.words(range),
+        }
+    }
+}
+
 impl ImageLease {
     /// The image of a camera, or `None` if the group has none.
     pub fn image(&self, camera: CameraName) -> Option<Image<'_>> {
-        let RetainedSlot {
-            slots,
-            cameras,
-            entry,
-        } = &*self.0;
-        if !cameras.contains(&camera) {
-            return None;
-        }
-        let placement = slots.layout.placement(camera)?;
-        Some(Image {
-            shape: placement.shape,
-            words: slots
-                .mapping
-                .words(slots.layout.image_range(entry.slot, placement)),
+        Some(self.0.image(self.0.placement(camera)?))
+    }
+
+    /// A handle for the image of one camera, or `None` if the group has none.
+    pub fn camera_image(&self, camera: CameraName) -> Option<CameraImage> {
+        Some(CameraImage {
+            camera,
+            placement: self.0.placement(camera)?,
+            slot: Arc::clone(&self.0),
         })
     }
 
     /// The cameras whose image is present.
     pub fn cameras(&self) -> &BTreeSet<CameraName> {
         &self.0.cameras
+    }
+}
+
+/// Keeps the image of one camera.
+///
+/// It keeps the whole group in memory, as every [`ImageLease`] does. The slot
+/// becomes free when all leases and handles of the group are dropped.
+#[derive(Clone, Debug)]
+pub struct CameraImage {
+    camera: CameraName,
+    placement: Placement,
+    slot: Arc<RetainedSlot>,
+}
+
+impl CameraImage {
+    pub fn camera(&self) -> CameraName {
+        self.camera
+    }
+
+    pub fn shape(&self) -> ImageShape {
+        self.placement.shape
+    }
+
+    pub fn image(&self) -> Image<'_> {
+        self.slot.image(self.placement)
     }
 }
 

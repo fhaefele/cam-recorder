@@ -12,7 +12,7 @@
 //! | --- | --- | --- |
 //! | free | [`ImagePool::grant`] | nobody |
 //! | granted | [`CameraPool::begin`], [`SlotWriter::finish`], [`ImagePool::accept`] | the camera process |
-//! | retained | drop of the last [`ImageLease`] | nobody |
+//! | retained | drop of the last [`ImageLease`] or [`CameraImage`] | nobody |
 //!
 //! The recorder never writes. No call waits for a slot: [`ImagePool::grant`]
 //! returns `None` and [`CameraPool::begin`] returns [`BeginError::Exhausted`].
@@ -68,4 +68,4 @@ pub use grant::{FilledSlot, Grant, InvalidMessage};
 pub use handover::ReceiveError;
 pub use layout::{ImageShape, SlotLayout, TooLarge};
 pub use ledger::Usage;
-pub use pool::{AllocateError, Image, ImageLease, ImagePool, PageResidence};
+pub use pool::{AllocateError, CameraImage, Image, ImageLease, ImagePool, PageResidence};
