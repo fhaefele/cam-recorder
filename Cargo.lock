@@ -148,6 +148,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-segments"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-events",
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
 name = "cam-recorder-viewer"
 version = "1.0.0-dev"
 dependencies = [
