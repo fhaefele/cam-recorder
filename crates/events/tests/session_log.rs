@@ -366,6 +366,15 @@ fn damaged_and_unknown_lines_do_not_hide_the_others() {
         Err(LineProblem::UnsupportedVersion(Some(version))) if version == 3
     ));
     assert!(matches!(reader.session_end(), SessionEnd::Stopped(_)));
+    // Only a decoded event can be shown again.
+    let shown: Vec<_> = entries
+        .into_iter()
+        .filter_map(|entry| Some(entry.content.ok()?.into_event()?.body.name()))
+        .collect();
+    assert_eq!(
+        shown,
+        ["session-start", "preview-failure", "shutdown-complete"]
+    );
 }
 
 #[test]

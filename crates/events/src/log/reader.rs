@@ -288,6 +288,23 @@ impl<R: BufRead> LogReader<R> {
 }
 
 impl Record {
+    /// The event as the recorder emitted it, for a replay or an
+    /// [`EventRenderer`](crate::EventRenderer).
+    ///
+    /// Nothing if [`body`](Self::body) is unknown or invalid. Keys that this
+    /// version does not know are only in [`fields`](Self::fields).
+    pub fn into_event(self) -> Option<Event> {
+        let Decoded::Event(body) = self.body else {
+            return None;
+        };
+        Some(Event {
+            monotonic_ns: self.monotonic_ns,
+            acquisition_index: self.acquisition_index,
+            configuration_revision: self.configuration_revision,
+            body,
+        })
+    }
+
     fn new(fields: Fields) -> Result<Self, serde_json::Error> {
         #[derive(Deserialize)]
         struct Common {
