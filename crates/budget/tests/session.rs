@@ -1,12 +1,12 @@
 //! What a session needs, from the text of its file to the refusal.
 
-use std::{collections::BTreeMap, io, path::Path};
+use std::{collections::BTreeMap, io, os::unix::net::UnixStream, path::Path};
 
 use cam_recorder_budget::{
     Available, Budget, CannotRecord, EstimateTooLarge, MeasureError, Shortage, System, slot_layout,
 };
 use cam_recorder_config::{DeclaredSession, Settings};
-use cam_recorder_images::ImagePool;
+use cam_recorder_images::{CameraPool, ImagePool};
 
 /// Two cameras unless `more` adds others.
 fn session(camera: &str, recording: &str, more: &str) -> Settings {
@@ -147,7 +147,40 @@ fn the_shared_memory_of_the_camera_process_is_part_of_the_peak() {
         disk_bytes: u64::MAX,
     };
     assert_eq!(budget.shortages(&measured).len(), 1);
-    assert_eq!(budget.shortages(&measured.with_pool(&pool)), []);
+    assert_eq!(budget.shortages(&measured.with_kept_pool(&pool)), []);
+}
+
+#[test]
+fn a_replaced_pool_counts_as_available_only_if_it_can_be_freed() {
+    let settings = session(
+        "roi = [0, 0, 64, 64]",
+        "pre_trigger_frames = 1\npost_trigger_frames = 1",
+        "",
+    );
+    let slots = budget(&settings).pool_slots().unwrap();
+    let pool = ImagePool::allocate(slot_layout(&settings).unwrap(), slots, 1 << 20).unwrap();
+    let (recorder, camera) = UnixStream::pair().unwrap();
+    pool.send_to(&recorder).unwrap();
+    let camera_side = CameraPool::receive_from(&camera).unwrap();
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    let filled = camera_side.begin().unwrap().finish().unwrap();
+    let lease = pool.accept(filled).unwrap();
+    drop(camera_side);
+
+    let measured = Available {
+        memory_bytes: 1000,
+        disk_bytes: 7,
+    };
+    let credited = Available {
+        memory_bytes: 1000 + pool.bytes(),
+        disk_bytes: 7,
+    };
+    assert_eq!(measured.with_replaced_pool(&pool), measured);
+    assert_eq!(measured.with_kept_pool(&pool), credited);
+    let pool = pool.free().unwrap_err();
+    drop(lease);
+    assert_eq!(measured.with_replaced_pool(&pool), credited);
+    assert!(pool.free().is_ok());
 }
 
 struct Machine {

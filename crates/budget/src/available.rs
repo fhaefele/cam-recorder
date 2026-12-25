@@ -69,13 +69,25 @@ impl Available {
         })
     }
 
-    /// Adds the memory of a pool that the session will use or replace.
+    /// Adds the memory of a pool that the session keeps using.
     ///
     /// The measurement no longer contains it, but the budget does.
-    pub fn with_pool(self, pool: &ImagePool) -> Self {
+    pub fn with_kept_pool(self, pool: &ImagePool) -> Self {
         Self {
             memory_bytes: self.memory_bytes.saturating_add(pool.bytes()),
             ..self
+        }
+    }
+
+    /// Adds the memory of a pool that is freed before the session gets another.
+    ///
+    /// A single lease keeps the whole pool in memory, so a pool with retained
+    /// slots adds nothing. The camera process has to drop its side as well.
+    pub fn with_replaced_pool(self, pool: &ImagePool) -> Self {
+        if pool.usage().retained == 0 {
+            self.with_kept_pool(pool)
+        } else {
+            self
         }
     }
 }
