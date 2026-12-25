@@ -325,7 +325,7 @@ fn damaged_and_unknown_lines_do_not_hide_the_others() {
     let extended = event("preview-failure")
         .to_json()
         .replace("\"message\"", "\"operator\":\"syn\",\"message\"");
-    let later = session.replace("\"event_version\":2", "\"event_version\":3");
+    let later = extended.replace("\"event_version\":2", "\"event_version\":3");
     let unpaired = extended.replace("syn", "\\udcff");
     let log = [
         session.as_bytes(),
@@ -435,10 +435,21 @@ fn only_a_final_shutdown_event_proves_the_outcome() {
         end_of([&first[1..], rest].concat()),
         unknown(UnknownEnd::NoStart)
     );
-    assert_eq!(
-        end_of([without_last, SESSION].concat()),
-        unknown(UnknownEnd::SeveralStarts)
-    );
+    // The second start counts also if the first session ended within a line, or
+    // if this version cannot read it.
+    let later = SESSION.replacen("\"event_version\":2", "\"event_version\":3", 1);
+    let incomplete = SESSION.replacen("\"run_directory\"", "\"directory\"", 1);
+    for second in [
+        SESSION,
+        &format!("{{\"event\":\"req{SESSION}"),
+        &later,
+        &incomplete,
+    ] {
+        assert_eq!(
+            end_of([without_last, second].concat()),
+            unknown(UnknownEnd::SeveralStarts)
+        );
+    }
     for repeated in [last, SESSION] {
         assert_eq!(
             end_of([SESSION, repeated].concat()),
@@ -470,7 +481,8 @@ fn long_lines_are_skipped_and_long_logs_are_cut() {
         Err(LineProblem::TooLong { limit }) if limit == limits.line_bytes
     ));
     assert!(entries[2].content.is_ok());
-    assert!(matches!(end, SessionEnd::Stopped(_)));
+    // The skipped line could have held the start of another session.
+    assert_eq!(end, SessionEnd::Unknown(UnknownEnd::SeveralStarts));
 
     let (entries, end) = read(&"x".repeat(1000));
     assert_eq!(entries.len(), 1);

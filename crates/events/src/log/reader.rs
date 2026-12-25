@@ -8,6 +8,9 @@ use std::{
     num::NonZeroU64,
 };
 
+/// The name of the event in a line that is not valid JSON.
+const SESSION_START: &[u8] = b"\"session-start\"";
+
 /// Reads `runtime.jsonl` line by line.
 ///
 /// A damaged line and an unknown event are reported in their place and reading
@@ -55,13 +58,13 @@ enum Session {
 }
 
 impl Session {
-    fn after(self, line: Option<&EventBody>) -> Self {
+    /// `may_start` is true for every line that is or could hide a
+    /// `session-start`, also if it is damaged.
+    fn after(self, line: Option<&EventBody>, may_start: bool) -> Self {
         match (self, line) {
             (Self::Empty, Some(EventBody::SessionStart(_))) => Self::Running,
             (Self::Empty, _) => Self::Unclear(UnknownEnd::NoStart),
-            (Self::Running, Some(EventBody::SessionStart(_))) => {
-                Self::Unclear(UnknownEnd::SeveralStarts)
-            }
+            (Self::Running, _) if may_start => Self::Unclear(UnknownEnd::SeveralStarts),
             (Self::Running, Some(EventBody::ShutdownComplete(shutdown))) => {
                 Self::Stopped(shutdown.summary)
             }
@@ -179,7 +182,8 @@ pub enum SessionEnd {
 pub enum UnknownEnd {
     /// The first line is not a readable `session-start` event.
     NoStart,
-    /// There is a second `session-start` before the session ended.
+    /// There is a second `session-start` before the session ended, or a damaged
+    /// line that could be one.
     SeveralStarts,
     /// The log ends without a readable `shutdown-complete` event.
     NoShutdown,
@@ -347,13 +351,26 @@ impl<R: BufRead> Iterator for LogReader<R> {
         if self.position != Position::Reading {
             return None;
         }
+        let may_start;
         let content = match self.read_line() {
             Ok(None) => {
                 self.position = Position::End;
                 return None;
             }
-            Ok(Some(line)) => self.parse(&line),
+            Ok(Some(line)) => {
+                let content = self.parse(&line);
+                may_start = match &content {
+                    Ok(record) => record.name == "session-start",
+                    // The rest of a cut line can hold the next one.
+                    Err(_) => line
+                        .windows(SESSION_START.len())
+                        .any(|part| part == SESSION_START),
+                };
+                content
+            }
             Err(problem) => {
+                // Nobody knows what a skipped line said.
+                may_start = matches!(problem, LineProblem::TooLong { .. });
                 match problem {
                     LineProblem::Truncated => self.position = Position::Truncated,
                     LineProblem::LogTooLong { .. } | LineProblem::Read(_) => {
@@ -365,13 +382,14 @@ impl<R: BufRead> Iterator for LogReader<R> {
             }
         };
         self.lines += 1;
-        self.session = self.session.after(match &content {
+        let event = match &content {
             Ok(Record {
                 body: Decoded::Event(body),
                 ..
             }) => Some(body),
             _ => None,
-        });
+        };
+        self.session = self.session.after(event, may_start);
         Some(Entry {
             line: self.lines,
             content,
