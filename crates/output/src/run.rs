@@ -1,0 +1,459 @@
+//! The directory of one recorder run.
+
+use std::{
+    error::Error,
+    ffi::OsString,
+    fmt,
+    fs::File,
+    io,
+    os::unix::fs::FileExt as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
+
+use cam_recorder_model::UtcTime;
+use rustix::fs::OFlags;
+use sha2::{Digest as _, Sha256};
+
+use crate::{
+    directory::{self, DIRECTORY_MODE, Directory, Gate, NameState, NotCreated, open_gate},
+    probe::{OutputError, probe},
+    segment::{ReserveError, SegmentNames, SegmentReservation},
+    staged::Staged,
+};
+
+const LOG_NAME: &str = "runtime.jsonl";
+const SETTINGS_NAME: &str = "effective-session.toml";
+const MAX_REVISION_ATTEMPTS: u32 = 1024;
+
+/// The new directory of a run, which holds all its files.
+///
+/// Everything happens in the directory that was created, also if its path leads
+/// somewhere else later. [`check_location`](Self::check_location) tells whether
+/// it does.
+pub struct RunDirectory {
+    parent: Directory,
+    directory: Arc<Directory>,
+    names: SegmentNames,
+    log: Option<File>,
+    settings: Option<OwnFile>,
+}
+
+/// A file of this run and the SHA-256 of what the run wrote into it, if known.
+struct OwnFile {
+    file: File,
+    sha256: Option<[u8; 32]>,
+}
+
+/// The settings of a session as stored next to its recordings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSettings {
+    /// At least the requested revision.
+    pub revision: u32,
+    pub path: PathBuf,
+}
+
+/// What became of a run directory that is no longer needed.
+#[derive(Debug)]
+pub enum Removal {
+    Removed,
+    /// Nothing was removed.
+    Kept(KeptReason),
+}
+
+#[derive(Debug)]
+pub enum KeptReason {
+    /// The directory holds something besides the log and the first settings.
+    HoldsOtherFile(OsString),
+    /// The log or the settings are not known to be what the run wrote.
+    FileChanged(&'static str),
+    /// The path no longer leads to the directory that the run created.
+    Moved,
+    Failed(io::Error),
+}
+
+impl RunDirectory {
+    /// Creates `record-<time>` in the absolute recording directory, after
+    /// creating what is missing of that directory and probing it.
+    ///
+    /// Never uses an existing directory. If this fails, the run directory does
+    /// not exist, or the error names it. Directories above it stay.
+    pub fn create(recordings: &Path, start: SystemTime) -> Result<Self, OutputError> {
+        Self::create_with(recordings, start, &open_gate())
+    }
+
+    pub(crate) fn create_with(
+        recordings: &Path,
+        start: SystemTime,
+        gate: &Gate,
+    ) -> Result<Self, OutputError> {
+        let access = |source| OutputError::Access {
+            directory: recordings.to_owned(),
+            source,
+        };
+        let (mut parent, missing) = Directory::open_nearest(recordings, gate).map_err(access)?;
+        // Probing here first keeps an unusable file system free of new
+        // directories.
+        probe(&parent)?;
+        if !missing.is_empty() {
+            for name in missing {
+                parent = parent.open_or_create_directory(&name).map_err(access)?;
+            }
+            probe(&parent)?;
+        }
+        let name = OsString::from(run_name(start.into()));
+        let path = recordings.join(&name);
+        let fail = |source, retained| OutputError::Run {
+            path: path.clone(),
+            source,
+            retained,
+        };
+        let directory = parent.create_directory(&name, DIRECTORY_MODE).map_err(
+            |NotCreated { source, leftover }| fail(source, leftover.map(|leftover| leftover.path)),
+        )?;
+        if let Err(source) = parent.sync() {
+            let leftover = parent.remove_directory(&directory).err();
+            return Err(fail(source, leftover.map(|leftover| leftover.path)));
+        }
+        Ok(Self {
+            parent,
+            directory: Arc::new(directory),
+            names: SegmentNames::default(),
+            log: None,
+            settings: None,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    /// Creates the empty `runtime.jsonl` and opens it for appending.
+    pub fn create_log(&mut self) -> Result<File, RunFileError> {
+        let fail = |source, retained| RunFileError {
+            path: self.directory.path().join(LOG_NAME),
+            source,
+            retained,
+        };
+        // Reading is only needed to compare the content before removal.
+        let file = self
+            .directory
+            .create_file(LOG_NAME, OFlags::RDWR | OFlags::APPEND)
+            .map_err(|source| fail(source, Vec::new()))?;
+        match self.directory.sync().and_then(|()| file.try_clone()) {
+            Ok(log) => {
+                self.log = Some(file);
+                Ok(log)
+            }
+            Err(source) => {
+                let retained = remove_names(&self.directory, &file, &[LOG_NAME]);
+                Err(fail(source, retained))
+            }
+        }
+    }
+
+    /// Stores the settings that the cameras confirmed.
+    ///
+    /// Revision 0 is `effective-session.toml`. A later one is named
+    /// `effective-session-0001.toml` and so on. If that name is taken, the
+    /// revision rises to the next free one, at most 1023 further. A file with
+    /// one of these names is always complete.
+    pub fn save_settings(
+        &mut self,
+        revision: u32,
+        effective_toml: &str,
+    ) -> Result<SavedSettings, RunFileError> {
+        if revision == 0 {
+            let file = self.save(SETTINGS_NAME, effective_toml)?;
+            self.settings = Some(OwnFile {
+                file,
+                sha256: Some(Sha256::digest(effective_toml).into()),
+            });
+            return Ok(SavedSettings {
+                revision,
+                path: self.directory.path().join(SETTINGS_NAME),
+            });
+        }
+        let last = revision.saturating_add(MAX_REVISION_ATTEMPTS - 1);
+        for revision in revision..=last {
+            let name = revision_name(revision);
+            match self.save(&name, effective_toml) {
+                Ok(_) => {
+                    return Ok(SavedSettings {
+                        revision,
+                        path: self.directory.path().join(name),
+                    });
+                }
+                Err(error)
+                    if error.source.kind() == io::ErrorKind::AlreadyExists
+                        && error.retained.is_empty() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(RunFileError {
+            path: self.directory.path().join(revision_name(revision)),
+            source: io::Error::other("configuration revision reservations exhausted"),
+            retained: Vec::new(),
+        })
+    }
+
+    fn save(&self, name: &str, content: &str) -> Result<File, RunFileError> {
+        let fail = |source, retained| RunFileError {
+            path: self.directory.path().join(name),
+            source,
+            retained,
+        };
+        match self.directory.is_taken(name) {
+            Ok(false) => {}
+            Ok(true) => return Err(fail(io::ErrorKind::AlreadyExists.into(), Vec::new())),
+            Err(source) => return Err(fail(source, Vec::new())),
+        }
+        let temporary_name = format!("{name}.incomplete");
+        let mut staged = Staged::create(&self.directory, temporary_name.clone())
+            .map_err(|source| fail(source, Vec::new()))?;
+        let result = staged
+            .write(content.as_bytes())
+            .and_then(|()| staged.publish(name).map_err(|(_, error)| error));
+        match result {
+            Ok(()) => Ok(staged.into_file()),
+            Err(source) => {
+                let names = [name, &temporary_name];
+                let retained = remove_names(&self.directory, staged.file(), &names);
+                Err(fail(source, retained))
+            }
+        }
+    }
+
+    /// Reserves the first free name of `stem`, `stem-001` to `stem-999` for a
+    /// segment, before its Recording Trigger is accepted.
+    ///
+    /// A name is taken if the finished or the unfinished recording of an
+    /// earlier reservation or any entry of the directory has it, also in other
+    /// letter case. This lists the directory, about 0.3 ms per 1000 files if
+    /// they are cached, and can wait for the disk. Do it outside of code with
+    /// a deadline.
+    pub fn reserve(&mut self, stem: &str) -> Result<SegmentReservation, ReserveError> {
+        self.names.reserve(&self.directory, stem)
+    }
+
+    /// Makes the names of a rejected Recording Trigger available again.
+    pub fn release(&mut self, reservation: SegmentReservation) {
+        self.names.release(reservation);
+    }
+
+    /// Whether the files of the run are where [`path`](Self::path) leads to.
+    pub fn check_location(&self) -> Result<(), MovedError> {
+        if self.directory.is_at_its_path() {
+            Ok(())
+        } else {
+            Err(MovedError {
+                path: self.path().to_owned(),
+            })
+        }
+    }
+
+    /// Removes the directory if the run left nothing worth keeping in it: no
+    /// file at all, or only the log and the first settings, unchanged.
+    ///
+    /// The caller has to know that the log holds nothing of interest, closes it
+    /// and passes the SHA-256 of everything written to it. Without a hash an
+    /// existing log is kept. In doubt everything is kept.
+    pub fn remove_unused(self, log_sha256: Option<[u8; 32]>) -> Result<Removal, RemovalError> {
+        // The log goes last because it explains what happened.
+        let settings = self.settings.map(|own| (SETTINGS_NAME, own));
+        let log = self.log.map(|file| OwnFile {
+            file,
+            sha256: log_sha256,
+        });
+        let files: Vec<_> = settings
+            .into_iter()
+            .chain(log.map(|own| (LOG_NAME, own)))
+            .collect();
+        if let Err(reason) = check_unused(&self.directory, &files) {
+            return Ok(Removal::Kept(reason));
+        }
+        let mut removed_any = false;
+        let result = files
+            .iter()
+            .try_for_each(|(name, own)| {
+                check_unchanged(&self.directory, name, own)?;
+                self.directory.remove_file(name, &own.file)?;
+                removed_any = true;
+                Ok(())
+            })
+            .and_then(|()| {
+                self.parent
+                    .remove_directory(&self.directory)
+                    .map_err(|leftover| KeptReason::Failed(leftover.source))
+            });
+        match result {
+            Ok(()) => {
+                // At worst a power failure brings the empty directory back.
+                let _ = self.parent.sync();
+                Ok(Removal::Removed)
+            }
+            Err(reason) if removed_any => Err(RemovalError {
+                path: self.directory.path().to_owned(),
+                reason,
+            }),
+            Err(reason) => Ok(Removal::Kept(reason)),
+        }
+    }
+}
+
+fn run_name(start: UtcTime) -> String {
+    let UtcTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        microsecond,
+        ..
+    } = start;
+    format!("record-{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}.{microsecond:06}Z")
+}
+
+fn revision_name(revision: u32) -> String {
+    format!("effective-session-{revision:04}.toml")
+}
+
+/// Removes the names that lead to `file` and returns the paths that remain.
+fn remove_names(directory: &Directory, file: &File, names: &[&str]) -> Vec<PathBuf> {
+    names
+        .iter()
+        .filter(|name| {
+            directory.remove_file(name, file).is_err()
+                && directory.state_of(name, file) != NameState::OtherFile
+        })
+        .map(|name| directory.path().join(name))
+        .collect()
+}
+
+fn check_unused(
+    directory: &Directory,
+    files: &[(&'static str, OwnFile)],
+) -> Result<(), KeptReason> {
+    if !directory.is_at_its_path() {
+        return Err(KeptReason::Moved);
+    }
+    for name in directory.names()? {
+        if !files.iter().any(|(own, _)| name == *own) {
+            return Err(KeptReason::HoldsOtherFile(name));
+        }
+    }
+    files
+        .iter()
+        .try_for_each(|(name, own)| check_unchanged(directory, name, own))
+}
+
+fn check_unchanged(
+    directory: &Directory,
+    name: &'static str,
+    own: &OwnFile,
+) -> Result<(), KeptReason> {
+    let unchanged = directory.state_of(name, &own.file) == NameState::ThisFile
+        && directory::link_count(&own.file)? == 1
+        && own.sha256 == Some(sha256(&own.file)?);
+    if unchanged {
+        Ok(())
+    } else {
+        Err(KeptReason::FileChanged(name))
+    }
+}
+
+fn sha256(file: &File) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut position = 0;
+    loop {
+        match file.read_at(&mut buffer, position) {
+            Ok(0) => return Ok(hash.finalize().into()),
+            Ok(length) => {
+                hash.update(&buffer[..length]);
+                position += length as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The log or a settings file could not be created.
+#[derive(Debug)]
+pub struct RunFileError {
+    pub path: PathBuf,
+    pub source: io::Error,
+    /// Files of the failed attempt that could not be removed again.
+    pub retained: Vec<PathBuf>,
+}
+
+impl fmt::Display for RunFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot create {}: {}", self.path.display(), self.source)?;
+        for path in &self.retained {
+            write!(f, ". {} remains", path.display())?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for RunFileError {}
+
+/// The files of the run are somewhere else than its path says.
+#[derive(Debug)]
+pub struct MovedError {
+    pub path: PathBuf,
+}
+
+impl fmt::Display for MovedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Run directory moved or replaced, or no longer accessible at {}. \
+             Check the output location before using any files.",
+            self.path.display()
+        )
+    }
+}
+
+impl Error for MovedError {}
+
+/// Some files of an unused run directory were removed and others not.
+#[derive(Debug)]
+pub struct RemovalError {
+    pub path: PathBuf,
+    pub reason: KeptReason,
+}
+
+impl fmt::Display for RemovalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Could not finish cleaning up {}: {}",
+            self.path.display(),
+            self.reason
+        )
+    }
+}
+
+impl Error for RemovalError {}
+
+impl fmt::Display for KeptReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HoldsOtherFile(name) => write!(f, "it also holds {}", name.display()),
+            Self::FileChanged(name) => write!(f, "{name} is not known to be as the run wrote it"),
+            Self::Moved => f.write_str("it was moved or replaced"),
+            Self::Failed(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<io::Error> for KeptReason {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
+    }
+}
