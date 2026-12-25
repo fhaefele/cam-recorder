@@ -4,8 +4,13 @@ use super::{
     AcknowledgementOutput, ErrorType, FrameIdSource, FrameSource, FrameStatus, PerCamera,
     SegmentRef, StopReason,
 };
-use crate::{DeviceNanos, Diagnostic, clock::seconds, json::nullable};
+use crate::{
+    DeviceNanos, Diagnostic,
+    clock::seconds,
+    json::{Fields, nullable},
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
 
 /// Counters of the CoaXPress transport of one camera. `None` means that a
@@ -135,12 +140,30 @@ pub struct CorrespondenceFault {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Fields")]
 pub struct IntegrityFault {
     /// The segment that was being captured.
     #[serde(flatten)]
     pub segment: Option<SegmentRef>,
     #[serde(flatten)]
     pub fault: Fault,
+}
+
+impl TryFrom<Fields> for IntegrityFault {
+    type Error = serde_json::Error;
+
+    /// A flattened `Option` would read a damaged segment as none at all.
+    fn try_from(fields: Fields) -> Result<Self, Self::Error> {
+        let has_segment = ["event_id", "capture_acquisition_index"]
+            .iter()
+            .any(|&key| fields.contains_key(key));
+        Ok(Self {
+            segment: has_segment
+                .then(|| SegmentRef::deserialize(&fields))
+                .transpose()?,
+            fault: Fault::deserialize(Value::Object(fields))?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

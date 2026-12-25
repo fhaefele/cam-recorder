@@ -106,6 +106,19 @@ fn contradictions_are_not_taken_for_events() {
     invalid("writer-complete", &|line| line["valid"] = json!(false));
     invalid("writer-complete", &|line| line["event_id"] = json!(""));
     invalid("writer-complete", &|line| line["valid"] = json!(1));
+    // Damage must not turn the fault of a segment into one without a segment.
+    invalid("integrity-fault", &|line| {
+        line["capture_acquisition_index"] = json!(0);
+    });
+    invalid("integrity-fault", &|line| line["event_id"] = json!(7));
+    invalid("integrity-fault", &|line| line["event_id"] = json!(null));
+    for key in ["event_id", "capture_acquisition_index"] {
+        let reason = invalid("integrity-fault", &|line| {
+            let value = line.as_object_mut().unwrap().remove(key).unwrap();
+            line["misnamed"] = value;
+        });
+        assert!(reason.contains(key), "{reason}");
+    }
     invalid("request", &|line| {
         line["boundary_committed_ns"] = json!(null)
     });
