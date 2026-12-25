@@ -302,8 +302,15 @@ fn a_pool_without_retained_slots_can_be_freed_at_once() {
             camera_side.add_grant(pool.grant().unwrap()).unwrap();
             let lease = pool.accept(fill(&camera_side, 1, &[])).unwrap();
             sender.send(lease).unwrap();
-            while pool.usage().retained != 0 {
-                std::hint::spin_loop();
+            for looks in 0.. {
+                if pool.usage().retained == 0 {
+                    break;
+                }
+                // Looking without a pause finds the moment more often, but on a
+                // busy machine the other thread may need this processor.
+                if looks > 1000 {
+                    thread::yield_now();
+                }
             }
             pool.free().is_err()
         })
@@ -357,6 +364,8 @@ fn leases_are_read_and_released_while_the_capture_continues() {
                 }
             });
         }
+        // If all readers fail, sending fails as well instead of waiting for them.
+        drop(receiver);
         let mut group = 0;
         while group < GROUPS {
             while let Some(grant) = pool.grant() {

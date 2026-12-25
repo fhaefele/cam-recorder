@@ -42,23 +42,30 @@ impl ImagePool {
     /// the previous one ended. This grants no slot yet.
     pub fn send_to(&self, socket: &UnixStream) -> io::Result<()> {
         let message = encode(self.generation(), self.slots(), self.layout());
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-        let mut attachments = SendAncillaryBuffer::new(&mut space);
-        let descriptors = [self.memory().as_fd()];
-        if !attachments.push(SendAncillaryMessage::ScmRights(&descriptors)) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let sent = retry_on_intr(|| {
-            sendmsg(
-                socket,
-                &[IoSlice::new(&message)],
-                &mut attachments,
-                SendFlags::NOSIGNAL,
-            )
-        })?;
-        let mut socket = socket;
-        socket.write_all(&message[sent..])
+        send(socket, &message, self.memory())
     }
+}
+
+fn send(
+    mut socket: &UnixStream,
+    message: &[u8; MESSAGE_BYTES],
+    memory: &OwnedFd,
+) -> io::Result<()> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut attachments = SendAncillaryBuffer::new(&mut space);
+    let descriptors = [memory.as_fd()];
+    if !attachments.push(SendAncillaryMessage::ScmRights(&descriptors)) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let sent = retry_on_intr(|| {
+        sendmsg(
+            socket,
+            &[IoSlice::new(message)],
+            &mut attachments,
+            SendFlags::NOSIGNAL,
+        )
+    })?;
+    socket.write_all(&message[sent..])
 }
 
 impl CameraPool {
@@ -177,5 +184,40 @@ impl Error for ReceiveError {
             Self::NotAPool => None,
             Self::Io(error) => Some(error),
         }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::{BeginError, Grant};
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
+
+    /// The system refuses every writable mapping of the memory in this test. If
+    /// the pool arrives nevertheless, no slot was writable on the way, on
+    /// whatever thread and for however short a time.
+    #[test]
+    fn a_pool_is_taken_over_without_write_access() {
+        let region = ReadoutRegion::new(0, 0, 100, 90).unwrap();
+        let shape = ImageShape::new(region, PixelFormat::Mono8).unwrap();
+        let layout = SlotLayout::new(&[(CameraName::Camera2, shape)].into()).unwrap();
+        let bytes = layout.total_bytes(4).unwrap();
+        let memory = memfd_create("sealed", MemfdFlags::ALLOW_SEALING).unwrap();
+        ftruncate(&memory, bytes as u64).unwrap();
+        let seals = SealFlags::GROW | SealFlags::SHRINK | SealFlags::FUTURE_WRITE;
+        fcntl_add_seals(&memory, seals).unwrap();
+
+        let (recorder, camera) = UnixStream::pair().unwrap();
+        send(&recorder, &encode(5, 4, &layout), &memory).unwrap();
+        let pool = CameraPool::receive_from(&camera).unwrap();
+
+        // Only the start of a group asks for write access.
+        let grant = Grant {
+            generation: 5,
+            slot: 2,
+            number: 1,
+        };
+        pool.add_grant(grant).unwrap();
+        assert!(matches!(pool.begin(), Err(BeginError::Protection(_))));
     }
 }
