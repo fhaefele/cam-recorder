@@ -5,6 +5,7 @@ use cam_recorder_events::{
     RequestRoute, StopReason,
 };
 use common::{SESSION, event, events, records};
+use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -225,4 +226,29 @@ fn contradictions_are_not_taken_for_events() {
     });
     assert!(reason.contains("frame_triggers_stopped"), "{reason}");
     assert!(EventId::new("").is_err());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    #[test]
+    fn every_finite_number_reads_back_exactly(
+        rate in prop::num::f64::ANY.prop_filter("finite", |number| number.is_finite()),
+        drift in -1e6..1e6,
+    ) {
+        let mut timing = event("camera-timing");
+        let EventBody::CameraTiming(cameras) = &mut timing.body else {
+            unreachable!()
+        };
+        let camera = cameras.cameras.get_mut("SYN-LEFT").unwrap();
+        camera.observed_rate_hz = Some(rate);
+        camera.drift_ppm = Some(drift);
+        let read = &events(&(timing.to_json() + "\n"))[0];
+        let EventBody::CameraTiming(cameras) = &read.body else {
+            unreachable!()
+        };
+        let camera = &cameras.cameras["SYN-LEFT"];
+        prop_assert_eq!(camera.observed_rate_hz.map(f64::to_bits), Some(rate.to_bits()));
+        prop_assert_eq!(camera.drift_ppm, Some(drift));
+    }
 }

@@ -10,7 +10,8 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+# The fast parser of serde_json changes the last digit of some numbers.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
