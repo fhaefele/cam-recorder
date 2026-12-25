@@ -1,8 +1,8 @@
 mod common;
 
 use cam_recorder_events::{
-    Decoded, EventBody, FrameLoss, LineProblem, LogFailure, LogReader, LogStorage, ReadLimits,
-    RecordingSummary, SessionEnd, SessionLog, UnknownEnd,
+    Decoded, Event, EventBody, FrameLoss, LineProblem, LogFailure, LogReader, LogStorage,
+    ReadLimits, RecordingSummary, SessionEnd, SessionLog, UnknownEnd,
 };
 use common::{SESSION, event, events};
 use proptest::prelude::*;
@@ -69,6 +69,16 @@ fn wait_for_failure(log: &SessionLog) -> LogFailure {
     }
 }
 
+/// An event that fits no line.
+fn oversized() -> Event {
+    let mut large = event("preview-failure");
+    let EventBody::PreviewFailure(failure) = &mut large.body else {
+        unreachable!()
+    };
+    failure.message = "x".repeat(1024 * 1024);
+    large
+}
+
 /// A disk that takes a number of lines and then half a line.
 struct FillingDisk {
     room: usize,
@@ -108,8 +118,13 @@ fn a_full_disk_ends_the_log_and_is_reported_with_the_lost_events() {
         log.append(session.last().unwrap()),
         Err(LogFailure::Write(error)) if error.kind() == io::ErrorKind::StorageFull
     ));
+    // The first failure stays the reason, also for an event that is too large.
+    assert!(matches!(
+        log.append(&oversized()),
+        Err(LogFailure::Write(_))
+    ));
     let report = log.close(LONG);
-    assert_eq!((report.written, report.lost), (3, 2));
+    assert_eq!((report.written, report.lost), (3, 3));
     assert!(matches!(report.failure, Some(LogFailure::Write(_))));
     assert!(!report.synced);
 
@@ -291,13 +306,11 @@ fn an_event_that_fits_no_line_ends_the_log() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("runtime.jsonl");
     let log = SessionLog::start(create(&path)).unwrap();
-    let mut large = event("preview-failure");
-    let EventBody::PreviewFailure(failure) = &mut large.body else {
-        unreachable!()
-    };
-    failure.message = "x".repeat(1024 * 1024);
     log.append(&event("session-start")).unwrap();
-    assert!(matches!(log.append(&large), Err(LogFailure::EventTooLarge)));
+    assert!(matches!(
+        log.append(&oversized()),
+        Err(LogFailure::EventTooLarge)
+    ));
     assert!(log.append(&event("shutdown-complete")).is_err());
     let report = log.close(LONG);
     assert_eq!((report.written, report.lost), (1, 2));

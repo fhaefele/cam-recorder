@@ -166,10 +166,7 @@ impl SessionLog {
     pub fn append(&self, event: &Event) -> Result<(), LogFailure> {
         match line(event) {
             Some(line) => Ok(self.lines.offer(line)?),
-            None => {
-                self.lines.refuse();
-                Err(LogFailure::EventTooLarge)
-            }
+            None => Err(self.lines.refuse().into()),
         }
     }
 

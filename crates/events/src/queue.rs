@@ -111,11 +111,12 @@ impl LineQueue {
         Ok(())
     }
 
-    /// Counts a line that cannot be offered and ends the queue.
-    pub fn refuse(&self) {
+    /// Counts a line that cannot be offered and ends the queue. Returns why the
+    /// queue ended, which can be an earlier failure.
+    pub fn refuse(&self) -> Stop {
         let mut state = self.shared.lock();
         state.offered += 1;
-        state.stop.get_or_insert(Stop::Refused);
+        state.stop.get_or_insert(Stop::Refused).clone()
     }
 
     pub fn stop(&self) -> Option<Stop> {
