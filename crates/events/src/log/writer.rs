@@ -48,6 +48,10 @@ const MAX_WAITING_BYTES: usize = 8 * 1024 * 1024;
 ///
 /// The log syncs the file but not its name. Whoever creates the file has to
 /// sync its directory, or a power failure can remove the whole file.
+///
+/// Only `close` waits for the queued events. If the log is dropped without it,
+/// the writer thread still writes and syncs them, but nobody waits for that or
+/// learns of a failure, and the end of the process loses the rest.
 pub struct SessionLog {
     lines: LineQueue,
 }
@@ -177,8 +181,11 @@ impl SessionLog {
 
     /// Writes and syncs the rest, for at most `timeout`.
     ///
-    /// If the disk hangs for longer, the writer thread is left behind and may
-    /// still append complete events until the process ends.
+    /// If the disk hangs for longer, the report says
+    /// [`Unfinished`](LogFailure::Unfinished), or why the log ended before, and
+    /// the writer thread is left behind. Until the process ends it may still append the events that the
+    /// report counts as lost, and even complete the file. The file is therefore
+    /// better evidence than the report.
     pub fn close(self, timeout: Duration) -> LogReport {
         let closed = self.lines.close(timeout);
         let failure = match (closed.stop, closed.finished) {

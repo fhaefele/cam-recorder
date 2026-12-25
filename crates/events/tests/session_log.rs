@@ -326,6 +326,7 @@ fn damaged_and_unknown_lines_do_not_hide_the_others() {
         .to_json()
         .replace("\"message\"", "\"operator\":\"syn\",\"message\"");
     let later = session.replace("\"event_version\":2", "\"event_version\":3");
+    let unpaired = extended.replace("syn", "\\udcff");
     let log = [
         session.as_bytes(),
         b"{\"event\":\"lifecy",
@@ -333,6 +334,7 @@ fn damaged_and_unknown_lines_do_not_hide_the_others() {
         b"",
         b"[1]",
         br#"{"event":"lifecycle","event_version":2,"monotonic_ns":NaN}"#,
+        unpaired.as_bytes(),
         "[".repeat(5000).as_bytes(),
         unknown.as_bytes(),
         extended.as_bytes(),
@@ -346,23 +348,23 @@ fn damaged_and_unknown_lines_do_not_hide_the_others() {
     let entries: Vec<_> = reader.by_ref().collect();
     assert_eq!(
         entries.iter().map(|entry| entry.line).collect::<Vec<_>>(),
-        (1..=11).collect::<Vec<_>>()
+        (1..=12).collect::<Vec<_>>()
     );
-    for entry in &entries[1..7] {
+    for entry in &entries[1..8] {
         assert!(
             matches!(entry.content, Err(LineProblem::Malformed(_))),
             "{entry:?}"
         );
     }
-    let unknown = entries[7].content.as_ref().unwrap();
+    let unknown = entries[8].content.as_ref().unwrap();
     assert_eq!(unknown.body, Decoded::Unknown);
     assert_eq!(unknown.name, "lens-changed");
     assert_eq!(unknown.fields["lens"]["focal_length_mm"], 35);
-    let extended = entries[8].content.as_ref().unwrap();
+    let extended = entries[9].content.as_ref().unwrap();
     assert!(matches!(extended.body, Decoded::Event(_)));
     assert_eq!(extended.fields["operator"], "syn");
     assert!(matches!(
-        &entries[9].content,
+        &entries[10].content,
         Err(LineProblem::UnsupportedVersion(Some(version))) if version == 3
     ));
     assert!(matches!(reader.session_end(), SessionEnd::Stopped(_)));

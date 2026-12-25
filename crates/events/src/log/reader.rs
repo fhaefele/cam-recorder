@@ -16,6 +16,10 @@ use std::{
 /// [`Event::VERSION`], because then the whole log was written by another
 /// recorder version.
 ///
+/// A line with half of a surrogate pair, such as `\udcff`, counts as damaged.
+/// The Python recorder writes one for a path that is not UTF-8, and a Rust
+/// string cannot hold it.
+///
 /// After the last line, [`session_end`](Self::session_end) tells how the
 /// session ended.
 pub struct LogReader<R> {
