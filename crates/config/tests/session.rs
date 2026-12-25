@@ -538,6 +538,14 @@ fn exposures_and_pulse_end_before_the_next_trigger() {
     );
     let error = timing(&[("hardware.pulse_width_us", "9000")]).unwrap_err();
     assert_eq!(error.field(), "hardware.pulse_width_us");
+
+    // An inherited exposure is named after each camera that uses it.
+    let session = accepted(&[
+        ("camera.exposure_time_us", "8500"),
+        ("camera1.exposure_time_us", "2000"),
+    ]);
+    let error = session.settings().check_timing().unwrap_err();
+    assert_eq!(error.field(), "camera2.exposure_time_us");
 }
 
 /// A TOML string that spells every character as an escape.
