@@ -1,7 +1,8 @@
 mod common;
 
 use cam_recorder_events::{
-    AcknowledgementRoute, Decision, EventBody, EventId, RejectionReason, RequestRoute, StopReason,
+    AcknowledgementRoute, Decision, Decoded, EventBody, EventId, FaultEvidence, RejectionReason,
+    RequestRoute, StopReason,
 };
 use common::{SESSION, event, events, records};
 use serde_json::{Value, json};
@@ -85,12 +86,67 @@ fn a_word_of_a_later_version_does_not_cost_the_event() {
         .unwrap()
         .replace("acquisition-integrity-fault", "power-button");
     let records = records(&format!("{line}\n"));
-    let cam_recorder_events::Decoded::Event(EventBody::ShutdownRequested(request)) =
-        &records[0].body
-    else {
+    let Decoded::Event(EventBody::ShutdownRequested(request)) = &records[0].body else {
         panic!("{records:?}")
     };
     assert_eq!(request.reason, StopReason::Other("power-button".into()));
+
+    let fault = json!({"kind": "lens-fogged", "reason": "humidity rose", "camera_id": "SYN-LEFT",
+        "humidity": {"percent": 91.5, "history": [80, 85]}});
+    for (name, place) in [
+        ("integrity-fault", ""),
+        ("recovery-started", "/fault"),
+        ("acquisition-stopped", "/integrity_faults/0"),
+    ] {
+        let original = SESSION
+            .lines()
+            .find(|line| line.contains(&format!("\"event\":\"{name}\"")))
+            .unwrap();
+        let mut fields: Value = serde_json::from_str(original).unwrap();
+        if name == "acquisition-stopped" {
+            fields["integrity_faults"] = json!([{}]);
+        }
+        let target = fields.pointer_mut(place).unwrap().as_object_mut().unwrap();
+        target.extend(fault.as_object().unwrap().clone());
+        // The facts of the kind that the example has.
+        target.retain(|key, _| !key.starts_with("frame_"));
+        let line = fields.to_string();
+        let event = &events(&format!("{line}\n"))[0];
+        let read = match &event.body {
+            EventBody::IntegrityFault(event) => {
+                assert!(event.segment.is_some());
+                &event.fault
+            }
+            EventBody::RecoveryStarted(event) => &event.fault,
+            EventBody::AcquisitionStopped(event) => &event.integrity_faults[0],
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(read.reason, "humidity rose");
+        let FaultEvidence::Other { kind, facts } = &read.evidence else {
+            panic!("{read:?}")
+        };
+        assert_eq!(kind, "lens-fogged");
+        assert_eq!(facts.keys().collect::<Vec<_>>(), ["camera_id", "humidity"]);
+        let written = event.to_json();
+        assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), fields);
+        assert_eq!(written.len(), line.len(), "a repeated key: {written}");
+    }
+}
+
+#[test]
+fn the_known_kinds_of_faults_are_typed() {
+    let mut kinds = 0;
+    for event in events(SESSION) {
+        if let EventBody::IntegrityFault(event) = event.body {
+            kinds += 1;
+            let evidence = event.fault.evidence;
+            assert!(
+                !matches!(evidence, FaultEvidence::Other { .. }),
+                "{evidence:?}"
+            );
+        }
+    }
+    assert_eq!(kinds, 7);
 }
 
 #[test]
@@ -99,7 +155,7 @@ fn contradictions_are_not_taken_for_events() {
         let mut fields = serde_json::from_str(&event(name).to_json()).unwrap();
         change(&mut fields);
         match &records(&format!("{fields}\n"))[0].body {
-            cam_recorder_events::Decoded::Invalid(reason) => reason.clone(),
+            Decoded::Invalid(reason) => reason.clone(),
             other => panic!("{name}: {other:?}"),
         }
     };
@@ -111,6 +167,8 @@ fn contradictions_are_not_taken_for_events() {
         line["capture_acquisition_index"] = json!(0);
     });
     invalid("integrity-fault", &|line| line["event_id"] = json!(7));
+    // A known kind with wrong facts is not one of a later version.
+    invalid("integrity-fault", &|line| line["frame_ids"] = json!(null));
     invalid("integrity-fault", &|line| line["event_id"] = json!(null));
     for key in ["event_id", "capture_acquisition_index"] {
         let reason = invalid("integrity-fault", &|line| {

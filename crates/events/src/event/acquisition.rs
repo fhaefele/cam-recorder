@@ -5,11 +5,14 @@ use super::{
     SegmentRef, StopReason,
 };
 use crate::{
-    DeviceNanos, Diagnostic,
+    DeviceNanos, Diagnostic, Event,
     clock::seconds,
     json::{Fields, nullable},
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, Error},
+};
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
 
@@ -86,7 +89,7 @@ pub struct Fault {
 
 /// The key `kind` and the facts of that kind.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", try_from = "Fields")]
 pub enum FaultEvidence {
     /// A transport counter that counts faults has increased.
     Transport(Box<TransportFault>),
@@ -104,6 +107,48 @@ pub enum FaultEvidence {
         expected: Vec<String>,
         observed: Vec<String>,
     },
+    /// A kind of a later version with its facts, so that the event around it
+    /// stays readable. The recorder itself never writes it.
+    #[serde(untagged)]
+    Other {
+        kind: String,
+        #[serde(flatten)]
+        facts: Fields,
+    },
+}
+
+impl TryFrom<Fields> for FaultEvidence {
+    type Error = serde_json::Error;
+
+    fn try_from(mut facts: Fields) -> Result<Self, Self::Error> {
+        fn take<T: DeserializeOwned>(
+            facts: &mut Fields,
+            key: &'static str,
+        ) -> Result<T, serde_json::Error> {
+            let value = facts.remove(key).ok_or_else(|| Error::missing_field(key))?;
+            serde_json::from_value(value)
+        }
+        fn all<T: DeserializeOwned>(facts: Fields) -> Result<T, serde_json::Error> {
+            serde_json::from_value(Value::Object(facts))
+        }
+
+        let kind: String = take(&mut facts, "kind")?;
+        Ok(match &*kind {
+            "transport" => Self::Transport(all(facts)?),
+            "failed-observation" => Self::FailedObservation(all(facts)?),
+            "delivery-id-discontinuity" => Self::DeliveryIdDiscontinuity(all(facts)?),
+            "frame-trigger-correspondence" => Self::FrameTriggerCorrespondence(all(facts)?),
+            "acquisition-error" => Self::AcquisitionError {
+                error_type: take(&mut facts, "error_type")?,
+            },
+            "invalid-observation" => Self::InvalidObservation {},
+            "missing-group-member" => Self::MissingGroupMember {
+                expected: take(&mut facts, "expected")?,
+                observed: take(&mut facts, "observed")?,
+            },
+            _ => Self::Other { kind, facts },
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -153,14 +198,16 @@ impl TryFrom<Fields> for IntegrityFault {
     type Error = serde_json::Error;
 
     /// A flattened `Option` would read a damaged segment as none at all.
-    fn try_from(fields: Fields) -> Result<Self, Self::Error> {
-        let has_segment = ["event_id", "capture_acquisition_index"]
-            .iter()
-            .any(|&key| fields.contains_key(key));
+    fn try_from(mut fields: Fields) -> Result<Self, Self::Error> {
+        const IDENTITY: [&str; 2] = ["event_id", "capture_acquisition_index"];
+        let has_segment = IDENTITY.iter().any(|&key| fields.contains_key(key));
+        let segment = has_segment
+            .then(|| SegmentRef::deserialize(&fields))
+            .transpose()?;
+        // What is left are the facts of the fault, also those of a later version.
+        fields.retain(|key, _| !Event::KEYS.contains(&&**key) && !IDENTITY.contains(&&**key));
         Ok(Self {
-            segment: has_segment
-                .then(|| SegmentRef::deserialize(&fields))
-                .transpose()?,
+            segment,
             fault: Fault::deserialize(Value::Object(fields))?,
         })
     }

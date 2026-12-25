@@ -41,6 +41,15 @@ pub struct Event {
 impl Event {
     pub const VERSION: u64 = 2;
 
+    /// The keys that every event has.
+    pub(crate) const KEYS: [&str; 5] = [
+        "event",
+        "event_version",
+        "monotonic_ns",
+        "acquisition_index",
+        "configuration_revision",
+    ];
+
     /// The event as one line of ASCII JSON, without the line end.
     pub fn to_json(&self) -> String {
         #[derive(Serialize)]
