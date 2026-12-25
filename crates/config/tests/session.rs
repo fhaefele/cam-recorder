@@ -538,6 +538,29 @@ fn exposures_and_pulse_end_before_the_next_trigger() {
     );
     let error = timing(&[("hardware.pulse_width_us", "9000")]).unwrap_err();
     assert_eq!(error.field(), "hardware.pulse_width_us");
+
+    // An inherited exposure is named after each camera that uses it.
+    let session = accepted(&[
+        ("camera.exposure_time_us", "8500"),
+        ("camera1.exposure_time_us", "2000"),
+    ]);
+    let error = session.settings().check_timing().unwrap_err();
+    assert_eq!(error.field(), "camera2.exposure_time_us");
+}
+
+/// Earlier releases accept such a value and store its hash. Only settings that
+/// are integers themselves are limited to 64 bits.
+#[test]
+fn a_float_setting_may_be_written_as_an_integer_beyond_64_bits() {
+    let session = requested(&edited(&[(
+        "camera1.black_level",
+        "1180591620717411303425",
+    )]));
+    let json = session.canonical_json();
+    assert!(
+        json.contains(r#""black_level":1.1805916207174113e+21"#),
+        "{json}"
+    );
 }
 
 /// A TOML string that spells every character as an escape.

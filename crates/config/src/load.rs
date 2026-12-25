@@ -39,29 +39,56 @@ pub struct LoadedSession {
 /// Besides the file this looks at the symbolic links in `path` and in the
 /// recording directory, because the hash of a session covers the real path. The
 /// recording directory need not exist, and nothing is created.
+///
+/// A successful load equals a load at one moment: the session comes from one
+/// unchanged file, and at the end `path` still leads to that file. Otherwise the
+/// problem is [`LoadProblem::Changed`]. Two changes are not noticed. One is
+/// undone again within the load. The other replaces a directory by one with a
+/// hard link to the same file, and then the result equals a load just before it.
 pub fn load(path: &Path) -> Result<LoadedSession, LoadError> {
+    load_then(path, || ())
+}
+
+/// Loads a session and runs `before_check` just before the check for changes.
+fn load_then(path: &Path, before_check: impl FnOnce()) -> Result<LoadedSession, LoadError> {
     let fail = |path: &Path, problem| LoadError {
         path: path.to_owned(),
         problem,
     };
-    check_utf8(path).map_err(|error| fail(path, error.into()))?;
-    let resolved = fs::canonicalize(path).map_err(|error| fail(path, error.into()))?;
-    let source = check_utf8(&resolved)
-        .map_err(LoadProblem::from)
-        .and_then(|()| read_unchanged(&resolved))
-        .map_err(|problem| fail(&resolved, problem))?;
-    let session = DeclaredSession::parse(&source)
-        .and_then(|declared| {
-            let base = resolved.parent().unwrap_or(Path::new("/"));
-            let directory = real_path(&base.join(declared.directory()))
-                .map_err(|error| ConfigError::new("recording.directory", error))?;
-            declared.with_directory(&directory)
-        })
-        .map_err(|error| fail(&resolved, error.into()))?;
+    let resolved = check_utf8(path)
+        .and_then(|()| fs::canonicalize(path))
+        .map_err(|error| fail(path, error.into()))?;
+    let (file, before) = open_regular(&resolved).map_err(|problem| fail(&resolved, problem))?;
+    let loaded = read_session(&resolved, file, &before);
+    before_check();
+    // This comes last and also decides about errors, because a file in the
+    // middle of an edit can have any mistake.
+    let same_path = fs::canonicalize(path).is_ok_and(|again| again == resolved);
+    let same_file = fs::metadata(&resolved).is_ok_and(|now| version(&now) == version(&before));
+    if same_path && same_file {
+        loaded.map_err(|problem| fail(&resolved, problem))
+    } else {
+        Err(fail(&resolved, LoadProblem::Changed))
+    }
+}
+
+/// Reads the opened file at `path` and finds its recording directory.
+fn read_session(path: &Path, file: File, before: &Metadata) -> Result<LoadedSession, LoadProblem> {
+    let mut source = Vec::new();
+    file.take(MAX_DOCUMENT_BYTES as u64 + 1)
+        .read_to_end(&mut source)?;
+    if source.len() > MAX_DOCUMENT_BYTES {
+        let size = usize::try_from(before.len()).unwrap_or(usize::MAX);
+        parse::check_size(size.max(source.len()))?;
+    }
+    let declared = DeclaredSession::parse(&source)?;
+    let base = path.parent().unwrap_or(Path::new("/"));
+    let directory = real_path(&base.join(declared.directory()))
+        .map_err(|error| ConfigError::new("recording.directory", error))?;
     Ok(LoadedSession {
-        path: resolved,
+        path: path.to_owned(),
         source,
-        session,
+        session: declared.with_directory(&directory)?,
     })
 }
 
@@ -75,7 +102,7 @@ pub struct LoadError {
 #[derive(Debug)]
 pub enum LoadProblem {
     Read(io::Error),
-    /// Another program wrote the file at the same time.
+    /// Another program wrote, moved or replaced the file at the same time.
     Changed,
     Config(ConfigError),
 }
@@ -125,57 +152,26 @@ fn invalid_input(problem: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, problem)
 }
 
-fn read_unchanged(path: &Path) -> Result<Vec<u8>, LoadProblem> {
-    let mut file = OpenedFile::open(path)?;
-    let content = file.content()?;
-    file.check_unchanged()?;
-    Ok(content)
-}
-
-/// A file with the state it had before anything was read from it.
-struct OpenedFile<'a> {
-    path: &'a Path,
-    file: File,
-    before: Metadata,
-}
-
-impl<'a> OpenedFile<'a> {
-    fn open(path: &'a Path) -> io::Result<Self> {
-        // The kind is checked on the opened file, so that nothing can take its
-        // place in between. Without O_NONBLOCK, opening a FIFO waits for a
-        // writer, and without O_NOCTTY a terminal could take over the process.
-        let file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path)?;
-        let before = file.metadata()?;
-        if !before.is_file() {
-            return Err(invalid_input("not a regular file"));
-        }
-        Ok(Self { path, file, before })
-    }
-
-    fn content(&mut self) -> Result<Vec<u8>, LoadProblem> {
-        let mut content = Vec::new();
-        (&mut self.file)
-            .take(MAX_DOCUMENT_BYTES as u64 + 1)
-            .read_to_end(&mut content)?;
-        if content.len() > MAX_DOCUMENT_BYTES {
-            let size = usize::try_from(self.before.len()).unwrap_or(usize::MAX);
-            parse::check_size(size.max(content.len()))?;
-        }
-        Ok(content)
-    }
-
-    fn check_unchanged(&self) -> Result<(), LoadProblem> {
-        let before = version(&self.before);
-        // The name may meanwhile belong to a new file that replaced this one.
-        let named = fs::metadata(self.path)?;
-        if version(&self.file.metadata()?) == before && version(&named) == before {
-            Ok(())
-        } else {
-            Err(LoadProblem::Changed)
-        }
+/// Opens the file and returns its state before anything is read from it.
+fn open_regular(path: &Path) -> Result<(File, Metadata), LoadProblem> {
+    check_utf8(path)?;
+    // The kind is checked on the opened file, so that nothing can take its place
+    // in between. Without O_NONBLOCK, opening a FIFO waits for a writer, and
+    // without O_NOCTTY a terminal could take over the process.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            // The path had no links when it was resolved.
+            Some(libc::ELOOP) => LoadProblem::Changed,
+            _ => LoadProblem::Read(error),
+        })?;
+    let before = file.metadata()?;
+    if before.is_file() {
+        Ok((file, before))
+    } else {
+        Err(invalid_input("not a regular file").into())
     }
 }
 
@@ -214,13 +210,13 @@ fn real_path(path: &Path) -> io::Result<PathBuf> {
             }
             Step::Down(name) => {
                 resolved.push(name);
-                // What cannot be inspected is reported when it is opened.
-                if fs::symlink_metadata(&resolved).is_ok_and(|found| found.is_symlink()) {
+                // This fails for everything but a link. What cannot be inspected
+                // is reported when it is opened.
+                if let Ok(target) = fs::read_link(&resolved) {
                     links += 1;
                     if links > MAX_SYMLINKS {
                         return Err(io::Error::other("too many levels of symbolic links"));
                     }
-                    let target = fs::read_link(&resolved)?;
                     resolved.pop();
                     pending.extend(steps(&target));
                 }
@@ -252,43 +248,137 @@ fn steps(path: &Path) -> Vec<Step> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime};
+    use std::{
+        os::unix::fs::symlink,
+        time::{Duration, SystemTime},
+    };
 
-    /// What a reader notices if `change` happens to a file with the content
-    /// `old` between reading and the final check.
-    fn read_during(change: impl FnOnce(&Path)) -> Result<(), LoadProblem> {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("session.toml");
-        fs::write(&path, "old").unwrap();
-        let mut file = OpenedFile::open(&path).unwrap();
-        assert_eq!(file.content().unwrap(), b"old");
-        change(&path);
-        file.check_unchanged()
+    /// The directories `a` and `b`, each with a session file of the same size
+    /// that records to `data` next to it, and a link to the one in `a`.
+    struct Files {
+        _directory: tempfile::TempDir,
+        root: PathBuf,
+        a: PathBuf,
+        b: PathBuf,
+        current: PathBuf,
+    }
+
+    fn session(board: &str, directory: &str) -> String {
+        include_str!("../tests/data/two-cameras.toml")
+            .replace("board-7", board)
+            .replace("/srv/session/recordings", directory)
+    }
+
+    impl Files {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(directory.path()).unwrap();
+            for name in ["a", "b"] {
+                fs::create_dir(root.join(name)).unwrap();
+                let file = root.join(name).join("session.toml");
+                fs::write(file, session(name, "data")).unwrap();
+            }
+            let current = root.join("current.toml");
+            symlink("a/session.toml", &current).unwrap();
+            Self {
+                _directory: directory,
+                a: root.join("a/session.toml"),
+                b: root.join("b/session.toml"),
+                current,
+                root,
+            }
+        }
+
+        /// Moves the directory `a` away without touching the file in it.
+        fn move_a_away(&self) -> PathBuf {
+            let moved = self.root.join("moved");
+            fs::rename(self.root.join("a"), &moved).unwrap();
+            moved
+        }
+    }
+
+    /// Loads through the link while `change` happens before the final check.
+    fn load_during(files: &Files, change: impl FnOnce(&Files)) -> Result<PathBuf, LoadProblem> {
+        load_then(&files.current, || change(files))
+            .map(|loaded| loaded.session.directory().to_owned())
+            .map_err(|error| error.problem)
+    }
+
+    fn assert_refused(change: impl FnOnce(&Files)) {
+        let result = load_during(&Files::new(), change);
+        assert!(matches!(result, Err(LoadProblem::Changed)), "{result:?}");
     }
 
     #[test]
-    fn a_file_that_changes_while_it_is_read_is_refused() {
-        read_during(|_| {}).unwrap();
+    fn a_file_that_is_written_during_a_load_is_refused() {
+        let files = Files::new();
+        let unchanged = load_during(&files, |_| ()).unwrap();
+        assert_eq!(unchanged, files.root.join("a/data"));
 
-        let longer = read_during(|path| fs::write(path, "newer").unwrap());
-        assert!(matches!(longer, Err(LoadProblem::Changed)));
-
-        let same_size = read_during(|path| {
-            fs::write(path, "new").unwrap();
-            let later = SystemTime::now() + Duration::from_secs(5);
-            let file = File::options().write(true).open(path).unwrap();
-            file.set_modified(later).unwrap();
+        assert_refused(|files| fs::write(&files.a, "longer".repeat(1000)).unwrap());
+        assert_refused(|files| {
+            fs::write(&files.a, session("c", "data")).unwrap();
+            let file = File::options().write(true).open(&files.a).unwrap();
+            file.set_modified(SystemTime::now() + Duration::from_secs(5))
+                .unwrap();
         });
-        assert!(matches!(same_size, Err(LoadProblem::Changed)));
+    }
 
-        let replaced = read_during(|path| {
-            let other = path.with_extension("new");
-            fs::write(&other, "old").unwrap();
-            fs::rename(other, path).unwrap();
+    #[test]
+    fn a_file_that_is_replaced_during_a_load_is_refused() {
+        assert_refused(|files| fs::rename(&files.b, &files.a).unwrap());
+        assert_refused(|files| fs::remove_file(&files.a).unwrap());
+        // The file that was read stays as it is from here on.
+        assert_refused(|files| {
+            files.move_a_away();
+            fs::rename(files.root.join("b"), files.root.join("a")).unwrap();
         });
-        assert!(matches!(replaced, Err(LoadProblem::Changed)));
+        assert_refused(|files| symlink(files.move_a_away(), files.root.join("a")).unwrap());
+        assert_refused(|files| {
+            files.move_a_away();
+            symlink("b", files.root.join("a")).unwrap();
+            symlink(&files.root, files.root.join("b/data")).unwrap();
+        });
+    }
 
-        let removed = read_during(|path| fs::remove_file(path).unwrap());
-        assert!(matches!(removed, Err(LoadProblem::Read(_))));
+    #[test]
+    fn a_given_path_that_leads_elsewhere_after_a_load_is_refused() {
+        assert_refused(|files| fs::rename(&files.b, &files.current).unwrap());
+        assert_refused(|files| {
+            fs::remove_file(&files.current).unwrap();
+            symlink("b/session.toml", &files.current).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_mistake_in_a_file_that_changes_is_not_reported() {
+        for mistake in [
+            session("a", "~/data"),
+            session("a", "session.toml/../data"),
+            "x".repeat(MAX_DOCUMENT_BYTES + 1),
+        ] {
+            let files = Files::new();
+            fs::write(&files.a, mistake).unwrap();
+            let kept = load_during(&files, |_| ());
+            assert!(matches!(kept, Err(LoadProblem::Config(_))), "{kept:?}");
+            let corrected = load_during(&files, |files| {
+                fs::write(&files.a, session("a", "data, corrected")).unwrap();
+            });
+            assert!(
+                matches!(corrected, Err(LoadProblem::Changed)),
+                "{corrected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resolved_path_that_became_a_link_is_not_opened() {
+        let files = Files::new();
+        let link = files.root.join("a/link");
+        for target in [&files.b, &files.root] {
+            symlink(target, &link).unwrap();
+            assert!(matches!(open_regular(&link), Err(LoadProblem::Changed)));
+            fs::remove_file(&link).unwrap();
+        }
     }
 }
