@@ -1,0 +1,28 @@
+---
+name: cam-recorder-pr-review
+description: Independently review a cam-recorder pull request, local commit range or follow-up fixes for parity, integrity and operational risk. Also use to evaluate existing review comments without editing the author’s checkout.
+---
+
+# Review a fixed candidate
+
+Read the task and acceptance cases before the implementation summary. For a remote PR use `gh pr view NUMBER --repo fhaefele/cam-recorder --json baseRefOid,headRefOid,body,files,reviews,comments,statusCheckRollup`. For local work, obtain base and head from the coordinator. Record both IDs, inspect the merge-base diff and follow callers beyond changed lines. Check newer base changes for incompatible assumptions.
+
+Keep the author's checkout untouched. Use Git object reads or an isolated worktree at the candidate for focused tests. Review does not authorize hardware access, privileged execution, public feedback or an approval vote.
+
+## Choose the assigned perspective
+
+**Behaviour and compatibility.** Derive expected output from the issue, decisions and independent examples. Exercise success, invalid input and interruption. Trace configuration through readback into the session evidence. Compare status codes, events, HDF5 fields and viewer behaviour where affected. Check old files and SDK-free use. Explain each permitted difference.
+
+**Integrity and failure handling.** Trace who owns each resource when work fails halfway. Examine callback lifetimes, locks, pressure limits, queue saturation, group loss, rearming, cancellation and output cleanup. Check that temporary files cannot be substituted or existing files overwritten. Challenge shared assumptions in tests and implementation. An encoder and a checker using the same frame mapping can agree on the wrong image. Try swapped sample bytes, reversed frames or a skipped chunk and check the result with an independent reader.
+
+Use both perspectives in an unassigned review. Focus on the actual risk in the diff. Confirm that assertions exercise the production path. Separate simulated, replay and physical evidence. Check candidate identity, workload and missing results before accepting a speed or hardware claim.
+
+## Resolve findings
+
+Lead with findings ordered by consequence. For each give location, triggering input or event sequence, expected and actual result, evidence and the smallest useful regression test. Label pre-existing defects separately. State precisely what is uncertain when evidence is missing. Avoid speculative cleanup requests.
+
+For follow-ups, compare the previous reviewed head to the new head. Revisit affected findings and any invalidated assumptions. Recheck the full relevant path for changes to ownership, recovery, timing or publication. Evaluate existing comments independently and explain any disagreement. Leave replies and thread resolution to the authorized coordinator.
+
+Return **ready**, **changes required** or **insufficient evidence** for the assigned scope. Name the reviewed commit, checks actually performed, remaining gaps and whether the head moved. A clean software review cannot certify a hardware trial.
+
+[Workflow provenance](../NOTICE)
