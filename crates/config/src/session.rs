@@ -4,7 +4,7 @@ use std::{
     fmt,
     num::NonZeroU64,
     ops::Deref,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::SystemTime,
 };
 
@@ -54,6 +54,9 @@ impl DeclaredSession {
 
     /// Completes the session with the absolute path of its recording directory,
     /// which becomes part of the canonical JSON and its hash.
+    ///
+    /// One directory must not give several hashes, so a path with `.`, `..` or
+    /// a superfluous slash is refused. Links are for the caller to resolve.
     pub fn with_directory(self, directory: &Path) -> Result<RequestedSession, ConfigError> {
         Session::new(self.settings, directory).map(RequestedSession)
     }
@@ -219,6 +222,15 @@ impl Session {
         let refuse = |problem| ConfigError::new("recording.directory", problem);
         if !directory.is_absolute() {
             return Err(refuse("must resolve to an absolute path"));
+        }
+        let climbs = directory
+            .components()
+            .any(|part| part == Component::ParentDir);
+        let normal: PathBuf = directory.components().collect();
+        if climbs || normal.as_os_str() != directory.as_os_str() {
+            return Err(refuse(
+                "must resolve to a path without ., .. or extra slashes",
+            ));
         }
         let text = directory
             .to_str()

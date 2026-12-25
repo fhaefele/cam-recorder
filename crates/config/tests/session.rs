@@ -576,7 +576,9 @@ prop_compose! {
         rate in 1.0..10_000.0_f64,
         cameras in prop::collection::vec(camera(), 2..=4),
         serial in any::<String>().prop_filter("not empty", |text| !text.is_empty()),
-        directory in "/[^\u{0}]{0,12}",
+        directory in "(/[^/\u{0}]{1,4}){1,3}".prop_filter("normal form", |path| {
+            !path.split('/').any(|part| matches!(part, "." | ".."))
+        }),
         gain in positive(),
     ) -> String {
         let mut text = format!(
@@ -641,8 +643,18 @@ proptest! {
 }
 
 #[test]
-fn a_session_needs_an_absolute_recording_directory() {
-    for directory in ["recordings", "../x", "/a\0b"] {
+fn a_recording_directory_is_absolute_and_has_one_spelling() {
+    for directory in [
+        "recordings",
+        "../x",
+        "/a\0b",
+        "/a/",
+        "/a/.",
+        "/a/./b",
+        "/a/b/..",
+        "/a//b",
+        "//a",
+    ] {
         let error = parse(TWO_CAMERAS)
             .unwrap()
             .with_directory(Path::new(directory))
