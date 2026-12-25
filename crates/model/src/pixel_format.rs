@@ -1,6 +1,7 @@
 use std::{fmt, str::FromStr};
 
-/// The one pixel format shared by every camera in a synchronized group.
+/// How one camera stores its samples. New sessions use one format for the whole
+/// camera group, but older recordings may mix them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PixelFormat {
     Mono8,
