@@ -13,7 +13,7 @@ Keep the author's checkout untouched. Use Git object reads or an isolated worktr
 
 In Claude Code, run the built-in `code-review` skill first, at `high` unless the brief names another level. Use the exact base-to-head commit range in the target checkout. Use a bare PR number only when the checkout’s default repository matches the PR’s base repository. Do not pass `--fix` or `--comment`, and never use `max` or `ultra`. Confirm that it covered the whole range and check its findings yourself before you report them. In other tools, skip this step and review the diff directly.
 
-Then use the perspectives below for what a general review cannot know about this recorder. Start no agents beyond those `code-review` starts itself. Rely on the test results the author states. Run targeted checks to settle a finding, not whole suites.
+Then use the perspectives below for what a general review cannot know about this recorder. Start no agents beyond those `code-review` starts itself. Use the test results given in the brief or the PR. Run targeted checks to settle a finding, not whole suites.
 
 ## Choose the assigned perspective
 
@@ -33,7 +33,7 @@ Label each finding and lead with the most serious.
 
 The coordinator decides what is fixed, deferred or rejected. For each finding give location, triggering input or event sequence, expected and actual result, evidence and the smallest useful regression test. State precisely what is uncertain when evidence is missing. Avoid speculative cleanup requests.
 
-For follow-ups, compare the previous reviewed head to the new head. Revisit affected findings and any invalidated assumptions. Recheck the full relevant path for changes to ownership, recovery, timing or publication. Evaluate existing comments independently and explain any disagreement. Leave replies and thread resolution to the authorized coordinator.
+For follow-ups, cover the range the brief names. If it names none, compare the previous reviewed head to the new head, revisit affected findings and invalidated assumptions, and recheck the full path for changes to ownership, recovery, timing or publication. Evaluate existing comments independently and explain any disagreement. Leave replies and thread resolution to the authorized coordinator.
 
 Return **ready**, **changes required** or **insufficient evidence** for the assigned scope. Name the reviewed commit, checks actually performed, remaining gaps and whether the head moved. A clean software review cannot certify a hardware trial.
 

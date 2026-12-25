@@ -14,7 +14,7 @@ Start with the reported operator outcome. Keep investigation read-only unless th
 
 ## Return a schedulable decision
 
-Give the issue or request, baseline, confirmed gap, affected components, exclusions, dependencies and next action. For each acceptance example specify the input, expected visible result, evidence source and whether it needs a rig. Distinguish a duplicate, a resolved report, an implementation task and a question that needs a maintainer decision.
+Give the issue or request, baseline, confirmed gap, affected components, exclusions, dependencies and next action. For each acceptance example specify the input, expected visible result, evidence source and whether it needs a rig. Distinguish a duplicate, a resolved report, an implementation task and a question for the coordinator to decide.
 
 When issue creation is authorized, write original public examples with synthetic values. Link the parent and dependencies, check for duplicates immediately before creating, and verify the resulting issue. Keep private reference paths, recordings and discussions out of the public record.
 
