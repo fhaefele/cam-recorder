@@ -53,7 +53,7 @@ pub fn load(path: &Path) -> Result<LoadedSession, LoadError> {
     let session = DeclaredSession::parse(&source)
         .and_then(|declared| {
             let base = resolved.parent().unwrap_or(Path::new("/"));
-            let directory = real_path(&base.join(declared.directory()))
+            let directory = real_path(base, declared.directory())
                 .map_err(|error| ConfigError::new("recording.directory", error))?;
             declared.with_directory(&directory)
         })
@@ -185,13 +185,17 @@ fn version(file: &Metadata) -> [i128; 5] {
     ]
 }
 
-/// Follows all symbolic links of an absolute path whose end need not exist.
+/// Follows all symbolic links of `path`, whose end need not exist. A relative
+/// path starts at `base`, which must be absolute and free of links.
+///
+/// `base` is taken as it is. Looking at it again could follow a link that has
+/// replaced a directory since, and leave the place the session file came from.
 ///
 /// Going up with `..` from something that exists but is not a directory is an
 /// error, because the system would refuse that path as well.
-fn real_path(path: &Path) -> io::Result<PathBuf> {
+fn real_path(base: &Path, path: &Path) -> io::Result<PathBuf> {
     let mut pending = steps(path);
-    let mut resolved = PathBuf::from("/");
+    let mut resolved = base.to_owned();
     let mut links = 0;
     while let Some(step) = pending.pop() {
         match step {
@@ -207,13 +211,13 @@ fn real_path(path: &Path) -> io::Result<PathBuf> {
             }
             Step::Down(name) => {
                 resolved.push(name);
-                // What cannot be inspected is reported when it is opened.
-                if fs::symlink_metadata(&resolved).is_ok_and(|found| found.is_symlink()) {
+                // This fails for everything but a link. What cannot be inspected
+                // is reported when it is opened.
+                if let Ok(target) = fs::read_link(&resolved) {
                     links += 1;
                     if links > MAX_SYMLINKS {
                         return Err(io::Error::other("too many levels of symbolic links"));
                     }
-                    let target = fs::read_link(&resolved)?;
                     resolved.pop();
                     pending.extend(steps(&target));
                 }
@@ -342,5 +346,18 @@ mod tests {
             files.move_a_away();
             symlink(files.root.join("b"), files.root.join("a")).unwrap();
         }));
+    }
+
+    #[test]
+    fn a_recording_directory_stays_at_a_base_that_becomes_a_link() {
+        let files = Files::new();
+        let base = files.root.join("a");
+        files.move_a_away();
+        symlink(files.root.join("b"), &base).unwrap();
+        let real = |written: &Path| real_path(&base, written).unwrap();
+        assert_eq!(real(Path::new("data/new")), base.join("data/new"));
+        assert_eq!(real(Path::new("../data")), files.root.join("data"));
+        // A link in the written path itself is followed.
+        assert_eq!(real(&base.join("data")), files.root.join("b/data"));
     }
 }
