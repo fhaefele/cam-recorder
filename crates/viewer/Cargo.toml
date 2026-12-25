@@ -1,0 +1,15 @@
+[package]
+name = "cam-recorder-viewer"
+description = "Inspect and play camera recordings without cameras or vendor software"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true
