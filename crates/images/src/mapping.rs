@@ -146,6 +146,29 @@ impl Mapping {
         Ok(unsafe { mm::mlock(self.start.as_ptr().cast(), self.bytes) }?)
     }
 
+    /// How many bytes are in memory now and not swapped out.
+    ///
+    /// The kernel answers for the shared memory itself, not only for this
+    /// process, but only to its owner. That is the process that created it.
+    pub fn resident_bytes(&self) -> io::Result<usize> {
+        const PAGES_AT_ONCE: usize = 1 << 16;
+        let mut states = vec![0; PAGES_AT_ONCE.min(self.bytes.div_ceil(PAGE_BYTES))];
+        let mut resident_pages = 0;
+        for from in (0..self.bytes).step_by(PAGES_AT_ONCE * PAGE_BYTES) {
+            let part = from..self.bytes.min(from + PAGES_AT_ONCE * PAGE_BYTES);
+            let states = &mut states[..part.len().div_ceil(PAGE_BYTES)];
+            // SAFETY: The range is inside the mapping, and `states` has one byte
+            // for each of its pages.
+            let result =
+                unsafe { libc::mincore(self.address(&part), part.len(), states.as_mut_ptr()) };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            resident_pages += states.iter().filter(|&state| state & 1 != 0).count();
+        }
+        Ok(resident_pages * PAGE_BYTES)
+    }
+
     /// Allows or forbids this process to store words in the given bytes, which
     /// must be whole pages.
     pub fn set_writable(&self, part: Range<usize>, writable: bool) -> io::Result<()> {
@@ -207,6 +230,23 @@ mod tests {
             fs::fcntl_add_seals(&memory, SealFlags::FUTURE_WRITE),
             Err(Errno::PERM)
         );
+    }
+
+    #[test]
+    fn pages_that_are_not_in_memory_are_not_counted() {
+        // More pages than one question to the system covers.
+        let bytes = ((1 << 16) + 7) * PAGE_BYTES;
+        let memory = create_memory(bytes).unwrap();
+        let mapping = Mapping::new(&memory, bytes).unwrap();
+        assert_eq!(mapping.resident_bytes().unwrap(), bytes);
+
+        // Removed pages stand for swapped ones, which no test can enforce.
+        for (from, pages) in [(3, 5), ((1 << 16) - 1, 2)] {
+            let hole = fs::FallocateFlags::PUNCH_HOLE | fs::FallocateFlags::KEEP_SIZE;
+            let (from, length) = (from * PAGE_BYTES, pages * PAGE_BYTES);
+            fs::fallocate(&memory, hole, from as u64, length as u64).unwrap();
+        }
+        assert_eq!(mapping.resident_bytes().unwrap(), bytes - 7 * PAGE_BYTES);
     }
 
     #[test]

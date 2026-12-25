@@ -122,9 +122,18 @@ impl ImagePool {
         &self.slots.layout
     }
 
-    /// The memory this pool occupies.
+    /// The size of all slots.
     pub fn bytes(&self) -> u64 {
         u64::from(self.slots.count) * self.slots.layout.slot_bytes() as u64
+    }
+
+    /// The part of the pool that is in memory now.
+    ///
+    /// It is less than [`Self::bytes`] only if the system has swapped pages out,
+    /// which it cannot do to a [locked](PageResidence::Locked) pool. Freeing the
+    /// pool makes this much memory available.
+    pub fn resident_bytes(&self) -> io::Result<u64> {
+        Ok(self.slots.mapping.resident_bytes()? as u64)
     }
 
     pub fn page_residence(&self) -> PageResidence {

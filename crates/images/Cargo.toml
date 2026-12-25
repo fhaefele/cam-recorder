@@ -10,10 +10,10 @@ publish.workspace = true
 
 [dependencies]
 cam-recorder-model.workspace = true
+libc.workspace = true
 rustix = { workspace = true, features = ["mm", "net", "param"] }
 
 [dev-dependencies]
-libc.workspace = true
 proptest.workspace = true
 rustix = { workspace = true, features = ["process"] }
 

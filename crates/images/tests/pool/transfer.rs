@@ -442,6 +442,7 @@ fn memory_that_is_not_available_is_never_requested() {
     // Two slots fit exactly.
     let pool = ImagePool::allocate(layout, 2.try_into().unwrap(), 2 * slot_bytes).unwrap();
     assert_eq!(pool.bytes(), 2 * slot_bytes);
+    assert_eq!(pool.resident_bytes().unwrap(), pool.bytes());
     assert_eq!(
         pool.usage(),
         Usage {
