@@ -98,9 +98,9 @@ impl fmt::Display for LoadError {
 impl Error for LoadError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match &self.problem {
-            LoadProblem::Read(error) => Some(error),
+            LoadProblem::Read(error) => error.source(),
             LoadProblem::Changed => None,
-            LoadProblem::Config(error) => Some(error),
+            LoadProblem::Config(error) => error.source(),
         }
     }
 }

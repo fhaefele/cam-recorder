@@ -510,6 +510,9 @@ fn an_unusable_readback_gives_no_applied_session() {
         panic!("a gain that is not a number was accepted");
     };
     assert_eq!(error.field(), "camera2.gain_db");
+    // Its message is part of that of the outer error.
+    let outer = ReadbackError::Setting(error);
+    assert!(std::error::Error::source(&outer).is_none());
 
     // The name of the recordings needs one width.
     let mut narrower = readback();

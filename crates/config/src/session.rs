@@ -198,7 +198,8 @@ impl fmt::Display for ReadbackError {
 impl Error for ReadbackError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Setting(error) => Some(error),
+            // The message already contains the one of the error itself.
+            Self::Setting(error) => error.source(),
             Self::OtherCameras { .. } | Self::MixedPixelFormats(_) => None,
         }
     }
