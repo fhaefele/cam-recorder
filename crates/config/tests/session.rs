@@ -197,6 +197,23 @@ fn unknown_keys_are_all_listed() {
 }
 
 #[test]
+fn messages_stay_short_for_absurd_files() {
+    let many: String = (0..200_000).map(|n| format!("k{n} = 1\n")).collect();
+    let error = parse(&format!("{many}{TWO_CAMERAS}")).unwrap_err();
+    assert_eq!(error.field(), "k0");
+    assert!(error.to_string().contains("and 199990 more"), "{error}");
+    assert!(error.to_string().len() < 200);
+
+    // Characters of one to four bytes
+    for unit in ["k", "é", "…", "😀", "\\u0001"] {
+        let error = refused(&[(&format!("camera2.\"{}\"", unit.repeat(100_000)), "1")]);
+        assert!(error.field().starts_with("camera2."));
+        assert!(error.field().contains('…'));
+        assert!(error.to_string().len() < 600);
+    }
+}
+
+#[test]
 fn a_home_directory_is_not_guessed() {
     for directory in [r#""~/recordings""#, r#""~""#, r#""~other/x""#] {
         let error = refused(&[("recording.directory", directory)]);
