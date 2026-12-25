@@ -38,7 +38,9 @@ pub struct Startup {
     pub camera_count: u64,
     #[serde(flatten)]
     pub capacity: Capacity,
-    pub frame_rate_hz: f64,
+    /// Unknown if a log has `null`, which stands for a number that is not finite.
+    #[serde(deserialize_with = "nullable")]
+    pub frame_rate_hz: Option<f64>,
     pub pre_trigger_frames: u64,
     pub post_trigger_frames: u64,
     #[serde(deserialize_with = "nullable")]

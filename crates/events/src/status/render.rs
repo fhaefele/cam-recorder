@@ -235,9 +235,11 @@ impl EventRenderer {
         };
         let mut lines = vec![
             format!(
-                "  Capture: {} cameras at {:?} Hz  /  {} pre + {} post frames",
+                "  Capture: {} cameras at {}  /  {} pre + {} post frames",
                 startup.camera_count,
-                startup.frame_rate_hz,
+                startup
+                    .frame_rate_hz
+                    .map_or("an unknown rate".into(), |rate| format!("{rate:?} Hz")),
                 startup.pre_trigger_frames,
                 startup.post_trigger_frames
             ),

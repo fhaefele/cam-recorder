@@ -48,9 +48,13 @@ pub struct IntegrityCounters {
 
 /// The regularity of the frames of one camera. This is a diagnostic. No value
 /// makes a segment invalid.
+///
+/// JSON has no number for a result that is not finite. It is written as `null`
+/// and reads back as unknown.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrameTiming {
-    pub configured_rate_hz: f64,
+    #[serde(deserialize_with = "nullable")]
+    pub configured_rate_hz: Option<f64>,
     /// Over the last 64 frames, by the clock in `clock_source`.
     pub observed_rate_hz: Option<f64>,
     /// Over the last 64 frames, by the host clock.
@@ -63,10 +67,12 @@ pub struct FrameTiming {
     pub drift_ns: i64,
     /// Over the whole acquisition, despite the name.
     pub segment_rate_hz: Option<f64>,
-    pub interval_stddev_ns: f64,
+    #[serde(deserialize_with = "nullable")]
+    pub interval_stddev_ns: Option<f64>,
     /// Intervals longer than the capture timeout.
     pub stall_count: u64,
-    pub drift_ppm: f64,
+    #[serde(deserialize_with = "nullable")]
+    pub drift_ppm: Option<f64>,
     pub sustained_drift: bool,
 }
 

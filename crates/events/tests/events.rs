@@ -134,6 +134,34 @@ fn a_word_of_a_later_version_does_not_cost_the_event() {
 }
 
 #[test]
+fn a_number_that_is_not_finite_reads_back_as_unknown() {
+    let mut startup = event("startup");
+    let mut timing = event("camera-timing");
+    let (EventBody::Startup(facts), EventBody::CameraTiming(cameras)) =
+        (&mut startup.body, &mut timing.body)
+    else {
+        unreachable!()
+    };
+    facts.frame_rate_hz = Some(f64::INFINITY);
+    let camera = cameras.cameras.get_mut("SYN-LEFT").unwrap();
+    camera.configured_rate_hz = Some(f64::NAN);
+    camera.interval_stddev_ns = Some(f64::NAN);
+    camera.drift_ppm = Some(f64::NEG_INFINITY);
+    let read = events(&format!("{}\n{}\n", startup.to_json(), timing.to_json()));
+    let (EventBody::Startup(facts), EventBody::CameraTiming(cameras)) =
+        (&read[0].body, &read[1].body)
+    else {
+        panic!("{read:?}")
+    };
+    assert_eq!(facts.frame_rate_hz, None);
+    let camera = &cameras.cameras["SYN-LEFT"];
+    assert_eq!(camera.configured_rate_hz, None);
+    assert_eq!(camera.interval_stddev_ns, None);
+    assert_eq!(camera.drift_ppm, None);
+    assert_eq!(cameras.cameras["SYN-RIGHT"].drift_ppm, Some(1.25));
+}
+
+#[test]
 fn the_known_kinds_of_faults_are_typed() {
     let mut kinds = 0;
     for event in events(SESSION) {
