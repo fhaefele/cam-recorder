@@ -7,7 +7,7 @@ use cam_recorder_images::{
 };
 use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
 
-pub const PLENTY: u64 = 1 << 30;
+pub const PLENTY: u64 = 1 << 32;
 
 pub fn layout(cameras: &[(CameraName, u64, u64, PixelFormat)]) -> SlotLayout {
     let shapes: BTreeMap<_, _> = cameras

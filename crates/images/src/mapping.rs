@@ -47,8 +47,8 @@ pub fn has_fixed_size(memory: impl AsFd, bytes: usize) -> io::Result<bool> {
 
 /// Shared memory in the address space of this process.
 ///
-/// All pages are present from the start. They are read-only except where
-/// [`Mapping::set_writable`] allows writing.
+/// All pages are present and read-only from the start. Only
+/// [`Mapping::set_writable`] ever allows writing.
 #[derive(Debug)]
 pub struct Mapping {
     start: NonNull<AtomicU64>,
@@ -78,7 +78,7 @@ impl Mapping {
             mm::mmap(
                 ptr::null_mut(),
                 bytes,
-                ProtFlags::READ | ProtFlags::WRITE,
+                ProtFlags::READ,
                 MapFlags::SHARED,
                 memory,
                 0,
@@ -89,7 +89,6 @@ impl Mapping {
             bytes,
         };
         mapping.reserve_pages()?;
-        mapping.set_writable(0..bytes, false)?;
         Ok(mapping)
     }
 
@@ -115,9 +114,11 @@ impl Mapping {
     fn reserve_part(&self, part: Range<usize>) -> io::Result<()> {
         let start = self.address(&part);
         loop {
+            // Populating for writing would need a writable mapping, and stray
+            // writes could then reach images that the recorder keeps.
             // SAFETY: The range is inside the mapping. Populating it changes no
             // content.
-            let result = unsafe { mm::madvise(start, part.len(), Advice::LinuxPopulateWrite) };
+            let result = unsafe { mm::madvise(start, part.len(), Advice::LinuxPopulateRead) };
             match result {
                 Err(Errno::INTR | Errno::AGAIN) => {}
                 result => return Ok(result?),
