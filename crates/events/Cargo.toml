@@ -1,6 +1,6 @@
 [package]
 name = "cam-recorder-events"
-description = "Command outcomes, session events and the session log"
+description = "Command outcomes, session events, the session log and safe terminal output"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,10 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "net", "pipe"] }
 
 [dev-dependencies]
 proptest.workspace = true

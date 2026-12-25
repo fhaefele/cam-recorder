@@ -9,12 +9,19 @@ pub(crate) fn line(value: &impl Serialize) -> String {
     ascii(serde_json::to_string(value).expect(SERIALISABLE))
 }
 
+/// A JSON document for people and programs, in ASCII with a final newline.
+pub(crate) fn document(value: &impl Serialize) -> String {
+    let mut text = ascii(serde_json::to_string_pretty(value).expect(SERIALISABLE));
+    text.push('\n');
+    text
+}
+
 const SERIALISABLE: &str = "events and outcomes have text keys and no failing serialiser";
 
 /// Escapes every character outside printable ASCII. JSON has such characters
 /// only inside strings, where an escape means the same.
 fn ascii(json: String) -> String {
-    let plain = |c: char| matches!(c, ' '..='~');
+    let plain = |c: char| matches!(c, ' '..='~' | '\n');
     if json.chars().all(plain) {
         return json;
     }
