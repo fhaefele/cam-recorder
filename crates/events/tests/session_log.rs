@@ -393,6 +393,11 @@ fn a_log_of_another_version_is_refused_with_its_version() {
         refused(SESSION.replace("\"event_version\":2", "\"event_version\":1")),
         "unsupported event_version 1, this version reads 2"
     );
+    let hostile = SESSION.replace("\"event_version\":2", "\"event_version\":\"\u{9b}2J\"");
+    assert_eq!(
+        refused(hostile),
+        r#"unsupported event_version "\u{9b}2J", this version reads 2"#
+    );
     assert_eq!(
         refused(SESSION.replace("\"event_version\":2,", "")),
         "unsupported event without event_version, this version reads 2"

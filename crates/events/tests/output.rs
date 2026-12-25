@@ -94,6 +94,23 @@ fn a_failure_is_one_line_for_people_and_a_document_for_programs() {
     );
 }
 
+#[test]
+fn a_label_cannot_control_the_terminal() {
+    let deliver = |failure: &Failure| {
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        deliver_failure(failure, false, Style::PLAIN, &mut output, &mut errors);
+        String::from_utf8(errors).unwrap()
+    };
+    let label = "Cannot open /data/a\nb\u{9b}2J";
+    let mut failure = Failure::new(Outcome::ResourcesUnavailable, label, "gone");
+    assert_eq!(
+        deliver(&failure),
+        "Cannot open /data/a\\nb\\u{9b}2J: gone\n"
+    );
+    failure.reason = None;
+    assert_eq!(deliver(&failure), "Cannot open /data/a\\nb\\u{9b}2J\n");
+}
+
 /// Shows a session on regular files and returns stdout and stderr.
 fn show(
     status: impl FnOnce(StatusStream, StatusStream) -> RecordStatus,

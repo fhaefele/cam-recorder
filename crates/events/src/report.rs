@@ -52,13 +52,14 @@ pub fn deliver_failure(
 }
 
 pub(crate) fn failure_line(failure: &Failure, style: Style) -> String {
+    let label = one_line(&failure.label);
     match &failure.reason {
         Some(reason) => format!(
             "{} {}",
-            style.paint(Role::Error, &format!("{}:", failure.label)),
+            style.paint(Role::Error, &format!("{label}:")),
             one_line(reason)
         ),
-        None => style.paint(Role::Error, &failure.label),
+        None => style.paint(Role::Error, &label),
     }
 }
 

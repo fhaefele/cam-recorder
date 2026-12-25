@@ -1,5 +1,5 @@
 use super::MAX_LINE_BYTES;
-use crate::{Event, EventBody, HostNanos, RecordingSummary, json::Fields};
+use crate::{Event, EventBody, HostNanos, RecordingSummary, json::Fields, style::one_line};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -110,7 +110,8 @@ pub enum Decoded {
     Event(EventBody),
     /// This version knows no event of that name.
     Unknown,
-    /// The facts of a known event are missing or wrong.
+    /// The facts of a known event are missing or wrong. The reason is one
+    /// line without control characters.
     Invalid(String),
 }
 
@@ -141,7 +142,8 @@ impl fmt::Display for LineProblem {
             Self::Malformed(reason) => write!(f, "not a session event: {reason}"),
             Self::UnsupportedVersion(Some(found)) => write!(
                 f,
-                "unsupported event_version {found}, this version reads {}",
+                "unsupported event_version {}, this version reads {}",
+                one_line(&found.to_string()),
                 Event::VERSION
             ),
             Self::UnsupportedVersion(None) => write!(
@@ -320,7 +322,7 @@ impl Record {
                 Decoded::Invalid("the event is not complete (details_omitted)".into())
             }
             Some(Ok(body)) => Decoded::Event(body),
-            Some(Err(error)) => Decoded::Invalid(error.to_string()),
+            Some(Err(error)) => Decoded::Invalid(one_line(&error.to_string()).into()),
             None => Decoded::Unknown,
         };
         Ok(Self {

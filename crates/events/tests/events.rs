@@ -218,6 +218,10 @@ fn contradictions_are_not_taken_for_events() {
         line["summary"]["retried"] = json!(0);
     });
     invalid("lifecycle", &|line| line["details_omitted"] = json!(true));
+    let reason = invalid("shutdown-complete", &|line| {
+        line["summary"]["\u{9b}2J"] = json!(0);
+    });
+    assert!(reason.contains(r"\u{9b}2J"), "{reason}");
     // A key that can be null must still be there.
     let reason = invalid("shutdown-complete", &|line| {
         line.as_object_mut()
