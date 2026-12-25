@@ -37,6 +37,6 @@ An implementer returns the base and head, changed interfaces, test commands, out
 
 The coordinator checks the combined change against the actual target branch. Run affected integration tests after resolving overlaps. Request [independent review](../cam-recorder-pr-review/SKILL.md) on a fixed revision. Route substantiated findings back with a failure example. Recheck the changed paths and expand review when a fix affects shared assumptions.
 
-For authorized PR work, use [PR creation](../cam-recorder-pr-create/SKILL.md). Keep work in draft during iteration. Verify required checks on the latest head and distinguish runner outages from failures in the patch. Report any qualification still outstanding. Stop at the agreed delivery boundary. A ready PR does not grant merge authority.
+For authorized PR work, use [PR creation](../cam-recorder-pr-create/SKILL.md). Keep work in draft during iteration. Verify required checks on the latest head and distinguish runner outages from failures in the patch. Report any qualification still outstanding. Stop at the agreed delivery boundary. Merge only when the run's assignment grants it, and only under the conditions it sets.
 
 [Workflow provenance](../NOTICE)
