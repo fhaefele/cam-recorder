@@ -5,13 +5,13 @@ description: Independently review a cam-recorder pull request, local commit rang
 
 # Review a fixed candidate
 
-Read the task and acceptance cases before the implementation summary. For a remote PR use `gh pr view NUMBER --repo fhaefele/cam-recorder --json baseRefOid,headRefOid,body,files,reviews,comments,statusCheckRollup`. For local work, obtain base and head from the coordinator. Record both IDs, inspect the merge-base diff and follow callers beyond changed lines. Check newer base changes for incompatible assumptions.
+Read the task and acceptance cases before the implementation summary. For a remote PR, set `repo` to the assigned `OWNER/REPO` and verify it against the PR’s base repository. Use `gh pr view NUMBER --repo "$repo" --json url,baseRefOid,headRefOid,body,files,reviews,comments,statusCheckRollup`. For local work, obtain base and head from the coordinator. Record both IDs, inspect the merge-base diff and follow callers beyond changed lines. Check newer base changes for incompatible assumptions.
 
 Keep the author's checkout untouched. Use Git object reads or an isolated worktree at the candidate for focused tests. Review does not authorize hardware access, privileged execution, public feedback or an approval vote.
 
 ## Start with the general review
 
-In Claude Code, run the built-in `code-review` skill first, at `high` unless the brief names another level. Give it the PR number or the exact commit range. Do not pass `--fix` or `--comment`, and never use `max` or `ultra`. Confirm that it covered the whole range and check its findings yourself before you report them. In other tools, skip this step and review the diff directly.
+In Claude Code, run the built-in `code-review` skill first, at `high` unless the brief names another level. Use the exact base-to-head commit range in the target checkout. Use a bare PR number only when the checkout’s default repository matches the PR’s base repository. Do not pass `--fix` or `--comment`, and never use `max` or `ultra`. Confirm that it covered the whole range and check its findings yourself before you report them. In other tools, skip this step and review the diff directly.
 
 Then use the perspectives below for what a general review cannot know about this recorder. Start no agents beyond those `code-review` starts itself. Rely on the test results the author states. Run targeted checks to settle a finding, not whole suites.
 
