@@ -96,7 +96,13 @@ pub struct TransferOffsets {
 
 impl TransferOffsets {
     pub fn new(cameras: &[CameraTiming]) -> Self {
-        let ends: Vec<i64> = cameras.iter().map(|c| c.frame_end_ns()).collect();
+        Self::from_frame_ends_ns(cameras.iter().map(|c| c.frame_end_ns()).collect())
+    }
+
+    /// Builds the offsets from the time between pulse and end of the frame per
+    /// camera, for example from a session log. A constant that all cameras share
+    /// makes no difference.
+    pub fn from_frame_ends_ns(ends: Vec<i64>) -> Self {
         let first = ends.iter().min().copied().unwrap_or_default();
         Self {
             behind_first_ns: ends.into_iter().map(|end| end - first).collect(),
@@ -169,6 +175,15 @@ mod tests {
         assert_eq!(offsets.expected_ns(0, 1), 4_069_000);
         assert_eq!(offsets.residual_ns(first, second), 250);
         assert_eq!(offsets.residual_ns(second, first), -250);
+    }
+
+    #[test]
+    fn offsets_can_be_built_from_plain_numbers() {
+        let ends = vec![9_680_000, 5_611_000];
+        assert_eq!(
+            TransferOffsets::from_frame_ends_ns(ends),
+            TransferOffsets::new(&[camera(5000.0, 4680.0), camera(3000.0, 2611.0)])
+        );
     }
 
     #[test]
