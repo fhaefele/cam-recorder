@@ -58,6 +58,17 @@ fn a_written_session_reads_back_in_order() {
     );
 }
 
+fn wait_for_failure(log: &SessionLog) -> LogFailure {
+    let started = Instant::now();
+    loop {
+        if let Some(failure) = log.failure() {
+            return failure;
+        }
+        assert!(started.elapsed() < LONG);
+        std::thread::yield_now();
+    }
+}
+
 /// A disk that takes a number of lines and then half a line.
 struct FillingDisk {
     room: usize,
@@ -92,11 +103,7 @@ fn a_full_disk_ends_the_log_and_is_reported_with_the_lost_events() {
     for event in &session[..4] {
         log.append(event).unwrap();
     }
-    let started = Instant::now();
-    while log.failure().is_none() {
-        assert!(started.elapsed() < LONG);
-        std::thread::yield_now();
-    }
+    wait_for_failure(&log);
     assert!(matches!(
         log.append(session.last().unwrap()),
         Err(LogFailure::Write(error)) if error.kind() == io::ErrorKind::StorageFull
@@ -175,6 +182,33 @@ fn events_that_a_hanging_disk_holds_at_the_end_count_as_lost() {
     let report = log.close(Duration::from_millis(20));
     assert_eq!((report.written, report.lost), (0, 1));
     assert!(matches!(report.failure, Some(LogFailure::Unfinished)));
+}
+
+/// Its driver panics at the first line.
+struct PanickingDisk;
+
+impl LogStorage for PanickingDisk {
+    fn append(&mut self, _: &[u8]) -> io::Result<()> {
+        panic!("synthetic panic");
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_panic_of_the_writer_thread_ends_the_log_at_once() {
+    let log = SessionLog::start(PanickingDisk).unwrap();
+    log.append(&event("session-start")).unwrap();
+    let failure = wait_for_failure(&log);
+    assert!(failure.to_string().contains("panicked"), "{failure}");
+    assert!(log.append(&event("shutdown-complete")).is_err());
+    let started = Instant::now();
+    let report = log.close(LONG);
+    assert!(started.elapsed() < LONG / 2);
+    assert_eq!((report.written, report.lost), (0, 2));
+    assert!(matches!(report.failure, Some(LogFailure::Write(_))));
 }
 
 /// A disk that takes every line but fails or hangs when it has to keep them.

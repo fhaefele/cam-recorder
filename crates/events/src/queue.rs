@@ -3,6 +3,7 @@
 use std::{
     collections::VecDeque,
     io,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
     time::Duration,
@@ -160,11 +161,11 @@ fn write_lines(shared: &Shared, sink: &mut impl Sink) {
         }
         let Some(line) = state.waiting.pop_front() else {
             drop(state);
-            break sink.finish().map_err(Arc::new);
+            break contained(|| sink.finish()).map_err(Arc::new);
         };
         drop(state);
 
-        let written = sink.write_line(&line);
+        let written = contained(|| sink.write_line(&line));
         let mut state = shared.lock();
         match written {
             Ok(()) => {
@@ -181,4 +182,11 @@ fn write_lines(shared: &Shared, sink: &mut impl Sink) {
     };
     shared.lock().ended = Some(result);
     shared.changed.notify_all();
+}
+
+/// Turns a panic of the destination into an error, so that it ends the queue
+/// like one. The destination is not used again after an error.
+fn contained(work: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(io::Error::other("the writer thread panicked")))
 }
