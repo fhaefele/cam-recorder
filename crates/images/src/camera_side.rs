@@ -106,12 +106,17 @@ impl CameraPool {
     }
 
     /// Opens a slot for the next group, without waiting for one.
+    ///
+    /// Call this before taking a group out of the buffers of the camera SDK. If
+    /// there is no slot, leave the group there and try again after the next
+    /// [`Self::add_grant`]. A short delay of the recorder then loses nothing. It
+    /// is a fault only when the SDK reports lost images.
     pub fn begin(&self) -> Result<SlotWriter<'_>, BeginError> {
         let grant = self
             .grants()
             .waiting
             .pop_front()
-            .ok_or(BeginError::Exhausted { slots: self.slots })?;
+            .ok_or(BeginError::NoGrantedSlot)?;
         // From here on, dropping the writer returns the grant.
         let writer = SlotWriter {
             pool: self,
@@ -241,23 +246,19 @@ impl ImageWriter<'_> {
     }
 }
 
-/// No slot can be filled now.
+/// No slot could be opened.
 #[derive(Debug)]
 pub enum BeginError {
-    /// The recorder keeps or has not yet returned any slot.
-    Exhausted {
-        slots: u32,
-    },
+    /// The recorder uses all slots or is late with its next grant.
+    NoGrantedSlot,
+    /// The system did not give write access to the slot.
     Protection(io::Error),
 }
 
 impl fmt::Display for BeginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exhausted { slots } => write!(
-                f,
-                "retained image storage exhausted: all {slots} slots are in use"
-            ),
+            Self::NoGrantedSlot => f.write_str("no granted image slot is available"),
             Self::Protection(_) => f.write_str("cannot open an image slot for writing"),
         }
     }
@@ -266,7 +267,7 @@ impl fmt::Display for BeginError {
 impl Error for BeginError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Exhausted { .. } => None,
+            Self::NoGrantedSlot => None,
             Self::Protection(error) => Some(error),
         }
     }

@@ -1,7 +1,7 @@
 //! What a session needs, from the text of its file to the refusal.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::{self, IoSliceMut},
     mem::MaybeUninit,
     os::{fd::OwnedFd, unix::net::UnixStream},
@@ -13,7 +13,10 @@ use cam_recorder_budget::{
     System, replace_pool, slot_layout,
 };
 use cam_recorder_config::{DeclaredSession, Settings};
-use cam_recorder_images::{AllocateError, CameraPool, ImageLease, ImagePool};
+use cam_recorder_images::{
+    AllocateError, BeginError, CameraPool, FilledSlot, ImageLease, ImagePool,
+};
+use cam_recorder_model::CameraName;
 use rustix::{
     fs::{FallocateFlags, fallocate},
     net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg},
@@ -45,7 +48,8 @@ fn budget(settings: &Settings) -> Budget {
     Budget::new(settings, &buffers(settings, 10)).unwrap()
 }
 
-/// The numbers were calculated by the Python recorder for equal sessions.
+/// The numbers were calculated by the Python recorder for equal sessions. It has
+/// two working groups instead of four, because only one process handles images.
 #[test]
 fn estimates_agree_with_the_previous_recorder() {
     let small = session(
@@ -64,22 +68,31 @@ fn estimates_agree_with_the_previous_recorder() {
          recording_capacity = 3\nwriter_workers = 2\ngzip_compression_level = 0",
         "roi = [16, 8, 512, 384]\n[camera4]\nhardware_id = \"top\"",
     );
-    let numbers = |settings| {
+    let agrees = |settings, previous: [u128; 9]| {
         let budget = budget(settings);
-        [
-            budget.completed_segment_bytes,
-            budget.live_pre_trigger_bytes,
-            budget.capture_working_bytes,
-            budget.acquisition_buffer_bytes,
-            budget.writer_overhead_bytes,
-            budget.safety_margin_bytes,
-            budget.peak_memory_bytes,
-            budget.disk_artifact_bytes,
-            budget.disk_total_bytes,
-        ]
+        let [
+            segment,
+            live,
+            two_groups,
+            buffers,
+            writer,
+            margin,
+            peak,
+            artifact,
+            disk,
+        ] = previous;
+        assert_eq!(budget.completed_segment_bytes, segment);
+        assert_eq!(budget.live_pre_trigger_bytes, live);
+        assert_eq!(budget.capture_working_bytes, 2 * two_groups);
+        assert_eq!(budget.acquisition_buffer_bytes, buffers);
+        assert_eq!(budget.writer_overhead_bytes, writer);
+        assert_eq!(budget.safety_margin_bytes, margin);
+        assert_eq!(budget.peak_memory_bytes, peak + two_groups);
+        assert_eq!(budget.disk_artifact_bytes, artifact);
+        assert_eq!(budget.disk_total_bytes, disk);
     };
-    assert_eq!(
-        numbers(&small),
+    agrees(
+        &small,
         [
             36_864_000,
             18_432_000,
@@ -89,11 +102,11 @@ fn estimates_agree_with_the_previous_recorder() {
             536_870_912,
             1_203_519_488,
             36_864_000,
-            39_771_136
-        ]
+            39_771_136,
+        ],
     );
-    assert_eq!(
-        numbers(&full),
+    agrees(
+        &full,
         [
             2_406_481_920,
             1_203_240_960,
@@ -103,11 +116,11 @@ fn estimates_agree_with_the_previous_recorder() {
             536_870_912,
             4_924_112_896,
             2_406_481_920,
-            2_527_916_032
-        ]
+            2_527_916_032,
+        ],
     );
-    assert_eq!(
-        numbers(&uncompressed),
+    agrees(
+        &uncompressed,
         [
             1_114_767_360,
             371_589_120,
@@ -117,8 +130,8 @@ fn estimates_agree_with_the_previous_recorder() {
             536_870_912,
             5_503_188_992,
             1_156_055_040,
-            3_645_081_984
-        ]
+            3_645_081_984,
+        ],
     );
 }
 
@@ -132,7 +145,7 @@ fn the_shared_memory_of_the_camera_process_is_part_of_the_peak() {
     );
     let budget = budget(&settings);
     let slots = budget.pool_slots().unwrap();
-    assert_eq!(slots.get(), 2 * 7 + 3 + 2);
+    assert_eq!(slots.get(), 2 * 7 + 3 + 4);
 
     let pool = ImagePool::allocate(slot_layout(&settings).unwrap(), slots, 1 << 20).unwrap();
     assert_eq!(budget.shared_memory_bytes, u128::from(pool.bytes()));
@@ -185,6 +198,120 @@ fn retained_group(pool: &ImagePool) -> ImageLease {
     camera_side.add_grant(pool.grant().unwrap()).unwrap();
     let filled = camera_side.begin().unwrap().finish().unwrap();
     pool.accept(filled).unwrap()
+}
+
+/// The camera process and the recorder of a session whose recording is still
+/// being written, so that its segment and the history fill the pool.
+struct BusySession {
+    pool: ImagePool,
+    camera_side: CameraPool,
+    segment: Vec<ImageLease>,
+    history: VecDeque<ImageLease>,
+    /// Filled slots that the recorder has not accepted yet.
+    messages: VecDeque<FilledSlot>,
+    next_group: u8,
+}
+
+impl BusySession {
+    fn start() -> Self {
+        let pool = allocate(&two_cameras(64));
+        let (recorder, camera) = UnixStream::pair().unwrap();
+        pool.send_to(&recorder).unwrap();
+        let mut session = Self {
+            camera_side: CameraPool::receive_from(&camera).unwrap(),
+            pool,
+            segment: Vec::new(),
+            history: VecDeque::new(),
+            messages: VecDeque::new(),
+            next_group: 0,
+        };
+        session.send_grants();
+        for _ in 0..8 {
+            session.capture().unwrap();
+            let message = session.messages.pop_front().unwrap();
+            session.segment.push(session.pool.accept(message).unwrap());
+        }
+        for _ in 0..3 {
+            session.capture().unwrap();
+            let message = session.messages.pop_front().unwrap();
+            let lease = session.pool.accept(message).unwrap();
+            session.history.push_back(lease);
+        }
+        session
+    }
+
+    fn send_grants(&self) {
+        while let Some(grant) = self.pool.grant() {
+            self.camera_side.add_grant(grant).unwrap();
+        }
+    }
+
+    /// Takes the next group from the SDK, but only if there is a slot for it.
+    fn capture(&mut self) -> Result<(), BeginError> {
+        let mut slot = self.camera_side.begin()?;
+        for image in slot.images() {
+            let samples = vec![self.next_group; image.shape().bytes()];
+            image.fill(&samples).unwrap();
+        }
+        self.messages.push_back(slot.finish().unwrap());
+        self.next_group += 1;
+        Ok(())
+    }
+
+    /// Adds the oldest message to the history and returns the evicted group.
+    fn accept(&mut self) -> ImageLease {
+        let message = self.messages.pop_front().unwrap();
+        self.history.push_back(self.pool.accept(message).unwrap());
+        self.history.pop_front().unwrap()
+    }
+}
+
+fn group_of(lease: &ImageLease) -> u8 {
+    let image = lease.image(CameraName::Camera2).unwrap();
+    let mut row = vec![0; image.shape().row_bytes()];
+    image.copy_rows(63..64, &mut row);
+    assert!(row.iter().all(|sample| *sample == row[0]));
+    row[0]
+}
+
+#[test]
+fn a_late_recorder_delays_a_group_but_loses_none() {
+    let mut session = BusySession::start();
+    for _ in 0..4 {
+        session.capture().unwrap();
+    }
+    // Group 15 stays in the buffers of the SDK.
+    let error = session.capture().unwrap_err();
+    assert!(matches!(error, BeginError::NoGrantedSlot));
+    assert_eq!(session.next_group, 15);
+
+    let mut evicted = vec![group_of(&session.accept())];
+    session.send_grants();
+    session.capture().unwrap();
+    while !session.messages.is_empty() {
+        evicted.push(group_of(&session.accept()));
+    }
+    evicted.extend(session.history.iter().map(group_of));
+    assert_eq!(evicted, Vec::from_iter(8..16));
+    let segment: Vec<u8> = session.segment.iter().map(group_of).collect();
+    assert_eq!(segment, Vec::from_iter(0..8));
+}
+
+#[test]
+fn a_preview_and_two_groups_on_their_way_do_not_delay_the_capture() {
+    let mut session = BusySession::start();
+    session.capture().unwrap();
+    session.capture().unwrap();
+    // The preview always holds the group that the history dropped last.
+    let mut preview = None;
+    for group in 13..100 {
+        assert_eq!(session.next_group, group);
+        session.capture().unwrap();
+        drop(preview.replace(session.accept()));
+        session.send_grants();
+    }
+    // Groups 98 and 99 are on their way, and the history holds the three before.
+    assert_eq!(preview.as_ref().map(group_of), Some(94));
 }
 
 #[test]
@@ -324,12 +451,12 @@ fn a_session_must_fit_to_the_last_byte() {
         let available = Available::measure(&machine, Path::new("/srv")).unwrap();
         budget.require(&available, takes)
     };
-    assert_eq!(require(1_203_519_488, 39_771_136), Ok(()));
+    assert_eq!(require(1_204_748_288, 39_771_136), Ok(()));
     assert_eq!(
-        require(1_203_519_487, 39_771_135).unwrap_err().to_string(),
+        require(1_204_748_287, 39_771_135).unwrap_err().to_string(),
         "Cannot record to /srv/takes: \
          record estimate exceeds available memory \
-         (1203519488 B required, 1203519487 B available), \
+         (1204748288 B required, 1204748287 B available), \
          record estimate exceeds free disk space \
          (39771136 B required, 39771135 B available)"
     );
@@ -374,7 +501,7 @@ fn a_capacity_near_the_integer_limit_is_refused_with_its_size() {
     };
     // (2^63 - 1) segments of 100000 groups, and one pre-trigger window.
     let group = 2 * 2448 * 2048_u128;
-    let shared = group * (((1_u128 << 63) - 1) * 100_000 + 50_002);
+    let shared = group * (((1_u128 << 63) - 1) * 100_000 + 50_004);
     assert_eq!(budget.shared_memory_bytes, shared);
     assert!(budget.peak_memory_bytes > shared);
     assert_eq!(budget.shortages(&everything).len(), 2);

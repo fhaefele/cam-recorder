@@ -15,7 +15,7 @@
 //! | retained | drop of the last [`ImageLease`] or [`CameraImage`] | nobody |
 //!
 //! The recorder never writes. No call waits for a slot: [`ImagePool::grant`]
-//! returns `None` and [`CameraPool::begin`] returns [`BeginError::Exhausted`].
+//! returns `None` and [`CameraPool::begin`] returns [`BeginError::NoGrantedSlot`].
 //!
 //! # What holds whatever the other process does
 //!

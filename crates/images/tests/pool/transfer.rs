@@ -83,7 +83,7 @@ fn a_slot_returns_only_after_the_last_lease() {
     assert_eq!(pool.grant(), None);
     assert!(matches!(
         camera_side.begin(),
-        Err(BeginError::Exhausted { slots: 1 })
+        Err(BeginError::NoGrantedSlot)
     ));
     assert_holds(&segment, 5);
 
@@ -380,7 +380,7 @@ fn a_stalled_writer_exhausts_the_pool_without_losing_an_image() {
     }
     assert_eq!(
         camera_side.begin().unwrap_err().to_string(),
-        "retained image storage exhausted: all 4 slots are in use"
+        "no granted image slot is available"
     );
 }
 

@@ -12,9 +12,10 @@ use cam_recorder_images::{ImageShape, SlotLayout, TooLarge};
 use crate::available::Available;
 
 const MIB: u128 = 1024 * 1024;
-/// Groups that are being received or handed over besides those that history and
-/// segments keep.
-const WORKING_GROUPS: u128 = 2;
+/// Groups besides those that history and segments keep: one that is being
+/// filled, two on their way between the processes, as a filled slot or as a
+/// grant, and one that the preview may hold.
+const WORKING_GROUPS: u128 = 4;
 /// Recordings store images in chunks of this many rows.
 const CHUNK_ROWS: u128 = 256;
 /// Private memory of the recorder and the camera process, and of each writer

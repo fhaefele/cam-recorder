@@ -35,7 +35,7 @@ const FILL: u64 = 3;
 const STOP_WHILE_FILLING: u64 = 4;
 
 const FILLED: u64 = 1;
-const EXHAUSTED: u64 = 2;
+const NO_SLOT: u64 = 2;
 const FILLING: u64 = 3;
 
 fn send(mut socket: &UnixStream, message: [u64; 5]) {
@@ -97,7 +97,7 @@ fn camera_process() {
                         ],
                     );
                 }
-                Err(BeginError::Exhausted { .. }) => send(&socket, [EXHAUSTED, 0, 0, 0, 0]),
+                Err(BeginError::NoGrantedSlot) => send(&socket, [NO_SLOT, 0, 0, 0, 0]),
                 Err(error) => panic!("{error}"),
             },
             STOP_WHILE_FILLING => {

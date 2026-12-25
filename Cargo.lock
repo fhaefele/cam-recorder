@@ -79,6 +79,7 @@ version = "1.0.0-dev"
 dependencies = [
  "cam-recorder-config",
  "cam-recorder-images",
+ "cam-recorder-model",
  "rustix",
 ]
 
