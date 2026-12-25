@@ -168,6 +168,9 @@ impl ImagePool {
 
     /// Takes back all slots that the camera process holds.
     ///
+    /// First [accept](Self::accept) every message that is still in the socket.
+    /// Those groups are complete, but after this call their messages are refused.
+    ///
     /// Call this only after the process has ended, which waiting for it proves.
     /// Until then it could still write to these slots after they were granted
     /// again. Children that it forked do not have the slots.

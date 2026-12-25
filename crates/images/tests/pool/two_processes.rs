@@ -221,30 +221,33 @@ fn images_cross_the_process_boundary_until_the_pool_is_exhausted() {
 }
 
 #[test]
-fn a_killed_camera_process_costs_only_the_slot_it_was_filling() {
-    let pool = pool(3);
+fn a_killed_camera_process_costs_only_groups_not_accepted_before_reclaiming() {
+    let pool = pool(4);
     let mut camera = CameraProcess::start(&pool);
     camera.grant_all(&pool);
     let kept = camera.capture(&pool, 7);
-    let unread = camera.fill(8).unwrap();
-    send(&camera.socket, [STOP_WHILE_FILLING, 9, 0, 0, 0]);
+    let sent = camera.fill(8).unwrap();
+    let forgotten = camera.fill(9).unwrap();
+    send(&camera.socket, [STOP_WHILE_FILLING, 10, 0, 0, 0]);
     assert_eq!(receive(&camera.socket).unwrap()[0], FILLING);
     camera.child.kill().unwrap();
     assert_eq!(camera.child.wait().unwrap().signal(), Some(9));
 
+    let last = pool.accept(sent).unwrap();
     pool.reclaim_granted();
     assert_eq!(pool.usage().free, 2);
     let next = CameraProcess::start(&pool);
     next.grant_all(&pool);
     assert_eq!(
-        pool.accept(unread.clone()).unwrap_err(),
-        InvalidMessage::NotGranted(unread.grant)
+        pool.accept(forgotten.clone()).unwrap_err(),
+        InvalidMessage::NotGranted(forgotten.grant)
     );
     let after = [20, 21].map(|group| (group, next.capture(&pool, group)));
     assert_eq!(next.fill(22), None);
     next.finish();
 
     assert_holds(&kept, 7);
+    assert_holds(&last, 8);
     for (group, lease) in &after {
         assert_holds(lease, *group);
     }
