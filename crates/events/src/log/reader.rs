@@ -25,9 +25,7 @@ pub struct LogReader<R> {
     bytes: u64,
     position: Position,
     version_seen: bool,
-    /// The summary, if the last line is the end of a session.
-    last_shutdown: Option<RecordingSummary>,
-    shutdown_seen: bool,
+    session: Session,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,6 +36,36 @@ enum Position {
     Truncated,
     /// Reading was given up before the end of the input.
     Abandoned,
+}
+
+/// What the lines so far say about the session.
+#[derive(Clone, Copy)]
+enum Session {
+    /// There was no line yet.
+    Empty,
+    Running,
+    /// The last line was `shutdown-complete`.
+    Stopped(RecordingSummary),
+    /// The lines are not those of one whole session.
+    Unclear(UnknownEnd),
+}
+
+impl Session {
+    fn after(self, line: Option<&EventBody>) -> Self {
+        match (self, line) {
+            (Self::Empty, Some(EventBody::SessionStart(_))) => Self::Running,
+            (Self::Empty, _) => Self::Unclear(UnknownEnd::NoStart),
+            (Self::Running, Some(EventBody::SessionStart(_))) => {
+                Self::Unclear(UnknownEnd::SeveralStarts)
+            }
+            (Self::Running, Some(EventBody::ShutdownComplete(shutdown))) => {
+                Self::Stopped(shutdown.summary)
+            }
+            (Self::Running, _) => Self::Running,
+            (Self::Stopped(_), _) => Self::Unclear(UnknownEnd::LinesAfterShutdown),
+            (Self::Unclear(_), _) => self,
+        }
+    }
 }
 
 /// Bounds the memory and the time for reading a log.
@@ -135,12 +163,18 @@ impl fmt::Display for LineProblem {
 /// How a session ended, as far as its log can prove.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionEnd {
+    /// The log has one session from `session-start` in the first line to
+    /// `shutdown-complete` in the last.
     Stopped(RecordingSummary),
     Unknown(UnknownEnd),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnknownEnd {
+    /// The first line is not a readable `session-start` event.
+    NoStart,
+    /// There is a second `session-start` before the session ended.
+    SeveralStarts,
     /// The log ends without a readable `shutdown-complete` event.
     NoShutdown,
     /// `shutdown-complete` is not the last line.
@@ -164,18 +198,17 @@ impl<R: BufRead> LogReader<R> {
             bytes: 0,
             position: Position::Reading,
             version_seen: false,
-            last_shutdown: None,
-            shutdown_seen: false,
+            session: Session::Empty,
         }
     }
 
     pub fn session_end(&self) -> SessionEnd {
-        SessionEnd::Unknown(match (self.position, self.last_shutdown) {
-            (Position::End, Some(summary)) => return SessionEnd::Stopped(summary),
-            (Position::End, None) if self.shutdown_seen => UnknownEnd::LinesAfterShutdown,
-            (Position::End, None) => UnknownEnd::NoShutdown,
-            (Position::Truncated, _) => UnknownEnd::Truncated,
+        SessionEnd::Unknown(match (self.position, self.session) {
             (Position::Reading | Position::Abandoned, _) => UnknownEnd::NotRead,
+            (Position::Truncated, _) => UnknownEnd::Truncated,
+            (Position::End, Session::Stopped(summary)) => return SessionEnd::Stopped(summary),
+            (Position::End, Session::Empty | Session::Running) => UnknownEnd::NoShutdown,
+            (Position::End, Session::Unclear(reason)) => reason,
         })
     }
 
@@ -309,14 +342,13 @@ impl<R: BufRead> Iterator for LogReader<R> {
             }
         };
         self.lines += 1;
-        self.last_shutdown = match &content {
+        self.session = self.session.after(match &content {
             Ok(Record {
-                body: Decoded::Event(EventBody::ShutdownComplete(shutdown)),
+                body: Decoded::Event(body),
                 ..
-            }) => Some(shutdown.summary),
+            }) => Some(body),
             _ => None,
-        };
-        self.shutdown_seen |= self.last_shutdown.is_some();
+        });
         Some(Entry {
             line: self.lines,
             content,

@@ -322,10 +322,9 @@ fn damaged_and_unknown_lines_do_not_hide_the_others() {
     let session = SESSION.lines().next().unwrap();
     let shutdown = SESSION.lines().last().unwrap();
     let unknown = r#"{"event":"lens-changed","event_version":2,"monotonic_ns":5,"acquisition_index":1,"configuration_revision":0,"lens":{"focal_length_mm":35}}"#;
-    let extended = session.replace(
-        "\"run_directory\"",
-        "\"operator\":\"syn\",\"run_directory\"",
-    );
+    let extended = event("preview-failure")
+        .to_json()
+        .replace("\"message\"", "\"operator\":\"syn\",\"message\"");
     let later = session.replace("\"event_version\":2", "\"event_version\":3");
     let log = [
         session.as_bytes(),
@@ -412,6 +411,24 @@ fn only_a_final_shutdown_event_proves_the_outcome() {
         LogReader::new(last.as_bytes()).session_end(),
         unknown(UnknownEnd::NotRead)
     );
+    // A summary counts for the whole log only if the log has one whole session.
+    let first = &SESSION[..SESSION.find('\n').unwrap() + 1];
+    let rest = &SESSION[first.len()..];
+    assert_eq!(end_of(rest), unknown(UnknownEnd::NoStart));
+    assert_eq!(
+        end_of([&first[1..], rest].concat()),
+        unknown(UnknownEnd::NoStart)
+    );
+    assert_eq!(
+        end_of([without_last, SESSION].concat()),
+        unknown(UnknownEnd::SeveralStarts)
+    );
+    for repeated in [last, SESSION] {
+        assert_eq!(
+            end_of([SESSION, repeated].concat()),
+            unknown(UnknownEnd::LinesAfterShutdown)
+        );
+    }
 }
 
 #[test]
@@ -452,7 +469,8 @@ fn long_lines_are_skipped_and_long_logs_are_cut() {
         assert_eq!(end, SessionEnd::Unknown(UnknownEnd::NotRead));
     }
 
-    let exact = first.repeat(4000 / first.len());
+    let other = event("tuning-locked").to_json() + "\n";
+    let exact = first.clone() + &other.repeat(10);
     let exact_limits = ReadLimits {
         total_bytes: exact.len() as u64,
         ..limits
