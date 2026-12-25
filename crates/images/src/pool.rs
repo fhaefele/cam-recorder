@@ -30,19 +30,23 @@ use crate::{
 /// memory is freed after the last of them.
 #[derive(Debug)]
 pub struct ImagePool {
-    shared: Arc<Shared>,
+    slots: Arc<Slots>,
+    ledger: Arc<SharedLedger>,
     pages: PageResidence,
 }
 
+/// The memory of one pool. It is freed with the last reference.
 #[derive(Debug)]
-struct Shared {
+struct Slots {
     generation: u64,
-    slots: u32,
+    count: u32,
     layout: SlotLayout,
     memory: OwnedFd,
     mapping: Mapping,
-    ledger: Mutex<Ledger>,
 }
+
+#[derive(Debug)]
+struct SharedLedger(Mutex<Ledger>);
 
 /// Whether the system may move images out of memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,33 +98,33 @@ impl ImagePool {
         };
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
-            shared: Arc::new(Shared {
+            slots: Arc::new(Slots {
                 generation,
-                slots,
+                count: slots,
                 layout,
                 memory,
                 mapping,
-                ledger: Mutex::new(Ledger::new(generation, slots)),
             }),
+            ledger: Arc::new(SharedLedger(Mutex::new(Ledger::new(generation, slots)))),
             pages,
         })
     }
 
     pub fn generation(&self) -> u64 {
-        self.shared.generation
+        self.slots.generation
     }
 
     pub fn slots(&self) -> u32 {
-        self.shared.slots
+        self.slots.count
     }
 
     pub fn layout(&self) -> &SlotLayout {
-        &self.shared.layout
+        &self.slots.layout
     }
 
     /// The memory this pool occupies.
     pub fn bytes(&self) -> u64 {
-        u64::from(self.shared.slots) * self.shared.layout.slot_bytes() as u64
+        u64::from(self.slots.count) * self.slots.layout.slot_bytes() as u64
     }
 
     pub fn page_residence(&self) -> PageResidence {
@@ -128,7 +132,7 @@ impl ImagePool {
     }
 
     pub(crate) fn memory(&self) -> &OwnedFd {
-        &self.shared.memory
+        &self.slots.memory
     }
 
     /// Lets the camera process fill one more slot, if one is free.
@@ -136,26 +140,29 @@ impl ImagePool {
     /// The caller has to send the grant. `None` means that leases and earlier
     /// grants hold all slots.
     pub fn grant(&self) -> Option<Grant> {
-        self.shared.ledger().grant()
+        self.ledger.lock().grant()
     }
 
     /// Takes over a slot that the camera process says it has filled.
     pub fn accept(&self, filled: FilledSlot) -> Result<ImageLease, InvalidMessage> {
         let FilledSlot { grant, cameras } = filled;
-        if grant.generation == self.shared.generation {
+        if grant.generation == self.slots.generation {
             for &camera in &cameras {
-                if self.shared.layout.placement(camera).is_none() {
+                if self.slots.layout.placement(camera).is_none() {
                     return Err(InvalidMessage::UnknownCamera { camera, grant });
                 }
             }
         }
-        self.shared.ledger().retain(grant)?;
+        self.ledger.lock().retain(grant)?;
         // Pairs with the fence before the camera process sends the message.
         fence(Ordering::Acquire);
         Ok(ImageLease(Arc::new(RetainedSlot {
-            shared: Arc::clone(&self.shared),
-            slot: grant.slot,
+            slots: Arc::clone(&self.slots),
             cameras,
+            entry: LedgerEntry {
+                ledger: Arc::clone(&self.ledger),
+                slot: grant.slot,
+            },
         })))
     }
 
@@ -165,29 +172,36 @@ impl ImagePool {
     /// Until then it could still write to these slots after they were granted
     /// again. Children that it forked do not have the slots.
     pub fn reclaim_granted(&self) {
-        self.shared.ledger().reclaim_granted();
+        self.ledger.lock().reclaim_granted();
     }
 
     pub fn usage(&self) -> Usage {
-        self.shared.ledger().usage()
+        self.ledger.lock().usage()
     }
 
     /// Frees the memory now, or returns the pool if leases still use it.
     ///
+    /// It succeeds once [`Self::usage`] shows no retained slot.
     /// The system has the memory back once the camera process has dropped its
     /// side too.
     pub fn free(self) -> Result<(), Self> {
-        let Self { shared, pages } = self;
-        Arc::try_unwrap(shared)
-            .map(drop)
-            .map_err(|shared| Self { shared, pages })
+        let Self {
+            slots,
+            ledger,
+            pages,
+        } = self;
+        Arc::try_unwrap(slots).map(drop).map_err(|slots| Self {
+            slots,
+            ledger,
+            pages,
+        })
     }
 }
 
-impl Shared {
-    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+impl SharedLedger {
+    fn lock(&self) -> MutexGuard<'_, Ledger> {
         // Every change of the ledger is complete before anything can panic.
-        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -200,14 +214,23 @@ pub struct ImageLease(Arc<RetainedSlot>);
 
 #[derive(Debug)]
 struct RetainedSlot {
-    shared: Arc<Shared>,
-    slot: u32,
+    slots: Arc<Slots>,
     cameras: BTreeSet<CameraName>,
+    /// Dropped last, so that a slot counts as retained for as long as the
+    /// memory is in use.
+    entry: LedgerEntry,
 }
 
-impl Drop for RetainedSlot {
+/// Returns the slot to the ledger when it is dropped.
+#[derive(Debug)]
+struct LedgerEntry {
+    ledger: Arc<SharedLedger>,
+    slot: u32,
+}
+
+impl Drop for LedgerEntry {
     fn drop(&mut self) {
-        self.shared.ledger().release(self.slot);
+        self.ledger.lock().release(self.slot);
     }
 }
 
@@ -215,19 +238,19 @@ impl ImageLease {
     /// The image of a camera, or `None` if the group has none.
     pub fn image(&self, camera: CameraName) -> Option<Image<'_>> {
         let RetainedSlot {
-            shared,
-            slot,
+            slots,
             cameras,
+            entry,
         } = &*self.0;
         if !cameras.contains(&camera) {
             return None;
         }
-        let placement = shared.layout.placement(camera)?;
+        let placement = slots.layout.placement(camera)?;
         Some(Image {
             shape: placement.shape,
-            words: shared
+            words: slots
                 .mapping
-                .words(shared.layout.image_range(*slot, placement)),
+                .words(slots.layout.image_range(entry.slot, placement)),
         })
     }
 

@@ -290,6 +290,30 @@ fn leases_outlive_a_changed_layout() {
 }
 
 #[test]
+fn a_pool_without_retained_slots_can_be_freed_at_once() {
+    // The moment between the end of a lease on another thread and the next step
+    // of this one is short, hence the many attempts.
+    let (sender, receiver) = mpsc::channel::<ImageLease>();
+    let writer = thread::spawn(move || receiver.into_iter().for_each(drop));
+    let failures = (0..5000)
+        .filter(|_| {
+            let pool = small_pool(1);
+            let camera_side = connect(&pool);
+            camera_side.add_grant(pool.grant().unwrap()).unwrap();
+            let lease = pool.accept(fill(&camera_side, 1, &[])).unwrap();
+            sender.send(lease).unwrap();
+            while pool.usage().retained != 0 {
+                std::hint::spin_loop();
+            }
+            pool.free().is_err()
+        })
+        .count();
+    drop(sender);
+    writer.join().unwrap();
+    assert_eq!(failures, 0);
+}
+
+#[test]
 fn a_stalled_writer_exhausts_the_pool_without_losing_an_image() {
     let pool = small_pool(4);
     let camera_side = connect(&pool);
