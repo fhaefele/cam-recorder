@@ -291,7 +291,10 @@ fn an_incomplete_group_keeps_the_frames_that_were_on_time() {
 
 #[test]
 fn a_segment_is_published_only_on_confirmed_groups_or_an_agreeing_audit() {
-    let agreed = AuditDecision::Agreed { pulses: 6 };
+    let agreed = AuditDecision::Agreed {
+        pulses: 6,
+        cameras: 2,
+    };
     let mismatch = AuditDecision::Mismatch {
         pulses: 7,
         cameras: vec![FrameMismatch {
