@@ -304,7 +304,7 @@ mod tests {
         let writable = || {
             [0, 1, 2].map(|slot| {
                 let words = pool.mapping.words(pool.layout.slot_range(slot));
-                Area::containing(words.as_ptr() as usize).writable
+                Area::containing(words.as_ptr() as usize).writable()
             })
         };
 

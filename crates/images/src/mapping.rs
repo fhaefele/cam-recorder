@@ -88,8 +88,19 @@ impl Mapping {
             start: NonNull::new(start.cast()).ok_or(io::ErrorKind::OutOfMemory)?,
             bytes,
         };
+        // A crash report with all images takes many seconds and gigabytes, and
+        // the recorder has to wait for it before it can start another camera
+        // process.
+        mapping.advise(Advice::LinuxDontDump)?;
         mapping.reserve_pages()?;
         Ok(mapping)
+    }
+
+    /// Says how the system should treat the whole mapping.
+    fn advise(&self, advice: Advice) -> io::Result<()> {
+        // SAFETY: The range is the mapping. The advice used here changes neither
+        // its content nor its access.
+        Ok(unsafe { mm::madvise(self.start.as_ptr().cast(), self.bytes, advice) }?)
     }
 
     fn reserve_pages(&self) -> io::Result<()> {
@@ -183,7 +194,7 @@ mod tests {
         let mapping = Mapping::new(&memory, bytes).unwrap();
         let start = mapping.start.as_ptr() as usize;
         let resident = Area::containing(start);
-        assert!(!resident.writable);
+        assert!(!resident.writable());
         assert_eq!(resident.resident_bytes, bytes);
 
         for size in [bytes / 3, 2 * bytes] {
@@ -196,6 +207,20 @@ mod tests {
     }
 
     #[test]
+    fn crash_reports_leave_out_all_images() {
+        let bytes = 4 * PAGE_BYTES;
+        let mapping = Mapping::new(create_memory(bytes).unwrap(), bytes).unwrap();
+        // Opening a slot splits the area into several ones.
+        mapping
+            .set_writable(PAGE_BYTES..2 * PAGE_BYTES, true)
+            .unwrap();
+        let start = mapping.start.as_ptr() as usize;
+        for page in 0..4 {
+            assert!(Area::containing(start + page * PAGE_BYTES).has("dd"));
+        }
+    }
+
+    #[test]
     fn only_the_opened_pages_can_be_written() {
         let bytes = 5 * PAGE_BYTES;
         let memory = create_memory(bytes).unwrap();
@@ -205,7 +230,7 @@ mod tests {
         let start = mapping.start.as_ptr() as usize;
 
         mapping.set_writable(second.clone(), true).unwrap();
-        let writable = |page| Area::containing(start + page * PAGE_BYTES).writable;
+        let writable = |page| Area::containing(start + page * PAGE_BYTES).writable();
         assert_eq!([0, 1, 2].map(writable), [false, true, false]);
         mapping.words(second.clone())[3].store(0x1122, Relaxed);
         mapping.set_writable(second.clone(), false).unwrap();
