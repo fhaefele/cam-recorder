@@ -1,0 +1,20 @@
+schema_version = 2
+
+[hardware]
+board_serial = "board-7"
+frame_rate_hz = 125
+pulse_width_us = 12
+
+[camera]
+roi = [16, 32, 800, 600]
+
+[camera1]
+hardware_id = "cam-left"
+
+[camera2]
+hardware_id = "cam-right"
+
+[recording]
+directory = "/srv/session/recordings"
+pre_trigger_frames = 40
+post_trigger_frames = 85
