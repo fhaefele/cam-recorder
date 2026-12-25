@@ -337,8 +337,16 @@ fn stem(
     })
 }
 
-/// Finds a template that cannot name any recording before the first one is due.
+/// Finds a template that some recording could not use before any is due.
+///
+/// Numbers from 1 to 10 stand for all others. The digits of a name matter only
+/// where one digit alone completes a refused name, as in `com7` or `take.h5`.
+/// Next to another digit it does not, so if 10 is accepted, every longer or
+/// padded number is too. The other tags always have several characters or the
+/// same value in the whole session.
 fn check_filename(settings: &Settings) -> Result<(), ConfigError> {
     let run = RunId::from_bytes([0; 16]);
-    stem(settings, SystemTime::UNIX_EPOCH, NonZeroU64::MIN, run).map(drop)
+    (1..=10)
+        .filter_map(NonZeroU64::new)
+        .try_for_each(|recording| stem(settings, SystemTime::UNIX_EPOCH, recording, run).map(drop))
 }

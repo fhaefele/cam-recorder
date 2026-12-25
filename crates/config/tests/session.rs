@@ -1,12 +1,17 @@
 //! What a session file means, as seen by the programs that use it.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use cam_recorder_config::{
     AppliedSession, CameraReadback, CameraSettings, ConfigError, DeclaredSession,
     MAX_DOCUMENT_BYTES, Readback, ReadbackError, RequestedSession,
 };
-use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
+use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion, RunId};
 use proptest::prelude::*;
 
 const TWO_CAMERAS: &str = include_str!("data/two-cameras.toml");
@@ -210,6 +215,29 @@ fn messages_stay_short_for_absurd_files() {
         assert!(error.field().starts_with("camera2."));
         assert!(error.field().contains('…'));
         assert!(error.to_string().len() < 600);
+    }
+}
+
+#[test]
+fn a_template_that_fails_for_a_later_recording_is_refused() {
+    for template in [
+        "take.h<recording>",
+        "take.H<recording:1>",
+        "a<recording>.h<recording>",
+    ] {
+        let error = refused(&[("recording.filename", &format!("\"{template}\""))]);
+        assert_eq!(error.field(), "recording.filename");
+        assert!(error.to_string().contains("5\""), "{error}");
+    }
+    for template in ["com<recording>", "LPT<recording>.x", "com<recording> .x"] {
+        refused(&[("recording.filename", &format!("\"{template}\""))]);
+    }
+    for template in [
+        "take.h<recording:02>",
+        "com<recording:2>",
+        "take.h<recording>x",
+    ] {
+        accepted(&[("recording.filename", &format!("\"{template}\""))]);
     }
 }
 
@@ -576,6 +604,25 @@ proptest! {
         prop_assert_eq!(again.canonical_json(), session.canonical_json());
         prop_assert_eq!(again.sha256(), session.sha256());
         prop_assert_eq!(again.effective_toml(), session.effective_toml());
+    }
+
+    /// What loads can name every recording of the session.
+    #[test]
+    fn accepted_templates_name_every_recording(
+        template in "(com|LPT|h|\\.h|\\.|5|[1-9]| |a|<recording>|<recording:[1-3]>|<run>|<unix>|<day>|<cameras>){1,5}",
+        recording in prop_oneof![1..200_u64, any::<u64>()],
+        seconds in 1_000_000_000..5_000_000_000_u64,
+        run in any::<[u8; 16]>(),
+    ) {
+        let edits = [("recording.filename", format!("\"{template}\""))];
+        let Ok(session) = parse(&edited(&edits.each_ref().map(|(k, v)| (*k, v.as_str())))) else {
+            return Ok(());
+        };
+        let session = session.with_directory(Path::new("/r")).unwrap();
+        let recording = NonZeroU64::new(recording).unwrap_or(NonZeroU64::MIN);
+        let at = UNIX_EPOCH + Duration::from_secs(seconds);
+        let stem = session.recording_stem(at, recording, RunId::from_bytes(run));
+        prop_assert!(stem.is_ok(), "{template} {recording}: {stem:?}");
     }
 
     #[test]
