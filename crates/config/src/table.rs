@@ -10,6 +10,9 @@ use crate::{
     quantity::{self, Unit},
 };
 
+const MAX_SHOWN_KEYS: usize = 10;
+const MAX_SHOWN_CHARACTERS: usize = 64;
+
 /// A table and its name, also if the document leaves the table out. The
 /// document itself has an empty name.
 #[derive(Clone, Copy)]
@@ -63,7 +66,12 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// The full path of `key`. A key too long to be any supported one is cut.
     fn path(&self, key: &str) -> String {
+        if key.chars().nth(MAX_SHOWN_CHARACTERS).is_some() {
+            let start: String = key.chars().take(MAX_SHOWN_CHARACTERS - 1).collect();
+            return self.path(&(start + "…"));
+        }
         let bare = !key.is_empty()
             && key
                 .bytes()
@@ -89,14 +97,21 @@ impl<'a> Table<'a> {
             .filter(|key| !supported.contains(key))
             .collect();
         unknown.sort_unstable();
-        let paths: Vec<String> = unknown.iter().map(|key| self.path(key)).collect();
+        let shown = unknown.len().min(MAX_SHOWN_KEYS);
+        let paths: Vec<String> = unknown[..shown].iter().map(|key| self.path(key)).collect();
         match paths.as_slice() {
             [] => Ok(()),
             [path] => Err(ConfigError::new(path, "is not a supported key")),
-            [first, ..] => Err(ConfigError::with_message(
-                first,
-                format!("{} are not supported keys", paths.join(", ")),
-            )),
+            [first, ..] => {
+                let more = match unknown.len() - shown {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                Err(ConfigError::with_message(
+                    first,
+                    format!("{}{more} are not supported keys", paths.join(", ")),
+                ))
+            }
         }
     }
 

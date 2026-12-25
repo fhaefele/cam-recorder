@@ -71,6 +71,10 @@ impl ConfigError {
     /// The full path of the key, as written in the session file. An inherited
     /// value is named after the `[camera]` table that holds it.
     ///
+    /// The timing limits are the exception. They apply to the settings that each
+    /// camera ends up with, also after readback, so an exposure is always named
+    /// after its camera, as in `camera2.exposure_time_us`.
+    ///
     /// Limits that no single key breaks have names of their own:
     /// `configuration`, `camera_count` and `recording.window`. Parts of a value
     /// extend the key, as in `camera2.roi.width`.

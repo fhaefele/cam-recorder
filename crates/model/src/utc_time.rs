@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn times_are_cut_to_microseconds_also_before_1970() {
-        let late = UtcTime::from(UNIX_EPOCH + Duration::new(1_709_251_199, 123_456_999));
+        let late = UtcTime::from(UNIX_EPOCH + Duration::new(1_709_251_199, 123_456_900));
         assert_eq!(
             late,
             UtcTime {
@@ -106,7 +106,8 @@ mod tests {
                 microsecond: 123_456,
             }
         );
-        let early = UtcTime::from(UNIX_EPOCH - Duration::from_nanos(1));
+        // Windows counts the time in steps of 100 ns.
+        let early = UtcTime::from(UNIX_EPOCH - Duration::from_nanos(100));
         assert_eq!(
             (early.year, early.month, early.day, early.microsecond),
             (1969, 12, 31, 999_999)

@@ -171,6 +171,9 @@ impl Settings {
     ///
     /// Reading a session does not enforce these limits, so that a report can
     /// show all of them. Whoever starts a camera calls [`Self::check_timing`].
+    ///
+    /// An exposure is named after its camera even if it is inherited from
+    /// `[camera]`, because the limit applies to what each camera ends up with.
     pub fn timing_limits(&self) -> Vec<TimingLimit> {
         let frame_period_us = 1_000_000.0 / self.hardware.frame_rate_hz;
         let limit = |field: String, actual_us| TimingLimit {

@@ -1,8 +1,10 @@
 use std::fmt;
 
-/// How far a viewer turns an image counter-clockwise to show it upright.
+/// How far the stored image is already turned counter-clockwise.
 ///
-/// This describes the mounting of the camera. Stored samples are never turned.
+/// This follows from the mounting of the camera. Stored samples are never
+/// turned. A viewer shows the image upright by turning it clockwise by the same
+/// angle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Orientation {
     #[default]
