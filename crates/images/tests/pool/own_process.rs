@@ -8,8 +8,9 @@ use std::{
     thread,
 };
 
-use cam_recorder_images::CameraPool;
+use cam_recorder_images::{AllocateError, CameraPool};
 use cam_recorder_model::{CameraName::Camera1, PixelFormat::Mono8};
+use rustix::process::{Resource, Rlimit, setrlimit};
 
 use crate::synthetic::{allocate, assert_holds, connect, fill, layout};
 
@@ -81,5 +82,23 @@ fn taking_over_a_pool_never_opens_a_retained_slot() {
         });
         assert_eq!(writable, 0, "looks that found a writable slot");
         assert_holds(&kept, 11);
+    });
+}
+
+#[test]
+fn a_system_without_free_threads_gives_an_error() {
+    in_own_process("a_system_without_free_threads_gives_an_error", || {
+        let none = Rlimit {
+            current: Some(1),
+            maximum: Some(1),
+        };
+        setrlimit(Resource::Nproc, none).unwrap();
+        if thread::Builder::new().spawn(|| ()).is_ok() {
+            // The limit does not apply to the administrator.
+            return;
+        }
+        let error = allocate(layout(&[(Camera1, 64, 64, Mono8)]), 3).unwrap_err();
+        assert!(matches!(error, AllocateError::System { .. }), "{error:?}");
+        assert_eq!(pool_access(), []);
     });
 }

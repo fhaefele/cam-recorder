@@ -110,13 +110,13 @@ impl Mapping {
         let pages = self.bytes.div_ceil(PAGE_BYTES);
         let share = pages.div_ceil(RESERVING_THREADS) * PAGE_BYTES;
         thread::scope(|scope| {
-            let threads: Vec<_> = (0..self.bytes)
+            let threads = (0..self.bytes)
                 .step_by(share)
                 .map(|from| {
                     let part = from..self.bytes.min(from + share);
-                    scope.spawn(move || self.reserve_part(part))
+                    thread::Builder::new().spawn_scoped(scope, move || self.reserve_part(part))
                 })
-                .collect();
+                .collect::<io::Result<Vec<_>>>()?;
             threads.into_iter().try_for_each(|thread| {
                 thread
                     .join()
