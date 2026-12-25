@@ -3,16 +3,16 @@
 use crate::json::{self, Fields};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::fmt::Write;
+use std::{fmt::Write, iter};
 
 const OMITTED: &str = "details_omitted";
 
 /// Leaves out details of a JSON line until it has at most `limit` bytes.
 ///
 /// The result says `"details_omitted":true`. A final event keeps its outcome
-/// and summary, and an event of a segment its identity and the beginning of the
-/// first cause. All of this fits if the limit is at least 511, the smallest
-/// atomic pipe write.
+/// and summary, and an event of a segment the end of its identity. This fits if
+/// the limit is at least 511, the smallest atomic pipe write. The beginning of
+/// the first cause follows as far as there is room.
 pub(super) fn shorten(line: &str, limit: usize) -> String {
     let fields: Fields = serde_json::from_str(line).expect("the line is an encoded event");
     let has_segment = matches!(fields.get("event_id"), Some(Value::String(id)) if !id.is_empty());
@@ -117,31 +117,50 @@ fn shorten_segment(fields: &Fields, limit: usize) -> String {
     // The end of the path has the file name. The digest of the whole identity
     // finds the event in the session log.
     let mut abbreviated = selected;
-    let tail = id.chars().count().saturating_sub(32);
-    abbreviated.insert(
-        "event_id".into(),
-        id.chars().skip(tail).collect::<String>().into(),
-    );
     abbreviated.insert("event_id_sha256".into(), sha256(id).into());
+    let identified: Vec<Fields> = iter::once(complete)
+        .chain([192, 96, 24].map(|bytes| {
+            let mut fields = abbreviated.clone();
+            fields.insert("event_id".into(), tail(id, bytes).into());
+            fields
+        }))
+        .collect();
 
-    for with_id in [complete, abbreviated] {
-        if cause.is_empty() {
-            if let Some(line) = encode(&with_id, limit) {
-                return line;
-            }
-            continue;
-        }
-        // A few characters of the cause are worth more than the whole path.
-        for length in [256, 128, 64, 32, 16, 8, 4] {
-            let mut with_cause = with_id.clone();
-            let part: String = cause.chars().take(length).collect();
-            with_cause.insert(cause_key.into(), part.into());
-            if let Some(line) = encode(&with_cause, limit) {
-                return line;
+    // A few characters of the cause are worth more than the whole path, but the
+    // identity is worth more than the cause.
+    if !cause.is_empty() {
+        for with_id in &identified {
+            for length in [256, 128, 64, 32, 16, 8, 4] {
+                let mut with_cause = with_id.clone();
+                let part: String = cause.chars().take(length).collect();
+                with_cause.insert(cause_key.into(), part.into());
+                if let Some(line) = encode(&with_cause, limit) {
+                    return line;
+                }
             }
         }
     }
-    name_only(fields)
+    identified
+        .iter()
+        .find_map(|with_id| encode(with_id, limit))
+        .unwrap_or_else(|| name_only(fields))
+}
+
+/// The last characters of a text, at most 32 and at most so many bytes in JSON.
+fn tail(text: &str, bytes: usize) -> &str {
+    let mut room = bytes;
+    let start = text
+        .char_indices()
+        .rev()
+        .take(32)
+        .take_while(|&(at, c)| {
+            let encoded = json::line(&&text[at..at + c.len_utf8()]).len() - 2;
+            let fits = encoded <= room;
+            room = room.saturating_sub(encoded);
+            fits
+        })
+        .last();
+    start.map_or("", |(at, _)| &text[at..])
 }
 
 fn shorten_other(mut fields: Fields, limit: usize) -> String {
@@ -271,6 +290,30 @@ mod tests {
     }
 
     #[test]
+    fn the_largest_numbers_leave_room_for_an_identity_in_the_smallest_pipe() {
+        // Each of these characters takes 12 bytes.
+        let id = "\u{1f3a5}".repeat(32);
+        for name in ["integrity-fault", "publication-continuity", "request"] {
+            let mut event = json!({"event": name, "event_version": 2,
+                "monotonic_ns": u64::MAX, "acquisition_index": u64::MAX,
+                "capture_acquisition_index": u64::MAX, "configuration_revision": u64::MAX,
+                "event_id": id, "reason": "frames were lost"});
+            if name == "request" {
+                event["source"] = "front-gpi0".into();
+                event["decision"] = "accepted".into();
+                event["rejection_reason"] = Value::Null;
+                event["recording_capacity"] = u64::MAX.into();
+                event["outstanding_segments"] = u64::MAX.into();
+            }
+            let short = shortened(&event, 511);
+            let kept = short["event_id"].as_str().expect(name);
+            assert!(!kept.is_empty() && id.ends_with(kept), "{name}: {kept}");
+            assert_eq!(short["event_id_sha256"], sha256(&id));
+            assert_eq!(short.get("reason").is_some(), name != "request");
+        }
+    }
+
+    #[test]
     fn the_digest_of_an_identity_is_plain_sha256() {
         assert_eq!(
             sha256("abc"),
@@ -297,7 +340,7 @@ mod tests {
             id in ".{0,800}",
             cause in prop::sample::select(vec!["failure", "error", "reason", "message"]),
             is_final in any::<bool>(),
-            limit in 511_usize..4096,
+            limit in prop_oneof![Just(511_usize), 511_usize..4096],
         ) {
             let mut fields = json!({"event": "integrity-fault", "event_version": 2,
                 "monotonic_ns": u64::MAX, "acquisition_index": u64::MAX,
