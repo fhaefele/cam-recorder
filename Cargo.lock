@@ -96,6 +96,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-events"
+version = "1.0.0-dev"
+dependencies = [
+ "proptest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-images"
 version = "1.0.0-dev"
 dependencies = [

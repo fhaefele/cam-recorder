@@ -1,0 +1,245 @@
+//! The view of a running recording on stdout and stderr.
+
+mod render;
+mod shorten;
+mod stream;
+
+pub use render::EventRenderer;
+pub use stream::StatusStream;
+
+use crate::{Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style, json, report};
+use serde::Serialize;
+
+/// Shows the events of `cam-recorder record`, either as text for people or as
+/// JSON Lines for a client.
+///
+/// No method waits for the reader or reports a failure, because the recording
+/// must not depend on its display. See [`StatusStream`].
+///
+/// The caller passes the events in the order of the session log.
+pub struct RecordStatus {
+    form: Form,
+    output: StatusStream,
+    errors: StatusStream,
+    error_style: Style,
+    /// The totals from the end of the session, for a final error.
+    summary: Option<RecordingSummary>,
+}
+
+enum Form {
+    Text(EventRenderer),
+    /// Whether a keyboard or GPIO request can be made at all.
+    Json {
+        inputs_enabled: bool,
+    },
+}
+
+/// The last line for a client. It is not in the session log.
+#[derive(Serialize)]
+struct FinalEvent<'a> {
+    event: &'static str,
+    event_version: u64,
+    #[serde(flatten)]
+    outcome: Outcome,
+    #[serde(flatten)]
+    details: FinalDetails<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum FinalDetails<'a> {
+    Finished {
+        run_directory: Option<&'a str>,
+        artifact_paths: &'a [String],
+        summary: RecordingSummary,
+    },
+    Error {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diagnostic: Option<&'a crate::Diagnostic>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<RecordingSummary>,
+    },
+}
+
+impl RecordStatus {
+    pub fn text(
+        output: StatusStream,
+        errors: StatusStream,
+        renderer: EventRenderer,
+        error_style: Style,
+    ) -> Self {
+        Self::new(Form::Text(renderer), output, errors, error_style)
+    }
+
+    /// The stream for `--json`. It never has colour, also not on stderr.
+    pub fn json(output: StatusStream, errors: StatusStream) -> Self {
+        let form = Form::Json {
+            inputs_enabled: false,
+        };
+        Self::new(form, output, errors, Style::PLAIN)
+    }
+
+    fn new(form: Form, output: StatusStream, errors: StatusStream, error_style: Style) -> Self {
+        Self {
+            form,
+            output,
+            errors,
+            error_style,
+            summary: None,
+        }
+    }
+
+    pub fn event(&mut self, event: &Event) {
+        if let EventBody::ShutdownComplete(shutdown) = &event.body {
+            self.summary = Some(shutdown.summary);
+        }
+        match &mut self.form {
+            Form::Text(renderer) => {
+                if let Some(text) = renderer.render(event) {
+                    self.output.send_text(text);
+                }
+            }
+            Form::Json { inputs_enabled } => {
+                if let EventBody::Startup(startup) = &event.body {
+                    *inputs_enabled =
+                        startup.keyboard_binding.is_some() || startup.front_gpio_enabled;
+                }
+                if is_streamed(&event.body, *inputs_enabled) {
+                    self.output.send_json(event.to_json());
+                }
+            }
+        }
+    }
+
+    /// Reports a session that stopped without an error, and returns its outcome.
+    ///
+    /// `artifact_paths` are the valid and invalid recordings in the order of
+    /// their acceptance. `run_directory` is `None` if the directory was removed
+    /// because nothing was requested.
+    pub fn finished(
+        &mut self,
+        summary: RecordingSummary,
+        run_directory: Option<&str>,
+        artifact_paths: &[String],
+    ) -> Outcome {
+        let outcome = Outcome::of_session(&summary);
+        match &self.form {
+            Form::Text(renderer) => {
+                let mut text = renderer.summary(&summary);
+                if run_directory.is_none() {
+                    text.push_str("\nNo run directory retained.");
+                }
+                self.output.send_text(text);
+            }
+            Form::Json { .. } => self.send_final(
+                "finished",
+                outcome,
+                FinalDetails::Finished {
+                    run_directory,
+                    artifact_paths,
+                    summary,
+                },
+            ),
+        }
+        outcome
+    }
+
+    /// Reports a session that ended with an error, and returns its outcome.
+    pub fn failed(&mut self, failure: &Failure) -> Outcome {
+        let summary = self
+            .summary
+            .filter(|summary| summary.accepted() > 0 || summary.rejected > 0);
+        match (&self.form, summary) {
+            (Form::Text(renderer), Some(summary)) => {
+                self.output.send_text(renderer.summary(&summary));
+            }
+            (Form::Text(_), None) => {}
+            (Form::Json { .. }, summary) => self.send_final(
+                "error",
+                failure.outcome,
+                FinalDetails::Error {
+                    message: failure.to_string(),
+                    diagnostic: failure.diagnostic.as_ref(),
+                    summary,
+                },
+            ),
+        }
+        self.errors
+            .send_text(report::failure_line(failure, self.error_style));
+        failure.outcome
+    }
+
+    /// Gives the readers at most 0.25 seconds each to take the rest.
+    pub fn close(self) {
+        self.output.close();
+        self.errors.close();
+    }
+
+    fn send_final(&self, event: &'static str, outcome: Outcome, details: FinalDetails) {
+        self.output.send_json(json::line(&FinalEvent {
+            event,
+            event_version: Event::VERSION,
+            outcome,
+            details,
+        }));
+    }
+}
+
+/// Whether a client gets the event. The session log has every event.
+fn is_streamed(body: &EventBody, inputs_enabled: bool) -> bool {
+    match body {
+        EventBody::TriggerEligibility(_) => inputs_enabled,
+        EventBody::Acknowledgement(event) => event.failure.is_some() && !event.repeated_failure,
+        EventBody::FrameLoss(FrameLoss::SegmentSummary(event)) => {
+            !event.valid && !event.repeated_failure
+        }
+        EventBody::SessionStart(_)
+        | EventBody::Startup(_)
+        | EventBody::AcknowledgementStartup(_)
+        | EventBody::PreviewReady(_)
+        | EventBody::PreviewFailure(_)
+        | EventBody::Lifecycle(_)
+        | EventBody::Request(_)
+        | EventBody::WriterComplete(_)
+        | EventBody::WriterFailure(_)
+        | EventBody::SegmentIncompleteQueued(_)
+        | EventBody::SegmentIncomplete(_)
+        | EventBody::CapacityReleased(_)
+        | EventBody::IntegrityFault(_)
+        | EventBody::RecoveryStarted(_)
+        | EventBody::RecoveryAcquisitionStopped(_)
+        | EventBody::RecoveryRestarting(_)
+        | EventBody::RecoveryRetry(_)
+        | EventBody::RecoveryHistoryReady(_)
+        | EventBody::RecoveryComplete(_)
+        | EventBody::RecoveryCancelled(_)
+        | EventBody::RecoveryFailed(_)
+        | EventBody::TuningLocked(_)
+        | EventBody::CleanupFailure(_)
+        | EventBody::ShutdownRequested(_)
+        | EventBody::ShutdownComplete(_) => true,
+        EventBody::FrameLoss(FrameLoss::Observed(_))
+        | EventBody::ResourcePreflight(_)
+        | EventBody::HardwareConfiguration(_)
+        | EventBody::FrontGpioStartup(_)
+        | EventBody::BoundaryUnavailable(_)
+        | EventBody::CaptureComplete(_)
+        | EventBody::WriterStart(_)
+        | EventBody::PublicationContinuity(_)
+        | EventBody::PublicationDrained(_)
+        | EventBody::PublicationMonitor(_)
+        | EventBody::CameraTiming(_)
+        | EventBody::IntegrityCounters(_)
+        | EventBody::AcquisitionStopped(_)
+        | EventBody::ConfigurationApplied(_)
+        | EventBody::TuningUnlocked(_)
+        | EventBody::TuningOverwrite(_)
+        | EventBody::TuningReload(_)
+        | EventBody::TuningRearmWaitingInput(_)
+        | EventBody::TuningOperationFailed(_)
+        | EventBody::TuningRoiContext(_)
+        | EventBody::TuningRoiSuggestion(_)
+        | EventBody::Failure(_) => false,
+    }
+}
