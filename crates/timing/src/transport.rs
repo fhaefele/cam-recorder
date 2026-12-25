@@ -72,6 +72,12 @@ impl TransportCounter {
         )
     }
 
+    /// Counted by the driver library and not by the hardware. It starts again at
+    /// 0 with the library and never wraps.
+    const fn is_software_count(self) -> bool {
+        matches!(self, Self::FrameTriggerMissed)
+    }
+
     /// A state that is set and cleared, not a number of events.
     const fn is_flag(self) -> bool {
         self.maximum() == 1
@@ -139,14 +145,19 @@ pub enum PulseRole {
     Follower,
 }
 
+/// How many events an increase stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventCount {
+    /// The smallest number that explains the change.
+    AtLeast(u64),
+    /// The counter overflowed or fell, which proves events but not how many.
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CounterIncrease {
     pub counter: TransportCounter,
-    pub before: u64,
-    pub after: CounterReading,
-    /// Smallest number of events that explains the change. `None` if the counter
-    /// overflowed or fell, which proves events but not how many.
-    pub at_least: Option<u64>,
+    pub events: EventCount,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +193,12 @@ pub struct Unobservable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransportFault {
     pub camera: usize,
+    /// The counters that prove the fault.
     pub increases: Vec<CounterIncrease>,
+    /// Last known values of all counters before this sample. A counter that
+    /// cannot say anything about this camera is unavailable here and in `after`.
+    pub before: CounterSample,
+    pub after: CounterSample,
 }
 
 impl TransportFault {
@@ -252,6 +268,8 @@ impl TransportMonitor {
     pub fn observe(&mut self, camera: usize, sample: &CounterSample) -> TransportReport {
         let state = &mut self.cameras[camera];
         let mut report = TransportReport::default();
+        let before = state.known;
+        let mut after = *sample;
         let mut faults = Vec::new();
         for counter in TransportCounter::ALL {
             let raw = sample.get(counter);
@@ -261,6 +279,7 @@ impl TransportMonitor {
                     reason: UnobservableReason::OtherGenerator,
                     raw,
                 });
+                after = after.with(counter, CounterReading::Unavailable);
                 continue;
             }
             if let Some(reason) = unobservable_reason(counter, raw) {
@@ -287,6 +306,8 @@ impl TransportMonitor {
             report.fault = Some(TransportFault {
                 camera,
                 increases: faults,
+                before,
+                after,
             });
         }
         report
@@ -319,24 +340,22 @@ fn increase(
     let CounterReading::Value(before) = known else {
         return None;
     };
-    let at_least = match after {
-        CounterReading::Value(value) if value > before => Some(value - before),
+    let events = match after {
+        CounterReading::Value(value) if value > before => EventCount::AtLeast(value - before),
         CounterReading::Value(value) if value == before || counter.is_flag() => return None,
-        CounterReading::Value(_) | CounterReading::Overflowed => None,
+        CounterReading::Value(0) if counter.is_software_count() => return None,
+        CounterReading::Value(value) if counter.is_software_count() => EventCount::AtLeast(value),
+        CounterReading::Value(_) | CounterReading::Overflowed => EventCount::Unknown,
         CounterReading::Unavailable => return None,
     };
-    Some(CounterIncrease {
-        counter,
-        before,
-        after,
-        at_least,
-    })
+    Some(CounterIncrease { counter, events })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use CounterReading::{Overflowed, Unavailable, Value};
+    use EventCount::{AtLeast, Unknown};
     use TransportCounter::*;
 
     /// A camera without any events and with every counter readable.
@@ -355,15 +374,15 @@ mod tests {
     }
 
     /// Feeds readings of one counter to a generating camera and returns the
-    /// faults as smallest number of events.
-    fn faults(counter: TransportCounter, readings: &[CounterReading]) -> Vec<Option<Option<u64>>> {
+    /// number of events of each fault.
+    fn faults(counter: TransportCounter, readings: &[CounterReading]) -> Vec<Option<EventCount>> {
         let mut monitor = running(&[PulseRole::Generator]);
         let observe = |&reading| {
             let report = monitor.observe(0, &clean().with(counter, reading));
             let increases = report.fault?.increases;
             assert_eq!(increases.len(), 1);
             assert_eq!(increases[0].counter, counter);
-            Some(increases[0].at_least)
+            Some(increases[0].events)
         };
         readings.iter().map(observe).collect()
     }
@@ -380,7 +399,7 @@ mod tests {
         ] {
             assert_eq!(
                 faults(counter, &readings),
-                [None, None, Some(Some(2)), None]
+                [None, None, Some(AtLeast(2)), None]
             );
         }
         for counter in [TriggerInput, CameraTriggerOutput] {
@@ -392,11 +411,11 @@ mod tests {
     fn a_counter_that_fell_or_overflowed_proves_events_of_unknown_number() {
         assert_eq!(
             faults(PacketBufferOverflow, &[Value(4095), Value(3), Value(3)]),
-            [None, Some(None), None]
+            [None, Some(Unknown), None]
         );
         assert_eq!(
             faults(CameraFrameLost, &[Value(5), Overflowed, Overflowed]),
-            [None, Some(None), None]
+            [None, Some(Unknown), None]
         );
         // The first reading is already unknown, so nothing can be concluded.
         assert_eq!(
@@ -440,7 +459,7 @@ mod tests {
     fn a_failed_read_keeps_the_older_baseline() {
         assert_eq!(
             faults(CameraFrameCorrupt, &[Value(4), Unavailable, Value(5)]),
-            [None, None, Some(Some(1))]
+            [None, None, Some(AtLeast(1))]
         );
     }
 
@@ -451,7 +470,7 @@ mod tests {
                 PeriodLimitViolation,
                 &[Value(1), Value(0), Value(1), Value(1)]
             ),
-            [None, None, Some(Some(1)), None]
+            [None, None, Some(AtLeast(1)), None]
         );
     }
 
@@ -514,5 +533,51 @@ mod tests {
         assert_eq!(connector_reading(&values, 4), Overflowed);
         assert_eq!(connector_reading(&values, 0), Unavailable);
         assert_eq!(connector_reading(&values, 5), Unavailable);
+    }
+
+    #[test]
+    fn a_library_that_counts_from_zero_again_is_not_a_fault() {
+        assert_eq!(
+            faults(
+                FrameTriggerMissed,
+                &[Value(5), Value(0), Value(2), Value(1)]
+            ),
+            [None, None, Some(AtLeast(2)), Some(AtLeast(1))]
+        );
+    }
+
+    #[test]
+    fn a_fault_shows_all_counters_before_and_after() {
+        let mut monitor = running(&[PulseRole::Generator, PulseRole::Follower]);
+        let first = clean()
+            .with(CameraTriggerOutput, Value(50))
+            .with(MissingCameraResponse, Value(1));
+        let second = first
+            .with(CameraTriggerOutput, Value(52))
+            .with(PacketBufferOverflow, Value(2))
+            .with(CameraFrameLost, Overflowed);
+        let _ = monitor.observe(1, &first);
+        let fault = monitor.observe(1, &second).fault.unwrap();
+        assert_eq!(
+            fault.increases,
+            [
+                CounterIncrease {
+                    counter: PacketBufferOverflow,
+                    events: AtLeast(2)
+                },
+                CounterIncrease {
+                    counter: CameraFrameLost,
+                    events: Unknown
+                },
+            ]
+        );
+        // A follower says nothing about its own unused generator.
+        let visible = |sample: CounterSample| {
+            sample
+                .with(FrameTriggerMissed, Unavailable)
+                .with(MissingCameraResponse, Unavailable)
+        };
+        assert_eq!(fault.before, visible(first));
+        assert_eq!(fault.after, visible(second));
     }
 }

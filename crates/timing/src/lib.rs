@@ -31,6 +31,7 @@ pub use pulses::{
 };
 pub use segment::{SegmentProof, judge_segment};
 pub use transport::{
-    CounterIncrease, CounterReading, CounterSample, PulseRole, TransportCounter, TransportFault,
-    TransportMonitor, TransportReport, Unobservable, UnobservableReason, connector_reading,
+    CounterIncrease, CounterReading, CounterSample, EventCount, PulseRole, TransportCounter,
+    TransportFault, TransportMonitor, TransportReport, Unobservable, UnobservableReason,
+    connector_reading,
 };
