@@ -35,8 +35,15 @@ pub struct CameraPool {
 #[derive(Debug)]
 struct Grants {
     waiting: VecDeque<Grant>,
-    /// Slots that wait or are being filled.
-    held: Vec<bool>,
+    slots: Vec<SlotGrants>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SlotGrants {
+    /// The slot waits or is being filled.
+    held: bool,
+    /// The number of the latest grant. Grants of different slots may arrive in
+    /// any order, but those of one slot follow each other.
     last_number: u64,
 }
 
@@ -49,8 +56,7 @@ impl CameraPool {
             mapping,
             grants: Mutex::new(Grants {
                 waiting: VecDeque::with_capacity(slots as usize),
-                held: vec![false; slots as usize],
-                last_number: 0,
+                slots: vec![SlotGrants::default(); slots as usize],
             }),
         }
     }
@@ -68,6 +74,8 @@ impl CameraPool {
     }
 
     /// Adds a slot that the recorder allows this process to fill.
+    ///
+    /// Grants may arrive in another order than they were issued.
     pub fn add_grant(&self, grant: Grant) -> Result<(), InvalidMessage> {
         if grant.generation != self.generation {
             return Err(InvalidMessage::OtherGeneration {
@@ -76,21 +84,23 @@ impl CameraPool {
             });
         }
         let mut grants = self.grants();
-        let held = *grants
-            .held
-            .get(grant.slot as usize)
+        let slot = grants
+            .slots
+            .get_mut(grant.slot as usize)
             .ok_or(InvalidMessage::NoSuchSlot {
                 slots: self.slots,
                 grant,
             })?;
-        if held {
+        if slot.held {
             return Err(InvalidMessage::AlreadyGranted(grant));
         }
-        if grant.number <= grants.last_number {
+        if grant.number <= slot.last_number {
             return Err(InvalidMessage::NotGranted(grant));
         }
-        grants.last_number = grant.number;
-        grants.held[grant.slot as usize] = true;
+        *slot = SlotGrants {
+            held: true,
+            last_number: grant.number,
+        };
         grants.waiting.push_back(grant);
         Ok(())
     }
@@ -164,7 +174,7 @@ impl SlotWriter<'_> {
     pub fn finish(mut self) -> io::Result<FilledSlot> {
         self.close()?;
         self.submitted = true;
-        self.pool.grants().held[self.grant.slot as usize] = false;
+        self.pool.grants().slots[self.grant.slot as usize].held = false;
         // Pairs with the fence after the recorder receives the message.
         fence(Ordering::Release);
         Ok(FilledSlot {

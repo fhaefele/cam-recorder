@@ -200,6 +200,29 @@ fn the_camera_side_refuses_grants_that_would_share_a_slot() {
 }
 
 #[test]
+fn grants_are_accepted_in_any_order_but_only_once() {
+    let pool = small_pool(3);
+    let camera_side = connect(&pool);
+    let grants = [(); 3].map(|()| pool.grant().unwrap());
+    for grant in [grants[2], grants[0], grants[1]] {
+        camera_side.add_grant(grant).unwrap();
+    }
+    let leases = [31, 32, 33].map(|group| {
+        let filled = fill(&camera_side, group, &[Camera1, Camera3]);
+        (group, pool.accept(filled).unwrap())
+    });
+    for (group, lease) in &leases {
+        assert_holds(lease, *group);
+    }
+    for grant in grants {
+        assert_eq!(
+            camera_side.add_grant(grant),
+            Err(InvalidMessage::NotGranted(grant))
+        );
+    }
+}
+
+#[test]
 fn an_image_that_was_not_written_completely_is_not_offered() {
     let pool = small_pool(1);
     let camera_side = connect(&pool);
