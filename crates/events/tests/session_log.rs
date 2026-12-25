@@ -177,6 +177,51 @@ fn events_that_a_hanging_disk_holds_at_the_end_count_as_lost() {
     assert!(matches!(report.failure, Some(LogFailure::Unfinished)));
 }
 
+/// A disk that takes every line but fails or hangs when it has to keep them.
+struct ForgetfulDisk {
+    sync: Box<dyn FnMut() -> io::Result<()> + Send>,
+}
+
+impl LogStorage for ForgetfulDisk {
+    fn append(&mut self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        (self.sync)()
+    }
+}
+
+#[test]
+fn a_failed_sync_is_told_apart_from_one_that_takes_too_long() {
+    let close = |sync: Box<dyn FnMut() -> io::Result<()> + Send>, timeout| {
+        let log = SessionLog::start(ForgetfulDisk { sync }).unwrap();
+        log.append(&event("shutdown-complete")).unwrap();
+        let report = log.close(timeout);
+        assert!(!report.synced);
+        report
+    };
+    let report = close(
+        Box::new(|| Err(io::Error::other("write-back failed"))),
+        LONG,
+    );
+    assert_eq!((report.written, report.lost), (1, 0));
+    let failure = report.failure.unwrap();
+    assert!(matches!(failure, LogFailure::Sync(_)), "{failure}");
+    assert!(failure.to_string().ends_with("write-back failed"));
+
+    let (release, disk) = mpsc::channel::<()>();
+    let report = close(
+        Box::new(move || {
+            let _ = disk.recv();
+            Ok(())
+        }),
+        Duration::from_millis(200),
+    );
+    assert!(matches!(report.failure, Some(LogFailure::Unfinished)));
+    drop(release);
+}
+
 #[test]
 fn thousands_of_losses_fit_into_one_readable_line() {
     let directory = tempfile::tempdir().unwrap();

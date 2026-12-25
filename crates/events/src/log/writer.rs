@@ -45,6 +45,9 @@ const MAX_WAITING_BYTES: usize = 8 * 1024 * 1024;
 /// crash. It survives a power failure only after `close` reported
 /// [`synced`](LogReport::synced). Syncing every event would make the file
 /// system flush the recordings as well and slow them down.
+///
+/// The log syncs the file but not its name. Whoever creates the file has to
+/// sync its directory, or a power failure can remove the whole file.
 pub struct SessionLog {
     lines: LineQueue,
 }
@@ -84,10 +87,12 @@ impl<S: LogStorage> Sink for Storage<S> {
 #[derive(Clone, Debug)]
 pub enum LogFailure {
     Write(Arc<io::Error>),
+    /// The system took every line but could not bring all of them to the disk.
+    Sync(Arc<io::Error>),
     /// The disk was too slow and the events waiting for it reached the limit.
     TooSlow,
-    /// The disk did not take the last events before the time for closing ran
-    /// out.
+    /// The time for closing ran out before the last events were written and
+    /// synced.
     Unfinished,
     /// An event is larger than a line may be.
     EventTooLarge,
@@ -97,8 +102,9 @@ impl fmt::Display for LogFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Write(error) => write!(f, "cannot write the session log: {error}"),
+            Self::Sync(error) => write!(f, "cannot sync the session log: {error}"),
             Self::TooSlow => f.write_str("the disk is too slow for the session log"),
-            Self::Unfinished => f.write_str("the disk did not accept the end of the session log"),
+            Self::Unfinished => f.write_str("the disk did not finish the session log in time"),
             Self::EventTooLarge => write!(
                 f,
                 "a session event is larger than a log line of {MAX_LINE_BYTES} bytes"
@@ -110,7 +116,7 @@ impl fmt::Display for LogFailure {
 impl std::error::Error for LogFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Write(error) => Some(error.as_ref()),
+            Self::Write(error) | Self::Sync(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -129,13 +135,16 @@ impl From<Stop> for LogFailure {
 /// What became of the events of a session.
 #[derive(Clone, Debug)]
 pub struct LogReport {
-    /// Events that are completely in the file.
+    /// Events that the system accepted completely. After a failed sync some of
+    /// them may still be missing in the file.
     pub written: u64,
-    /// Events that were appended and are not in the file.
+    /// Events that were appended and not written.
     pub lost: u64,
-    /// Always present if an event was lost.
+    /// Absent only if every event was written and synced.
     pub failure: Option<LogFailure>,
-    /// Every event survives a power failure from now on.
+    /// Every event was written and synced, so the content of the file survives
+    /// a power failure. This says nothing about the name of the file, see
+    /// [`SessionLog`].
     pub synced: bool,
 }
 
@@ -175,15 +184,17 @@ impl SessionLog {
     /// still append complete events until the process ends.
     pub fn close(self, timeout: Duration) -> LogReport {
         let closed = self.lines.close(timeout);
-        let lost = closed.offered - closed.written;
+        let failure = match (closed.stop, closed.finished) {
+            (Some(stop), _) => Some(stop.into()),
+            (None, Some(Ok(()))) => None,
+            (None, Some(Err(error))) => Some(LogFailure::Sync(error)),
+            (None, None) => Some(LogFailure::Unfinished),
+        };
         LogReport {
             written: closed.written,
-            lost,
-            failure: closed
-                .stop
-                .map(LogFailure::from)
-                .or((lost > 0).then_some(LogFailure::Unfinished)),
-            synced: lost == 0 && matches!(closed.finished, Some(Ok(()))),
+            lost: closed.offered - closed.written,
+            synced: failure.is_none(),
+            failure,
         }
     }
 }
