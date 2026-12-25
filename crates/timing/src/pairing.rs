@@ -60,6 +60,8 @@ pub enum PairingFaultCause {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameEvidence {
     pub delivery: Option<Delivery>,
+    /// Delivery number of the previous frame of the same camera.
+    pub previous_number: Option<u64>,
     /// Time since the previous frame of the same camera.
     pub interval_ns: Option<i64>,
     /// Distance from the expected transfer time. Positive is late.
@@ -92,7 +94,8 @@ impl PairingFault {
         self.groups[0].group
     }
 
-    /// Fault code of the session event.
+    /// Fault code of the session event. A camera that delivers nothing before the
+    /// capture deadline is an acquisition error, from which a session recovers.
     pub const fn kind(&self) -> &'static str {
         match self.cause {
             PairingFaultCause::DifferentFrameTriggers { .. }
@@ -100,17 +103,20 @@ impl PairingFault {
             | PairingFaultCause::MissingTimestamp { .. }
             | PairingFaultCause::ClockWentBack { .. } => "frame-trigger-correspondence",
             PairingFaultCause::DeliveryNumber { .. } => "delivery-id-discontinuity",
-            PairingFaultCause::MissingCamera { .. } => "missing-group-member",
+            PairingFaultCause::MissingCamera { .. } => "acquisition-error",
         }
     }
 
     /// Reason for the operator. `names` holds one name per camera.
     pub fn reason<S: AsRef<str>>(&self, names: &[S]) -> String {
-        let unverifiable = |problem: &str, cameras: &[usize]| {
+        let list = |cameras: &[usize]| {
             let cameras: Vec<&str> = cameras.iter().map(|&c| names[c].as_ref()).collect();
+            cameras.join(", ")
+        };
+        let unverifiable = |problem: &str, cameras: &[usize]| {
             format!(
                 "imaWorx cannot verify Frame Trigger correspondence: {problem} for {}",
-                cameras.join(", ")
+                list(cameras)
             )
         };
         let fixed = match &self.cause {
@@ -120,6 +126,12 @@ impl PairingFault {
             PairingFaultCause::ClockWentBack { cameras } => {
                 return unverifiable("FG timestamp did not advance", cameras);
             }
+            PairingFaultCause::MissingCamera { cameras } => {
+                return format!(
+                    "no frame before the capture deadline from {}",
+                    list(cameras)
+                );
+            }
             PairingFaultCause::DifferentFrameTriggers { .. } => {
                 "imaWorx deliveries span different Frame Triggers"
             }
@@ -127,7 +139,6 @@ impl PairingFault {
                 "imaWorx deliveries contain an unexplained Frame Trigger interval"
             }
             PairingFaultCause::DeliveryNumber { .. } => "delivery identifier is not consecutive",
-            PairingFaultCause::MissingCamera { .. } => "incomplete synchronized camera group",
         };
         fixed.to_owned()
     }
@@ -371,6 +382,7 @@ enum Defect {
 
 struct Frame {
     delivery: Option<Delivery>,
+    before: Option<Delivery>,
     interval_ns: Option<i64>,
     /// Transfer time without the expected offset of the camera.
     aligned_ns: Result<i128, Defect>,
@@ -392,15 +404,16 @@ impl Frame {
         };
         let aligned_ns = match (delivery, time(delivery)) {
             (None, _) => Err(Defect::Missing),
+            (Some(delivery), _) if !consecutive(delivery) => Err(Defect::DeliveryNumber),
             (Some(_), None) => Err(Defect::NoTimestamp),
             (Some(_), Some(_)) if interval_ns.is_some_and(|ns| ns <= 0) => {
                 Err(Defect::ClockWentBack)
             }
-            (Some(delivery), Some(_)) if !consecutive(delivery) => Err(Defect::DeliveryNumber),
             (Some(_), Some(ns)) => Ok(offsets.aligned_ns(camera, ns)),
         };
         Self {
             delivery,
+            before,
             interval_ns,
             aligned_ns,
         }
@@ -484,6 +497,7 @@ impl Group {
             frames: frames
                 .map(|(camera, frame)| FrameEvidence {
                     delivery: frame.delivery,
+                    previous_number: frame.before.map(|delivery| delivery.number),
                     interval_ns: frame.interval_ns,
                     lag_ns: self.lag_ns(camera).map(saturate),
                     on_time: established && self.position(camera) == Some(Position::OnTime),

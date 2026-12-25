@@ -252,6 +252,16 @@ fn a_driver_that_lost_a_frame_is_reported_with_its_own_code() {
         PairingFaultCause::DeliveryNumber { cameras: vec![0] }
     );
     assert_eq!(fault.kind(), "delivery-id-discontinuity");
+    assert_eq!(fault.groups[0].frames[0].previous_number, Some(2));
+
+    // The same frame again is a repeated delivery and not a wrong clock.
+    let mut monitor = rig.monitor();
+    let mut groups = rig.groups();
+    groups[2][0] = groups[1][0];
+    monitor.observe(&groups[0]).unwrap();
+    monitor.observe(&groups[1]).unwrap();
+    let fault = monitor.observe(&groups[2]).unwrap_err();
+    assert_eq!(fault.kind(), "delivery-id-discontinuity");
 }
 
 #[test]
@@ -281,6 +291,11 @@ fn an_incomplete_group_keeps_the_frames_that_were_on_time() {
         PairingFaultCause::MissingCamera { cameras: vec![1] }
     );
     assert_eq!(on_time(&missing), [(2, vec![true, false, true])]);
+    assert_eq!(missing.kind(), "acquisition-error");
+    assert_eq!(
+        missing.reason(&["left", "right", "top"]),
+        "no frame before the capture deadline from right"
+    );
 
     // The late camera cannot be judged without another group, so its frame is
     // not claimed either.
