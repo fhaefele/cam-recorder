@@ -11,7 +11,7 @@ Write a title that names the changed outcome. In the body, answer the questions 
 
 - What can the operator do now, or what failure is prevented? Which public issue and acceptance cases does this cover?
 - What changes at the boundary? Call out a changed TOML key, CLI outcome, file field, SDK requirement or recovery action. Explain any effect on older recordings and the standalone viewer.
-- How was this checked? Give the revision, commands and observed results. State which tests used fixtures and which used cameras. For performance claims give comparable workloads, attempts, failures and the baseline. Include remaining limits.
+- How was this checked? Give the revision, commands and observed results. State which tests used fixtures and which used cameras. For performance claims give comparable workloads, attempts, failures, the baseline, and the median, tail and worst case. Keep live, replay and synthetic results apart. Include remaining limits.
 - What would block rollout? Explain the safe fallback or rollback where it matters. Link separate physical qualification work without automatically closing it.
 
 Use a closing keyword only for a fully resolved issue. Remove internal links, private identifiers, raw captures and proprietary material. Check the rendered text against the final diff. Avoid agent or session footers.

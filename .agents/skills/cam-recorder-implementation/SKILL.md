@@ -19,6 +19,12 @@ Keep operator commands thin. Put shared decisions in the component that owns the
 
 Follow a frame through acquisition, retention and final release. Bound queues and memory under a stalled consumer. Make the owner of cancellation and actual cleanup explicit. At FFI boundaries establish lifetime, length, alignment, synchronization and teardown obligations. Handle errors without unwinding through native callbacks.
 
+Keep these recorder rules wherever the change touches them.
+
+- Acknowledge a Recording Trigger only after its segment boundary is committed. Reject it when capacity or output state prevents acceptance.
+- Treat complete, valid and published as separate states of a recording. Check the owned temporary file before and after marking it complete, never replace an existing file, and keep recoverable data after an interruption or a full disk.
+- A slow or disconnected viewer never stops acquisition. Drain outstanding recordings before tuning. Read applied settings back and rebuild the frame history before rearming.
+
 Exercise the affected production path, including an error after partial progress. Check file and event compatibility in both directions where applicable. Use [documentation](../cam-recorder-docs/SKILL.md) for a changed contract and [simplification](../cam-recorder-deslop/SKILL.md) when the patch introduced avoidable complexity.
 
 Use the project's declared checks. For a Cargo workspace with a lockfile, a starting point for the portable configuration is
