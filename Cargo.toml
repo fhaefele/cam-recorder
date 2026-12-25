@@ -23,6 +23,7 @@ clap = { version = "4.5", features = ["derive"] }
 libc = "0.2"
 num-bigint = "0.5"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+rustix = { version = "1.1", features = ["fs"] }
 sha2 = "0.11"
 tempfile = "3"
 toml = { version = "1.2", default-features = false, features = ["parse", "std"] }

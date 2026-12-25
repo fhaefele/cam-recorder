@@ -1,0 +1,395 @@
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    io::{ErrorKind, Write},
+    os::unix::net::UnixStream,
+    sync::mpsc,
+    thread,
+};
+
+use cam_recorder_images::{
+    AllocateError, BeginError, CameraPool, Grant, ImageLease, ImagePool, InvalidMessage,
+    PageResidence, ReceiveError, Usage, WrongImageSize,
+};
+use cam_recorder_model::{
+    CameraName::{Camera1, Camera2, Camera3, Camera4},
+    PixelFormat::{Mono8, Mono10, Mono12},
+};
+
+use crate::synthetic::{allocate, assert_holds, connect, delivered, fill, layout, stored};
+
+fn small_pool(slots: u32) -> ImagePool {
+    allocate(
+        layout(&[(Camera1, 21, 6, Mono8), (Camera3, 9, 5, Mono12)]),
+        slots,
+    )
+    .unwrap()
+}
+
+#[test]
+fn unequal_images_of_every_format_arrive_unchanged() {
+    let pool = allocate(
+        layout(&[
+            (Camera1, 2447, 130, Mono8),
+            (Camera2, 640, 480, Mono10),
+            (Camera4, 33, 7, Mono12),
+        ]),
+        2,
+    )
+    .unwrap();
+    let camera_side = connect(&pool);
+    assert_eq!(camera_side.layout(), pool.layout());
+    assert_eq!(camera_side.generation(), pool.generation());
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+
+    // The cameras are copied at the same time.
+    let mut slot = camera_side.begin().unwrap();
+    thread::scope(|scope| {
+        for image in slot.images() {
+            scope.spawn(|| {
+                let source = delivered(42, image.camera(), image.shape());
+                image.fill(&source).unwrap();
+            });
+        }
+    });
+    let lease = pool.accept(slot.finish().unwrap()).unwrap();
+
+    assert_eq!(
+        lease.cameras(),
+        &BTreeSet::from([Camera1, Camera2, Camera4])
+    );
+    assert_holds(&lease, 42);
+    assert!(lease.image(Camera3).is_none());
+
+    let image = lease.image(Camera1).unwrap();
+    let row_bytes = image.shape().row_bytes();
+    let mut rows = vec![0; 3 * row_bytes];
+    image.copy_rows(127..130, &mut rows);
+    let whole = stored(42, Camera1, image.shape());
+    assert_eq!(rows, whole[127 * row_bytes..]);
+}
+
+#[test]
+fn a_slot_returns_only_after_the_last_lease() {
+    let pool = small_pool(1);
+    let camera_side = connect(&pool);
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    let history = pool
+        .accept(fill(&camera_side, 5, &[Camera1, Camera3]))
+        .unwrap();
+    let segment = history.clone();
+
+    drop(history);
+    assert_eq!(pool.grant(), None);
+    assert!(matches!(
+        camera_side.begin(),
+        Err(BeginError::Exhausted { slots: 1 })
+    ));
+    assert_holds(&segment, 5);
+
+    thread::spawn(move || drop(segment)).join().unwrap();
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    let next = pool
+        .accept(fill(&camera_side, 6, &[Camera1, Camera3]))
+        .unwrap();
+    assert_holds(&next, 6);
+}
+
+#[test]
+fn messages_that_do_not_fit_a_grant_are_refused() {
+    let pool = small_pool(3);
+    let camera_side = connect(&pool);
+    let grant = pool.grant().unwrap();
+    camera_side.add_grant(grant).unwrap();
+    let filled = fill(&camera_side, 8, &[Camera1]);
+    let before = pool.usage();
+
+    let with = |change: fn(&mut Grant)| {
+        let mut message = filled.clone();
+        change(&mut message.grant);
+        (message.grant, message)
+    };
+    let (changed, message) = with(|grant| grant.slot = 3);
+    assert_eq!(
+        pool.accept(message).unwrap_err(),
+        InvalidMessage::NoSuchSlot {
+            slots: 3,
+            grant: changed
+        }
+    );
+    let (changed, message) = with(|grant| grant.generation += 1);
+    assert_eq!(
+        pool.accept(message).unwrap_err(),
+        InvalidMessage::OtherGeneration {
+            current: pool.generation(),
+            grant: changed
+        }
+    );
+    let (changed, message) = with(|grant| grant.number += 1);
+    assert_eq!(
+        pool.accept(message).unwrap_err(),
+        InvalidMessage::NotGranted(changed)
+    );
+    let mut message = filled.clone();
+    message.cameras.insert(Camera2);
+    assert_eq!(
+        pool.accept(message).unwrap_err(),
+        InvalidMessage::UnknownCamera {
+            camera: Camera2,
+            grant
+        }
+    );
+    assert_eq!(pool.usage(), before);
+
+    let lease = pool.accept(filled.clone()).unwrap();
+    assert_eq!(
+        pool.accept(filled.clone()).unwrap_err(),
+        InvalidMessage::NotGranted(grant)
+    );
+    drop(lease);
+    // The same slot is granted again, but the old message does not count for it.
+    let again = pool.grant().unwrap();
+    assert_eq!(again.slot, grant.slot);
+    assert_eq!(
+        pool.accept(filled).unwrap_err(),
+        InvalidMessage::NotGranted(grant)
+    );
+}
+
+#[test]
+fn the_camera_side_refuses_grants_that_would_share_a_slot() {
+    let pool = small_pool(2);
+    let camera_side = connect(&pool);
+    let grant = pool.grant().unwrap();
+    camera_side.add_grant(grant).unwrap();
+
+    let again = Grant {
+        number: grant.number + 1,
+        ..grant
+    };
+    let slot = camera_side.begin().unwrap();
+    assert_eq!(
+        camera_side.add_grant(again),
+        Err(InvalidMessage::AlreadyGranted(again))
+    );
+    slot.finish().unwrap();
+    assert_eq!(
+        camera_side.add_grant(grant),
+        Err(InvalidMessage::NotGranted(grant))
+    );
+    let beyond = Grant { slot: 2, ..again };
+    assert_eq!(
+        camera_side.add_grant(beyond),
+        Err(InvalidMessage::NoSuchSlot {
+            slots: 2,
+            grant: beyond
+        })
+    );
+    let other = Grant {
+        generation: grant.generation + 1,
+        ..again
+    };
+    assert_eq!(
+        camera_side.add_grant(other),
+        Err(InvalidMessage::OtherGeneration {
+            current: grant.generation,
+            grant: other
+        })
+    );
+    assert!(camera_side.begin().is_err());
+}
+
+#[test]
+fn an_image_that_was_not_written_completely_is_not_offered() {
+    let pool = small_pool(1);
+    let camera_side = connect(&pool);
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    drop(
+        pool.accept(fill(&camera_side, 1, &[Camera1, Camera3]))
+            .unwrap(),
+    );
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+
+    let mut slot = camera_side.begin().unwrap();
+    let mut images = slot.images();
+    let (first, third) = (images.next().unwrap(), images.next().unwrap());
+    assert_eq!(
+        first.fill(&[0; 125]),
+        Err(WrongImageSize {
+            camera: Camera1,
+            expected_bytes: 126,
+            actual_bytes: 125
+        })
+    );
+    third.fill(&[0; 90]).unwrap();
+    drop(images);
+    let lease = pool.accept(slot.finish().unwrap()).unwrap();
+    assert_eq!(lease.cameras(), &BTreeSet::from([Camera3]));
+    assert!(lease.image(Camera1).is_none());
+}
+
+#[test]
+fn an_abandoned_slot_is_filled_again() {
+    let pool = small_pool(1);
+    let camera_side = connect(&pool);
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    drop(camera_side.begin().unwrap());
+    let lease = pool.accept(fill(&camera_side, 3, &[Camera3])).unwrap();
+    assert_holds(&lease, 3);
+}
+
+#[test]
+fn leases_outlive_a_changed_layout() {
+    let old = small_pool(2);
+    let camera_side = connect(&old);
+    camera_side.add_grant(old.grant().unwrap()).unwrap();
+    let stale = old.grant().unwrap();
+    let kept = old
+        .accept(fill(&camera_side, 77, &[Camera1, Camera3]))
+        .unwrap();
+    drop(camera_side);
+
+    let old = old.free().unwrap_err();
+    let new = allocate(layout(&[(Camera1, 50, 40, Mono12)]), 2).unwrap();
+    assert_ne!(new.generation(), old.generation());
+    drop(old);
+
+    let camera_side = connect(&new);
+    assert!(camera_side.add_grant(stale).is_err());
+    camera_side.add_grant(new.grant().unwrap()).unwrap();
+    let lease = new.accept(fill(&camera_side, 78, &[Camera1])).unwrap();
+    assert_holds(&kept, 77);
+    assert_holds(&lease, 78);
+
+    drop(lease);
+    assert!(new.free().is_ok());
+    assert_holds(&kept, 77);
+}
+
+#[test]
+fn a_stalled_writer_exhausts_the_pool_without_losing_an_image() {
+    let pool = small_pool(4);
+    let camera_side = connect(&pool);
+    let mut stalled = Vec::new();
+    let refused = (0..10).find(|&group| {
+        while let Some(grant) = pool.grant() {
+            camera_side.add_grant(grant).unwrap();
+        }
+        if camera_side.begin().is_err() {
+            return true;
+        }
+        let lease = pool.accept(fill(&camera_side, group, &[Camera1, Camera3]));
+        stalled.push((group, lease.unwrap()));
+        false
+    });
+    assert_eq!(refused, Some(4));
+    for (group, lease) in &stalled {
+        assert_holds(lease, *group);
+    }
+    assert_eq!(
+        camera_side.begin().unwrap_err().to_string(),
+        "retained image storage exhausted: all 4 slots are in use"
+    );
+}
+
+#[test]
+fn leases_are_read_and_released_while_the_capture_continues() {
+    const GROUPS: u64 = 2000;
+    let pool = small_pool(6);
+    let camera_side = connect(&pool);
+    thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel::<(u64, ImageLease)>();
+        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+        for _ in 0..3 {
+            let receiver = std::sync::Arc::clone(&receiver);
+            scope.spawn(move || {
+                loop {
+                    let next = receiver.lock().unwrap().recv();
+                    let Ok((group, lease)) = next else { break };
+                    assert_holds(&lease, group);
+                }
+            });
+        }
+        let mut group = 0;
+        while group < GROUPS {
+            while let Some(grant) = pool.grant() {
+                camera_side.add_grant(grant).unwrap();
+            }
+            if pool.usage().granted == 0 {
+                thread::yield_now();
+                continue;
+            }
+            let lease = pool
+                .accept(fill(&camera_side, group, &[Camera1, Camera3]))
+                .unwrap();
+            sender.send((group, lease)).unwrap();
+            group += 1;
+        }
+    });
+    let usage = pool.usage();
+    assert_eq!((usage.retained, usage.free + usage.granted), (0, 6));
+}
+
+#[test]
+fn memory_that_is_not_available_is_never_requested() {
+    let layout = layout(&[(Camera2, 2448, 2048, Mono8)]);
+    let slot_bytes = layout.slot_bytes() as u64;
+    let slots = std::num::NonZeroU32::MAX;
+    let required = slot_bytes * u64::from(slots.get());
+    let error = ImagePool::allocate(layout.clone(), slots, required - 1).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "cannot reserve image memory ({required} B required, {} B available)",
+            required - 1
+        )
+    );
+
+    // Two slots fit exactly.
+    let pool = ImagePool::allocate(layout, 2.try_into().unwrap(), 2 * slot_bytes).unwrap();
+    assert_eq!(pool.bytes(), 2 * slot_bytes);
+    assert_eq!(
+        pool.usage(),
+        Usage {
+            free: 2,
+            granted: 0,
+            retained: 0
+        }
+    );
+    // Either is fine, depending on the limit of the machine.
+    assert!(matches!(
+        pool.page_residence(),
+        PageResidence::Locked | PageResidence::Present
+    ));
+}
+
+#[test]
+fn an_impossible_reservation_reports_the_cause() {
+    // More than the address space of a process, but countable.
+    let layout = layout(&[(Camera1, 1 << 31, 1 << 11, Mono8)]);
+    let slots = 1_u32 << 20;
+    let error = ImagePool::allocate(layout, slots.try_into().unwrap(), u64::MAX).unwrap_err();
+    assert!(matches!(&error, AllocateError::System { .. }), "{error:?}");
+    assert!(error.source().is_some());
+    assert_eq!(
+        error.to_string(),
+        "cannot reserve 4611686018427387904 B of image memory"
+    );
+}
+
+#[test]
+fn anything_but_a_pool_is_refused() {
+    let receive = |send: &dyn Fn(UnixStream)| {
+        let (recorder, camera) = UnixStream::pair().unwrap();
+        send(recorder);
+        CameraPool::receive_from(&camera).unwrap_err()
+    };
+    assert!(matches!(
+        receive(&|mut socket| socket.write_all(&[7; 200]).unwrap()),
+        ReceiveError::NotAPool
+    ));
+    assert!(matches!(
+        receive(&drop),
+        ReceiveError::Io(error) if error.kind() == ErrorKind::UnexpectedEof
+    ));
+}

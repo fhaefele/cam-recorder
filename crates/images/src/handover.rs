@@ -1,0 +1,181 @@
+//! Passes a pool to the camera process as one message of a fixed size.
+
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt,
+    io::{self, IoSlice, IoSliceMut, Read, Write},
+    mem::MaybeUninit,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+};
+
+use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
+use rustix::{
+    io::retry_on_intr,
+    net::{
+        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+        SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+    },
+};
+
+use crate::{
+    camera_side::CameraPool,
+    layout::{ImageShape, SlotLayout},
+    mapping::Mapping,
+    pool::ImagePool,
+};
+
+/// Marks the message and the version of its layout.
+const MARKER: u64 = u64::from_le_bytes(*b"CRSLOTS1");
+/// Marker, generation and slots, then format, width and height per camera.
+const FIELDS: usize = 3 + 3 * CameraName::ALL.len();
+const MESSAGE_BYTES: usize = FIELDS * size_of::<u64>();
+
+impl ImagePool {
+    /// Gives the camera process access to the slots.
+    ///
+    /// The other end has to call [`CameraPool::receive_from`] at this point of
+    /// the conversation. A new camera process can get the same pool again after
+    /// the previous one ended. This grants no slot yet.
+    pub fn send_to(&self, socket: &UnixStream) -> io::Result<()> {
+        let message = encode(self.generation(), self.slots(), self.layout());
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut attachments = SendAncillaryBuffer::new(&mut space);
+        let descriptors = [self.memory().as_fd()];
+        if !attachments.push(SendAncillaryMessage::ScmRights(&descriptors)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let sent = retry_on_intr(|| {
+            sendmsg(
+                socket,
+                &[IoSlice::new(&message)],
+                &mut attachments,
+                SendFlags::NOSIGNAL,
+            )
+        })?;
+        let mut socket = socket;
+        socket.write_all(&message[sent..])
+    }
+}
+
+impl CameraPool {
+    /// Waits for the pool that the recorder sends next on this socket.
+    ///
+    /// All pages are mapped when this returns, so that filling a slot does not
+    /// wait for the system. A read timeout of the socket applies.
+    pub fn receive_from(socket: &UnixStream) -> Result<Self, ReceiveError> {
+        let mut message = [0; MESSAGE_BYTES];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut attachments = RecvAncillaryBuffer::new(&mut space);
+        let received = retry_on_intr(|| {
+            recvmsg(
+                socket,
+                &mut [IoSliceMut::new(&mut message)],
+                &mut attachments,
+                RecvFlags::CMSG_CLOEXEC,
+            )
+        })
+        .map_err(io::Error::from)?
+        .bytes;
+        if received == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        let memory: Option<OwnedFd> = attachments
+            .drain()
+            .filter_map(|attachment| match attachment {
+                RecvAncillaryMessage::ScmRights(descriptors) => Some(descriptors),
+                _ => None,
+            })
+            .flatten()
+            .next();
+        let mut socket = socket;
+        socket.read_exact(&mut message[received..])?;
+
+        let (generation, slots, layout) = decode(&message).ok_or(ReceiveError::NotAPool)?;
+        let bytes = layout
+            .total_bytes(slots)
+            .map_err(|_| ReceiveError::NotAPool)?;
+        let mapping = Mapping::new(memory.ok_or(ReceiveError::NotAPool)?, bytes)?;
+        Ok(Self::new(generation, slots, layout, mapping))
+    }
+}
+
+fn encode(generation: u64, slots: u32, layout: &SlotLayout) -> [u8; MESSAGE_BYTES] {
+    let mut fields = [0; FIELDS];
+    fields[..3].copy_from_slice(&[MARKER, generation, u64::from(slots)]);
+    for (camera, shape) in layout.shapes() {
+        let at = 3 + 3 * camera as usize;
+        fields[at..at + 3].copy_from_slice(&[
+            u64::from(shape.format().significant_bits()),
+            shape.width() as u64,
+            shape.height() as u64,
+        ]);
+    }
+    let mut message = [0; MESSAGE_BYTES];
+    let (chunks, _) = message.as_chunks_mut();
+    for (chunk, field) in chunks.iter_mut().zip(fields) {
+        *chunk = field.to_le_bytes();
+    }
+    message
+}
+
+/// Returns nothing for a message that no recorder of this version sends.
+fn decode(message: &[u8; MESSAGE_BYTES]) -> Option<(u64, u32, SlotLayout)> {
+    let mut fields = [0; FIELDS];
+    let (chunks, _) = message.as_chunks();
+    for (field, chunk) in fields.iter_mut().zip(chunks) {
+        *field = u64::from_le_bytes(*chunk);
+    }
+    let [marker, generation, slots, cameras @ ..] = fields;
+    if marker != MARKER {
+        return None;
+    }
+    let mut shapes = BTreeMap::new();
+    for (camera, &[bits, width, height]) in CameraName::ALL.into_iter().zip(cameras.as_chunks().0) {
+        if bits == 0 {
+            continue;
+        }
+        let format = PixelFormat::ALL
+            .into_iter()
+            .find(|format| u64::from(format.significant_bits()) == bits)?;
+        let region = ReadoutRegion::new(0, 0, width, height).ok()?;
+        shapes.insert(camera, ImageShape::new(region, format).ok()?);
+    }
+    let slots = u32::try_from(slots).ok().filter(|&slots| slots > 0)?;
+    Some((generation, slots, SlotLayout::new(&shapes).ok()?))
+}
+
+/// The recorder's pool did not arrive or cannot be used.
+#[derive(Debug)]
+pub enum ReceiveError {
+    /// The message is something else or comes from another version.
+    NotAPool,
+    Io(io::Error),
+}
+
+impl From<io::Error> for ReceiveError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl fmt::Display for ReceiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAPool => f.write_str("the recorder sent no usable description of image slots"),
+            Self::Io(_) => f.write_str("cannot take over the image slots of the recorder"),
+        }
+    }
+}
+
+impl Error for ReceiveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotAPool => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}

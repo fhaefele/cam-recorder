@@ -1,0 +1,19 @@
+[package]
+name = "cam-recorder-images"
+description = "Image slots in memory that the camera process fills and the recorder keeps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-model.workspace = true
+rustix = { workspace = true, features = ["mm", "net", "param"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

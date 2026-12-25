@@ -87,6 +87,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-images"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-model",
+ "proptest",
+ "rustix",
+]
+
+[[package]]
 name = "cam-recorder-model"
 version = "1.0.0-dev"
 

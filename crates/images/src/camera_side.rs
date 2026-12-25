@@ -1,0 +1,321 @@
+use std::{
+    collections::{BTreeSet, VecDeque},
+    error::Error,
+    fmt, io,
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering, fence},
+    },
+};
+
+use cam_recorder_model::CameraName;
+
+use crate::{
+    grant::{FilledSlot, Grant, InvalidMessage},
+    layout::{ImageShape, SlotLayout},
+    mapping::Mapping,
+    samples,
+};
+
+/// The camera process's side of the image slots.
+///
+/// It is made from what [`ImagePool::send_to`](crate::ImagePool::send_to)
+/// sends. All slots are read-only in this process except those being filled, so
+/// a stray write of the camera SDK ends this process instead of changing an
+/// image that the recorder keeps.
+#[derive(Debug)]
+pub struct CameraPool {
+    generation: u64,
+    slots: u32,
+    layout: SlotLayout,
+    mapping: Mapping,
+    grants: Mutex<Grants>,
+}
+
+#[derive(Debug)]
+struct Grants {
+    waiting: VecDeque<Grant>,
+    /// Slots that wait or are being filled.
+    held: Vec<bool>,
+    last_number: u64,
+}
+
+impl CameraPool {
+    pub(crate) fn new(generation: u64, slots: u32, layout: SlotLayout, mapping: Mapping) -> Self {
+        Self {
+            generation,
+            slots,
+            layout,
+            mapping,
+            grants: Mutex::new(Grants {
+                waiting: VecDeque::with_capacity(slots as usize),
+                held: vec![false; slots as usize],
+                last_number: 0,
+            }),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn slots(&self) -> u32 {
+        self.slots
+    }
+
+    pub fn layout(&self) -> &SlotLayout {
+        &self.layout
+    }
+
+    /// Adds a slot that the recorder allows this process to fill.
+    pub fn add_grant(&self, grant: Grant) -> Result<(), InvalidMessage> {
+        if grant.generation != self.generation {
+            return Err(InvalidMessage::OtherGeneration {
+                current: self.generation,
+                grant,
+            });
+        }
+        let mut grants = self.grants();
+        let held = *grants
+            .held
+            .get(grant.slot as usize)
+            .ok_or(InvalidMessage::NoSuchSlot {
+                slots: self.slots,
+                grant,
+            })?;
+        if held {
+            return Err(InvalidMessage::AlreadyGranted(grant));
+        }
+        if grant.number <= grants.last_number {
+            return Err(InvalidMessage::NotGranted(grant));
+        }
+        grants.last_number = grant.number;
+        grants.held[grant.slot as usize] = true;
+        grants.waiting.push_back(grant);
+        Ok(())
+    }
+
+    /// Opens a slot for the next group, without waiting for one.
+    pub fn begin(&self) -> Result<SlotWriter<'_>, BeginError> {
+        let grant = self
+            .grants()
+            .waiting
+            .pop_front()
+            .ok_or(BeginError::Exhausted { slots: self.slots })?;
+        // From here on, dropping the writer returns the grant.
+        let writer = SlotWriter {
+            pool: self,
+            grant,
+            complete: self
+                .layout
+                .shapes()
+                .map(|(camera, _)| (camera, false))
+                .collect(),
+            submitted: false,
+        };
+        self.mapping
+            .set_writable(self.layout.slot_range(grant.slot), true)
+            .map_err(BeginError::Protection)?;
+        Ok(writer)
+    }
+
+    fn grants(&self) -> MutexGuard<'_, Grants> {
+        // Every change of the grants is complete before anything can panic.
+        self.grants.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A slot that is being filled with the images of one group.
+///
+/// Dropping it without [`SlotWriter::finish`] keeps the slot for a later group.
+#[derive(Debug)]
+pub struct SlotWriter<'a> {
+    pool: &'a CameraPool,
+    grant: Grant,
+    complete: Vec<(CameraName, bool)>,
+    submitted: bool,
+}
+
+impl SlotWriter<'_> {
+    /// One writer per camera. They may be used on different threads at once.
+    pub fn images(&mut self) -> impl Iterator<Item = ImageWriter<'_>> {
+        let Self {
+            pool,
+            grant,
+            complete,
+            ..
+        } = self;
+        pool.layout
+            .placements()
+            .zip(complete)
+            .map(|((camera, placement), (_, complete))| ImageWriter {
+                camera,
+                shape: placement.shape,
+                words: pool
+                    .mapping
+                    .words(pool.layout.image_range(grant.slot, placement)),
+                complete,
+            })
+    }
+
+    /// Ends the right to write and returns the message for the recorder.
+    ///
+    /// Images that were not written completely are left out of the message.
+    pub fn finish(mut self) -> io::Result<FilledSlot> {
+        self.close()?;
+        self.submitted = true;
+        self.pool.grants().held[self.grant.slot as usize] = false;
+        // Pairs with the fence after the recorder receives the message.
+        fence(Ordering::Release);
+        Ok(FilledSlot {
+            grant: self.grant,
+            cameras: self
+                .complete
+                .iter()
+                .filter_map(|&(camera, complete)| complete.then_some(camera))
+                .collect::<BTreeSet<_>>(),
+        })
+    }
+
+    fn close(&self) -> io::Result<()> {
+        self.pool
+            .mapping
+            .set_writable(self.pool.layout.slot_range(self.grant.slot), false)
+    }
+}
+
+impl Drop for SlotWriter<'_> {
+    fn drop(&mut self) {
+        if !self.submitted {
+            // The slot stays with this process, so an open one does no harm.
+            let _ = self.close();
+            self.pool.grants().waiting.push_front(self.grant);
+        }
+    }
+}
+
+/// The place for the image of one camera.
+#[derive(Debug)]
+pub struct ImageWriter<'a> {
+    camera: CameraName,
+    shape: ImageShape,
+    words: &'a [AtomicU64],
+    complete: &'a mut bool,
+}
+
+impl ImageWriter<'_> {
+    pub fn camera(&self) -> CameraName {
+        self.camera
+    }
+
+    pub fn shape(&self) -> ImageShape {
+        self.shape
+    }
+
+    /// Copies an image as the camera delivers it.
+    ///
+    /// Mono10 and Mono12 samples arrive in the high bits of 16-bit
+    /// little-endian words and are stored in the low bits.
+    pub fn fill(self, delivered: &[u8]) -> Result<(), WrongImageSize> {
+        *self.complete = false;
+        if delivered.len() != self.shape.bytes() {
+            return Err(WrongImageSize {
+                camera: self.camera,
+                expected_bytes: self.shape.bytes(),
+                actual_bytes: delivered.len(),
+            });
+        }
+        samples::store(self.words, delivered, self.shape.format());
+        *self.complete = true;
+        Ok(())
+    }
+}
+
+/// No slot can be filled now.
+#[derive(Debug)]
+pub enum BeginError {
+    /// The recorder keeps or has not yet returned any slot.
+    Exhausted {
+        slots: u32,
+    },
+    Protection(io::Error),
+}
+
+impl fmt::Display for BeginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exhausted { slots } => write!(
+                f,
+                "retained image storage exhausted: all {slots} slots are in use"
+            ),
+            Self::Protection(_) => f.write_str("cannot open an image slot for writing"),
+        }
+    }
+}
+
+impl Error for BeginError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Exhausted { .. } => None,
+            Self::Protection(error) => Some(error),
+        }
+    }
+}
+
+/// A delivered image does not have the size that was agreed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrongImageSize {
+    pub camera: CameraName,
+    pub expected_bytes: usize,
+    pub actual_bytes: usize,
+}
+
+impl fmt::Display for WrongImageSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} delivered an image of {} B instead of {} B",
+            self.camera, self.actual_bytes, self.expected_bytes
+        )
+    }
+}
+
+impl Error for WrongImageSize {}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::{pool::ImagePool, test_support::Area};
+    use cam_recorder_model::{PixelFormat, ReadoutRegion};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn a_slot_is_writable_only_while_it_is_filled() {
+        let region = ReadoutRegion::new(0, 0, 300, 20).unwrap();
+        let shape = ImageShape::new(region, PixelFormat::Mono8).unwrap();
+        let layout = SlotLayout::new(&[(CameraName::Camera1, shape)].into()).unwrap();
+        let recorder = ImagePool::allocate(layout, 3.try_into().unwrap(), 1 << 20).unwrap();
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        recorder.send_to(&sender).unwrap();
+        let pool = CameraPool::receive_from(&receiver).unwrap();
+        for _ in 0..2 {
+            pool.add_grant(recorder.grant().unwrap()).unwrap();
+        }
+        let writable = || {
+            [0, 1, 2].map(|slot| {
+                let words = pool.mapping.words(pool.layout.slot_range(slot));
+                Area::containing(words.as_ptr() as usize).writable
+            })
+        };
+
+        assert_eq!(writable(), [false; 3]);
+        let first = pool.begin().unwrap();
+        assert_eq!(writable(), [true, false, false]);
+        let second = pool.begin().unwrap();
+        assert_eq!(writable(), [true, true, false]);
+        first.finish().unwrap();
+        assert_eq!(writable(), [false, true, false]);
+        drop(second);
+        assert_eq!(writable(), [false; 3]);
+    }
+}
