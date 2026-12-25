@@ -26,7 +26,7 @@ pub fn judge_segment(
     pairing: &PairingMonitor,
     audit: Option<&AuditDecision>,
 ) -> SegmentProof {
-    let confirmed = last_group < pairing.confirmed_groups();
+    let confirmed = pairing.confirmed().contains(&last_group);
     match (pairing.fault(), audit) {
         (Some(fault), _) if last_group >= fault.first_group() => SegmentProof::Refuted,
         (None, Some(AuditDecision::Mismatch { .. })) => SegmentProof::Refuted,

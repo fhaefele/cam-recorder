@@ -37,6 +37,14 @@ impl Camera {
         self
     }
 
+    /// Delays consecutive pulses, starting with `first`.
+    pub fn delayed(mut self, first: usize, delays_ns: impl IntoIterator<Item = Deviation>) -> Self {
+        for (deviation, delay) in self.deviations[first..].iter_mut().zip(delays_ns) {
+            *deviation = delay;
+        }
+        self
+    }
+
     pub fn timing(&self) -> CameraTiming {
         CameraTiming::new(self.exposure_us, self.readout_us).unwrap()
     }
@@ -104,9 +112,13 @@ impl Rig {
             .collect()
     }
 
-    /// Whether all frames of a group show the pulse with the same index as the
-    /// group, which is what a valid recording claims.
-    pub fn frame_is_true(&self, camera: usize, group: usize) -> bool {
-        self.cameras[camera].answered()[group] == group
+    /// Pulse that a camera shows in a group.
+    pub fn pulse(&self, camera: usize, group: usize) -> usize {
+        self.cameras[camera].answered()[group]
+    }
+
+    /// Whether the frames of a group show different pulses.
+    pub fn is_torn(&self, group: usize) -> bool {
+        (0..self.cameras.len()).any(|camera| self.pulse(camera, group) != self.pulse(0, group))
     }
 }

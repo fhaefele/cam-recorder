@@ -26,8 +26,8 @@ pub use pairing::{
     PairingFaultCause, PairingMonitor,
 };
 pub use pulses::{
-    AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, Inconclusive, PulseAudit,
-    PulseCountError, QuietBoundary, Unsettled,
+    AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, FramesMissing, Inconclusive,
+    PulseAudit, PulseCountError, QuietBoundary, Unsettled,
 };
 pub use segment::{SegmentProof, judge_segment};
 pub use transport::{

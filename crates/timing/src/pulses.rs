@@ -163,6 +163,13 @@ pub struct FrameMismatch {
     pub received: u64,
 }
 
+/// Frames of one camera that are known not to have arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramesMissing {
+    pub camera: usize,
+    pub frames: u64,
+}
+
 /// Why pulses and frames could not be compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inconclusive {
