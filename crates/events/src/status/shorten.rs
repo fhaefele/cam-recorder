@@ -187,8 +187,23 @@ fn shorten_other(mut fields: Fields, limit: usize) -> String {
         _ => true,
     });
     fields.insert(OMITTED.into(), true.into());
-    if let Some(line) = encode(&fields, limit) {
-        return line;
+    // An explanation is cut, but a part of a path or an address is worse than
+    // none.
+    let mut cut = fields.clone();
+    loop {
+        if let Some(line) = encode(&cut, limit) {
+            return line;
+        }
+        let Some((key, text)) = longest_text(&cut) else {
+            break;
+        };
+        if CAUSES.contains(&&*key) {
+            let half = text.chars().take(text.chars().count() / 2);
+            let half = half.collect::<String>().into();
+            cut.insert(key, half);
+        } else {
+            cut.remove(&key);
+        }
     }
     let cause = first_cause(&fields)
         .and_then(|(key, cause)| encode_with_text(minimal.clone(), key, cause, limit));
@@ -197,18 +212,32 @@ fn shorten_other(mut fields: Fields, limit: usize) -> String {
         .unwrap_or_else(|| name_only(&fields))
 }
 
+/// The value that takes the most space, if it is more than a word.
+fn longest_text(fields: &Fields) -> Option<(String, String)> {
+    const WORD_BYTES: usize = 32;
+    fields
+        .iter()
+        .filter_map(|(key, value)| Some((key, value.as_str()?, json::line(value).len())))
+        .filter(|&(key, _, length)| key != "event" && length > WORD_BYTES)
+        .max_by_key(|&(_, _, length)| length)
+        .map(|(key, text, _)| (key.clone(), text.to_owned()))
+}
+
+/// The keys of texts that explain a failure, the best one first.
+const CAUSES: [&str; 6] = [
+    "failure",
+    "failure_cause",
+    "error",
+    "reason",
+    "message",
+    "error_description",
+];
+
 /// The text that explains a failure best, with its key.
 fn first_cause(fields: &Fields) -> Option<(&'static str, &str)> {
-    const KEYS: [&str; 6] = [
-        "failure",
-        "failure_cause",
-        "error",
-        "reason",
-        "message",
-        "error_description",
-    ];
     let text = |value: &'_ Value| value.as_str().is_some_and(|text| !text.is_empty());
-    KEYS.into_iter()
+    CAUSES
+        .into_iter()
         .find_map(|key| {
             let value = fields.get(key).filter(|value| text(value))?;
             Some((key, value.as_str()?))
@@ -329,6 +358,41 @@ mod tests {
         let short = shortened(&startup, PIPE);
         assert_eq!(short["camera_count"], 2);
         assert_eq!(short.get("resolved_configuration"), None);
+    }
+
+    #[test]
+    fn a_long_cause_does_not_cost_the_short_facts() {
+        let failure = json!({"event": "cleanup-failure", "event_version": 2, "monotonic_ns": 5,
+            "acquisition_index": 1, "configuration_revision": 0, "stage": "runtime-log",
+            "error_type": "io", "message": "disk ".repeat(1800)});
+        let short = shortened(&failure, PIPE);
+        assert_eq!(short["stage"], "runtime-log");
+        assert_eq!(short["error_type"], "io");
+        let message = short["message"].as_str().unwrap();
+        assert!(message.len() > 1000 && failure["message"].as_str().unwrap().starts_with(message));
+
+        let fault = json!({"event": "integrity-fault", "event_version": 2, "monotonic_ns": 5,
+            "acquisition_index": 1, "configuration_revision": 0, "kind": "failed-observation",
+            "reason": "failed frame observation", "camera_id": "SYN-LEFT", "status": "corrupt",
+            "frame_id": null, "error_code": -2024, "error_description": "é".repeat(4096)});
+        for limit in [511, PIPE] {
+            let mut short = shortened(&fault, limit);
+            let description = short["error_description"].as_str().unwrap();
+            assert!(!description.is_empty());
+            short["error_description"] = fault["error_description"].clone();
+            short.as_object_mut().unwrap().remove(OMITTED);
+            assert_eq!(short, fault);
+        }
+
+        // A part of a path or an address is worse than none.
+        let retry = json!({"event": "recovery-retry", "event_version": 2, "monotonic_ns": 5,
+            "acquisition_index": 1, "configuration_revision": 0, "episode_attempts": 3,
+            "elapsed_ns": 7_000_000_000_u64, "reason": "no cameras", "path": "/data".repeat(900)});
+        let short = shortened(&retry, PIPE);
+        assert_eq!(short["episode_attempts"], 3);
+        assert_eq!(short["elapsed_ns"], 7_000_000_000_u64);
+        assert_eq!(short["reason"], "no cameras");
+        assert_eq!(short.get("path"), None);
     }
 
     proptest! {
