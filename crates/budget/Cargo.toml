@@ -13,5 +13,8 @@ cam-recorder-config.workspace = true
 cam-recorder-images.workspace = true
 rustix.workspace = true
 
+[dev-dependencies]
+rustix = { workspace = true, features = ["net"] }
+
 [lints]
 workspace = true

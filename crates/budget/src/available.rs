@@ -1,10 +1,11 @@
 use std::{
     error::Error,
     fmt, fs, io,
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
-use cam_recorder_images::ImagePool;
+use cam_recorder_images::{AllocateError, ImagePool, SlotLayout};
 
 /// The measurements that a session depends on.
 pub trait System {
@@ -69,30 +70,79 @@ impl Available {
         })
     }
 
-    /// Adds the memory of a pool that the session keeps using.
+    /// What the machine could provide if `pool` were freed.
     ///
-    /// The measurement no longer contains it, but the budget does.
-    pub fn with_kept_pool(self, pool: &ImagePool) -> Self {
-        Self {
-            memory_bytes: self.memory_bytes.saturating_add(pool.bytes()),
-            ..self
-        }
+    /// This is the question to ask while the cameras run, because the budget of
+    /// the changed or unchanged session contains a pool as well. It does not
+    /// matter whether images are in use at this time. [`replace_pool`] frees the
+    /// memory after the cameras have stopped, and it measures again.
+    pub fn measure_as_if_freed(
+        system: &impl System,
+        directory: &Path,
+        pool: &ImagePool,
+    ) -> Result<Self, MeasureError> {
+        let now = Self::measure(system, directory)?;
+        // Pages that were swapped out are part of the measurement already.
+        let pool_bytes = pool.resident_bytes().map_err(MeasureError::Pool)?;
+        Ok(Self {
+            memory_bytes: now.memory_bytes.saturating_add(pool_bytes),
+            ..now
+        })
     }
+}
 
-    /// Adds the memory of a pool that is freed before the session gets another.
-    ///
-    /// A single lease keeps the whole pool in memory, so a pool with retained
-    /// slots adds nothing. The camera process has to drop its side as well.
-    pub fn with_replaced_pool(self, pool: &ImagePool) -> Self {
-        if pool.usage().retained == 0 {
-            self.with_kept_pool(pool)
-        } else {
-            self
+/// Frees `old` and allocates a pool with another layout.
+///
+/// The cameras must have stopped, and the camera process must have dropped its
+/// side of the old pool. While images are in use, nothing is freed and the old
+/// pool comes back in the error. After any other error it is gone.
+pub fn replace_pool(
+    system: &impl System,
+    old: ImagePool,
+    layout: SlotLayout,
+    slots: NonZeroU32,
+) -> Result<ImagePool, ReplaceError> {
+    old.free().map_err(ReplaceError::ImagesInUse)?;
+    let available_bytes = system
+        .available_memory_bytes()
+        .map_err(|error| ReplaceError::Measure(MeasureError::Memory(error)))?;
+    ImagePool::allocate(layout, slots, available_bytes).map_err(ReplaceError::Allocate)
+}
+
+/// There is no pool with the new layout.
+#[derive(Debug)]
+pub enum ReplaceError {
+    /// The old pool, which still holds images that somebody uses.
+    ImagesInUse(ImagePool),
+    Measure(MeasureError),
+    Allocate(AllocateError),
+}
+
+impl fmt::Display for ReplaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ImagesInUse(_) => f.write_str(
+                "cannot replace retained image storage while old images remain leased; \
+                 release retained views and retry Apply",
+            ),
+            Self::Measure(error) => error.fmt(f),
+            Self::Allocate(error) => error.fmt(f),
         }
     }
 }
 
-/// The system did not say how much memory or disk space it has.
+impl Error for ReplaceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        // The messages already contain the ones of the errors themselves.
+        match self {
+            Self::ImagesInUse(_) => None,
+            Self::Measure(error) => error.source(),
+            Self::Allocate(error) => error.source(),
+        }
+    }
+}
+
+/// The system did not say how much memory or disk space there is.
 #[derive(Debug)]
 pub enum MeasureError {
     Memory(io::Error),
@@ -100,12 +150,14 @@ pub enum MeasureError {
         directory: PathBuf,
         source: io::Error,
     },
+    Pool(io::Error),
 }
 
 impl fmt::Display for MeasureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Memory(_) => f.write_str("Cannot measure available memory"),
+            Self::Pool(_) => f.write_str("Cannot measure the memory of the image pool"),
             Self::Disk { directory, .. } => write!(
                 f,
                 "Cannot measure free disk space at {}",
@@ -117,7 +169,7 @@ impl fmt::Display for MeasureError {
 
 impl Error for MeasureError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        let (Self::Memory(source) | Self::Disk { source, .. }) = self;
+        let (Self::Memory(source) | Self::Disk { source, .. } | Self::Pool(source)) = self;
         Some(source)
     }
 }

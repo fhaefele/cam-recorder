@@ -1,12 +1,23 @@
 //! What a session needs, from the text of its file to the refusal.
 
-use std::{collections::BTreeMap, io, os::unix::net::UnixStream, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::{self, IoSliceMut},
+    mem::MaybeUninit,
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    path::Path,
+};
 
 use cam_recorder_budget::{
-    Available, Budget, CannotRecord, EstimateTooLarge, MeasureError, Shortage, System, slot_layout,
+    Available, Budget, CannotRecord, EstimateTooLarge, MeasureError, ReplaceError, Shortage,
+    System, replace_pool, slot_layout,
 };
 use cam_recorder_config::{DeclaredSession, Settings};
-use cam_recorder_images::{CameraPool, ImagePool};
+use cam_recorder_images::{AllocateError, CameraPool, ImageLease, ImagePool};
+use rustix::{
+    fs::{FallocateFlags, fallocate},
+    net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg},
+};
 
 /// Two cameras unless `more` adds others.
 fn session(camera: &str, recording: &str, more: &str) -> Settings {
@@ -142,45 +153,142 @@ fn the_shared_memory_of_the_camera_process_is_part_of_the_peak() {
 
     // The pool is counted once, whether it is allocated already or not.
     let needed = u64::try_from(budget.peak_memory_bytes).unwrap();
-    let measured = Available {
-        memory_bytes: needed - pool.bytes(),
-        disk_bytes: u64::MAX,
+    let machine = Machine {
+        memory: Ok(needed - pool.bytes()),
+        disk: Ok(u64::MAX),
     };
-    assert_eq!(budget.shortages(&measured).len(), 1);
-    assert_eq!(budget.shortages(&measured.with_kept_pool(&pool)), []);
+    let srv = Path::new("/srv");
+    let now = Available::measure(&machine, srv).unwrap();
+    assert_eq!(budget.shortages(&now).len(), 1);
+    let freed = Available::measure_as_if_freed(&machine, srv, &pool).unwrap();
+    assert_eq!(budget.shortages(&freed), []);
 }
 
-#[test]
-fn a_replaced_pool_counts_as_available_only_if_it_can_be_freed() {
-    let settings = session(
-        "roi = [0, 0, 64, 64]",
-        "pre_trigger_frames = 1\npost_trigger_frames = 1",
+fn two_cameras(width: u32) -> Settings {
+    session(
+        &format!("roi = [0, 0, {width}, 64]"),
+        "pre_trigger_frames = 3\npost_trigger_frames = 5",
         "",
-    );
-    let slots = budget(&settings).pool_slots().unwrap();
-    let pool = ImagePool::allocate(slot_layout(&settings).unwrap(), slots, 1 << 20).unwrap();
+    )
+}
+
+fn allocate(settings: &Settings) -> ImagePool {
+    let slots = budget(settings).pool_slots().unwrap();
+    ImagePool::allocate(slot_layout(settings).unwrap(), slots, 1 << 24).unwrap()
+}
+
+/// One group that the recorder keeps, while the camera process is gone.
+fn retained_group(pool: &ImagePool) -> ImageLease {
     let (recorder, camera) = UnixStream::pair().unwrap();
     pool.send_to(&recorder).unwrap();
     let camera_side = CameraPool::receive_from(&camera).unwrap();
     camera_side.add_grant(pool.grant().unwrap()).unwrap();
     let filled = camera_side.begin().unwrap().finish().unwrap();
-    let lease = pool.accept(filled).unwrap();
-    drop(camera_side);
+    pool.accept(filled).unwrap()
+}
 
-    let measured = Available {
-        memory_bytes: 1000,
-        disk_bytes: 7,
+#[test]
+fn a_changed_image_size_is_checked_while_images_are_in_use() {
+    let (current, smaller) = (two_cameras(1280), two_cameras(1264));
+    let pool = allocate(&current);
+    let lease = retained_group(&pool);
+    // The current session fits exactly.
+    let needed = u64::try_from(budget(&current).peak_memory_bytes).unwrap();
+    let machine = Machine {
+        memory: Ok(needed - pool.bytes()),
+        disk: Ok(u64::MAX),
     };
-    let credited = Available {
-        memory_bytes: 1000 + pool.bytes(),
-        disk_bytes: 7,
-    };
-    assert_eq!(measured.with_replaced_pool(&pool), measured);
-    assert_eq!(measured.with_kept_pool(&pool), credited);
-    let pool = pool.free().unwrap_err();
+
+    let available = Available::measure_as_if_freed(&machine, Path::new("/srv"), &pool).unwrap();
+    assert_eq!(budget(&current).shortages(&available), []);
+    assert_eq!(budget(&smaller).shortages(&available), []);
     drop(lease);
-    assert_eq!(measured.with_replaced_pool(&pool), credited);
-    assert!(pool.free().is_ok());
+}
+
+#[test]
+fn a_pool_with_images_in_use_is_not_replaced() {
+    let (current, larger) = (two_cameras(1280), two_cameras(1296));
+    let pool = allocate(&current);
+    let generation = pool.generation();
+    let lease = retained_group(&pool);
+    let layout = slot_layout(&larger).unwrap();
+    let slots = budget(&larger).pool_slots().unwrap();
+    // The new pool fits only into the memory of the old one.
+    let short = Machine {
+        memory: Ok(1000),
+        disk: Ok(0),
+    };
+
+    let error = replace_pool(&short, pool, layout.clone(), slots).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "cannot replace retained image storage while old images remain leased; \
+         release retained views and retry Apply"
+    );
+    let ReplaceError::ImagesInUse(pool) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!((pool.generation(), pool.usage().retained), (generation, 1));
+
+    drop(lease);
+    let enough = Machine {
+        memory: Ok(1 << 24),
+        disk: Ok(0),
+    };
+    let pool = replace_pool(&enough, pool, layout.clone(), slots).unwrap();
+    assert_eq!(pool.layout(), &layout);
+    assert_ne!(pool.generation(), generation);
+
+    // The memory is measured again after the old pool is gone.
+    let error = replace_pool(&short, pool, layout, slots).unwrap_err();
+    assert!(matches!(
+        error,
+        ReplaceError::Allocate(AllocateError::NotEnoughMemory {
+            available_bytes: 1000,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn swapped_pages_of_a_pool_are_not_counted_twice() {
+    let pool = allocate(&two_cameras(1280));
+    let machine = Machine {
+        memory: Ok(1000),
+        disk: Ok(7),
+    };
+    let measure = || {
+        Available::measure_as_if_freed(&machine, Path::new("/srv"), &pool)
+            .unwrap()
+            .memory_bytes
+    };
+    assert_eq!(measure(), 1000 + pool.bytes());
+
+    // Removed pages stand for swapped ones, which no test can enforce.
+    let hole = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+    fallocate(memory_of(&pool), hole, 0, 3 * 4096).unwrap();
+    assert_eq!(measure(), 1000 + pool.bytes() - 3 * 4096);
+}
+
+/// The memory of a pool, as the camera process gets it.
+fn memory_of(pool: &ImagePool) -> OwnedFd {
+    let (recorder, camera) = UnixStream::pair().unwrap();
+    pool.send_to(&recorder).unwrap();
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut attachments = RecvAncillaryBuffer::new(&mut space);
+    let mut message = [0; 256];
+    recvmsg(
+        &camera,
+        &mut [IoSliceMut::new(&mut message)],
+        &mut attachments,
+        RecvFlags::CMSG_CLOEXEC,
+    )
+    .unwrap();
+    let mut attachments = attachments.drain();
+    match attachments.next() {
+        Some(RecvAncillaryMessage::ScmRights(mut descriptors)) => descriptors.next().unwrap(),
+        _ => panic!("the pool was sent without its memory"),
+    }
 }
 
 struct Machine {

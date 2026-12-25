@@ -5,9 +5,13 @@
 //! [`Budget::require`] refuses a session that does not fit. This is an upper
 //! bound for sessions with up to `recording_capacity` unfinished segments, not
 //! for all recordings of a session.
+//!
+//! A changed image size needs another pool. [`Available::measure_as_if_freed`]
+//! answers whether it would fit while the cameras still run, and
+//! [`replace_pool`] makes the change after they have stopped.
 
 mod available;
 mod estimate;
 
-pub use available::{Available, MeasureError, System, ThisMachine};
+pub use available::{Available, MeasureError, ReplaceError, System, ThisMachine, replace_pool};
 pub use estimate::{Budget, CannotRecord, EstimateTooLarge, Shortage, slot_layout};
