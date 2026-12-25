@@ -4,7 +4,7 @@ use std::{
     fmt,
     num::NonZeroU64,
     ops::Deref,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::SystemTime,
 };
 
@@ -54,6 +54,9 @@ impl DeclaredSession {
 
     /// Completes the session with the absolute path of its recording directory,
     /// which becomes part of the canonical JSON and its hash.
+    ///
+    /// One directory must not give several hashes, so a path with `.`, `..` or
+    /// a superfluous slash is refused. Links are for the caller to resolve.
     pub fn with_directory(self, directory: &Path) -> Result<RequestedSession, ConfigError> {
         Session::new(self.settings, directory).map(RequestedSession)
     }
@@ -195,7 +198,8 @@ impl fmt::Display for ReadbackError {
 impl Error for ReadbackError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Setting(error) => Some(error),
+            // The message already contains the one of the error itself.
+            Self::Setting(error) => error.source(),
             Self::OtherCameras { .. } | Self::MixedPixelFormats(_) => None,
         }
     }
@@ -219,6 +223,15 @@ impl Session {
         let refuse = |problem| ConfigError::new("recording.directory", problem);
         if !directory.is_absolute() {
             return Err(refuse("must resolve to an absolute path"));
+        }
+        let climbs = directory
+            .components()
+            .any(|part| part == Component::ParentDir);
+        let normal: PathBuf = directory.components().collect();
+        if climbs || normal.as_os_str() != directory.as_os_str() {
+            return Err(refuse(
+                "must resolve to a path without ., .. or extra slashes",
+            ));
         }
         let text = directory
             .to_str()
@@ -337,8 +350,17 @@ fn stem(
     })
 }
 
-/// Finds a template that cannot name any recording before the first one is due.
+/// Finds a template that some recording could not use before any is due.
+///
+/// Numbers from 1 to 10 stand for all others. The digits of a name matter only
+/// where one digit alone completes a refused name, as in `com7` or `take.h5`.
+/// Next to another digit it does not, so if 10 is accepted, every longer or
+/// padded number is too. The other tags have the same value in the whole session
+/// or always several characters, apart from `<unix>` in the first ten seconds of
+/// 1970.
 fn check_filename(settings: &Settings) -> Result<(), ConfigError> {
     let run = RunId::from_bytes([0; 16]);
-    stem(settings, SystemTime::UNIX_EPOCH, NonZeroU64::MIN, run).map(drop)
+    (1..=10)
+        .filter_map(NonZeroU64::new)
+        .try_for_each(|recording| stem(settings, SystemTime::UNIX_EPOCH, recording, run).map(drop))
 }

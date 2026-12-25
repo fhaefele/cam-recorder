@@ -1,12 +1,17 @@
 //! What a session file means, as seen by the programs that use it.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use cam_recorder_config::{
     AppliedSession, CameraReadback, CameraSettings, ConfigError, DeclaredSession,
     MAX_DOCUMENT_BYTES, Readback, ReadbackError, RequestedSession,
 };
-use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
+use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion, RunId};
 use proptest::prelude::*;
 
 const TWO_CAMERAS: &str = include_str!("data/two-cameras.toml");
@@ -194,6 +199,46 @@ fn unknown_keys_are_all_listed() {
     assert_eq!(error.to_string(), "extra is not a supported key");
     let error = parse(&format!("{TWO_CAMERAS}\n[camera5]\n")).unwrap_err();
     assert_eq!(error.field(), "camera5");
+}
+
+#[test]
+fn messages_stay_short_for_absurd_files() {
+    let many: String = (0..200_000).map(|n| format!("k{n} = 1\n")).collect();
+    let error = parse(&format!("{many}{TWO_CAMERAS}")).unwrap_err();
+    assert_eq!(error.field(), "k0");
+    assert!(error.to_string().contains("and 199990 more"), "{error}");
+    assert!(error.to_string().len() < 200);
+
+    // Characters of one to four bytes
+    for unit in ["k", "é", "…", "😀", "\\u0001"] {
+        let error = refused(&[(&format!("camera2.\"{}\"", unit.repeat(100_000)), "1")]);
+        assert!(error.field().starts_with("camera2."));
+        assert!(error.field().contains('…'));
+        assert!(error.to_string().len() < 600);
+    }
+}
+
+#[test]
+fn a_template_that_fails_for_a_later_recording_is_refused() {
+    for template in [
+        "take.h<recording>",
+        "take.H<recording:1>",
+        "a<recording>.h<recording>",
+    ] {
+        let error = refused(&[("recording.filename", &format!("\"{template}\""))]);
+        assert_eq!(error.field(), "recording.filename");
+        assert!(error.to_string().contains("5\""), "{error}");
+    }
+    for template in ["com<recording>", "LPT<recording>.x", "com<recording> .x"] {
+        refused(&[("recording.filename", &format!("\"{template}\""))]);
+    }
+    for template in [
+        "take.h<recording:02>",
+        "com<recording:2>",
+        "take.h<recording>x",
+    ] {
+        accepted(&[("recording.filename", &format!("\"{template}\""))]);
+    }
 }
 
 #[test]
@@ -465,6 +510,9 @@ fn an_unusable_readback_gives_no_applied_session() {
         panic!("a gain that is not a number was accepted");
     };
     assert_eq!(error.field(), "camera2.gain_db");
+    // Its message is part of that of the outer error.
+    let outer = ReadbackError::Setting(error);
+    assert!(std::error::Error::source(&outer).is_none());
 
     // The name of the recordings needs one width.
     let mut narrower = readback();
@@ -490,6 +538,29 @@ fn exposures_and_pulse_end_before_the_next_trigger() {
     );
     let error = timing(&[("hardware.pulse_width_us", "9000")]).unwrap_err();
     assert_eq!(error.field(), "hardware.pulse_width_us");
+
+    // An inherited exposure is named after each camera that uses it.
+    let session = accepted(&[
+        ("camera.exposure_time_us", "8500"),
+        ("camera1.exposure_time_us", "2000"),
+    ]);
+    let error = session.settings().check_timing().unwrap_err();
+    assert_eq!(error.field(), "camera2.exposure_time_us");
+}
+
+/// Earlier releases accept such a value and store its hash. Only settings that
+/// are integers themselves are limited to 64 bits.
+#[test]
+fn a_float_setting_may_be_written_as_an_integer_beyond_64_bits() {
+    let session = requested(&edited(&[(
+        "camera1.black_level",
+        "1180591620717411303425",
+    )]));
+    let json = session.canonical_json();
+    assert!(
+        json.contains(r#""black_level":1.1805916207174113e+21"#),
+        "{json}"
+    );
 }
 
 /// A TOML string that spells every character as an escape.
@@ -531,7 +602,9 @@ prop_compose! {
         rate in 1.0..10_000.0_f64,
         cameras in prop::collection::vec(camera(), 2..=4),
         serial in any::<String>().prop_filter("not empty", |text| !text.is_empty()),
-        directory in "/[^\u{0}]{0,12}",
+        directory in "(/[^/\u{0}]{1,4}){1,3}".prop_filter("normal form", |path| {
+            !path.split('/').any(|part| matches!(part, "." | ".."))
+        }),
         gain in positive(),
     ) -> String {
         let mut text = format!(
@@ -561,6 +634,25 @@ proptest! {
         prop_assert_eq!(again.effective_toml(), session.effective_toml());
     }
 
+    /// What loads can name every recording of the session.
+    #[test]
+    fn accepted_templates_name_every_recording(
+        template in "(com|LPT|h|\\.h|\\.|5|[1-9]| |a|<recording>|<recording:[1-3]>|<run>|<unix>|<day>|<cameras>){1,5}",
+        recording in prop_oneof![1..200_u64, any::<u64>()],
+        seconds in 1_000_000_000..5_000_000_000_u64,
+        run in any::<[u8; 16]>(),
+    ) {
+        let edits = [("recording.filename", format!("\"{template}\""))];
+        let Ok(session) = parse(&edited(&edits.each_ref().map(|(k, v)| (*k, v.as_str())))) else {
+            return Ok(());
+        };
+        let session = session.with_directory(Path::new("/r")).unwrap();
+        let recording = NonZeroU64::new(recording).unwrap_or(NonZeroU64::MIN);
+        let at = UNIX_EPOCH + Duration::from_secs(seconds);
+        let stem = session.recording_stem(at, recording, RunId::from_bytes(run));
+        prop_assert!(stem.is_ok(), "{template} {recording}: {stem:?}");
+    }
+
     #[test]
     fn arbitrary_values_never_panic(
         key in prop::sample::select(vec![
@@ -577,8 +669,18 @@ proptest! {
 }
 
 #[test]
-fn a_session_needs_an_absolute_recording_directory() {
-    for directory in ["recordings", "../x", "/a\0b"] {
+fn a_recording_directory_is_absolute_and_has_one_spelling() {
+    for directory in [
+        "recordings",
+        "../x",
+        "/a\0b",
+        "/a/",
+        "/a/.",
+        "/a/./b",
+        "/a/b/..",
+        "/a//b",
+        "//a",
+    ] {
         let error = parse(TWO_CAMERAS)
             .unwrap()
             .with_directory(Path::new(directory))

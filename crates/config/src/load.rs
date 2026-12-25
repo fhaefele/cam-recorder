@@ -7,7 +7,7 @@ use std::{
     fs::{File, Metadata},
     io,
     io::Read as _,
-    os::unix::fs::MetadataExt as _,
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Component, Path, PathBuf},
 };
 
@@ -30,7 +30,11 @@ pub struct LoadedSession {
     pub session: RequestedSession,
 }
 
-/// Reads the session file at `path`.
+/// Reads the session file at `path`, which must be a regular file with a UTF-8
+/// path.
+///
+/// A leading `~` is a name like any other here. The command that takes the path
+/// from the operator expands it to the home directory.
 ///
 /// Besides the file this looks at the symbolic links in `path` and in the
 /// recording directory, because the hash of a session covers the real path. The
@@ -40,12 +44,16 @@ pub fn load(path: &Path) -> Result<LoadedSession, LoadError> {
         path: path.to_owned(),
         problem,
     };
+    check_utf8(path).map_err(|error| fail(path, error.into()))?;
     let resolved = fs::canonicalize(path).map_err(|error| fail(path, error.into()))?;
-    let source = read_unchanged(&resolved).map_err(|problem| fail(&resolved, problem))?;
+    let source = check_utf8(&resolved)
+        .map_err(LoadProblem::from)
+        .and_then(|()| read_unchanged(&resolved, || ()))
+        .map_err(|problem| fail(&resolved, problem))?;
     let session = DeclaredSession::parse(&source)
         .and_then(|declared| {
             let base = resolved.parent().unwrap_or(Path::new("/"));
-            let directory = real_path(&base.join(declared.directory()))
+            let directory = real_path(base, declared.directory())
                 .map_err(|error| ConfigError::new("recording.directory", error))?;
             declared.with_directory(&directory)
         })
@@ -67,7 +75,7 @@ pub struct LoadError {
 #[derive(Debug)]
 pub enum LoadProblem {
     Read(io::Error),
-    /// Another program wrote the file at the same time.
+    /// Another program wrote, moved or replaced the file at the same time.
     Changed,
     Config(ConfigError),
 }
@@ -97,17 +105,33 @@ impl fmt::Display for LoadError {
 
 impl Error for LoadError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
+        // The message already contains the one of the problem itself.
         match &self.problem {
-            LoadProblem::Read(error) => Some(error),
+            LoadProblem::Read(error) => error.source(),
             LoadProblem::Changed => None,
-            LoadProblem::Config(error) => Some(error),
+            LoadProblem::Config(error) => error.source(),
         }
     }
 }
 
-fn read_unchanged(path: &Path) -> Result<Vec<u8>, LoadProblem> {
-    let mut file = File::open(path)?;
-    let before = file.metadata()?;
+fn check_utf8(path: &Path) -> io::Result<()> {
+    match path.to_str() {
+        Some(_) => Ok(()),
+        None => Err(invalid_input("the path is not UTF-8")),
+    }
+}
+
+fn invalid_input(problem: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, problem)
+}
+
+/// Reads the regular file at `path`, which must not contain symbolic links.
+///
+/// The recording directory is found from `path`, so the content must come from
+/// there and not from a file that a new link leads to. `after_reading` runs
+/// between reading and the check for changes.
+fn read_unchanged(path: &Path, after_reading: impl FnOnce()) -> Result<Vec<u8>, LoadProblem> {
+    let (mut file, before) = open_regular(path)?;
     let mut content = Vec::new();
     file.by_ref()
         .take(MAX_DOCUMENT_BYTES as u64 + 1)
@@ -116,13 +140,35 @@ fn read_unchanged(path: &Path) -> Result<Vec<u8>, LoadProblem> {
         let size = usize::try_from(before.len()).unwrap_or(usize::MAX);
         parse::check_size(size.max(content.len()))?;
     }
-    let after = file.metadata()?;
-    // The name may meanwhile belong to a new file that replaced this one.
-    let named = fs::metadata(path)?;
-    if version(&before) == version(&after) && version(&after) == version(&named) {
+    after_reading();
+    // Finding the state from before at the path also shows that the opened file
+    // is still the one with this name and was not written.
+    if fs::canonicalize(path)? == path && version(&fs::metadata(path)?) == version(&before) {
         Ok(content)
     } else {
         Err(LoadProblem::Changed)
+    }
+}
+
+/// Opens the file and returns its state before anything is read from it.
+fn open_regular(path: &Path) -> Result<(File, Metadata), LoadProblem> {
+    // The kind is checked on the opened file, so that nothing can take its place
+    // in between. Without O_NONBLOCK, opening a FIFO waits for a writer, and
+    // without O_NOCTTY a terminal could take over the process.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            // The path had no links when it was resolved.
+            Some(libc::ELOOP) => LoadProblem::Changed,
+            _ => LoadProblem::Read(error),
+        })?;
+    let before = file.metadata()?;
+    if before.is_file() {
+        Ok((file, before))
+    } else {
+        Err(invalid_input("not a regular file").into())
     }
 }
 
@@ -139,13 +185,17 @@ fn version(file: &Metadata) -> [i128; 5] {
     ]
 }
 
-/// Follows all symbolic links of an absolute path whose end need not exist.
+/// Follows all symbolic links of `path`, whose end need not exist. A relative
+/// path starts at `base`, which must be absolute and free of links.
+///
+/// `base` is taken as it is. Looking at it again could follow a link that has
+/// replaced a directory since, and leave the place the session file came from.
 ///
 /// Going up with `..` from something that exists but is not a directory is an
 /// error, because the system would refuse that path as well.
-fn real_path(path: &Path) -> io::Result<PathBuf> {
+fn real_path(base: &Path, path: &Path) -> io::Result<PathBuf> {
     let mut pending = steps(path);
-    let mut resolved = PathBuf::from("/");
+    let mut resolved = base.to_owned();
     let mut links = 0;
     while let Some(step) = pending.pop() {
         match step {
@@ -161,13 +211,13 @@ fn real_path(path: &Path) -> io::Result<PathBuf> {
             }
             Step::Down(name) => {
                 resolved.push(name);
-                // What cannot be inspected is reported when it is opened.
-                if fs::symlink_metadata(&resolved).is_ok_and(|found| found.is_symlink()) {
+                // This fails for everything but a link. What cannot be inspected
+                // is reported when it is opened.
+                if let Ok(target) = fs::read_link(&resolved) {
                     links += 1;
                     if links > MAX_SYMLINKS {
                         return Err(io::Error::other("too many levels of symbolic links"));
                     }
-                    let target = fs::read_link(&resolved)?;
                     resolved.pop();
                     pending.extend(steps(&target));
                 }
@@ -194,4 +244,120 @@ fn steps(path: &Path) -> Vec<Step> {
             Component::CurDir | Component::Prefix(_) => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::fs::symlink,
+        time::{Duration, SystemTime},
+    };
+
+    /// The directories `a` and `b`, each with a session file of the same size.
+    struct Files {
+        _directory: tempfile::TempDir,
+        root: PathBuf,
+        a: PathBuf,
+        b: PathBuf,
+    }
+
+    impl Files {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(directory.path()).unwrap();
+            for name in ["a", "b"] {
+                fs::create_dir(root.join(name)).unwrap();
+                fs::write(root.join(name).join("session.toml"), format!("in {name}")).unwrap();
+            }
+            Self {
+                _directory: directory,
+                a: root.join("a/session.toml"),
+                b: root.join("b/session.toml"),
+                root,
+            }
+        }
+
+        /// Moves the directory `a` away without touching the file in it.
+        fn move_a_away(&self) -> PathBuf {
+            let moved = self.root.join("moved");
+            fs::rename(self.root.join("a"), &moved).unwrap();
+            moved
+        }
+    }
+
+    /// Reads the file in `a` while `change` happens after its content was read.
+    fn read_a_during(change: impl FnOnce(&Files)) -> Result<Vec<u8>, LoadProblem> {
+        let files = Files::new();
+        read_unchanged(&files.a, || change(&files))
+    }
+
+    /// Reads the file in `a` after `change` happened to the resolved path.
+    fn read_a_after(change: impl FnOnce(&Files)) -> Result<Vec<u8>, LoadProblem> {
+        let files = Files::new();
+        change(&files);
+        read_unchanged(&files.a, || ())
+    }
+
+    fn assert_changed(result: Result<Vec<u8>, LoadProblem>) {
+        assert!(matches!(result, Err(LoadProblem::Changed)), "{result:?}");
+    }
+
+    #[test]
+    fn a_file_that_is_written_while_it_is_read_is_refused() {
+        assert_eq!(read_a_during(|_| ()).unwrap(), b"in a");
+        assert_changed(read_a_during(|files| {
+            fs::write(&files.a, "in a, longer").unwrap()
+        }));
+        assert_changed(read_a_during(|files| {
+            fs::write(&files.a, "in A").unwrap();
+            let file = File::options().write(true).open(&files.a).unwrap();
+            file.set_modified(SystemTime::now() + Duration::from_secs(5))
+                .unwrap();
+        }));
+    }
+
+    #[test]
+    fn a_file_that_is_replaced_while_it_is_read_is_refused() {
+        assert_changed(read_a_during(|files| {
+            fs::rename(&files.b, &files.a).unwrap()
+        }));
+        // The file that was read stays as it is in the next two cases.
+        assert_changed(read_a_during(|files| {
+            files.move_a_away();
+            fs::rename(files.root.join("b"), files.root.join("a")).unwrap();
+        }));
+        assert_changed(read_a_during(|files| {
+            symlink(files.move_a_away(), files.root.join("a")).unwrap();
+        }));
+        let removed = read_a_during(|files| fs::remove_file(&files.a).unwrap());
+        assert!(matches!(removed, Err(LoadProblem::Read(_))));
+    }
+
+    #[test]
+    fn a_resolved_path_that_becomes_a_link_is_refused() {
+        let link_a_to = |files: &Files, target: &Path| {
+            fs::remove_file(&files.a).unwrap();
+            symlink(target, &files.a).unwrap();
+        };
+        assert_changed(read_a_after(|files| link_a_to(files, &files.b)));
+        assert_changed(read_a_after(|files| link_a_to(files, &files.root)));
+        assert_changed(read_a_after(|files| {
+            files.move_a_away();
+            symlink(files.root.join("b"), files.root.join("a")).unwrap();
+        }));
+    }
+
+    #[test]
+    fn a_recording_directory_stays_at_a_base_that_becomes_a_link() {
+        let files = Files::new();
+        let base = files.root.join("a");
+        files.move_a_away();
+        symlink(files.root.join("b"), &base).unwrap();
+        let real = |written: &Path| real_path(&base, written).unwrap();
+        assert_eq!(real(Path::new("data/new")), base.join("data/new"));
+        assert_eq!(real(Path::new("../data")), files.root.join("data"));
+        // A link in the written path itself is followed.
+        assert_eq!(real(&base.join("data")), files.root.join("b/data"));
+    }
 }

@@ -78,6 +78,7 @@ name = "cam-recorder-config"
 version = "1.0.0-dev"
 dependencies = [
  "cam-recorder-model",
+ "libc",
  "num-bigint",
  "proptest",
  "sha2",

@@ -1,12 +1,18 @@
 //! Reading session files from disk.
 
 use std::{
+    ffi::OsStr,
     fs,
-    os::unix::fs::symlink,
+    io::ErrorKind,
+    os::unix::{ffi::OsStrExt as _, fs::symlink},
     path::{Path, PathBuf},
+    process::Command,
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
-use cam_recorder_config::{LoadProblem, LoadedSession, MAX_DOCUMENT_BYTES, load};
+use cam_recorder_config::{LoadError, LoadProblem, LoadedSession, MAX_DOCUMENT_BYTES, load};
 use tempfile::TempDir;
 
 const TWO_CAMERAS: &str = include_str!("data/two-cameras.toml");
@@ -131,4 +137,55 @@ fn an_oversized_file_is_refused_with_its_size() {
         problem.diagnostic_json().as_deref(),
         Some(r#"{"field":"configuration","actual":4195004,"unit":"bytes","maximum":4194304}"#)
     );
+}
+
+fn refused_before_reading(error: &LoadError) -> bool {
+    matches!(&error.problem, LoadProblem::Read(error) if error.kind() == ErrorKind::InvalidInput)
+}
+
+#[test]
+fn only_regular_files_are_read() {
+    let workspace = Workspace::new();
+    let fifo = workspace.root.join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for path in [fifo, workspace.root.clone(), PathBuf::from("/dev/zero")] {
+        // A thread, because a wrong implementation would wait here forever.
+        let (sender, receiver) = mpsc::channel();
+        let opened = path.clone();
+        thread::spawn(move || sender.send(load(&opened)).unwrap());
+        let error = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{} blocks", path.display()))
+            .unwrap_err();
+        assert!(refused_before_reading(&error), "{error}");
+    }
+}
+
+#[test]
+fn a_path_that_is_not_utf8_is_refused() {
+    let workspace = Workspace::new();
+    let file = workspace.write("session.toml", "data");
+    let unreadable = workspace.root.join(OsStr::from_bytes(b"session-\xff.toml"));
+    fs::rename(file, &unreadable).unwrap();
+    let link = workspace.root.join("link.toml");
+    symlink(&unreadable, &link).unwrap();
+    for path in [unreadable, link] {
+        assert!(refused_before_reading(&load(&path).unwrap_err()));
+    }
+}
+
+#[test]
+fn an_error_chain_shows_each_message_once() {
+    let workspace = Workspace::new();
+    let file = workspace.write("session.toml", "~/recordings");
+    for path in [file, workspace.root.join("missing.toml")] {
+        let error = load(&path).unwrap_err();
+        assert!(std::error::Error::source(&error).is_none(), "{error}");
+    }
 }
