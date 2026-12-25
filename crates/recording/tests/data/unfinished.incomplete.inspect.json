@@ -1,0 +1,320 @@
+{
+ "camera_list_complete": true,
+ "cameras": [
+  {
+   "accounting": {
+    "accepted_frames": 3,
+    "camera_dropped_frame_count": 0,
+    "camera_frame_corrupt_count": 0,
+    "expected_input_pulses": 3,
+    "generated_camera_triggers": 3,
+    "incomplete_frame_count": 0,
+    "source": "framegrabber_sdk",
+    "transport_events": 0,
+    "trigger_count_tolerance": 0
+   },
+   "available_frames": 3,
+   "dtype": "uint8",
+   "expected_observations": 5,
+   "frame_count": 3,
+   "frame_id_source": "sdk-dma-number",
+   "group": "Camera_1",
+   "hardware_id": "SYN-A",
+   "id": "SYN-A",
+   "image_bytes": 105,
+   "image_shape": [
+    5,
+    7
+   ],
+   "name": "camera1",
+   "observations": {
+    "by_status": {
+     "accepted": 3
+    },
+    "clock_sources": {
+     "host-monotonic": 3
+    },
+    "count": 3,
+    "device_clock_sources": {
+     "sdk-dma-transfer": 3
+    },
+    "device_timestamp_available_count": 3,
+    "raw_ticks_available_count": 3
+   },
+   "orientation": 0,
+   "post_trigger_observations": 1,
+   "pre_trigger_observations": 2,
+   "settings": {
+    "bit_depth": 8,
+    "black_level": 0.25,
+    "exposure_time_us": 1000.0,
+    "gain_db": 1.5,
+    "gamma": 1.0,
+    "image_shape": [
+     5,
+     7
+    ],
+    "pixel_format": "Mono8",
+    "reverse_horizontal": false,
+    "reverse_vertical": false,
+    "roi": [
+     16,
+     8,
+     7,
+     5
+    ]
+   },
+   "storage": {
+    "chunks": [
+     1,
+     5,
+     7
+    ],
+    "compression": "gzip",
+    "compression_opts": 4,
+    "fletcher32": true,
+    "shuffle": true
+   },
+   "timing": {
+    "clock_source": "sdk-dma-transfer",
+    "configured_rate_hz": 100.0,
+    "drift_ns": 0,
+    "drift_ppm": 0.0,
+    "frame_id_gaps": 0,
+    "interval_stddev_ns": 0.0,
+    "longest_interval_ns": 10000000,
+    "nonmonotonic_timestamps": 0,
+    "observed_frames": 3,
+    "stall_count": 0,
+    "sustained_drift": false
+   }
+  },
+  {
+   "accounting": {
+    "accepted_frames": 3,
+    "camera_dropped_frame_count": 0,
+    "camera_frame_corrupt_count": 0,
+    "expected_input_pulses": 3,
+    "generated_camera_triggers": 3,
+    "incomplete_frame_count": 0,
+    "source": "framegrabber_sdk",
+    "transport_events": 0,
+    "trigger_count_tolerance": 0
+   },
+   "available_frames": 3,
+   "dtype": "uint16",
+   "expected_observations": 5,
+   "frame_count": 3,
+   "frame_id_source": "sdk-dma-number",
+   "group": "Camera_3",
+   "hardware_id": "SYN-C",
+   "id": "SYN-C",
+   "image_bytes": 7200,
+   "image_shape": [
+    300,
+    4
+   ],
+   "name": "camera3",
+   "observations": {
+    "by_status": {
+     "accepted": 3
+    },
+    "clock_sources": {
+     "host-monotonic": 3
+    },
+    "count": 3,
+    "device_clock_sources": {
+     "sdk-dma-transfer": 3
+    },
+    "device_timestamp_available_count": 3,
+    "raw_ticks_available_count": 3
+   },
+   "orientation": 270,
+   "post_trigger_observations": 1,
+   "pre_trigger_observations": 2,
+   "settings": {
+    "bit_depth": 12,
+    "black_level": 0.25,
+    "exposure_time_us": 1001.0,
+    "gain_db": 1.5,
+    "gamma": 1.0,
+    "image_shape": [
+     300,
+     4
+    ],
+    "pixel_format": "Mono12",
+    "reverse_horizontal": true,
+    "reverse_vertical": false,
+    "roi": [
+     16,
+     8,
+     4,
+     300
+    ]
+   },
+   "storage": {
+    "chunks": [
+     1,
+     256,
+     4
+    ],
+    "compression": "gzip",
+    "compression_opts": 4,
+    "fletcher32": true,
+    "shuffle": true
+   },
+   "timing": {
+    "clock_source": "sdk-dma-transfer",
+    "configured_rate_hz": 100.0,
+    "drift_ns": 0,
+    "drift_ppm": 0.0,
+    "frame_id_gaps": 0,
+    "interval_stddev_ns": 0.0,
+    "longest_interval_ns": 10000000,
+    "nonmonotonic_timestamps": 0,
+    "observed_frames": 3,
+    "stall_count": 0,
+    "sustained_drift": false
+   }
+  }
+ ],
+ "configuration": {
+  "applied_configuration": {
+   "camera1": {
+    "hardware_id": "SYN-A",
+    "orientation_degrees": 0,
+    "roi": [
+     16,
+     8,
+     7,
+     5
+    ]
+   },
+   "camera3": {
+    "hardware_id": "SYN-C",
+    "orientation_degrees": 270,
+    "roi": [
+     16,
+     8,
+     4,
+     300
+    ]
+   },
+   "hardware": {
+    "applet": "Acq_QuadCXP12Area",
+    "board_serial": "SYN-BOARD",
+    "frame_rate_hz": 100.0
+   },
+   "recording": {
+    "post_trigger_frames": 3,
+    "pre_trigger_frames": 2
+   },
+   "schema_version": 2
+  },
+  "configuration_revision": 6,
+  "configuration_sha256": "689685c98501b6359c79e181cac19d4a2f830d8d71184af03e2e4253ddda14da",
+  "effective_toml_available": true,
+  "fps": 100.0,
+  "post_trigger_frames": 3,
+  "pre_trigger_frames": 2,
+  "requested_configuration": {
+   "camera1": {
+    "hardware_id": "SYN-A",
+    "orientation_degrees": 0,
+    "roi": [
+     16,
+     8,
+     7,
+     5
+    ]
+   },
+   "camera3": {
+    "hardware_id": "SYN-C",
+    "orientation_degrees": 270,
+    "roi": [
+     16,
+     8,
+     4,
+     300
+    ]
+   },
+   "hardware": {
+    "applet": "Acq_QuadCXP12Area",
+    "board_serial": "SYN-BOARD",
+    "frame_rate_hz": 100.5
+   },
+   "recording": {
+    "post_trigger_frames": 3,
+    "pre_trigger_frames": 2
+   },
+   "schema_version": 2
+  },
+  "requested_configuration_sha256": "73eaa6a4b653af65c71d8213e727066a177d4bacd9881b875cf5eb206df4d1ca"
+ },
+ "errors": [],
+ "evidence": {
+  "by_camera": {},
+  "by_kind": {},
+  "count": 0,
+  "entries": []
+ },
+ "kind": "artifact",
+ "layout": {
+  "cam_recorder_schema_version": 4,
+  "source": "cam-recorder"
+ },
+ "losses": [
+  "stopped by the operator"
+ ],
+ "metadata_budget_bytes": 67108864,
+ "metadata_budget_exhausted": false,
+ "metadata_only": true,
+ "recording": {
+  "capture_complete": false,
+  "completion_state": "incomplete",
+  "failure_cause": "stopped by the operator",
+  "trigger_frame_index": 2,
+  "trigger_timestamp_ns": 7015000000,
+  "valid": false
+ },
+ "rejected_triggers": {
+  "by_reason": {
+   "not_armed": 1,
+   "writer_busy": 1
+  },
+  "by_source": {
+   "front-gpi0": 1,
+   "keyboard": 1
+  },
+  "count": 2,
+  "limit": "",
+  "omitted_count": 0
+ },
+ "report_format_version": 1,
+ "size_bytes": 51855,
+ "trigger": {
+  "acknowledgement_failure": "",
+  "acknowledgement_high_completed_ns": 7015000104,
+  "acknowledgement_high_started_ns": 7015000103,
+  "acknowledgement_low_completed_ns": 7015000106,
+  "acknowledgement_low_started_ns": 7015000105,
+  "acknowledgement_route_startup_json": "{\"line\":\"GPO1\"}",
+  "acknowledgement_route_startup_validated": true,
+  "boundary_camera_id": [
+   "SYN-A",
+   "SYN-C"
+  ],
+  "boundary_committed_ns": 7015000102,
+  "boundary_frame_id": [
+   1001,
+   2001
+  ],
+  "configured_input": "Ctrl+R",
+  "decision": "accepted",
+  "decision_timestamp_ns": 7015000101,
+  "event_id": "/synthetic/clip.h5",
+  "request_detected_ns": 7015000100,
+  "request_source": "keyboard"
+ },
+ "warnings": []
+}
