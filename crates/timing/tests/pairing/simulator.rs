@@ -1,0 +1,112 @@
+//! A camera group that answers pulses, for tests of the pairing monitor.
+
+use std::collections::BTreeSet;
+
+use cam_recorder_timing::{CameraTiming, Delivery, FrameRate, PairingMonitor};
+
+/// Transfer end of a frame, relative to its pulse, beyond the expected time.
+pub type Deviation = i64;
+
+#[derive(Clone, Debug)]
+pub struct Camera {
+    pub exposure_us: f64,
+    pub readout_us: f64,
+    /// Pulses that this camera does not answer.
+    pub skipped: BTreeSet<usize>,
+    /// Deviation of each pulse in ns.
+    pub deviations: Vec<Deviation>,
+}
+
+impl Camera {
+    pub fn steady(pulses: usize) -> Self {
+        Self {
+            exposure_us: 4000.0,
+            readout_us: 4680.0,
+            skipped: BTreeSet::new(),
+            deviations: vec![0; pulses],
+        }
+    }
+
+    pub fn skipping(mut self, pulses: &[usize]) -> Self {
+        self.skipped.extend(pulses);
+        self
+    }
+
+    pub fn deviating(mut self, pulse: usize, ns: Deviation) -> Self {
+        self.deviations[pulse] = ns;
+        self
+    }
+
+    pub fn timing(&self) -> CameraTiming {
+        CameraTiming::new(self.exposure_us, self.readout_us).unwrap()
+    }
+
+    /// Pulse behind each frame, in the order of delivery.
+    pub fn answered(&self) -> Vec<usize> {
+        (0..self.deviations.len())
+            .filter(|pulse| !self.skipped.contains(pulse))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Rig {
+    pub rate_hz: f64,
+    /// How much slower the generator runs than its rate says.
+    pub slow_ppm: f64,
+    pub cameras: Vec<Camera>,
+}
+
+impl Rig {
+    pub fn at(rate_hz: f64, cameras: Vec<Camera>) -> Self {
+        Self {
+            rate_hz,
+            slow_ppm: 0.0,
+            cameras,
+        }
+    }
+
+    pub fn rate(&self) -> FrameRate {
+        FrameRate::from_hz(self.rate_hz).unwrap()
+    }
+
+    pub fn monitor(&self) -> PairingMonitor {
+        let timings: Vec<_> = self.cameras.iter().map(Camera::timing).collect();
+        PairingMonitor::new(self.rate(), &timings)
+    }
+
+    fn transfer_ns(&self, camera: &Camera, pulse: usize) -> u64 {
+        let period_ns = 1e9 / self.rate_hz * (1.0 + self.slow_ppm / 1e6);
+        let frame_ns = (camera.exposure_us + camera.readout_us) * 1000.0;
+        let ideal = 7_000_000_000.0 + pulse as f64 * period_ns + frame_ns;
+        (ideal.round() as i64 + camera.deviations[pulse])
+            .try_into()
+            .unwrap()
+    }
+
+    /// Groups as a receiver sees them: the next frame of every camera, with
+    /// numbers that hide the skipped pulses.
+    pub fn groups(&self) -> Vec<Vec<Option<Delivery>>> {
+        let answered: Vec<_> = self.cameras.iter().map(Camera::answered).collect();
+        let count = answered.iter().map(Vec::len).min().unwrap_or(0);
+        (0..count)
+            .map(|group| {
+                let frames = self.cameras.iter().zip(&answered);
+                frames
+                    .map(|(camera, answered)| {
+                        Some(Delivery {
+                            number: group as u64 + 1,
+                            timestamp_ns: Some(self.transfer_ns(camera, answered[group])),
+                        })
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Whether all frames of a group show the pulse with the same index as the
+    /// group, which is what a valid recording claims.
+    pub fn frame_is_true(&self, camera: usize, group: usize) -> bool {
+        self.cameras[camera].answered()[group] == group
+    }
+}
