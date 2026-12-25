@@ -92,6 +92,9 @@ impl Mapping {
         // the recorder has to wait for it before it can start another camera
         // process.
         mapping.advise(Advice::LinuxDontDump)?;
+        // A forked child would otherwise keep write access to an open slot after
+        // this process has ended and the slot has been granted again.
+        mapping.advise(Advice::LinuxDontFork)?;
         mapping.reserve_pages()?;
         Ok(mapping)
     }

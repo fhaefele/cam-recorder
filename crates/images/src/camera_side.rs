@@ -287,17 +287,60 @@ mod tests {
     use super::*;
     use crate::{pool::ImagePool, test_support::Area};
     use cam_recorder_model::{PixelFormat, ReadoutRegion};
-    use std::os::unix::net::UnixStream;
+    use std::{
+        fs::File,
+        os::{fd::AsRawFd, unix::net::UnixStream},
+    };
 
-    #[test]
-    fn a_slot_is_writable_only_while_it_is_filled() {
+    fn connected(slots: u32) -> (ImagePool, CameraPool) {
         let region = ReadoutRegion::new(0, 0, 300, 20).unwrap();
         let shape = ImageShape::new(region, PixelFormat::Mono8).unwrap();
         let layout = SlotLayout::new(&[(CameraName::Camera1, shape)].into()).unwrap();
-        let recorder = ImagePool::allocate(layout, 3.try_into().unwrap(), 1 << 20).unwrap();
+        let recorder = ImagePool::allocate(layout, slots.try_into().unwrap(), 1 << 20).unwrap();
         let (sender, receiver) = UnixStream::pair().unwrap();
         recorder.send_to(&sender).unwrap();
         let pool = CameraPool::receive_from(&receiver).unwrap();
+        (recorder, pool)
+    }
+
+    #[test]
+    fn a_forked_child_cannot_change_an_open_slot() {
+        let (recorder, pool) = connected(1);
+        pool.add_grant(recorder.grant().unwrap()).unwrap();
+        let mut slot = pool.begin().unwrap();
+        slot.images().next().unwrap().fill(&[0x5a; 6000]).unwrap();
+        let address = pool.mapping.words(0..8).as_ptr();
+        let zeros = File::open("/dev/zero").unwrap();
+
+        // Reading into the slot fails without a signal, and thus without a crash
+        // report, if the child may not write there.
+        // SAFETY: The child of this threaded process only makes system calls. The
+        // kernel checks the address, and the words may change at any time.
+        let child = unsafe {
+            let child = libc::fork();
+            if child == 0 {
+                let changed = libc::read(zeros.as_raw_fd(), address.cast_mut().cast(), 8);
+                libc::_exit(i32::from(changed > 0));
+            }
+            child
+        };
+        assert!(child > 0);
+        let mut status = -1;
+        // SAFETY: `status` is valid for the call, and the child is not waited for
+        // anywhere else.
+        assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
+        assert_eq!(status, 0, "the child wrote to the slot");
+
+        let lease = recorder.accept(slot.finish().unwrap()).unwrap();
+        let mut row = [0; 300];
+        let image = lease.image(CameraName::Camera1).unwrap();
+        image.copy_rows(0..1, &mut row);
+        assert_eq!(row, [0x5a; 300]);
+    }
+
+    #[test]
+    fn a_slot_is_writable_only_while_it_is_filled() {
+        let (recorder, pool) = connected(3);
         for _ in 0..2 {
             pool.add_grant(recorder.grant().unwrap()).unwrap();
         }

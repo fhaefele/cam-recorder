@@ -13,6 +13,7 @@ cam-recorder-model.workspace = true
 rustix = { workspace = true, features = ["mm", "net", "param"] }
 
 [dev-dependencies]
+libc.workspace = true
 proptest.workspace = true
 
 [lints]

@@ -163,7 +163,7 @@ impl ImagePool {
     ///
     /// Call this only after the process has ended, which waiting for it proves.
     /// Until then it could still write to these slots after they were granted
-    /// again.
+    /// again. Children that it forked do not have the slots.
     pub fn reclaim_granted(&self) {
         self.shared.ledger().reclaim_granted();
     }
