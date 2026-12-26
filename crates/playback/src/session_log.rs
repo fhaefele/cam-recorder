@@ -1,13 +1,14 @@
 //! What a recording does not know about its cameras but the log of its session
 //! does.
 
+use crate::file_state::FileState;
 use cam_recorder_events::{Decision, Decoded, EventBody, LogReader, Request};
 use cam_recorder_recording::Contents;
 use serde_json::{Map, Value};
 use std::{
     fs::File,
     io::{self, BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const FILE_NAME: &str = "runtime.jsonl";
@@ -66,9 +67,19 @@ pub(crate) fn readout_times_us(path: &Path, contents: &Contents) -> Result<Vec<f
     Ok(times)
 }
 
-fn open_beside(recording: &Path) -> io::Result<BufReader<File>> {
+/// Changes when the log beside a recording appears or grows.
+pub(crate) fn state(recording: &Path) -> Option<FileState> {
+    let metadata = path_beside(recording).and_then(|path| path.metadata());
+    Some(FileState::of(&metadata.ok()?))
+}
+
+fn path_beside(recording: &Path) -> io::Result<PathBuf> {
     // A link can lead to a recording in another directory.
-    let path = recording.canonicalize()?.with_file_name(FILE_NAME);
+    Ok(recording.canonicalize()?.with_file_name(FILE_NAME))
+}
+
+fn open_beside(recording: &Path) -> io::Result<BufReader<File>> {
+    let path = path_beside(recording)?;
     // Opening a pipe would wait for somebody who writes to it.
     if !path.metadata()?.is_file() {
         return Err(io::Error::new(

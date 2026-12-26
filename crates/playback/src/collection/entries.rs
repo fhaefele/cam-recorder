@@ -251,6 +251,14 @@ impl Entries {
         self.forget_closed();
     }
 
+    /// Replaces a recording by the same one with other positions if it is still
+    /// open.
+    pub(super) fn renew(&mut self, id: RecordingId, clip: &Arc<Clip>) {
+        if let Some((_, open)) = self.open.iter_mut().find(|(open, _)| *open == id) {
+            *open = Arc::clone(clip);
+        }
+    }
+
     fn forget_closed(&mut self) {
         let open: Vec<_> = self.open.iter().map(|(id, _)| *id).collect();
         self.all

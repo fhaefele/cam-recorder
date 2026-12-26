@@ -134,7 +134,7 @@ impl Player {
                 None => return Ok(Response::json(&Value::Null)),
             },
         };
-        let clip = self.collection.clip(id)?;
+        let clip = self.collection.clip_with_log(id)?;
         Ok(self.describe(id, &clip))
     }
 
@@ -230,10 +230,9 @@ impl Player {
 }
 
 /// Saturates only for numbers that no recording has.
-fn trigger_relative(positions: &Positions, position: u64) -> i64 {
-    positions
-        .first_trigger_relative()
-        .saturating_add_unsigned(position)
+fn trigger_relative(positions: &Positions, position: u64) -> Option<i64> {
+    let first = positions.first_trigger_relative()?;
+    Some(first.saturating_add_unsigned(position))
 }
 
 fn recording_id(query: &Query, name: &str) -> Result<Option<RecordingId>> {
@@ -283,7 +282,7 @@ struct RecordingDocument<'a> {
 enum PositionsDocument<'a> {
     Known {
         position_count: u64,
-        first_trigger_relative: i64,
+        first_trigger_relative: Option<i64>,
     },
     Unknown {
         error: &'a str,

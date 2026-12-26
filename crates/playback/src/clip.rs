@@ -3,16 +3,20 @@
 use crate::{
     alignment::{Alignment, Cell, align},
     file_state::FileState,
-    transfer_times,
+    session_log, transfer_times,
 };
 use cam_recorder_model::{Orientation, PixelFormat};
 use cam_recorder_recording::{Camera, Contents, Playback, Recording, Samples, Timeline};
-use std::{fmt, path::Path};
+use std::{fmt, path::Path, sync::Arc};
 
 /// An answer has one image of each camera.
 pub(crate) const MAX_CAMERAS: usize = 8;
-/// Samples of all cameras at one position.
-const MAX_GROUP_BYTES: u64 = 96 << 20;
+/// The images of all cameras at one position, as they are shown. A packet has
+/// room for them even if they cannot be compressed. Four cameras with
+/// 2448 x 2048 pixels need less than half of it.
+const MAX_GROUP_BYTES: u64 = 128 << 20;
+/// Coloured marks need this many. Stored samples have one or two.
+const SHOWN_BYTES_PER_PIXEL: u64 = 3;
 
 /// By what the images of several cameras are put side by side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,11 +63,12 @@ impl Positions {
         }
     }
 
-    /// The number of the first position relative to the trigger, which has 0.
-    pub fn first_trigger_relative(&self) -> i64 {
+    /// The number of the first position relative to the trigger, which has 0, or
+    /// `None` if it is not known where the trigger is.
+    pub fn first_trigger_relative(&self) -> Option<i64> {
         match self {
             Self::Timestamps(alignment) => alignment.first_trigger_relative(),
-            Self::Recorded(timeline) => timeline.first_trigger_relative(),
+            Self::Recorded(timeline) => Some(timeline.first_trigger_relative()),
         }
     }
 
@@ -93,12 +98,16 @@ pub struct ClipCamera {
 }
 
 /// A recording whose images can be shown.
+#[derive(Clone)]
 pub struct Clip {
-    recording: Recording,
+    recording: Arc<Recording>,
     file: FileState,
+    /// The log of the session before it was read. It is not there if the
+    /// recording was copied first.
+    log: Option<FileState>,
     cameras: Vec<ClipCamera>,
-    timestamps: Result<Positions, String>,
-    recorded: Result<Positions, String>,
+    timestamps: Result<Arc<Positions>, String>,
+    recorded: Result<Arc<Positions>, String>,
 }
 
 /// An open recording that is known to have images to show.
@@ -131,23 +140,35 @@ impl Clip {
         let Checked { recording, file } = checked;
         let cameras = cameras(recording.contents())?;
         let recorded = match recording.playback() {
-            Playback::Ready(timeline) => Ok(Positions::Recorded(timeline.clone())),
+            Playback::Ready(timeline) => Ok(Arc::new(Positions::Recorded(timeline.clone()))),
             Playback::PositionsUnknown(problem) | Playback::Refused(problem) => {
                 Err(problem.clone())
             }
             Playback::Unpublished(problem) => Err((*problem).into()),
         };
-        let timestamps = if cameras.len() < 2 {
-            Err("one camera needs no alignment".into())
-        } else {
-            align_cameras(&recording, path)
-        };
+        let log = session_log::state(path);
+        let timestamps = align_cameras(&recording, path);
         Ok(Self {
-            recording,
+            recording: Arc::new(recording),
             file,
+            log,
             cameras,
-            timestamps: timestamps.map(Positions::Timestamps),
+            timestamps,
             recorded,
+        })
+    }
+
+    /// The same recording aligned with the log that is beside `path` now, or
+    /// nothing if that can make no difference.
+    pub(crate) fn with_new_log(&self, path: &Path) -> Option<Self> {
+        let log = session_log::state(path);
+        if self.timestamps.is_ok() || log == self.log {
+            return None;
+        }
+        Some(Self {
+            log,
+            timestamps: align_cameras(&self.recording, path),
+            ..self.clone()
         })
     }
 
@@ -171,7 +192,7 @@ impl Clip {
             Order::Timestamps => &self.timestamps,
             Order::Recorded => &self.recorded,
         };
-        positions.as_ref().map_err(String::as_str)
+        positions.as_deref().map_err(String::as_str)
     }
 
     /// What to show unless somebody asks for something else. Several cameras are
@@ -203,11 +224,15 @@ impl Clip {
     }
 }
 
-fn align_cameras(recording: &Recording, path: &Path) -> Result<Alignment, String> {
+fn align_cameras(recording: &Recording, path: &Path) -> Result<Arc<Positions>, String> {
+    if recording.contents().cameras.len() < 2 {
+        return Err("one camera needs no alignment".into());
+    }
     let cameras = transfer_times::comparable(recording, path)?;
     let rate = recording.contents().configuration.frame_rate();
     let rate = rate.ok_or("the frame rate is unknown")?;
-    align(rate, &cameras).map_err(|error| error.to_string())
+    let alignment = align(rate, &cameras).map_err(|error| error.to_string())?;
+    Ok(Arc::new(Positions::Timestamps(alignment)))
 }
 
 fn cameras(contents: &Contents) -> Result<Vec<ClipCamera>, String> {
@@ -217,11 +242,8 @@ fn cameras(contents: &Contents) -> Result<Vec<ClipCamera>, String> {
     }
     let mut bytes = contents.cameras.iter().map(|camera| {
         let images = camera.stored_images.as_ref()?;
-        let sample_bytes = camera.pixel_format()?.bytes_per_sample() as u64;
-        images
-            .width
-            .checked_mul(images.height)?
-            .checked_mul(sample_bytes)
+        let pixels = images.width.checked_mul(images.height)?;
+        pixels.checked_mul(SHOWN_BYTES_PER_PIXEL)
     });
     let total = bytes.try_fold(0_u64, |total, bytes| total.checked_add(bytes?));
     if total.is_none_or(|total| total > MAX_GROUP_BYTES) {

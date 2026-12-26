@@ -25,6 +25,8 @@ pub struct Camera {
     /// Only the log of the session has it.
     pub readout_us: f64,
     pub first_id: u64,
+    /// Samples that no compression makes smaller.
+    pub is_noise: bool,
     pub frames: Vec<Frame>,
 }
 
@@ -69,12 +71,20 @@ impl Camera {
             exposure_us: 1000.0,
             readout_us: 2000.0,
             first_id: u64::from(slot) * 1000,
+            is_noise: false,
             frames: pulses.into_iter().map(frame).collect(),
         }
     }
 
     pub fn sample(&self, shade: u16, frame: usize, row: usize, column: usize) -> u16 {
         let place = row * self.width + column;
+        if self.is_noise {
+            // The step of the SplitMix64 generator.
+            let mut mixed = (place as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            return (mixed >> (64 - self.bits)) as u16;
+        }
         let start = usize::from(shade) + frame * 41 + self.slot as usize * 101;
         ((start + place) % (1 << self.bits)) as u16
     }

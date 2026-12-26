@@ -60,15 +60,18 @@ fn a_camera_that_is_one_frame_behind_is_paired_by_time_and_its_gap_stays_visible
 
 #[test]
 fn a_skipped_pulse_and_a_late_stretch_are_marked_and_not_filled() {
-    let mut late = Camera::new(2, (0..4).chain(5..12));
+    let mut late = Camera::new(2, (0..4).chain(5..19));
     for (frame, late_ns) in [(6, 1_600_000), (7, 1_200_000), (8, 700_000)] {
         late.frames[frame].late_ns = late_ns;
     }
-    let recording = Recording::new(vec![Camera::new(1, 0..11), late]);
+    let recording = Recording::new(vec![Camera::new(1, 0..18), late]);
     let (_directory, browser) = written(&recording);
     assert_eq!(
         shown(&browser, &recording, "timestamps"),
-        ["0 1 2 3 4 5 6 7 8 9 10 -", "0 1 2 3 - 4 5 ? ? ? 9 10"]
+        [
+            "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 -",
+            "0 1 2 3 - 4 5 ? ? ? 9 10 11 12 13 14 15 16 17"
+        ]
     );
 }
 
@@ -136,6 +139,55 @@ fn without_a_usable_log_the_reason_is_given_and_nothing_is_guessed() {
         assert_eq!(browser.frame(id, 0, "timestamps").err().unwrap(), error);
         assert_eq!(shown(&browser, &recording, "recorded").len(), 2);
     }
+}
+
+/// Its images cannot be paired, and nothing about the others follows from that.
+#[test]
+fn a_camera_with_a_wrong_readout_time_does_not_move_the_trigger() {
+    let recording = Recording::new((1..4).map(|slot| Camera::new(slot, 0..10)).collect());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let mut wrong = recording.clone();
+    wrong.cameras[2].readout_us += 3000.0;
+    fs::write(directory.path().join("runtime.jsonl"), wrong.log(&path)).unwrap();
+    let browser = Browser::of_files(&[&path]);
+    let described = browser.recording();
+    assert_eq!(described["timestamps"]["first_trigger_relative"], -2);
+    let id = described["recording_id"].as_str().unwrap();
+    let trigger = browser.frame(id, 2, "timestamps").unwrap();
+    assert_eq!(trigger.header["trigger_relative"], 0);
+    assert_eq!(trigger.header["cameras"][0]["image_number"], 2);
+    let all = "0 1 2 3 4 5 6 7 8 9";
+    let doubted = "? ? ? ? ? ? ? ? ? ?";
+    assert_eq!(
+        shown(&browser, &recording, "timestamps"),
+        [all, all, doubted]
+    );
+}
+
+/// Copying a session can bring the recording first and a part of the log later.
+#[test]
+fn a_log_that_arrives_later_is_used_when_the_recording_is_selected_again() {
+    let recording = Recording::simple(0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let browser = Browser::of_files(&[&path]);
+    let id = browser.ids("clip.h5").remove(0);
+    let log = recording.log(&path);
+    let select = |log: &str| {
+        fs::write(directory.path().join("runtime.jsonl"), log).unwrap();
+        browser.select(&id).unwrap()
+    };
+    let half = select(&log[..log.len() / 2]);
+    let error = half["timestamps"]["error"].as_str().unwrap();
+    assert!(error.contains("does not contain its request"), "{error}");
+    let whole = select(&log);
+    assert_eq!(whole["alignment"], "timestamps");
+    assert_eq!(whole["recording_id"], id);
+    let both = "0 1 2 3 4 5 6 7 8 9";
+    assert_eq!(shown(&browser, &recording, "timestamps"), [both, both]);
 }
 
 /// The images would be paired rightly, but with wrong numbers.

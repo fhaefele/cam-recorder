@@ -102,6 +102,30 @@ fn deep_samples_are_exact_and_settings_only_change_what_is_shown() {
     }
 }
 
+/// Coloured marks have three bytes per pixel, and noise cannot be compressed.
+#[test]
+fn four_full_images_of_pure_noise_are_shown_with_every_adjustment() {
+    for bits in [8, 12] {
+        let cameras = (1..5).map(|slot| {
+            let mut camera = Camera::new(slot, 0..2);
+            (camera.width, camera.height) = (2448, 2048);
+            (camera.bits, camera.is_noise) = (bits, true);
+            camera
+        });
+        let mut recording = Recording::new(cameras.collect());
+        recording.pre = 1;
+        let (_directory, browser) = browser(&recording);
+        let id = browser.ids("clip.h5").remove(0);
+        let all = r#"{"hdrEnabled": true, "claheEnabled": true, "clipping": true, "edges": true}"#;
+        for settings in ["{}", all] {
+            let shown = browser.frame_with(&id, 1, "recorded", &[("settings", settings)]);
+            let shown = shown.unwrap_or_else(|error| panic!("{bits} bits, {settings}: {error}"));
+            let cameras = shown.header["cameras"].as_array().unwrap();
+            assert!(cameras.iter().all(|camera| camera["state"] == "image"));
+        }
+    }
+}
+
 #[test]
 fn a_damaged_image_withholds_its_whole_position_and_no_other() {
     let recording = Recording::simple(5);
