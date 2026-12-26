@@ -14,7 +14,7 @@ use crate::{
     HostNanos,
     json::{self, Fields},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, num::NonZeroU64};
 
 /// One value for every camera, by hardware identity.
@@ -104,11 +104,10 @@ macro_rules! event_bodies {
             /// Reads the facts of a named event, or nothing for an unknown name.
             pub(crate) fn from_fields(
                 name: &str,
-                fields: Fields,
+                fields: &Fields,
             ) -> Option<Result<Self, serde_json::Error>> {
-                let fields = serde_json::Value::Object(fields);
                 match name {
-                    $($name => Some(serde_json::from_value(fields).map(Self::$variant)),)+
+                    $($name => Some(<$body>::deserialize(fields).map(Self::$variant)),)+
                     _ => None,
                 }
             }

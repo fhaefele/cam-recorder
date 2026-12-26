@@ -4,7 +4,7 @@ use super::{
     AcknowledgementOutput, CleanupStage, ErrorType, LifecycleState, RequestGate, RoiCorrection,
     StopReason, Stopped,
 };
-use crate::{Diagnostic, json::nullable};
+use crate::Diagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::num::NonZeroU64;
@@ -39,11 +39,9 @@ pub struct Startup {
     #[serde(flatten)]
     pub capacity: Capacity,
     /// Unknown if a log has `null`, which stands for a number that is not finite.
-    #[serde(deserialize_with = "nullable")]
     pub frame_rate_hz: Option<f64>,
     pub pre_trigger_frames: u64,
     pub post_trigger_frames: u64,
-    #[serde(deserialize_with = "nullable")]
     pub keyboard_binding: Option<String>,
     pub front_gpio_enabled: bool,
     pub resolved_configuration: Map<String, Value>,
@@ -56,7 +54,6 @@ pub struct Startup {
 pub struct Machine {
     pub node: String,
     pub platform: String,
-    #[serde(deserialize_with = "nullable")]
     pub cpu_count: Option<u64>,
 }
 
@@ -116,7 +113,6 @@ pub struct PreviewReady {
     pub url: String,
     pub run_directory: String,
     /// The command that makes the preview available on another machine.
-    #[serde(deserialize_with = "nullable")]
     pub ssh_forwarding: Option<String>,
 }
 
@@ -173,10 +169,8 @@ pub struct TuningRoiSuggestion {
     pub correction: RoiCorrection,
     /// `validated-suggestion` or `unavailable`.
     pub kind: String,
-    #[serde(deserialize_with = "nullable")]
     pub configuration: Option<Map<String, Value>>,
     pub attempts: Vec<Value>,
-    #[serde(deserialize_with = "nullable")]
     pub reason: Option<String>,
     pub maximum_established: bool,
 }

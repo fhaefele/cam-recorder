@@ -394,12 +394,15 @@ impl Record {
             configuration_revision: u64,
         }
         let common = Common::deserialize(&fields)?;
-        let body = match EventBody::from_fields(&common.event, fields.clone()) {
+        let body = match EventBody::from_fields(&common.event, &fields) {
             // Only a client that cannot take the whole event gets a shorter one.
             Some(_) if fields.contains_key("details_omitted") => {
                 Decoded::Invalid("the event is not complete (details_omitted)".into())
             }
-            Some(Ok(body)) => Decoded::Event(body),
+            Some(Ok(body)) => match json::confirm(&body, &fields) {
+                Ok(()) => Decoded::Event(body),
+                Err(reason) => Decoded::Invalid(one_line(&reason).into()),
+            },
             Some(Err(error)) => Decoded::Invalid(one_line(&error.to_string()).into()),
             None => Decoded::Unknown,
         };

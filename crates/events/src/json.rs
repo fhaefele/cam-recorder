@@ -133,11 +133,33 @@ impl<'de> Visitor<'de> for ValueVisitor {
     }
 }
 
-/// Reads a value that may be `null` but whose key must be there.
-pub(crate) fn nullable<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    Option::deserialize(deserializer)
+/// Checks that `source` really said what was read from it.
+///
+/// Serde reads a missing key of an optional value as nothing, and a list as an
+/// object by the order of its fields. So everything that would be written for
+/// `value` has to be in `source`, under the same keys. Other keys are allowed.
+pub(crate) fn confirm(value: &impl Serialize, source: &Fields) -> Result<(), String> {
+    fn within(written: &Value, source: &Value, key: &str) -> Result<(), String> {
+        match (written, source) {
+            (Value::Object(written), Value::Object(source)) => all(written, source),
+            (Value::Object(_), _) => Err(format!("`{key}` is not an object")),
+            (Value::Array(written), Value::Array(source)) if written.len() == source.len() => {
+                let mut pairs = written.iter().zip(source);
+                pairs.try_for_each(|(written, source)| within(written, source, key))
+            }
+            (Value::Array(_), _) => Err(format!("`{key}` is not the list that was read")),
+            _ => Ok(()),
+        }
+    }
+    fn all(written: &Fields, source: &Fields) -> Result<(), String> {
+        written.iter().try_for_each(|(key, written)| {
+            let source = source
+                .get(key)
+                .ok_or_else(|| format!("missing field `{key}`"))?;
+            within(written, source, key)
+        })
+    }
+    all(&fields(value), source)
 }
 
 /// Keeps `null` apart from a key that is not there.
