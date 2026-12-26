@@ -166,6 +166,30 @@ fn a_camera_with_a_wrong_readout_time_does_not_move_the_trigger() {
     );
 }
 
+/// Copying a session can bring the recording first and a part of the log later.
+#[test]
+fn a_log_that_arrives_later_is_used_when_the_recording_is_selected_again() {
+    let recording = Recording::simple(0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let browser = Browser::of_files(&[&path]);
+    let id = browser.ids("clip.h5").remove(0);
+    let log = recording.log(&path);
+    let select = |log: &str| {
+        fs::write(directory.path().join("runtime.jsonl"), log).unwrap();
+        browser.select(&id).unwrap()
+    };
+    let half = select(&log[..log.len() / 2]);
+    let error = half["timestamps"]["error"].as_str().unwrap();
+    assert!(error.contains("does not contain its request"), "{error}");
+    let whole = select(&log);
+    assert_eq!(whole["alignment"], "timestamps");
+    assert_eq!(whole["recording_id"], id);
+    let both = "0 1 2 3 4 5 6 7 8 9";
+    assert_eq!(shown(&browser, &recording, "timestamps"), [both, both]);
+}
+
 /// The images would be paired rightly, but with wrong numbers.
 #[test]
 fn a_trigger_that_contradicts_the_window_is_refused_in_both_orders() {

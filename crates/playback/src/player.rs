@@ -131,7 +131,7 @@ impl Player {
                 None => return Ok(Response::json(&Value::Null)),
             },
         };
-        let clip = self.collection.clip(id)?;
+        let clip = self.collection.clip_with_log(id)?;
         Ok(self.describe(id, &clip))
     }
 

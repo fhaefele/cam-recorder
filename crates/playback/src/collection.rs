@@ -99,8 +99,23 @@ impl Collection {
 
     /// If this fails, the selection stays as it is.
     pub fn select(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
-        let clip = self.clip(id)?;
+        let clip = self.clip_with_log(id)?;
         lock(&self.entries).select(id, &clip)?;
+        Ok(clip)
+    }
+
+    /// Like [`clip`](Self::clip), but looks for the log of the session again if
+    /// the images could not be aligned without it. A log that is being written
+    /// changes all the time, so this is not for every image.
+    pub fn clip_with_log(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
+        let clip = self.clip(id)?;
+        let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = lock(&self.entries).path(id);
+        let Some(aligned) = path.and_then(|path| clip.with_new_log(&path)) else {
+            return Ok(clip);
+        };
+        let clip = Arc::new(aligned);
+        lock(&self.entries).renew(id, &clip);
         Ok(clip)
     }
 
