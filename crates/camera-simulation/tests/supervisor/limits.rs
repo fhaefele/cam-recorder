@@ -1,0 +1,242 @@
+//! Healthy processes that take long, with the limits of a recorder.
+
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
+use cam_recorder_camera_protocol::{Frame, StartCapture, StopCapture};
+use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
+use cam_recorder_camera_supervisor::{CameraProcess, Event, Failure, Limits, Operation, Outputs};
+use cam_recorder_model::CameraName::{Camera1, Camera2};
+
+use crate::{
+    session::{capture, group, next, simulated},
+    support::{Bench, START, STOP, request},
+};
+
+fn slow(step: Step, seconds: u64) -> Vec<PlannedFault> {
+    let slow = Fault::Slow(Duration::from_secs(seconds));
+    vec![PlannedFault::new(step, slow)]
+}
+
+/// Runs a test with the default limits.
+fn with(script: impl FnOnce(Script) -> Script, test: impl FnOnce(CameraProcess<'_>)) {
+    let bench = Bench::new();
+    let program = simulated(script(bench.script()));
+    let mut supervisor = bench.supervisor(program, Limits::default());
+    test(supervisor.start().unwrap());
+}
+
+fn assert_ends_well(process: CameraProcess<'_>) {
+    let end = process.finish();
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+}
+
+/// The answer waits behind samples that nobody has read.
+#[test]
+fn a_recorder_that_pauses_does_not_blame_the_process() {
+    let flutter = |script| Script {
+        front_input_flutter: Some(Duration::from_micros(200)),
+        ..script
+    };
+    with(flutter, |mut process| {
+        let start = StartCapture {
+            watch_front_input: true,
+            ..START
+        };
+        capture(&mut process, &request(2), 40, start).unwrap();
+        while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+        process
+            .pulse_acknowledgement(Duration::from_millis(1500))
+            .unwrap();
+        while !matches!(
+            next(&mut process).unwrap(),
+            Event::AcknowledgementRaised(Ok(_))
+        ) {}
+        thread::sleep(Duration::from_secs(5));
+        while !matches!(
+            next(&mut process).unwrap(),
+            Event::AcknowledgementLowered(Ok(_))
+        ) {}
+        assert_ends_well(process);
+    });
+}
+
+#[test]
+fn closing_during_a_capture_may_take_its_whole_time() {
+    let script = |script| Script {
+        faults: slow(Step::Close, 3),
+        ..script
+    };
+    with(script, |mut process| {
+        capture(&mut process, &request(2), 4, START).unwrap();
+        group(&mut process).unwrap();
+        // Groups are waiting, and more arrive during the close.
+        thread::sleep(Duration::from_millis(100));
+        assert_ends_well(process);
+    });
+}
+
+#[test]
+fn closing_waits_for_an_opening() {
+    let script = |script| Script {
+        faults: slow(Step::Open, 7),
+        ..script
+    };
+    with(script, |mut process| {
+        process.open(request(2)).unwrap();
+        assert_ends_well(process);
+    });
+}
+
+#[test]
+fn a_start_may_take_its_whole_time_while_leases_hold_all_slots() {
+    let script = |script| Script {
+        faults: slow(Step::StartTriggers, 3),
+        ..script
+    };
+    with(script, |mut process| {
+        capture(&mut process, &request(2), 2, START).unwrap();
+        let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
+        process.stop_capture(STOP).unwrap();
+        while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+        process.start_capture(START).unwrap();
+        let event = next(&mut process).unwrap();
+        assert!(matches!(event, Event::Started(Ok(_))), "{event:?}");
+        drop(held);
+        group(&mut process).unwrap();
+        assert_ends_well(process);
+    });
+}
+
+/// The process waits for the last camera as long as it was asked to, and then its
+/// report names the silent one.
+#[test]
+fn a_long_limit_for_a_group_ends_in_a_report_of_the_process() {
+    let script = |script| Script {
+        incidents: vec![Incident::Silent {
+            camera: Camera2,
+            from_pulse: 3,
+        }],
+        ..script
+    };
+    with(script, |mut process| {
+        let start = StartCapture {
+            group_limit: Duration::from_secs(3),
+            ..START
+        };
+        capture(&mut process, &request(2), 4, start).unwrap();
+        group(&mut process).unwrap();
+        group(&mut process).unwrap();
+        let last = group(&mut process).unwrap();
+        assert!(matches!(last.frames[&Camera1], Frame::Delivered(_)));
+        assert_eq!(last.frames[&Camera2], Frame::Missing);
+        let event = next(&mut process).unwrap();
+        let Event::Fault(fault) = event else {
+            panic!("unexpected {event:?}");
+        };
+        let text = fault.error().to_string();
+        assert!(text.starts_with("camera2 delivered no image"), "{text}");
+        assert_ends_well(process);
+    });
+}
+
+/// The process is healthy, so it stays alive and its counts tell what happened.
+#[test]
+fn silence_of_all_cameras_is_a_report_of_the_process() {
+    let bench = Bench::new();
+    let silent = [Camera1, Camera2].map(|camera| Incident::Silent {
+        camera,
+        from_pulse: 3,
+    });
+    let script = Script {
+        incidents: silent.into(),
+        ..bench.script()
+    };
+    let limits = Limits {
+        group: Duration::ZERO,
+        ..Limits::default()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    let mut process = supervisor.start().unwrap();
+    let start = StartCapture {
+        group_limit: Duration::from_millis(400),
+        ..START
+    };
+    capture(&mut process, &request(2), 4, start).unwrap();
+    group(&mut process).unwrap();
+    group(&mut process).unwrap();
+    let event = next(&mut process).unwrap();
+    let Event::Fault(fault) = event else {
+        panic!("unexpected {event:?}");
+    };
+    assert_eq!(
+        fault.error().to_string(),
+        "no camera delivered an image within 400 ms"
+    );
+    process.stop_capture(STOP).unwrap();
+    let event = next(&mut process).unwrap();
+    let Event::Stopped(Ok(end)) = event else {
+        panic!("unexpected {event:?}");
+    };
+    assert_eq!(end.boundaries.later.cameras[&Camera2].received, 2);
+    assert_ends_well(process);
+}
+
+#[test]
+fn a_hang_is_noticed_after_a_start_that_was_refused() {
+    let hang = |script| Script {
+        faults: vec![PlannedFault::new(
+            Step::TakeImage {
+                camera: Camera1,
+                pulse: 9,
+            },
+            Fault::Hang,
+        )],
+        ..script
+    };
+    with(hang, |mut process| {
+        capture(&mut process, &request(2), 4, START).unwrap();
+        while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+        process.start_capture(START).unwrap();
+        let begin = Instant::now();
+        let mut refused = false;
+        let failure = loop {
+            match next(&mut process) {
+                Ok(Event::Started(Err(_))) => refused = true,
+                Ok(event) => assert!(matches!(event, Event::Group(_)), "{event:?}"),
+                Err(failure) => break failure,
+            }
+        };
+        assert!(refused);
+        assert_eq!(failure, Failure::TimedOut(Operation::DeliverGroup));
+        assert!(begin.elapsed() < Duration::from_secs(10));
+        process.finish();
+    });
+}
+
+/// The process waits between its readings as long as it was asked to at the start.
+#[test]
+fn a_stop_may_take_the_quiet_time_of_its_start() {
+    let bench = Bench::new();
+    let limits = Limits {
+        stop: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
+    let mut process = supervisor.start().unwrap();
+    let start = StartCapture {
+        quiet: Duration::from_millis(1500),
+        ..START
+    };
+    capture(&mut process, &request(2), 4, start).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    // The times of a start that is refused are not those of the capture.
+    process.start_capture(START).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Err(_))) {}
+    let limit = Duration::from_millis(100);
+    process.stop_capture(StopCapture { limit }).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    assert_ends_well(process);
+}

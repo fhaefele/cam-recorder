@@ -1,0 +1,1224 @@
+//! The supervisor with simulated cameras and with programs that break the rules.
+
+mod limits;
+mod recorder;
+mod rule_breaker;
+mod session;
+#[path = "../support/mod.rs"]
+mod support;
+
+use std::{
+    fs,
+    os::fd::AsRawFd,
+    time::{Duration, Instant},
+};
+
+use cam_recorder_camera_process::READING_LIMIT;
+use cam_recorder_camera_protocol::{
+    CameraError, CounterReport, ExitReason, FromCameras, Hello, MonotonicNanos, ReleaseReport,
+    StartCapture, VERSION, encode,
+};
+use cam_recorder_camera_simulation::{Fault, Pace, PlannedFault, Script, Step};
+use cam_recorder_camera_supervisor::{
+    CameraProcess, CameraProgram, Event, Exit, Failure, Limits, Operation, Outputs, RequestError,
+    StartError, Supervisor,
+};
+use cam_recorder_model::CameraName::{Camera1, Camera2};
+use proptest::prelude::*;
+use rustix::process::{Pid, Signal, kill_process};
+
+use crate::{
+    recorder::has_ended,
+    session::{
+        assert_group, capture, capture_into, group, groups, long_limits, next, open, shell,
+        short_limits, simulated,
+    },
+    support::{Bench, PROGRAM, QUIET, START, STOP, eventually, pool, request},
+};
+
+const FOREVER: Duration = Duration::from_secs(1000);
+
+fn signal(process: &CameraProcess<'_>, signal: Signal) {
+    let id = Pid::from_raw(process.id().try_into().unwrap()).unwrap();
+    kill_process(id, signal).unwrap();
+}
+
+/// Returns when no thread of the process runs any more.
+fn stop(process: &CameraProcess<'_>) {
+    signal(process, Signal::STOP);
+    let threads = format!("/proc/{}/task", process.id());
+    eventually("the stop of all threads", || {
+        let mut threads = fs::read_dir(&threads).unwrap();
+        let has_stopped = |thread: std::io::Result<fs::DirEntry>| {
+            let stat = fs::read_to_string(thread.unwrap().path().join("stat")).unwrap();
+            stat.rsplit(") ").next().unwrap().starts_with('T')
+        };
+        threads.all(has_stopped).then_some(())
+    });
+}
+
+/// Checks that the cleanup made the board safe.
+fn assert_cleaned_up(bench: &Bench, supervisor: &mut Supervisor) {
+    let clean_up = supervisor.settle().unwrap();
+    assert!(clean_up.outputs_are_safe(), "{clean_up:?}");
+    let board = bench.board();
+    assert!(!board.pulses_running && !board.acknowledgement_high);
+}
+
+#[test]
+fn a_session_with_two_pools_ends_as_asked() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    let request = request(3);
+    let opened = open(&mut process, &request).unwrap();
+    let layout = request.slot_layout(&opened.applied).unwrap();
+    let mut pulse = 0;
+    for slots in [3, 9] {
+        capture_into(&mut process, pool(layout.clone(), slots), START);
+        let first = pulse;
+        for number in 1..=20 {
+            pulse += 1;
+            let group = group(&mut process).unwrap();
+            assert!(group.arrived >= group.finished);
+            support::assert_images(
+                &group.images,
+                &group
+                    .frames
+                    .keys()
+                    .map(|&camera| (camera, first + number))
+                    .collect(),
+            );
+        }
+        process.stop_capture(STOP).unwrap();
+        loop {
+            match next(&mut process).unwrap() {
+                Event::Group(_) => pulse += 1,
+                Event::Stopped(Ok(end)) => {
+                    assert_eq!(
+                        end.boundaries.later.cameras[&Camera1].received,
+                        pulse - first
+                    );
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        process.request_pool().unwrap();
+        let Event::PoolReturned(Ok(pool)) = next(&mut process).unwrap() else {
+            panic!("no pool");
+        };
+        assert_eq!(pool.usage().free, slots);
+        pool.free().unwrap();
+    }
+    process.pulse_acknowledgement(QUIET).unwrap();
+    assert!(matches!(
+        next(&mut process),
+        Ok(Event::AcknowledgementRaised(Ok(_)))
+    ));
+    assert!(matches!(
+        next(&mut process),
+        Ok(Event::AcknowledgementLowered(Ok(_)))
+    ));
+    let end = process.finish();
+    assert_eq!(end.failure, None);
+    assert_eq!(
+        end.exit.to_string(),
+        "the camera process ended because it finished"
+    );
+    assert_eq!(end.outputs, Outputs::Safe);
+    assert!(supervisor.settle().is_none(), "nothing to clean up");
+}
+
+/// Acceptance: the frames received until then are kept, and nothing else is.
+#[test]
+fn killing_the_process_keeps_every_finished_group_and_the_pool() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    let request = request(2);
+    capture(&mut process, &request, 8, START).unwrap();
+    let mut received = 0;
+    let mut kept = Vec::new();
+    // Every group arrives once and in order, whatever happens to the process.
+    let mut receive = |group| {
+        received += 1;
+        assert_group(&group, received);
+        if received <= 3 {
+            kept.push(group);
+        }
+    };
+    for _ in 0..3 {
+        receive(group(&mut process).unwrap());
+    }
+    process.pulse_acknowledgement(FOREVER).unwrap();
+    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
+    signal(&process, Signal::KILL);
+    let failure = loop {
+        match next(&mut process) {
+            Ok(Event::Group(group)) => receive(group),
+            Ok(_) => {}
+            Err(failure) => break failure,
+        }
+    };
+    assert_eq!(failure, Failure::Ended);
+    assert_eq!(next(&mut process).unwrap_err(), Failure::Ended);
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Signal(9));
+    assert_eq!(end.outputs, Outputs::Unknown);
+    groups(end.events).for_each(receive);
+
+    // The same pool serves the next process, while the old images stay.
+    let pool = end.pool.unwrap();
+    assert_eq!(pool.usage().granted, 0);
+    assert_cleaned_up(&bench, &mut supervisor);
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request).unwrap();
+    capture_into(&mut process, pool, START);
+    for pulse in 1..=20 {
+        assert_group(&group(&mut process).unwrap(), pulse);
+    }
+    for (pulse, group) in (1..).zip(&kept) {
+        assert_group(group, pulse);
+    }
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+}
+
+/// Does everything that a session has, and returns the first failure.
+fn whole_session(process: &mut CameraProcess<'_>) -> Result<(), Failure> {
+    capture(process, &request(2), 4, START)?;
+    for _ in 0..5 {
+        group(process)?;
+    }
+    process.pulse_acknowledgement(QUIET).unwrap();
+    while !matches!(next(process)?, Event::AcknowledgementLowered(Ok(_))) {}
+    process.stop_capture(STOP).unwrap();
+    while !matches!(next(process)?, Event::Stopped(Ok(_))) {}
+    Ok(())
+}
+
+const STEPS: [(Step, Operation); 9] = [
+    (Step::Open, Operation::Open),
+    (Step::StartAcquisition, Operation::Start),
+    (Step::StartTriggers, Operation::Start),
+    (
+        Step::TakeImage {
+            camera: Camera2,
+            pulse: 3,
+        },
+        Operation::DeliverGroup,
+    ),
+    (Step::RaiseAcknowledgement, Operation::RaiseAcknowledgement),
+    (Step::LowerAcknowledgement, Operation::LowerAcknowledgement),
+    (Step::StopTriggers, Operation::Stop),
+    (Step::StopAcquisition, Operation::Stop),
+    (Step::Close, Operation::Close),
+];
+
+/// Runs a session for each step with this fault in it, all at the same time.
+fn with_fault_at_each_step(fault: Fault, check: fn(Operation, Option<Failure>, Exit)) {
+    let tests = STEPS.map(|(step, operation)| {
+        let fault = fault.clone();
+        std::thread::spawn(move || {
+            let bench = Bench::new();
+            let script = Script {
+                faults: vec![PlannedFault::new(step, fault)],
+                ..bench.script()
+            };
+            let mut supervisor = bench.supervisor(simulated(script), short_limits());
+            let mut process = supervisor.start().unwrap();
+            let failure = whole_session(&mut process).err();
+            let id = process.id().to_string();
+            let end = process.finish();
+            assert_eq!(failure.is_none(), step == Step::Close, "{step:?}");
+            check(operation, end.failure, end.exit);
+            assert!(has_ended(&id));
+            assert_eq!(end.outputs, Outputs::Unknown, "{step:?}");
+            assert_eq!(end.release, None);
+            let pool = end.pool.map(|pool| pool.usage().granted);
+            assert_eq!(pool, (step != Step::Open).then_some(0));
+            assert_cleaned_up(&bench, &mut supervisor);
+        })
+    });
+    for test in tests {
+        test.join().unwrap();
+    }
+}
+
+/// Acceptance: a hanging call ends in a kill and an unknown state of the outputs.
+#[test]
+fn a_call_that_hangs_at_any_step_ends_in_a_kill() {
+    with_fault_at_each_step(Fault::Hang, |operation, failure, exit| {
+        assert_eq!(failure, Some(Failure::TimedOut(operation)));
+        assert_eq!(exit, Exit::Signal(9));
+    });
+}
+
+#[test]
+fn a_crash_at_any_step_is_reported() {
+    with_fault_at_each_step(Fault::Crash, |operation, failure, exit| {
+        assert_eq!(failure, Some(Failure::Ended), "{operation:?}");
+        assert_eq!(exit, Exit::Signal(6));
+    });
+}
+
+#[test]
+fn an_error_at_a_start_is_an_answer_and_the_session_goes_on() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(
+            Step::StartTriggers,
+            Fault::Fail("no pulses".to_owned()),
+        )],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    for _ in 0..2 {
+        let event = next(&mut process).unwrap();
+        let Event::Started(Err(CameraError::Failed(text))) = event else {
+            panic!("unexpected {event:?}");
+        };
+        assert_eq!(text, "no pulses");
+        process.start_capture(START).unwrap();
+        assert_eq!(
+            process.start_capture(START),
+            Err(RequestError::NotAnsweredYet(Operation::Start))
+        );
+    }
+    let end = process.finish();
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+}
+
+#[test]
+fn a_stopped_process_is_noticed_and_killed() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), short_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    stop(&process);
+    let failure = loop {
+        if let Err(failure) = next(&mut process) {
+            break failure;
+        }
+    };
+    assert_eq!(failure, Failure::TimedOut(Operation::DeliverGroup));
+    let end = process.finish();
+    assert_eq!((end.exit, end.outputs), (Exit::Signal(9), Outputs::Unknown));
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
+#[test]
+fn a_process_that_does_not_read_is_noticed_and_killed() {
+    let bench = Bench::new();
+    let limits = Limits {
+        send: Duration::from_millis(100),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    // Every request to end this pulse is a message, until it has an answer.
+    process.pulse_acknowledgement(FOREVER).unwrap();
+    let raised = next(&mut process).unwrap();
+    assert!(matches!(raised, Event::AcknowledgementRaised(Ok(_))));
+    stop(&process);
+    let failure = loop {
+        process.lower_acknowledgement();
+        if let Err(failure) = process.next(Instant::now()) {
+            break failure;
+        }
+    };
+    assert_eq!(failure, Failure::NotReading);
+    let end = process.finish();
+    assert_eq!((end.exit, end.outputs), (Exit::Signal(9), Outputs::Unknown));
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
+#[test]
+fn a_process_that_opened_no_camera_needs_no_cleanup() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    for exit in [Exit::Reason(ExitReason::Finished), Exit::Signal(9)] {
+        let process = supervisor.start().unwrap();
+        if exit == Exit::Signal(9) {
+            signal(&process, Signal::KILL);
+        }
+        let end = process.finish();
+        assert_eq!((end.exit, end.outputs), (exit, Outputs::Untouched));
+        assert!(supervisor.settle().is_none());
+    }
+}
+
+#[test]
+fn a_pulse_ends_once_and_only_then_the_next_one_begins() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    // Without a pulse this asks for nothing.
+    process.lower_acknowledgement();
+    for _ in 0..3 {
+        process.pulse_acknowledgement(FOREVER).unwrap();
+        let event = next(&mut process).unwrap();
+        assert!(matches!(event, Event::AcknowledgementRaised(Ok(_))));
+        assert_eq!(
+            process.pulse_acknowledgement(FOREVER),
+            Err(RequestError::NotAnsweredYet(
+                Operation::LowerAcknowledgement
+            ))
+        );
+        process.lower_acknowledgement();
+        process.lower_acknowledgement();
+        let event = next(&mut process).unwrap();
+        assert!(matches!(event, Event::AcknowledgementLowered(Ok(_))));
+        process.lower_acknowledgement();
+    }
+    let end = process.finish();
+    assert!(
+        end.events
+            .iter()
+            .all(|event| matches!(event, Event::Counters(_)))
+    );
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+}
+
+/// A thread of the supervisor reads all the time, which must not look as if the
+/// recorder did.
+#[test]
+fn the_cameras_end_themselves_if_the_recorder_hangs() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    let first = group(&mut process).unwrap();
+    process.pulse_acknowledgement(FOREVER).unwrap();
+    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
+    // From here on the recorder does nothing.
+    let id = process.id().to_string();
+    let hung = Instant::now();
+    eventually("the end of the camera process", || {
+        has_ended(&id).then_some(())
+    });
+    assert!(hung.elapsed() + Duration::from_secs(1) >= READING_LIMIT);
+    assert!(bench.board().is_safe());
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Reason(ExitReason::RecorderNotReading));
+    assert_eq!(end.outputs, Outputs::Safe);
+    // Everything that was finished before is still there.
+    assert_group(&first, 1);
+    let others: Vec<_> = groups(end.events).collect();
+    assert_eq!(others.len(), 3);
+    for (pulse, group) in (2..).zip(&others) {
+        assert_group(group, pulse);
+    }
+}
+
+#[test]
+fn a_recorder_that_is_busy_for_seconds_gets_everything_afterwards() {
+    let bench = Bench::new();
+    let script = Script {
+        front_input_flutter: Some(Duration::from_micros(200)),
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    let start = StartCapture {
+        watch_front_input: true,
+        ..START
+    };
+    capture(&mut process, &request(2), 40, start).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let mut pulses = 1..=100;
+    let mut last = MonotonicNanos(0);
+    while !pulses.is_empty() {
+        match next(&mut process).unwrap() {
+            Event::Group(group) => assert_group(&group, pulses.next().unwrap()),
+            Event::Input(samples) => {
+                for sample in samples {
+                    assert!(sample.at > last);
+                    last = sample.at;
+                }
+            }
+            Event::Started(Ok(_)) | Event::InputPaused { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+}
+
+#[test]
+fn outputs_that_the_process_cannot_switch_off_are_cleaned_up() {
+    let bench = Bench::new();
+    let fault = Fault::Fail("stuck".to_owned());
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::LowerAcknowledgement, fault)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    process.pulse_acknowledgement(QUIET).unwrap();
+    let failure = loop {
+        if let Err(failure) = next(&mut process) {
+            break failure;
+        }
+    };
+    assert_eq!(failure, Failure::Ended);
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Reason(ExitReason::OutputsUnknown));
+    assert_eq!(end.outputs, Outputs::Unknown);
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
+/// The report can be older than what the process noticed at its very end.
+#[test]
+fn the_exit_reason_counts_more_than_the_report() {
+    let bench = Bench::new();
+    let file = bench.path("messages");
+    let hello = Hello::of_this_process().into_bytes();
+    let safe = FromCameras::Closed(Some(ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Ok(()),
+    }));
+    fs::write(&file, [&hello[..], &encode(safe).unwrap()].concat()).unwrap();
+    for (reason, outputs) in [
+        (ExitReason::Finished, Outputs::Safe),
+        (ExitReason::OutputsUnknown, Outputs::Unknown),
+    ] {
+        let script = format!(r#"cat "$0" >&0; exit {}"#, reason.code());
+        let mut supervisor = bench.supervisor(shell(&script, &file), long_limits());
+        let end = supervisor.start().unwrap().finish();
+        assert_eq!((end.exit, end.outputs), (Exit::Reason(reason), outputs));
+        assert_eq!(supervisor.settle().is_some(), outputs == Outputs::Unknown);
+    }
+}
+
+/// The process waits as long as the recorder needs its slots.
+#[test]
+fn leases_that_hold_all_slots_are_not_a_failure() {
+    let bench = Bench::new();
+    let limits = Limits {
+        group: Duration::from_millis(300),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
+    let mut process = supervisor.start().unwrap();
+    let start = StartCapture {
+        group_limit: Duration::from_millis(100),
+        ..START
+    };
+    capture(&mut process, &request(2), 2, start).unwrap();
+    let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
+    let until = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < until {
+        let event = process.next(until).unwrap();
+        assert!(matches!(
+            event,
+            None | Some(Event::Counters(_) | Event::Started(_))
+        ));
+    }
+    // Also if the recorder itself was busy for that long.
+    std::thread::sleep(Duration::from_millis(700));
+    drop(held);
+    assert_group(&group(&mut process).unwrap(), 3);
+}
+
+/// The process reads nothing while it takes a large pool.
+#[test]
+fn a_process_that_takes_long_for_a_large_pool_is_healthy() {
+    let bench = Bench::new();
+    let limits = Limits {
+        send: Duration::from_millis(100),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
+    let mut process = supervisor.start().unwrap();
+    let request = request(2);
+    let opened = open(&mut process, &request).unwrap();
+    // Their grants do not fit into the socket.
+    let pool = pool(request.slot_layout(&opened.applied).unwrap(), 20_000);
+    signal(&process, Signal::STOP);
+    let begin = Instant::now();
+    process.hand_over(pool).unwrap();
+    process.start_capture(START).unwrap();
+    assert!(begin.elapsed() < Duration::from_millis(100));
+    let nothing = process.next(Instant::now() + Duration::from_millis(400));
+    assert!(matches!(nothing, Ok(None)), "{nothing:?}");
+    signal(&process, Signal::CONT);
+    assert_group(&group(&mut process).unwrap(), 1);
+    let end = process.finish();
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+}
+
+/// The process gets its slots before the pulses run, and not only when the recorder
+/// asks for an event.
+#[test]
+fn a_recorder_may_pause_after_a_start() {
+    let bench = Bench::new();
+    let script = Script {
+        pace: Pace::RealTime,
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    let request = request(2);
+    let opened = open(&mut process, &request).unwrap();
+    let mut pool = pool(request.slot_layout(&opened.applied).unwrap(), 200);
+    for pause in [250, 450] {
+        process.hand_over(pool).unwrap();
+        process.start_capture(START).unwrap();
+        std::thread::sleep(Duration::from_millis(pause));
+        for _ in 0..20 {
+            group(&mut process).unwrap();
+        }
+        process.stop_capture(STOP).unwrap();
+        let end = loop {
+            match next(&mut process).unwrap() {
+                Event::Group(_) | Event::Started(Ok(_)) => {}
+                Event::Stopped(Ok(end)) => break end,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(end.lost, [(Camera1, Ok(0)), (Camera2, Ok(0))].into());
+        process.request_pool().unwrap();
+        pool = match next(&mut process).unwrap() {
+            Event::PoolReturned(Ok(pool)) => pool,
+            other => panic!("unexpected {other:?}"),
+        };
+    }
+}
+
+/// A slot that the recorder has freed since its last event counts as well.
+#[test]
+fn a_start_grants_the_slots_that_have_become_free() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 2, START).unwrap();
+    let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
+    process.stop_capture(STOP).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    drop(held);
+    process.start_capture(START).unwrap();
+    assert_eq!(process.pool().unwrap().usage().granted, 2);
+}
+
+/// A slot that becomes free after the request stays with the recorder.
+#[test]
+fn a_process_that_returns_its_slots_gets_no_other() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 2, START).unwrap();
+    let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
+    process.stop_capture(STOP).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    stop(&process);
+    process.request_pool().unwrap();
+    drop(held);
+    let nothing = process.next(Instant::now() + Duration::from_millis(20));
+    assert!(matches!(nothing, Ok(None)), "{nothing:?}");
+    process.start_capture(START).unwrap();
+    assert_eq!(process.pool().unwrap().usage().granted, 0);
+    signal(&process, Signal::CONT);
+    let event = next(&mut process).unwrap();
+    let Event::PoolReturned(Ok(pool)) = event else {
+        panic!("unexpected {event:?}");
+    };
+    assert_eq!(pool.usage().free, 2);
+}
+
+/// The images that wait for a slot belong to the recording as well.
+#[test]
+fn ending_during_a_stop_still_gets_all_groups() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 6, START).unwrap();
+    let held: Vec<_> = (0..6).map(|_| group(&mut process).unwrap()).collect();
+    process.stop_capture(STOP).unwrap();
+    // The process has asked for a slot in vain by now.
+    std::thread::sleep(Duration::from_millis(50));
+    drop(held);
+    let end = process.finish();
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+    let mut boundaries = None;
+    for event in &end.events {
+        if let Event::Stopped(stopped) = event {
+            boundaries = Some(stopped.as_ref().unwrap().boundaries.clone());
+        }
+    }
+    let boundaries = boundaries.unwrap();
+    assert!(boundaries.settled(), "{boundaries:?}");
+    let received = boundaries.later.cameras[&Camera1].received;
+    assert!(received > 6);
+    assert_eq!(groups(end.events).count() as u64, received - 6);
+}
+
+#[test]
+fn a_flood_of_output_is_cut_and_holds_nothing_up() {
+    let bench = Bench::new();
+    let at = Step::TakeImage {
+        camera: Camera1,
+        pulse: 2,
+    };
+    let script = Script {
+        faults: vec![PlannedFault::new(at, Fault::Print(20_000_000))],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    for pulse in 1..=5 {
+        assert_group(&group(&mut process).unwrap(), pulse);
+    }
+    let output = process.finish().output;
+    assert!((60_000..=65_536).contains(&output.text.len()));
+    let all = output.dropped_bytes + output.text.len() as u64;
+    assert_eq!(all, 40_000_000);
+    assert!(output.text.ends_with("vvv\n"));
+}
+
+#[test]
+fn a_program_that_is_no_camera_program_is_refused() {
+    let bench = Bench::new();
+    let file = bench.path("received");
+    let start = |script: &str| {
+        let limits = Limits {
+            hello: Duration::from_millis(700),
+            ..long_limits()
+        };
+        let mut supervisor = bench.supervisor(shell(script, &file), limits);
+        let error = supervisor.start().unwrap_err();
+        assert!(supervisor.settle().is_none(), "no camera was opened");
+        error
+    };
+    let other = VERSION + 1;
+    // It gets the version of the recorder and nothing after it.
+    let error = start(&format!(
+        r#"printf 'CRCAMERA\00{other}\000\000\000\001\000\000\000' >&0; exec cat > "$0""#
+    ));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "cannot use the camera program: the other program speaks version {other} of the \
+             camera protocol instead of {VERSION}, install recorder and camera program from \
+             the same release"
+        )
+    );
+    let received = fs::read(&file).unwrap_or_default();
+    assert!(received.len() <= Hello::BYTES);
+
+    let error = start("printf 'something that is no hello' >&0; sleep 1000");
+    assert!(
+        error
+            .to_string()
+            .ends_with("does not speak the camera protocol")
+    );
+
+    let error = start(r"printf 'no \033[31mlibrary\007\n' >&2; exit 5");
+    assert_eq!(
+        error.to_string(),
+        "the camera program did not answer: the camera process ended with code 5\n\
+         no \u{fffd}[31mlibrary\u{fffd}"
+    );
+    let error = start("printf CRCAM >&0; sleep 1000");
+    assert!(matches!(
+        error,
+        StartError::NoAnswer {
+            exit: Exit::Signal(9),
+            ..
+        }
+    ));
+
+    let mut missing = bench.supervisor(simulated(Script::default()), long_limits());
+    assert!(missing.start().is_ok());
+    let program = CameraProgram {
+        path: bench.path("missing"),
+        ..Default::default()
+    };
+    let mut missing = bench.supervisor(program, long_limits());
+    assert!(matches!(missing.start(), Err(StartError::Program(_))));
+}
+
+#[test]
+fn the_process_gets_nothing_of_the_recorder_but_its_socket() {
+    let bench = Bench::new();
+    let secret = fs::File::create(bench.path("secret")).unwrap();
+    // This one stays open in every child that does not close it.
+    let inherited = rustix::io::dup(&secret).unwrap();
+    assert!(fs::exists(format!("/proc/self/fd/{}", inherited.as_raw_fd())).unwrap());
+    let script = "ls -l /proc/$$/fd; cat /proc/$$/stat; echo $$ $SYNTHETIC; exit 1";
+    let file = bench.path("unused");
+    let mut supervisor = bench.supervisor(shell(script, &file), long_limits());
+    let Err(StartError::NoAnswer { output, .. }) = supervisor.start() else {
+        panic!("it answered");
+    };
+    let text = output.text;
+    assert!(
+        !text.contains("secret") && !text.contains("device"),
+        "{text}"
+    );
+    let open: Vec<_> = text.lines().filter(|line| line.contains(" -> ")).collect();
+    assert_eq!(open.len(), 3, "{text}");
+    assert!(open[0].contains("socket:") && open[1..].iter().all(|line| line.contains("pipe:")));
+    let id = text.lines().last().unwrap();
+    let id = id.strip_suffix(" for the program").unwrap();
+    // Its own process group and session, and no terminal.
+    assert!(text.contains(&format!(" {id} {id} 0 -1 ")), "{text}");
+}
+
+/// A program started by the vendor's library must not outlive the cameras, and it
+/// must not keep the supervisor waiting by holding the pipe and the socket open.
+#[test]
+fn what_the_process_started_ends_with_it() {
+    let bench = Bench::new();
+    let file = bench.path("child");
+    let limits = Limits {
+        hello: Duration::from_millis(700),
+        ..long_limits()
+    };
+    let script = r#"sleep 1000 <&0 & echo $! > "$0"; exit 1"#;
+    let mut supervisor = bench.supervisor(shell(script, &file), limits);
+    let error = supervisor.start().unwrap_err();
+    assert!(matches!(error, StartError::NoAnswer { .. }));
+    let child = fs::read_to_string(&file).unwrap();
+    eventually("the end of its child", || {
+        has_ended(child.trim()).then_some(())
+    });
+}
+
+#[test]
+fn the_device_file_is_open_from_before_the_start_until_after_the_cleanup() {
+    let bench = Bench::new();
+    let device = bench.path("device");
+    let missing = Supervisor::new(simulated(bench.script()), &device, long_limits());
+    let error = missing.unwrap_err();
+    assert!(error.to_string().starts_with(&format!(
+        "cannot open the frame grabber {}",
+        device.display()
+    )));
+
+    let is_open = || {
+        let open = fs::read_dir("/proc/self/fd").unwrap();
+        open.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+            .any(|path| path == device)
+    };
+    let slow_clean_up = Script {
+        faults: vec![PlannedFault::new(
+            Step::CleanUp,
+            Fault::Slow(Duration::from_millis(200)),
+        )],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(slow_clean_up), long_limits());
+    assert!(is_open());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    drop(process);
+    assert!(is_open());
+    // Waits for the cleanup.
+    drop(supervisor);
+    assert!(!is_open());
+    let board = bench.board();
+    assert!(!board.pulses_running);
+    assert!(board.has_begun(Step::CleanUp));
+}
+
+#[test]
+fn a_cleanup_that_hangs_is_killed_and_the_next_start_still_works() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, Fault::Hang)],
+        ..bench.script()
+    };
+    let limits = Limits {
+        clean_up: Duration::from_millis(700),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    signal(&process, Signal::KILL);
+    let end = process.finish();
+    assert_eq!(end.outputs, Outputs::Unknown);
+    let clean_up = supervisor.settle().unwrap();
+    assert_eq!(
+        clean_up.report,
+        Err("the cleanup of the cameras did not end in time".to_owned())
+    );
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+}
+
+/// A process in a hanging driver call survives SIGKILL. No test can cause that, but
+/// a supervisor that does not wait at all sees the same.
+#[test]
+fn a_process_that_survives_its_kill_keeps_its_slots_and_the_board() {
+    let bench = Bench::new();
+    let limits = Limits {
+        kill: Duration::ZERO,
+        ..short_limits()
+    };
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::Close, Fault::Hang)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    let kept = group(&mut process).unwrap();
+    let end = process.finish();
+    assert_eq!(end.outputs, Outputs::Unknown);
+    assert_group(&kept, 1);
+    // Very rarely it ends within the time between two calls.
+    assert_eq!(end.pool.is_none(), end.exit == Exit::StillRunning);
+
+    eventually("the next start", || match supervisor.start() {
+        Ok(process) => {
+            drop(process);
+            Some(())
+        }
+        Err(StartError::PreviousStillRuns { .. }) => None,
+        Err(error) => panic!("{error}"),
+    });
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
+/// An earlier cleanup says nothing about the outputs that a later process left on.
+#[test]
+fn a_process_that_survives_its_kill_is_cleaned_up_once_it_has_ended() {
+    for dropped in [false, true] {
+        let bench = Bench::new();
+        let limits = Limits {
+            kill: Duration::ZERO,
+            ..short_limits()
+        };
+        let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
+        let mut process = supervisor.start().unwrap();
+        open(&mut process, &request(2)).unwrap();
+        signal(&process, Signal::KILL);
+        assert_eq!(process.finish().outputs, Outputs::Unknown);
+        assert_cleaned_up(&bench, &mut supervisor);
+
+        let mut process = supervisor.start().unwrap();
+        capture(&mut process, &request(2), 4, START).unwrap();
+        group(&mut process).unwrap();
+        let id = process.id().to_string();
+        // This kills it and does not wait at all.
+        drop(process);
+        let clean_ups = || {
+            let log = bench.board().log;
+            log.iter().filter(|line| line.contains("CleanUp")).count()
+        };
+        if dropped {
+            eventually("the end of the process", || has_ended(&id).then_some(()));
+            drop(supervisor);
+        } else {
+            eventually("a cleanup", || {
+                let safe = supervisor.settle().unwrap().outputs_are_safe();
+                // Never the result of the earlier one.
+                assert!(!safe || clean_ups() == 2);
+                safe.then_some(())
+            });
+        }
+        assert_eq!(clean_ups(), 2);
+        assert!(bench.board().is_safe());
+    }
+}
+
+#[test]
+fn the_result_of_a_cleanup_is_not_that_of_the_next_process() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    drop(process);
+    assert_cleaned_up(&bench, &mut supervisor);
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+    assert_eq!(supervisor.settle(), None);
+}
+
+/// The pulses run until somebody else has the board.
+#[test]
+fn a_failed_cleanup_stays_known_until_a_process_has_used_the_board() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, Fault::Crash)],
+        ..bench.script()
+    };
+    let path = bench.path("program");
+    std::os::unix::fs::symlink(PROGRAM, &path).unwrap();
+    let program = CameraProgram {
+        path: path.clone(),
+        ..simulated(script)
+    };
+    let mut supervisor = bench.supervisor(program, long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    signal(&process, Signal::KILL);
+    process.finish();
+    let failed = supervisor.settle().unwrap().clone();
+    assert!(!failed.outputs_are_safe() && bench.board().pulses_running);
+
+    let unused = supervisor.start().unwrap().finish();
+    assert_eq!(unused.outputs, Outputs::Untouched);
+    assert_eq!(supervisor.settle(), Some(&failed));
+    std::fs::remove_file(&path).unwrap();
+    supervisor.start().unwrap_err();
+    assert_eq!(supervisor.settle(), Some(&failed));
+
+    std::os::unix::fs::symlink(PROGRAM, &path).unwrap();
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+    assert_eq!(supervisor.settle(), None);
+}
+
+/// Neither the cleanup nor the process before it may still have the board.
+#[test]
+fn no_process_starts_beside_a_cleanup_that_survived_its_kill() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, Fault::Hang)],
+        ..bench.script()
+    };
+    let limits = Limits {
+        kill: Duration::ZERO,
+        clean_up: Duration::from_millis(50),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    // The killed cleanup mostly still lives when the next start looks.
+    eventually("a refused start", || {
+        match supervisor.start() {
+            Ok(mut process) => open(&mut process, &request(2)).map(drop).unwrap_or(()),
+            Err(StartError::PreviousStillRuns { .. }) => return Some(()),
+            Err(error) => panic!("{error}"),
+        }
+        None
+    });
+}
+
+#[test]
+fn the_next_process_starts_after_the_cleanup() {
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(500));
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, slow)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    drop(process);
+    assert!(bench.board().pulses_running);
+    let process = supervisor.start().unwrap();
+    assert!(bench.board().is_safe());
+    drop(process);
+}
+
+#[test]
+fn the_device_file_stays_open_while_the_board_may_still_write() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, Fault::Crash)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    let killed = Instant::now();
+    drop(process);
+    drop(supervisor);
+    assert!(killed.elapsed() >= Duration::from_secs(1));
+}
+
+#[test]
+fn image_slots_are_asked_back_only_from_a_process_that_has_them() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    assert_eq!(process.request_pool(), Err(RequestError::NoPool));
+    assert_eq!(process.start_capture(START), Err(RequestError::NoPool));
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    // It fills them at the moment.
+    process.request_pool().unwrap();
+    loop {
+        match next(&mut process).unwrap() {
+            Event::Group(_) | Event::Started(Ok(_)) => {}
+            Event::PoolReturned(Err(CameraError::NotPossibleNow(_))) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    // More than it had when it was asked.
+    for _ in 0..8 {
+        group(&mut process).unwrap();
+    }
+    process.stop_capture(STOP).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    process.request_pool().unwrap();
+    assert!(process.pool().is_some(), "it still has them");
+    let event = next(&mut process).unwrap();
+    assert!(matches!(event, Event::PoolReturned(Ok(_))), "{event:?}");
+    assert_eq!(process.request_pool(), Err(RequestError::NoPool));
+}
+
+/// What a camera process can send, with wrong answers and damaged messages.
+fn messages() -> impl Strategy<Value = Vec<u8>> {
+    let failed = || CameraError::Failed("synthetic".to_owned());
+    let report = ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Err(failed()),
+        released: Ok(()),
+    };
+    let time = MonotonicNanos(77);
+    let valid = (0..10_u8).prop_map(move |kind| {
+        let message = match kind {
+            0 => FromCameras::PoolTaken,
+            1 => FromCameras::Opened(Err(failed())),
+            2 => FromCameras::PoolReturned(Ok(())),
+            3 => FromCameras::AcknowledgementRaised(Err(failed())),
+            4 => FromCameras::AcknowledgementLowered(Err(failed())),
+            5 => FromCameras::Closed(Some(report.clone())),
+            6 => FromCameras::Counters(CounterReport {
+                at: time,
+                cameras: [].into(),
+            }),
+            7 => FromCameras::InputPaused {
+                from: time,
+                to: time,
+            },
+            8 => FromCameras::Fault(failed().into()),
+            _ => FromCameras::CleanedUp(report.clone()),
+        };
+        encode(message).unwrap()
+    });
+    let damaged = (valid.clone(), any::<prop::sample::Index>(), any::<u8>()).prop_map(
+        |(mut bytes, at, value)| {
+            let at = at.index(bytes.len());
+            bytes[at] = value;
+            bytes
+        },
+    );
+    let cut = (valid.clone(), any::<prop::sample::Index>()).prop_map(|(mut bytes, at)| {
+        bytes.truncate(at.index(bytes.len()));
+        bytes
+    });
+    let random = prop::collection::vec(any::<u8>(), 1..200);
+    let part = prop_oneof![5 => valid, 2 => damaged, 1 => cut, 1 => random];
+    prop::collection::vec(part, 0..8).prop_map(|parts| parts.concat())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 60,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn any_bytes_from_the_process_end_in_a_failure_that_leaves_the_pool(bytes in messages()) {
+        let bench = Bench::new();
+        let file = bench.path("messages");
+        let hello = Hello { version: VERSION, process_id: 1 }.into_bytes();
+        fs::write(&file, [&hello[..], &bytes].concat()).unwrap();
+        let script = r#"cat "$0" >&0"#;
+        let mut supervisor = bench.supervisor(shell(script, &file), long_limits());
+        let mut process = supervisor.start().unwrap();
+        let request = request(2);
+        let applied = cam_recorder_config::Readback {
+            frame_rate_hz: 200.0,
+            pulse_width_us: 20.0,
+            cameras: request.cameras.values().map(|camera| {
+                let readback = cam_recorder_config::CameraReadback {
+                    pixel_format: request.pixel_format,
+                    settings: camera.settings.clone(),
+                };
+                (camera.hardware_id.clone(), readback)
+            }).collect(),
+        };
+        process.hand_over(pool(request.slot_layout(&applied).unwrap(), 3)).unwrap();
+        let mut returned = None;
+        let failure = loop {
+            match process.next(Instant::now() + support::PATIENCE) {
+                Ok(Some(Event::PoolReturned(Ok(pool)))) => returned = Some(pool),
+                Ok(event) => prop_assert!(event.is_some()),
+                Err(failure) => break failure,
+            }
+        };
+        prop_assert!(matches!(failure, Failure::Ended | Failure::WrongMessage(_)), "{failure}");
+        let end = process.finish();
+        for event in end.events {
+            if let Event::PoolReturned(Ok(pool)) = event {
+                returned = Some(pool);
+            }
+        }
+        let pool = returned.or(end.pool).unwrap();
+        prop_assert_eq!(pool.usage().free, 3);
+    }
+}
+
+/// Prints how long groups are under way. Run it alone and with `--release`.
+#[test]
+#[ignore = "a measurement"]
+fn measure_the_time_from_a_finished_group_to_its_arrival() {
+    let bench = Bench::new();
+    let script = Script {
+        pace: Pace::RealTime,
+        // The answers are slow, which must not matter to the groups.
+        faults: vec![PlannedFault::new(
+            Step::RaiseAcknowledgement,
+            Fault::Slow(Duration::from_millis(50)),
+        )],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    let mut request = request(4);
+    for camera in request.cameras.values_mut() {
+        camera.settings.readout_region =
+            cam_recorder_model::ReadoutRegion::new(0, 0, 2048, 1536).unwrap();
+        camera.settings.exposure_time_us = 500.0;
+    }
+    let start = StartCapture {
+        watch_front_input: true,
+        ..START
+    };
+    capture(&mut process, &request, 16, start).unwrap();
+    let (mut arrival, mut transfer, mut lost) = (Vec::new(), Vec::new(), 0);
+    while arrival.len() < 6000 {
+        if let Event::Group(group) = next(&mut process).unwrap() {
+            if arrival.len() % 100 == 50 {
+                process.pulse_acknowledgement(QUIET).unwrap();
+            }
+            arrival.push(group.arrived.since(group.finished));
+            for frame in group.frames.values() {
+                let cam_recorder_camera_protocol::Frame::Delivered(facts) = frame else {
+                    panic!("a frame is missing");
+                };
+                lost = lost.max(facts.lost);
+                transfer.push(group.arrived.since(MonotonicNanos(facts.transferred_ns)));
+            }
+        }
+    }
+    for (what, times) in [("finished", &mut arrival), ("transferred", &mut transfer)] {
+        times.sort();
+        let (median, last) = (times[times.len() / 2], times[times.len() - 1]);
+        let most = times[times.len() * 999 / 1000];
+        println!("{what} to arrived: median {median:?}, 99.9 % {most:?}, maximum {last:?}");
+    }
+    // Copying takes most of the frame period, so other programs can cause this.
+    println!("images lost by one camera: {lost}");
+}

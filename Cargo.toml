@@ -21,6 +21,7 @@ undocumented_unsafe_blocks = "deny"
 cam-recorder-budget = { path = "crates/budget" }
 cam-recorder-camera-process = { path = "crates/camera-process" }
 cam-recorder-camera-protocol = { path = "crates/camera-protocol" }
+cam-recorder-camera-supervisor = { path = "crates/camera-supervisor" }
 cam-recorder-config = { path = "crates/config" }
 cam-recorder-events = { path = "crates/events" }
 cam-recorder-images = { path = "crates/images" }
