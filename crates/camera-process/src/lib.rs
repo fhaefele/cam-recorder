@@ -193,7 +193,10 @@ fn clean_up(driver: impl CameraDriver, socket: &UnixStream) -> io::Error {
     if let Err(error) = limit {
         return error;
     }
-    let report = driver.clean_up();
+    let report = panic::catch_unwind(panic::AssertUnwindSafe(|| driver.clean_up()));
+    let Ok(report) = report else {
+        exit(ExitReason::OutputsUnknown)
+    };
     let reason = if report.outputs_are_safe() {
         ExitReason::Finished
     } else {

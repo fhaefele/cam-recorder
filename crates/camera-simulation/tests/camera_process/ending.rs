@@ -471,6 +471,7 @@ fn a_cleanup_says_whether_it_has_succeeded() {
                 ExitReason::OutputsUnknown,
             ),
             (fault(Fault::Hang), ExitReason::OutputsUnknown),
+            (fault(Fault::Panic), ExitReason::OutputsUnknown),
         ],
         |(faults, reason)| {
             let bench = Bench::new();
