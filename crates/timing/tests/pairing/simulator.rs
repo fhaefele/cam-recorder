@@ -62,7 +62,7 @@ impl Camera {
 #[derive(Clone, Debug)]
 pub struct Rig {
     pub rate_hz: f64,
-    /// How much slower the generator runs than its rate says.
+    /// By how much the rate of the generator is lower than the applied one.
     pub slow_ppm: f64,
     pub cameras: Vec<Camera>,
 }
@@ -86,11 +86,15 @@ impl Rig {
         PulseRun::begin(self.rate(), &timings, boundary(0, &nothing))
     }
 
+    /// Rounded down, so a frame comes up to 1 ns earlier than its deviation says.
     fn transfer_ns(&self, camera: &Camera, pulse: usize) -> u64 {
-        let period_ns = 1e9 / self.rate_hz * (1.0 + self.slow_ppm / 1e6);
-        let frame_ns = (camera.exposure_us + camera.readout_us) * 1000.0;
-        let ideal = 7_000_000_000.0 + pulse as f64 * period_ns + frame_ns;
-        (ideal.round() as i64 + camera.deviations[pulse])
+        // The generator is off by a part of its rate, not of its period.
+        let real_hz = self.rate_hz * (1.0 - self.slow_ppm / 1e6);
+        let pulse_ns = pulse as i128 * (1e15 / real_hz) as i128 / 1_000_000;
+        // The settings are rounded to 1 ns as well.
+        let frame_ns = ((camera.exposure_us + camera.readout_us) * 1000.0).round() as i128;
+        let start_ns = 10_000_000_000_000;
+        (start_ns + pulse_ns + frame_ns + i128::from(camera.deviations[pulse]))
             .try_into()
             .unwrap()
     }

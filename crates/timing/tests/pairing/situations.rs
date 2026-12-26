@@ -267,7 +267,8 @@ fn a_delay_may_last_as_long_as_stated_and_no_longer() {
 #[test]
 fn a_delay_that_does_not_shrink_enough_is_a_fault() {
     let first = START + 2;
-    for (step, tolerated) in [(250_000, true), (249_999, false)] {
+    // 250 us are needed. A generator that is slow by 200 ppm hides 1001 ns of them.
+    for (step, tolerated) in [(248_999, true), (248_998, false)] {
         let delay = (0..3).map(|n| 3 * MS - n * step);
         let rig = Rig::at(
             200.0,
@@ -277,6 +278,17 @@ fn a_delay_that_does_not_shrink_enough_is_a_fault() {
             ],
         );
         assert_eq!(play(&rig).2.is_none(), tolerated, "{step}");
+    }
+}
+
+#[test]
+fn a_delay_shrinks_against_its_pulses_and_not_against_the_applied_period() {
+    // Both delays recover more than a twentieth of a period.
+    for (slow_ppm, second) in [(100.0, 2_749_900), (200.0, 2_750_000)] {
+        let delayed = Camera::steady(25).delayed(19, [3 * MS, second]);
+        let mut rig = Rig::at(200.0, vec![Camera::steady(25), delayed]);
+        rig.slow_ppm = slow_ppm;
+        assert_eq!(play(&rig).2, None);
     }
 }
 
@@ -1081,8 +1093,8 @@ fn a_skip_of_every_camera_between_two_delays_is_found() {
         let rate = FrameRate::from_hz(hz).unwrap();
         let delay = PairingMonitor::longest_delay(rate) as usize;
         let period = rate.period_ns();
-        let early = 4 - PairingMonitor::jitter_bound_ns(rate);
-        let step = period / 20 + 2 * (period / 5000 + 1) + 3;
+        let early = 1 - PairingMonitor::jitter_bound_ns(rate);
+        let step = period / 20;
         let end = 3 * delay + 10;
         let shrinking = |last| (0..delay as i64).rev().map(move |n| last + n * step);
         let mut rig = Rig::at(
@@ -1099,25 +1111,11 @@ fn a_skip_of_every_camera_between_two_delays_is_found() {
                     .delayed(2 * delay + 1, vec![early; end]),
             ],
         );
-        rig.slow_ppm = -199.0;
+        rig.slow_ppm = -200.0;
         let (run, _, fault) = play(&rig);
         assert!(fault.is_some(), "{hz} Hz");
         assert!(!confirmed(&run).any(|group| rig.is_torn(group)), "{hz} Hz");
     }
-}
-
-#[test]
-fn a_rate_whose_period_is_not_a_whole_number_is_followed_at_the_tolerance() {
-    // Rounding the period and the tolerance adds up over many groups.
-    let rate = FrameRate::from_hz(700.0).unwrap();
-    let groups = 120_000;
-    let late = PairingMonitor::jitter_bound_ns(rate) - 4;
-    let camera = Camera::steady(groups).delayed(20, vec![late; groups]);
-    let mut rig = Rig::at(700.0, vec![camera.clone(), camera]);
-    rig.slow_ppm = 200.0;
-    let (run, _, fault) = play(&rig);
-    assert_eq!(fault, None);
-    assert_eq!(confirmed(&run).end, groups);
 }
 
 #[test]
@@ -1129,7 +1127,7 @@ fn a_fast_generator_and_a_long_delay_do_not_look_like_a_wrong_time_base() {
         let rate = FrameRate::from_hz(hz).unwrap();
         let delay = PairingMonitor::longest_delay(rate) as usize;
         let settling = PairingMonitor::settling_groups(rate) as usize;
-        let spread = PairingMonitor::jitter_bound_ns(rate) - 2;
+        let spread = PairingMonitor::jitter_bound_ns(rate) - 1;
         let first = settling + 2;
         let early = first + delay - 1 + settling;
         let step = rate.period_ns() / 16;

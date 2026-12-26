@@ -2,6 +2,10 @@ use std::{fmt, time::Duration};
 
 const LONGEST_US: f64 = 3_600_000_000.0;
 
+/// The real rate of the generator differs from the applied one by at most one part
+/// in this many, 200 ppm. Everything that follows a generator derives from this.
+const RATE_TOLERANCE: i64 = 5000;
+
 /// A setting read back from the hardware that cannot describe a capture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InvalidTiming {
@@ -57,6 +61,16 @@ impl FrameRate {
     /// Time between two pulses, rounded to the resolution of the timestamps.
     pub const fn period_ns(self) -> i64 {
         self.period_ns
+    }
+
+    /// Most by which the real time between two pulses is longer or shorter than
+    /// [`period_ns`](Self::period_ns), rounded up.
+    ///
+    /// A period is the reciprocal of a rate. The lowest rate, `1 - 1 / 5000` of the
+    /// applied one, therefore has the period `5000 / 4999` of the applied one. That
+    /// in turn is up to half a nanosecond longer than its rounded value.
+    pub(crate) const fn drift_ns(self) -> i64 {
+        (self.period_ns + RATE_TOLERANCE / 2) / (RATE_TOLERANCE - 1) + 1
     }
 }
 
@@ -195,6 +209,28 @@ mod tests {
         assert_eq!(deadline(60.0, &[4000.0]), 79);
         assert_eq!(deadline(200.0, &[500.0, 3000.0, 1000.0]), 43);
         assert_eq!(deadline(200.0, &[3000.5]), 44);
+    }
+
+    #[test]
+    fn the_drift_covers_every_rate_within_the_tolerance() {
+        for hz in [
+            1e6,
+            700.0,
+            333.333,
+            200.0,
+            187.500_02,
+            10.0,
+            1.0,
+            1.0 / 3600.0,
+        ] {
+            let rate = FrameRate::from_hz(hz).unwrap();
+            let period = rate.period_ns() as f64;
+            let slowest = 1e9 / (hz * (1.0 - 200e-6)) - period;
+            let fastest = period - 1e9 / (hz * (1.0 + 200e-6));
+            let drift = rate.drift_ns() as f64;
+            assert!(drift >= slowest.max(fastest), "{hz} Hz");
+            assert!(drift < slowest + 2.0, "{hz} Hz");
+        }
     }
 
     #[test]

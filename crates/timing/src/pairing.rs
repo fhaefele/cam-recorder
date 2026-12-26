@@ -2,13 +2,9 @@ use std::{collections::VecDeque, ops::Range};
 
 use crate::{CameraTiming, FrameRate, TransferOffsets};
 
-/// One part in this many of a period is the largest difference between the
-/// applied and the actual rate that is followed, 200 ppm.
-const CLOCK_TOLERANCE: i64 = 5000;
-
 /// A delay that ends comes closer to its pulse by at least one part in this many
 /// of a period with every frame.
-const DELAY_RECOVERY: i64 = 20;
+const DELAY_RECOVERY: i128 = 20;
 
 /// What a camera shows at least when it skips a pulse, in hundredths of a period:
 /// how much longer than usual it paused, and that pause and its lag together.
@@ -216,16 +212,17 @@ impl PairingFault {
 /// The monitor keeps the time at which the frames of a group should have been
 /// transferred. That time advances by one period per group. It moves back at
 /// once when a frame arrives earlier, because transfers are delayed and never
-/// hurried, and it moves forward by at most 200 ppm of a period per group to
-/// follow a generator that runs slightly slow. The *lag* of a frame is its
+/// hurried, and it moves forward by at most `s` per group to follow a generator
+/// that runs slightly slow. `s` is the most by which a period differs from the
+/// applied one if the rate differs by up to 200 ppm. The *lag* of a frame is its
 /// distance from this time after the expected offset of its camera has been
 /// subtracted. A frame that lags by at least half a period is *late*.
 ///
 /// A camera that skips a pulse is behind by a whole period in that group and in
 /// every later one. A delay ends, and until then every frame comes closer to its
 /// pulse. So a camera may be late as long as each late frame is at least one
-/// twentieth of a period closer than all before it, but in no more groups in a
-/// row than [`longest_delay`](Self::longest_delay). Otherwise it is a fault,
+/// twentieth of a period closer to its pulse than all before it, but in no more
+/// groups in a row than [`longest_delay`](Self::longest_delay). Otherwise it is a fault,
 /// reported from the first late group. All cameras are measured against the same
 /// time and not against each other, so skips of several cameras cannot hide one
 /// another.
@@ -249,7 +246,7 @@ impl PairingFault {
 /// Let every frame deviate from its pulse by between `-a` and `+b`, except for
 /// delays as described above that bring it back within `b` after at most `d`
 /// groups, the longest delay. A skipped pulse may separate two delays. Let the
-/// generator differ from the applied rate by at most the tolerance `s`.
+/// generator differ from the applied rate by at most 200 ppm.
 ///
 /// The expected time is never earlier than the true time by more than `a`. It is
 /// later by at most `b` when a frame within `b` has corrected it. Until the next
@@ -324,6 +321,8 @@ impl PairingFault {
 pub struct PairingMonitor {
     offsets: TransferOffsets,
     period_ns: i64,
+    /// Most by which the pulses move against the applied period per group.
+    drift_ns: i64,
     longest_delay: u64,
     settling_groups: u64,
     received: u64,
@@ -369,6 +368,7 @@ impl PairingMonitor {
         Self {
             offsets: TransferOffsets::new(cameras),
             period_ns: rate.period_ns(),
+            drift_ns: rate.drift_ns(),
             longest_delay: Self::longest_delay(rate),
             settling_groups,
             received: 0,
@@ -385,8 +385,7 @@ impl PairingMonitor {
     /// below which every skip is found and no jitter is reported.
     pub const fn jitter_bound_ns(rate: FrameRate) -> i64 {
         let steps = 4 * Self::longest_delay(rate) as i64 + 3;
-        let drift = steps * clock_tolerance_ns(rate.period_ns());
-        rate.period_ns() / 2 - drift
+        rate.period_ns() / 2 - steps * rate.drift_ns()
     }
 
     pub fn camera_count(&self) -> usize {
@@ -459,17 +458,17 @@ impl PairingMonitor {
         self.last.copy_from_slice(deliveries);
         let earliest = frames.iter().filter_map(|f| f.phase_ns.ok()).min();
 
-        let tolerance = i128::from(clock_tolerance_ns(self.period_ns));
+        let drift = i128::from(self.drift_ns);
         // Once the time is established it cannot be half a period too late. A
         // generator that runs fast may have moved the pulses since then.
         let too_early = (1..)
             .zip(self.settled_ns.iter().rev())
-            .map(|(age, &settled_ns)| settled_ns - age * tolerance)
+            .map(|(age, &settled_ns)| settled_ns - age * drift)
             .max()
             .zip(earliest)
             .is_some_and(|(latest, earliest)| 2 * (latest - earliest) >= period);
         let expected_ns = match (self.expected_ns, earliest) {
-            (Some(before), Some(earliest)) if !too_early => Some(earliest.min(before + tolerance)),
+            (Some(before), Some(earliest)) if !too_early => Some(earliest.min(before + drift)),
             (Some(before), _) => Some(before),
             (None, earliest) => earliest,
         };
@@ -540,7 +539,8 @@ impl PairingMonitor {
     /// The uninterrupted late frames of a camera up to now. A last group that
     /// says nothing about the camera is left out.
     fn late_run(&self, camera: usize) -> LateRun {
-        let recovery = i128::from(self.period_ns / DELAY_RECOVERY);
+        let period = i128::from(self.period_ns);
+        let drift = i128::from(self.drift_ns);
         let current = self.open.iter().rev();
         let run: Vec<(u64, i128)> = current
             .skip_while(|group| group.frames[camera].phase_ns.is_err())
@@ -550,7 +550,10 @@ impl PairingMonitor {
         let mut closest = None;
         let mut recovers = true;
         for &(_, phase_ns) in run.iter().rev() {
-            recovers &= closest.is_none_or(|closest: i128| closest - phase_ns >= recovery);
+            // A slow generator hides a part of the recovery.
+            recovers &= closest.is_none_or(|closest: i128| {
+                DELAY_RECOVERY * (closest - phase_ns + drift) >= period
+            });
             closest = Some(closest.map_or(phase_ns, |closest| closest.min(phase_ns)));
         }
         // A frame that says nothing about its pulse may come after a skip too.
@@ -559,7 +562,6 @@ impl PairingMonitor {
         let first_group = run
             .last()
             .map_or(self.received - u64::from(unknown), |&(group, _)| group);
-        let period = i128::from(self.period_ns);
         let mut groups = self.open.iter();
         let before = groups.find(|group| group.index + 1 == first_group);
         let before_ns = before.and_then(|group| group.frames[camera].phase_ns.ok());
@@ -567,8 +569,7 @@ impl PairingMonitor {
         let latest_ns = last
             .and_then(|group| group.frames[camera].time_ns)
             .or(run.first().map(|&(_, phase_ns)| phase_ns));
-        let drift = i128::from(self.received - first_group)
-            * i128::from(clock_tolerance_ns(self.period_ns));
+        let drift = i128::from(self.received - first_group) * drift;
         let mut closest_ns = i128::MAX;
         let older = run.iter().skip(1).map(|&(_, phase_ns)| Some(phase_ns));
         let mut pairs = run.iter().zip(older.chain([before_ns]));
@@ -675,12 +676,6 @@ impl PairingMonitor {
 /// The nearest number of periods, or 0 for a negative time.
 fn whole_periods(ns: i128, period_ns: i128) -> u64 {
     u64::try_from((2 * ns + period_ns).div_euclid(2 * period_ns)).unwrap_or(0)
-}
-
-/// Includes the errors of a period and of this division, which are both rounded
-/// to whole nanoseconds.
-const fn clock_tolerance_ns(period_ns: i64) -> i64 {
-    period_ns / CLOCK_TOLERANCE + 2
 }
 
 fn saturate(ns: i128) -> i64 {
