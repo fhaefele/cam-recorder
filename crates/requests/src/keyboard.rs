@@ -52,6 +52,10 @@ const RETRY: Timespec = Timespec {
 /// cannot be told to report keys as before. [`Self::close`] and the end of the process
 /// try that again.
 ///
+/// A signal that ends the process waits at most 1 s for a change of the terminal that is
+/// going on in another thread. If that thread gets no processor time for so long, its
+/// change can remain.
+///
 /// Nothing can restore the terminal after `SIGKILL`, or while `SIGSTOP` suspends the
 /// recorder. It may then show no typed text, and it sends sequences instead of control
 /// characters until it is reset from the menu of its window or closed, or until the
@@ -440,71 +444,12 @@ fn terminal_error(action: &str, error: Errno) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        os::fd::OwnedFd,
-        sync::{Mutex, MutexGuard, mpsc},
-        time::Instant,
-    };
+    use std::sync::mpsc;
 
-    use rustix::{
-        fs::{Mode, OFlags, open},
-        io::ioctl_fionread,
-        pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
-        termios::tcgetattr,
-    };
+    use rustix::termios::tcgetattr;
 
     use super::*;
-
-    /// The process can change only one terminal at a time.
-    fn terminal() -> (MutexGuard<'static, ()>, OwnedFd, Terminal) {
-        static ONE: Mutex<()> = Mutex::new(());
-        let guard = ONE.lock().unwrap();
-        let screen = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-        grantpt(&screen).unwrap();
-        unlockpt(&screen).unwrap();
-        let name = ptsname(&screen, Vec::new()).unwrap();
-        let device = open(name, OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).unwrap();
-        (guard, screen, Terminal::open(device.as_fd()).unwrap())
-    }
-
-    #[test]
-    fn what_was_typed_for_the_recorder_does_not_reach_the_shell() {
-        let (_guard, screen, terminal) = terminal();
-        let mode = KeyMode::new(&terminal).unwrap();
-        mode.apply(PATIENT).unwrap();
-        rustix::io::write(&screen, b"rm\n").unwrap();
-        while ioctl_fionread(terminal.as_fd()) != Ok(3) {
-            thread::sleep(Duration::from_millis(1));
-        }
-        undo().unwrap();
-        assert_eq!(ioctl_fionread(terminal.as_fd()), Ok(0));
-    }
-
-    #[test]
-    fn a_stalled_terminal_does_not_delay_the_settings_of_the_kernel() {
-        let (_guard, _screen, terminal) = terminal();
-        let settings = || format!("{:?}", tcgetattr(terminal.as_fd()).unwrap());
-        let before = settings();
-        let mode = KeyMode::new(&terminal).unwrap();
-        mode.use_protocol(0, false);
-        while rustix::io::write(terminal.as_fd(), b".").is_ok() {}
-
-        let restores_first = || {
-            assert_eq!(mode.apply(AT_ONCE), Err(Errno::TIMEDOUT));
-            thread::scope(|scope| {
-                let undoing = scope.spawn(|| (undo(), Instant::now()));
-                while settings() != before {
-                    thread::yield_now();
-                }
-                let restored = Instant::now();
-                let (result, ended) = undoing.join().unwrap();
-                assert_eq!(result, Err(Errno::TIMEDOUT));
-                restored + PATIENT / 2 < ended
-            })
-        };
-        // On a busy computer, this thread may look too late.
-        assert!((0..20).any(|_| restores_first()));
-    }
+    use crate::terminal::tests::terminal;
 
     #[test]
     fn a_keyboard_that_fails_is_reported_and_restores_the_terminal() {

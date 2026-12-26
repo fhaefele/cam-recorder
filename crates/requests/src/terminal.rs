@@ -5,7 +5,7 @@ use std::{
     ptr,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -20,6 +20,7 @@ use rustix::{
         InputModes, LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush,
         tcgetattr, tcgetpgrp, tcsetattr,
     },
+    thread::gettid,
 };
 
 use crate::{
@@ -33,6 +34,9 @@ pub const PATIENT: Duration = Duration::from_millis(250);
 const LAST_CHANCE: Duration = Duration::from_secs(1);
 /// Tries once.
 pub const AT_ONCE: Duration = Duration::ZERO;
+
+/// Between two looks at something that will change soon.
+const PAUSE: Duration = Duration::from_micros(20);
 
 /// Turns a special character off.
 const DISABLED: u8 = 0;
@@ -160,6 +164,8 @@ struct Mode {
     settings: Termios,
     /// Known once the terminal has answered.
     sequences: OnceLock<Sequences>,
+    /// The thread that is changing the terminal at the moment, or 0.
+    changing: AtomicI32,
 }
 
 #[derive(Debug)]
@@ -200,6 +206,7 @@ impl KeyMode {
             settings_before,
             settings,
             sequences: OnceLock::new(),
+            changing: AtomicI32::new(0),
         })))
     }
 
@@ -220,9 +227,6 @@ impl KeyMode {
     /// Changes the terminal, or changes it again after another program used it. Fails
     /// with [`Errno::TIMEDOUT`] if only the control sequences are missing.
     pub fn apply(&self, limit: Duration) -> Result<(), Errno> {
-        if ENDING.load(Ordering::SeqCst) {
-            return Ok(());
-        }
         let mode = Arc::into_raw(self.0.clone()).cast_mut();
         let changed =
             CHANGED.compare_exchange(ptr::null_mut(), mode, Ordering::SeqCst, Ordering::SeqCst);
@@ -231,6 +235,13 @@ impl KeyMode {
             // SAFETY: The pointer comes from `Arc::into_raw` just now.
             drop(unsafe { Arc::from_raw(mode) });
         }
+        // Whoever ends the process announces that before it looks for a change that is going
+        // on. So either it waits for this one, or this one does not begin.
+        self.0.changing.store(this_thread(), Ordering::SeqCst);
+        if ENDING.load(Ordering::SeqCst) {
+            self.0.changing.store(0, Ordering::SeqCst);
+            return Ok(());
+        }
         let terminal = self.0.terminal.as_fd();
         let result = tcsetattr(terminal, OptionalActions::Now, &self.0.settings).and_then(|()| {
             match self.0.sequences.get() {
@@ -238,10 +249,7 @@ impl KeyMode {
                 None => Ok(()),
             }
         });
-        // Somebody may have restored the terminal just before this changed it.
-        if ENDING.load(Ordering::SeqCst) {
-            restore_in_crash();
-        }
+        self.0.changing.store(0, Ordering::SeqCst);
         result
     }
 }
@@ -281,8 +289,18 @@ pub fn restore_in_crash() {
     if let Some(mode) = unsafe { CHANGED.load(Ordering::SeqCst).as_ref() }
         && mode.process == getpid()
     {
+        // The thread that this has interrupted will not go on.
+        let is_changing = || ![0, this_thread()].contains(&mode.changing.load(Ordering::SeqCst));
+        let start = Instant::now();
+        while is_changing() && start.elapsed() < LAST_CHANCE {
+            thread::sleep(PAUSE);
+        }
         let _ = mode.undo(LAST_CHANCE);
     }
+}
+
+fn this_thread() -> i32 {
+    gettid().as_raw_nonzero().get()
 }
 
 impl Mode {
@@ -345,6 +363,106 @@ fn write(terminal: BorrowedFd<'_>, bytes: &[u8], limit: Duration) -> Result<(), 
         }
         // Waiting for free space is not enough, because only one can write at a time. A
         // program that never stops writing leaves only short gaps.
-        thread::sleep(Duration::from_micros(20));
+        thread::sleep(PAUSE);
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::sync::{Mutex, MutexGuard};
+
+    use rustix::{
+        fs::{Mode, OFlags, open},
+        io::ioctl_fionread,
+        pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+    };
+
+    use super::*;
+
+    /// The process can change only one terminal at a time.
+    pub fn terminal() -> (MutexGuard<'static, ()>, OwnedFd, Terminal) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let guard = ONE.lock().unwrap();
+        let screen = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&screen).unwrap();
+        unlockpt(&screen).unwrap();
+        let name = ptsname(&screen, Vec::new()).unwrap();
+        let device = open(name, OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).unwrap();
+        (guard, screen, Terminal::open(device.as_fd()).unwrap())
+    }
+
+    #[test]
+    fn what_was_typed_for_the_recorder_does_not_reach_the_shell() {
+        let (_guard, screen, terminal) = terminal();
+        let mode = KeyMode::new(&terminal).unwrap();
+        mode.apply(PATIENT).unwrap();
+        rustix::io::write(&screen, b"rm\n").unwrap();
+        while ioctl_fionread(terminal.as_fd()) != Ok(3) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        undo().unwrap();
+        assert_eq!(ioctl_fionread(terminal.as_fd()), Ok(0));
+    }
+
+    #[test]
+    fn a_stalled_terminal_does_not_delay_the_settings_of_the_kernel() {
+        let (_guard, _screen, terminal) = terminal();
+        let settings = || format!("{:?}", tcgetattr(terminal.as_fd()).unwrap());
+        let before = settings();
+        let mode = KeyMode::new(&terminal).unwrap();
+        mode.use_protocol(0, false);
+        while rustix::io::write(terminal.as_fd(), b".").is_ok() {}
+
+        let restores_first = || {
+            assert_eq!(mode.apply(AT_ONCE), Err(Errno::TIMEDOUT));
+            thread::scope(|scope| {
+                let undoing = scope.spawn(|| (undo(), Instant::now()));
+                while settings() != before {
+                    thread::yield_now();
+                }
+                let restored = Instant::now();
+                let (result, ended) = undoing.join().unwrap();
+                assert_eq!(result, Err(Errno::TIMEDOUT));
+                restored + PATIENT / 2 < ended
+            })
+        };
+        // On a busy computer, this thread may look too late.
+        assert!((0..20).any(|_| restores_first()));
+    }
+
+    #[test]
+    fn the_end_of_the_process_waits_for_a_change_of_the_terminal() {
+        let (_guard, screen, terminal) = terminal();
+        let settings = || format!("{:?}", tcgetattr(terminal.as_fd()).unwrap());
+        let before = settings();
+        fs::fcntl_setfl(&screen, OFlags::NONBLOCK).unwrap();
+        for _ in 0..20 {
+            let mode = KeyMode::new(&terminal).unwrap();
+            mode.use_protocol(0, true);
+            while rustix::io::write(terminal.as_fd(), b".").is_ok() {}
+
+            let mut shown = Vec::new();
+            thread::scope(|scope| {
+                let change = scope.spawn(|| mode.apply(PATIENT));
+                while settings() == before {
+                    thread::yield_now();
+                }
+                let end = scope.spawn(restore_in_crash);
+                thread::sleep(Duration::from_millis(5));
+                // Now that the terminal takes output again, both could write.
+                let mut buffer = [0; 4096];
+                loop {
+                    let is_over = change.is_finished() && end.is_finished();
+                    match rustix::io::read(&screen, &mut buffer) {
+                        Ok(length) => shown.extend(&buffer[..length]),
+                        Err(_) if is_over => break,
+                        Err(_) => thread::yield_now(),
+                    }
+                }
+            });
+            ENDING.store(false, Ordering::SeqCst);
+            assert!(shown.ends_with(b"\x1b[=0u"));
+            assert_eq!(settings(), before);
+        }
     }
 }
