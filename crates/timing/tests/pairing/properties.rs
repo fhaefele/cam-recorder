@@ -267,6 +267,38 @@ proptest! {
         prop_assert!(!skips.is_empty() || stopped.is_none());
     }
 
+    /// The first frames may be delayed in any way, even without coming closer,
+    /// as long as that ends in time. It may be reported as a fault, but it never
+    /// makes a wrong group look right.
+    #[test]
+    fn one_skip_never_confirms_a_wrong_group_whatever_the_first_delays(
+        rate_hz in rates(),
+        delays in prop::collection::vec(
+            (prop_oneof![Just(1.0), 0.0..=1.0_f64], prop::collection::vec(0.0..0.95_f64, MOST_LATE)),
+            2..=4),
+        camera in any::<prop::sample::Index>(),
+        pulse in any::<prop::sample::Index>(),
+    ) {
+        let rate = FrameRate::from_hz(rate_hz).unwrap();
+        let period = rate.period_ns() as f64;
+        let start = settling_groups(rate);
+        let longest_delay = longest_delay(rate);
+        let pulse = pulse.index(start + 3);
+        let mut cameras: Vec<Camera> = delays
+            .into_iter()
+            .map(|(length, delay)| {
+                let frames = (length * longest_delay as f64).round() as usize;
+                let delay = delay.into_iter().take(frames).map(|part| (part * period) as i64);
+                Camera::steady(pulse + start + longest_delay).delayed(0, delay)
+            })
+            .collect();
+        let camera = camera.index(cameras.len());
+        cameras[camera].skipped.insert(pulse);
+        let (monitor, stopped) = check_claims(&Rig::at(rate_hz, cameras))?;
+        prop_assert!(monitor.confirmed().end as usize <= pulse.max(start));
+        prop_assert!(stopped.is_some());
+    }
+
     #[test]
     fn a_skip_without_delays_is_reported_one_group_later(
         rate_hz in rates(),
