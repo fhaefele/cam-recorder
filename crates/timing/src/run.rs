@@ -44,6 +44,29 @@ impl fmt::Display for InvalidSegment {
 
 impl std::error::Error for InvalidSegment {}
 
+/// The baseline does not count the frames of exactly the cameras of the run, so
+/// their frames could never be compared with the pulses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrongBaseline {
+    pub counted_cameras: usize,
+    pub cameras: usize,
+}
+
+impl fmt::Display for WrongBaseline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            counted_cameras,
+            cameras,
+        } = self;
+        write!(
+            f,
+            "the frame counts before the start are for {counted_cameras} cameras, not for {cameras}"
+        )
+    }
+}
+
+impl std::error::Error for WrongBaseline {}
+
 /// Everything that is known about the frames between one start of the pulses and
 /// their stop.
 ///
@@ -76,19 +99,26 @@ impl PulseRun {
     ///
     /// # Panics
     ///
-    /// If `cameras` is empty or the baseline has another number of cameras.
-    pub fn begin(rate: FrameRate, cameras: &[CameraTiming], baseline: QuietBoundary) -> Self {
-        assert_eq!(
-            baseline.camera_count(),
-            cameras.len(),
-            "the baseline counts the frames of every camera"
-        );
-        Self {
-            pairing: PairingMonitor::new(rate, cameras),
+    /// If `cameras` is empty.
+    pub fn begin(
+        rate: FrameRate,
+        cameras: &[CameraTiming],
+        baseline: QuietBoundary,
+    ) -> Result<Self, WrongBaseline> {
+        let pairing = PairingMonitor::new(rate, cameras);
+        let (counted_cameras, cameras) = (baseline.camera_count(), cameras.len());
+        if counted_cameras != cameras {
+            return Err(WrongBaseline {
+                counted_cameras,
+                cameras,
+            });
+        }
+        Ok(Self {
+            pairing,
             pulses: PulseAudit::begin(rate, baseline),
             audit: None,
-            observed: vec![0; cameras.len()],
-        }
+            observed: vec![0; cameras],
+        })
     }
 
     /// Judges the next group, see [`PairingMonitor::observe`].

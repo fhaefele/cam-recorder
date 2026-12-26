@@ -86,7 +86,7 @@ impl Rig {
     pub fn begin(&self) -> PulseRun {
         let timings: Vec<_> = self.cameras.iter().map(Camera::timing).collect();
         let nothing = vec![0; self.cameras.len()];
-        PulseRun::begin(self.rate(), &timings, boundary(0, &nothing))
+        PulseRun::begin(self.rate(), &timings, boundary(0, &nothing)).unwrap()
     }
 
     /// Rounded down, so a frame comes up to 1 ns earlier than its deviation says.
