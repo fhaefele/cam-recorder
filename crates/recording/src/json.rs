@@ -12,3 +12,16 @@ pub(crate) fn object(text: &str) -> Result<Object, String> {
         Err(error) => Err(error.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_keep_their_last_digit() {
+        let text = r#"{"rate":115.33970337159295,"exposure":1452.6206561575161}"#;
+        let object = object(text).unwrap();
+        assert_eq!(object["rate"].as_f64(), Some(115.33970337159295));
+        assert_eq!(object["exposure"].to_string(), "1452.6206561575161");
+    }
+}
