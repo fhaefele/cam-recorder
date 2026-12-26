@@ -222,16 +222,26 @@ pub(crate) struct Nearest {
     /// The names below it that do not exist.
     pub missing: Vec<OsString>,
     /// The directories that lead to it, from the root on.
-    above: Vec<(OwnedFd, PathBuf)>,
+    pub above: Vec<Above>,
+}
+
+pub(crate) struct Above {
+    handle: OwnedFd,
+    path: PathBuf,
+    /// `None` if the system does not tell.
+    pub device: Option<u64>,
 }
 
 impl Nearest {
     /// Makes the way to the directory survive a power failure.
     ///
     /// An earlier run may have created a part of it and have failed or been
-    /// killed before that was synced.
+    /// killed before that was synced. Leaves out other disks, see
+    /// [`on_same_device`].
     pub fn sync_above(&self) -> io::Result<()> {
-        for (handle, path) in &self.above {
+        let devices: Vec<_> = self.above.iter().map(|above| above.device).collect();
+        let count = on_same_device(&devices, self.directory.identity.device);
+        for Above { handle, path, .. } in &self.above[self.above.len() - count..] {
             // A recorder only creates something where it may write and list.
             if check_access(handle).is_err() {
                 continue;
@@ -252,6 +262,24 @@ impl Nearest {
         }
         Ok(())
     }
+}
+
+/// How many of the directories right above one on the device `own` are on that
+/// device as well. `above` has the devices from the root on.
+///
+/// A new directory is on the device of the one that it is created in. Where the
+/// device changes, something was mounted, and the disk on the other side is
+/// none of the recorder's business: it must not stop a session.
+///
+/// The number can also change inside a file system, for example at a btrfs
+/// subvolume. The directories above it are then left out, because that never
+/// refuses a good session. It only matters if an interrupted run created one of
+/// them and somebody created the subvolume in there since. A bind mount keeps
+/// the number, so directories above it are synced that need not be, but they
+/// are on the same disk.
+pub(crate) fn on_same_device(above: &[Option<u64>], own: u64) -> usize {
+    let same = |device: &&Option<u64>| **device == Some(own);
+    above.iter().rev().take_while(same).count()
 }
 
 pub(crate) struct Directory {
@@ -282,7 +310,11 @@ impl Directory {
         for name in names.by_ref() {
             match open_at(&directory, &name, WALK) {
                 Ok(next) => {
-                    above.push((directory, reached.clone()));
+                    above.push(Above {
+                        device: identity(&directory).ok().map(|found| found.device),
+                        handle: directory,
+                        path: reached.clone(),
+                    });
                     directory = next;
                     reached.push(name);
                 }

@@ -11,7 +11,7 @@ use rustix::{fs::OFlags, io::Errno, process::geteuid};
 use super::*;
 use crate::{
     Durability, NameState, PublishStep, Published, Removal,
-    directory::{Directory, NotRemoved, handle_path, open_gate},
+    directory::{Directory, NotRemoved, handle_path, on_same_device, open_gate},
     staged::{Goal, Staged},
 };
 
@@ -851,6 +851,40 @@ fn nothing_is_recorded_below_a_directory_whose_name_is_not_synced() {
     for directory in [root.file_name().unwrap().to_str().unwrap(), "new"] {
         assert!(position((Step::SyncDirectory, directory)).unwrap() < created);
     }
+}
+
+/// Where the device changes, another disk can begin.
+#[test]
+fn only_directories_on_the_same_device_are_synced() {
+    let (own, other) = (Some(1), Some(2));
+    let cases: [(&[Option<u64>], usize); 8] = [
+        (&[], 0),
+        (&[own, own], 2),
+        (&[other, own, own], 2),
+        (&[other], 0),
+        // The way to the directory begins at the last change.
+        (&[own, other], 0),
+        (&[own, other, own], 1),
+        // It is not known what this one is on.
+        (&[own, None, own], 1),
+        (&[own, None], 0),
+    ];
+    for (above, expected) in cases {
+        assert_eq!(on_same_device(above, 1), expected, "{above:?}");
+    }
+
+    let scene = Scene::new();
+    let recordings = scene.recordings();
+    fs::create_dir_all(&recordings).unwrap();
+    let gate: Gate = Arc::new(|step, name| match step {
+        Step::SyncDirectory if name == "data" => Err(Errno::IO.into()),
+        _ => Ok(()),
+    });
+    let mut nearest = Directory::open_nearest(&recordings, &gate).unwrap();
+    assert!(nearest.sync_above().is_err());
+    let data = nearest.above.last_mut().unwrap();
+    data.device = data.device.map(|device| device + 1);
+    nearest.sync_above().unwrap();
 }
 
 /// No recorder can have created anything in such a directory.
