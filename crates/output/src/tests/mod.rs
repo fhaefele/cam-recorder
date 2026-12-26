@@ -4,6 +4,7 @@ mod crashes;
 mod failures;
 mod names;
 mod swaps;
+mod unused;
 
 use std::{
     collections::BTreeSet,

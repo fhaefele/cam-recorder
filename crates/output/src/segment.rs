@@ -7,7 +7,10 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use cam_recorder_config::FilenameTemplate;
@@ -27,6 +30,8 @@ const MAX_SUFFIX: u32 = 999;
 #[derive(Default)]
 pub(crate) struct SegmentNames {
     taken: HashSet<String>,
+    /// Whether the file of a segment was created. Each reservation has a copy.
+    used: Arc<AtomicBool>,
 }
 
 impl SegmentNames {
@@ -56,6 +61,7 @@ impl SegmentNames {
             let reservation = SegmentReservation {
                 directory: Arc::clone(directory),
                 names: Names::new(&stem),
+                used: Arc::clone(&self.used),
             };
             let keys = reservation.keys();
             if !keys
@@ -79,6 +85,12 @@ impl SegmentNames {
         for key in reservation.keys() {
             self.taken.remove(&key);
         }
+    }
+
+    /// Whether the run has or may still get the file of a segment.
+    pub fn in_use(&mut self) -> bool {
+        // Without other owners nobody can set it any more.
+        Arc::get_mut(&mut self.used).is_none_or(|used| *used.get_mut())
     }
 }
 
@@ -161,6 +173,7 @@ impl Error for ReserveError {}
 pub struct SegmentReservation {
     directory: Arc<Directory>,
     names: Names,
+    used: Arc<AtomicBool>,
 }
 
 impl SegmentReservation {
@@ -180,6 +193,7 @@ impl SegmentReservation {
     /// Fails without changing anything if a file appeared under one of the
     /// names since they were reserved.
     pub fn create(self) -> Result<SegmentFile, CreateError> {
+        self.used.store(true, Ordering::Relaxed);
         let Names {
             published,
             incomplete,

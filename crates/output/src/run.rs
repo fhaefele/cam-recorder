@@ -18,7 +18,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     directory::{
-        self, DIRECTORY_MODE, Directory, Gate, Leftover, NameState, NotCreated, open_gate,
+        self, DIRECTORY_MODE, Directory, Fingerprint, Gate, Leftover, NameState, NotCreated,
+        open_gate,
     },
     probe::{OutputError, probe},
     segment::{ReserveError, SegmentNames, SegmentReservation},
@@ -66,6 +67,9 @@ pub enum Removal {
 
 #[derive(Debug)]
 pub enum KeptReason {
+    /// The file of a segment was created in the run, wherever it is now, or a
+    /// reservation still allows it.
+    Recorded,
     /// The directory holds something besides the log and the first settings.
     HoldsOtherFile(OsString),
     /// The log or the settings are not known to be what the run wrote.
@@ -262,8 +266,15 @@ impl RunDirectory {
     ///
     /// The caller has to know that the log holds nothing of interest, closes it
     /// and passes the SHA-256 of everything written to it. Without a hash an
-    /// existing log is kept. In doubt everything is kept.
-    pub fn remove_unused(self, log_sha256: Option<[u8; 32]>) -> Result<Removal, RemovalError> {
+    /// existing log is kept.
+    ///
+    /// In doubt everything is kept, so a run in which the file of a segment was
+    /// created always stays. An error means that some files were removed before
+    /// something unexpected happened.
+    pub fn remove_unused(mut self, log_sha256: Option<[u8; 32]>) -> Result<Removal, RemovalError> {
+        if self.names.in_use() {
+            return Ok(Removal::Kept(KeptReason::Recorded));
+        }
         // The log goes last because it explains what happened.
         let settings = self.settings.map(|own| (SETTINGS_NAME, own));
         let log = self.log.map(|file| OwnFile {
@@ -274,15 +285,19 @@ impl RunDirectory {
             .into_iter()
             .chain(log.map(|own| (LOG_NAME, own)))
             .collect();
-        if let Err(reason) = check_unused(&self.directory, &files) {
-            return Ok(Removal::Kept(reason));
-        }
+        let checked = [&self.parent, &*self.directory]
+            .into_iter()
+            .try_for_each(|directory| Ok(directory.check_writable()?))
+            .and_then(|()| check_unused(&self.directory, files));
+        let files = match checked {
+            Ok(files) => files,
+            Err(reason) => return Ok(Removal::Kept(reason)),
+        };
         let mut removed_any = false;
         let result = files
             .iter()
-            .try_for_each(|(name, own)| {
-                check_unchanged(&self.directory, name, own)?;
-                self.directory.remove_file(name, &own.file)?;
+            .try_for_each(|(name, unchanged)| {
+                self.directory.remove_closed_file(name, *unchanged)?;
                 removed_any = true;
                 Ok(())
             })
@@ -298,7 +313,7 @@ impl RunDirectory {
                 Ok(Removal::Removed)
             }
             Err(reason) if removed_any => Err(RemovalError {
-                path: self.directory.path().to_owned(),
+                path: self.directory.current_path(),
                 reason,
             }),
             Err(reason) => Ok(Removal::Kept(reason)),
@@ -324,10 +339,12 @@ fn revision_name(revision: u32) -> String {
     format!("effective-session-{revision:04}.toml")
 }
 
+/// Closes the files and returns how to recognize them if the directory holds
+/// nothing else and nobody changed them.
 fn check_unused(
     directory: &Directory,
-    files: &[(&'static str, OwnFile)],
-) -> Result<(), KeptReason> {
+    files: Vec<(&'static str, OwnFile)>,
+) -> Result<Vec<(&'static str, Fingerprint)>, KeptReason> {
     if !directory.is_at_its_path() {
         return Err(KeptReason::Moved);
     }
@@ -337,20 +354,23 @@ fn check_unused(
         }
     }
     files
-        .iter()
-        .try_for_each(|(name, own)| check_unchanged(directory, name, own))
+        .into_iter()
+        .map(|(name, own)| Ok((name, check_unchanged(directory, name, &own)?)))
+        .collect()
 }
 
 fn check_unchanged(
     directory: &Directory,
     name: &'static str,
     own: &OwnFile,
-) -> Result<(), KeptReason> {
+) -> Result<Fingerprint, KeptReason> {
+    // Taken first, so that it does not cover a change after the comparison.
+    let fingerprint = directory::fingerprint(&own.file)?;
     let unchanged = directory.state_of(name, &own.file) == NameState::ThisFile
         && directory::link_count(&own.file)? == 1
         && own.sha256 == Some(sha256(&own.file)?);
     if unchanged {
-        Ok(())
+        Ok(fingerprint)
     } else {
         Err(KeptReason::FileChanged(name))
     }
@@ -436,6 +456,7 @@ impl Error for RemovalError {}
 impl fmt::Display for KeptReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Recorded => f.write_str("a recording was started in it"),
             Self::HoldsOtherFile(name) => write!(f, "it also holds {}", name.display()),
             Self::FileChanged(name) => write!(f, "{name} is not known to be as the run wrote it"),
             Self::Moved => f.write_str("it was moved or replaced"),

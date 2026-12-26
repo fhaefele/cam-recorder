@@ -1,13 +1,10 @@
-use std::{
-    collections::BTreeSet, fs, io, os::unix::fs::MetadataExt as _, sync::atomic::Ordering,
-    time::Duration,
-};
+use std::{collections::BTreeSet, fs, io, os::unix::fs::MetadataExt as _, sync::atomic::Ordering};
 
 use rustix::io::Errno;
 
 use super::*;
 use crate::{
-    Durability, KeptReason, NameState, PublishStep, Removal, ReserveError, check_output,
+    Durability, NameState, PublishStep, ReserveError, check_output,
     directory::{Directory, open_gate},
     probe::check_with,
 };
@@ -345,34 +342,4 @@ fn a_probe_that_succeeds_leaves_nothing_behind() {
     let access = check_output(&scene.recordings()).unwrap();
     assert_eq!((access.probed, access.will_create), (scene.root(), true));
     assert_eq!(names(&scene.root()), ["elsewhere".to_owned()].into());
-}
-
-#[test]
-fn an_unused_run_that_cannot_be_removed_completely_keeps_its_log() {
-    let scene = Scene::new();
-    let gate: Gate = Arc::new(|step, name| match step {
-        Step::RemoveFile if name == "runtime.jsonl" => Err(Errno::ACCESS.into()),
-        _ => Ok(()),
-    });
-    let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
-    drop(run.create_log().unwrap());
-    run.save_settings(0, SETTINGS[0]).unwrap();
-    let nothing = <sha2::Sha256 as sha2::Digest>::digest(b"").into();
-    let error = run.remove_unused(Some(nothing)).unwrap_err();
-    assert!(
-        error.to_string().starts_with(&format!(
-            "Could not finish cleaning up {}: ",
-            scene.run().display()
-        )),
-        "{error}"
-    );
-    assert_eq!(names(&scene.run()), ["runtime.jsonl".to_owned()].into());
-
-    // Nothing is removed if the first removal fails already.
-    let mut run =
-        RunDirectory::create_with(&scene.recordings(), start() + Duration::from_secs(1), &gate)
-            .unwrap();
-    drop(run.create_log().unwrap());
-    let removal = run.remove_unused(Some(nothing)).unwrap();
-    assert!(matches!(removal, Removal::Kept(KeptReason::Failed(_))));
 }

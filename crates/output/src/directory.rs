@@ -89,6 +89,29 @@ fn identity(handle: impl AsFd) -> io::Result<Identity> {
     Ok(fs::fstat(handle)?.into())
 }
 
+/// Recognizes a file that is not open any more. Whoever changes or replaces the
+/// file also changes the time in here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fingerprint {
+    identity: Identity,
+    size: i64,
+    changed: (i64, i64),
+}
+
+impl From<Stat> for Fingerprint {
+    fn from(stat: Stat) -> Self {
+        Self {
+            size: stat.st_size,
+            changed: (stat.st_ctime, stat.st_ctime_nsec as i64),
+            identity: stat.into(),
+        }
+    }
+}
+
+pub(crate) fn fingerprint(file: &File) -> io::Result<Fingerprint> {
+    Ok(fs::fstat(file)?.into())
+}
+
 /// What a name in the run directory leads to, compared with the file that this
 /// process created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,6 +365,14 @@ impl Directory {
             }
             Ok(Identity::from(found) == identity(file)?)
         })
+    }
+
+    /// Like [`remove_file`](Self::remove_file) for a file that was closed.
+    ///
+    /// A network file system keeps a file whose name is removed while it is
+    /// open under a hidden name, and with it the directory.
+    pub fn remove_closed_file(&self, name: &str, expected: Fingerprint) -> io::Result<()> {
+        self.remove_checked(name, |found| Ok(Fingerprint::from(found) == expected))
     }
 
     fn remove_checked(
