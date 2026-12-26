@@ -20,6 +20,7 @@ pub mod alignment;
 mod clip;
 mod collection;
 mod file_state;
+mod labels;
 mod listing;
 mod page;
 mod player;

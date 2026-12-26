@@ -18,6 +18,7 @@ use crate::{
     alignment::Cell,
     clip::{Clip, ClipCamera, Order, Positions},
     collection::{Collection, EntryState, RecordingId},
+    labels::labels,
     page,
     render::{self, Turns},
 };
@@ -89,6 +90,7 @@ impl Player {
     fn list(&self, query: &Query) -> Result<Response> {
         self.check_collection(query)?;
         let overview = self.collection.overview();
+        let labels = labels(overview.recordings.iter().map(|listed| &*listed.path));
         let entries: Vec<_> = overview
             .recordings
             .iter()
@@ -103,6 +105,7 @@ impl Player {
                     "id": listed.id.0.to_string(),
                     "path": listed.path.to_string_lossy(),
                     "filename": listed.path.file_name().unwrap_or_default().to_string_lossy(),
+                    "label": labels[&*listed.path],
                     "state": state,
                     "error": error,
                 })
@@ -215,6 +218,7 @@ impl Player {
             collection_id: self.collection.id(),
             recording_id: id.0.to_string(),
             filename: self.collection.file_name(id),
+            label: self.collection.label(id),
             configured_rate_hz: contents.configuration.frame_rate(),
             valid: contents.valid(),
             losses: contents.losses.as_deref(),
@@ -265,6 +269,8 @@ struct RecordingDocument<'a> {
     collection_id: &'a str,
     recording_id: String,
     filename: Option<String>,
+    /// The name with its directory if there are several of this name.
+    label: Option<String>,
     configured_rate_hz: Option<f64>,
     valid: Option<bool>,
     losses: Option<&'a [String]>,

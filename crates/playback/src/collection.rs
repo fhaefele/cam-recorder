@@ -5,6 +5,7 @@ mod search;
 
 use crate::{
     clip::{self, Clip},
+    labels::labels,
     listing::Directory,
 };
 use entries::{Entries, Found};
@@ -148,6 +149,13 @@ impl Collection {
     pub(crate) fn file_name(&self, id: RecordingId) -> Option<String> {
         let path = lock(&self.entries).path(id)?;
         Some(path.file_name()?.to_string_lossy().into_owned())
+    }
+
+    /// What tells this recording from all others in the list.
+    pub(crate) fn label(&self, id: RecordingId) -> Option<String> {
+        let listed = lock(&self.entries).overview().recordings;
+        let path = &listed.iter().find(|listed| listed.id == id)?.path;
+        labels(listed.iter().map(|listed| &*listed.path)).remove(&**path)
     }
 
     fn select_first(&self) -> Result<(), String> {

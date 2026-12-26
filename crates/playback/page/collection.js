@@ -6,9 +6,12 @@ const POLL_MS = 1000;
 const isUsable = ({state}) => state === 'pending' || state === 'ready';
 
 export class Collection {
-  /** `open(recording)` shows a recording that the viewer has opened. */
-  constructor({previous, next, list, error, watch}, open) {
-    Object.assign(this, {previous, next, list, error, watch, open});
+  /**
+   * `open(recording)` shows a recording that the viewer has opened, and
+   * `rename(label)` tells it from others that have appeared since.
+   */
+  constructor({previous, next, list, error, watch}, {open, rename}) {
+    Object.assign(this, {previous, next, list, error, watch, open, rename});
     this.id = null;
     this.selected = null;
     this.entries = [];
@@ -78,14 +81,16 @@ export class Collection {
     const text = texts.join(' · ');
     if (this.watch.textContent !== text) this.watch.textContent = text;
     this.arrange();
+    const open = entries.find(({id}) => id === this.selected);
+    if (open) this.rename(open.label);
     const first = entries.find(({state}) => state === 'ready');
     if (this.selected === null && first) this.select(first.id);
   }
 
   arrange() {
-    const options = this.entries.map(({id, path, filename, state, error}) => {
+    const options = this.entries.map(({id, path, label, state, error}) => {
       const note = error ?? (state === 'pending' ? 'checking…' : null);
-      return {id, title: path, text: note ? `${filename} — ${note}` : filename};
+      return {id, title: path, text: note ? `${label} — ${note}` : label};
     });
     if (!options.some(({id}) => id === this.selected)) {
       options.unshift({id: '', title: '', text: options.length ? 'Choose recording' : 'No recordings'});

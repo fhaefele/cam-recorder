@@ -491,6 +491,52 @@ fn the_first_recording_that_is_finished_opens_by_itself() {
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
 }
 
+/// Every session numbers its recordings from one.
+#[test]
+#[ignore = "needs a Chromium"]
+fn recordings_with_the_same_name_are_told_apart_by_their_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let write = |session: &str| {
+        let session = directory.path().join(session);
+        std::fs::create_dir(&session).unwrap();
+        let path = session.join("clip-000001.h5");
+        let unfinished = path.with_extension("part");
+        Recording::simple(0).write(&unfinished);
+        std::fs::rename(unfinished, path).unwrap();
+    };
+    write("session-a");
+    let url = serve(Sources {
+        directory: Some(Directory {
+            path: directory.path().into(),
+            recursive: true,
+        }),
+        watch: true,
+        ..Sources::default()
+    });
+    let mut browser = Chromium::start();
+    browser.open(&url);
+    let names = "JSON.stringify([document.title, document.querySelector('#file').textContent,
+      ...[...document.querySelector('#recordings').options].map(option => option.text)])";
+    let expect = |browser: &mut Chromium, names_now: [&str; 3]| {
+        let [title, file, others] = names_now;
+        let expected = [vec![title, file], others.split(' ').collect()].concat();
+        let expected = json!(expected).to_string();
+        browser.wait_for(&format!("{names} === {expected:?}"));
+    };
+    let alone = "clip-000001.h5";
+    expect(&mut browser, ["clip-000001.h5 · Player", alone, alone]);
+
+    // The one that is open gets its longer name when the other one appears.
+    write("session-b");
+    let [a, b] = ["session-a/clip-000001.h5", "session-b/clip-000001.h5"];
+    let both = format!("{a} {b}");
+    expect(&mut browser, [&format!("{a} · Player"), a, &both]);
+    browser.click("#next-recording");
+    expect(&mut browser, [&format!("{b} · Player"), b, &both]);
+    browser.reload();
+    expect(&mut browser, [&format!("{b} · Player"), b, &both]);
+}
+
 #[test]
 #[ignore = "needs a Chromium"]
 fn another_recording_can_be_chosen_during_playback() {
@@ -508,36 +554,6 @@ fn another_recording_can_be_chosen_during_playback() {
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
     // An error of the page fails the test.
     browser.run("new Promise(requestAnimationFrame).then(() => 0)");
-}
-
-#[test]
-#[ignore = "needs a Chromium"]
-fn a_gap_does_not_move_the_view_of_native_pixels() {
-    let mut cameras = vec![Camera::new(1, (0..3).chain(4..13)), Camera::new(2, 0..12)];
-    for camera in &mut cameras {
-        (camera.width, camera.height) = (2400, 1500);
-    }
-    let (_directory, mut browser) = open(&[Recording::new(cameras)]);
-    status(&mut browser, "Paused · position 1 · trigger-relative -2");
-    browser.click("#native");
-    browser.wait_for("document.querySelector('canvas').width === 2400");
-    browser.drag([400.0, 300.0], [340.0, 270.0]);
-    let place = "(() => { const view = document.querySelector('[data-selected] .view');
-      return [view.scrollLeft, view.scrollTop]; })()";
-    let before = browser.run(place);
-    assert_ne!(before, json!([0, 0]));
-    for _ in 0..3 {
-        browser.press("ArrowRight");
-    }
-    status(&mut browser, "Paused · position 4 · trigger-relative 1");
-    let gap = "document.querySelector('.gap').textContent";
-    let expected = "Frame unavailable · no frame at this timestamp";
-    assert_eq!(browser.run(gap), expected);
-    browser.run("new Promise(requestAnimationFrame).then(() => 0)");
-    browser.press("ArrowRight");
-    status(&mut browser, "Paused · position 5 · trigger-relative 2");
-    browser.run("new Promise(requestAnimationFrame).then(() => 0)");
-    assert_eq!(browser.run(place), before);
 }
 
 #[test]
@@ -570,6 +586,36 @@ fn an_adjustment_during_a_change_of_the_order_is_applied() {
     browser.run("(() => { window.go(); return 0; })()");
     browser.wait_for(&format!("{samples} !== {:?}", plain.as_str().unwrap()));
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_gap_does_not_move_the_view_of_native_pixels() {
+    let mut cameras = vec![Camera::new(1, (0..3).chain(4..13)), Camera::new(2, 0..12)];
+    for camera in &mut cameras {
+        (camera.width, camera.height) = (2400, 1500);
+    }
+    let (_directory, mut browser) = open(&[Recording::new(cameras)]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.click("#native");
+    browser.wait_for("document.querySelector('canvas').width === 2400");
+    browser.drag([400.0, 300.0], [340.0, 270.0]);
+    let place = "(() => { const view = document.querySelector('[data-selected] .view');
+      return [view.scrollLeft, view.scrollTop]; })()";
+    let before = browser.run(place);
+    assert_ne!(before, json!([0, 0]));
+    for _ in 0..3 {
+        browser.press("ArrowRight");
+    }
+    status(&mut browser, "Paused · position 4 · trigger-relative 1");
+    let gap = "document.querySelector('.gap').textContent";
+    let expected = "Frame unavailable · no frame at this timestamp";
+    assert_eq!(browser.run(gap), expected);
+    browser.run("new Promise(requestAnimationFrame).then(() => 0)");
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 5 · trigger-relative 2");
+    browser.run("new Promise(requestAnimationFrame).then(() => 0)");
+    assert_eq!(browser.run(place), before);
 }
 
 /// Both cameras skipped a pulse next to the trigger while they were late.

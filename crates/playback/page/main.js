@@ -43,7 +43,7 @@ const collection = new Collection({
   list: $('recordings'),
   error: $('collection-error'),
   watch: $('watch-status'),
-}, openRecording);
+}, {open: openRecording, rename: showLabel});
 
 // ---- The recording ----
 
@@ -53,11 +53,17 @@ function openRecording(opened) {
   recording = opened;
   playhead.close();
   stage.open(opened.cameras);
-  document.title = `${opened.filename ?? 'Recording'} · Player`;
+  showLabel(opened.label);
   const {collection_id, recording_id} = opened;
   history.replaceState({...history.state, recording: {collection_id, recording_id}}, '');
   if (opened.alignment) playhead.open(source(opened.alignment));
   showRecording();
+}
+
+/** The name of the file, with its directory if there are several of this name. */
+function showLabel(label) {
+  document.title = `${label ?? 'Recording'} · Player`;
+  $('file').textContent = label ?? 'unknown';
 }
 
 /** Shows the same position with other adjustments or in another size. */
@@ -132,7 +138,6 @@ function showRecording() {
     : `Timestamp alignment unavailable: ${timestamps.error}`;
   $('show-recorded').hidden = $('notice-warning').hidden = Boolean(recorded.error);
 
-  $('file').textContent = recording.filename ?? 'unknown';
   $('recorded-rate').textContent = recording.configured_rate_hz === null ? 'unknown'
     : `${recording.configured_rate_hz} fps`;
   $('position-count').textContent = playhead.source?.count ?? '—';
