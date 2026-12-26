@@ -5,7 +5,7 @@ use std::{ops::Range, time::Duration};
 use cam_recorder_timing::{
     AuditDecision, CameraTiming, Delivery, FrameRate, GroupStatus, Inconclusive, InvalidSegment,
     MissingFrames, PairingFault, PairingFaultCause, PairingMonitor, PulseRun, SegmentProof,
-    Unsettled,
+    Unsettled, capture_deadline,
 };
 
 use crate::simulator::{Camera, Deviation, Rig};
@@ -290,6 +290,17 @@ fn a_delay_shrinks_against_its_pulses_and_not_against_the_applied_period() {
         rig.slow_ppm = slow_ppm;
         assert_eq!(play(&rig).2, None);
     }
+}
+
+#[test]
+fn the_capture_deadline_waits_for_a_tolerated_delay() {
+    // The first late frame comes 350 ms after the frame before it.
+    let delay = [250 * MS, 180 * MS, 110 * MS, 40 * MS];
+    let delayed = Camera::steady(15).delayed(6, delay);
+    let rig = Rig::at(10.0, vec![Camera::steady(15), delayed]);
+    assert_eq!(play(&rig).2, None);
+    let deadline = capture_deadline(rig.rate(), &[rig.cameras[0].timing(); 2]);
+    assert!(deadline.as_millis() >= 350);
 }
 
 #[test]

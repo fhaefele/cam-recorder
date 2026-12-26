@@ -1,5 +1,7 @@
 use std::{fmt, time::Duration};
 
+use crate::PairingMonitor;
+
 const LONGEST_US: f64 = 3_600_000_000.0;
 
 /// The real rate of the generator differs from the applied one by at most one part
@@ -145,15 +147,28 @@ impl TransferOffsets {
     }
 }
 
-/// How long to wait for the next group: three periods for readout and
-/// transfer, the longest exposure and 25 ms for scheduling.
+/// How long to wait for the next group, or for the first one after the start of the
+/// pulses. A camera that needs longer is missing.
+///
+/// It has to outlast every delay that the pairing tolerates. The frames of a camera
+/// arrive in order, and the last late one arrives before a frame on time, so a late
+/// frame lags by less than [`longest_delay`](PairingMonitor::longest_delay) periods
+/// and the jitter. To these come the period up to the next pulse, half a period for
+/// jitter, exposure and readout of the slowest camera and 25 ms for scheduling.
+///
+/// With 4 ms exposure and 4.68 ms readout that is 5534 ms at 1 Hz, 584 ms at 10 Hz,
+/// 144 ms at 50 Hz, 129 ms at 100 Hz and 122 ms at 200 Hz.
 ///
 /// It follows from the applied settings only. A rate measured while frames are
 /// late must not extend it.
 pub fn capture_deadline(rate: FrameRate, cameras: &[CameraTiming]) -> Duration {
-    let exposure_us = cameras.iter().map(|c| c.exposure_us).fold(0.0, f64::max);
-    let milliseconds = (3000.0 / rate.hz + exposure_us / 1000.0 + 25.0).ceil();
-    Duration::from_millis(milliseconds as u64)
+    let periods = PairingMonitor::longest_delay(rate) as f64 + 1.5;
+    let frame_us = cameras
+        .iter()
+        .map(|camera| camera.exposure_us + camera.readout_us)
+        .fold(0.0, f64::max);
+    let milliseconds = periods * 1000.0 / rate.hz + frame_us / 1000.0 + 25.0;
+    Duration::from_millis(milliseconds.ceil() as u64)
 }
 
 #[cfg(test)]
@@ -201,14 +216,23 @@ mod tests {
     }
 
     #[test]
-    fn deadline_follows_the_rate_and_the_longest_exposure() {
+    fn deadline_follows_the_longest_delay_and_the_slowest_camera() {
         let deadline = |hz, exposures: &[f64]| {
             let cameras: Vec<_> = exposures.iter().map(|&e| camera(e, 4680.0)).collect();
             capture_deadline(FrameRate::from_hz(hz).unwrap(), &cameras).as_millis()
         };
-        assert_eq!(deadline(60.0, &[4000.0]), 79);
-        assert_eq!(deadline(200.0, &[500.0, 3000.0, 1000.0]), 43);
-        assert_eq!(deadline(200.0, &[3000.5]), 44);
+        for (hz, expected) in [
+            (1.0, 5534),
+            (10.0, 584),
+            (50.0, 144),
+            (100.0, 129),
+            (200.0, 122),
+        ] {
+            assert_eq!(deadline(hz, &[4000.0]), expected, "{hz} Hz");
+        }
+        assert_eq!(deadline(200.0, &[500.0, 9000.0, 1000.0]), 127);
+        assert_eq!(deadline(200.0, &[2820.0]), 120);
+        assert_eq!(deadline(200.0, &[2820.5]), 121);
     }
 
     #[test]

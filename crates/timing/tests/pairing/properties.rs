@@ -1,12 +1,14 @@
 //! The guarantees stated on `PairingMonitor`, on simulated camera groups that
 //! use the documented bounds in full.
 
-use std::{collections::BTreeSet, ops::RangeInclusive};
+use std::{collections::BTreeSet, ops::RangeInclusive, time::Duration};
 
-use cam_recorder_timing::{FrameRate, PairingFaultCause, PairingMonitor, PulseRun, SegmentProof};
+use cam_recorder_timing::{
+    FrameRate, PairingFaultCause, PairingMonitor, PulseRun, SegmentProof, capture_deadline,
+};
 use proptest::prelude::*;
 
-use crate::simulator::{Camera, Rig};
+use crate::simulator::{Camera, FIRST_PULSE_NS, Rig};
 
 /// Largest value of `longest_delay` at any rate.
 const MOST_LATE: usize = 16;
@@ -43,7 +45,7 @@ fn limits(rate_hz: f64) -> Limits {
 
 /// A part of a range, often one of its ends.
 fn part() -> impl Strategy<Value = f64> {
-    prop_oneof![1 => Just(0.0), 1 => Just(1.0), 4 => 0.0..=1.0_f64]
+    (-0.25..=1.25_f64).prop_map(|part| part.clamp(0.0, 1.0))
 }
 
 fn within(range: RangeInclusive<i64>, part: f64) -> i64 {
@@ -207,6 +209,20 @@ proptest! {
     fn jitter_and_delays_within_the_bounds_are_never_reported(rig in jittering_rig(1..=4)) {
         let (_, stopped) = check_claims(&rig)?;
         prop_assert_eq!(stopped, None);
+    }
+
+    #[test]
+    fn the_capture_deadline_outlasts_every_tolerated_delay(rig in jittering_rig(1..=4)) {
+        let cameras: Vec<_> = rig.cameras.iter().map(Camera::timing).collect();
+        let scheduling = Duration::from_millis(25);
+        let wait = (capture_deadline(rig.rate(), &cameras) - scheduling).as_nanos();
+        let mut waiting_since = FIRST_PULSE_NS;
+        for group in rig.groups() {
+            let complete = group.iter().flatten().filter_map(|frame| frame.timestamp_ns).max();
+            let complete = complete.unwrap();
+            prop_assert!(u128::from(complete.saturating_sub(waiting_since)) <= wait);
+            waiting_since = complete;
+        }
     }
 
     #[test]

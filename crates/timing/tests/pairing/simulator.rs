@@ -6,6 +6,9 @@ use cam_recorder_timing::{
     BoundaryReading, CameraDeliveries, CameraTiming, Delivery, FrameRate, PulseRun, QuietBoundary,
 };
 
+/// Time of the first pulse on the clock of the frame grabber.
+pub const FIRST_PULSE_NS: u64 = 10_000_000_000_000;
+
 /// Transfer end of a frame, relative to its pulse, beyond the expected time.
 pub type Deviation = i64;
 
@@ -93,8 +96,7 @@ impl Rig {
         let pulse_ns = pulse as i128 * (1e15 / real_hz) as i128 / 1_000_000;
         // The settings are rounded to 1 ns as well.
         let frame_ns = ((camera.exposure_us + camera.readout_us) * 1000.0).round() as i128;
-        let start_ns = 10_000_000_000_000;
-        (start_ns + pulse_ns + frame_ns + i128::from(camera.deviations[pulse]))
+        (i128::from(FIRST_PULSE_NS) + pulse_ns + frame_ns + i128::from(camera.deviations[pulse]))
             .try_into()
             .unwrap()
     }

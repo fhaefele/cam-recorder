@@ -245,7 +245,9 @@ impl PairingFault {
 ///
 /// Let every frame deviate from its pulse by between `-a` and `+b`, except for
 /// delays as described above that bring it back within `b` after at most `d`
-/// groups, the longest delay. A skipped pulse may separate two delays. Let the
+/// groups, the longest delay. The frames of a camera arrive in order, so a delayed
+/// frame lags by less than `d` periods and `b`, and the
+/// [capture deadline](crate::capture_deadline) allows for that. A skipped pulse may separate two delays. Let the
 /// generator differ from the applied rate by at most 200 ppm.
 ///
 /// The expected time is never earlier than the true time by more than `a`. It is
