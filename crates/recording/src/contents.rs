@@ -1,6 +1,6 @@
 //! What a recording says about itself, whether or not it is right.
 
-use crate::{images::Images, json::Object, value::Attributes};
+use crate::{json::Object, value::Attributes};
 use cam_recorder_model::{Orientation, PixelFormat};
 use std::collections::BTreeMap;
 
@@ -159,7 +159,6 @@ pub struct Camera {
     pub orientation: Option<Orientation>,
     pub(crate) stored_orientation: Option<serde_json::Value>,
     pub stored_images: Option<StoredImages>,
-    pub(crate) images: Option<Images>,
     /// One per image.
     pub frame_ids: Option<Vec<u64>>,
     /// Which counter the frame IDs come from.

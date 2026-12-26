@@ -459,7 +459,6 @@ mod tests {
                     orientation: None,
                     stored_orientation: None,
                     stored_images: None,
-                    images: None,
                     frame_ids: Some(ids.to_vec()),
                     frame_id_source: Some(source.into()),
                     settings: None,

@@ -99,15 +99,18 @@ const REJECTIONS: [(&str, Column); 7] = [
 ];
 
 /// Reads everything but the images of an indexed file that has the marker of a
-/// recording.
-pub(crate) fn load(container: &Container, used: MetadataUse) -> (Contents, Loader<'_>) {
+/// recording. The second part says where the images of each camera are.
+pub(crate) fn load(
+    container: &Container,
+    used: MetadataUse,
+) -> (Contents, Vec<Option<Images>>, Loader<'_>) {
     let mut loader = Loader::new(container, used);
-    let contents = loader.contents();
-    (contents, loader)
+    let (contents, images) = loader.contents();
+    (contents, images, loader)
 }
 
 impl Loader<'_> {
-    fn contents(&mut self) -> Contents {
+    fn contents(&mut self) -> (Contents, Vec<Option<Images>>) {
         let mut contents = Contents {
             layout: self.attributes(VIDEO, &[]),
             ..Contents::default()
@@ -130,10 +133,10 @@ impl Loader<'_> {
         for problem in consistency::recording(&contents) {
             self.findings.add(Impact::Images, "recording", problem);
         }
-        self.cameras(&mut contents);
+        let images = self.cameras(&mut contents);
         self.check_boundaries(&contents);
         self.check_order(&contents);
-        contents
+        (contents, images)
     }
 
     fn required_texts(&mut self, group: &str, name: &str) -> Option<Vec<String>> {
@@ -337,7 +340,7 @@ impl Loader<'_> {
         }
     }
 
-    fn cameras(&mut self, contents: &mut Contents) {
+    fn cameras(&mut self, contents: &mut Contents) -> Vec<Option<Images>> {
         let mut slots = Vec::new();
         let mut complete = true;
         for name in self.container.members(VIDEO).unwrap_or_default() {
@@ -363,10 +366,12 @@ impl Loader<'_> {
             let problem = "recording must have 1..16 cameras";
             self.findings.add(Impact::Images, VIDEO, problem);
         }
+        let mut images = Vec::new();
         for (_, group) in slots {
-            let camera = self.camera(contents, group, &mut chunks_left);
-            self.check_camera(contents, &camera);
+            let (camera, of_camera) = self.camera(contents, group, &mut chunks_left);
+            self.check_camera(contents, &camera, of_camera.as_ref());
             contents.cameras.push(camera);
+            images.push(of_camera);
         }
         let identities: Vec<_> = contents.cameras.iter().map(|c| &c.hardware_id).collect();
         if identities.iter().collect::<HashSet<_>>().len() != identities.len() {
@@ -379,22 +384,26 @@ impl Loader<'_> {
             complete = false;
             self.findings.add(Impact::Images, VIDEO, problem);
         }
-        let bytes = contents
-            .cameras
-            .iter()
-            .filter_map(|c| c.images.as_ref()?.frame_bytes());
+        let found = || images.iter().flatten();
+        let bytes = found().filter_map(Images::frame_bytes);
         if bytes.sum::<u64>() > MAX_GROUP_BYTES {
             let problem = "one image of every camera takes more than 64 MiB";
             self.findings.add(Impact::Images, VIDEO, problem);
         }
-        if !images::are_separate(contents.cameras.iter().filter_map(|c| c.images.as_ref())) {
+        if !images::are_separate(found()) {
             let problem = "two images share a part of the file";
             self.findings.add(Impact::Images, VIDEO, problem);
         }
         contents.camera_list_complete = complete;
+        images
     }
 
-    fn camera(&mut self, contents: &Contents, name: &str, chunks_left: &mut u64) -> Camera {
+    fn camera(
+        &mut self,
+        contents: &Contents,
+        name: &str,
+        chunks_left: &mut u64,
+    ) -> (Camera, Option<Images>) {
         let group = format!("{VIDEO}/{name}");
         let attributes = self.attributes(&group, &[]);
         let hardware_id = attributes
@@ -434,7 +443,6 @@ impl Loader<'_> {
             orientation: None,
             stored_orientation: None,
             stored_images,
-            images,
             frame_id_source,
             settings,
             timing,
@@ -444,7 +452,7 @@ impl Loader<'_> {
             frame_ids,
         };
         self.apply_configuration(&mut camera, &contents.configuration.applied);
-        camera
+        (camera, images)
     }
 
     /// Attributes in a group of their own, required if `required` names some.
@@ -636,9 +644,8 @@ impl Loader<'_> {
         }
     }
 
-    fn check_camera(&mut self, contents: &Contents, camera: &Camera) {
-        if let Some(images) = &camera.stored_images
-            && camera.images.is_some()
+    fn check_camera(&mut self, contents: &Contents, camera: &Camera, images: Option<&Images>) {
+        if let Some(images) = images
             && camera.settings.is_some()
         {
             let result = consistency::settings(camera, images).map_err(Unreadable::from);

@@ -1,8 +1,9 @@
 //! The rules that connect the parts of a recording.
 
 use crate::{
-    contents::{Camera, Contents, StoredImages, Window},
+    contents::{Camera, Contents, Window},
     evidence::is_frame_loss,
+    images::Images,
     json::Object,
     loader::{DictionaryColumn, MAX_ROWS},
     value::Attributes,
@@ -365,20 +366,16 @@ pub(crate) fn slot(name: &str, prefix: &str) -> Option<Option<usize>> {
 }
 
 /// The settings must describe the images that are really there.
-pub(crate) fn settings(camera: &Camera, images: &StoredImages) -> Result<(), &'static str> {
+pub(crate) fn settings(camera: &Camera, images: &Images) -> Result<(), &'static str> {
     let problem = "image shape/pixel format contradict camera settings";
     let settings = camera.settings.as_ref().ok_or(problem)?;
     let format = camera
         .pixel_format()
         .ok_or("missing or unknown camera pixel format")?;
     let (height, width) = (i128::from(images.height), i128::from(images.width));
-    let sample_bytes = camera
-        .images
-        .as_ref()
-        .map(|images| images.sample_bytes.into());
     let region = settings.integers::<4>("roi");
     if settings.integer("bit_depth") == Some(format.significant_bits().into())
-        && sample_bytes == Some(format.bytes_per_sample())
+        && usize::from(images.sample_bytes) == format.bytes_per_sample()
         && settings.integers("image_shape") == Some([height, width])
         && region.is_some_and(|[_, _, w, h]| [w, h] == [width, height])
     {

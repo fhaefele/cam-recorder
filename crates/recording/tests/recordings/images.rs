@@ -75,6 +75,24 @@ fn a_flipped_bit_in_the_index_never_shows_another_image() {
     );
 }
 
+/// Its checksum is right, but it is not the image that was asked for.
+#[test]
+fn an_image_that_is_in_the_file_twice_is_never_returned() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let entries = first_camera_entries(bytes);
+        bytes.copy_within(entries[0] + 40..entries[0] + 48, entries[2] + 40);
+    });
+    let recording = copy.open();
+    assert!(matches!(recording.playback(), Playback::Refused(_)));
+    for camera in 0..2 {
+        for image in 0..5 {
+            let error = recording.read_image(camera, image).unwrap_err();
+            let problem = "/Video: two images share a part of the file";
+            assert_eq!(error.to_string(), problem);
+        }
+    }
+}
+
 /// Every single bit of two neighbours in both indexes. Either all images are
 /// right, or no image is shown.
 #[test]
@@ -92,10 +110,7 @@ fn no_flipped_bit_in_an_index_changes_an_image_unnoticed() {
         bytes[bit / 8] ^= 1 << (bit % 8);
         std::fs::write(&copy.path, bytes).unwrap();
         let recording = copy.open();
-        if !matches!(recording.playback(), Playback::Ready(_)) {
-            continue;
-        }
-        unchanged += 1;
+        unchanged += usize::from(matches!(recording.playback(), Playback::Ready(_)));
         for frame in 0..5 {
             for (camera, expected) in [first_camera(frame), second_camera(frame)]
                 .into_iter()
@@ -374,6 +389,6 @@ fn an_image_needs_the_pixel_format_that_was_stored() {
     let error = copy.open().read_image(1, 0).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "the pixel format does not match the stored samples"
+        "Camera_3: image shape/pixel format contradict camera settings"
     );
 }

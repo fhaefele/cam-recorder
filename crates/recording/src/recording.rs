@@ -4,7 +4,7 @@ use crate::{
     contents::{CompletionState, Contents},
     file::PinnedFile,
     findings::{Findings, Impact},
-    images::{FrameError, Samples},
+    images::{FrameError, Images, Samples},
     load::load,
     loader::{self, Loader},
     timeline::Timeline,
@@ -30,6 +30,7 @@ pub struct Recording {
     contents: Contents,
     findings: Findings,
     metadata: MetadataUse,
+    images: Result<Vec<Images>, FrameError>,
     is_published: bool,
     playback: Playback,
 }
@@ -119,6 +120,7 @@ impl From<Unreadable> for OpenProblem {
 struct Loaded {
     container: Container,
     contents: Contents,
+    images: Vec<Option<Images>>,
     findings: Findings,
     metadata: MetadataUse,
 }
@@ -137,6 +139,7 @@ impl Recording {
         let Loaded {
             container,
             contents,
+            images,
             mut findings,
             metadata,
         } = on_large_stack(|| read(&file)).map_err(|problem| OpenError {
@@ -163,6 +166,7 @@ impl Recording {
             file,
             container,
             contents,
+            images: readable(images, &findings),
             findings,
             metadata,
             is_published: is_complete && !is_unfinished,
@@ -201,12 +205,12 @@ impl Recording {
     /// of a position.
     ///
     /// This reads no other image, checks all checksums, and fails rather than
-    /// return samples that were never written.
+    /// return samples that were never written. It always fails if a finding has
+    /// [`Impact::Images`].
     pub fn read_image(&self, camera: usize, image: u64) -> Result<Samples, FrameError> {
-        let camera = self.contents.cameras.get(camera);
-        let camera = camera.ok_or(FrameError::from("there is no such camera"))?;
-        let images = camera.images.as_ref();
-        let images = images.ok_or(FrameError::from("the images of this camera are unreadable"))?;
+        let images = self.images.as_ref().map_err(Clone::clone)?;
+        let found = images.get(camera).zip(self.contents.cameras.get(camera));
+        let (images, camera) = found.ok_or(FrameError::from("there is no such camera"))?;
         let format = camera.pixel_format();
         let format = format.ok_or(FrameError::from("the pixel format is unknown"))?;
         let samples = images.read(&self.container, image, format)?;
@@ -245,6 +249,16 @@ impl Recording {
         }
         Ok(text)
     }
+}
+
+/// The images of all cameras. They only exist if it is certain which image is
+/// which, so that nobody can read the wrong one.
+fn readable(images: Vec<Option<Images>>, findings: &Findings) -> Result<Vec<Images>, FrameError> {
+    if let Some(finding) = findings.against_images() {
+        return Err(FrameError(finding.to_string()));
+    }
+    let images: Option<_> = images.into_iter().collect();
+    images.ok_or("the images of a camera are unreadable".into())
 }
 
 fn integer(value: &DeValue) -> Option<i64> {
@@ -306,11 +320,12 @@ fn read(file: &Arc<PinnedFile>) -> Result<Loaded, OpenProblem> {
         return Err(OpenProblem::UnsupportedLayout(found));
     }
     container.index(&mut used)?;
-    let (contents, loader) = load(&container, used);
+    let (contents, images, loader) = load(&container, used);
     let (findings, metadata) = (loader.findings, loader.used);
     Ok(Loaded {
         container,
         contents,
+        images,
         findings,
         metadata,
     })
@@ -378,6 +393,8 @@ mod tests {
         writer.set_modified(std::time::UNIX_EPOCH).unwrap();
         let recording = Recording::of_file(&path, file).unwrap();
         let problem = "artifact changed during inspection; evidence may be partial";
-        assert_eq!(recording.playback(), &Playback::Refused(problem.into()),);
+        assert_eq!(recording.playback(), &Playback::Refused(problem.into()));
+        let error = recording.read_image(0, 0).unwrap_err();
+        assert_eq!(error.to_string(), problem);
     }
 }
