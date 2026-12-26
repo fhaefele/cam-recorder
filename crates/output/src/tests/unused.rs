@@ -35,6 +35,17 @@ fn assert_complete(scene: &Scene) {
     );
 }
 
+/// Linux adds these words to the path of a directory that is gone.
+#[test]
+fn a_directory_whose_name_ends_in_deleted_is_usable() {
+    let scene = Scene::new();
+    let recordings = scene.root().join("trial (deleted)");
+    let mut run = RunDirectory::create_with(&recordings, start(), &open_gate()).unwrap();
+    drop(run.reserve("s").unwrap());
+    let removal = run.remove_unused(None).unwrap();
+    assert!(matches!(removal, Removal::Removed), "{removal:?}");
+}
+
 #[test]
 fn an_unused_run_that_cannot_be_removed_completely_keeps_its_log() {
     let scene = Scene::new();

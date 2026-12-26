@@ -481,8 +481,10 @@ impl Directory {
     }
 
     fn is_deleted(&self) -> bool {
-        fs::readlink(handle_path(&self.handle), Vec::new())
-            .is_ok_and(|path| path.to_bytes().ends_with(DELETED))
+        // The name of a directory that exists can end in the same words.
+        self.location().is_none()
+            && fs::readlink(handle_path(&self.handle), Vec::new())
+                .is_ok_and(|path| path.to_bytes().ends_with(DELETED))
     }
 }
 
