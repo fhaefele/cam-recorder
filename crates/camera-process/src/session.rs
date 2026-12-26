@@ -280,6 +280,9 @@ impl<D: CameraDriver> Session<D> {
             State::Open(open) => open,
         };
         let outputs = &self.shared.outputs;
+        if let Some(capture) = &open.capture {
+            capture.expect_images(false);
+        }
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
         let acquisition = open.end_capture();
         // Ends its thread, which can still raise the output until then.

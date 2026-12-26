@@ -246,6 +246,31 @@ fn silence_after_the_pulses_is_no_fault() {
     close(recorder);
 }
 
+/// Closing stops the pulses as well.
+#[test]
+fn silence_after_closing_is_no_fault() {
+    let slow = PlannedFault::new(Step::StopTriggers, Fault::Slow(Duration::from_millis(700)));
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        faults: vec![slow.after_effect()],
+        ..Script::default()
+    });
+    let start = StartCapture {
+        group_limit: Duration::from_millis(300),
+        ..START
+    };
+    let pool = recorder.capture(&request(2), 100, start);
+    recorder.group(&pool);
+    recorder.send(ToCameras::Close);
+    let messages = recorder.until_end();
+    let is_fault = |message: &FromCameras| matches!(message, FromCameras::Fault(_));
+    assert!(!messages.iter().any(is_fault), "{messages:?}");
+    assert!(matches!(
+        messages.last(),
+        Some(FromCameras::Closed(Some(_)))
+    ));
+}
+
 #[test]
 fn a_report_says_why_it_has_no_counters() {
     let text = "the board is busy";
