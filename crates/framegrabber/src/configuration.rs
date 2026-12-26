@@ -4,13 +4,13 @@ use std::fmt::Display;
 
 use basler_framegrabber::{
     Error, Parameter, Result, Value,
-    parameter::{self as p, Generator, Setting},
+    parameter::{self as p, Generator},
 };
 use cam_recorder_camera_protocol::RequestedCamera;
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware};
 use cam_recorder_model::{PixelFormat, ReadoutRegion};
 
-use crate::grabber::{FRONT_CONNECTOR, FrameGrabber};
+use crate::grabber::{FRONT_CONNECTOR, FrameGrabber, Readable};
 
 /// A camera and the channel that it is connected to.
 #[derive(Clone, Copy, Debug)]
@@ -116,7 +116,7 @@ impl<G: FrameGrabber> Settings<'_, G> {
 
     fn set<T>(&self, parameter: Parameter<T>, value: T) -> Result<()>
     where
-        T: Setting + Display + 'static,
+        T: Readable + Display,
         T::Reading: PartialEq<T> + Display,
     {
         match self.run {
@@ -154,7 +154,7 @@ impl<G: FrameGrabber> Settings<'_, G> {
     }
 
     /// Writes a value that a later step replaces.
-    fn for_now<T: Setting + 'static>(&self, parameter: Parameter<T>, value: T) -> Result<()> {
+    fn for_now<T: Readable>(&self, parameter: Parameter<T>, value: T) -> Result<()> {
         match self.run {
             Run::Write => self.grabber.write(self.channel, parameter, value),
             Run::Check => Ok(()),

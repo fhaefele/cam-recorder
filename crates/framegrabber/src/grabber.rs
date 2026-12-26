@@ -30,6 +30,10 @@ pub trait Installation: Send + 'static {
     fn front_gpio_bank(&self, board_index: u64) -> std::result::Result<GpioBank, CameraError>;
 }
 
+/// A type of the library's parameters, whose readings can be kept.
+pub trait Readable: Setting<Reading: Clone + 'static> + 'static {}
+impl<T: Setting<Reading: Clone + 'static> + 'static> Readable for T {}
+
 /// The methods of [`Board`], which describes them.
 pub trait FrameGrabber: Send + Sync + Sized + 'static {
     type Image<'a>: GrabbedImage
@@ -37,12 +41,12 @@ pub trait FrameGrabber: Send + Sync + Sized + 'static {
         Self: 'a;
 
     fn cameras(&self) -> Vec<Camera>;
-    fn read<T: Setting + 'static, A>(
+    fn read<T: Readable, A>(
         &self,
         channel: u32,
         parameter: Parameter<T, A>,
     ) -> Result<T::Reading>;
-    fn write<T: Setting + 'static>(
+    fn write<T: Readable>(
         &self,
         channel: u32,
         parameter: Parameter<T>,
@@ -94,7 +98,7 @@ impl FrameGrabber for Board {
         self.cameras().cloned().collect()
     }
 
-    fn read<T: Setting + 'static, A>(
+    fn read<T: Readable, A>(
         &self,
         channel: u32,
         parameter: Parameter<T, A>,
@@ -102,7 +106,7 @@ impl FrameGrabber for Board {
         self.read(channel, parameter)
     }
 
-    fn write<T: Setting + 'static>(
+    fn write<T: Readable>(
         &self,
         channel: u32,
         parameter: Parameter<T>,

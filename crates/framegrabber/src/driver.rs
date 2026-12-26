@@ -52,9 +52,8 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let grabber = opened.map_err(not_opened)?;
         let channels = Channels::new(&grabber, request);
         match self.set_up(&grabber, &channels, request) {
-            Ok(opened) => {
-                let cameras = RealCameras::new(grabber, channels, opened.generator);
-                Ok((cameras, opened))
+            Ok((opened, generator)) => {
+                Ok((RealCameras::new(grabber, channels, generator), opened))
             }
             Err(error) => Err(OpenFailure {
                 error,
@@ -83,12 +82,13 @@ impl<I: Installation> CameraDriver for Driver<I> {
 }
 
 impl<I: Installation> Driver<I> {
+    /// Returns the channel of the generator as well.
     fn set_up(
         &self,
         grabber: &I::Grabber,
         channels: &Channels,
         request: &OpenRequest,
-    ) -> Result<Opened, CameraError> {
+    ) -> Result<(Opened, u32), CameraError> {
         let library = |error| channels.error(error);
         let cameras = connected(grabber, request)?;
         for (_, connected) in &cameras {
@@ -135,13 +135,16 @@ impl<I: Installation> Driver<I> {
             generator,
         };
         for (name, camera) in cameras {
-            let applied = configuration::read_back(grabber, format, camera).map_err(library)?;
+            let applied = configuration::read_back(grabber, camera.channel).map_err(library)?;
+            let applied = applied.map_err(|reason| {
+                CameraError::failed(format_args!("{name} has unusable settings: {reason}"))
+            })?;
             let hardware_id = camera.request.hardware_id.clone();
             opened.applied.cameras.insert(hardware_id, applied);
             let facts = inspect(grabber, channels, name, camera, hardware.frame_rate_hz)?;
             opened.cameras.insert(name, facts);
         }
-        Ok(opened)
+        Ok((opened, triggering.channel))
     }
 
     /// Only with these settings and a high reference does the acknowledgement have

@@ -21,6 +21,15 @@ const FRONT_CONNECTOR: [&str; 3] = [
 pub struct Channels(pub BTreeMap<u32, CameraName>);
 
 impl Channels {
+    pub fn all(&self) -> impl Iterator<Item = u32> {
+        self.0.keys().copied()
+    }
+
+    pub fn of(&self, camera: CameraName) -> Option<u32> {
+        let mut channels = self.0.iter();
+        channels.find_map(|(&channel, &name)| (name == camera).then_some(channel))
+    }
+
     pub fn error(&self, error: Error) -> CameraError {
         let camera = |channel: u32, parameter: &str| {
             let is_board = FRONT_CONNECTOR.contains(&parameter);
