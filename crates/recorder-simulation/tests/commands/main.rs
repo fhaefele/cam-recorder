@@ -92,6 +92,13 @@ impl Session {
         Self { directory, config }
     }
 
+    /// Changes the settings before the program reads them.
+    fn change(&self, old: &str, new: &str) {
+        let settings = fs::read_to_string(&self.config).unwrap();
+        assert!(settings.contains(old));
+        fs::write(&self.config, settings.replace(old, new)).unwrap();
+    }
+
     /// What the only run left on the disk.
     fn run_directory(&self) -> PathBuf {
         let recordings = self.directory.path().join("recordings");
@@ -148,6 +155,11 @@ fn full_pipe() -> (PipeReader, PipeWriter) {
 
 /// Waits until the session log has the event.
 fn wait_for(session: &Session, event: &str) {
+    wait_for_all(session, event, 1);
+}
+
+/// Waits until the session log has so many of these events.
+fn wait_for_all(session: &Session, event: &str, count: usize) {
     let started = Instant::now();
     loop {
         let recordings = session.directory.path().join("recordings");
@@ -156,7 +168,8 @@ fn wait_for(session: &Session, event: &str) {
             .and_then(|mut runs| runs.next());
         let log = run.map(|run| run.unwrap().path().join("runtime.jsonl"));
         let log = log.and_then(|log| fs::read_to_string(log).ok());
-        if log.is_some_and(|log| log.contains(&format!("\"event\":\"{event}\""))) {
+        let event = format!("\"event\":\"{event}\"");
+        if log.is_some_and(|log| log.matches(&event).count() >= count) {
             return;
         }
         assert!(started.elapsed() < Duration::from_secs(30), "no {event}");
