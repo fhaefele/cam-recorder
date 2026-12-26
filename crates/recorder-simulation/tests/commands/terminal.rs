@@ -58,9 +58,9 @@ fn in_terminal(columns: u16, command: &mut Command) -> String {
     shown
 }
 
-/// Records three times with the keyboard until a signal, and returns the exit code and what
-/// was shown. The terminal must be as before, whether its user has stopped the
-/// output with Ctrl+S or not.
+/// Records three times with the keyboard until a signal, and returns the exit
+/// code and what was shown. The terminal must be as before, whether its user has
+/// stopped the output with Ctrl+S or not.
 fn record_with_keyboard(session: &Session, scenario: &str, is_stalled: bool) -> (i32, String) {
     session.change("keyboard_enabled = false", "keyboard_enabled = true");
     let (screen, terminal) = terminal(80);
