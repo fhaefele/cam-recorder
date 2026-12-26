@@ -566,6 +566,16 @@ mod tests {
     }
 
     fn checked_bytes(file: &H5File, name: &str, shape: [u64; 2], chunk: [u64; 2]) -> H5Dataset {
+        growing_bytes(file, name, shape, chunk, shape)
+    }
+
+    fn growing_bytes(
+        file: &H5File,
+        name: &str,
+        shape: [u64; 2],
+        chunk: [u64; 2],
+        largest: [u64; 2],
+    ) -> H5Dataset {
         let checksum = rust_hdf5::Filter {
             id: FILTER_FLETCHER32,
             flags: 0,
@@ -573,6 +583,7 @@ mod tests {
             name: None,
         };
         let dataset = file.new_dataset::<u8>().shape(shape).chunk(&chunk);
+        let dataset = dataset.max_shape(&largest.map(Some));
         let filters = FilterPipeline {
             filters: vec![checksum],
         };
@@ -654,6 +665,27 @@ mod tests {
                 let missing = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap_err();
                 let problem = format!("image {written} or a part of it was never written");
                 assert_eq!(missing.0, problem, "{version:?} {rows}");
+            }
+        }
+    }
+
+    /// Such a file is not damaged.
+    #[test]
+    fn a_maxshape_larger_than_the_data_is_named_as_the_problem() {
+        for version in VERSIONS {
+            let write = |file: &H5File| {
+                let dataset = growing_bytes(file, "values", [2, 3], [1, 3], [5, 3]);
+                dataset.write_raw(&[1, 2, 3, 4, 5, 6]).unwrap();
+            };
+            let container = container(version, write, |_| {}).unwrap();
+            let dataset = container.dataset("/values").unwrap();
+            let chunks = container.chunks(dataset, &mut { MAX_CHUNKS });
+            if [LibverBound::Earliest, LibverBound::V18].contains(&version) {
+                assert_eq!(chunks.unwrap().len(), 2);
+            } else {
+                let problem = "a maxshape larger than the images is not supported \
+                               in this HDF5 version";
+                assert_eq!(chunks.unwrap_err().0, problem, "{version:?}");
             }
         }
     }

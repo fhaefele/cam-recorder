@@ -245,6 +245,11 @@ fn read_array(file: &PinnedFile, address: u64, places: &mut Places) -> Result<()
     let (Some(length_bytes), FILTERED) = (length_bytes, header.client_id) else {
         return Err(DAMAGED.into());
     };
+    // A checksum covers this number, so it is not damaged.
+    if header.num_elmts > places.total {
+        let problem = "a maxshape larger than the images is not supported in this HDF5 version";
+        return Err(problem.into());
+    }
     if header.num_elmts != places.total || header.max_dblk_page_nelmts_bits > MAX_PAGE_BITS {
         return Err(DAMAGED.into());
     }
