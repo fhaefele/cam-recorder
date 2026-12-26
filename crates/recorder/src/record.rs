@@ -6,15 +6,19 @@ use crate::{
 };
 use cam_recorder_cli::{ColorArgument, console, path};
 use cam_recorder_config::LoadedSession;
-use cam_recorder_events::{EventRenderer, Failure, RecordStatus, StatusStream, Style, error_text};
-use cam_recorder_requests::{Input, Keyboard, StopSignals};
+use cam_recorder_events::{
+    EventRenderer, Failure, RecordStatus, StatusStream, StatusTarget, Style, error_text,
+};
+use cam_recorder_requests::{Input, Keyboard, Step, StopSignals};
 use clap::Args;
 use std::{
     any::Any,
     io,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
+    sync::mpsc::Receiver,
+    time::Duration,
 };
 
 /// Record segments with the cameras and settings of a session TOML
@@ -23,7 +27,8 @@ use std::{
 /// finish the recordings that were accepted and stop.
 ///
 /// Showing the status never delays the recording. If nobody reads the output,
-/// the recording goes on and its exit code stays the same. The file
+/// the recording goes on and its exit code stays the same. At the end, stderr
+/// says what failed, which recordings are not valid, and whether output was lost. The file
 /// runtime.jsonl in the run directory has every event.
 #[derive(Args)]
 #[command(after_long_help = JSON_OUTPUT)]
@@ -44,28 +49,43 @@ pub(crate) struct Arguments {
 const JSON_OUTPUT: &str = "\
 Output with --json:
   Every line is one object. The last one is the event `finished` or `error` with the exit code.
-  Without it the outcome is unknown, for example because the output was not read fast enough,
-  or because Ctrl+C came while the session TOML was read.
+  Without it the outcome is unknown, for example because the output was not read fast enough.
   An event that is too long for a pipe is shortened and has the key `details_omitted`.
   `run_directory` is null if nothing was requested, because the directory is then removed.";
 
+/// How long a stop waits to learn where the final event can go.
+const GRACE: Duration = Duration::from_millis(250);
+
 pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode {
-    // Until the signals are taken over, Ctrl+C ends the process at once. Nothing
-    // is recorded yet, and a stalled disk would keep us from looking for a stop.
-    let session = contained(|| prepare(arguments));
-    // Threads that start later inherit how they treat signals from this one.
-    let stop = StopSignals::install();
-    let (output, errors) = (StatusStream::stdout(), StatusStream::stderr());
+    // This comes first, because a script that starts the recorder with `&` makes
+    // it ignore Ctrl+C until then. Threads that start later also inherit how
+    // they treat signals.
+    let installed = StopSignals::install();
+    // Disks and terminals can make all of these wait forever. This thread does
+    // not, so that a stop ends the command whatever happens.
+    let color = arguments.color.color;
+    let output = Step::start("stdout", move || {
+        (StatusTarget::stdout(), console::style(color))
+    });
+    let errors = Step::start("stderr", move || {
+        let style = Style::for_stream(color.into(), &io::stderr());
+        (StatusTarget::stderr(), style)
+    });
+    let session = match &installed {
+        Ok((signals, inputs)) => prepare_unless_stopped(&arguments.config, signals, inputs),
+        Err(error) => Err(failed(format!("could not receive signals: {error}"))),
+    };
+    let signals = installed.as_ref().ok().map(|(signals, _)| signals);
+    let (output, style) = look(output, signals);
+    let (errors, error_style) = look(errors, signals);
     let mut status = if arguments.json {
         RecordStatus::json(output, errors)
     } else {
-        let color = arguments.color.color;
-        let renderer = EventRenderer::new(console::style(color), arguments.verbose);
-        let error_style = Style::for_stream(color.into(), &io::stderr());
+        let renderer = EventRenderer::new(style, arguments.verbose);
         RecordStatus::text(output, errors, renderer, error_style)
     };
-    let panics = status.report_panics();
-    let (signals, result) = match stop {
+    status.report_panics();
+    let (signals, result) = match installed {
         Ok((signals, inputs)) => {
             let controls = Controls {
                 signals: &signals,
@@ -75,20 +95,32 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
                 .and_then(|session| contained(|| record(session, cameras, controls, &mut status)));
             (Some(signals), result)
         }
-        Err(error) => {
-            let reason = format!("could not receive signals: {error}");
-            (None, Err(failed(reason)))
-        }
+        Err(_) => (None, session.and(Ok(FinishedSession::default()))),
     };
     let outcome = match result {
         Ok(session) => status.finished(session.run_directory.as_deref(), &session.recordings),
         Err(failure) => status.failed(&failure),
     };
     status.close();
-    drop(panics);
     // Before this, Ctrl+C would have cut off the last line.
     drop(signals);
     outcome.into()
+}
+
+/// What is known about a stream before a stop, or shortly after it.
+fn look(
+    step: io::Result<Step<(StatusTarget, Style)>>,
+    signals: Option<&StopSignals>,
+) -> (StatusStream, Style) {
+    let known = step.ok().and_then(|step| match signals {
+        Some(signals) => match step.unless_stopped(signals) {
+            Ok(known) => Some(known),
+            Err(step) => step.within(GRACE),
+        },
+        None => step.within(GRACE),
+    });
+    let (target, style) = known.unwrap_or_else(|| (StatusTarget::stalled(), Style::PLAIN));
+    (target.start(), style)
 }
 
 fn failed(reason: String) -> Failure {
@@ -108,9 +140,30 @@ fn panicked(panic: &(dyn Any + Send)) -> Failure {
     failed(format!("internal error: {message}"))
 }
 
+fn prepare_unless_stopped(
+    config: &Path,
+    signals: &StopSignals,
+    inputs: &Receiver<Input>,
+) -> Result<LoadedSession, Failure> {
+    let config = config.to_owned();
+    let step = Step::start("session-file", move || contained(|| prepare(&config)));
+    let step = step.map_err(|error| failed(format!("could not start a thread: {error}")))?;
+    step.unless_stopped(signals)
+        .unwrap_or_else(|_| Err(stopped(inputs)))
+}
+
+/// Why the command ends before the cameras are opened.
+fn stopped(inputs: &Receiver<Input>) -> Failure {
+    match inputs.try_recv() {
+        Ok(Input::Failed(error)) => failed(error_text(&error)),
+        // The signal that is on its way.
+        _ => RecordError::new(RecordProblem::Interrupted, "").into(),
+    }
+}
+
 /// What can fail or take long before the cameras are needed.
-fn prepare(arguments: &Arguments) -> Result<LoadedSession, Failure> {
-    let session = load_session(&arguments.config)?;
+fn prepare(config: &Path) -> Result<LoadedSession, Failure> {
+    let session = load_session(config)?;
     if session.session.settings().recording.keyboard_enabled {
         // Better now than after the cameras were opened.
         Keyboard::check(io::stdin()).map_err(|error| invalid(error_text(&error), None))?;
@@ -119,19 +172,17 @@ fn prepare(arguments: &Arguments) -> Result<LoadedSession, Failure> {
 }
 
 /// Opens no camera if the operator has already asked for a stop. A later one is
-/// for the session, which reads the inputs from here on.
+/// for the session.
 fn record(
     session: LoadedSession,
     cameras: &mut impl Cameras,
     controls: Controls<'_>,
     status: &mut RecordStatus,
 ) -> Result<FinishedSession, Failure> {
-    match controls.inputs.try_recv() {
-        Ok(Input::Stop(_)) => Err(RecordError::new(RecordProblem::Interrupted, "").into()),
-        Ok(Input::Failed(error)) => Err(failed(error_text(&error))),
-        // Without a keyboard there are no requests.
-        Ok(Input::Request(_)) | Err(_) => Ok(cameras.record(session, controls, status)?),
+    if controls.signals.is_stopping() {
+        return Err(stopped(&controls.inputs));
     }
+    Ok(cameras.record(session, controls, status)?)
 }
 
 #[cfg(test)]
@@ -139,7 +190,6 @@ mod tests {
     use super::*;
     use crate::{DiscoveryError, HardwareFindings, Inventory};
     use cam_recorder_events::Outcome;
-    use cam_recorder_requests::{MonotonicNanos, StopCause, StopRequest};
     use std::{fs, sync::mpsc};
 
     /// Only counts how often a session was started.
@@ -182,29 +232,26 @@ mod tests {
             keyboard_enabled = false\nfront_gpio_enabled = true\n\
             pre_trigger_frames = 40\npost_trigger_frames = 85\nrecording_capacity = 1\n";
         fs::write(&config, content).unwrap();
-        let (signals, _) = StopSignals::install().unwrap();
-        let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
-        let mut start = |waiting: Option<Input>| {
-            let (sender, inputs) = mpsc::channel();
-            if let Some(input) = waiting {
-                sender.send(input).unwrap();
+        let mut start = |is_stopped: bool| {
+            let (signals, _late) = StopSignals::install().unwrap();
+            if is_stopped {
+                // The handler has run when this returns.
+                // SAFETY: The signal is handled.
+                unsafe { libc::raise(libc::SIGINT) };
             }
+            // The thread that brings the signal here can take its time.
+            let (_sender, inputs) = mpsc::channel();
             let controls = Controls {
                 signals: &signals,
                 inputs,
             };
             let mut cameras = Counted::default();
+            let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
             let session = load_session(&config).unwrap();
             let result = record(session, &mut cameras, controls, &mut status);
             (result.map_err(|failure| failure.outcome), cameras.0)
         };
-        let stop = Input::Stop(StopRequest {
-            cause: StopCause::CtrlC,
-            detected: MonotonicNanos::now(),
-        });
-        let lost = Input::Failed(io::Error::other("no signals"));
-        assert_eq!(start(Some(stop)), (Err(Outcome::Interrupted), 0));
-        assert_eq!(start(Some(lost)), (Err(Outcome::RecordingFailed), 0));
-        assert_eq!(start(None), (Ok(FinishedSession::default()), 1));
+        assert_eq!(start(true), (Err(Outcome::Interrupted), 0));
+        assert_eq!(start(false), (Ok(FinishedSession::default()), 1));
     }
 }

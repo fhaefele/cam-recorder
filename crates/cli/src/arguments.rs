@@ -66,17 +66,23 @@ pub fn path() -> impl TypedValueParser<Value = PathBuf> {
 /// If they ask for help or the version, or if they are wrong, the answer is
 /// printed and the result is the exit code. No argument at all asks for help.
 pub fn parse<P: Parser>(arguments: &[OsString]) -> Result<P, ExitCode> {
-    let mut command = command::<P>();
+    let command = command::<P>();
     if arguments.is_empty() {
         return Err(help::<P>(&[], Color::Auto));
     }
     let wish = Wish::of(arguments, &command);
     let arguments = help_first(arguments, &command);
-    let error = match command.try_get_matches_from_mut(arguments) {
-        Ok(matches) => match P::from_arg_matches(&matches) {
-            Ok(parsed) => return Ok(parsed),
-            Err(error) => error.format(&mut command),
-        },
+    // Only an answer needs the width of the terminal, which can take long to
+    // tell it. A command that can run must not wait for that.
+    let read = |mut command: Command| {
+        let matches = command.try_get_matches_from_mut(&arguments)?;
+        P::from_arg_matches(&matches).map_err(|error| error.format(&mut command))
+    };
+    if let Ok(parsed) = read(command.clone()) {
+        return Ok(parsed);
+    }
+    let error = match read(fitted(command)) {
+        Ok(parsed) => return Ok(parsed),
         Err(error) => error,
     };
     Err(if error.use_stderr() {
@@ -95,7 +101,7 @@ pub(crate) fn command<P: CommandFactory>() -> Command {
     let command = uniform(P::command());
     // Help and usage show it, although it is not among the arguments.
     let name = command.get_name().to_owned();
-    let command = command
+    command
         .bin_name(name)
         .no_binary_name(true)
         .styles(
@@ -105,7 +111,11 @@ pub(crate) fn command<P: CommandFactory>() -> Command {
                 .literal(literal)
                 .placeholder(placeholder),
         )
-        .max_term_width(WIDEST_HELP);
+        .max_term_width(WIDEST_HELP)
+}
+
+/// Wraps the help for the terminal that shows it.
+fn fitted(command: Command) -> Command {
     if io::stdout().is_terminal() {
         command
     } else {
@@ -147,7 +157,7 @@ fn uniform(command: Command) -> Command {
 
 /// Prints the help of the program or of the command that `topic` leads to.
 pub(crate) fn help<P: CommandFactory>(topic: &[String], color: Color) -> ExitCode {
-    let mut root = command::<P>();
+    let mut root = fitted(command::<P>());
     // Tells every command its full name.
     root.build();
     let mut shown = &mut root;
