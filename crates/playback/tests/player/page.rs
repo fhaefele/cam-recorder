@@ -510,6 +510,36 @@ fn another_recording_can_be_chosen_during_playback() {
     browser.run("new Promise(requestAnimationFrame).then(() => 0)");
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_gap_does_not_move_the_view_of_native_pixels() {
+    let mut cameras = vec![Camera::new(1, (0..3).chain(4..13)), Camera::new(2, 0..12)];
+    for camera in &mut cameras {
+        (camera.width, camera.height) = (2400, 1500);
+    }
+    let (_directory, mut browser) = open(&[Recording::new(cameras)]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.click("#native");
+    browser.wait_for("document.querySelector('canvas').width === 2400");
+    browser.drag([400.0, 300.0], [340.0, 270.0]);
+    let place = "(() => { const view = document.querySelector('[data-selected] .view');
+      return [view.scrollLeft, view.scrollTop]; })()";
+    let before = browser.run(place);
+    assert_ne!(before, json!([0, 0]));
+    for _ in 0..3 {
+        browser.press("ArrowRight");
+    }
+    status(&mut browser, "Paused · position 4 · trigger-relative 1");
+    let gap = "document.querySelector('.gap').textContent";
+    let expected = "Frame unavailable · no frame at this timestamp";
+    assert_eq!(browser.run(gap), expected);
+    browser.run("new Promise(requestAnimationFrame).then(() => 0)");
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 5 · trigger-relative 2");
+    browser.run("new Promise(requestAnimationFrame).then(() => 0)");
+    assert_eq!(browser.run(place), before);
+}
+
 /// The page works without a network, and at any size.
 #[test]
 #[ignore = "needs a Chromium"]

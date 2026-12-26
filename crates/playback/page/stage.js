@@ -113,7 +113,8 @@ class Card {
       select();
     });
     this.view.addEventListener('scroll', () => {
-      if (this.isNative) this.offset = [this.view.scrollLeft, this.view.scrollTop];
+      // Without its image, the view jumps to the corner.
+      if (this.isNative && !this.canvas.hidden) this.offset = [this.view.scrollLeft, this.view.scrollTop];
     });
   }
 
@@ -139,11 +140,14 @@ class Card {
     const scale = window.devicePixelRatio;
     this.canvas.style.width = isNative ? `${this.width / scale}px` : '';
     this.canvas.style.height = isNative ? `${this.height / scale}px` : '';
-    if (starts) {
-      const {scrollWidth, clientWidth, scrollHeight, clientHeight} = this.view;
-      const [left, top] = this.offset ?? [(scrollWidth - clientWidth) / 2, (scrollHeight - clientHeight) / 2];
-      this.view.scrollTo(left, top);
-    }
+    if (starts) this.place();
+  }
+
+  /** Shows the same part of the image as before, or at first its middle. */
+  place() {
+    const {scrollWidth, clientWidth, scrollHeight, clientHeight} = this.view;
+    const [left, top] = this.offset ?? [(scrollWidth - clientWidth) / 2, (scrollHeight - clientHeight) / 2];
+    this.view.scrollTo(left, top);
   }
 
   isEnough(factor) {
@@ -154,6 +158,7 @@ class Card {
   }
 
   draw({state, bitmap}, gaps) {
+    const returns = this.canvas.hidden && bitmap;
     this.canvas.hidden = !bitmap;
     this.gap.hidden = Boolean(bitmap);
     if (!bitmap) {
@@ -174,6 +179,7 @@ class Card {
     context.imageSmoothingEnabled = false;
     context.setTransform(a, b, c, d, x, y);
     context.drawImage(bitmap, 0, 0);
+    if (returns && this.isNative) this.place();
     this.times.push(performance.now());
   }
 
