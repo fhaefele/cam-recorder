@@ -955,7 +955,7 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
             5 => FromCameras::Closed(Some(report.clone())),
             6 => FromCameras::Counters(CounterReport {
                 at: time,
-                cameras: [(Camera1, Default::default())].into(),
+                cameras: [].into(),
             }),
             7 => FromCameras::InputPaused {
                 from: time,

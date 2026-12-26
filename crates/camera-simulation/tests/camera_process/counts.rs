@@ -15,7 +15,7 @@ use cam_recorder_camera_simulation::{
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
 
 use crate::{
-    facts, numbers,
+    close, facts, numbers,
     recorder::{Recorder, accept},
     stop,
     support::{START, STOP, pool, request},
@@ -63,7 +63,7 @@ fn lost_images_are_in_the_counts_at_the_end() {
     assert!(
         counters
             .values()
-            .map(|camera| camera.frames_lost)
+            .map(|camera| camera.frames_lost.clone())
             .eq(on_board)
     );
 }
@@ -169,7 +169,7 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
     loop {
         match recorder.receive().unwrap() {
             FromCameras::Counters(report) => {
-                let missing = |camera| report.cameras[&camera].trigger_acks_missing;
+                let missing = |camera| report.cameras[&camera].trigger_acks_missing.clone();
                 reports.push([Camera1, Camera2].map(missing));
             }
             FromCameras::Group(group) => {
@@ -185,8 +185,85 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
         }
     }
     let counts = |numbers: [u64; 2]| Some(numbers.map(CounterReading::Value));
-    assert_eq!(reports.first().copied(), counts([0, 0]));
-    assert_eq!(reports.last().copied(), counts([0, 1]));
+    assert_eq!(reports.first().cloned(), counts([0, 0]));
+    assert_eq!(reports.last().cloned(), counts([0, 1]));
+}
+
+/// The process itself reports this, so its counts say what happened. Nobody has to
+/// kill it.
+#[test]
+fn silence_of_all_cameras_is_a_fault_with_all_counts() {
+    let silent = [Camera1, Camera2].map(|camera| Incident::Silent {
+        camera,
+        from_pulse: 4,
+    });
+    let mut recorder = Recorder::start(Script {
+        incidents: silent.into(),
+        pace: Pace::RealTime,
+        ..Script::default()
+    });
+    let start = StartCapture {
+        group_limit: Duration::from_millis(100),
+        ..START
+    };
+    let pool = recorder.capture(&request(2), 6, start);
+    for number in 1..=3 {
+        assert_eq!(numbers(&recorder.group(&pool).0.frames), [number; 2]);
+    }
+    let begin = Instant::now();
+    let FromCameras::Fault(fault) = recorder.next() else {
+        panic!("no fault");
+    };
+    assert!(begin.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        fault,
+        CameraError::Failed("no camera delivered an image within 100 ms".to_owned()).into()
+    );
+    let (groups, end) = stop(&mut recorder, &pool);
+    assert_eq!(groups, 0);
+    assert!(end.boundaries.settled() && pulses(&end) > 3);
+    for camera in [Camera1, Camera2] {
+        assert_eq!(end.boundaries.later.cameras[&camera].received, 3);
+        assert_eq!(end.lost[&camera], Ok(0));
+    }
+    close(recorder);
+}
+
+/// Without pulses there is nothing to wait for.
+#[test]
+fn silence_after_the_pulses_is_no_fault() {
+    let mut recorder = Recorder::start(Script::default());
+    let start = StartCapture {
+        group_limit: Duration::from_millis(40),
+        quiet: Duration::from_millis(200),
+        ..START
+    };
+    let pool = recorder.capture(&request(2), 6, start);
+    recorder.group(&pool);
+    // Fails with any message but groups and the end.
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(end.boundaries.settled());
+    close(recorder);
+}
+
+#[test]
+fn a_report_says_why_it_has_no_counters() {
+    let text = "the board is busy";
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(
+            Step::ReadCounters,
+            Fault::Fail(text.to_owned()),
+        )],
+        ..Script::default()
+    });
+    let _pool = recorder.default_capture(&request(1));
+    let report = loop {
+        if let FromCameras::Counters(report) = recorder.receive().unwrap() {
+            break report;
+        }
+    };
+    let expected = CounterReading::unavailable(text, None);
+    assert_eq!(report.cameras[&Camera1].trigger_acks_missing, expected);
 }
 
 /// Without an answer of the generator nobody knows whether it is quiet.
@@ -308,14 +385,28 @@ fn a_quiet_time_in_which_an_image_can_be_on_its_way_is_refused() {
     assert!(shortest > Duration::from_millis(8) && shortest < Duration::from_millis(9));
     let pool = pool(request.slot_layout(&opened.applied).unwrap(), 6);
     recorder.hand_over(&pool);
-    let start = |quiet| ToCameras::Start(StartCapture { quiet, ..START });
-    recorder.send(start(shortest - Duration::from_micros(1)));
-    let FromCameras::Started(Err(error)) = recorder.next() else {
-        panic!("it was accepted");
+    let start = |quiet| StartCapture { quiet, ..START };
+    let too_short = shortest - Duration::from_micros(1);
+    let short_limit = StartCapture {
+        group_limit: too_short,
+        ..START
     };
-    let error = error.to_string();
-    assert!(error.contains("is too short"), "{error}");
-    recorder.send(start(shortest));
+    // Such a limit for a group would find a silence between two pulses.
+    for (start, name) in [
+        (start(too_short), "a quiet time of "),
+        (short_limit, "a limit for a group of "),
+    ] {
+        recorder.send(ToCameras::Start(start));
+        let FromCameras::Started(Err(error)) = recorder.next() else {
+            panic!("it was accepted");
+        };
+        let error = error.to_string();
+        assert!(
+            error.starts_with(name) && error.contains("is too short"),
+            "{error}"
+        );
+    }
+    recorder.send(ToCameras::Start(start(shortest)));
     recorder.group(&pool);
     assert!(stop(&mut recorder, &pool).1.boundaries.settled());
 }

@@ -32,6 +32,7 @@
 //! frame grabber for a time limit of its own, because its expiry can stop the
 //! whole computer.
 
+mod buffers;
 mod framing;
 mod hello;
 mod messages;
@@ -39,6 +40,7 @@ mod program;
 mod time;
 mod wire;
 
+pub use buffers::driver_buffers;
 pub use framing::{MAX_MESSAGE_BYTES, MessageReader, MessageTooLong, ReadError, encode, send_all};
 pub use hello::{Hello, VERSION, WrongHello};
 pub use messages::{

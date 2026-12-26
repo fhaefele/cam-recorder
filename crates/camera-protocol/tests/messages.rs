@@ -183,7 +183,8 @@ fn from_cameras() -> Vec<FromCameras> {
                 CameraCounters {
                     frames_lost: CounterReading::Value(12),
                     frames_corrupt: CounterReading::Overflowed,
-                    ..CameraCounters::default()
+                    pulses_out: CounterReading::unavailable("idle", Some(14)),
+                    ..CameraCounters::unavailable("unreadable")
                 },
             )]
             .into(),
@@ -289,7 +290,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (1, 10_594_233_681_617_902_089, 9_014_023_524_996_760_827),
+        (1, 4_449_308_833_069_928_862, 12_892_376_473_605_148_239),
         "{structure}"
     );
 }
@@ -353,6 +354,54 @@ fn a_vendor_text_fits_a_message_and_a_line() {
         panic!("another error");
     };
     assert!(text.len() <= 2000 && text.starts_with("ä [2J ä"));
+}
+
+#[test]
+fn the_longest_reasons_of_all_counters_fit_a_message() {
+    let reason = "ä\n".repeat(900);
+    let counters = CameraCounters::unavailable(&reason);
+    let CounterReading::Unavailable { reason, raw: None } = &counters.pulses_in else {
+        panic!("another reading");
+    };
+    assert!(reason.len() <= 300 && reason.starts_with("ä ä "));
+    let cameras = CameraName::ALL.into_iter();
+    let report = CounterReport {
+        at: MonotonicNanos(1),
+        cameras: cameras.map(|name| (name, counters.clone())).collect(),
+    };
+    assert!(encode(FromCameras::Counters(report)).is_ok());
+}
+
+/// A recording is complete only if this is true, so each doubt has to count.
+#[test]
+fn only_two_equal_readings_without_waiting_images_are_settled() {
+    let reading = |pulse_count, received, queued| BoundaryReading {
+        pulse_count,
+        cameras: BTreeMap::from([
+            (
+                CameraName::Camera1,
+                Deliveries {
+                    received: 8,
+                    queued: Ok(0),
+                },
+            ),
+            (CameraName::Camera2, Deliveries { received, queued }),
+        ]),
+    };
+    let settled = |earlier, later| QuietBoundaries { earlier, later }.settled();
+    let twice = |reading: BoundaryReading| settled(Some(reading.clone()), reading);
+    let error = || CameraError::Failed("unreadable".to_owned());
+
+    let quiet = reading(Ok(40), 9, Ok(0));
+    assert!(twice(quiet.clone()));
+    assert!(!settled(None, quiet.clone()));
+    for later in [reading(Ok(41), 9, Ok(0)), reading(Ok(40), 10, Ok(0))] {
+        assert!(!settled(Some(quiet.clone()), later));
+    }
+    // Equal readings are not enough.
+    assert!(!twice(reading(Ok(40), 9, Ok(1))));
+    assert!(!twice(reading(Ok(40), 9, Err(error()))));
+    assert!(!twice(reading(Err(error()), 9, Ok(0))));
 }
 
 /// Changes a few bytes of a valid message, or takes any bytes.
