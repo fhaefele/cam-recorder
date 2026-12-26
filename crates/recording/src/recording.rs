@@ -6,10 +6,11 @@ use crate::{
     images::{FrameError, Samples},
     load::load,
     loader::{Loader, MetadataUse},
+    observed::{self, ObservedFrame},
     timeline::Timeline,
     value::Value,
 };
-use std::{fmt, io, path::Path, thread};
+use std::{fmt, fs::Metadata, io, path::Path, thread};
 use toml::de::{DeTable, DeValue};
 
 /// The layout version that this program reads and writes.
@@ -195,6 +196,35 @@ impl Recording {
         } else {
             Err("the recording changed after it was opened".into())
         }
+    }
+
+    /// The frames that the recorder waited for from a camera, in the order of
+    /// their arrival. `clock` names the source of the wanted timestamps.
+    pub fn observed_frames(
+        &self,
+        camera: usize,
+        clock: &str,
+    ) -> Result<Vec<ObservedFrame>, String> {
+        let camera = self.contents.cameras.get(camera);
+        let camera = camera.ok_or("there is no such camera")?;
+        let group = format!("/Video/{}/observations", camera.group);
+        let frames = observed::read(&mut Loader::new(&self.container), &group, clock)
+            .map_err(|error| error.to_string())?;
+        let images = frames.iter().filter(|frame| frame.image.is_some()).count() as u64;
+        if camera.stored_images.as_ref().map(|images| images.count) != Some(images) {
+            return Err("the observations do not cover every stored image".into());
+        }
+        if self.file.is_unchanged() {
+            Ok(frames)
+        } else {
+            Err("the recording changed after it was opened".into())
+        }
+    }
+
+    /// What the system says about the file that is open, even if another one has
+    /// taken its name.
+    pub fn file_metadata(&self) -> io::Result<Metadata> {
+        self.file.metadata()
     }
 
     /// The exact session file with which the recording can be repeated.
