@@ -293,6 +293,7 @@ Saved invalid Recording Segment  /data/record-20300102T030405.000006Z/clip-00000
         "Incomplete Recording Segment queued  clip-000003.incomplete.h5\n",
         "Waiting to reopen cameras  cameras are not available\n",
         "Camera acquisition recovered\n",
+        "clip-000004.h5\nRecording Capacity  1/2 in flight  /  1 slot free\n",
         "Cleanup failed  keyboard-terminal-restore: the terminal is gone\n",
     ] {
         assert!(output.contains(line), "{line}{output}");
