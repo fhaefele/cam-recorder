@@ -26,7 +26,7 @@ pub use applied::{CameraTiming, FrameRate, InvalidTiming, TransferOffsets, captu
 pub use cadence::{CadenceStatistics, CameraCadence};
 pub use capture::{CaptureGroups, CaptureId, OtherCapture, Refused};
 pub use pairing::{
-    Delivery, FrameEvidence, GroupEvidence, GroupStatus, LateFrame, MissingFrames, PairingFault,
+    Delivery, FrameEvidence, GroupEvidence, GroupStatus, LateFrame, PairingFault,
     PairingFaultCause, PairingMonitor,
 };
 pub use pulses::{

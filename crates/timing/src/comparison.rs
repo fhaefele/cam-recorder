@@ -45,7 +45,7 @@ pub(crate) struct RunningComparison {
     unconfirmed: Option<LastReading>,
     /// The pulses have stopped or paused, so they are not regular any more.
     has_ended: bool,
-    /// Number of first frames of each camera that show one pulse after the other.
+    /// See [`frames`](Self::frames).
     shown: Vec<u64>,
     contradicted: bool,
 }
@@ -101,6 +101,11 @@ impl RunningComparison {
         let period_ms = 1000.0 / rate.hz();
         let whole = (SHORTEST_READING_INTERVAL_MS / period_ms - READING_STEP).ceil();
         Duration::from_secs_f64((whole.max(0.0) + READING_STEP) * period_ms / 1000.0)
+    }
+
+    /// Number of first frames of each camera that show one pulse after the other.
+    pub fn frames(&self) -> &[u64] {
+        &self.shown
     }
 
     /// Groups from the first one in which every camera shows its own pulse.

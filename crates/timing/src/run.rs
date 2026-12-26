@@ -136,18 +136,21 @@ pub struct ReceivedGroup {
 /// segment. Anything that names another one is refused and changes nothing, so a caller can
 /// drop it and go on.
 ///
-/// # What the counts add
+/// # When a segment is valid
 ///
-/// - *While the pulses run,* a segment is proven by the timestamps and the [comparison while
-///   pulses run](#comparison-while-pulses-run) together. The timestamps alone leave a gap:
-///   they [cannot show every skip](PairingMonitor#what-timestamps-cannot-show), so a wrong
-///   segment could be proven, and published, before the stop. The comparison closes it.
-/// - *At the stop* the counts can prove segments that are still open. They can refute any,
-///   but if they only show that frames are missing, none that the comparison while pulses
-///   run has covered.
-/// - *If the final reading is refused or never succeeds,* the counts at the stop say
-///   nothing. They prove no segment and take no proof away, so segments that the comparison
-///   had not covered stay open.
+/// 1. The timestamps find faults. A fault ends the run for its first doubtful group and all
+///    later ones.
+/// 2. A segment is proven if the [comparison while pulses
+///    run](#comparison-while-pulses-run) covers it and the timestamps confirm it. This
+///    cannot be lost through a later fault, and no count at the stop is needed for it.
+/// 3. At a stop without any fault, complete counts that agree prove all other segments.
+/// 4. After a fault, or if frames are missing at the stop, all other segments are refuted.
+/// 5. Counts that [cannot be true](Self::has_contradiction) refute every segment.
+///
+/// Until then a segment is open. The timestamps alone prove nothing, because they
+/// [cannot show every skip](PairingMonitor#what-timestamps-cannot-show). Without an accepted
+/// reading at the stop, segments that are still open stay open and must not be published as
+/// valid.
 ///
 /// # Comparison while pulses run
 ///
@@ -165,10 +168,9 @@ pub struct ReceivedGroup {
 /// camera has skipped none up to group `g`. A delay makes frames later and never
 /// sooner, so it can postpone this proof but not fake it, however long it lasts.
 ///
-/// A segment is proven while pulses run if every camera has shown this in the last
-/// group of the segment or a later one, and the timestamps confirm the segment too. If
-/// a frame ended before its own pulse could have caused it, or a reading finds fewer
-/// pulses than groups received before it, that is a
+/// The comparison covers a segment if every camera has shown this in the last group of the
+/// segment or a later one. If a frame ended before its own pulse could have caused it, or
+/// a reading finds fewer pulses than groups received before it, that is a
 /// [contradiction](Self::has_contradiction).
 ///
 /// This needs the following, and nothing about delays or jitter:
@@ -206,7 +208,7 @@ pub struct ReceivedGroup {
 ///   [`longest_delay`](PairingMonitor::longest_delay) groups, for which the
 ///   timestamps wait as well: 4 s at 1 Hz, 80 ms at 50, 100 and 200 Hz, 23 ms at 700 Hz.
 /// - **If the transfer takes most of the period,** the first proof can take many groups or
-///   never come. Limit the time for which a segment may wait.
+///   never come. [`longest_wait`](Self::longest_wait) says when to give up.
 ///
 /// ## Missing readings
 ///
@@ -240,8 +242,6 @@ pub struct PulseRun {
     pulses: PulseAudit,
     audit: Option<AuditDecision>,
     running: RunningComparison,
-    /// Before the counter was last read.
-    last_read: Instant,
     /// Before the generator was told to stop.
     stopped: Option<Instant>,
     /// Groups that were passed on, also after a fault.
@@ -265,20 +265,16 @@ impl PulseRun {
         baseline: QuietBoundary,
         read: Instant,
     ) -> Result<Self, WrongBoundary> {
-        let pairing = PairingMonitor::new(rate, cameras);
-        let running = RunningComparison::new(rate, cameras);
-        let cameras = cameras.len();
-        WrongBoundary::check(&baseline, capture, cameras)?;
+        WrongBoundary::check(&baseline, capture, cameras.len())?;
         Ok(Self {
             capture,
-            pairing,
-            pulses: PulseAudit::begin(rate, baseline),
+            pairing: PairingMonitor::new(rate, cameras),
+            pulses: PulseAudit::begin(rate, baseline, read),
             audit: None,
-            running,
-            last_read: read,
+            running: RunningComparison::new(rate, cameras),
             stopped: None,
             received: 0,
-            observed: vec![0; cameras],
+            observed: vec![0; cameras.len()],
         })
     }
 
@@ -286,8 +282,8 @@ impl PulseRun {
     /// after the last of its frames was taken from the driver.
     ///
     /// Pass every group on, also the last one if some cameras never delivered a frame
-    /// for it. Otherwise frames are missing at the stop that no fault explains, which
-    /// refutes all groups that the comparison while pulses run has not covered.
+    /// for it. Otherwise frames are missing at the stop, which refutes all groups that the
+    /// comparison while pulses run has not covered.
     ///
     /// The group is counted and named even if it shows a fault.
     ///
@@ -303,7 +299,16 @@ impl PulseRun {
         self.capture.accept(capture)?;
         let group = CaptureGroups::one(self.capture, self.received);
         self.received += 1;
-        let status = self.pairing.observe(deliveries);
+        let is_first_fault = self.pairing.fault().is_none();
+        let mut status = self.pairing.observe(deliveries);
+        if let Err(fault) = &mut status {
+            if is_first_fault {
+                self.pairing.trust_only(self.running.frames());
+            }
+            if let Some(trusted) = self.pairing.fault() {
+                fault.clone_from(trusted);
+            }
+        }
         for (observed, delivery) in self.observed.iter_mut().zip(deliveries) {
             *observed += u64::from(delivery.is_some());
         }
@@ -326,12 +331,16 @@ impl PulseRun {
     /// and the comparison at the stop can only be inconclusive.
     pub fn read_pulses(&mut self, reading: PulseReading) -> Result<u64, Refused<PulseCountError>> {
         self.capture.accept(reading.capture)?;
-        let elapsed = reading.ended.saturating_duration_since(self.last_read);
-        self.last_read = reading.began;
-        let pulses = self.pulses.sample(reading.pulse_count, elapsed);
+        let PulseReading {
+            pulse_count,
+            began,
+            ended,
+            ..
+        } = reading;
+        let pulses = self.pulses.sample(pulse_count, began, ended);
         let pulses = pulses.map_err(Refused::Failed)?;
-        if self.stopped.is_none_or(|stopped| reading.began < stopped) {
-            self.running.read(pulses, reading.began, reading.ended);
+        if self.stopped.is_none_or(|stopped| began < stopped) {
+            self.running.read(pulses, began, ended);
         }
         Ok(pulses)
     }
@@ -343,6 +352,22 @@ impl PulseRun {
     /// loop that takes a little longer each time does no harm.
     pub fn reading_interval(rate: FrameRate) -> Duration {
         RunningComparison::reading_interval(rate)
+    }
+
+    /// How long a segment may stay [open](SegmentProof::Open) after its last group was
+    /// received, before it is not worth waiting any longer.
+    ///
+    /// These are twice as many periods as there are
+    /// [settling groups](PairingMonitor::settling_groups): 10 s at 1 Hz, 200 ms at 50 Hz,
+    /// 170 ms at 200 Hz and 49 ms at 700 Hz. The first half is for a delayed camera to
+    /// catch up. In the second half at least eight readings at
+    /// [`reading_interval`](Self::reading_interval) are taken, and one of them comes less
+    /// than 0.15 periods before a pulse. If that is [sharp
+    /// enough](Self#when-a-segment-is-proven), the segment is proven by then. A proof can
+    /// come later too, but nothing promises it.
+    pub fn longest_wait(rate: FrameRate) -> Duration {
+        let periods = 2 * PairingMonitor::settling_groups(rate);
+        Duration::from_secs_f64(periods as f64 / rate.hz())
     }
 
     /// Stops the generator with `command`, whose result it returns too. `began` is a time
@@ -375,97 +400,65 @@ impl PulseRun {
         self.audit.as_ref()
     }
 
-    /// Whether the counts at the stop contradict what the frames say. That is an
-    /// integrity fault of its own. Then [`judge`](Self::judge) also the segments of this
+    /// Whether pulses and frames contradict each other. That is an integrity fault of its
+    /// own, which has to be reported. [`judge`](Self::judge) then also the segments of this
     /// run again that are already published.
     ///
-    /// The readings of the counter allow certain numbers of pulses, and the frames of each
-    /// camera a range. It is a contradiction if no number fits all of them.
+    /// These cannot be true, so they refute every segment:
     ///
-    /// - **Counter.** Without an error it is one number. If the counter may have [wrapped
-    ///   unnoticed](PulseCountError::AmbiguousGap) or a reading could not be true, it is
-    ///   every number with which the counter shows the final value, but none below the
-    ///   pulses that were already counted. If the final value or the one of the baseline
-    ///   does not fit the counter, it is any number from these pulses on.
-    /// - **Camera.** It is the frames received between the baseline and the stop and as many
-    ///   more as the fault states in [`missing`](PairingFault::missing), and without a
-    ///   range there or without a fault none. If a fault has taken the proof of confirmed
-    ///   groups away, no frame may be missing, because the skip may have come before them.
-    ///   If fewer frames were received than the run has observed, there is no such number.
+    /// - More frames of a camera than pulses, or fewer than the run has observed.
+    /// - A frame that ended before its pulse can have caused it, or a reading while pulses
+    ///   run that finds fewer pulses than groups.
     ///
-    /// Without an accepted reading at the stop there is nothing to compare.
+    /// Without a fault, frames that are missing at the stop are a contradiction too, because
+    /// the timestamps have not shown a skip. It concerns only segments that the [comparison
+    /// while pulses run](Self#comparison-while-pulses-run) does not cover: no camera had
+    /// skipped a pulse until then. After a fault nobody expects the counts to agree.
     ///
-    /// Frames that are missing after a fault are no contradiction if the
-    /// [comparison while pulses run](Self#comparison-while-pulses-run) covers all groups
-    /// that are confirmed. They were missed later, where nothing is proven anyway.
+    /// If the pulses are not known exactly, there were at least as many as the readings
+    /// have counted, and at least as many as the camera with the most frames has received.
     pub fn has_contradiction(&self) -> bool {
-        let confirmed_end = self.pairing.confirmed().end;
-        self.running.is_contradicted()
-            || match self.count_verdict() {
-                CountVerdict::Possible => false,
-                CountVerdict::MoreMissing => {
-                    self.pairing.fault().is_none() || self.running.groups() < confirmed_end
-                }
-                CountVerdict::Impossible => true,
-            }
+        match self.compare_counts() {
+            CountVerdict::Impossible => true,
+            CountVerdict::FramesMissing => self.pairing.fault().is_none(),
+            CountVerdict::Possible => false,
+        }
     }
 
-    fn count_verdict(&self) -> CountVerdict {
-        let fault = self.pairing.fault();
-        let lost_proof = fault.is_some_and(|fault| !fault.keeps_confirmed);
-        let must_agree = lost_proof && !self.pairing.confirmed().is_empty();
-        self.pulses
-            .compare_frames(&self.observed, fault, must_agree)
+    /// All counts together, those while the pulses run and those at the stop.
+    fn compare_counts(&self) -> CountVerdict {
+        if self.running.is_contradicted() {
+            return CountVerdict::Impossible;
+        }
+        self.pulses.compare_frames(&self.observed)
     }
 
-    /// Decides about the segment with these groups of this run.
-    ///
-    /// - A fault inside the segment or before it refutes it.
-    /// - A [contradiction](Self::has_contradiction) between counts and timestamps
-    ///   refutes it, even if its groups are confirmed. If the only contradiction is that
-    ///   more frames are missing than the timestamps explain, it does not concern a
-    ///   segment that the comparison while pulses run covers, because no camera had
-    ///   skipped a pulse until then.
-    /// - A comparison at the stop that agrees about the whole run proves all other groups.
-    ///   Without a fault it must not count more frames than this run was given, because
-    ///   the program has then lost a group, and nobody knows which one.
-    /// - Confirmed groups are proven if the [comparison while pulses
-    ///   run](Self#comparison-while-pulses-run) covers them, unless a later fault
-    ///   [takes their proof away](PairingFault::keeps_confirmed).
+    /// Decides about the segment with these groups of this run, see [when a segment is
+    /// valid](Self#when-a-segment-is-valid).
     pub fn judge(&self, segment: &CaptureGroups) -> Result<SegmentProof, InvalidSegment> {
         let own = self.capture.accept(segment.capture());
         own.map_err(InvalidSegment::OtherCapture)?;
         let groups = segment.numbers();
-        let pairing = &self.pairing;
+        let confirmed = self.pairing.confirmed();
         if groups.is_empty() {
             return Err(InvalidSegment::Empty);
         }
-        if groups.start < pairing.confirmed().start {
+        if groups.start < confirmed.start {
             return Err(InvalidSegment::Settling);
         }
-        let fault = pairing.fault();
-        if fault.is_some_and(|fault| groups.end > fault.first_group()) {
-            return Ok(SegmentProof::Refuted);
-        }
-        let is_compared = groups.end <= self.running.groups();
-        let is_refuted = match self.count_verdict() {
-            CountVerdict::Possible => false,
-            CountVerdict::MoreMissing => !is_compared,
-            CountVerdict::Impossible => true,
-        };
-        if is_refuted || self.running.is_contradicted() {
-            return Ok(SegmentProof::Refuted);
-        }
-        // The monitor stops counting at a fault, but pulses and frames go on.
-        let agreed = self.audit.as_ref().is_some_and(|audit| {
-            matches!(*audit, AuditDecision::Agreed { pulses }
-                if pulses == pairing.received_groups()
-                    || fault.is_some() && pulses > pairing.received_groups())
-        });
-        let confirmed = is_compared
-            && groups.end <= pairing.confirmed().end
-            && fault.is_none_or(|fault| fault.keeps_confirmed);
-        Ok(if agreed || confirmed {
+        let counts = self.compare_counts();
+        let is_compared = groups.end <= confirmed.end.min(self.running.groups());
+        // If more pulses than groups were counted, the program has lost a group, and nobody
+        // knows which one.
+        let agreed = matches!(self.audit, Some(AuditDecision::Agreed { pulses })
+            if pulses == self.pairing.received_groups());
+        Ok(if counts == CountVerdict::Impossible {
+            SegmentProof::Refuted
+        } else if is_compared {
+            SegmentProof::Proven
+        } else if self.pairing.fault().is_some() || counts == CountVerdict::FramesMissing {
+            SegmentProof::Refuted
+        } else if agreed {
             SegmentProof::Proven
         } else {
             SegmentProof::Open
@@ -496,14 +489,13 @@ impl StoppedRun {
             Ok(end) => WrongBoundary::check(end, self.0.capture, self.0.observed.len())?,
             Err(unsettled) => unsettled.accepted_by(self.0.capture)?,
         }
-        let elapsed = read.saturating_duration_since(self.0.last_read);
         let decided = self.0.audit.take().filter(|audit| {
             !matches!(
                 audit,
                 AuditDecision::Inconclusive(Inconclusive::Unsettled(_))
             )
         });
-        let audit = decided.unwrap_or_else(|| self.0.pulses.finish(end, elapsed));
+        let audit = decided.unwrap_or_else(|| self.0.pulses.finish(end, read));
         Ok(self.0.audit.insert(audit))
     }
 }
