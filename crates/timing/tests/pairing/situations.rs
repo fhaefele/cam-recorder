@@ -3,8 +3,9 @@
 use std::ops::Range;
 
 use cam_recorder_timing::{
-    AuditDecision, CameraTiming, Delivery, FrameRate, FramesMissing, GroupStatus, InvalidSegment,
-    PairingFault, PairingFaultCause, PairingMonitor, SegmentProof, judge_segment,
+    AuditDecision, CameraTiming, Delivery, FrameRate, FramesMissing, GroupStatus, Inconclusive,
+    InvalidSegment, PairingFault, PairingFaultCause, PairingMonitor, SegmentProof, Unsettled,
+    judge_segment,
 };
 
 use crate::simulator::{Camera, Deviation, Rig};
@@ -61,6 +62,12 @@ fn judge(groups: Range<usize>, monitor: &PairingMonitor, audit: &AuditDecision) 
 
 fn judge_before_the_stop(groups: Range<usize>, monitor: &PairingMonitor) -> SegmentProof {
     judge_segment(groups.start as u64..groups.end as u64, monitor, None).unwrap()
+}
+
+/// With an audit that could not compare anything.
+fn judge_without_counts(groups: Range<usize>, monitor: &PairingMonitor) -> SegmentProof {
+    let audit = AuditDecision::Inconclusive(Inconclusive::Unsettled(Unsettled::CountsChanged));
+    judge(groups, monitor, &audit)
 }
 
 /// Two steady cameras at 200 Hz up to the given group, and a frame of each.
@@ -380,13 +387,47 @@ fn a_wrong_time_base_blames_no_camera_and_is_not_an_excuse() {
                 .iter()
                 .all(|(_, frames)| *frames == [false, false])
         );
-        // The timestamps had confirmed wrong groups. The audit does not accept
-        // this fault as the reason for the missing frame.
+        // The timestamps had confirmed wrong groups, which are not proven any
+        // more. The audit does not accept this fault as the reason for the
+        // missing frame.
+        let segment = START..START + 2;
+        assert!(rig.is_torn(START) && confirmed(&monitor).contains(&(START + 1)));
         assert_eq!(
-            judge(START..START + 2, &monitor, &rig.audit()),
+            judge_before_the_stop(segment.clone(), &monitor),
+            SegmentProof::Open
+        );
+        assert_eq!(
+            judge_without_counts(segment.clone(), &monitor),
+            SegmentProof::Open
+        );
+        assert_eq!(
+            judge(segment, &monitor, &rig.audit()),
             SegmentProof::Refuted
         );
     }
+}
+
+#[test]
+fn a_complete_audit_proves_groups_before_a_wrong_time_base() {
+    // Nothing is skipped, but both cameras are late for longer than tolerated.
+    let end = START + 30;
+    let camera = Camera::steady(end).delayed(0, vec![4_700_000; START + 5]);
+    let rig = Rig::at(200.0, vec![camera.clone(), camera]);
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault.unwrap().cause, PairingFaultCause::WrongTimeBase);
+    let segment = START..START + 4;
+    assert_eq!(
+        judge_before_the_stop(segment.clone(), &monitor),
+        SegmentProof::Open
+    );
+    assert_eq!(
+        judge(segment.clone(), &monitor, &rig.audit()),
+        SegmentProof::Proven
+    );
+    // An audit that agrees about fewer groups than were received is not of this
+    // run.
+    let other = Rig::at(200.0, vec![Camera::steady(START + 5); 2]).audit();
+    assert_eq!(judge(segment, &monitor, &other), SegmentProof::Open);
 }
 
 #[test]

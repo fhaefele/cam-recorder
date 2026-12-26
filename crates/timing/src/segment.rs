@@ -46,14 +46,13 @@ impl std::error::Error for InvalidSegment {}
 /// taken place.
 ///
 /// - A fault inside the segment or before it refutes it.
-/// - A mismatch between pulses and frames refutes it, even if its groups are
-///   confirmed. The only exception is a mismatch that a later fault accounts
-///   for, with the same cameras and the same number of missing frames.
-/// - Confirmed groups prove it.
-/// - An audit that agrees about all received groups proves groups that no later
-///   group could confirm.
+/// - A mismatch that contradicts the monitor refutes it, even if its groups are
+///   confirmed. See [`AuditDecision::is_integrity_fault`] for what contradicts.
+/// - An audit that agrees about the whole run proves all other groups.
+/// - Confirmed groups are proven, unless a later fault
+///   [takes their proof away](crate::PairingFault::keeps_confirmed).
 ///
-/// A mismatch that no fault accounts for is an integrity fault of its own. It
+/// A mismatch that contradicts the monitor is an integrity fault of its own. It
 /// also casts doubt on segments of this run that are already published.
 pub fn judge_segment(
     groups: Range<u64>,
@@ -76,12 +75,16 @@ pub fn judge_segment(
     if audit.is_some_and(|audit| audit.is_integrity_fault(fault)) {
         return Ok(SegmentProof::Refuted);
     }
-    let covered = matches!(
-        audit,
-        Some(&AuditDecision::Agreed { pulses, cameras })
-            if pulses == pairing.received_groups() && cameras == pairing.camera_count()
-    );
-    Ok(if groups.end <= pairing.confirmed().end || covered {
+    // The monitor stops counting at a fault, but pulses and frames go on.
+    let agreed = audit.is_some_and(|audit| {
+        matches!(*audit, AuditDecision::Agreed { pulses, cameras }
+            if cameras == pairing.camera_count()
+                && (pulses == pairing.received_groups()
+                    || fault.is_some() && pulses > pairing.received_groups()))
+    });
+    let confirmed =
+        groups.end <= pairing.confirmed().end && fault.is_none_or(|fault| fault.keeps_confirmed);
+    Ok(if agreed || confirmed {
         SegmentProof::Proven
     } else {
         SegmentProof::Open

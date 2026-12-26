@@ -102,13 +102,18 @@ pub struct PairingFault {
     /// the fault, oldest first. The first entry is the one to report: it is where
     /// a skip happened, even if later groups were needed to recognise it. All
     /// groups before it are confirmed, except for those that were
-    /// [settling](PairingMonitor::settling_groups).
+    /// [settling](PairingMonitor::settling_groups) and unless
+    /// [`keeps_confirmed`](Self::keeps_confirmed) is false.
     pub groups: Vec<GroupEvidence>,
     /// Frames that this fault proves to be missing, by camera. A lag proves them
     /// only if it began with more than three quarters of a period, the camera
     /// itself paused for as much longer than a period, and the lag is within a
     /// quarter of a period of a whole number of periods.
     pub missing: Vec<FramesMissing>,
+    /// Whether the groups confirmed before the fault keep their proof. If not,
+    /// the expected time was wrong when they were confirmed, and only a complete
+    /// audit that agrees can prove them.
+    pub keeps_confirmed: bool,
 }
 
 impl PairingFault {
@@ -338,7 +343,8 @@ impl PairingMonitor {
     /// starts after the settling groups and is empty until one is confirmed. No
     /// group ever leaves it.
     ///
-    /// This is what the timestamps say. Whether a recording may be published also
+    /// This is what the timestamps say. A fault can take the proof away again, see
+    /// [`PairingFault::keeps_confirmed`]. Whether a recording may be published also
     /// depends on the pulse audit, see [`judge_segment`](crate::judge_segment).
     pub const fn confirmed(&self) -> Range<u64> {
         self.settling_groups..self.confirmed_end
@@ -442,6 +448,7 @@ impl PairingMonitor {
                     .map(|g| g.evidence(!too_early && g.index >= self.settling_groups))
                     .collect(),
                 missing,
+                keeps_confirmed: !too_early,
             });
         }
 
