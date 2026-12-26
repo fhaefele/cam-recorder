@@ -286,8 +286,9 @@ struct Stream {
     /// The number of the last image that was taken.
     taken: u64,
     lost: u64,
-    /// The counter of the board, which no start sets back.
+    /// Counters of the board, which no start sets back.
     lost_on_board: u64,
+    trigger_acks_missing: u64,
     waiting: VecDeque<Arrived>,
     held: usize,
     free_buffers: Vec<Vec<u8>>,
@@ -420,7 +421,9 @@ impl SimulatedCameras {
             for incident in &self.hardware.script.incidents {
                 match *incident {
                     Incident::SkippedPulse { camera, pulse: at } => {
-                        skipped |= (camera, at) == (name, pulse);
+                        let packet_lost = (camera, at) == (name, pulse);
+                        stream.trigger_acks_missing += u64::from(packet_lost);
+                        skipped |= packet_lost;
                     }
                     Incident::Silent { camera, from_pulse } => {
                         skipped |= camera == name && from_pulse <= pulse;
@@ -551,6 +554,7 @@ impl Cameras for SimulatedCameras {
                     pulse: sent,
                     free_buffers: std::mem::take(&mut stream.free_buffers),
                     lost_on_board: stream.lost_on_board,
+                    trigger_acks_missing: stream.trigger_acks_missing,
                     ..Stream::default()
                 };
                 if self.has(&Incident::StrayImage { camera }) {
@@ -704,7 +708,7 @@ impl Cameras for SimulatedCameras {
                 packet_buffer_overflows: count(0),
                 frames_lost: count(stream.map_or(0, |stream| stream.lost_on_board)),
                 frames_corrupt: count(0),
-                trigger_acks_missing: count(0),
+                trigger_acks_missing: count(stream.map_or(0, |stream| stream.trigger_acks_missing)),
                 period_limit_exceeded: count(0),
                 pulses_in: count(0),
                 pulses_out: pulses,

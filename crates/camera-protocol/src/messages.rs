@@ -59,6 +59,8 @@ pub enum FromCameras {
     Closed(Option<ReleaseReport>),
 
     Group(CompletedGroup),
+    /// Once before the pulses of a capture start, then about every second, and once
+    /// after they have stopped. So the reports of one capture show every change.
     Counters(CounterReport),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
@@ -355,6 +357,8 @@ pub struct CameraCounters {
     pub packet_buffer_overflows: CounterReading,
     pub frames_lost: CounterReading,
     pub frames_corrupt: CounterReading,
+    /// Trigger packets that the camera did not confirm. It may have skipped the pulse
+    /// then, and its frame numbers do not show that.
     pub trigger_acks_missing: CounterReading,
     pub period_limit_exceeded: CounterReading,
     pub pulses_in: CounterReading,

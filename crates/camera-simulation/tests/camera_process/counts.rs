@@ -16,7 +16,7 @@ use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
 
 use crate::{
     facts, numbers,
-    recorder::Recorder,
+    recorder::{Recorder, accept},
     stop,
     support::{START, STOP, pool, request},
 };
@@ -149,6 +149,44 @@ fn a_step_of_a_stop_that_fails_leaves_the_results_of_the_others() {
     for camera in end.boundaries.later.cameras.values() {
         assert_eq!(camera.received, pulses(&end));
     }
+}
+
+/// Nothing else says that the camera missed a pulse, and the last one is as important
+/// as the others.
+#[test]
+fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
+    let pulse = 4;
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![Incident::SkippedPulse {
+            camera: Camera2,
+            pulse,
+        }],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    let mut reports = Vec::new();
+    let mut groups = 0;
+    loop {
+        match recorder.receive().unwrap() {
+            FromCameras::Counters(report) => {
+                let missing = |camera| report.cameras[&camera].trigger_acks_missing;
+                reports.push([Camera1, Camera2].map(missing));
+            }
+            FromCameras::Group(group) => {
+                drop(accept(&pool, group));
+                recorder.grant(&pool);
+                groups += 1;
+                if groups == pulse {
+                    recorder.send(ToCameras::Stop(STOP));
+                }
+            }
+            FromCameras::Stopped(_) => break,
+            _ => {}
+        }
+    }
+    let counts = |numbers: [u64; 2]| Some(numbers.map(CounterReading::Value));
+    assert_eq!(reports.first().copied(), counts([0, 0]));
+    assert_eq!(reports.last().copied(), counts([0, 1]));
 }
 
 /// Without an answer of the generator nobody knows whether it is quiet.

@@ -57,7 +57,8 @@ pub enum Setting {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Incident {
-    /// The camera makes no image for this pulse, and its numbers do not show it.
+    /// The packet for this pulse is lost. The camera makes no image, its numbers do
+    /// not show it, and the board counts a missing acknowledgement.
     SkippedPulse { camera: CameraName, pulse: u64 },
     /// The driver loses the image and counts it.
     LostImage { camera: CameraName, pulse: u64 },

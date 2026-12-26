@@ -110,10 +110,11 @@ impl<C: Cameras> Capture<C> {
         self.spawn("capture", move |context| {
             context.deliver_groups(request.group_limit);
         })?;
+        self.context.report_counters();
         let (counters, closed) = channel();
         self.counters = Some(counters);
         self.spawn("read counters", move |context| {
-            context.report_counters(&closed);
+            context.watch_counters(&closed);
         })?;
         if request.watch_front_input {
             self.spawn("read front input", |context| {
@@ -413,22 +414,27 @@ impl<C: Cameras> Context<C> {
         Ok(false)
     }
 
-    fn report_counters(&self, closed: &Receiver<()>) {
+    fn watch_counters(&self, closed: &Receiver<()>) {
         let mut next = Instant::now();
         loop {
-            let at = MonotonicNanos::now();
-            let cameras = self.pool.layout().shapes();
-            let cameras = cameras.map(|(camera, _)| (camera, self.cameras.counters(camera)));
-            self.shared.out.send(FromCameras::Counters(CounterReport {
-                at,
-                cameras: cameras.collect(),
-            }));
             next += COUNTER_INTERVAL;
             let rest = next.saturating_duration_since(Instant::now());
-            if closed.recv_timeout(rest) != Err(RecvTimeoutError::Timeout) {
+            let ended = closed.recv_timeout(rest) != Err(RecvTimeoutError::Timeout);
+            self.report_counters();
+            if ended {
                 return;
             }
         }
+    }
+
+    fn report_counters(&self) {
+        let at = MonotonicNanos::now();
+        let cameras = self.pool.layout().shapes();
+        let cameras = cameras.map(|(camera, _)| (camera, self.cameras.counters(camera)));
+        self.shared.out.send(FromCameras::Counters(CounterReport {
+            at,
+            cameras: cameras.collect(),
+        }));
     }
 }
 
