@@ -1,0 +1,1126 @@
+//! Named situations. The bounds are covered by the property tests.
+
+use std::ops::Range;
+
+use cam_recorder_timing::{
+    AuditDecision, CameraTiming, Delivery, FrameMismatch, FrameRate, GroupStatus, Inconclusive,
+    InvalidSegment, MissingFrames, PairingFault, PairingFaultCause, PairingMonitor, SegmentProof,
+    Unsettled, judge_segment,
+};
+
+use crate::simulator::{Camera, Deviation, Rig};
+
+const MS: i64 = 1_000_000;
+
+/// First group that can be confirmed at 200 Hz.
+const START: usize = 17;
+
+fn run(rig: &Rig) -> (PairingMonitor, Vec<GroupStatus>, Option<PairingFault>) {
+    let mut monitor = rig.monitor();
+    let mut seen = Vec::new();
+    for group in rig.groups() {
+        match monitor.observe(&group) {
+            Ok(status) => seen.push(status),
+            Err(fault) => return (monitor, seen, Some(fault)),
+        }
+    }
+    (monitor, seen, None)
+}
+
+fn fault(rig: &Rig) -> PairingFault {
+    run(rig).2.expect("a fault")
+}
+
+fn confirmed(monitor: &PairingMonitor) -> Range<usize> {
+    let groups = monitor.confirmed();
+    groups.start as usize..groups.end as usize
+}
+
+fn on_time(fault: &PairingFault) -> Vec<(usize, Vec<bool>)> {
+    let groups = fault.groups.iter();
+    groups
+        .map(|g| {
+            let on_time = g.frames.iter().map(|f| f.on_time).collect();
+            (g.group as usize, on_time)
+        })
+        .collect()
+}
+
+fn different(cameras: &[usize]) -> PairingFaultCause {
+    PairingFaultCause::DifferentFrameTriggers {
+        cameras: cameras.to_vec(),
+    }
+}
+
+/// A camera that misses exactly this many frames.
+fn missing(camera: usize, frames: u64) -> MissingFrames {
+    between(camera, frames, frames)
+}
+
+fn between(camera: usize, at_least: u64, at_most: u64) -> MissingFrames {
+    MissingFrames {
+        camera,
+        at_least,
+        at_most: Some(at_most),
+    }
+}
+
+fn judge(groups: Range<usize>, monitor: &PairingMonitor, audit: &AuditDecision) -> SegmentProof {
+    judge_segment(groups.start as u64..groups.end as u64, monitor, Some(audit)).unwrap()
+}
+
+fn judge_before_the_stop(groups: Range<usize>, monitor: &PairingMonitor) -> SegmentProof {
+    judge_segment(groups.start as u64..groups.end as u64, monitor, None).unwrap()
+}
+
+/// With an audit that could not compare anything.
+fn judge_without_counts(groups: Range<usize>, monitor: &PairingMonitor) -> SegmentProof {
+    let audit = AuditDecision::Inconclusive(Inconclusive::Unsettled(Unsettled::CountsChanged));
+    judge(groups, monitor, &audit)
+}
+
+/// Two steady cameras at 200 Hz up to the given group, and a frame of each.
+fn settled(groups: usize) -> (PairingMonitor, [Delivery; 2]) {
+    let rig = Rig::at(200.0, vec![Camera::steady(groups + 1); 2]);
+    let mut monitor = rig.monitor();
+    let all = rig.groups();
+    for group in &all[..groups] {
+        monitor.observe(group).unwrap();
+    }
+    (monitor, [0, 1].map(|camera| all[groups][camera].unwrap()))
+}
+
+#[test]
+fn a_skip_that_looks_like_2_15_periods_is_found() {
+    // Comparing whole intervals finds nothing here: 10.75 ms is no whole number
+    // of periods, and every later interval is regular.
+    let skip = START + 2;
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(START + 9),
+            Camera::steady(START + 9)
+                .skipping(&[skip])
+                .deviating(skip + 1, 750_000),
+        ],
+    );
+    let (monitor, _, fault) = run(&rig);
+    let fault = fault.unwrap();
+    assert_eq!(fault.cause, different(&[1]));
+    assert_eq!(fault.missing, [missing(1, 1)]);
+    assert_eq!(confirmed(&monitor), START..skip);
+    // The lag still shrank by 0.15 periods once, so it takes one more group.
+    assert_eq!(
+        on_time(&fault),
+        [skip, skip + 1, skip + 2].map(|group| (group, vec![true, false]))
+    );
+    let late = fault.groups[0].frames[1];
+    assert_eq!(late.interval_ns, Some(10_750_000));
+    assert_eq!(late.lag_ns, Some(5_750_000));
+    assert_eq!(late.previous_number, Some(skip as u64));
+    assert_eq!(fault.kind(), "frame-trigger-correspondence");
+}
+
+#[test]
+fn a_skip_is_found_whatever_its_extra_delay() {
+    let skip = START + 4;
+    for (extra, groups) in [
+        (0, 2),
+        (200_000, 2),
+        (600_000, 3),
+        (1_500_000, 3),
+        (4 * MS, 3),
+    ] {
+        let rig = Rig::at(
+            200.0,
+            vec![
+                Camera::steady(START + 12),
+                Camera::steady(START + 12)
+                    .skipping(&[skip])
+                    .deviating(skip + 1, extra),
+            ],
+        );
+        let fault = fault(&rig);
+        assert_eq!(fault.first_group() as usize, skip, "{extra}");
+        assert_eq!(fault.groups.len(), groups, "{extra}");
+        assert_eq!(fault.cause, different(&[1]), "{extra}");
+        assert_eq!(fault.missing, [missing(1, 1)], "{extra}");
+    }
+}
+
+/// Delays as seen on real cameras under load at 200 Hz: 5.97 ms that stay above
+/// 0.5 ms for nine more frames, and a backlog that is transferred with 3.05 ms
+/// between the frames.
+fn draining_backlogs() -> [Vec<Deviation>; 2] {
+    [
+        (0..10).map(|n| 5_970_000 - n * 600_000).collect(),
+        (0..4).map(|n| 5_970_000 - n * 1_950_000).collect(),
+    ]
+}
+
+#[test]
+fn a_backlog_that_drains_is_tolerated() {
+    let first = START + 6;
+    for (backlog, late) in draining_backlogs().into_iter().zip([6, 2]) {
+        let rig = Rig::at(
+            200.0,
+            vec![
+                Camera::steady(START + 30),
+                Camera::steady(START + 30),
+                Camera::steady(START + 30).delayed(first, backlog),
+            ],
+        );
+        let (monitor, seen, fault) = run(&rig);
+        assert_eq!(fault, None);
+        // Nothing is confirmed while the camera is late, and everything after.
+        for status in &seen[first..first + late] {
+            assert_eq!(status.confirmed.end as usize, first);
+            assert_eq!(status.late[0].camera, 2);
+        }
+        let resolved = &seen[first + late];
+        assert_eq!(resolved.confirmed.end as usize, first + late + 1);
+        assert_eq!(confirmed(&monitor), START..START + 30);
+        assert_eq!(
+            judge(START..START + 30, &monitor, &rig.audit()),
+            SegmentProof::Proven
+        );
+    }
+}
+
+#[test]
+fn a_backlog_of_all_cameras_is_tolerated() {
+    let drain = [2.5, 2.1, 1.7, 1.3, 0.9, 0.5, 0.1].map(|periods| (periods * 5e6) as i64);
+    let camera = Camera::steady(START + 20).delayed(START + 3, drain);
+    let (monitor, _, fault) = run(&Rig::at(200.0, vec![camera.clone(), camera]));
+    assert_eq!(fault, None);
+    assert_eq!(confirmed(&monitor).end, START + 20);
+}
+
+#[test]
+fn a_skip_during_a_backlog_is_reported_from_the_first_doubtful_group() {
+    let first = START + 6;
+    for backlog in draining_backlogs() {
+        for skip in first..first + 3 {
+            let rig = Rig::at(
+                200.0,
+                vec![
+                    Camera::steady(START + 40),
+                    Camera::steady(START + 40)
+                        .delayed(first, backlog.clone())
+                        .skipping(&[skip]),
+                ],
+            );
+            let (monitor, _, fault) = run(&rig);
+            let fault = fault.unwrap();
+            assert_eq!(fault.cause, different(&[1]));
+            assert_eq!(fault.first_group() as usize, first);
+            assert_eq!(confirmed(&monitor), START..first);
+        }
+    }
+}
+
+#[test]
+fn a_delay_may_last_as_long_as_stated_and_no_longer() {
+    for (hz, longest) in [(200.0, 16), (100.0, 8), (62.5, 5), (50.0, 4), (10.0, 4)] {
+        // Shrinks as slowly as allowed and is still late in its last frame.
+        let start = longest + 1;
+        let first = start + 2;
+        let end = start + 40;
+        let period = FrameRate::from_hz(hz).unwrap().period_ns();
+        let rig = |frames: usize| {
+            let delay = (1..=frames as i64).rev();
+            let delay = delay.map(|n| period * 52 / 100 + n * period / 20);
+            let delayed = Camera::steady(end).delayed(first, delay);
+            Rig::at(hz, vec![Camera::steady(end), delayed])
+        };
+        let (monitor, seen, fault) = run(&rig(longest));
+        assert_eq!(fault, None, "{hz} Hz");
+        let last_late = &seen[first + longest - 1];
+        assert_eq!(last_late.confirmed.end as usize, first, "{hz} Hz");
+        assert_eq!(confirmed(&monitor), start..end, "{hz} Hz");
+
+        let (monitor, _, fault) = run(&rig(longest + 1));
+        let fault = fault.unwrap();
+        assert_eq!(fault.first_group() as usize, first, "{hz} Hz");
+        assert_eq!(fault.groups.len(), longest + 1, "{hz} Hz");
+        assert_eq!(confirmed(&monitor), start..first, "{hz} Hz");
+    }
+}
+
+#[test]
+fn a_delay_that_does_not_shrink_enough_is_a_fault() {
+    let first = START + 2;
+    for (step, tolerated) in [(250_000, true), (249_999, false)] {
+        let delay = (0..3).map(|n| 3 * MS - n * step);
+        let rig = Rig::at(
+            200.0,
+            vec![
+                Camera::steady(START + 9),
+                Camera::steady(START + 9).delayed(first, delay),
+            ],
+        );
+        assert_eq!(run(&rig).2.is_none(), tolerated, "{step}");
+    }
+}
+
+#[test]
+fn settling_and_tolerated_delays_follow_time_and_not_a_number_of_groups() {
+    let groups = |hz| {
+        let rate = FrameRate::from_hz(hz).unwrap();
+        (
+            PairingMonitor::longest_delay(rate),
+            PairingMonitor::settling_groups(rate),
+        )
+    };
+    for (hz, expected) in [
+        (700.0, (16, 17)),
+        (200.1, (16, 17)),
+        (200.0, (16, 17)),
+        (187.6, (16, 17)),
+        (187.5, (15, 16)),
+        (100.1, (9, 10)),
+        (100.0, (8, 9)),
+        (75.0, (6, 7)),
+        (60.0, (5, 6)),
+        (50.1, (5, 6)),
+        (50.0, (4, 5)),
+        (10.0, (4, 5)),
+        (1.0, (4, 5)),
+    ] {
+        assert_eq!(groups(hz), expected, "{hz} Hz");
+        let monitor = Rig::at(hz, vec![Camera::steady(1)]).monitor();
+        assert_eq!(monitor.confirmed(), expected.1..expected.1, "{hz} Hz");
+    }
+}
+
+#[test]
+fn settling_groups_are_never_confirmed_and_still_audited() {
+    let rig = Rig::at(200.0, vec![Camera::steady(START + 3); 2]);
+    let (monitor, seen, _) = run(&rig);
+    for status in &seen[..START] {
+        assert!(status.confirmed.is_empty(), "{status:?}");
+    }
+    assert_eq!(seen[START].confirmed, START as u64..START as u64 + 1);
+    let audit = rig.audit();
+    assert_eq!(
+        audit,
+        AuditDecision::Agreed {
+            pulses: START as u64 + 3,
+            cameras: 2
+        }
+    );
+    assert_eq!(
+        judge(START..START + 3, &monitor, &audit),
+        SegmentProof::Proven
+    );
+    assert_eq!(
+        judge_segment(START as u64 - 1..START as u64 + 3, &monitor, Some(&audit)),
+        Err(InvalidSegment::Settling)
+    );
+}
+
+#[test]
+fn a_skip_that_only_the_audit_can_see_while_settling_refutes_the_run() {
+    // Both cameras miss the same pulse before the time is known. The groups are
+    // paired correctly, but the count proves that something was lost.
+    let camera = Camera::steady(START + 20).skipping(&[0]);
+    let rig = Rig::at(200.0, vec![camera.clone(), camera]);
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault, None);
+    let segment = START..START + 9;
+    assert_eq!(
+        judge_before_the_stop(segment.clone(), &monitor),
+        SegmentProof::Proven
+    );
+    let audit = rig.audit();
+    assert!(audit.is_integrity_fault(monitor.fault()));
+    assert_eq!(judge(segment, &monitor, &audit), SegmentProof::Refuted);
+}
+
+#[test]
+fn a_camera_that_misses_an_early_pulse_is_found_despite_delays_of_the_others() {
+    // The first frames of camera 0 are 2.5 and 3 ms late, so the first frames of
+    // camera 1 look only half a period late although they show another pulse.
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(START + 9).delayed(0, [2_500_000, 3 * MS]),
+            Camera::steady(START + 9).skipping(&[0]),
+        ],
+    );
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault.unwrap().cause, different(&[1]));
+    assert!(confirmed(&monitor).is_empty());
+
+    let delayed = Camera::steady(START + 9).delayed(0, [9 * MS]);
+    let rig = Rig::at(
+        100.0,
+        vec![
+            delayed.clone(),
+            Camera::steady(START + 9).skipping(&[0]),
+            delayed,
+        ],
+    );
+    // The first group looked fine and is measured again later.
+    let fault = self::fault(&rig);
+    assert_eq!(fault.cause, different(&[1]));
+    assert_eq!(fault.first_group(), 0);
+}
+
+#[test]
+fn a_wrong_time_base_blames_no_camera_and_is_not_an_excuse() {
+    // Camera 0 is late for longer than any tolerated delay from the start on,
+    // which hides that camera 1 skipped the first pulse.
+    let long = START + 5;
+    let sudden = vec![4_700_000; long];
+    let gradual: Vec<_> = sudden
+        .iter()
+        .copied()
+        .chain((1..9).map(|n| 4_700_000 - n * 500_000))
+        .collect();
+    for (delay, revealed) in [(sudden, long), (gradual, long + 4)] {
+        let rig = Rig::at(
+            200.0,
+            vec![
+                Camera::steady(START + 30).delayed(0, delay),
+                Camera::steady(START + 30).skipping(&[0]),
+            ],
+        );
+        let (monitor, _, fault) = run(&rig);
+        let fault = fault.unwrap();
+        assert_eq!(fault.cause, PairingFaultCause::WrongTimeBase);
+        assert_eq!(fault.first_group() as usize, revealed);
+        assert_eq!(fault.missing, []);
+        assert!(
+            on_time(&fault)
+                .iter()
+                .all(|(_, frames)| *frames == [false, false])
+        );
+        // The timestamps had confirmed wrong groups, which are not proven any
+        // more. The audit does not accept this fault as the reason for the
+        // missing frame.
+        let segment = START..START + 2;
+        assert!(rig.is_torn(START) && confirmed(&monitor).contains(&(START + 1)));
+        assert_eq!(
+            judge_before_the_stop(segment.clone(), &monitor),
+            SegmentProof::Open
+        );
+        assert_eq!(
+            judge_without_counts(segment.clone(), &monitor),
+            SegmentProof::Open
+        );
+        assert_eq!(
+            judge(segment, &monitor, &rig.audit()),
+            SegmentProof::Refuted
+        );
+    }
+}
+
+#[test]
+fn a_complete_audit_proves_groups_before_a_wrong_time_base() {
+    // Nothing is skipped, but both cameras are late for longer than tolerated.
+    let end = START + 30;
+    let camera = Camera::steady(end).delayed(0, vec![4_700_000; START + 5]);
+    let rig = Rig::at(200.0, vec![camera.clone(), camera]);
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault.unwrap().cause, PairingFaultCause::WrongTimeBase);
+    let segment = START..START + 4;
+    assert_eq!(
+        judge_before_the_stop(segment.clone(), &monitor),
+        SegmentProof::Open
+    );
+    assert_eq!(
+        judge(segment.clone(), &monitor, &rig.audit()),
+        SegmentProof::Proven
+    );
+    // An audit that agrees about fewer groups than were received is not of this
+    // run.
+    let other = Rig::at(200.0, vec![Camera::steady(START + 5); 2]).audit();
+    assert_eq!(judge(segment, &monitor, &other), SegmentProof::Open);
+}
+
+#[test]
+fn a_skip_that_shows_up_too_late_is_not_an_excuse() {
+    // Camera 0 is almost half a period late for longer than any tolerated delay
+    // from the start on. That hides that camera 1 skipped the first pulse, until
+    // the delay ends in two steps.
+    let end = START + 5;
+    let delay = vec![2_450_000; end].into_iter().chain([1_200_000]);
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(START + 30).delayed(0, delay),
+            Camera::steady(START + 30)
+                .delayed(0, vec![-100_000; START + 30])
+                .skipping(&[0]),
+        ],
+    );
+    let (monitor, _, fault) = run(&rig);
+    let fault = fault.unwrap();
+    assert_eq!(fault.cause, different(&[1]));
+    assert_eq!(fault.first_group() as usize, end);
+    // One frame is missing, but not from the group that the fault points to.
+    assert_eq!(fault.missing, []);
+    // That takes the proof away from the groups confirmed before.
+    assert!(rig.is_torn(START));
+    assert_eq!(
+        judge_before_the_stop(START..START + 1, &monitor),
+        SegmentProof::Open
+    );
+    assert_eq!(
+        judge(START..START + 1, &monitor, &rig.audit()),
+        SegmentProof::Refuted
+    );
+}
+
+#[test]
+fn a_lag_that_jumps_without_a_pause_of_the_camera_is_not_an_excuse() {
+    // Camera 0 is 1 ms late for longer than any tolerated delay from the start
+    // on. Camera 1 skips a pulse, which its early frames hide until one of them
+    // comes 2.45 ms later than the one before. Its lag is then most of a period,
+    // but the pulse was skipped long before.
+    let skip = 5;
+    let revealed = START + 2;
+    let end = START + 30;
+    let hidden = vec![-2_450_000; revealed - skip];
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(end).delayed(0, vec![MS; revealed + 5]),
+            Camera::steady(end)
+                .delayed(0, vec![1_200_000; skip])
+                .delayed(skip + 1, hidden)
+                .skipping(&[skip]),
+        ],
+    );
+    let (monitor, _, fault) = run(&rig);
+    let fault = fault.unwrap();
+    assert_eq!(fault.cause, different(&[1]));
+    assert_eq!(fault.first_group() as usize, revealed);
+    assert!(fault.groups[0].frames[1].lag_ns > Some(3_750_000));
+    assert_eq!(fault.missing, []);
+    assert!(rig.is_torn(START));
+    assert_eq!(
+        judge(START..START + 1, &monitor, &rig.audit()),
+        SegmentProof::Refuted
+    );
+}
+
+#[test]
+fn a_skip_followed_by_a_constant_delay_is_counted_once() {
+    let skip = START + 5;
+    let mut skipping = Camera::steady(START + 30).skipping(&[skip]);
+    for (extra, count) in [
+        (1_200_000, missing(1, 1)),
+        (2 * MS, missing(1, 1)),
+        (3 * MS, between(1, 1, 2)),
+    ] {
+        skipping.deviations[skip..].fill(extra);
+        let rig = Rig::at(200.0, vec![Camera::steady(START + 30), skipping.clone()]);
+        let fault = fault(&rig);
+        assert_eq!(fault.cause, different(&[1]));
+        assert_eq!(fault.missing, [count], "{extra} ns");
+    }
+}
+
+#[test]
+fn unequal_cameras_are_held_to_the_same_rule() {
+    let steady = || Camera::steady(START + 8);
+    let short = Camera {
+        exposure_us: 1000.0,
+        readout_us: 1577.0,
+        ..steady()
+    };
+    // The frames of the second camera end 6.1 ms earlier, which is more than one
+    // period.
+    let (monitor, seen, fault) = run(&Rig::at(200.0, vec![steady(), short.clone()]));
+    assert_eq!((confirmed(&monitor).end, fault), (START + 8, None));
+    assert!(seen.iter().all(|status| status.late.is_empty()));
+
+    let skip = START + 3;
+    for (skipping, cameras) in [
+        (0, vec![steady().skipping(&[skip]), short.clone()]),
+        (1, vec![steady(), short.skipping(&[skip])]),
+    ] {
+        let fault = self::fault(&Rig::at(200.0, cameras));
+        assert_eq!(fault.cause, different(&[skipping]));
+        assert_eq!(fault.first_group() as usize, skip);
+    }
+}
+
+#[test]
+fn a_pulse_that_all_cameras_skip_is_an_unexplained_interval() {
+    let skip = START + 5;
+    let camera = Camera::steady(START + 10).skipping(&[skip]);
+    let rig = Rig::at(200.0, vec![camera.clone(), camera]);
+    let (monitor, _, fault) = run(&rig);
+    let fault = fault.unwrap();
+    assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+    assert_eq!(
+        on_time(&fault),
+        [(skip, vec![false, false]), (skip + 1, vec![false, false])]
+    );
+    assert_eq!(fault.missing, [missing(0, 1), missing(1, 1)]);
+    assert_eq!(
+        judge(START..skip, &monitor, &rig.audit()),
+        SegmentProof::Proven
+    );
+}
+
+#[test]
+fn skips_of_two_cameras_right_after_each_other_do_not_cancel() {
+    // After the second skip both cameras show the same pulse again. Only one
+    // group is torn, which a comparison between the cameras would take for
+    // jitter.
+    let skip = START + 5;
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(START + 12).skipping(&[skip]),
+            Camera::steady(START + 12).skipping(&[skip + 1]),
+        ],
+    );
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(confirmed(&monitor).end, skip);
+    assert_eq!(on_time(&fault.unwrap())[0], (skip, vec![false, true]));
+}
+
+#[test]
+fn a_transfer_clock_that_starts_again_ends_the_run() {
+    let at = START + 3;
+    let (mut monitor, [left, mut right]) = settled(at);
+    right.timestamp_ns = Some(12_345);
+    let fault = monitor.observe(&[Some(left), Some(right)]).unwrap_err();
+    assert_eq!(
+        fault.cause,
+        PairingFaultCause::ClockWentBack { cameras: vec![1] }
+    );
+    assert_eq!(on_time(&fault), [(at, vec![true, false])]);
+    // Later groups do not repair the run.
+    assert_eq!(monitor.observe(&[Some(left), Some(left)]), Err(fault));
+    assert_eq!(confirmed(&monitor).end, at);
+}
+
+#[test]
+fn a_missing_timestamp_is_never_accepted() {
+    for (at, timestamp_ns) in [
+        (0, None),
+        (0, Some(0)),
+        (START + 4, None),
+        (START + 4, Some(0)),
+    ] {
+        let (mut monitor, [left, mut right]) = settled(at);
+        right.timestamp_ns = timestamp_ns;
+        let fault = monitor.observe(&[Some(left), Some(right)]).unwrap_err();
+        assert_eq!(
+            fault.reason(&["left", "right"]),
+            "imaWorx cannot verify Frame Trigger correspondence: missing FG timestamp for right"
+        );
+        assert_eq!(on_time(&fault), [(at, vec![at > 0, false])]);
+    }
+}
+
+#[test]
+fn nothing_is_called_on_time_before_the_time_is_known() {
+    // Camera 0 skips the first pulse. Camera 1 is almost as late in its first
+    // frame, and its second one says nothing.
+    let timing = CameraTiming::new(3000.0, 4680.0).unwrap();
+    let mut monitor = PairingMonitor::new(FrameRate::from_hz(100.0).unwrap(), &[timing; 2]);
+    let frame = |number, ms: u64| {
+        Some(Delivery {
+            number,
+            timestamp_ns: Some(1_000_000_000 + ms * 1_000_000),
+        })
+    };
+    monitor.observe(&[frame(1, 10), frame(1, 9)]).unwrap();
+    let fault = monitor.observe(&[frame(2, 20), None]).unwrap_err();
+    for (_, frames) in on_time(&fault) {
+        assert_eq!(frames, [false, false]);
+    }
+}
+
+#[test]
+fn lost_and_repeated_deliveries_have_their_own_code() {
+    let at = START + 2;
+    let (mut lost, [left, right]) = settled(at);
+    let jumped = Delivery {
+        number: left.number + 2,
+        ..left
+    };
+    let fault = lost.observe(&[Some(jumped), Some(right)]).unwrap_err();
+    assert_eq!(fault.kind(), "delivery-id-discontinuity");
+    assert_eq!(fault.missing, [missing(0, 2)]);
+    let frame = fault.groups[0].frames[0];
+    assert_eq!(frame.previous_number, Some(at as u64));
+    assert_eq!(frame.delivery, Some(jumped));
+
+    let (mut repeated, [left, _]) = settled(at);
+    let (_, [_, before]) = settled(at - 1);
+    let fault = repeated.observe(&[Some(left), Some(before)]).unwrap_err();
+    assert_eq!(
+        fault.cause,
+        PairingFaultCause::DeliveryNumber { cameras: vec![1] }
+    );
+    assert_eq!(fault.missing, []);
+}
+
+#[test]
+fn a_camera_that_stops_delivering_is_an_acquisition_error() {
+    let at = START + 2;
+    let (mut monitor, [left, _]) = settled(at);
+    let fault = monitor.observe(&[Some(left), None]).unwrap_err();
+    assert_eq!(
+        fault.cause,
+        PairingFaultCause::MissingCamera { cameras: vec![1] }
+    );
+    assert_eq!(fault.kind(), "acquisition-error");
+    assert_eq!(
+        fault.reason(&["left", "right"]),
+        "no frame before the capture deadline from right"
+    );
+    assert_eq!(on_time(&fault), [(at, vec![true, false])]);
+}
+
+#[test]
+fn a_silent_camera_accounts_for_its_own_missing_frames_only() {
+    let silent_from = START + 33;
+    let mut monitor = Rig::at(200.0, vec![Camera::steady(1); 3]).monitor();
+    let mut groups = Rig::at(200.0, vec![Camera::steady(silent_from + 10); 3]).groups();
+    groups[silent_from][1] = None;
+    for group in &groups {
+        let _ = monitor.observe(group);
+    }
+    assert_eq!(confirmed(&monitor), START..silent_from);
+    let audit = |received: [usize; 3]| AuditDecision::Mismatch {
+        pulses: silent_from as u64 + 10,
+        cameras: (0..3)
+            .filter(|&camera| received[camera] != silent_from + 10)
+            .map(|camera| FrameMismatch {
+                camera,
+                received: received[camera] as u64,
+            })
+            .collect(),
+    };
+    let all = silent_from + 10;
+    let segment = START..START + 13;
+    for (received, proof) in [
+        ([all, silent_from, all], SegmentProof::Proven),
+        ([all, silent_from + 4, all], SegmentProof::Proven),
+        ([all - 1, silent_from, all], SegmentProof::Refuted),
+        ([all, all, all - 1], SegmentProof::Refuted),
+        ([all, all + 1, all], SegmentProof::Refuted),
+    ] {
+        let audit = audit(received);
+        assert_eq!(
+            judge(segment.clone(), &monitor, &audit),
+            proof,
+            "{received:?}"
+        );
+        // The silent group itself is never proven.
+        assert_eq!(
+            judge(START..silent_from + 1, &monitor, &audit),
+            SegmentProof::Refuted
+        );
+    }
+}
+
+#[test]
+fn an_incomplete_group_after_a_late_frame_leaves_the_interval_unexplained() {
+    let late = START + 3;
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(START + 6),
+            Camera::steady(START + 6),
+            Camera::steady(START + 6).skipping(&[late]),
+        ],
+    );
+    let groups = rig.groups();
+    // The late camera is missing in the next group, or another one in the same.
+    for (last, absent) in [(late + 1, 2), (late, 1)] {
+        let mut monitor = rig.monitor();
+        for group in &groups[..last] {
+            monitor.observe(group).unwrap();
+        }
+        let mut group = groups[last].clone();
+        group[absent] = None;
+        let fault = monitor.observe(&group).unwrap_err();
+        assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+        assert_eq!(fault.first_group() as usize, late);
+        assert_eq!(on_time(&fault)[0], (late, vec![true, absent != 1, false]));
+    }
+}
+
+#[test]
+fn a_late_last_frame_needs_the_audit() {
+    let last = START + 5;
+    let late_end = Camera::steady(last + 1).deviating(last, 4 * MS);
+    let rig = Rig::at(200.0, vec![Camera::steady(last + 1), late_end]);
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault, None);
+    assert_eq!(
+        judge_before_the_stop(START..last, &monitor),
+        SegmentProof::Proven
+    );
+    assert_eq!(
+        judge_before_the_stop(START..last + 1, &monitor),
+        SegmentProof::Open
+    );
+    assert_eq!(
+        judge(START..last + 1, &monitor, &rig.audit()),
+        SegmentProof::Proven
+    );
+
+    // The same timestamps, but the frame is late because it shows a later pulse.
+    let skipping = Camera::steady(last + 2).skipping(&[last]);
+    let rig = Rig::at(200.0, vec![Camera::steady(last + 2), skipping]);
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault, None);
+    assert_eq!(
+        judge(START..last + 1, &monitor, &rig.audit()),
+        SegmentProof::Refuted
+    );
+}
+
+#[test]
+fn an_audit_of_other_groups_proves_nothing() {
+    let last = START + 5;
+    let late_end = Camera::steady(last + 1).deviating(last, 4 * MS);
+    let (monitor, _, _) = run(&Rig::at(200.0, vec![Camera::steady(last + 1), late_end]));
+    for other in [
+        Rig::at(200.0, vec![Camera::steady(last); 2]),
+        Rig::at(200.0, vec![Camera::steady(last + 1); 3]),
+    ] {
+        let audit = other.audit();
+        assert_eq!(judge(START..last + 1, &monitor, &audit), SegmentProof::Open);
+    }
+}
+
+#[test]
+fn only_a_fault_that_accounts_for_the_missing_frames_excuses_a_mismatch() {
+    let steady = || Camera::steady(START + 60);
+    let skip = START + 40;
+    let before = START..START + 20;
+    let judged = |cameras: Vec<Camera>| {
+        let rig = Rig::at(200.0, cameras);
+        let (monitor, _, fault) = run(&rig);
+        assert_eq!(fault.unwrap().missing, [missing(1, 1)]);
+        judge(before.clone(), &monitor, &rig.audit())
+    };
+    let skipping = steady().skipping(&[skip]);
+    assert_eq!(
+        judged(vec![steady(), skipping.clone()]),
+        SegmentProof::Proven
+    );
+    // A second pulse is missing that nothing explains.
+    assert_eq!(
+        judged(vec![steady(), steady().skipping(&[skip, skip + 9])]),
+        SegmentProof::Refuted
+    );
+    // A frame of another camera is missing as well.
+    assert_eq!(
+        judged(vec![steady().skipping(&[skip + 9]), skipping]),
+        SegmentProof::Refuted
+    );
+}
+
+/// The groups before a single skip stay proven, with and without the audit.
+fn assert_earlier_groups_stay_proven(rig: &Rig, case: &str) -> PairingFault {
+    let (monitor, _, fault) = run(rig);
+    let segment = START..START + 13;
+    assert!(!segment.clone().any(|group| rig.is_torn(group)));
+    assert_eq!(
+        judge_before_the_stop(segment.clone(), &monitor),
+        SegmentProof::Proven,
+        "{case}"
+    );
+    assert_eq!(
+        judge(segment, &monitor, &rig.audit()),
+        SegmentProof::Proven,
+        "{case}"
+    );
+    fault.unwrap()
+}
+
+#[test]
+fn a_pulse_that_all_cameras_skip_refutes_nothing_before_it() {
+    // The lag of camera 1 still shrinks when camera 0 proves the skip.
+    let skip = START + 23;
+    let camera = Camera::steady(START + 63).skipping(&[skip]);
+    for (hz, later) in [(200.0, 250_000), (200.0, 2 * MS), (700.0, 80_000)] {
+        let second = camera.clone().deviating(skip + 1, later);
+        let rig = Rig::at(hz, vec![camera.clone(), second]);
+        let fault = assert_earlier_groups_stay_proven(&rig, &format!("{hz} Hz, {later} ns"));
+        assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+        assert_eq!(fault.missing, [missing(0, 1), between(1, 0, 1)]);
+    }
+}
+
+/// Camera 1 skips the pulse `into` frames into the largest measured backlog.
+fn skip_during_the_measured_backlog(into: usize) -> Rig {
+    let first = START + 23;
+    let camera = Camera::steady(START + 63)
+        .delayed(first, (0..9).map(|n| 5_970_000 - n * 600_000))
+        .skipping(&[first + into]);
+    Rig::at(200.0, vec![Camera::steady(START + 63), camera])
+}
+
+/// Camera 1 skips pulse 40, and its frame of pulse `at` deviates.
+fn jitter_next_to_a_skip(hz: f64, at: usize, ns: i64) -> Rig {
+    let camera = Camera::steady(START + 63).skipping(&[40]);
+    let camera = camera.deviating(at, ns);
+    Rig::at(hz, vec![Camera::steady(START + 63), camera])
+}
+
+#[test]
+fn a_skip_during_a_backlog_refutes_nothing_before_it() {
+    let mut counts = Vec::new();
+    for into in 0..7 {
+        let rig = skip_during_the_measured_backlog(into);
+        let fault = assert_earlier_groups_stay_proven(&rig, &format!("{into} frames into it"));
+        assert_eq!(fault.cause, different(&[1]));
+        counts.push(fault.missing);
+    }
+    // A delay of one more period cannot be told from a second skip.
+    assert!(counts.contains(&vec![between(1, 1, 2)]));
+    assert!(counts.contains(&vec![missing(1, 1)]));
+}
+
+#[test]
+fn jitter_next_to_a_skip_refutes_nothing_before_it() {
+    for (hz, at, ns) in [
+        (200.0, 39, 1_300_000),
+        (700.0, 39, 370_000),
+        (200.0, 41, -700_000),
+        (700.0, 41, -200_000),
+    ] {
+        let case = format!("{hz} Hz, pulse {at} by {ns} ns");
+        let fault = assert_earlier_groups_stay_proven(&jitter_next_to_a_skip(hz, at, ns), &case);
+        assert_eq!(fault.missing, [missing(1, 1)], "{case}");
+    }
+}
+
+/// What the strict limits cost. The pause and the lag of these skips are short
+/// enough to be those of a delay that follows a skip hidden long before.
+#[test]
+fn a_skip_that_looks_like_a_hidden_one_costs_the_groups_before_it() {
+    for rig in [
+        skip_during_the_measured_backlog(7),
+        skip_during_the_measured_backlog(8),
+        jitter_next_to_a_skip(200.0, 41, -1_300_000),
+        jitter_next_to_a_skip(700.0, 41, -370_000),
+    ] {
+        let (monitor, _, fault) = run(&rig);
+        assert!(!fault.unwrap().keeps_confirmed);
+        let segment = START..START + 13;
+        assert_eq!(
+            judge_before_the_stop(segment.clone(), &monitor),
+            SegmentProof::Open
+        );
+        assert_eq!(
+            judge(segment, &monitor, &rig.audit()),
+            SegmentProof::Refuted
+        );
+    }
+}
+
+#[test]
+fn a_shortfall_outside_the_stated_range_contradicts_the_monitor() {
+    let first = START + 23;
+    let camera = Camera::steady(START + 63).delayed(first, [5_970_000, 5_370_000, 4_770_000]);
+    let rig = Rig::at(
+        200.0,
+        vec![Camera::steady(START + 63), camera.skipping(&[first + 1])],
+    );
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault.unwrap().missing, [between(1, 1, 2)]);
+    let pulses = START as u64 + 63;
+    let mismatch = |camera, received| FrameMismatch { camera, received };
+    for (cameras, proof) in [
+        (vec![mismatch(1, pulses - 1)], SegmentProof::Proven),
+        (vec![mismatch(1, pulses - 2)], SegmentProof::Proven),
+        (vec![mismatch(1, pulses - 3)], SegmentProof::Refuted),
+        (vec![mismatch(1, pulses + 1)], SegmentProof::Refuted),
+        // Camera 1 delivered every frame, so it was not the one that skipped.
+        (vec![mismatch(0, pulses - 1)], SegmentProof::Refuted),
+        (
+            vec![mismatch(0, pulses - 1), mismatch(1, pulses - 1)],
+            SegmentProof::Refuted,
+        ),
+    ] {
+        let audit = AuditDecision::Mismatch { pulses, cameras };
+        assert_eq!(judge(START..first, &monitor, &audit), proof, "{audit:?}");
+    }
+}
+
+#[test]
+fn groups_resolved_by_the_group_of_a_skip_are_confirmed() {
+    // Camera 0 is on time again in the group that reveals the skip of camera 1.
+    let skip = START + 23;
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(START + 63).delayed(skip - 3, [4_500_000, 4 * MS, 3_500_000, 3 * MS]),
+            Camera::steady(START + 63).skipping(&[skip]),
+        ],
+    );
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault.unwrap().first_group() as usize, skip);
+    assert_eq!(confirmed(&monitor), START..skip);
+    assert_eq!(
+        judge(START..skip, &monitor, &rig.audit()),
+        SegmentProof::Proven
+    );
+}
+
+#[test]
+fn a_missing_timestamp_excuses_no_mismatch() {
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(START + 60),
+            Camera::steady(START + 60).skipping(&[START + 59]),
+        ],
+    );
+    let mut monitor = rig.monitor();
+    let mut groups = rig.groups();
+    groups[START + 40][0].as_mut().unwrap().timestamp_ns = None;
+    for group in &groups {
+        let _ = monitor.observe(group);
+    }
+    let segment = START..START + 20;
+    assert_eq!(
+        judge_before_the_stop(segment.clone(), &monitor),
+        SegmentProof::Proven
+    );
+    assert_eq!(
+        judge(segment, &monitor, &rig.audit()),
+        SegmentProof::Refuted
+    );
+}
+
+#[test]
+fn a_range_that_is_no_segment_is_an_error() {
+    let (monitor, _) = settled(START + 5);
+    let start = START as u64;
+    let judged = |groups: Range<u64>| judge_segment(groups, &monitor, None);
+    assert_eq!(judged(start..start + 5), Ok(SegmentProof::Proven));
+    assert_eq!(judged(start..start + 6), Err(InvalidSegment::NotReceived));
+    assert_eq!(judged(start + 2..start + 2), Err(InvalidSegment::Empty));
+    assert_eq!(judged(0..start + 5), Err(InvalidSegment::Settling));
+}
+
+#[test]
+fn a_skip_at_the_edge_of_the_bound_is_found() {
+    // Every frame is as late as allowed, so the expected time is as well. The
+    // frames after the skip are as early as allowed.
+    let skip = START + 4;
+    let spread = PairingMonitor::jitter_bound_ns(FrameRate::from_hz(200.0).unwrap());
+    let late = Camera::steady(START + 30).delayed(0, vec![spread; START + 30]);
+    let skipping = Camera::steady(START + 30)
+        .delayed(0, vec![spread; skip])
+        .skipping(&[skip]);
+    let fault = fault(&Rig::at(200.0, vec![late, skipping]));
+    assert_eq!(fault.cause, different(&[1]));
+    assert_eq!(fault.first_group() as usize, skip);
+}
+
+#[test]
+fn a_skip_of_every_camera_between_two_delays_is_found() {
+    // No camera corrects the expected time for as long as possible: camera 1
+    // skips the pulse between two delays, and camera 0 skips one while camera 1
+    // is late. Later frames are as early as allowed.
+    for hz in [200.0, 150.0, 100.0, 50.0] {
+        let rate = FrameRate::from_hz(hz).unwrap();
+        let delay = PairingMonitor::longest_delay(rate) as usize;
+        let period = rate.period_ns();
+        let early = 4 - PairingMonitor::jitter_bound_ns(rate);
+        let step = period / 20 + 2 * (period / 5000 + 1) + 3;
+        let end = 3 * delay + 10;
+        let shrinking = |last| (0..delay as i64).rev().map(move |n| last + n * step);
+        let mut rig = Rig::at(
+            hz,
+            vec![
+                Camera::steady(end)
+                    .delayed(2, shrinking(period / 2))
+                    .skipping(&[delay + 2])
+                    .delayed(delay + 3, vec![early; end]),
+                Camera::steady(end)
+                    .delayed(0, shrinking(period / 6))
+                    .skipping(&[delay])
+                    .delayed(delay + 1, shrinking(period / 2 - period / 12))
+                    .delayed(2 * delay + 1, vec![early; end]),
+            ],
+        );
+        rig.slow_ppm = -199.0;
+        let (monitor, _, fault) = run(&rig);
+        assert!(fault.is_some(), "{hz} Hz");
+        assert!(
+            !confirmed(&monitor).any(|group| rig.is_torn(group)),
+            "{hz} Hz"
+        );
+    }
+}
+
+#[test]
+fn a_rate_whose_period_is_not_a_whole_number_is_followed_at_the_tolerance() {
+    // Rounding the period and the tolerance adds up over many groups.
+    let rate = FrameRate::from_hz(700.0).unwrap();
+    let groups = 120_000;
+    let late = PairingMonitor::jitter_bound_ns(rate) - 4;
+    let camera = Camera::steady(groups).delayed(20, vec![late; groups]);
+    let mut rig = Rig::at(700.0, vec![camera.clone(), camera]);
+    rig.slow_ppm = 200.0;
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault, None);
+    assert_eq!(confirmed(&monitor).end, groups);
+}
+
+#[test]
+fn a_fast_generator_and_a_long_delay_do_not_look_like_a_wrong_time_base() {
+    // All cameras use the bound in full. The expected time moves forward during
+    // the delay while the pulses come earlier and earlier. The first frame
+    // without any deviation arrives when that time is just still remembered.
+    for hz in [200.0, 100.0, 50.0] {
+        let rate = FrameRate::from_hz(hz).unwrap();
+        let delay = PairingMonitor::longest_delay(rate) as usize;
+        let settling = PairingMonitor::settling_groups(rate) as usize;
+        let spread = PairingMonitor::jitter_bound_ns(rate) - 2;
+        let first = settling + 2;
+        let early = first + delay - 1 + settling;
+        let step = rate.period_ns() / 16;
+        let camera = Camera::steady(early + 3)
+            .delayed(0, vec![spread; early])
+            .delayed(first, (1..=delay as i64).rev().map(|n| spread + n * step));
+        let mut rig = Rig::at(hz, vec![camera.clone(), camera]);
+        rig.slow_ppm = -200.0;
+        let (monitor, _, fault) = run(&rig);
+        assert_eq!(fault, None, "{hz} Hz");
+        assert_eq!(confirmed(&monitor), settling..early + 3, "{hz} Hz");
+    }
+}
+
+#[test]
+fn frames_before_a_clock_failure_keep_what_was_known_about_them() {
+    let late = START + 3;
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(START + 6),
+            Camera::steady(START + 6).deviating(late, 3 * MS),
+        ],
+    );
+    let mut monitor = rig.monitor();
+    let mut groups = rig.groups();
+    for frame in groups[late + 1].iter_mut().flatten() {
+        frame.timestamp_ns = None;
+    }
+    for group in &groups[..=late] {
+        monitor.observe(group).unwrap();
+    }
+    let fault = monitor.observe(&groups[late + 1]).unwrap_err();
+    assert_eq!(
+        on_time(&fault),
+        [(late, vec![true, false]), (late + 1, vec![false, false])]
+    );
+}

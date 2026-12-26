@@ -1,0 +1,210 @@
+use std::{fmt, time::Duration};
+
+const LONGEST_US: f64 = 3_600_000_000.0;
+
+/// A setting read back from the hardware that cannot describe a capture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InvalidTiming {
+    pub setting: &'static str,
+    pub value: f64,
+}
+
+impl fmt::Display for InvalidTiming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} cannot be {}", self.setting, self.value)
+    }
+}
+
+impl std::error::Error for InvalidTiming {}
+
+fn microseconds(setting: &'static str, value: f64) -> Result<f64, InvalidTiming> {
+    if value > 0.0 && value <= LONGEST_US {
+        Ok(value)
+    } else {
+        Err(InvalidTiming { setting, value })
+    }
+}
+
+/// The rate of the pulse generator as read back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameRate {
+    hz: f64,
+    period_ns: i64,
+}
+
+impl FrameRate {
+    pub fn from_hz(hz: f64) -> Result<Self, InvalidTiming> {
+        let period_us = 1_000_000.0 / hz;
+        // Timestamps have a resolution of 1 ns. A period below 1 us could not be
+        // judged with it.
+        if (1.0..=LONGEST_US).contains(&period_us) {
+            Ok(Self {
+                hz,
+                period_ns: (period_us * 1000.0).round() as i64,
+            })
+        } else {
+            Err(InvalidTiming {
+                setting: "frame rate in Hz",
+                value: hz,
+            })
+        }
+    }
+
+    pub const fn hz(self) -> f64 {
+        self.hz
+    }
+
+    /// Time between two pulses, rounded to the resolution of the timestamps.
+    pub const fn period_ns(self) -> i64 {
+        self.period_ns
+    }
+}
+
+/// Exposure and sensor readout time of one camera as read back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraTiming {
+    exposure_us: f64,
+    readout_us: f64,
+}
+
+impl CameraTiming {
+    pub fn new(exposure_us: f64, readout_us: f64) -> Result<Self, InvalidTiming> {
+        Ok(Self {
+            exposure_us: microseconds("exposure time in us", exposure_us)?,
+            readout_us: microseconds("sensor readout time in us", readout_us)?,
+        })
+    }
+
+    /// Time from the pulse to the end of the frame, without the constant part
+    /// that all cameras share.
+    fn frame_end_ns(self) -> i64 {
+        ((self.exposure_us + self.readout_us) * 1000.0).round() as i64
+    }
+}
+
+/// Where the transfer timestamps of one pulse are expected per camera.
+///
+/// The frame grabber stamps the end of a transfer. Cameras that receive the
+/// same pulse therefore differ by the difference of exposure plus readout time.
+/// Subtracting it makes equal and unequal cameras comparable by one rule, while
+/// capturing as well as during playback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferOffsets {
+    /// Relative to the camera whose frames end first.
+    behind_first_ns: Vec<i64>,
+}
+
+impl TransferOffsets {
+    pub fn new(cameras: &[CameraTiming]) -> Self {
+        Self::from_frame_ends_ns(cameras.iter().map(|c| c.frame_end_ns()).collect())
+    }
+
+    /// Builds the offsets from the time between pulse and end of the frame per
+    /// camera, for example from a session log. A constant that all cameras share
+    /// makes no difference.
+    pub fn from_frame_ends_ns(ends: Vec<i64>) -> Self {
+        let first = ends.iter().min().copied().unwrap_or_default();
+        Self {
+            behind_first_ns: ends.into_iter().map(|end| end - first).collect(),
+        }
+    }
+
+    pub fn camera_count(&self) -> usize {
+        self.behind_first_ns.len()
+    }
+
+    /// How much later the transfer of `camera` ends than that of `reference`.
+    pub fn expected_ns(&self, camera: usize, reference: usize) -> i64 {
+        self.behind_first_ns[camera] - self.behind_first_ns[reference]
+    }
+
+    /// A timestamp as the camera whose frames end first would have produced it.
+    /// Values of different cameras can be compared directly.
+    pub fn aligned_ns(&self, camera: usize, timestamp_ns: u64) -> i128 {
+        i128::from(timestamp_ns) - i128::from(self.behind_first_ns[camera])
+    }
+
+    /// Measured minus expected offset between the frames of two cameras, each
+    /// given as camera and timestamp.
+    pub fn residual_ns(&self, frame: (usize, u64), reference: (usize, u64)) -> i128 {
+        self.aligned_ns(frame.0, frame.1) - self.aligned_ns(reference.0, reference.1)
+    }
+}
+
+/// How long to wait for the next group: three periods for readout and
+/// transfer, the longest exposure and 25 ms for scheduling.
+///
+/// It follows from the applied settings only. A rate measured while frames are
+/// late must not extend it.
+pub fn capture_deadline(rate: FrameRate, cameras: &[CameraTiming]) -> Duration {
+    let exposure_us = cameras.iter().map(|c| c.exposure_us).fold(0.0, f64::max);
+    let milliseconds = (3000.0 / rate.hz + exposure_us / 1000.0 + 25.0).ceil();
+    Duration::from_millis(milliseconds as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn camera(exposure_us: f64, readout_us: f64) -> CameraTiming {
+        CameraTiming::new(exposure_us, readout_us).unwrap()
+    }
+
+    #[test]
+    fn offsets_reproduce_the_differences_measured_between_two_cameras() {
+        // Exposure and readout of both cameras, then the measured median in us.
+        let cases = [
+            ((4000.0, 4680.0), (4000.0, 4680.0), 0.6),
+            ((4000.0, 4680.0), (4000.0, 2611.0), -2069.3),
+            ((4000.0, 4680.0), (4000.0, 1577.0), -3105.0),
+            ((4000.0, 1577.0), (4000.0, 4680.0), 3105.1),
+            ((4000.0, 4680.0), (4000.0, 4309.0), -355.4),
+            ((4000.0, 4680.0), (1000.0, 4680.0), -3000.2),
+        ];
+        for (a, b, measured_us) in cases {
+            let offsets = TransferOffsets::new(&[camera(a.0, a.1), camera(b.0, b.1)]);
+            let expected_us = offsets.expected_ns(1, 0) as f64 / 1000.0;
+            assert!((expected_us - measured_us).abs() < 20.0, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn residual_is_what_the_settings_do_not_explain() {
+        let offsets = TransferOffsets::new(&[camera(3000.0, 4680.0), camera(1000.0, 2611.0)]);
+        let (first, second) = ((0, 14_069_250), (1, 10_000_000));
+        assert_eq!(offsets.expected_ns(0, 1), 4_069_000);
+        assert_eq!(offsets.residual_ns(first, second), 250);
+        assert_eq!(offsets.residual_ns(second, first), -250);
+    }
+
+    #[test]
+    fn offsets_can_be_built_from_plain_numbers() {
+        let ends = vec![9_680_000, 5_611_000];
+        assert_eq!(
+            TransferOffsets::from_frame_ends_ns(ends),
+            TransferOffsets::new(&[camera(5000.0, 4680.0), camera(3000.0, 2611.0)])
+        );
+    }
+
+    #[test]
+    fn deadline_follows_the_rate_and_the_longest_exposure() {
+        let deadline = |hz, exposures: &[f64]| {
+            let cameras: Vec<_> = exposures.iter().map(|&e| camera(e, 4680.0)).collect();
+            capture_deadline(FrameRate::from_hz(hz).unwrap(), &cameras).as_millis()
+        };
+        assert_eq!(deadline(60.0, &[4000.0]), 79);
+        assert_eq!(deadline(200.0, &[500.0, 3000.0, 1000.0]), 43);
+        assert_eq!(deadline(200.0, &[3000.5]), 44);
+    }
+
+    #[test]
+    fn unusable_settings_are_refused() {
+        for hz in [0.0, -200.0, f64::NAN, f64::INFINITY, 1e-9, 1e9] {
+            assert!(FrameRate::from_hz(hz).is_err(), "{hz}");
+        }
+        for us in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(CameraTiming::new(us, 4680.0).is_err(), "{us}");
+            assert!(CameraTiming::new(4000.0, us).is_err(), "{us}");
+        }
+    }
+}
