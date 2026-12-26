@@ -63,7 +63,7 @@ fn lost_images_are_in_the_counts_at_the_end() {
     assert!(
         counters
             .values()
-            .map(|camera| camera.frames_lost)
+            .map(|camera| camera.frames_lost.clone())
             .eq(on_board)
     );
 }
@@ -169,7 +169,7 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
     loop {
         match recorder.receive().unwrap() {
             FromCameras::Counters(report) => {
-                let missing = |camera| report.cameras[&camera].trigger_acks_missing;
+                let missing = |camera| report.cameras[&camera].trigger_acks_missing.clone();
                 reports.push([Camera1, Camera2].map(missing));
             }
             FromCameras::Group(group) => {
@@ -185,8 +185,8 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
         }
     }
     let counts = |numbers: [u64; 2]| Some(numbers.map(CounterReading::Value));
-    assert_eq!(reports.first().copied(), counts([0, 0]));
-    assert_eq!(reports.last().copied(), counts([0, 1]));
+    assert_eq!(reports.first().cloned(), counts([0, 0]));
+    assert_eq!(reports.last().cloned(), counts([0, 1]));
 }
 
 /// The process itself reports this, so its counts say what happened. Nobody has to
@@ -244,6 +244,26 @@ fn silence_after_the_pulses_is_no_fault() {
     let (_, end) = stop(&mut recorder, &pool);
     assert!(end.boundaries.settled());
     close(recorder);
+}
+
+#[test]
+fn a_report_says_why_it_has_no_counters() {
+    let text = "the board is busy";
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(
+            Step::ReadCounters,
+            Fault::Fail(text.to_owned()),
+        )],
+        ..Script::default()
+    });
+    let _pool = recorder.default_capture(&request(1));
+    let report = loop {
+        if let FromCameras::Counters(report) = recorder.receive().unwrap() {
+            break report;
+        }
+    };
+    let expected = CounterReading::unavailable(text, None);
+    assert_eq!(report.cameras[&Camera1].trigger_acks_missing, expected);
 }
 
 /// Without an answer of the generator nobody knows whether it is quiet.

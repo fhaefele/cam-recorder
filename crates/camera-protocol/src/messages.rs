@@ -356,7 +356,7 @@ pub struct CounterReport {
 
 /// Counters of the board for one camera, as read. They start at any value and
 /// some wrap, so only differences mean something.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraCounters {
     pub packet_buffer_overflows: CounterReading,
     pub frames_lost: CounterReading,
@@ -371,13 +371,57 @@ pub struct CameraCounters {
     pub missing_response: CounterReading,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+impl CameraCounters {
+    /// None of them can be read, all for this reason.
+    pub fn unavailable(reason: impl fmt::Display) -> Self {
+        let reading = CounterReading::unavailable(reason, None);
+        Self {
+            packet_buffer_overflows: reading.clone(),
+            frames_lost: reading.clone(),
+            frames_corrupt: reading.clone(),
+            trigger_acks_missing: reading.clone(),
+            period_limit_exceeded: reading.clone(),
+            pulses_in: reading.clone(),
+            pulses_out: reading.clone(),
+            missed_triggers: reading.clone(),
+            missing_response: reading,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CounterReading {
     Value(u64),
     /// The number means nothing any more.
     Overflowed,
-    #[default]
-    Unavailable,
+    Unavailable {
+        reason: String,
+        /// What the board shows, if that proves nothing.
+        raw: Option<u64>,
+    },
+}
+
+impl CounterReading {
+    /// All counters of all cameras have to fit into one message.
+    const LONGEST_REASON: usize = 300;
+
+    pub fn unavailable(reason: impl fmt::Display, raw: Option<u64>) -> Self {
+        Self::Unavailable {
+            reason: one_line(reason, Self::LONGEST_REASON),
+            raw,
+        }
+    }
+}
+
+/// A text without control characters, of which only the beginning is kept if it is
+/// longer than this many bytes.
+fn one_line(text: impl fmt::Display, longest: usize) -> String {
+    let text = text.to_string();
+    let mut end = text.len().min(longest);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].replace(char::is_control, " ")
 }
 
 /// The level of the front input for recording requests.
@@ -444,12 +488,7 @@ impl CameraError {
     /// Texts of vendors are cut to a length that fits every message, and their
     /// control characters are replaced.
     pub fn failed(text: impl fmt::Display) -> Self {
-        let text = text.to_string();
-        let mut end = text.len().min(Self::LONGEST_TEXT);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        Self::Failed(text[..end].replace(char::is_control, " "))
+        Self::Failed(one_line(text, Self::LONGEST_TEXT))
     }
 }
 
@@ -598,7 +637,7 @@ wire_struct!(CameraCounters {
 wire_enum!(CounterReading {
     1 => Value(count),
     2 => Overflowed,
-    3 => Unavailable,
+    3 => Unavailable { reason, raw },
 });
 wire_struct!(InputSample { at, high });
 wire_struct!(Switched { started, completed });

@@ -721,7 +721,7 @@ impl Cameras for SimulatedCameras {
                 missing_response: count(if is_generator { 0 } else { state.starts }),
             })
         });
-        counters.unwrap_or_default()
+        counters.unwrap_or_else(CameraCounters::unavailable)
     }
 
     fn front_input(&self) -> Result<bool, CameraError> {
