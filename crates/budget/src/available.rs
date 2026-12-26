@@ -236,21 +236,21 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::ReadOnlyFilesystem);
     }
 
-    /// Systems with programs from squashfs images have such file systems. On
-    /// others this checks nothing.
+    /// Some systems run programs from squashfs images, which are read-only. On
+    /// others this checks nothing. Other mounts are left alone, because one
+    /// whose server is gone would block the test.
     #[test]
-    fn read_only_mounts_of_this_machine_are_refused() {
+    fn squashfs_images_of_this_machine_are_refused() {
         let mounts = fs::read_to_string("/proc/self/mounts").unwrap();
         for mount in mounts.lines() {
-            let directory = Path::new(mount.split(' ').nth(1).unwrap());
+            let mut fields = mount.split(' ').skip(1);
+            let directory = Path::new(fields.next().unwrap());
             // Some mounts are for other users only.
-            let Ok(space) = rustix::fs::statvfs(directory) else {
+            if fields.next() != Some("squashfs") || rustix::fs::statvfs(directory).is_err() {
                 continue;
-            };
-            if space.f_flag.contains(StatVfsMountFlags::RDONLY) {
-                let error = ThisMachine.free_disk_bytes(directory).unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::ReadOnlyFilesystem);
             }
+            let error = ThisMachine.free_disk_bytes(directory).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ReadOnlyFilesystem);
         }
     }
 
