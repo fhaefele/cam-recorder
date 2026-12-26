@@ -2,7 +2,7 @@
 //!
 //! [`Recording::open`] reads everything but the images and checks it. The result
 //! keeps three statements apart: the recorder *published* the file after it had
-//! verified it ([`CompletionState`]), the capture is *complete*, and the
+//! verified it ([`Recording::is_published`]), the capture is *complete*, and the
 //! recording is *valid*, which means that nothing was lost. Contradictions are
 //! [`Findings`], and [`Playback`] says whether the images can be shown.
 //!

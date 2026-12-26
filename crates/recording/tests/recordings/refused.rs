@@ -212,6 +212,11 @@ fn a_damaged_session_file_is_not_returned() {
         let problem = "unsupported effective-session.toml schema";
         assert_eq!(with(text).unwrap_err(), problem);
     }
+    // The line itself is not repeated, it can contain anything.
+    let problem = with("schema_version = 2\nsecret = = 1").unwrap_err();
+    let start = "invalid embedded effective-session.toml: line 2: ";
+    assert!(problem.starts_with(start), "{problem}");
+    assert!(!problem.contains("secret"), "{problem}");
 }
 
 #[test]

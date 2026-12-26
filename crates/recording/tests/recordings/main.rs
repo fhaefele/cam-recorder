@@ -3,3 +3,4 @@ mod edit;
 mod images;
 mod reading;
 mod refused;
+mod report;

@@ -3,6 +3,8 @@
 mod json;
 mod text;
 
+pub use text::safe;
+
 use crate::{Counts, Object, OpenError, Recording};
 use std::path::{Path, PathBuf};
 

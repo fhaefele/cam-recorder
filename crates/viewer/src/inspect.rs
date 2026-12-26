@@ -1,13 +1,20 @@
 use crate::outcome::{Failure, Outcome, deliver_failure, deliver_report};
-use cam_recorder_recording::{Recording, report::Report};
+use cam_recorder_recording::{
+    Recording,
+    report::{Report, safe},
+};
 use clap::Args;
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 /// Show what a recording says about itself and whether it contradicts itself.
 ///
-/// Reads settings, frame counts and evidence of losses. Images and their
-/// checksums are not read. The exit code is 1 if anything is wrong with the
-/// file.
+/// Reads settings, frame counts and evidence of losses, and finds every image
+/// in the file. Samples and checksums are not read.
+///
+/// The exit code is 1 if the file cannot be read, is damaged or contradicts
+/// itself. It is 0 for a recording that lost frames, that is unfinished or that
+/// was not published. Read `published`, `recording.capture_complete` and
+/// `recording.valid` in the JSON report to know that.
 #[derive(Args)]
 pub(crate) struct Arguments {
     /// A recording file
@@ -55,7 +62,7 @@ fn effective_toml(arguments: &Arguments) -> Result<String, Failure> {
     }
     let failed = |problem: String| Failure {
         outcome: Outcome::InspectionFailed,
-        message: format!("{}: {problem}", path.display()),
+        message: safe(&format!("{}: {problem}", path.display())),
     };
     let recording = Recording::open(path).map_err(|error| failed(error.to_string()))?;
     recording.effective_toml().map_err(failed)

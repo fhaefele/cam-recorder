@@ -36,6 +36,8 @@ struct Document<'a, C> {
     kind: &'static str,
     path: String,
     size_bytes: Option<u64>,
+    /// Whether the recorder gave the file its final name.
+    published: Option<bool>,
     recording: Recording<'a>,
     configuration: Configuration<'a>,
     cameras: Vec<CameraReport<'a>>,
@@ -82,6 +84,7 @@ impl<'a, C> Document<'a, C> {
                 Ok(recording) => Some(recording.file_bytes()),
                 Err(error) => error.file_bytes,
             },
+            published: recording.map(|recording| recording.is_published()),
             recording: Recording {
                 attributes: &contents.recording,
                 trigger_frame_index: contents.configuration.attributes.get("pre_trigger_frames"),

@@ -30,6 +30,7 @@ pub struct Recording {
     contents: Contents,
     findings: Findings,
     metadata: MetadataUse,
+    is_published: bool,
     playback: Playback,
 }
 
@@ -145,7 +146,14 @@ impl Recording {
             let problem = "artifact changed during inspection; evidence may be partial";
             findings.add(Impact::Images, "", problem);
         }
-        let playback = playback(path, &contents, &findings);
+        let is_complete = contents.completion_state() == Some(CompletionState::Complete);
+        let is_unfinished = has_unfinished_name(path);
+        if is_complete && is_unfinished {
+            let problem = "The recording is complete, but it was not published: \
+                           its file still has the name of an unfinished one";
+            findings.add(Impact::Note, "", problem);
+        }
+        let playback = playback(is_unfinished, &contents, &findings);
         if let Playback::PositionsUnknown(problem) = &playback {
             let problem = format!("Frame positions are unknown: {problem}");
             findings.add(Impact::Note, "", problem);
@@ -156,8 +164,15 @@ impl Recording {
             contents,
             findings,
             metadata,
+            is_published: is_complete && !is_unfinished,
             playback,
         })
+    }
+
+    /// Whether the recorder verified the file and then gave it its final name.
+    /// This says nothing about losses.
+    pub fn is_published(&self) -> bool {
+        self.is_published
     }
 
     pub fn contents(&self) -> &Contents {
@@ -212,8 +227,17 @@ impl Recording {
         if text.is_empty() || text.contains('\0') {
             return Err("invalid embedded effective-session.toml".into());
         }
-        let table = DeTable::parse(&text)
-            .map_err(|error| format!("invalid embedded effective-session.toml: {error}"))?;
+        let table = DeTable::parse(&text).map_err(|error| {
+            // Without a copy of the line, which can be long.
+            let start = error.span().map_or(0, |span| span.start);
+            let line = 1 + text
+                .bytes()
+                .take(start)
+                .filter(|&byte| byte == b'\n')
+                .count();
+            let problem = error.message();
+            format!("invalid embedded effective-session.toml: line {line}: {problem}")
+        })?;
         let version = table.get_ref().get("schema_version");
         if version.and_then(|version| integer(version.get_ref())) != Some(2) {
             return Err("unsupported effective-session.toml schema".into());
@@ -229,12 +253,17 @@ fn integer(value: &DeValue) -> Option<i64> {
     i64::from_str_radix(integer.as_str(), integer.radix()).ok()
 }
 
-fn playback(path: &Path, contents: &Contents, findings: &Findings) -> Playback {
+/// The recorder writes under such a name and changes it at the very end.
+fn has_unfinished_name(path: &Path) -> bool {
     let is_unfinished = |path: &Path| {
-        let stem = path.file_stem().unwrap_or_default();
-        stem.to_string_lossy().contains(".incomplete")
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        stem.to_ascii_lowercase().contains(".incomplete")
     };
-    if is_unfinished(path) || path.canonicalize().is_ok_and(|path| is_unfinished(&path)) {
+    is_unfinished(path) || path.canonicalize().is_ok_and(|path| is_unfinished(&path))
+}
+
+fn playback(is_unfinished: bool, contents: &Contents, findings: &Findings) -> Playback {
+    if is_unfinished {
         return Playback::Unpublished("unfinished publication (.incomplete file)");
     }
     match contents.completion_state() {

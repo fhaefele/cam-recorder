@@ -1,9 +1,6 @@
-use crate::edit::{Copy, fixture};
+use crate::edit::{Copy, Edit, RECORDING, fixture};
 use cam_recorder_model::{Orientation, PixelFormat};
-use cam_recorder_recording::{
-    CompletionState, Contents, Playback, Recording, Samples, Timeline, report::Report,
-};
-use serde_json::Value;
+use cam_recorder_recording::{CompletionState, Contents, Playback, Recording, Samples, Timeline};
 
 /// The formula of `make_fixtures.py`.
 pub fn sample(camera: usize, frame: usize, row: usize, column: usize, bits: u32) -> u16 {
@@ -49,6 +46,7 @@ fn assert_is_valid(recording: &Recording) {
     assert_eq!(recording.findings().iter().next(), None);
     let complete = Some(CompletionState::Complete);
     assert_eq!(states(contents), (complete, Some(true), Some(true)));
+    assert!(recording.is_published());
 
     let [first, second] = &contents.cameras[..] else {
         panic!("{} cameras", contents.cameras.len());
@@ -107,75 +105,9 @@ fn an_unfinished_recording_can_be_inspected_but_not_played() {
         (incomplete, Some(false), Some(false))
     );
     assert_eq!(recording.findings().iter().next(), None);
+    assert!(!recording.is_published());
     assert!(matches!(recording.playback(), Playback::Unpublished(_)));
     assert_eq!(recording.read_image(0, 2).unwrap(), first_camera(2));
-}
-
-/// The expected reports were written by the viewer of the Python recorder.
-#[test]
-fn json_reports_agree_with_the_viewer_of_the_python_recorder() {
-    for name in ["valid", "dropped-frame", "unfinished.incomplete"] {
-        let expected = fixture(&format!("{name}.inspect.json"));
-        let expected: Value =
-            serde_json::from_str(&std::fs::read_to_string(expected).unwrap()).unwrap();
-        let path = fixture(&format!("{name}.h5"));
-        let report = Report::new(&path);
-        assert!(!report.has_errors());
-        let json = report.json(&serde_json::json!({"command": "added"}));
-        assert!(json.is_ascii());
-
-        let mut actual: Value = serde_json::from_str(&json).unwrap();
-        let actual_fields = actual.as_object_mut().unwrap();
-        assert_eq!(actual_fields.remove("command").unwrap(), "added");
-        let shown_path = actual_fields.remove("path").unwrap();
-        assert!(
-            shown_path
-                .as_str()
-                .unwrap()
-                .ends_with(&format!("{name}.h5"))
-        );
-        // The two readers do not read the same columns.
-        assert!(
-            actual_fields
-                .remove("metadata_bytes_read")
-                .unwrap()
-                .as_u64()
-                > Some(1000)
-        );
-        assert_eq!(actual, expected, "{name}");
-    }
-}
-
-#[test]
-fn the_text_report_keeps_published_complete_and_valid_apart() {
-    for (name, states) in [
-        (
-            "valid.h5",
-            "publication=complete; capture complete=yes; valid=yes",
-        ),
-        (
-            "dropped-frame.h5",
-            "publication=complete; capture complete=yes; valid=no",
-        ),
-        (
-            "unfinished.incomplete.h5",
-            "publication=incomplete; capture complete=no; valid=no",
-        ),
-    ] {
-        let text = Report::new(&fixture(name)).text();
-        assert_eq!(text.lines().nth(1).unwrap().trim(), states);
-    }
-    let text = Report::new(&fixture("dropped-frame.h5")).text();
-    for line in [
-        "  Camera_3 (hardware SYN-C): 4 stored frames; shape [H,W] [300, 4]; Mono12 (12 meaningful bits, uint16)",
-        "    Settings: ROI [16, 8, 4, 300]; exposure 1001.0 us; gain 1.5 dB; black level 0.25; gamma 1.0",
-        "    Retained observations: pre=2; post=3; expected total=5",
-        "    Observations: 5; statuses accepted=4, dropped=1",
-        "  Rejected requests attached to artifact: 2; reasons not_armed=1, writer_busy=1",
-        "  Last pre-boundary frame IDs: hardware [\"SYN-A\", \"SYN-C\"]; frames [1001, 2001]",
-    ] {
-        assert!(text.lines().any(|shown| shown == line), "{line}\n{text}");
-    }
 }
 
 #[test]
@@ -210,6 +142,43 @@ fn a_recording_can_be_shared_between_threads() {
             });
         }
     });
+}
+
+/// The last step of the recorder is the final name.
+#[test]
+fn a_complete_file_with_the_name_of_an_unfinished_one_is_not_published() {
+    let not_published = |copy: &Copy| {
+        let recording = copy.open();
+        assert_eq!(states(recording.contents()).2, Some(true));
+        assert!(!recording.is_published());
+        assert!(matches!(recording.playback(), Playback::Unpublished(_)));
+        assert_eq!(recording.findings().errors().next(), None);
+        let problem = &recording.findings().notes().next().unwrap().problem;
+        assert!(problem.contains("was not published"), "{problem}");
+    };
+    not_published(&Copy::named("valid.h5", "clip.incomplete.h5"));
+    not_published(&Copy::named("valid.h5", "clip.INCOMPLETE.2.h5"));
+    #[cfg(unix)]
+    {
+        let mut copy = Copy::named("valid.h5", "clip.incomplete.h5");
+        let link = copy.path.with_file_name("clip.h5");
+        std::os::unix::fs::symlink(&copy.path, &link).unwrap();
+        copy.path = link;
+        not_published(&copy);
+    }
+}
+
+#[test]
+fn a_recording_that_failed_its_verification_does_not_play() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        root.at(RECORDING)
+            .text("completion_state", "verification_failed");
+    });
+    let recording = copy.open();
+    let failed = Some(CompletionState::VerificationFailed);
+    assert_eq!(recording.contents().completion_state(), failed);
+    assert!(!recording.is_published());
+    assert!(matches!(recording.playback(), Playback::Unpublished(_)));
 }
 
 #[test]
