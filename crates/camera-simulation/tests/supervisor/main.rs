@@ -655,7 +655,7 @@ fn a_start_that_cannot_go_well_is_refused_before_anything_is_sent() {
     let refused = |operation| Err(RequestError::NotAnsweredYet(operation));
     assert_eq!(process.start_capture(START), refused(Operation::Start));
     assert_eq!(granted(&process), before);
-    group(&mut process).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
 
     // The process refuses this during a capture, but the answer is not there yet.
     process.request_pool().unwrap();
