@@ -23,6 +23,8 @@
 //!   issued for. Everything else is an [`InvalidMessage`] and changes nothing.
 //! - Within a program, a [`Grant`] comes only from the pool and a [`FilledSlot`]
 //!   only from a writer that has ended.
+//! - A message about any other pool is refused, also after a restart of the
+//!   recorder.
 //! - A retained slot is not granted again before its last lease ends.
 //! - A camera process accepts only grants issued after the pool was sent to it,
 //!   and each of them once. A pool with granted slots cannot be sent, so no slot
@@ -70,6 +72,7 @@ mod layout;
 mod ledger;
 mod mapping;
 mod pool;
+mod pool_id;
 mod samples;
 #[cfg(all(test, not(miri)))]
 mod test_support;
@@ -80,3 +83,4 @@ pub use handover::{ReceiveError, SendError};
 pub use layout::{ImageShape, SlotLayout, TooLarge};
 pub use ledger::Usage;
 pub use pool::{AllocateError, CameraImage, Image, ImageLease, ImagePool, PageResidence};
+pub use pool_id::PoolId;

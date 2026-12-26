@@ -26,19 +26,20 @@ use crate::{
     layout::{ImageShape, SlotLayout},
     mapping::Mapping,
     pool::ImagePool,
+    pool_id::PoolId,
 };
 
 /// Marks the message and the version of its layout.
-const MARKER: u64 = u64::from_le_bytes(*b"CRSLOTS2");
-/// Marker, generation, slots and next grant number.
-const POOL_FIELDS: usize = 4;
+const MARKER: u64 = u64::from_le_bytes(*b"CRSLOTS3");
+/// Marker, two halves of the identifier, slots and next grant number.
+const POOL_FIELDS: usize = 5;
 /// Format, width and height of every camera follow.
 const FIELDS: usize = POOL_FIELDS + 3 * CameraName::ALL.len();
 const MESSAGE_BYTES: usize = FIELDS * size_of::<u64>();
 
 /// What a camera process has to know about a pool.
 pub struct PoolDescription {
-    pub generation: u64,
+    pub id: PoolId,
     pub slots: u32,
     /// The number of the first grant that is issued after the pool was sent.
     pub next_number: u64,
@@ -71,7 +72,7 @@ impl ImagePool {
             .first_number_for_new_process()
             .map_err(|granted| SendError::SlotsGranted { granted })?;
         let message = encode(&PoolDescription {
-            generation: self.generation(),
+            id: self.id(),
             slots: self.slots(),
             next_number,
             layout: self.layout().clone(),
@@ -147,9 +148,11 @@ impl CameraPool {
 
 fn encode(pool: &PoolDescription) -> [u8; MESSAGE_BYTES] {
     let mut fields = [0; FIELDS];
+    let id = pool.id.to_bits();
     fields[..POOL_FIELDS].copy_from_slice(&[
         MARKER,
-        pool.generation,
+        id as u64,
+        (id >> 64) as u64,
         u64::from(pool.slots),
         pool.next_number,
     ]);
@@ -176,7 +179,7 @@ fn decode(message: &[u8; MESSAGE_BYTES]) -> Option<PoolDescription> {
     for (field, chunk) in fields.iter_mut().zip(chunks) {
         *field = u64::from_le_bytes(*chunk);
     }
-    let [marker, generation, slots, next_number, cameras @ ..] = fields;
+    let [marker, id_low, id_high, slots, next_number, cameras @ ..] = fields;
     if marker != MARKER {
         return None;
     }
@@ -192,7 +195,7 @@ fn decode(message: &[u8; MESSAGE_BYTES]) -> Option<PoolDescription> {
         shapes.insert(camera, ImageShape::new(region, format).ok()?);
     }
     Some(PoolDescription {
-        generation,
+        id: PoolId::from_bits(u128::from(id_high) << 64 | u128::from(id_low)),
         slots: u32::try_from(slots).ok().filter(|&slots| slots > 0)?,
         next_number,
         layout: SlotLayout::new(&shapes).ok()?,
@@ -287,8 +290,9 @@ mod tests {
         fcntl_add_seals(&memory, seals).unwrap();
 
         let (recorder, camera) = UnixStream::pair().unwrap();
+        let id = PoolId::random().unwrap();
         let description = PoolDescription {
-            generation: 5,
+            id,
             slots: 4,
             next_number: 1,
             layout,
@@ -298,7 +302,7 @@ mod tests {
 
         // Only the start of a group asks for write access.
         let grant = Grant::new(GrantId {
-            generation: 5,
+            pool: id,
             slot: 2,
             number: 1,
         });

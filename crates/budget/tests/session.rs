@@ -336,7 +336,7 @@ fn a_changed_image_size_is_checked_while_images_are_in_use() {
 fn a_pool_with_images_in_use_is_not_replaced() {
     let (current, larger) = (two_cameras(1280), two_cameras(1296));
     let pool = allocate(&current);
-    let generation = pool.generation();
+    let id = pool.id();
     let lease = retained_group(&pool);
     let layout = slot_layout(&larger).unwrap();
     let slots = budget(&larger).pool_slots().unwrap();
@@ -355,7 +355,7 @@ fn a_pool_with_images_in_use_is_not_replaced() {
     let ReplaceError::ImagesInUse(pool) = error else {
         panic!("{error:?}");
     };
-    assert_eq!((pool.generation(), pool.usage().retained), (generation, 1));
+    assert_eq!((pool.id(), pool.usage().retained), (id, 1));
 
     drop(lease);
     let enough = Machine {
@@ -364,7 +364,7 @@ fn a_pool_with_images_in_use_is_not_replaced() {
     };
     let pool = replace_pool(&enough, pool, layout.clone(), slots).unwrap();
     assert_eq!(pool.layout(), &layout);
-    assert_ne!(pool.generation(), generation);
+    assert_ne!(pool.id(), id);
 
     // The memory is measured again after the old pool is gone.
     let error = replace_pool(&short, pool, layout, slots).unwrap_err();

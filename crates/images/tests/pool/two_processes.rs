@@ -24,9 +24,10 @@ use cam_recorder_model::{
     PixelFormat::{Mono8, Mono12},
 };
 
-use crate::synthetic::{allocate, assert_holds, delivered, fill, layout};
+use crate::synthetic::{allocate, assert_holds, connect, delivered, fill, layout};
 
 const ROLE: &str = "CAM_RECORDER_IMAGES_TEST_CAMERA_PROCESS";
+const RECORDER: &str = "CAM_RECORDER_IMAGES_TEST_RECORDER_WIDTH";
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// A pool follows.
@@ -159,6 +160,55 @@ impl CameraProcess {
     fn finish(self) {
         let Self { mut child, socket } = self;
         drop(socket);
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+/// Runs only when this test program was started as another recorder.
+///
+/// It fills the first slot of its first pool and then gets the message about
+/// the slot of the other recorder.
+#[test]
+fn recorder_process() {
+    let Some(width) = env::var_os(RECORDER) else {
+        return;
+    };
+    let width = width.to_str().unwrap().parse().unwrap();
+    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let pool = allocate(layout(&[(Camera1, width, 8, Mono8)]), 1).unwrap();
+    let camera_side = connect(&pool);
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    let own = fill(&camera_side, 1, &[Camera1]).into_bytes();
+    (&socket).write_all(&own).unwrap();
+
+    let foreign = receive::<{ FilledSlot::BYTES }>(&socket).unwrap();
+    let refused = pool.accept(FilledSlot::from_bytes(&foreign).unwrap());
+    assert!(
+        matches!(refused, Err(InvalidMessage::OtherPool { .. })),
+        "{refused:?}"
+    );
+    pool.accept(FilledSlot::from_bytes(&own).unwrap()).unwrap();
+}
+
+#[test]
+fn a_message_from_another_recorder_is_refused() {
+    let recorders = ["16", "24"].map(|width| {
+        let (socket, theirs) = UnixStream::pair().unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        let child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "two_processes::recorder_process"])
+            .env(RECORDER, width)
+            .stdout(Stdio::null())
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .spawn()
+            .unwrap();
+        (child, socket)
+    });
+    let messages = recorders
+        .each_ref()
+        .map(|(_, socket)| receive::<{ FilledSlot::BYTES }>(socket).unwrap());
+    for ((mut child, mut socket), foreign) in recorders.into_iter().zip(messages.iter().rev()) {
+        socket.write_all(foreign).unwrap();
         assert!(child.wait().unwrap().success());
     }
 }

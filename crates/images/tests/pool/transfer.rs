@@ -41,7 +41,7 @@ fn unequal_images_of_every_format_arrive_unchanged() {
     .unwrap();
     let camera_side = connect(&pool);
     assert_eq!(camera_side.layout(), pool.layout());
-    assert_eq!(camera_side.generation(), pool.generation());
+    assert_eq!(camera_side.id(), pool.id());
     camera_side.add_grant(pool.grant().unwrap()).unwrap();
 
     // The cameras are copied at the same time.
@@ -149,8 +149,8 @@ fn a_filled_slot_is_accepted_only_once() {
     let _granted = other.grant().unwrap();
     assert_eq!(
         refused(&other),
-        InvalidMessage::OtherGeneration {
-            current: other.generation(),
+        InvalidMessage::OtherPool {
+            current: other.id(),
             grant: first
         }
     );
@@ -192,8 +192,8 @@ fn the_camera_side_refuses_grants_that_would_share_a_slot() {
     let id = other.id();
     assert_eq!(
         camera_side.add_grant(other),
-        Err(InvalidMessage::OtherGeneration {
-            current: pool.generation(),
+        Err(InvalidMessage::OtherPool {
+            current: pool.id(),
             grant: id
         })
     );
@@ -344,7 +344,7 @@ fn leases_outlive_a_changed_layout() {
 
     let old = old.free().unwrap_err();
     let new = allocate(layout(&[(Camera1, 50, 40, Mono12)]), 2).unwrap();
-    assert_ne!(new.generation(), old.generation());
+    assert_ne!(new.id(), old.id());
     drop(old);
 
     let camera_side = connect(&new);

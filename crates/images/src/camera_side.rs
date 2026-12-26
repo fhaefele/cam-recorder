@@ -15,6 +15,7 @@ use crate::{
     handover::PoolDescription,
     layout::{ImageShape, SlotLayout},
     mapping::Mapping,
+    pool_id::PoolId,
     samples,
 };
 
@@ -26,7 +27,7 @@ use crate::{
 /// image that the recorder keeps.
 #[derive(Debug)]
 pub struct CameraPool {
-    generation: u64,
+    id: PoolId,
     slots: u32,
     /// Lower numbers belong to grants from before this process got the pool.
     first_number: u64,
@@ -53,13 +54,13 @@ struct SlotGrants {
 impl CameraPool {
     pub(crate) fn new(description: PoolDescription, mapping: Mapping) -> Self {
         let PoolDescription {
-            generation,
+            id,
             slots,
             next_number,
             layout,
         } = description;
         Self {
-            generation,
+            id,
             slots,
             first_number: next_number,
             layout,
@@ -71,8 +72,8 @@ impl CameraPool {
         }
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation
+    pub fn id(&self) -> PoolId {
+        self.id
     }
 
     pub fn slots(&self) -> u32 {
@@ -89,9 +90,9 @@ impl CameraPool {
     /// before this process got the pool is refused, and so is a repeated one.
     pub fn add_grant(&self, grant: Grant) -> Result<(), InvalidMessage> {
         let grant = grant.id();
-        if grant.generation != self.generation {
-            return Err(InvalidMessage::OtherGeneration {
-                current: self.generation,
+        if grant.pool != self.id {
+            return Err(InvalidMessage::OtherPool {
+                current: self.id,
                 grant,
             });
         }

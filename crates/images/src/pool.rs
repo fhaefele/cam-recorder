@@ -18,6 +18,7 @@ use crate::{
     layout::{ImageShape, PAGE_BYTES, Placement, SlotLayout, TooLarge},
     ledger::{Ledger, Usage},
     mapping::{self, Mapping},
+    pool_id::PoolId,
     samples,
 };
 
@@ -26,8 +27,8 @@ use crate::{
 /// The memory belongs to the recorder, so accepted images outlive the camera
 /// process. The recorder decides about every slot and only reads images.
 ///
-/// Dropping the pool ends one generation. Leases keep their images, and the
-/// memory is freed after the last of them.
+/// Leases keep their images after the pool is dropped, and the memory is freed
+/// after the last of them.
 #[derive(Debug)]
 pub struct ImagePool {
     slots: Arc<Slots>,
@@ -38,7 +39,7 @@ pub struct ImagePool {
 /// The memory of one pool. It is freed with the last reference.
 #[derive(Debug)]
 struct Slots {
-    generation: u64,
+    id: PoolId,
     count: u32,
     layout: SlotLayout,
     memory: OwnedFd,
@@ -66,14 +67,12 @@ impl ImagePool {
     /// for more is refused at once, because the kernel would first end other
     /// programs to satisfy the request.
     ///
-    /// Every pool of this process has a generation of its own.
+    /// Every pool gets an identifier that no other pool has.
     pub fn allocate(
         layout: SlotLayout,
         slots: NonZeroU32,
         available_bytes: u64,
     ) -> Result<Self, AllocateError> {
-        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-
         let page_bytes = rustix::param::page_size();
         if page_bytes != PAGE_BYTES {
             return Err(AllocateError::PageSize(page_bytes));
@@ -90,28 +89,28 @@ impl ImagePool {
             bytes: bytes as u64,
             source,
         };
+        let id = PoolId::random().map_err(failed)?;
         let memory = mapping::create_memory(bytes).map_err(failed)?;
         let mapping = Mapping::new(&memory, bytes).map_err(failed)?;
         let pages = match mapping.lock() {
             Ok(()) => PageResidence::Locked,
             Err(_) => PageResidence::Present,
         };
-        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             slots: Arc::new(Slots {
-                generation,
+                id,
                 count: slots,
                 layout,
                 memory,
                 mapping,
             }),
-            ledger: Arc::new(SharedLedger(Mutex::new(Ledger::new(generation, slots)))),
+            ledger: Arc::new(SharedLedger(Mutex::new(Ledger::new(id, slots)))),
             pages,
         })
     }
 
-    pub fn generation(&self) -> u64 {
-        self.slots.generation
+    pub fn id(&self) -> PoolId {
+        self.slots.id
     }
 
     pub fn slots(&self) -> u32 {
@@ -160,7 +159,7 @@ impl ImagePool {
     /// Takes over a slot that the camera process has filled.
     pub fn accept(&self, filled: FilledSlot) -> Result<ImageLease, InvalidMessage> {
         let (grant, cameras) = filled.into_parts();
-        if grant.generation == self.slots.generation {
+        if grant.pool == self.slots.id {
             for &camera in &cameras {
                 if self.slots.layout.placement(camera).is_none() {
                     return Err(InvalidMessage::UnknownCamera { camera, grant });
@@ -264,7 +263,7 @@ impl Drop for LedgerEntry {
 impl fmt::Debug for RetainedSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RetainedSlot")
-            .field("generation", &self.slots.generation)
+            .field("pool", &self.slots.id)
             .field("slot", &self.entry.slot)
             .field("cameras", &self.cameras)
             .finish()

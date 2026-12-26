@@ -2,6 +2,8 @@ use std::{array, collections::BTreeSet, error::Error, fmt};
 
 use cam_recorder_model::CameraName;
 
+use crate::pool_id::PoolId;
+
 /// The right of the camera process to fill one slot once.
 ///
 /// Only [`ImagePool::grant`](crate::ImagePool::grant) issues one, and
@@ -46,7 +48,7 @@ pub struct Grant(GrantId);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GrantId {
     /// Which pool the slot belongs to. A changed layout gives a new pool.
-    pub(crate) generation: u64,
+    pub(crate) pool: PoolId,
     pub(crate) slot: u32,
     /// Counts the grants of a pool, so that a repeated message about an earlier
     /// use of the same slot is recognized.
@@ -202,21 +204,21 @@ fn bit(camera: CameraName) -> u8 {
 }
 
 impl GrantId {
-    const BYTES: usize = 20;
+    const BYTES: usize = 16 + 4 + 8;
 
     fn to_bytes(self) -> [u8; Self::BYTES] {
         let mut bytes = [0; Self::BYTES];
-        bytes[..8].copy_from_slice(&self.generation.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.slot.to_le_bytes());
-        bytes[12..].copy_from_slice(&self.number.to_le_bytes());
+        bytes[..16].copy_from_slice(&self.pool.to_bits().to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.slot.to_le_bytes());
+        bytes[20..].copy_from_slice(&self.number.to_le_bytes());
         bytes
     }
 
     fn from_bytes(bytes: &[u8; Self::BYTES]) -> Self {
         Self {
-            generation: u64::from_le_bytes(array::from_fn(|at| bytes[at])),
-            slot: u32::from_le_bytes(array::from_fn(|at| bytes[8 + at])),
-            number: u64::from_le_bytes(array::from_fn(|at| bytes[12 + at])),
+            pool: PoolId::from_bits(u128::from_le_bytes(array::from_fn(|at| bytes[at]))),
+            slot: u32::from_le_bytes(array::from_fn(|at| bytes[16 + at])),
+            number: u64::from_le_bytes(array::from_fn(|at| bytes[20 + at])),
         }
     }
 }
@@ -226,7 +228,7 @@ impl fmt::Display for GrantId {
         write!(
             f,
             "grant {} for image slot {} of pool {}",
-            self.number, self.slot, self.generation
+            self.number, self.slot, self.pool
         )
     }
 }
@@ -251,8 +253,8 @@ impl Error for NotThisMessage {}
 /// protocol, so the caller should end it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvalidMessage {
-    OtherGeneration {
-        current: u64,
+    OtherPool {
+        current: PoolId,
         grant: GrantId,
     },
     NoSuchSlot {
@@ -272,14 +274,14 @@ pub enum InvalidMessage {
 
 impl fmt::Display for InvalidMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (Self::OtherGeneration { grant, .. }
+        let (Self::OtherPool { grant, .. }
         | Self::NoSuchSlot { grant, .. }
         | Self::NotGranted(grant)
         | Self::AlreadyGranted(grant)
         | Self::UnknownCamera { grant, .. }) = self;
         write!(f, "refused message about {grant}: ")?;
         match self {
-            Self::OtherGeneration { current, .. } => write!(f, "the current pool is {current}"),
+            Self::OtherPool { current, .. } => write!(f, "the current pool is {current}"),
             Self::NoSuchSlot { slots, .. } => write!(f, "the pool has {slots} slots"),
             Self::NotGranted(_) => f.write_str("the slot is not held under this grant"),
             Self::AlreadyGranted(_) => f.write_str("the slot is already held"),
@@ -298,7 +300,7 @@ mod tests {
     use CameraName::{Camera1, Camera4};
 
     const ID: GrantId = GrantId {
-        generation: 0x0102_0304_0506_0708,
+        pool: PoolId::from_bits(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10),
         slot: 0x1112_1314,
         number: 0x2122_2324_2526_2728,
     };

@@ -1,4 +1,4 @@
-use cam_recorder_images::{CameraPool, FilledSlot, Grant, ImageLease, ImagePool};
+use cam_recorder_images::{CameraPool, FilledSlot, Grant, ImageLease, ImagePool, PoolId};
 use cam_recorder_model::{
     CameraName::{self, Camera1, Camera2, Camera4},
     PixelFormat::{Mono8, Mono10, Mono12},
@@ -63,8 +63,8 @@ struct World {
     /// Every message ever made, and whether it may still be accepted.
     messages: Vec<(u64, Sent<{ FilledSlot::BYTES }>, bool)>,
     /// The pool of every group.
-    generations: Vec<u64>,
-    /// Leases of all generations with the group they belong to.
+    pools: Vec<PoolId>,
+    /// Leases of all pools with the group they belong to.
     leases: Vec<(u64, ImageLease)>,
     waiting: u32,
 }
@@ -76,7 +76,7 @@ impl World {
             .leases
             .iter()
             .map(|(group, _)| *group)
-            .filter(|&group| self.generations[group as usize] == self.pool.generation())
+            .filter(|&group| self.pools[group as usize] == self.pool.id())
             .collect();
         groups.sort_unstable();
         groups.dedup();
@@ -108,7 +108,7 @@ impl World {
                 let group = self.messages.len() as u64;
                 let filled = fill(&self.camera_side, group, &cameras);
                 self.messages.push((group, send_filled(filled), true));
-                self.generations.push(self.pool.generation());
+                self.pools.push(self.pool.id());
                 self.waiting -= 1;
             }
             Step::Deliver(_) if self.messages.is_empty() => {}
@@ -164,7 +164,7 @@ proptest! {
             pool,
             grants: Vec::new(),
             messages: Vec::new(),
-            generations: Vec::new(),
+            pools: Vec::new(),
             leases: Vec::new(),
             waiting: 0,
         };

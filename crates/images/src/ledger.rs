@@ -1,4 +1,7 @@
-use crate::grant::{GrantId, InvalidMessage};
+use crate::{
+    grant::{GrantId, InvalidMessage},
+    pool_id::PoolId,
+};
 
 /// Who may use each slot, as the recorder sees it.
 ///
@@ -11,7 +14,7 @@ use crate::grant::{GrantId, InvalidMessage};
 /// grant once.
 #[derive(Debug)]
 pub struct Ledger {
-    generation: u64,
+    pool: PoolId,
     slots: Vec<Slot>,
     /// The free slots. Room for all of them is there from the start.
     free: Vec<u32>,
@@ -37,9 +40,9 @@ pub struct Usage {
 }
 
 impl Ledger {
-    pub fn new(generation: u64, slots: u32) -> Self {
+    pub fn new(pool: PoolId, slots: u32) -> Self {
         Self {
-            generation,
+            pool,
             slots: (0..slots).map(|_| Slot::Free).collect(),
             free: (0..slots).rev().collect(),
             granted: 0,
@@ -65,16 +68,16 @@ impl Ledger {
         self.slots[slot as usize] = Slot::Granted { number };
         self.granted += 1;
         Some(GrantId {
-            generation: self.generation,
+            pool: self.pool,
             slot,
             number,
         })
     }
 
     pub fn retain(&mut self, grant: GrantId) -> Result<(), InvalidMessage> {
-        if grant.generation != self.generation {
-            return Err(InvalidMessage::OtherGeneration {
-                current: self.generation,
+        if grant.pool != self.pool {
+            return Err(InvalidMessage::OtherPool {
+                current: self.pool,
                 grant,
             });
         }
@@ -138,9 +141,9 @@ mod tests {
     }
 
     fn step() -> impl Strategy<Value = Step> {
-        let invented = (6_u64..9, 0_u32..7, 0_u64..40).prop_map(|(generation, slot, number)| {
+        let invented = (6_u128..9, 0_u32..7, 0_u64..40).prop_map(|(pool, slot, number)| {
             Step::Invent(GrantId {
-                generation,
+                pool: PoolId::from_bits(pool),
                 slot,
                 number,
             })
@@ -166,7 +169,8 @@ mod tests {
             steps in proptest::collection::vec(step(), 1..120)
         ) {
             const SLOTS: u32 = 5;
-            let mut ledger = Ledger::new(7, SLOTS);
+            let id = PoolId::from_bits(7);
+            let mut ledger = Ledger::new(id, SLOTS);
             let mut issued = Vec::new();
             let mut held = BTreeMap::new();
             let mut retained = Vec::new();
@@ -195,8 +199,8 @@ mod tests {
                         }
                     }
                     Step::Invent(grant) => {
-                        let expected = if grant.generation != 7 {
-                            Err(InvalidMessage::OtherGeneration { current: 7, grant })
+                        let expected = if grant.pool != id {
+                            Err(InvalidMessage::OtherPool { current: id, grant })
                         } else if grant.slot >= SLOTS {
                             Err(InvalidMessage::NoSuchSlot { slots: SLOTS, grant })
                         } else if held.get(&grant.slot) == Some(&grant) {
