@@ -196,7 +196,11 @@ impl fmt::Display for Inconclusive {
 /// - a camera delivered more frames than there were pulses, or
 /// - the number of frames it misses is outside the range that the fault states for
 ///   it in [`missing`](PairingFault::missing). For a camera without a range that is
-///   any missing frame.
+///   any missing frame. An agreement contradicts every fault that says that a frame
+///   is missing.
+/// - any frame is missing and the fault does not
+///   [keep the confirmed groups](PairingFault::keeps_confirmed), because the skip
+///   may have come before them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum AuditDecision {
@@ -216,13 +220,18 @@ pub enum AuditDecision {
 impl AuditDecision {
     /// `fault` must be the fault of the same run.
     pub(crate) fn contradicts(&self, fault: Option<&PairingFault>) -> bool {
-        let Self::Mismatch { pulses, cameras } = self else {
-            return false;
+        let (pulses, cameras) = match self {
+            Self::Agreed { pulses } => (*pulses, &[][..]),
+            Self::Mismatch { pulses, cameras } => (*pulses, &cameras[..]),
+            Self::Inconclusive(_) => return false,
         };
+        if fault.is_some_and(|fault| !fault.keeps_confirmed) && !cameras.is_empty() {
+            return true;
+        }
         let explained = fault.map_or(&[][..], |fault| &fault.missing);
         let received = |camera| {
             let mismatch = cameras.iter().find(|mismatch| mismatch.camera == camera);
-            mismatch.map_or(*pulses, |mismatch| mismatch.received)
+            mismatch.map_or(pulses, |mismatch| mismatch.received)
         };
         let named = cameras.iter().map(|mismatch| mismatch.camera);
         let mut concerned = named.chain(explained.iter().map(|missing| missing.camera));

@@ -65,6 +65,14 @@ fn between(camera: usize, at_least: u64, at_most: u64) -> MissingFrames {
     }
 }
 
+fn at_least(camera: usize, at_least: u64) -> MissingFrames {
+    MissingFrames {
+        camera,
+        at_least,
+        at_most: None,
+    }
+}
+
 fn judge(groups: Range<usize>, run: &PulseRun) -> SegmentProof {
     run.judge(groups.start as u64..groups.end as u64).unwrap()
 }
@@ -448,7 +456,7 @@ fn a_skip_that_shows_up_too_late_is_not_an_excuse() {
     assert_eq!(fault.cause, different(&[1]));
     assert_eq!(fault.first_group() as usize, end);
     // One frame is missing, but not from the group that the fault points to.
-    assert_eq!(fault.missing, []);
+    assert_eq!(fault.missing, [at_least(1, 1)]);
     // That takes the proof away from the groups confirmed before.
     assert!(rig.is_torn(START));
     assert_eq!(judge(START..START + 1, &run), SegmentProof::Open);
@@ -483,7 +491,7 @@ fn a_lag_that_jumps_without_a_pause_of_the_camera_is_not_an_excuse() {
     assert_eq!(fault.cause, different(&[1]));
     assert_eq!(fault.first_group() as usize, revealed);
     assert!(fault.groups[0].frames[1].lag_ns > Some(3_750_000));
-    assert_eq!(fault.missing, []);
+    assert_eq!(fault.missing, [at_least(1, 1)]);
     assert!(rig.is_torn(START));
     assert_eq!(
         judge_after_the_stop(START..START + 1, &mut run, &rig),
@@ -936,6 +944,62 @@ fn a_shortfall_outside_the_stated_range_contradicts_the_monitor() {
             proof,
             "{received:?}"
         );
+    }
+}
+
+#[test]
+fn an_agreement_contradicts_a_fault_that_misses_a_frame() {
+    // A repeated delivery after the fault can restore the number of frames.
+    let skip = START + 3;
+    let all = START + 13;
+    let skipping = Camera::steady(all).skipping(&[skip]);
+    let rig = Rig::at(200.0, vec![Camera::steady(all), skipping]);
+    assert_eq!(fault(&rig).missing, [missing(1, 1)]);
+    assert_eq!(
+        judge_with_counts(START..skip, &rig, &[all, all]),
+        SegmentProof::Refuted
+    );
+    // The same price is paid for a delay that is taken for a skip.
+    let constant = Camera::steady(all).delayed(skip, [4_500_000; 3]);
+    let rig = Rig::at(200.0, vec![Camera::steady(all), constant]);
+    let (mut run, _, _) = play(&rig);
+    assert_eq!(judge(START..skip, &run), SegmentProof::Proven);
+    rig.stop(&mut run);
+    assert!(run.has_contradiction());
+    assert_eq!(judge(START..skip, &run), SegmentProof::Refuted);
+}
+
+#[test]
+fn the_time_since_the_last_frame_limits_what_is_missing_after_a_lost_delivery() {
+    // Camera 1 skips a pulse and the driver loses the frame of the next one, so
+    // its number jumps by two and its interval is three periods.
+    let skip = START + 3;
+    let all = START + 13;
+    let skipping = Camera::steady(all).skipping(&[skip, skip + 1]);
+    let rig = Rig::at(200.0, vec![Camera::steady(all), skipping]);
+    let with_timestamp = (true, between(1, 1, 2), SegmentProof::Refuted);
+    let without = (false, at_least(1, 1), SegmentProof::Proven);
+    for (timestamp, expected, three_missing) in [with_timestamp, without] {
+        let mut groups = rig.groups();
+        let frame = groups[skip][1].as_mut().unwrap();
+        frame.number += 1;
+        frame.timestamp_ns = frame.timestamp_ns.filter(|_| timestamp);
+        for (received, proof) in [
+            (all, SegmentProof::Refuted),
+            (all - 1, SegmentProof::Proven),
+            (all - 2, SegmentProof::Proven),
+            (all - 3, three_missing),
+        ] {
+            let mut run = rig.begin();
+            for group in &groups[..skip] {
+                run.observe(group).unwrap();
+            }
+            let fault = run.observe(&groups[skip]).unwrap_err();
+            assert_eq!(fault.kind(), "delivery-id-discontinuity");
+            assert_eq!(fault.missing, [expected]);
+            rig.stop_with(&mut run, &[all, received]);
+            assert_eq!(judge(START..skip, &run), proof, "{received}");
+        }
     }
 }
 
