@@ -112,12 +112,24 @@ version = "1.0.0-dev"
 dependencies = [
  "cam-recorder-camera-process",
  "cam-recorder-camera-protocol",
+ "cam-recorder-camera-supervisor",
  "cam-recorder-config",
  "cam-recorder-images",
  "cam-recorder-model",
  "proptest",
  "rustix",
  "tempfile",
+]
+
+[[package]]
+name = "cam-recorder-camera-supervisor"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-camera-protocol",
+ "cam-recorder-images",
+ "cam-recorder-model",
+ "libc",
+ "rustix",
 ]
 
 [[package]]

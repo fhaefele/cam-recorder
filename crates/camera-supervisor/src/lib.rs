@@ -1,0 +1,324 @@
+//! The recorder's side of the camera process.
+//!
+//! A [`Supervisor`] starts the camera program, one process at a time. The
+//! [`CameraProcess`] takes requests, returns everything that arrives as an
+//! [`Event`], and limits every wait with the clock of the recorder. Whatever the
+//! process does, its [`End`] has the groups that it finished and the image pool.
+//!
+//! ```no_run
+//! # use std::{path::Path, time::{Duration, Instant}};
+//! # use cam_recorder_camera_protocol::{OpenRequest, StartCapture};
+//! # use cam_recorder_camera_supervisor::{CameraProgram, Event, Limits, Supervisor};
+//! # use cam_recorder_images::ImagePool;
+//! # fn record(request: OpenRequest, pool: ImagePool, capture: StartCapture)
+//! # -> Result<(), Box<dyn std::error::Error>> {
+//! let program = CameraProgram { path: "/usr/libexec/cameras".into(), ..Default::default() };
+//! let mut supervisor = Supervisor::new(program, Path::new("/dev/board"), Limits::default())?;
+//! let mut cameras = supervisor.start()?;
+//! cameras.open(request)?;
+//! // After Event::Opened, with a pool for the applied settings:
+//! cameras.hand_over(pool)?;
+//! cameras.start_capture(capture)?;
+//! while let Ok(event) = cameras.next(Instant::now() + Duration::from_millis(100)) {
+//!     if let Some(Event::Group(group)) = event {
+//!         // Dropping the last lease of the images lets the slot be filled again.
+//!         drop(group.images);
+//!     }
+//! }
+//! let end = cameras.finish();
+//! println!("{}", end.exit);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # End of a process
+//!
+//! [`CameraProcess::finish`] asks the process to close and kills it if it does not
+//! do so in time. After a [`Failure`] it kills at once, because a process that
+//! did not answer has little to say and the board generates pulses until somebody
+//! stops them. The order is always the same:
+//!
+//! 1. Wait for the end of the process.
+//! 2. Accept the groups that it had sent.
+//! 3. Take back the slots that it had.
+//! 4. If the state of the outputs is unknown, start a cleanup process.
+//!
+//! The next process starts only after the cleanup has ended. It gets a new pair of
+//! sockets, so it cannot read anything that was meant for the previous one.
+//!
+//! # The device file
+//!
+//! If the last process that has the device file of a frame grabber open dies during
+//! a transfer, the driver can free memory that the board still writes to. The
+//! supervisor therefore has the file open for its whole life, and after an unclear
+//! end for some time longer.
+
+mod child;
+mod clean_up;
+mod output;
+mod process;
+
+use std::{
+    error::Error,
+    fmt,
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+use cam_recorder_camera_protocol::{Role, WrongHello};
+
+use crate::{
+    child::{Child, GreetError},
+    clean_up::CleanUp,
+};
+
+pub use child::{CameraProgram, Exit};
+pub use clean_up::CleanUpEnd;
+pub use output::Output;
+pub use process::{
+    CameraProcess, End, Event, Failure, Group, HandOverRefused, Operation, Outputs, RequestError,
+};
+
+/// How long the board may write after its process was killed.
+const BOARD_SETTLES: Duration = Duration::from_secs(1);
+
+/// How long the recorder waits for each step.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// From the start of the program to its version.
+    pub hello: Duration,
+    pub open: Duration,
+    /// Taking or returning the image pool.
+    pub pool: Duration,
+    pub start: Duration,
+    /// Between two groups while pulses come, in addition to two frame periods.
+    pub group: Duration,
+    /// In addition to the limit in the request.
+    pub stop: Duration,
+    /// In addition to the length of a pulse.
+    pub acknowledgement: Duration,
+    pub close: Duration,
+    /// From the last message or the closed connection to the end of the process.
+    pub exit: Duration,
+    /// From killing a process to its end.
+    pub kill: Duration,
+    /// How long one message may wait for a process that does not read.
+    pub send: Duration,
+    pub clean_up: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            hello: Duration::from_secs(5),
+            open: Duration::from_secs(30),
+            pool: Duration::from_secs(10),
+            start: Duration::from_secs(10),
+            group: Duration::from_secs(2),
+            stop: Duration::from_secs(5),
+            acknowledgement: Duration::from_secs(1),
+            close: Duration::from_secs(5),
+            exit: Duration::from_secs(3),
+            kill: Duration::from_secs(5),
+            send: Duration::from_millis(500),
+            clean_up: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Starts camera processes, one after the other.
+///
+/// Dropping it waits for a cleanup that still runs.
+#[derive(Debug)]
+pub struct Supervisor {
+    program: CameraProgram,
+    limits: Limits,
+    /// Present until this is dropped.
+    device: Option<File>,
+    clean_up: Option<CleanUp>,
+    last_clean_up: Option<CleanUpEnd>,
+    /// A process that did not end when it was killed.
+    stuck: Option<Child>,
+    /// When the board has surely stopped writing.
+    settled_at: Option<Instant>,
+}
+
+impl Supervisor {
+    /// Opens the device file of the board and keeps it open.
+    pub fn new(program: CameraProgram, device: &Path, limits: Limits) -> Result<Self, DeviceError> {
+        let file = File::options().read(true).write(true).open(device);
+        let file = file.map_err(|source| DeviceError {
+            path: device.to_owned(),
+            source,
+        })?;
+        Ok(Self {
+            program,
+            limits,
+            device: Some(file),
+            clean_up: None,
+            last_clean_up: None,
+            stuck: None,
+            settled_at: None,
+        })
+    }
+
+    /// Starts a process and checks its version. No camera is used before
+    /// [`CameraProcess::open`].
+    ///
+    /// Waits for the cleanup after the previous process first.
+    pub fn start(&mut self) -> Result<CameraProcess<'_>, StartError> {
+        self.settle();
+        if let Some(mut child) = self.stuck.take() {
+            if child.wait(Duration::ZERO) == Exit::StillRunning {
+                let id = child.id();
+                self.stuck = Some(child);
+                return Err(StartError::PreviousStillRuns { id });
+            }
+            self.keep_device();
+            self.begin_clean_up();
+            self.settle();
+        }
+
+        let started = Child::start(&self.program, Role::Serve);
+        let (mut child, socket) = started.map_err(StartError::Program)?;
+        let deadline = Instant::now() + self.limits.hello;
+        let error = match child.greet(&socket, deadline) {
+            Ok(()) => match CameraProcess::new(self, child, socket) {
+                Ok(process) => return Ok(process),
+                Err(error) => return Err(StartError::Program(error)),
+            },
+            Err(GreetError::Wrong(wrong)) => {
+                child.kill(self.limits.kill);
+                StartError::Version(wrong)
+            }
+            Err(GreetError::NoAnswer) => {
+                // A closed connection means that the process is about to end.
+                let closed = Instant::now() < deadline;
+                let grace = if closed {
+                    self.limits.exit
+                } else {
+                    Duration::ZERO
+                };
+                let mut exit = child.wait(grace);
+                if exit == Exit::StillRunning {
+                    exit = child.kill(self.limits.kill);
+                }
+                StartError::NoAnswer {
+                    exit,
+                    output: child.output(),
+                }
+            }
+        };
+        if child.wait(Duration::ZERO) == Exit::StillRunning {
+            self.stuck = Some(child);
+        }
+        Err(error)
+    }
+
+    /// Waits until a cleanup has ended, and returns what the latest one reached.
+    pub fn settle(&mut self) -> Option<&CleanUpEnd> {
+        if let Some(clean_up) = self.clean_up.take() {
+            let (end, stuck) = clean_up.wait();
+            if end.is_complete() {
+                self.settled_at = None;
+            } else {
+                self.keep_device();
+            }
+            self.last_clean_up = Some(end);
+            self.stuck = stuck;
+        }
+        self.last_clean_up.as_ref()
+    }
+
+    /// A process has ended without giving the board back.
+    fn keep_device(&mut self) {
+        self.settled_at = Some(Instant::now() + BOARD_SETTLES);
+    }
+
+    /// The previous process has ended.
+    fn begin_clean_up(&mut self) {
+        match CleanUp::start(&self.program, &self.limits) {
+            Ok(clean_up) => self.clean_up = Some(clean_up),
+            Err(end) => self.last_clean_up = Some(*end),
+        }
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.settle();
+        if self.stuck.is_some() {
+            // The file stays open until the recorder ends.
+            std::mem::forget(self.device.take());
+        }
+        if let Some(at) = self.settled_at {
+            thread::sleep(at.saturating_duration_since(Instant::now()));
+        }
+    }
+}
+
+/// The device file of the board cannot be opened, so no session is possible.
+#[derive(Debug)]
+pub struct DeviceError {
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot open the frame grabber {}, check that its driver is loaded and that you \
+             have access",
+            self.path.display()
+        )
+    }
+}
+
+impl Error for DeviceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// No camera process runs, and none has used a camera.
+#[derive(Debug)]
+pub enum StartError {
+    Program(io::Error),
+    Version(WrongHello),
+    /// The program did not send its version.
+    NoAnswer {
+        exit: Exit,
+        output: Output,
+    },
+    /// An earlier process could not be ended, and it may still use the board.
+    PreviousStillRuns {
+        id: u32,
+    },
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Program(error) => write!(f, "cannot start the camera program: {error}"),
+            Self::Version(wrong) => write!(f, "cannot use the camera program: {wrong}"),
+            Self::NoAnswer { exit, output } => {
+                write!(f, "the camera program did not answer: {exit}")?;
+                match output.text.trim() {
+                    "" => Ok(()),
+                    text => write!(f, "\n{text}"),
+                }
+            }
+            Self::PreviousStillRuns { id } => write!(
+                f,
+                "the earlier camera process {id} cannot be ended, the computer probably needs a \
+                 restart"
+            ),
+        }
+    }
+}
+
+impl Error for StartError {}
