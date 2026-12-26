@@ -260,16 +260,33 @@ fn a_stored_recording_cannot_get_another_verdict_or_result() {
 
 #[test]
 fn two_recordings_cannot_have_the_same_file() {
-    let text = text(&example()).replace("/clip-000002.h5", "/./clip-000001.h5");
-    let second = contradiction(line_of("request/3") + 1, Conflict::RepeatedAcceptance);
-    assert_eq!(end_of(text), second);
+    let run = "/data/record-20300102T030405.000006Z";
+    let line = line_of("request/3") + 1;
+    let check = |second: String, conflict| {
+        let log = text(&example()).replace(&format!("{run}/clip-000002.h5"), &second);
+        assert_eq!(end_of(log), contradiction(line, conflict), "{second}");
+    };
+    let same = format!("{run}/clip-000001.h5");
+    check(same.clone(), Conflict::RepeatedAcceptance);
+    for other_spelling in [
+        format!("{run}/./clip-000001.h5"),
+        format!("{run}//clip-000001.h5"),
+        format!("/..{same}"),
+    ] {
+        check(other_spelling, Conflict::RunDirectory);
+    }
+    for unusual in ["clip-000003.incomplete.h5", ".h5"] {
+        check(format!("{run}/{unusual}"), Conflict::RecordingPath);
+    }
 
     let path_of = |place| example()[line_of(place)]["path"].clone();
     let stored = path_of("writer-complete/0");
     let reserved = example()[line_of("segment-incomplete/0")]["event_id"].clone();
     let of_another = json!(stored.as_str().unwrap().replace(".h5", ".incomplete.h5"));
+    let own = path_of("segment-incomplete/0");
+    let directory = json!(format!("{}/", own.as_str().unwrap()));
     for place in ["segment-incomplete/0", "segment-incomplete-queued/0"] {
-        for path in [&stored, &reserved, &of_another] {
+        for path in [&stored, &reserved, &of_another, &directory] {
             assert_eq!(
                 end_of_events(&changed(place, "path", path.clone())),
                 contradiction(line_of(place) + 1, Conflict::RecordingPath),
@@ -281,6 +298,16 @@ fn two_recordings_cannot_have_the_same_file() {
 
 #[test]
 fn a_capture_is_not_valid_if_its_acknowledgement_failed() {
+    let verdict = contradiction(line_of("frame-loss/0") + 1, Conflict::Verdict);
+    for (place, key, value) in [
+        ("acknowledgement/1", "phase", json!("low-failed")),
+        ("acknowledgement/1", "repeated_failure", json!(true)),
+        ("frame-loss/0", "repeated_failure", json!(true)),
+    ] {
+        let end = end_of_events(&changed(place, key, value));
+        assert_eq!(end, verdict, "{place} {key}");
+    }
+
     let mut events = example();
     events[line_of("acknowledgement/1")]["failure"] = json!("output stayed high");
     assert_eq!(

@@ -1,14 +1,9 @@
 use super::reader::{Decoded, Entry, Record};
 use crate::{
-    ConfigurationApplied, Decision, EventBody, FrameLoss, HostNanos, PreviewReady,
-    RecordingSummary, SegmentRef, SessionStart, Startup, Validity,
+    AcknowledgementPhase, ConfigurationApplied, Decision, EventBody, EventId, FrameLoss, HostNanos,
+    PreviewReady, RecordingSummary, SegmentRef, SessionStart, Startup, Validity,
 };
-use std::{
-    collections::HashMap,
-    fmt,
-    num::NonZeroU64,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, fmt, num::NonZeroU64, path::Path};
 
 /// How a session ended, as far as its log can prove.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,9 +23,10 @@ pub enum SessionEnd {
     ///   settings revision than `shutdown-complete`.
     /// - Every recording was accepted once, before any other event about it.
     ///   Those events repeat its acquisition index and settings revision.
-    /// - No two recordings have the same file. An incomplete one has the
-    ///   reserved path with `.incomplete` before the extension. A capture whose
-    ///   acknowledgement failed is not valid.
+    /// - The paths of all recordings begin with the same directory in the same
+    ///   words, and no two have the same name. An incomplete recording has the
+    ///   reserved path with `.incomplete` before the extension, which no
+    ///   reserved path has. A capture whose acknowledgement failed is not valid.
     /// - A finished recording has the path that was reserved for it and is
     ///   valid exactly if its capture was. No event changes that verdict, or
     ///   the result of a recording that has a file.
@@ -231,8 +227,9 @@ struct Run {
     acquisition_started: bool,
     newest_revision: u64,
     rejected: u64,
-    /// By the reserved path. Paths are equal if they have the same parts.
-    accepted: HashMap<PathBuf, Recording>,
+    /// The directory of the recordings, exactly as the first one spells it.
+    recordings_directory: Option<String>,
+    accepted: HashMap<EventId, Recording>,
 }
 
 struct Recording {
@@ -267,6 +264,7 @@ impl Run {
             acquisition_started: false,
             newest_revision: 0,
             rejected: 0,
+            recordings_directory: None,
             accepted: HashMap::new(),
         };
         run.follow(record)?;
@@ -364,6 +362,16 @@ impl Run {
 
     fn accept(&mut self, segment: &SegmentRef) -> Result<(), Conflict> {
         self.contains(segment.event_id.as_str())?;
+        // The same directory in the same words and a name of its own mean a file
+        // of its own. An incomplete recording has a name that no other can have.
+        let (directory, name) = split(segment.event_id.as_str());
+        let first = self
+            .recordings_directory
+            .get_or_insert_with(|| directory.to_owned());
+        agree(first == directory, Conflict::RunDirectory)?;
+        let (stem, _) = split_extension(name);
+        let is_usual = !stem.is_empty() && !stem.ends_with(INCOMPLETE);
+        agree(is_usual, Conflict::RecordingPath)?;
         agree(
             segment.capture_acquisition_index == self.acquisition,
             Conflict::Acquisition,
@@ -374,9 +382,7 @@ impl Run {
             capture_valid: None,
             result: None,
         };
-        let before = self
-            .accepted
-            .insert(segment.event_id.as_str().into(), recording);
+        let before = self.accepted.insert(segment.event_id.clone(), recording);
         agree(before.is_none(), Conflict::RepeatedAcceptance)
     }
 
@@ -384,7 +390,7 @@ impl Run {
     fn recording(&mut self, segment: &SegmentRef) -> Result<&mut Recording, Conflict> {
         let recording = self
             .accepted
-            .get_mut(Path::new(segment.event_id.as_str()))
+            .get_mut(&segment.event_id)
             .ok_or(Conflict::NeverAccepted)?;
         agree(recording.segment == *segment, Conflict::Acceptance)?;
         Ok(recording)
@@ -435,16 +441,21 @@ impl Run {
 impl Recording {
     fn observe(&mut self, body: &EventBody) -> Result<(), Conflict> {
         let reserved = self.segment.event_id.as_str();
-        // No other recording can have this name, complete or not.
-        let is_incomplete = |path: &str| Path::new(path) == incomplete_path(Path::new(reserved));
+        let is_incomplete = |path: &str| {
+            let (stem, extension) = split_extension(reserved);
+            path == format!("{stem}{INCOMPLETE}{extension}")
+        };
         match body {
             EventBody::Acknowledgement(acknowledgement) => {
-                self.acknowledgement_failed |= acknowledgement.failure.is_some();
+                self.acknowledgement_failed |= acknowledgement.failure.is_some()
+                    || acknowledgement.repeated_failure
+                    || acknowledgement.phase == AcknowledgementPhase::LowFailed;
                 self.verdict_is_possible()?;
             }
             EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) => {
                 let verdict = self.capture_valid.get_or_insert(summary.valid);
                 agree(*verdict == summary.valid, Conflict::Verdict)?;
+                self.acknowledgement_failed |= summary.repeated_failure;
                 self.verdict_is_possible()?;
             }
             EventBody::WriterStart(start) => {
@@ -486,12 +497,18 @@ impl Recording {
     }
 }
 
-fn incomplete_path(reserved: &Path) -> PathBuf {
-    let mut name = reserved.file_stem().unwrap_or_default().to_owned();
-    name.push(".incomplete");
-    if let Some(extension) = reserved.extension() {
-        name.push(".");
-        name.push(extension);
-    }
-    reserved.with_file_name(name)
+/// Comes before the extension of an unfinished recording.
+const INCOMPLETE: &str = ".incomplete";
+
+/// The directory and the name in a path of the recorder. The text counts, not
+/// where it leads, because two spellings can lead to one file.
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// Divides before the last dot of the name.
+fn split_extension(path: &str) -> (&str, &str) {
+    let name = path.len() - split(path).1.len();
+    let dot = path[name..].rfind('.').map_or(path.len(), |dot| name + dot);
+    path.split_at(dot)
 }
