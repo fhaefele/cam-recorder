@@ -645,7 +645,7 @@ fn all_settings_of_a_camera_are_the_applied_ones() {
             configuration.text("resolved_configuration_json", &applied.to_string());
         });
         let mut problems = copy.problems();
-        problems.retain(|problem| problem.contains("settings/"));
+        problems.retain(|problem| problem.starts_with("Camera_1: settings/"));
         problems
     };
     assert!(problems("camera1", "gain_db", 1.5.into()).is_empty());
@@ -707,7 +707,8 @@ fn reported_losses_are_the_observations_without_an_image() {
             );
             root.at(RECORDING).texts("evidence", &[&entry]);
         });
-        let problem = "Camera_3: evidence contradicts the observations without an image";
+        let problem = "/Video/Camera_3/observations: \
+                       evidence contradicts the observations without an image";
         let problems = copy.problems();
         assert!(problems.iter().any(|p| p == problem), "{problems:#?}");
     }

@@ -1,4 +1,32 @@
 //! The rules that connect the parts of a recording.
+//!
+//! A file says many things twice, and a damaged one contradicts itself there.
+//! Each pair is compared in one place:
+//!
+//! | One place | The other | Compared by |
+//! |---|---|---|
+//! | `valid`, `capture_complete`, `completion_state`, `failure_cause` | each other, losses, evidence | [`recording`] |
+//! | `fps` and the window | applied configuration | [`applied_window`] |
+//! | window | rows of observations and images, `timing/observed_frames` | [`camera`] |
+//! | observations: status, frame ID | images | [`observations`] |
+//! | observations: time | images | [`times`] |
+//! | observations without an image | evidence | [`reported`] |
+//! | counters | images, window, evidence | [`accounting`] |
+//! | boundary | frame IDs before the trigger | [`boundary`], and the timeline for the positions |
+//! | boundary cameras, configured cameras, groups | each other | [`boundaries`], [`membership`] |
+//! | settings | shape and type of the images | [`settings`] |
+//! | settings, rate, source of the frames | applied configuration, `fps`, `frame_id/@source` | [`repeated`] |
+//! | `losses` | evidence | the timeline |
+//! | names of groups, columns and attributes | [`layout`] | the loader |
+//! | number of rows of the columns of a group | each other | the loader |
+//! | size of a value | its shape and type | the container |
+//! | index of the chunks | shape and storage of the images | the container and `images` |
+//!
+//! Not compared, because no image or position depends on it: the statistics in
+//! `timing` with the times that they summarize, the values of a column with its
+//! `*_available` column except for the frame IDs, and the session file with the
+//! applied configuration, which it only repeats in part. The trigger time and
+//! the clocks in `timing` and `observations` are different things.
 
 use crate::{
     contents::{Camera, Configuration, Contents, Counts, Window},

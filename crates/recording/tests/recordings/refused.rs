@@ -347,3 +347,14 @@ fn a_part_with_a_damaged_name_is_not_taken_for_a_missing_one() {
     assert_eq!(copy.problems(), [problem]);
     assert!(Report::new(&copy.path).has_errors());
 }
+
+#[test]
+fn a_later_validation_and_data_beside_the_recording_are_allowed() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let validation = root.group("Video/recording").unwrap();
+        let validation = validation.create_group("validation").unwrap();
+        validation.create_group("led_alignment").unwrap();
+        root.create_group("Audio").unwrap();
+    });
+    assert_eq!(copy.problems(), [""; 0]);
+}

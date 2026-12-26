@@ -155,7 +155,7 @@ impl Timeline {
 pub(crate) fn check_order(camera: &Camera) -> Result<()> {
     let source = camera.frame_id_source.as_deref();
     match &camera.frame_ids {
-        Some(ids) if source != Some(PYLON_IMAGE_NUMBER) => {
+        Some(ids) if source.is_some_and(|source| source != PYLON_IMAGE_NUMBER) => {
             Counter::new(source, 0)?.check_sequence(ids)
         }
         _ => Ok(()),

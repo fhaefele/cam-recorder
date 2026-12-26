@@ -77,7 +77,14 @@ pub const RECORDING: Group = Group {
     ],
     derived: &["trigger_frame_index"],
     columns: &[("losses", Column::Text), ("evidence", Column::Text)],
-    members: &["configuration", "recording_trigger", "rejected_triggers"],
+    // The last one is added to a finished recording by a tool that compares the
+    // cameras with each other.
+    members: &[
+        "configuration",
+        "recording_trigger",
+        "rejected_triggers",
+        "validation",
+    ],
     ..Group::EMPTY
 };
 

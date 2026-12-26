@@ -573,11 +573,10 @@ impl Loader<'_> {
                 let result = consistency::observations(rows, image_ids, valid);
                 self.note(Impact::Images, &group, result.map_err(Unreadable::from));
             }
-            let evidence = contents.evidence.as_deref().unwrap_or_default();
             if contents.unreadable_evidence == 0 {
+                let evidence = contents.evidence.as_deref().unwrap_or_default();
                 let result = consistency::reported(rows, evidence, hardware_id);
-                let name = camera.rsplit('/').next().unwrap_or(camera);
-                self.note(Impact::Evidence, name, result.map_err(Unreadable::from));
+                self.note(Impact::Evidence, &group, result.map_err(Unreadable::from));
             }
             last_before_trigger = contents
                 .configuration
@@ -703,22 +702,17 @@ impl Loader<'_> {
                 .hardware_id
                 .as_deref()
                 .and_then(|id| boundaries.get(id));
-            // With losses, the images do not say which frame was the last one.
-            let last = match &camera.frame_ids {
-                Some(ids) if valid => Some(consistency::last_before_trigger(ids, window.pre)),
-                _ => camera
-                    .observations
-                    .last_before_trigger
-                    .map(|id| Ok(id.into())),
+            let last = match (camera.observations.last_before_trigger, &camera.frame_ids) {
+                (Some(id), _) => Ok(id.into()),
+                (None, Some(ids)) if valid => consistency::last_before_trigger(ids, window.pre),
+                // After a loss the images do not say which frame was the last.
+                _ => continue,
             };
-            if let (Some(&boundary), Some(last)) = (boundary, last) {
+            if let Some(&boundary) = boundary {
                 let source = camera.frame_id_source.as_deref();
                 let result = last.and_then(|last| consistency::boundary(boundary, last, source));
-                self.note(
-                    Impact::Evidence,
-                    &camera.group,
-                    result.map_err(Unreadable::from),
-                );
+                let result = result.map_err(Unreadable::from);
+                self.note(Impact::Evidence, &camera.group, result);
             }
         }
     }
