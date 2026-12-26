@@ -137,6 +137,23 @@ fn the_same_problem_in_other_lines_is_one_entry() {
     assert_eq!(entries, [(3, 6, 3), (5, 5, 1)]);
 }
 
+/// The cameras were started again between them, so it came back.
+#[test]
+fn the_same_problem_in_another_acquisition_is_another_entry() {
+    let mut run = Run::start();
+    for _ in 0..2 {
+        run.event("lifecycle", json!({"state": "unknown"}));
+        run.recover();
+    }
+    run.stop();
+    let report = run.report();
+    let entries = of(&report, "lifecycle").into_iter();
+    let entries: Vec<_> = entries
+        .map(|one| (one.acquisition.get(), one.count))
+        .collect();
+    assert_eq!(entries, [(1, 1), (2, 1)]);
+}
+
 /// A session with many problems of one kind still shows the others, and tells
 /// how many it does not show.
 #[test]
@@ -181,5 +198,7 @@ fn a_repeated_problem_that_is_not_shown_counts_once() {
         run.event("lifecycle", json!({"state": format!("unknown-{number}")}));
     }
     run.stop();
-    assert_eq!(run.report().incidents().omitted().get("lifecycle"), 1);
+    let report = run.report();
+    let omitted = report.incidents().omitted();
+    assert_eq!((omitted.get("lifecycle"), omitted.total()), (1, 1));
 }

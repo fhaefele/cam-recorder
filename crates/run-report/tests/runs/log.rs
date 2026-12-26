@@ -114,6 +114,21 @@ fn a_log_without_an_end_tells_what_can_still_be_on() {
     assert!(!text.contains("clean stop"), "{text}");
 }
 
+/// The recorder has ended for certain here.
+#[test]
+fn a_damaged_line_does_not_mean_that_the_recorder_is_running() {
+    let mut run = run();
+    run.stop();
+    run.write(
+        "runtime.jsonl",
+        ("synthetic\n".to_owned() + &run.log()).as_bytes(),
+    );
+    let text = RunReport::new(run.path()).text();
+    let outcome = "Outcome: unknown - log and files do not show everything that happened\n";
+    assert!(text.contains(outcome), "{text}");
+    assert!(!text.contains("The log has no end"), "{text}");
+}
+
 /// A line after the end of the session is no sign of a running recorder.
 #[test]
 fn a_cut_line_after_the_end_of_the_session_is_an_error() {

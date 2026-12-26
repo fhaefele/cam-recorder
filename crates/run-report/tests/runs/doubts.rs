@@ -943,13 +943,17 @@ fn the_hint_to_the_camera_stays_next_to_a_contradiction() {
     skipped(&mut run, "SYN-C", 1);
     run.recover();
     run.record("two", End::Valid);
-    // Its recordings are not in doubt, so its camera is not named.
+    // Its only recording is marked as invalid, so its camera is not named.
     run.recover();
+    run.record("three", End::Invalid);
     skipped(&mut run, "SYN-A", 1);
     run.stop();
     run.remove("two.h5");
     let report = run.report();
-    assert_eq!(states(&report), [("one", Doubtful), ("two", Missing)]);
+    assert_eq!(
+        states(&report),
+        [("one", Doubtful), ("two", Missing), ("three", Invalid)]
+    );
     assert_eq!(report.outcome(), Outcome::Inconsistent);
     let text = report.text();
     let sentence = "something is missing or damaged. Doubtful recordings may hold images of \
