@@ -1,6 +1,6 @@
 use std::{fmt, time::Duration};
 
-use crate::{FrameRate, PairingFault};
+use crate::{CaptureId, FrameRate, PairingFault};
 
 /// The generator counts its pulses in 16 bits and starts again at 0. Measured:
 /// 30001 pulses after 37475 read 1940.
@@ -100,6 +100,8 @@ pub struct CameraDeliveries {
 /// One reading of all counters while the pulses are stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundaryReading {
+    /// The capture that ends with this reading or begins after it.
+    pub capture: CaptureId,
     /// Raw pulse count of the camera that owns the generator.
     pub pulse_count: u64,
     pub cameras: Vec<CameraDeliveries>,
@@ -112,6 +114,8 @@ pub enum Unsettled {
         camera: usize,
     },
     CountsChanged,
+    /// The readings belong to different captures.
+    DifferentCaptures,
     /// The readings contain no camera, so there is nothing to compare.
     NoCameras,
 }
@@ -123,6 +127,7 @@ impl fmt::Display for Unsettled {
                 write!(f, "frames of camera {} are still queued", camera + 1)
             }
             Self::CountsChanged => f.write_str("pulse or frame counts still change"),
+            Self::DifferentCaptures => f.write_str("the counts belong to different captures"),
             Self::NoCameras => f.write_str("no camera was read"),
         }
     }
@@ -139,6 +144,10 @@ impl std::error::Error for Unsettled {}
 pub struct QuietBoundary(BoundaryReading);
 
 impl QuietBoundary {
+    pub(crate) const fn capture(&self) -> CaptureId {
+        self.0.capture
+    }
+
     pub(crate) fn camera_count(&self) -> usize {
         self.0.cameras.len()
     }
@@ -150,6 +159,8 @@ impl QuietBoundary {
         let queued = |reading: &BoundaryReading| reading.cameras.iter().position(|c| c.queued > 0);
         if later.cameras.is_empty() {
             Err(Unsettled::NoCameras)
+        } else if earlier.capture != later.capture {
+            Err(Unsettled::DifferentCaptures)
         } else if let Some(camera) = queued(&later).or_else(|| queued(earlier)) {
             Err(Unsettled::FramesQueued { camera })
         } else if *earlier != later {
@@ -376,6 +387,7 @@ mod tests {
             queued: 0,
         });
         BoundaryReading {
+            capture: CaptureId(1),
             pulse_count,
             cameras: cameras.collect(),
         }

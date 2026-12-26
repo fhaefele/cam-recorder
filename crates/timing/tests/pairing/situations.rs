@@ -1,21 +1,22 @@
 //! Named situations. The bounds are covered by the property tests.
 
-use std::{ops::Range, time::Duration};
+use std::ops::Range;
 
 use cam_recorder_timing::{
-    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, Delivery, FrameRate,
-    GroupStatus, Inconclusive, InvalidSegment, MissingFrames, PairingFault, PairingFaultCause,
-    PairingMonitor, PulseRun, QuietBoundary, SegmentProof, Unsettled, capture_deadline,
+    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
+    GroupStatus, Inconclusive, InvalidSegment, MissingFrames, OtherCapture, PairingFault,
+    PairingFaultCause, PairingMonitor, PulseRun, QuietBoundary, SegmentProof, Unsettled,
+    WrongBaseline, capture_deadline,
 };
 
-use crate::simulator::{Camera, Deviation, Rig};
+use crate::simulator::{Camera, Deviation, Rig, Run};
 
 const MS: i64 = 1_000_000;
 
 /// First group that can be confirmed at 200 Hz.
 const START: usize = 17;
 
-fn play(rig: &Rig) -> (PulseRun, Vec<GroupStatus>, Option<PairingFault>) {
+fn play(rig: &Rig) -> (Run, Vec<GroupStatus>, Option<PairingFault>) {
     let mut run = rig.begin();
     let mut seen = Vec::new();
     for group in rig.groups() {
@@ -31,7 +32,7 @@ fn fault(rig: &Rig) -> PairingFault {
     play(rig).2.expect("a fault")
 }
 
-fn confirmed(run: &PulseRun) -> Range<usize> {
+fn confirmed(run: &Run) -> Range<usize> {
     let groups = run.pairing().confirmed();
     groups.start as usize..groups.end as usize
 }
@@ -73,11 +74,11 @@ fn at_least(camera: usize, at_least: u64) -> MissingFrames {
     }
 }
 
-fn judge(groups: Range<usize>, run: &PulseRun) -> SegmentProof {
+fn judge(groups: Range<usize>, run: &Run) -> SegmentProof {
     run.judge(groups.start as u64..groups.end as u64).unwrap()
 }
 
-fn judge_after_the_stop(groups: Range<usize>, run: &mut PulseRun, rig: &Rig) -> SegmentProof {
+fn judge_after_the_stop(groups: Range<usize>, run: &mut Run, rig: &Rig) -> SegmentProof {
     rig.stop(run);
     judge(groups, run)
 }
@@ -85,7 +86,7 @@ fn judge_after_the_stop(groups: Range<usize>, run: &mut PulseRun, rig: &Rig) -> 
 /// Judges groups after a stop at which nothing could be compared.
 fn judge_without_counts(groups: Range<usize>, rig: &Rig) -> SegmentProof {
     let (mut run, _, _) = play(rig);
-    let _ = run.stop(Err(Unsettled::CountsChanged), Duration::from_secs(1));
+    run.stop_unsettled();
     judge(groups, &run)
 }
 
@@ -97,7 +98,7 @@ fn judge_with_counts(groups: Range<usize>, rig: &Rig, received: &[usize]) -> Seg
 }
 
 /// Two steady cameras at 200 Hz up to the given group, and a frame of each.
-fn settled(groups: usize) -> (PulseRun, [Delivery; 2]) {
+fn settled(groups: usize) -> (Run, [Delivery; 2]) {
     let rig = Rig::at(200.0, vec![Camera::steady(groups + 1); 2]);
     let mut run = rig.begin();
     let all = rig.groups();
@@ -837,12 +838,14 @@ fn counts_that_do_not_belong_to_the_groups_prove_nothing() {
     let last = START + 5;
     let late_end = Camera::steady(last + 1).deviating(last, 4 * MS);
     let rig = Rig::at(200.0, vec![Camera::steady(last + 1), late_end]);
-    let shorter = Rig::at(200.0, vec![Camera::steady(last); 2]);
+    let mut shorter = Rig::at(200.0, vec![Camera::steady(last); 2]);
+    shorter.capture = rig.capture;
     let (mut run, _, _) = play(&rig);
     shorter.stop(&mut run);
     assert_eq!(judge(START..last + 1, &run), SegmentProof::Refuted);
 
-    let more_cameras = Rig::at(200.0, vec![Camera::steady(last + 1); 3]);
+    let mut more_cameras = Rig::at(200.0, vec![Camera::steady(last + 1); 3]);
+    more_cameras.capture = rig.capture;
     let (mut run, _, _) = play(&rig);
     more_cameras.stop(&mut run);
     assert_eq!(
@@ -857,7 +860,8 @@ fn counts_that_do_not_belong_to_the_groups_prove_nothing() {
 #[test]
 fn readings_that_count_fewer_frames_than_were_observed_refute_the_run() {
     let rig = Rig::at(200.0, vec![Camera::steady(40); 2]);
-    let shorter = Rig::at(200.0, vec![Camera::steady(30); 2]);
+    let mut shorter = Rig::at(200.0, vec![Camera::steady(30); 2]);
+    shorter.capture = rig.capture;
     let (mut run, _, _) = play(&rig);
     shorter.stop(&mut run);
     assert_eq!(run.audit(), Some(&AuditDecision::Agreed { pulses: 30 }));
@@ -912,21 +916,36 @@ fn frames_that_were_lost_or_not_observed_do_not_refute_the_run() {
 }
 
 #[test]
-fn a_baseline_with_another_number_of_cameras_is_refused() {
+fn a_baseline_of_other_cameras_or_another_capture_is_refused() {
     let timing = Camera::steady(1).timing();
-    let reading = BoundaryReading {
+    let reading = |capture| BoundaryReading {
+        capture,
         pulse_count: 0,
         cameras: vec![CameraDeliveries {
             received: 0,
             queued: 0,
         }],
     };
-    let baseline = QuietBoundary::settled(&reading, reading.clone()).unwrap();
+    let settled = |earlier, later| QuietBoundary::settled(&reading(earlier), reading(later));
+    let (own, other) = (CaptureId(8), CaptureId(7));
+    assert_eq!(settled(other, own), Err(Unsettled::DifferentCaptures));
     let rate = FrameRate::from_hz(200.0).unwrap();
-    let error = PulseRun::begin(rate, &[timing; 2], baseline).err().unwrap();
+    let begin = |cameras: &[CameraTiming], capture| {
+        let baseline = settled(capture, capture).unwrap();
+        PulseRun::begin(own, rate, cameras, baseline).err()
+    };
+    assert_eq!(begin(&[timing], own), None);
+    let error = begin(&[timing; 2], own).unwrap();
     assert_eq!(
         error.to_string(),
         "the frame counts before the start are for 1 cameras, not for 2"
+    );
+    assert_eq!(
+        begin(&[timing], other),
+        Some(WrongBaseline::OtherCapture(OtherCapture {
+            expected: own,
+            received: other,
+        }))
     );
 }
 
@@ -944,13 +963,18 @@ fn a_stop_decides_once_and_only_about_its_own_run() {
     let current = Rig::at(200.0, vec![Camera::steady(24), skipping]);
     let (mut run, _, _) = play(&current);
     assert!(current.is_torn(22));
+    previous.stop(&mut run);
     assert_eq!(run.audit(), None);
+    assert_eq!(judge(22..23, &run), SegmentProof::Open);
+    // Readings that did not settle leave the question open for later ones.
+    run.stop_unsettled();
     assert_eq!(judge(22..23, &run), SegmentProof::Open);
     assert_eq!(
         judge_after_the_stop(22..23, &mut run, &current),
         SegmentProof::Refuted
     );
     previous.stop(&mut run);
+    run.stop_unsettled();
     assert_eq!(judge(22..23, &run), SegmentProof::Refuted);
 }
 

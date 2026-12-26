@@ -4,19 +4,19 @@
 use std::{collections::BTreeSet, ops::RangeInclusive, time::Duration};
 
 use cam_recorder_timing::{
-    FrameRate, PairingFaultCause, PairingMonitor, PulseRun, SegmentProof, capture_deadline,
+    FrameRate, PairingFaultCause, PairingMonitor, SegmentProof, capture_deadline,
 };
 use proptest::prelude::*;
 
-use crate::simulator::{Camera, FIRST_PULSE_NS, Rig};
+use crate::simulator::{Camera, FIRST_PULSE_NS, Rig, Run};
 
 /// Largest value of `longest_delay` at any rate.
 const MOST_LATE: usize = 16;
 
 /// The documented limits at one rate, in ns where they are times.
 #[derive(Clone, Copy, Debug)]
-struct Limits {
-    start: usize,
+pub struct Limits {
+    pub start: usize,
     longest_delay: usize,
     period: i64,
     /// Widest window of whole deviations. The simulated frames come up to 1 ns
@@ -30,7 +30,7 @@ struct Limits {
     before_next: i64,
 }
 
-fn limits(rate_hz: f64) -> Limits {
+pub fn limits(rate_hz: f64) -> Limits {
     let rate = FrameRate::from_hz(rate_hz).unwrap();
     let period = rate.period_ns();
     Limits {
@@ -126,7 +126,7 @@ fn jittering_rig(cameras: RangeInclusive<usize>) -> impl Strategy<Value = Rig> {
 
 /// The same with up to `recorded` groups after settling and this many `regular`
 /// frames for every delay.
-fn rig(
+pub fn rig(
     cameras: RangeInclusive<usize>,
     recorded: usize,
     regular: u32,
@@ -158,9 +158,8 @@ fn rig(
                         deviations: deviations(stretches, pulses, earliest, limits),
                     });
                 Rig {
-                    rate_hz,
                     slow_ppm,
-                    cameras: cameras.collect(),
+                    ..Rig::at(rate_hz, cameras.collect())
                 }
             })
     })
@@ -168,7 +167,7 @@ fn rig(
 
 /// Feeds a rig and checks after every group that nothing false is confirmed or
 /// called on time. Returns the run and the group at which it stopped.
-fn check_claims(rig: &Rig) -> Result<(PulseRun, Option<usize>), TestCaseError> {
+fn check_claims(rig: &Rig) -> Result<(Run, Option<usize>), TestCaseError> {
     let mut run = rig.begin();
     let Limits {
         start,
@@ -345,7 +344,7 @@ proptest! {
         for (camera, pulse) in &skips {
             cameras[camera.index(count)].skipped.insert(pulse.index(start + 2));
         }
-        let rig = Rig { rate_hz, slow_ppm, cameras };
+        let rig = Rig { slow_ppm, ..Rig::at(rate_hz, cameras) };
         let (_, stopped) = check_claims(&rig)?;
         // Cameras that skip equally many pulses while settling belong together
         // again afterwards. Only the counts show that.
@@ -381,7 +380,7 @@ proptest! {
             .collect();
         let camera = camera.index(cameras.len());
         cameras[camera].skipped.insert(pulse);
-        let (run, stopped) = check_claims(&Rig { rate_hz, slow_ppm, cameras })?;
+        let (run, stopped) = check_claims(&Rig { slow_ppm, ..Rig::at(rate_hz, cameras) })?;
         prop_assert!(run.pairing().confirmed().end as usize <= pulse.max(limits.start));
         prop_assert!(stopped.is_some());
     }
@@ -421,7 +420,7 @@ proptest! {
                 .skipping(&[skip]);
             if two_delays { camera.delayed(skip + 1, delay) } else { camera }
         });
-        let rig = Rig { rate_hz, slow_ppm, cameras: cameras.collect() };
+        let rig = Rig { slow_ppm, ..Rig::at(rate_hz, cameras.collect()) };
         let (_, stopped) = check_claims(&rig)?;
         let torn = (start..rig.groups().len()).any(|group| rig.is_torn(group));
         prop_assert!(!torn || stopped.is_some());
@@ -443,7 +442,7 @@ proptest! {
             let skips: &[usize] = if everyone || camera == 1 { &[skip] } else { &[] };
             Camera::steady(90).delayed(0, noise).skipping(skips)
         });
-        let rig = Rig { rate_hz, slow_ppm, cameras: cameras.collect() };
+        let rig = Rig { slow_ppm, ..Rig::at(rate_hz, cameras.collect()) };
         let (mut run, stopped) = check_claims(&rig)?;
         prop_assert!(stopped.is_some());
         let segment = limits.start as u64..skip as u64;
@@ -470,7 +469,7 @@ proptest! {
             })
             .collect();
         cameras[1].skipped.insert(skip);
-        let (run, stopped) = check_claims(&Rig { rate_hz, slow_ppm, cameras })?;
+        let (run, stopped) = check_claims(&Rig { slow_ppm, ..Rig::at(rate_hz, cameras) })?;
         let fault = run.pairing().fault();
         prop_assert_eq!(stopped, Some(skip + 1));
         prop_assert_eq!(fault.map(|fault| fault.first_group() as usize), Some(skip));
