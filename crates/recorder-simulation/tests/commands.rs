@@ -10,7 +10,7 @@ use rustix::{
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    io::{self, Read, pipe},
+    io::{self, Read, Write, pipe},
     path::PathBuf,
     process::{Command, Output, Stdio},
 };
@@ -551,7 +551,9 @@ fn a_check_on_a_read_only_disk_still_reports_everything() {
         (fields.next()? == "squashfs" && fs::read_dir(directory).is_ok()).then_some(directory)
     });
     let Some(directory) = images.next() else {
-        eprintln!("skipped: this machine has no squashfs mount");
+        // The macros would hide this in a test that succeeds.
+        let note = b"skipped: this machine has no squashfs mount\n";
+        io::stderr().write_all(note).unwrap();
         return;
     };
     let session = Session::with(directory, 1);

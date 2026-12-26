@@ -1,8 +1,13 @@
 //! `self`: shell completion and updates.
 
-use crate::{Color, arguments, console, shared::print};
+use crate::{
+    Color, arguments,
+    completion::{self, ShellName},
+    console,
+    shared::print,
+};
 use cam_recorder_events::{Failure, Outcome};
-use clap::{Args, CommandFactory, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Subcommand};
 use std::process::ExitCode;
 
 /// Shell completion and updates
@@ -28,48 +33,12 @@ enum Command {
     Update,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum ShellName {
-    Bash,
-    Zsh,
-    Fish,
-    #[value(name = "powershell")]
-    PowerShell,
-}
-
-impl From<ShellName> for clap_complete::Shell {
-    fn from(shell: ShellName) -> Self {
-        match shell {
-            ShellName::Bash => Self::Bash,
-            ShellName::Zsh => Self::Zsh,
-            ShellName::Fish => Self::Fish,
-            ShellName::PowerShell => Self::PowerShell,
-        }
-    }
-}
-
 pub(crate) fn run<P: CommandFactory>(arguments: &Arguments) -> ExitCode {
     match arguments.command {
-        Command::Completion { shell } => print(&completion::<P>(shell)),
-        Command::Update => update::<P>(),
-    }
-}
-
-fn completion<P: CommandFactory>(shell: ShellName) -> String {
-    let mut command = arguments::command::<P>();
-    let name = command.get_name().to_owned();
-    let mut code = Vec::new();
-    let generator = clap_complete::Shell::from(shell);
-    clap_complete::generate(generator, &mut command, &name, &mut code);
-    let code = String::from_utf8_lossy(&code);
-    match shell {
-        // clap_complete 4.6.12 has two spellings for a program with a hyphen,
-        // so that the code would complete the commands but not their options.
-        ShellName::Bash => {
-            let [wrong, right] = ["__subcmd__", "__"].map(|hyphen| name.replace('-', hyphen));
-            code.replace(&wrong, &right)
+        Command::Completion { shell } => {
+            print(&completion::code(shell, &arguments::command::<P>()))
         }
-        ShellName::Zsh | ShellName::Fish | ShellName::PowerShell => code.into_owned(),
+        Command::Update => update::<P>(),
     }
 }
 

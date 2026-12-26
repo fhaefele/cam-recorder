@@ -1,0 +1,20 @@
+#[path = "../../cli/tests/support/shells.rs"]
+mod shells;
+
+#[test]
+fn shells_complete_commands_options_values_and_paths() {
+    let shells = ["bash", "zsh", "fish", "powershell"];
+    shells::check(
+        env!("CARGO_BIN_EXE_cam-recorder"),
+        &[
+            ("rec", &["record"], &["check"]),
+            ("record --", &["--config", "--json"], &["--effective-toml"]),
+            ("list --color al", &["always"], &["never"]),
+            ("check --config syn", &["synthetic.h5"], &[]),
+            ("inspect --", &["--json", "--effective-toml"], &["--config"]),
+            ("inspect syn", &["synthetic.h5", "synthetic-session"], &[]),
+            ("self ", &["completion", "update"], &["record"]),
+            ("self completion ", &shells, &["synthetic.h5"]),
+        ],
+    );
+}

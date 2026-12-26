@@ -10,6 +10,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod arguments;
+mod completion;
 pub mod console;
 mod inspect;
 mod maintenance;

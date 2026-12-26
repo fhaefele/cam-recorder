@@ -320,50 +320,9 @@ fn an_update_says_that_it_has_no_source_and_changes_nothing() {
     }
 }
 
-/// Lets bash complete the last of `words` with the code that the program prints.
-fn completed(directory: &Path, words: &[&str]) -> Vec<String> {
-    const SCRIPT: &str = r#"
-        source <("$RECORDER" self completion bash)
-        COMP_WORDS=("$@")
-        COMP_CWORD=$(($# - 1))
-        registered=$(complete -p "$1")
-        registered=${registered#*-F }
-        ${registered%% *} "$1" "${COMP_WORDS[COMP_CWORD]}" "${COMP_WORDS[COMP_CWORD-1]}"
-        printf '%s\n' "${COMPREPLY[@]}"
-    "#;
-    let output = Command::new("bash")
-        .args(["--norc", "-c", SCRIPT, "bash"])
-        .args(words)
-        .env("RECORDER", env!("CARGO_BIN_EXE_cam-recorder"))
-        .current_dir(directory)
-        .output()
-        .unwrap();
-    assert_eq!(text(&output.stderr), "");
-    let mut replies: Vec<_> = text(&output.stdout).lines().map(str::to_owned).collect();
-    replies.retain(|reply| !reply.is_empty());
-    replies
-}
-
 #[test]
-fn bash_completes_commands_options_values_and_paths() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::write(directory.path().join("synthetic.toml"), "").unwrap();
-    let completed = |words: &[&str]| completed(directory.path(), words);
-    assert_eq!(completed(&["cam-recorder", "rec"]), ["record"]);
-    assert_eq!(completed(&["cam-recorder", "record", "--j"]), ["--json"]);
-    assert_eq!(
-        completed(&["cam-recorder", "list", "--color", "al"]),
-        ["always"]
-    );
-    assert_eq!(
-        completed(&["cam-recorder", "check", "--config", "syn"]),
-        ["synthetic.toml"]
-    );
-    let shells = completed(&["cam-recorder", "self", "completion", ""]);
-    for shell in ["bash", "zsh", "fish", "powershell"] {
-        assert!(shells.iter().any(|reply| reply == shell), "{shells:?}");
-        let code = recorder(&["self", "completion", shell]);
-        assert!(code.status.success());
-        assert!(text(&code.stdout).contains("effective-toml"));
-    }
+fn powershell_gets_code_too() {
+    let code = recorder(&["self", "completion", "powershell"]);
+    assert!(code.status.success());
+    assert!(text(&code.stdout).contains("'--effective-toml'"));
 }

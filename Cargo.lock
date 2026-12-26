@@ -193,6 +193,7 @@ dependencies = [
  "cam-recorder-events",
  "clap",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
