@@ -93,14 +93,16 @@ impl Expectations {
         self.waiting.len() < before
     }
 
-    /// Leaves an operation at most this much time.
-    pub fn shorten(&mut self, operation: Operation, limit: Duration, now: Instant) {
+    /// Leaves an operation at most this much time, from when the process can read a
+    /// new request.
+    pub fn ask_again(&mut self, operation: Operation, limit: Duration, now: Instant) {
         // The time until now was not a part of this limit.
         self.look(Duration::ZERO, now);
-        for expected in &mut self.waiting {
-            if expected.operation == operation {
-                expected.left = expected.left.min(limit);
-            }
+        let mut waiting = self.waiting.iter();
+        if let Some(index) = waiting.position(|expected| expected.operation == operation) {
+            let mut expected = self.waiting.remove(index);
+            expected.left = expected.left.min(limit);
+            self.waiting.push(expected);
         }
     }
 
@@ -176,9 +178,9 @@ mod tests {
             self.expected.expect(operation, limit, self.now);
         }
 
-        fn shorten(&mut self, operation: Operation, milliseconds: u64) {
+        fn ask_again(&mut self, operation: Operation, milliseconds: u64) {
             let limit = Duration::from_millis(milliseconds);
-            self.expected.shorten(operation, limit, self.now);
+            self.expected.ask_again(operation, limit, self.now);
         }
 
         /// Without a message.
@@ -230,6 +232,19 @@ mod tests {
         clock.expected.end(Operation::TakePool);
         clock.pass(500);
         assert_eq!(clock.next(), Some((Operation::RaiseAcknowledgement, 500)));
+    }
+
+    #[test]
+    fn a_request_during_a_handover_has_its_whole_time_afterwards() {
+        let mut clock = Clock::new();
+        clock.expect(Operation::LowerAcknowledgement, 60_000);
+        clock.expect(Operation::TakePool, 9000);
+        clock.ask_again(Operation::LowerAcknowledgement, 1000);
+        clock.pass(6000);
+        assert_eq!(clock.next(), Some((Operation::TakePool, 3000)));
+        clock.expected.end(Operation::TakePool);
+        clock.pass(400);
+        assert_eq!(clock.next(), Some((Operation::LowerAcknowledgement, 600)));
     }
 
     #[test]
@@ -303,12 +318,12 @@ mod tests {
         clock.expect(Operation::Stop, 6000);
         clock.pass(1000);
         clock.expect(Operation::DeliverGroup, 2000);
-        clock.shorten(Operation::Stop, 9000);
+        clock.ask_again(Operation::Stop, 9000);
         clock.expected.end(Operation::DeliverGroup);
         assert_eq!(clock.next(), Some((Operation::Stop, 5000)));
         // Nobody has looked for a while.
         clock.now += Duration::from_millis(350);
-        clock.shorten(Operation::Stop, 700);
+        clock.ask_again(Operation::Stop, 700);
         clock.pass(600);
         assert_eq!(clock.next(), Some((Operation::Stop, 100)));
     }

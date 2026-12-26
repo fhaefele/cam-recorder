@@ -387,7 +387,7 @@ impl<'a> CameraProcess<'a> {
             return;
         }
         let limit = self.supervisor.limits.acknowledgement;
-        self.expected.shorten(lowering, limit, Instant::now());
+        self.expected.ask_again(lowering, limit, Instant::now());
         match encode(ToCameras::LowerAcknowledgement) {
             Ok(bytes) => self.send(&bytes),
             Err(error) => self.failure = Some(Failure::WrongMessage(error.to_string())),
