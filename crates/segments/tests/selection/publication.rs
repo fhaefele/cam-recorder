@@ -49,11 +49,11 @@ fn a_wrong_time_base_opens_a_proven_segment_again() {
         let NotCleared::Undecided(slot) = refusal.unwrap_err() else {
             panic!("only the audit can decide");
         };
-        let audit = match audited {
-            true => Ok(rig.audit()),
-            false => Err("no pulse count".into()),
+        let contradicts = match audited {
+            true => rig.end(),
+            false => rig.end_unread(),
         };
-        assert!(!rig.selector.end_acquisition(audit));
+        assert!(!contradicts);
         // The next acquisition says nothing about this segment.
         rig.restart(window(1, 1)).unwrap();
         rig.settle();
@@ -82,7 +82,7 @@ fn what_a_wrong_time_base_leaves_of_a_segment_waits_for_the_audit() {
     rig.delays[1].push_back(-60);
     assert_eq!(rig.observe().faults.len(), 1);
     assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
-    assert!(!rig.selector.end_acquisition(Err("no pulse count".into())));
+    assert!(!rig.end_unread());
     let (segment, outcome) = rig.publish();
     assert_eq!(frame_ids(&segment), [[1, 2], [1, 2]]);
     let doubt = "Frame Trigger correspondence could not be confirmed: no pulse count";

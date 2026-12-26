@@ -136,6 +136,11 @@ impl<H> Capture<H> {
         losses.extend(failure.map(|failure| Loss::Acknowledgement { failure }));
         let claim = Claim {
             whole_groups: self.whole_groups(),
+            kept: self
+                .frames
+                .iter()
+                .map(|frames| self.groups.start..self.groups.start + frames.len() as u64)
+                .collect(),
             end_group: self.groups.end,
             losses,
             ended: self.ended,

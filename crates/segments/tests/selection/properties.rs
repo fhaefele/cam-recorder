@@ -1,7 +1,8 @@
 //! Random sessions against rules that hold in every order of events.
 //!
 //! The simulation knows which pulse exposed a frame. The selector only gets the
-//! frames, and the real pairing check and pulse audit judge them.
+//! frames, and the real pairing check judges them. Every camera can have an
+//! incident in every group, also after earlier ones.
 
 use crate::rig::*;
 use cam_recorder_events::{Decision, Fault, FaultEvidence, HostNanos};
@@ -45,23 +46,24 @@ enum Step {
     Reopen,
 }
 
-#[derive(Clone, Debug)]
-struct Arrival {
-    what: Incident,
-    camera: prop::sample::Index,
-}
+/// What happens to each camera in a group.
+type Arrival = [Incident; 4];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Incident {
     Nothing,
     /// The frame is late and the next one is not.
     Delay,
-    /// The camera skips a pulse and its frame numbers stay consecutive.
+    /// The camera skips pulses and its frame numbers stay consecutive.
     SkippedPulse,
     /// The frame comes before its pulse could have caused it.
     TooEarly,
+    /// The driver loses frames without a report.
     Gap,
-    Damage,
+    /// The driver reports the frame as damaged.
+    Damage {
+        has_time: bool,
+    },
     /// The camera delivers nothing before the deadline.
     Silence,
 }
@@ -106,10 +108,12 @@ struct Incidents {
     outside: Vec<u64>,
     /// Groups with a damaged or missing frame or a gap.
     losses: Vec<u64>,
-    /// The first group with frames of different pulses.
-    mispaired_from: Option<u64>,
-    /// The camera that skipped a pulse there.
-    behind: usize,
+    /// By group and camera, the pulse that caused the frame.
+    pulses: Vec<Vec<u64>>,
+    /// The groups in which the camera was last late.
+    late: [Option<u64>; 4],
+    /// A camera did not answer a pulse, but numbers its frames as if it had.
+    skipped: bool,
     /// The timestamps contradicted each other.
     unclear: bool,
     /// Whether pulses and frames were compared at the end.
@@ -163,7 +167,8 @@ impl Session {
             usable: true,
             incidents: vec![Incidents::default()],
             closed: false,
-            reopened: HostNanos(0),
+            // The rig starts then.
+            reopened: HostNanos(1000),
             stopped: false,
             requests: 0,
             rejected: 0,
@@ -256,59 +261,88 @@ impl Session {
 
     fn group(&mut self, arrival: &Arrival) {
         let index = self.rig.next_group;
-        let camera = arrival.camera.index(self.rig.cameras);
-        // Two of them could cancel each other out, which no check can see.
-        let calm = self.incidents().mispaired_from.is_none() && !self.incidents().unclear;
-        let mut what = arrival.what;
-        match what {
-            Incident::SkippedPulse if calm && self.rig.cameras > 1 => {
-                self.rig.skipped[camera] += 1;
-                self.incidents().mispaired_from = Some(index);
-                self.incidents().behind = camera;
+        // Late, lost or damaged in this group.
+        let mut local = 0;
+        let mut silent = Vec::new();
+        for (camera, &what) in arrival.iter().enumerate().take(self.rig.cameras) {
+            let incidents = self.incidents.last_mut().unwrap();
+            let was_late = incidents.late[camera].is_some_and(|late| late + 1 == index);
+            match what {
+                Incident::SkippedPulse => {
+                    self.rig.skipped[camera] += 1;
+                    incidents.skipped = true;
+                }
+                // Such a frame can make a skipped pulse look like a delay. No camera
+                // sends one, so it only shows what a wrong clock does.
+                Incident::TooEarly if !incidents.skipped => {
+                    self.rig.delays[camera].push_back(-60);
+                    incidents.unclear = true;
+                }
+                // Two late frames in a row have to come closer to their pulses.
+                Incident::Delay if !was_late => {
+                    self.rig.delays[camera].push_back(60);
+                    incidents.late[camera] = Some(index);
+                }
+                // Nothing comes before the first frame.
+                Incident::Gap if index > 0 => {
+                    self.rig.lose(camera, 1);
+                    local += 1;
+                }
+                Incident::Damage { .. } => local += 1,
+                Incident::Silence => silent.push(camera_id(camera)),
+                Incident::Nothing | Incident::TooEarly | Incident::Delay | Incident::Gap => {}
             }
-            Incident::TooEarly if calm => {
-                self.rig.delays[camera].push_back(-60);
-                self.incidents().unclear = true;
-            }
-            Incident::Delay => self.rig.delays[camera].push_back(60),
-            // Nothing comes before the first frame.
-            Incident::Gap if index > 0 => self.rig.lost_ids[camera] += 1,
-            Incident::Damage | Incident::Silence => {}
-            _ => what = Incident::Nothing,
         }
         let mut group = self.rig.next();
-        match what {
-            Incident::Damage => {
-                let frame = group.frames[camera].as_mut().unwrap();
-                frame.image = Err(damage(DamageKind::Corrupt));
+        for (&what, slot) in arrival.iter().zip(&mut group.frames) {
+            match what {
+                Incident::Damage { has_time } => {
+                    let frame = slot.as_mut().unwrap();
+                    frame.image = Err(damage(DamageKind::Corrupt));
+                    if !has_time {
+                        frame.timestamp_ns = None;
+                    }
+                }
+                Incident::Silence => *slot = None,
+                _ => {}
             }
-            Incident::Silence => group.frames[camera] = None,
-            _ => {}
         }
-        let is_loss = matches!(what, Incident::Damage | Incident::Gap | Incident::Silence);
-        if is_loss {
-            self.incidents().losses.push(index);
+        let pulses = self.rig.skipped.iter().map(|skipped| index + skipped);
+        let pulses = pulses.collect();
+        let incidents = self.incidents();
+        incidents.pulses.push(pulses);
+        if local > 0 || !silent.is_empty() {
+            incidents.losses.push(index);
         }
+        // Only these can make the timestamps contradict each other.
+        let may_mispair = incidents.skipped || incidents.unclear;
 
-        let observed = self.rig.selector.observe(group).unwrap();
+        let observed = self.rig.observe_group(group);
         if observed.window_complete {
             assert!(self.usable && self.capturing);
             self.capturing = false;
         }
-        // The pairing check names only its first gap. The segment lists all.
-        let is_known = !self.usable || what == Incident::Gap && self.incidents().losses.len() > 1;
-        assert!(!is_loss || is_known || !observed.faults.is_empty());
-        if !observed.faults.is_empty() {
-            assert!(is_loss || !calm || what != Incident::Nothing);
-            let is_local = |fault: &Fault| {
-                matches!(
-                    fault.evidence,
-                    FaultEvidence::FailedObservation(_) | FaultEvidence::DeliveryIdDiscontinuity(_)
-                )
-            };
+        let is_local = |fault: &&Fault| {
+            matches!(
+                fault.evidence,
+                FaultEvidence::FailedObservation(_) | FaultEvidence::DeliveryIdDiscontinuity(_)
+            )
+        };
+        let faults = &observed.faults;
+        let found = faults.iter().filter(is_local).count();
+        let others = faults.len() - found;
+        if self.usable {
+            assert_eq!(found, local, "{faults:?}");
+            for camera in &silent {
+                assert!(faults.iter().any(|fault| fault.reason.contains(camera)));
+            }
+        }
+        let is_expected = !silent.is_empty() || may_mispair;
+        assert!(others == 0 || is_expected, "{faults:?}");
+        if !faults.is_empty() {
             self.close(if self.auto_recovery {
                 AfterFault::Recover
-            } else if observed.faults.iter().all(is_local) {
+            } else if others == 0 {
                 AfterFault::FinishThenStop
             } else {
                 AfterFault::Stop
@@ -339,7 +373,6 @@ impl Session {
 
     fn request(&mut self, old: bool, early: bool, meanwhile: Vec<Meanwhile>, end: DecisionEnd) {
         let mut request = self.rig.key_press();
-        let old = old && self.reopened.0 > 0;
         if old {
             request.detected_ns.0 = self.reopened.0 - 1;
         }
@@ -510,15 +543,31 @@ impl Session {
         let end = expected.first_group + total as u64;
         let mut sizes = segment.cameras.iter().map(|camera| camera.frames.len());
         let full = sizes.all(|size| size == total);
+        // Whether all frames that are here come from the pulses of their positions.
+        let cameras = segment.cameras.iter().enumerate();
+        let mut first_pulses = cameras.flat_map(|(camera, frames)| {
+            let positions = 0..frames.frames.len() as u64;
+            positions.map(move |position| {
+                let group = (expected.first_group + position) as usize;
+                incidents.pulses[group][camera].checked_sub(position)
+            })
+        });
+        let first_pulse = first_pulses.next();
+        let is_paired = first_pulses.all(|pulse| Some(pulse) == first_pulse);
+        let doubts = |loss: &Loss| matches!(loss, Loss::Correspondence(_));
+        assert!(
+            is_paired || outcome.losses().any(doubts),
+            "{outcome:?} hides wrong pairs"
+        );
         let concerned = |first: &u64| *first < end;
         let is_spotless = full
+            && is_paired
             && !expected.acknowledgement_failed
             && !incidents.outside.iter().any(concerned)
-            && !incidents.losses.iter().any(concerned)
-            && !incidents.mispaired_from.iter().any(concerned);
+            && !incidents.losses.iter().any(concerned);
         // The unusual cases in which good groups are given up.
         let is_certain = !incidents.unclear
-            && incidents.mispaired_from.is_none()
+            && !incidents.skipped
             && incidents.losses.is_empty()
             && incidents.audited != Some(false);
         match outcome {
@@ -541,26 +590,21 @@ impl Session {
                 assert!(full);
                 assert!(!is_spotless || !is_certain, "{:?}", loss_texts(outcome));
             }
-            SegmentOutcome::Incomplete { losses, .. } => {
+            SegmentOutcome::Incomplete { .. } => {
                 self.published.incomplete += 1;
                 assert!(!full);
-                // Frames of a skipped pulse are taken away. If that is not
-                // possible, the text says so.
-                let kept = segment.cameras[incidents.behind].frames.len() as u64;
-                let end = expected.first_group + kept;
-                let mispaired = kept > 0 && incidents.mispaired_from.is_some_and(|n| n < end);
-                let doubts = |loss: &Loss| matches!(loss, Loss::Correspondence(_));
-                assert!(!mispaired || losses.iter().any(doubts), "{outcome:?}");
             }
         }
     }
 
     fn end_acquisition(&mut self, audited: bool) {
-        let audit = match audited {
-            true => Ok(self.rig.audit()),
-            false => Err("no pulse count".into()),
+        let contradicts = match audited {
+            true => self.rig.end(),
+            false => self.rig.end_unread(),
         };
-        let _ = self.rig.selector.end_acquisition(audit);
+        let incidents = self.incidents();
+        let may_contradict = incidents.skipped || incidents.unclear || !incidents.losses.is_empty();
+        assert!(!contradicts || may_contradict);
         self.incidents().audited = Some(audited);
         self.usable = false;
         self.capturing = false;
@@ -594,7 +638,9 @@ impl Session {
         self.rejections.clear();
         assert!(!self.rig.selector.is_eligible());
         if settle {
-            self.rig.settle();
+            for _ in 0..self.rig.settling_groups() {
+                self.group(&[Incident::Nothing; 4]);
+            }
         }
     }
 
@@ -613,17 +659,30 @@ impl Session {
 }
 
 fn arrival() -> impl Strategy<Value = Arrival> {
-    let what = prop_oneof![
-        150 => Just(Incident::Nothing),
-        20 => Just(Incident::Delay),
-        4 => Just(Incident::SkippedPulse),
-        1 => Just(Incident::TooEarly),
+    let incident = || {
+        prop_oneof![
+            300 => Just(Incident::Nothing),
+            20 => Just(Incident::Delay),
+            4 => Just(Incident::SkippedPulse),
+            1 => Just(Incident::TooEarly),
+            2 => Just(Incident::Gap),
+            2 => any::<bool>().prop_map(|has_time| Incident::Damage { has_time }),
+            1 => Just(Incident::Silence),
+        ]
+    };
+    // Incidents rarely come alone.
+    let busy = prop_oneof![
+        5 => Just(Incident::Nothing),
+        1 => Just(Incident::Delay),
+        1 => Just(Incident::SkippedPulse),
         1 => Just(Incident::Gap),
-        1 => Just(Incident::Damage),
+        1 => any::<bool>().prop_map(|has_time| Incident::Damage { has_time }),
         1 => Just(Incident::Silence),
     ];
-    let camera = any::<prop::sample::Index>();
-    (what, camera).prop_map(|(what, camera)| Arrival { what, camera })
+    prop_oneof![
+        30 => prop::array::uniform4(incident()),
+        1 => prop::array::uniform4(busy),
+    ]
 }
 
 fn after_fault() -> impl Strategy<Value = AfterFault> {

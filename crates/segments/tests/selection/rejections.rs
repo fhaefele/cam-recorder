@@ -17,9 +17,9 @@ fn a_recording_lists_the_requests_before_its_handoff_in_order_of_detection() {
     rig.groups(1);
     rig.trigger();
     for (detected, source) in [
-        (120, RequestSource::Keyboard),
-        (110, RequestSource::Keyboard),
-        (110, RequestSource::FrontGpi0),
+        (2120, RequestSource::Keyboard),
+        (2110, RequestSource::Keyboard),
+        (2110, RequestSource::FrontGpi0),
     ] {
         let mut request = rig.key_press();
         request.detected_ns = HostNanos(detected);
@@ -39,9 +39,9 @@ fn a_recording_lists_the_requests_before_its_handoff_in_order_of_detection() {
     assert_eq!(
         rows,
         [
-            (110, "front-gpi0", "capturing_post"),
-            (110, "keyboard", "capturing_post"),
-            (120, "keyboard", "capturing_post"),
+            (2110, "front-gpi0", "capturing_post"),
+            (2110, "keyboard", "capturing_post"),
+            (2120, "keyboard", "capturing_post"),
         ]
     );
 

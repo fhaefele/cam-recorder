@@ -1,17 +1,15 @@
 use crate::{
-    Acknowledgement, AcquisitionSettings, Admission, AfterFault, Boundary, Clearance, Commitment,
-    Group, Handoff, InvalidGroup, NoAcknowledgementExpected, NotCleared, NotReady, NotRecording,
-    Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome, Slot, Ticket,
-    TriggerRequest,
-    acquisition::Acquisition,
+    Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
+    Group, Handoff, NoAcknowledgementExpected, NotCleared, NotReady, NotRecording, Obstacle,
+    OutputSwitch, Rejection, RestartRefused, SegmentOutcome, Slot, Ticket, TriggerRequest,
+    acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
-    fault::{Finding, damaged_frames},
     publication::{Outstanding, Standing},
     rejection::RejectionHistory,
 };
 use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, RejectionReason};
-use cam_recorder_timing::AuditDecision;
-use std::{collections::VecDeque, num::NonZeroU64};
+use cam_recorder_timing::{PulseCountError, QuietBoundary};
+use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -103,8 +101,8 @@ pub struct Selector<H> {
     accepted: u64,
     output: Output,
     rejections: RejectionHistory,
-    /// When requests were accepted again, and the answer to older ones.
-    reopened: Option<(HostNanos, RejectionReason)>,
+    /// Since when requests are accepted, and the answer to older ones.
+    opened: (HostNanos, RejectionReason),
 }
 
 /// The acknowledgement output as far as requests are concerned.
@@ -119,10 +117,14 @@ enum Output {
 
 impl<H> Selector<H> {
     /// The pulses are about to start. Requests are accepted once the pairing
-    /// check has settled and the pre-trigger window is full.
+    /// check has settled and the pre-trigger window is full. Those that were
+    /// detected before `now` are refused.
     ///
-    /// With `auto_recovery` a fault that a group shows leads to a recovery.
-    /// Without it the session ends.
+    /// With `auto_recovery` a fault that a group shows ends an open capture and
+    /// leads to a recovery. Without it the session ends, but first the open
+    /// capture goes on for as long as every camera delivers a frame for every
+    /// group and nothing shows that they belong to different Frame Triggers. So
+    /// lost images and gaps make a segment invalid, and everything else ends it.
     ///
     /// # Panics
     ///
@@ -131,10 +133,11 @@ impl<H> Selector<H> {
         camera_ids: Vec<String>,
         capacity: NonZeroU64,
         auto_recovery: bool,
-        settings: &AcquisitionSettings,
+        now: HostNanos,
+        start: AcquisitionStart,
     ) -> Self {
         Self {
-            acquisition: Acquisition::new(camera_ids.len(), settings),
+            acquisition: Acquisition::new(camera_ids.len(), start),
             camera_ids,
             capacity,
             auto_recovery,
@@ -146,7 +149,7 @@ impl<H> Selector<H> {
             accepted: 0,
             output: Output::Ready,
             rejections: RejectionHistory::default(),
-            reopened: None,
+            opened: (now, RejectionReason::NotArmed),
         }
     }
 
@@ -199,39 +202,20 @@ impl<H> Selector<H> {
     }
 
     /// Takes the next group of the acquisition, also if cameras are missing in it
-    /// or a fault was found before. Groups after the end are released.
+    /// or a fault was found before, because every frame counts for the pairing.
+    /// Groups after the end are released.
     ///
-    /// Damaged frames, gaps and wrong pairing are found here. What a group
-    /// cannot show is reported with [`fault`](Self::fault).
-    ///
-    /// An invalid group is released and changes nothing. It has to be reported
-    /// as a fault.
-    pub fn observe(&mut self, group: Group<H>) -> Result<Observed, InvalidGroup> {
-        let acquisition = &mut self.acquisition;
-        if acquisition.evidence.pairing.has_ended() {
-            return Ok(Observed::default());
-        }
-        acquisition.check(&group)?;
-        let index = group.index;
-        let is_usable = acquisition.is_usable();
-        let mut findings = Vec::new();
-        if is_usable {
-            let previous = acquisition.last_frame_ids();
-            let faults = damaged_frames(&group, &previous, &self.camera_ids);
-            if !faults.is_empty() {
-                findings.push(Finding {
-                    faults,
-                    first_group: index,
-                    on_time: Vec::new(),
-                    can_finish: true,
-                });
-            }
-        }
-        let pairing = &mut acquisition.evidence.pairing;
-        findings.extend(pairing.observe(&group, &self.camera_ids));
-        acquisition.advance(&group);
-
+    /// Missing and damaged frames, gaps and wrong pairing are found here. What a
+    /// group cannot show is reported with [`fault`](Self::fault). A group that
+    /// cannot follow the one before it ends the session.
+    pub fn observe(&mut self, mut group: Group<H>) -> Observed {
         let mut observed = Observed::default();
+        if self.acquisition.evidence.pairing.has_ended() {
+            return observed;
+        }
+        let index = self.acquisition.next_group();
+        let findings = self.acquisition.assess(&group, &self.camera_ids);
+        group.index = index;
         if let Some(mut capture) = self.capture.take() {
             capture.push(group);
             if capture.is_full() {
@@ -243,10 +227,19 @@ impl<H> Selector<H> {
         } else if self.needs_history() {
             self.acquisition.remember(group);
         }
-        for finding in findings {
-            observed.faults.extend(self.apply(finding));
+        if let Some(findings) = findings {
+            observed.faults = self.apply(findings);
         }
-        Ok(observed)
+        observed
+    }
+
+    /// Follows the pulse counter while pulses are generated, so that no wrap is
+    /// missed, see [`PulseRun::sample_pulses`](cam_recorder_timing::PulseRun::sample_pulses).
+    pub fn sample_pulses(&mut self, count: u64, elapsed: Duration) -> Result<u64, PulseCountError> {
+        self.acquisition
+            .evidence
+            .pairing
+            .sample_pulses(count, elapsed)
     }
 
     /// Without this, images would be held for a segment that cannot come.
@@ -257,25 +250,24 @@ impl<H> Selector<H> {
         }
     }
 
-    /// Closes admission because of what a group shows. Returns the new faults.
-    fn apply(&mut self, finding: Finding) -> Vec<Fault> {
-        let after = match (self.auto_recovery, finding.can_finish) {
-            (true, _) => AfterFault::Recover,
-            (false, true) => AfterFault::FinishThenStop,
-            (false, false) => AfterFault::Stop,
+    /// Closes admission because of what a group shows.
+    fn apply(&mut self, findings: Findings) -> Vec<Fault> {
+        let after = match (findings.rest, self.auto_recovery) {
+            (Rest::Impossible, _) | (Rest::Useless, false) => AfterFault::Stop,
+            (_, true) => AfterFault::Recover,
+            (Rest::Fits, false) => AfterFault::FinishThenStop,
         };
         if after != AfterFault::FinishThenStop {
-            let cause = finding.faults.first().map_or("", |fault| &fault.reason);
+            let cause = findings.faults.first().map_or("", |fault| &fault.reason);
             self.captured.extend(self.capture.take());
             for segment in &mut self.captured {
-                segment.cut(finding.first_group, &finding.on_time, cause);
+                for (first_group, on_time) in &findings.cuts {
+                    segment.cut(*first_group, on_time, cause);
+                }
             }
         }
         self.close(after);
-        let evidence = &mut self.acquisition.evidence;
-        let mut faults = finding.faults;
-        faults.retain(|fault| evidence.add(fault.clone(), finding.first_group));
-        faults
+        findings.faults
     }
 
     /// Decides whether a request may go on. Everything but its boundary and
@@ -307,9 +299,8 @@ impl<H> Selector<H> {
                 RejectionReason::NotArmed
             });
         }
-        if let Some((time, reason)) = &self.reopened
-            && request.is_some_and(|request| request.detected_ns < *time)
-        {
+        let (opened_ns, reason) = &self.opened;
+        if request.is_some_and(|request| request.detected_ns < *opened_ns) {
             return Some(reason.clone());
         }
         let began_while_filling = request.is_some_and(|request| request.began_while_filling);
@@ -488,23 +479,30 @@ impl<H> Selector<H> {
     }
 
     /// The pulses are stopped and no further group will come. An open capture
-    /// ends as incomplete. `audit` compares pulses and frames, or says why that
-    /// is not possible.
+    /// ends as incomplete. `end` is the state of the counters after the stop, or
+    /// says why it could not be read. `elapsed` counts from the last pulse sample.
     ///
-    /// Observe every group before this, because the audit counts them. If this
-    /// is called again, the first audit stays.
+    /// Observe every group before this, because the comparison counts them. If this
+    /// is called again, the first end stays.
     ///
-    /// Returns whether the audit is an integrity fault of its own. It then also
-    /// casts doubt on segments of this acquisition that are already published.
+    /// Returns how the numbers of pulses and frames contradict the timestamps. That
+    /// is an integrity fault of its own, which also casts doubt on segments of this
+    /// acquisition that are already published.
     #[must_use = "a contradiction has to be reported"]
-    pub fn end_acquisition(&mut self, audit: Result<AuditDecision, String>) -> bool {
+    pub fn end_acquisition(
+        &mut self,
+        end: Result<QuietBoundary, String>,
+        elapsed: Duration,
+    ) -> Option<String> {
         if let Some(mut capture) = self.capture.take() {
             capture.end("acquisition stopped before the segment was complete");
             self.captured.push_back(capture);
         }
-        let contradicts = self.acquisition.evidence.pairing.end(audit);
+        let pairing = &mut self.acquisition.evidence.pairing;
+        pairing.end(end, elapsed);
+        let contradiction = pairing.contradiction(&self.camera_ids);
         self.release_history();
-        contradicts
+        contradiction
     }
 
     fn release_history(&mut self) {
@@ -521,15 +519,16 @@ impl<H> Selector<H> {
             return Err(Waiting::ForAcknowledgement);
         };
         let evidence = &self.acquisition.evidence;
-        let proof = evidence
-            .proof(oldest.whole_groups(), &self.camera_ids)
+        let objections = evidence
+            .pairing
+            .objections(oldest.whole_groups(), &self.camera_ids)
             .ok_or(Waiting::ForPairing)?;
         let acknowledgement = acknowledgement.clone();
         let oldest = self.captured.pop_front().ok_or(Waiting::ForSegment)?;
         let recording_number = oldest.recording_number;
         let rejections = self.rejections.take();
         let (segment, claim) = oldest.split(acknowledgement, &self.camera_ids, rejections);
-        let provisional_outcome = evidence.outcome(&claim, proof);
+        let provisional_outcome = evidence.outcome(&claim, objections, &self.camera_ids);
         self.handed_over.push(Outstanding {
             recording_number,
             standing: Standing::Current(claim),
@@ -612,7 +611,7 @@ impl<H> Selector<H> {
     /// # Panics
     ///
     /// If there is not one timing per camera.
-    pub fn restart(&mut self, settings: &AcquisitionSettings) -> Result<(), RestartRefused> {
+    pub fn restart(&mut self, start: AcquisitionStart) -> Result<(), RestartRefused> {
         if !matches!(self.phase, Phase::Tuning | Phase::Recovering { .. }) {
             return Err(RestartRefused::NotClosed);
         }
@@ -636,7 +635,7 @@ impl<H> Selector<H> {
             // Startup proved again that the output is low.
             self.output = Output::Ready;
         }
-        self.acquisition = Acquisition::new(self.camera_ids.len(), settings);
+        self.acquisition = Acquisition::new(self.camera_ids.len(), start);
         self.rejections = RejectionHistory::default();
         Ok(())
     }
@@ -658,7 +657,9 @@ impl<H> Selector<H> {
             return Err(NotReady::NoFreeSlot);
         }
         self.phase = phase;
-        self.reopened = reason.map(|reason| (now, reason));
+        if let Some(reason) = reason {
+            self.opened = (now, reason);
+        }
         self.release_history();
         self.finish_draining();
         Ok(())

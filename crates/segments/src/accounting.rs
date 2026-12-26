@@ -1,5 +1,5 @@
 use crate::{Damage, DamageKind, Frame};
-use cam_recorder_events::{Fault, FaultEvidence, FrameIdSource, FrameSource};
+use cam_recorder_events::{Fault, FrameIdSource, FrameSource};
 use cam_recorder_model::SegmentWindow;
 use std::fmt;
 
@@ -208,21 +208,4 @@ pub(crate) fn frame_losses<H>(
         }
     }
     losses
-}
-
-/// Whether the evidence within the frames already says what the fault says.
-pub(crate) fn is_listed(fault: &Fault, losses: &[Loss]) -> bool {
-    match &fault.evidence {
-        FaultEvidence::DeliveryIdDiscontinuity(gap) => losses.iter().any(|loss| {
-            matches!(loss, Loss::Skipped { camera_id, previous_frame_id, next_frame_id, .. }
-                if *camera_id == gap.camera_id
-                    && Some(*previous_frame_id) == gap.previous_frame_id
-                    && Some(*next_frame_id) == gap.frame_id)
-        }),
-        FaultEvidence::FailedObservation(failed) => losses.iter().any(|loss| {
-            matches!(loss, Loss::Reported { camera_id, frame_id, .. }
-                if *camera_id == failed.camera_id && Some(*frame_id) == failed.frame_id)
-        }),
-        _ => false,
-    }
 }

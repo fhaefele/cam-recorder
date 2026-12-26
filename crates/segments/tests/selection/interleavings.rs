@@ -13,7 +13,7 @@ use cam_recorder_segments::*;
 /// | `group`, `late` | a group arrives, whose pairing is known at once or only one group later |
 /// | `request` | a request that is committed at once if admitted, with the output high |
 /// | `admit`, `commit`, `timeout`, `no-name` | the steps of one slow request |
-/// | `old`, `early` | a request detected before the last reopening, or begun while filling |
+/// | `old`, `early` | a request detected before the start or the last reopening, or begun while filling |
 /// | `low`, `low-fails` | the output is switched back |
 /// | `write`, `release`, `release-newest` | a segment goes to a writer, a writer publishes it |
 /// | `open` | the finished segment waits for its proof |
@@ -186,6 +186,8 @@ const CASES: &[Case] = &[
         "accepted writer_busy", "", State::Armed),
     case("the history does not reach into the last segment", (3, 1, 2), "group group group request low group group group request group request",
         "accepted not_armed accepted", "", State::Capturing),
+    case("an edge from before the first group", (1, 1, 1), "group old request",
+        "not_armed accepted", "", State::Capturing),
     case("a key sequence that began while filling", (1, 1, 1), "group early request",
         "not_armed accepted", "", State::Capturing),
 
@@ -278,7 +280,8 @@ fn every_order_has_its_own_answer() {
             window: window(pre, post),
             ticket: None,
             writers: Vec::new(),
-            reopened_ns: HostNanos(0),
+            // The rig starts then.
+            reopened_ns: HostNanos(1000),
             answers: Vec::new(),
             outcomes: Vec::new(),
         };
@@ -342,7 +345,7 @@ fn a_recovery_ends_only_with_a_free_slot() {
     rig.groups(1);
     rig.trigger();
     rig.groups(1);
-    let Handoff { slot, .. } = rig.selector.hand_over().unwrap();
+    let slot = rig.selector.hand_over().unwrap().slot;
     rig.selector.fault(fault("cable"), 0, AfterFault::Recover);
     assert!(!rig.end());
     rig.restart(window(1, 1)).unwrap();

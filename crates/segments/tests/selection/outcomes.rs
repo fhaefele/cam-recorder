@@ -5,7 +5,9 @@ use cam_recorder_events::{
     CorrespondenceFault, DeviceNanos, ErrorType, Fault, FaultEvidence, FrameIdSource, FrameSource,
     FrameStatus, ObservationFault,
 };
+use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
+use std::time::{Duration, Instant};
 
 const SKIPPED: &str = "imaWorx deliveries span different Frame Triggers";
 
@@ -18,23 +20,21 @@ fn incomplete_cause(outcome: &SegmentOutcome) -> &str {
 
 #[test]
 fn the_end_decides_about_groups_that_no_later_group_proves() {
-    let refuted = "Frame Trigger correspondence is refuted: 8 Frame Triggers were generated, \
-                   but cam-green delivered 7 frames";
+    let refuted = "Frame Trigger correspondence is refuted, because the counts contradict the \
+                   timestamps: 8 Frame Triggers were generated, but cam-green delivered 7 frames";
     let unknown = "Frame Trigger correspondence could not be confirmed: no pulse count";
     let short = "Frame Trigger correspondence could not be confirmed: \
                  every camera delivered one frame for each of 8 Frame Triggers";
-    let unread = |_: &Rig| Err("no pulse count".to_owned());
-    let agreed = |rig: &Rig| Ok(rig.audit());
+    let agreed: fn(&mut Rig) -> bool = |rig| rig.end();
+    let unread: fn(&mut Rig) -> bool = |rig| rig.end_unread();
     // The camera skipped a pulse that the timestamps do not show.
-    let mismatch = |rig: &Rig| {
-        let mut rig = Rig::new(rig.cameras, 1, 1, 1);
+    let mismatch: fn(&mut Rig) -> bool = |rig| {
         rig.skipped[1] = 1;
-        Ok(rig.audit_with(8))
+        rig.end_after(8).is_some()
     };
     // A group is still queued.
-    let more = |rig: &Rig| Ok(rig.audit_with(8));
-    type Audit = fn(&Rig) -> Result<cam_recorder_timing::AuditDecision, String>;
-    let cases: [(bool, Audit, Option<&str>); 7] = [
+    let more: fn(&mut Rig) -> bool = |rig| rig.end_after(8).is_some();
+    let cases = [
         (true, agreed, None),
         (true, mismatch, Some(refuted)),
         (true, unread, Some(unknown)),
@@ -44,7 +44,7 @@ fn the_end_decides_about_groups_that_no_later_group_proves() {
         (false, unread, None),
         (false, more, None),
     ];
-    for (last_is_late, audit, cause) in cases {
+    for (last_is_late, end, cause) in cases {
         let mut rig = Rig::new(2, 1, 1, 1);
         rig.groups(1);
         rig.trigger();
@@ -53,8 +53,7 @@ fn the_end_decides_about_groups_that_no_later_group_proves() {
         }
         rig.groups(1);
         rig.selector.stop();
-        let audit = audit(&rig);
-        let contradicts = rig.selector.end_acquisition(audit);
+        let contradicts = end(&mut rig);
         assert_eq!(contradicts, cause == Some(refuted));
         // The first one counts.
         assert_eq!(rig.end(), contradicts);
@@ -135,7 +134,7 @@ fn a_group_without_a_camera_is_never_part_of_a_segment() {
         let mut rig = Rig::without_recovery(2, 1, 4, 1);
         rig.groups(1);
         rig.trigger();
-        rig.lost_ids[0] = u64::from(gap_before);
+        rig.lose(0, u64::from(gap_before));
         let gaps = rig.observe().faults.len();
         assert_eq!(gaps, usize::from(gap_before));
         assert!(rig.selector.is_capturing());
@@ -148,7 +147,7 @@ fn a_group_without_a_camera_is_never_part_of_a_segment() {
                 error_type: ErrorType::Timeout,
             },
         };
-        assert_eq!(rig.selector.observe(group).unwrap().faults, [missing]);
+        assert_eq!(rig.observe_group(group).faults, [missing]);
         assert!(!rig.selector.is_capturing());
         let _ = rig.end();
         let (segment, outcome) = rig.publish();
@@ -157,6 +156,125 @@ fn a_group_without_a_camera_is_never_part_of_a_segment() {
         // The other camera was on time. After a gap that is not known.
         assert_eq!(kept.collect::<Vec<_>>(), [3 - gaps, 2]);
     }
+}
+
+/// The pairing check names only the gap, but nothing can fill the hole.
+#[test]
+fn a_gap_and_a_missing_camera_in_one_group_end_the_capture() {
+    let mut rig = Rig::without_recovery(2, 1, 4, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    rig.lose(0, 1);
+    let mut group = rig.next();
+    group.frames[1] = None;
+    let observed = rig.observe_group(group);
+    let reasons: Vec<_> = observed.faults.iter().map(|fault| &fault.reason).collect();
+    let missing = "no frame before the capture deadline from cam-green";
+    assert_eq!(reasons, [missing, "delivery identifier is not consecutive"]);
+    assert!(!rig.selector.is_capturing());
+    for _ in 0..10 {
+        let _ = rig.observe();
+        assert_eq!(rig.ledger.groups(), 2);
+    }
+    assert!(!rig.end());
+    let (segment, outcome) = rig.publish();
+    assert_eq!(incomplete_cause(&outcome), missing);
+    assert_eq!(frame_ids(&segment), [[1, 2], [1, 2]]);
+}
+
+/// After a gap nothing can be said about the pairing any more, so a skipped
+/// pulse is not found. The recording must not look as if only one frame is lost.
+#[test]
+fn a_recording_with_a_gap_says_that_later_pairing_is_not_proven() {
+    let mut rig = Rig::without_recovery(2, 1, 5, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    rig.lose(1, 1);
+    assert_eq!(rig.observe().faults.len(), 1);
+    rig.skipped[0] = 3;
+    rig.groups(3);
+    // The fault explains the lost frame, but not those of the other camera.
+    assert!(rig.end());
+    let losses = loss_texts(&rig.publish().1);
+    assert!(losses[0].starts_with("kind=dropped_frame"));
+    assert_eq!(
+        losses[1..],
+        [
+            "Frame Trigger correspondence is refuted, because the counts contradict the \
+             timestamps: 14 Frame Triggers were generated, but cam-red delivered 11 and \
+             cam-green delivered 13 frames"
+                .to_owned(),
+            "Frame Trigger correspondence is not proven from position 2 on".to_owned(),
+        ]
+    );
+}
+
+/// A frame that never came may have no time of its transfer.
+#[test]
+fn a_lost_frame_does_not_end_the_window_if_its_time_is_unknown() {
+    for timestamp_is_known in [true, false] {
+        let mut rig = Rig::without_recovery(2, 1, 3, 1);
+        rig.groups(1);
+        rig.trigger();
+        let mut group = rig.next();
+        let frame = group.frames[1].as_mut().unwrap();
+        frame.image = Err(damage(DamageKind::Dropped));
+        if !timestamp_is_known {
+            frame.timestamp_ns = None;
+        }
+        let faults = rig.observe_group(group).faults;
+        assert_eq!(faults, [observation(1, 101, 102, FrameStatus::Dropped)]);
+        rig.groups(2);
+        let (segment, outcome) = rig.publish();
+        assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+        assert_eq!(frame_ids(&segment), [[1, 2, 3, 4], [1, 2, 3, 4]]);
+        let mut losses = outcome.losses();
+        assert!(matches!(losses.next(), Some(Loss::Reported { .. })));
+        let doubt = losses.next().map(ToString::to_string);
+        let unproven = "Frame Trigger correspondence is not proven from position 1 on";
+        assert_eq!(doubt.as_deref(), (!timestamp_is_known).then_some(unproven));
+    }
+}
+
+/// An undamaged frame without a time cannot be paired, so the window ends.
+#[test]
+fn an_image_without_a_time_ends_the_window() {
+    let mut rig = Rig::without_recovery(2, 1, 3, 1);
+    rig.groups(1);
+    rig.trigger();
+    let mut group = rig.next();
+    group.frames[1].as_mut().unwrap().timestamp_ns = None;
+    assert_eq!(rig.observe_group(group).faults.len(), 1);
+    assert!(!rig.selector.is_capturing());
+    assert!(matches!(rig.publish().1, SegmentOutcome::Incomplete { .. }));
+}
+
+/// Every frame of the longest window is lost, and each has a loss and a fault.
+/// Comparing them with each other would take minutes.
+#[test]
+fn a_long_window_of_lost_frames_is_judged_quickly() {
+    let mut rig = Rig::without_recovery(2, 0, SegmentWindow::MAX_FRAMES, 1);
+    rig.groups(1);
+    rig.trigger();
+    let start = Instant::now();
+    for _ in 0..SegmentWindow::MAX_FRAMES {
+        let mut group = rig.next();
+        for frame in group.frames.iter_mut().flatten() {
+            frame.image = Err(damage(DamageKind::Corrupt));
+        }
+        assert_eq!(rig.observe_group(group).faults.len(), 2);
+    }
+    let observed = start.elapsed();
+    let handoff = rig.selector.hand_over().unwrap();
+    let handed_over = start.elapsed();
+    let written = &handoff.provisional_outcome;
+    let cleared = rig.selector.clear_for_publication(handoff.slot, written);
+    let end = start.elapsed();
+    println!("groups {observed:?}, handoff until {handed_over:?}, clearance until {end:?}");
+    assert_eq!(cleared.unwrap().outcome().losses().count(), 200_000);
+    assert!(end < Duration::from_secs(30), "{end:?}");
 }
 
 #[test]
@@ -229,7 +347,7 @@ fn losses_are_listed_with_their_position() {
     rig.trigger();
 
     // The second camera loses its frame 102 without a report.
-    rig.lost_ids[1] = 1;
+    rig.lose(1, 1);
     let gap = observation(1, 101, 103, FrameStatus::Accepted);
     assert_eq!(rig.observe().faults, [gap]);
 
@@ -240,14 +358,14 @@ fn losses_are_listed_with_their_position() {
     ] {
         let mut group = rig.next();
         group.frames[0].as_mut().unwrap().image = Err(damage(kind));
-        let faults = rig.selector.observe(group).unwrap().faults;
+        let faults = rig.observe_group(group).faults;
         assert_eq!(faults, [observation(0, id - 1, id, status)]);
     }
 
     // It also starts to count again.
     let mut group = rig.next();
     group.frames[0].as_mut().unwrap().frame_id = 1;
-    assert!(rig.selector.observe(group).unwrap().window_complete);
+    assert!(rig.observe_group(group).window_complete);
 
     let (segment, outcome) = rig.publish();
     let prefix = "source=framegrabber_sdk; camera=cam-";
@@ -267,6 +385,7 @@ fn losses_are_listed_with_their_position() {
                 "kind=dropped_frame; {prefix}green; expected_position=0; expected_frame_id=102; \
                  previous_frame_id=101; next_frame_id=103; reported_by_transport=False"
             ),
+            "Frame Trigger correspondence is not proven from position 0 on".into(),
         ]
     );
     assert_eq!(outcome.failure_cause().unwrap(), loss_texts(&outcome)[0]);
@@ -292,7 +411,7 @@ fn a_gap_after_a_late_frame_is_reported_with_its_own_identifiers() {
     rig.trigger();
     rig.delays[0].extend([60, 52]);
     rig.groups(1);
-    rig.lost_ids[1] = 1;
+    rig.lose(1, 1);
     let gap = observation(1, 102, 104, FrameStatus::Accepted);
     assert_eq!(rig.observe().faults, [gap]);
 }
@@ -308,7 +427,7 @@ fn a_damaged_frame_that_is_not_kept_is_listed_as_a_fault() {
         rig.skipped[1] = skipped;
         let mut group = rig.next();
         group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
-        assert_eq!(rig.selector.observe(group).unwrap().faults.len(), 1);
+        assert_eq!(rig.observe_group(group).faults.len(), 1);
     }
     assert_eq!(rig.observe().faults.len(), 1);
     let (_, outcome) = rig.publish();
@@ -333,7 +452,7 @@ fn a_loss_ends_the_segment_before_a_recovery() {
         rig.groups(1);
         rig.trigger();
         rig.groups(1);
-        rig.lost_ids[1] = u64::from(!damaged);
+        rig.lose(1, u64::from(!damaged));
         let mut group = rig.next();
         if damaged {
             group.frames[1].as_mut().unwrap().image = Err(Damage {
@@ -342,7 +461,7 @@ fn a_loss_ends_the_segment_before_a_recovery() {
                 error_description: Some("no transfer".into()),
             });
         }
-        let observed = rig.selector.observe(group).unwrap();
+        let observed = rig.observe_group(group);
         assert!(observed.window_complete);
         let [fault] = &observed.faults[..] else {
             panic!("{observed:?}");
@@ -356,9 +475,7 @@ fn a_loss_ends_the_segment_before_a_recovery() {
         }
         let (segment, outcome) = rig.publish();
         assert_eq!(incomplete_cause(&outcome), fault.reason);
-        // A gap says nothing against the frame of the other camera.
-        let red = if damaged { vec![1, 2] } else { vec![1, 2, 3] };
-        assert_eq!(frame_ids(&segment), [red, vec![1, 2]]);
+        assert_eq!(frame_ids(&segment), [[1, 2], [1, 2]]);
         assert_eq!(outcome.losses().count(), 2);
     }
 }
@@ -368,7 +485,7 @@ fn a_gap_at_the_trigger_frame_is_one_lost_frame() {
     let mut rig = Rig::without_recovery(2, 0, 1, 1);
     rig.groups(1);
     rig.trigger();
-    rig.lost_ids[1] = 1;
+    rig.lose(1, 1);
     let _ = rig.observe();
     let (segment, outcome) = rig.publish();
     let [
@@ -377,6 +494,7 @@ fn a_gap_at_the_trigger_frame_is_one_lost_frame() {
             frame_id: 102,
             ..
         },
+        Loss::Correspondence(_),
     ] = outcome.losses().collect::<Vec<_>>()[..]
     else {
         panic!("{outcome:?}");
@@ -387,19 +505,19 @@ fn a_gap_at_the_trigger_frame_is_one_lost_frame() {
 
 #[test]
 fn a_jump_is_a_loss_up_to_4096_frames() {
-    // The broken counter is also listed as the fault that it caused.
     for (jump, kinds) in [
         (4096, vec!["kind=dropped_frame"; 4096]),
-        (4097, vec!["kind=counter_mismatch", "acquisition-integrity"]),
+        (4097, vec!["kind=counter_mismatch"]),
     ] {
         let mut rig = Rig::without_recovery(1, 1, 1, 1);
         rig.groups(1);
         rig.trigger();
-        rig.lost_ids[0] = jump;
+        rig.lose(0, jump);
         let _ = rig.observe();
         let (_, outcome) = rig.publish();
         let losses = loss_texts(&outcome);
-        assert_eq!(losses.len(), kinds.len());
+        // The last one says that the pairing is not proven.
+        assert_eq!(losses.len(), kinds.len() + 1);
         let mut pairs = losses.iter().zip(kinds);
         assert!(pairs.all(|(loss, kind)| loss.starts_with(kind)));
         assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
@@ -439,7 +557,7 @@ fn a_segment_without_frames_is_only_incomplete() {
     let mut rig = Rig::new(2, 0, 1, 1);
     rig.groups(1);
     rig.trigger();
-    assert!(!rig.selector.end_acquisition(Err("no pulse count".into())));
+    assert!(!rig.end_unread());
     let (segment, outcome) = rig.publish();
     assert_eq!(frame_ids(&segment), [[0; 0]; 2]);
     let cause = "acquisition stopped before the segment was complete";

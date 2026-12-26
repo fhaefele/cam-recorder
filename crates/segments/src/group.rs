@@ -77,9 +77,9 @@ impl Boundary {
     }
 }
 
-/// A group that cannot follow the ones before it. The session has to fail.
+/// Why a group cannot follow the ones before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InvalidGroup {
+pub(crate) enum InvalidGroup {
     /// Groups were skipped, repeated or counted from another start.
     Index {
         expected: u64,
@@ -89,10 +89,8 @@ pub enum InvalidGroup {
         expected: usize,
         actual: usize,
     },
-    /// The receive time of this camera did not increase.
-    ReceiveTime {
-        camera: usize,
-    },
+    /// The receive time of a camera did not increase.
+    ReceiveTime,
 }
 
 impl fmt::Display for InvalidGroup {
@@ -104,11 +102,9 @@ impl fmt::Display for InvalidGroup {
             Self::CameraCount { expected, actual } => {
                 write!(f, "expected frames of {expected} cameras but got {actual}")
             }
-            Self::ReceiveTime { .. } => {
+            Self::ReceiveTime => {
                 f.write_str("frame timestamps must increase monotonically per camera")
             }
         }
     }
 }
-
-impl std::error::Error for InvalidGroup {}

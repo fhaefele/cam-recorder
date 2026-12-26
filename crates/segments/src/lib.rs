@@ -30,6 +30,9 @@
 //! proven or refuted. That takes one recording slot, and other requests are
 //! accepted in the meantime.
 //!
+//! Every frame that was received is counted, also after a fault, because the
+//! numbers of pulses and frames can refute or prove what the timestamps say.
+//!
 //! # Outcome
 //!
 //! Even a proven segment can be refuted later, while it is being written. A
@@ -41,6 +44,10 @@
 //!   proven, and there is no loss and no fault.
 //! - *Invalid*: the window is full, but something speaks against it.
 //! - *Incomplete*: the window is not full.
+//!
+//! After the first gap or frame without a time, nobody can tell whether later
+//! frames belong together. A segment that contains them says so in its losses,
+//! next to the lost frames.
 //!
 //! # Images
 //!
@@ -68,9 +75,9 @@ mod segment;
 mod selector;
 
 pub use accounting::{CameraAccounting, Loss};
-pub use acquisition::AcquisitionSettings;
+pub use acquisition::AcquisitionStart;
 pub use fault::AfterFault;
-pub use group::{Boundary, Damage, DamageKind, Frame, Group, InvalidGroup};
+pub use group::{Boundary, Damage, DamageKind, Frame, Group};
 pub use publication::{Clearance, Handoff, NotCleared, Slot};
 pub use refusal::{NoAcknowledgementExpected, NotReady, NotRecording, RestartRefused};
 pub use rejection::{MAX_REJECTION_ROWS, MAX_REJECTION_TEXT_BYTES, Rejection, Rejections};

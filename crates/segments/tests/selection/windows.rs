@@ -1,7 +1,7 @@
 //! Where the windows of a segment lie, for every position of the trigger.
 
 use crate::rig::*;
-use cam_recorder_events::HostNanos;
+use cam_recorder_events::{Fault, FaultEvidence, HostNanos};
 use cam_recorder_segments::*;
 use proptest::prelude::*;
 
@@ -125,46 +125,42 @@ fn segments_never_share_frames_and_can_be_adjacent_without_a_pre_trigger_window(
 }
 
 #[test]
-fn a_group_that_cannot_follow_is_released_and_changes_nothing() {
-    let mut rig = Rig::new(2, 1, 2, 1);
-    rig.groups(1);
-    rig.trigger();
-
-    let mut skipped = rig.next();
-    skipped.index += 1;
-    let error = rig.selector.observe(skipped).unwrap_err();
-    assert_eq!(
-        error,
-        InvalidGroup::Index {
-            expected: 6,
-            actual: 7
-        }
-    );
-
-    rig.next_group = 6;
-    let mut short = rig.next();
-    short.frames.pop();
-    let error = rig.selector.observe(short).unwrap_err();
-    assert_eq!(
-        error,
-        InvalidGroup::CameraCount {
-            expected: 2,
-            actual: 1
-        }
-    );
-
-    rig.next_group = 6;
-    let mut old = rig.next();
-    let old_ns = &mut old.frames[1].as_mut().unwrap().received_ns;
-    *old_ns = HostNanos(1061);
-    let error = rig.selector.observe(old).unwrap_err();
-    assert_eq!(error, InvalidGroup::ReceiveTime { camera: 1 });
-
-    // The pre-trigger frame is the only image left.
-    assert_eq!([rig.ledger.live(0), rig.ledger.live(1)], [1, 1]);
-    rig.next_group = 6;
-    rig.groups(2);
-    assert_eq!(frame_ids(&rig.publish().0), [[1, 2, 3], [1, 2, 3]]);
+fn a_group_that_cannot_follow_ends_the_session() {
+    type Change = fn(&mut Group<Image>);
+    let cases: [(Change, &str); 3] = [
+        (
+            |group| group.index += 1,
+            "expected camera group 6 but got 7",
+        ),
+        (
+            |group| drop(group.frames.pop()),
+            "expected frames of 2 cameras but got 1",
+        ),
+        (
+            |group| group.frames[1].as_mut().unwrap().received_ns = HostNanos(1061),
+            "frame timestamps must increase monotonically per camera",
+        ),
+    ];
+    for (change, reason) in cases {
+        let mut rig = Rig::new(2, 1, 2, 1);
+        rig.groups(1);
+        rig.trigger();
+        let mut group = rig.next();
+        change(&mut group);
+        let faults = rig.selector.observe(group).faults;
+        assert_eq!(
+            faults,
+            [Fault {
+                reason: reason.into(),
+                evidence: FaultEvidence::InvalidObservation {},
+            }]
+        );
+        assert_eq!(rig.selector.state(), State::Stopping);
+        let (segment, outcome) = rig.publish();
+        assert_eq!(outcome.failure_cause().as_deref(), Some(reason));
+        assert_eq!(frame_ids(&segment), [[1], [1]]);
+        assert_eq!(rig.ledger.groups(), 1);
+    }
 }
 
 /// A key press can come while the queue still holds the damaged group.
@@ -181,7 +177,7 @@ fn a_damaged_group_closes_admission_and_leaves_nothing_behind() {
             let ticket = rig.admit();
             let mut group = rig.next();
             group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
-            assert_eq!(rig.selector.observe(group).unwrap().faults.len(), 1);
+            assert_eq!(rig.observe_group(group).faults.len(), 1);
             assert_eq!(answer(&rig.commit(ticket)), "shutting-down");
             assert_eq!(rig.selector.state(), state);
             assert_eq!(rig.selector.boundary(), None);

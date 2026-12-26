@@ -1,4 +1,4 @@
-use crate::{Loss, SegmentOutcome, accounting::is_listed, acquisition::Evidence, pairing::Proof};
+use crate::{Loss, SegmentOutcome, acquisition::Evidence};
 use std::ops::Range;
 
 /// What a segment itself says about its outcome. The rest is the evidence of its
@@ -7,9 +7,11 @@ use std::ops::Range;
 pub(crate) struct Claim {
     /// The groups whose pairing has to be proven.
     pub whole_groups: Range<u64>,
+    /// The groups of the frames that each camera kept.
+    pub kept: Vec<Range<u64>>,
     /// The group after the last one that was observed for the segment.
     pub end_group: u64,
-    /// Damaged and missing frames, and a failed acknowledgement.
+    /// Lost frames, and a failed acknowledgement.
     pub losses: Vec<Loss>,
     /// Why the window is not full.
     pub ended: Option<String>,
@@ -18,33 +20,29 @@ pub(crate) struct Claim {
 impl Evidence {
     /// Judges a segment as it stands now, or returns nothing while that is open.
     pub fn judge(&self, claim: &Claim, camera_ids: &[String]) -> Option<SegmentOutcome> {
-        let proof = self.proof(claim.whole_groups.clone(), camera_ids)?;
-        Some(self.outcome(claim, proof))
+        let objections = self
+            .pairing
+            .objections(claim.whole_groups.clone(), camera_ids)?;
+        Some(self.outcome(claim, objections, camera_ids))
     }
 
-    pub fn proof(&self, groups: Range<u64>, camera_ids: &[String]) -> Option<Proof> {
-        if groups.is_empty() {
-            // A fault took these groups away.
-            return Some(Proof::Proven);
-        }
-        self.pairing.proof(groups, camera_ids)
-    }
-
-    pub fn outcome(&self, claim: &Claim, proof: Proof) -> SegmentOutcome {
+    /// `objections` speak against the pairing.
+    pub fn outcome(
+        &self,
+        claim: &Claim,
+        objections: Vec<String>,
+        camera_ids: &[String],
+    ) -> SegmentOutcome {
         let mut losses = claim.losses.clone();
-        let concerns = self.faults.iter().filter(|fault| {
-            fault.first_group < claim.end_group && !is_listed(&fault.fault, &claim.losses)
+        // A frame that was kept is listed with its position.
+        let unlisted = self.frame_faults.iter().filter(|fault| {
+            fault.group < claim.end_group && !claim.kept[fault.camera].contains(&fault.group)
         });
+        losses.extend(unlisted.map(|fault| Loss::Integrity(fault.to_fault(camera_ids))));
+        let faults = self.faults.iter();
+        let concerns = faults.filter(|fault| fault.first_group < claim.end_group);
         losses.extend(concerns.map(|fault| Loss::Integrity(fault.fault.clone())));
-        match proof {
-            Proof::Proven => {}
-            // The fault or its frames are listed. This only makes sure of it.
-            Proof::Faulty if !losses.is_empty() => {}
-            Proof::Faulty => losses.push(Loss::Correspondence(
-                "Frame Trigger correspondence is refuted".into(),
-            )),
-            Proof::Unproven(objection) => losses.push(Loss::Correspondence(objection)),
-        }
+        losses.extend(objections.into_iter().map(Loss::Correspondence));
         match &claim.ended {
             None => SegmentOutcome::of_full_window(losses),
             Some(cause) => {

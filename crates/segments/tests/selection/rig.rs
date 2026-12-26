@@ -11,8 +11,7 @@ use cam_recorder_events::{
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 use cam_recorder_timing::{
-    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, FrameRate, PairingMonitor,
-    PulseAudit, QuietBoundary,
+    BoundaryReading, CameraDeliveries, CameraTiming, FrameRate, PairingMonitor, QuietBoundary,
 };
 use std::{
     cell::RefCell,
@@ -125,8 +124,11 @@ pub struct Rig {
     pub acquisition: u64,
     /// Added to the frame numbers of a camera, for gaps.
     pub lost_ids: Vec<u64>,
-    /// How many pulses each camera has not answered.
+    /// How many pulses have no frame in any group, because the camera did not
+    /// answer them or the driver lost the frame.
     pub skipped: Vec<u64>,
+    /// How many groups have no frame of the camera.
+    pub silent: Vec<u64>,
     /// How late the next frames of a camera are, in hundredths of a period.
     pub delays: Vec<VecDeque<i64>>,
     /// The index of the next group.
@@ -161,18 +163,20 @@ impl Rig {
         let rate = FrameRate::from_hz(hz).unwrap();
         let ids = (0..cameras).map(camera_id).collect();
         let capacity = NonZeroU64::new(capacity).unwrap();
-        let settings = settings(cameras, window, rate);
+        let start = start(cameras, window, rate);
+        let clock = 1000;
         Self {
-            selector: Selector::new(ids, capacity, auto_recovery, &settings),
+            selector: Selector::new(ids, capacity, auto_recovery, HostNanos(clock), start),
             ledger: Ledger::default(),
             cameras,
             acquisition: 1,
             lost_ids: vec![0; cameras],
             skipped: vec![0; cameras],
+            silent: vec![0; cameras],
             delays: vec![VecDeque::new(); cameras],
             next_group: 0,
             rate,
-            clock: 1000,
+            clock,
         }
     }
 
@@ -215,7 +219,20 @@ impl Rig {
 
     pub fn observe(&mut self) -> Observed {
         let group = self.next();
-        self.selector.observe(group).unwrap()
+        self.observe_group(group)
+    }
+
+    pub fn observe_group(&mut self, group: Group<Image>) -> Observed {
+        for (silent, frame) in self.silent.iter_mut().zip(&group.frames) {
+            *silent += u64::from(frame.is_none());
+        }
+        self.selector.observe(group)
+    }
+
+    /// The driver loses frames of a camera before the next group.
+    pub fn lose(&mut self, camera: usize, frames: u64) {
+        self.lost_ids[camera] += frames;
+        self.skipped[camera] += frames;
     }
 
     /// Observes groups that show no fault.
@@ -230,32 +247,27 @@ impl Rig {
         self.delays[0].push_back(60);
     }
 
-    /// The comparison of all pulses and frames, as the hardware would allow it.
-    /// Pulses that a camera did not answer follow from what was simulated.
-    pub fn audit(&self) -> AuditDecision {
-        let most = self.skipped.iter().max().unwrap();
-        self.audit_with(self.next_group + most)
-    }
-
-    pub fn audit_with(&self, pulses: u64) -> AuditDecision {
-        let boundary = |pulses: u64| {
-            let cameras = self.skipped.iter().map(|skipped| CameraDeliveries {
-                received: pulses.saturating_sub(*skipped),
-                queued: 0,
-            });
-            let reading = BoundaryReading {
-                pulse_count: pulses,
-                cameras: cameras.collect(),
-            };
-            QuietBoundary::settled(&reading, reading.clone()).unwrap()
-        };
-        let elapsed = Duration::from_secs_f64((pulses + 1) as f64 / self.rate.hz());
-        PulseAudit::begin(self.rate, boundary(0)).finish(Ok(boundary(pulses)), elapsed)
-    }
-
-    /// Stops the pulses. Returns whether the audit is a fault of its own.
+    /// Stops the pulses. The counts are those that the hardware would show.
+    /// Returns whether they are a fault of their own.
     pub fn end(&mut self) -> bool {
-        self.selector.end_acquisition(Ok(self.audit()))
+        let most = self.skipped.iter().max().unwrap();
+        self.end_after(self.next_group + most).is_some()
+    }
+
+    pub fn end_after(&mut self, pulses: u64) -> Option<String> {
+        let missing = self.skipped.iter().zip(&self.silent);
+        let received = missing.map(|(skipped, silent)| pulses.saturating_sub(skipped + silent));
+        let end = boundary(pulses, received);
+        let elapsed = Duration::from_secs_f64((pulses + 1) as f64 / self.rate.hz());
+        self.selector.end_acquisition(Ok(end), elapsed)
+    }
+
+    /// Stops the pulses, but the counts cannot be read.
+    pub fn end_unread(&mut self) -> bool {
+        let end = self
+            .selector
+            .end_acquisition(Err("no pulse count".into()), Duration::ZERO);
+        end.is_some()
     }
 
     pub fn key_press(&mut self) -> TriggerRequest {
@@ -342,24 +354,39 @@ impl Rig {
     }
 
     pub fn restart(&mut self, window: SegmentWindow) -> Result<(), RestartRefused> {
-        let settings = settings(self.cameras, window, self.rate);
-        self.selector.restart(&settings)?;
+        let start = start(self.cameras, window, self.rate);
+        self.selector.restart(start)?;
         self.acquisition += 1;
         self.next_group = 0;
         self.lost_ids.fill(0);
         self.skipped.fill(0);
+        self.silent.fill(0);
         self.delays.fill(VecDeque::new());
         Ok(())
     }
 }
 
-fn settings(cameras: usize, window: SegmentWindow, frame_rate: FrameRate) -> AcquisitionSettings {
+fn start(cameras: usize, window: SegmentWindow, frame_rate: FrameRate) -> AcquisitionStart {
     let timing = CameraTiming::new(4000.0, 4680.0).unwrap();
-    AcquisitionSettings {
+    AcquisitionStart {
         window,
         frame_rate,
         cameras: vec![timing; cameras],
+        baseline: boundary(0, std::iter::repeat_n(0, cameras)),
     }
+}
+
+fn boundary(pulse_count: u64, received: impl Iterator<Item = u64>) -> QuietBoundary {
+    let reading = BoundaryReading {
+        pulse_count,
+        cameras: received
+            .map(|received| CameraDeliveries {
+                received,
+                queued: 0,
+            })
+            .collect(),
+    };
+    QuietBoundary::settled(&reading, reading.clone()).unwrap()
 }
 
 pub fn answer(decision: &Decision) -> &str {
