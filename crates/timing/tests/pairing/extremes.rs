@@ -52,7 +52,7 @@ proptest! {
         let now = Instant::now();
         let time = |seconds| now.checked_add(Duration::from_secs(seconds)).unwrap_or(now);
         let mut readings = readings.into_iter();
-        let mut run = PulseRun::begin(rate, &cameras, boundary(baseline.0, baseline.1), now);
+        let mut run = PulseRun::begin(rate, &cameras, boundary(baseline.0, baseline.1), now).unwrap();
         let mut cadence = CameraCadence::new(rate, deadline);
         for group in frames {
             let _ = run.observe(&group.map(|(number, ns)| Some(Delivery {

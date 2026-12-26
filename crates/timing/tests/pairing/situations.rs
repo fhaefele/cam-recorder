@@ -965,7 +965,6 @@ fn a_counter_that_stands_still_refutes_the_run() {
 }
 
 #[test]
-#[should_panic = "the baseline counts the frames of every camera"]
 fn a_baseline_with_another_number_of_cameras_is_refused() {
     let timing = Camera::steady(1).timing();
     let reading = BoundaryReading {
@@ -977,7 +976,13 @@ fn a_baseline_with_another_number_of_cameras_is_refused() {
     };
     let baseline = QuietBoundary::settled(&reading, reading.clone()).unwrap();
     let rate = FrameRate::from_hz(200.0).unwrap();
-    PulseRun::begin(rate, &[timing; 2], baseline, Instant::now());
+    let error = PulseRun::begin(rate, &[timing; 2], baseline, Instant::now())
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "the frame counts before the start are for 1 cameras, not for 2"
+    );
 }
 
 #[test]

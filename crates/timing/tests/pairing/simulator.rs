@@ -207,7 +207,7 @@ impl Rig {
         let first_pulse = Instant::now() + Duration::from_secs(1);
         let before = first_pulse - Duration::from_millis(1);
         Run {
-            run: PulseRun::begin(self.rate(), &timings, boundary(0, &nothing), before),
+            run: PulseRun::begin(self.rate(), &timings, boundary(0, &nothing), before).unwrap(),
             fast_ppm: self.host.fast_ppm,
             first_pulse,
             latencies_ns: self.host.latencies_ns.clone(),

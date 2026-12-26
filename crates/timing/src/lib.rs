@@ -31,7 +31,7 @@ pub use pulses::{
     AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, Inconclusive, PulseCountError,
     QuietBoundary, Unsettled,
 };
-pub use run::{InvalidSegment, PulseReading, PulseRun, SegmentProof};
+pub use run::{InvalidSegment, PulseReading, PulseRun, SegmentProof, WrongBaseline};
 pub use transport::{
     CounterIncrease, CounterReading, CounterSample, EventCount, PulseRole, TransportCounter,
     TransportFault, TransportMonitor, TransportReport, Unobservable, UnobservableReason,
