@@ -1,6 +1,6 @@
 [package]
 name = "cam-recorder-install"
-description = "Install, update and roll back the programs of cam-recorder"
+description = "Install and update the programs of cam-recorder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,11 +17,11 @@ serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [dev-dependencies]
 tempfile.workspace = true
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

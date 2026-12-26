@@ -1,13 +1,16 @@
 //! Asking programs for their version before they are used.
 
 use std::{
-    io::{ErrorKind, Read, pipe},
+    io::{ErrorKind, Read},
+    os::unix::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
 };
+
+use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::{
     Error,
@@ -15,7 +18,7 @@ use crate::{
 };
 
 /// Enough for a cold disk. No program does anything but print its version.
-const LONGEST_START: Duration = Duration::from_secs(30);
+const LONGEST_START: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 const PAUSE: Duration = Duration::from_millis(10);
 
 /// Runs a program and checks that it calls itself `name` in this version.
@@ -83,54 +86,69 @@ fn version_output(path: &Path) -> Result<String, Error> {
 
 fn run(path: &Path) -> Result<String, String> {
     let deadline = Instant::now() + LONGEST_START;
-    let (mut reader, writer) = pipe().map_err(|error| error.to_string())?;
-    let mut child = start(path, &writer, deadline)?;
-    drop(writer);
-    let (sender, output) = mpsc::channel();
-    thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = reader.by_ref().take(1 << 16).read_to_end(&mut text);
-        let _ = sender.send(text);
-    });
-    let text = output.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let mut child = start(path, deadline)?;
+    let output = child.stdout.take().map(collect);
+    let errors = child.stderr.take().map(collect);
+    let late = format!(
+        "it did not print its version and end within {} s",
+        LONGEST_START.as_secs()
+    );
+    let mut read = |text: Option<Receiver<String>>| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        text.and_then(|text| text.recv_timeout(left).ok())
+            .ok_or_else(|| {
+                end(&mut child);
+                late.clone()
+            })
+    };
+    let (output, errors) = (read(output)?, read(errors)?);
     let status = loop {
         match child.try_wait().map_err(|error| error.to_string())? {
             Some(status) => break status,
-            None if text.is_err() || Instant::now() > deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "it did not print its version within {} s",
-                    LONGEST_START.as_secs()
-                ));
+            None if Instant::now() > deadline => {
+                end(&mut child);
+                return Err(late);
             }
             None => thread::sleep(PAUSE),
         }
     };
-    let text = String::from_utf8_lossy(&text.unwrap_or_default()).into_owned();
     if status.success() {
-        Ok(text)
+        Ok(output)
     } else {
         Err(format!(
             "it ended with {status} and printed {:?}",
-            text.trim()
+            format!("{output}{errors}").trim()
         ))
     }
 }
 
-fn start(path: &Path, output: &std::io::PipeWriter, deadline: Instant) -> Result<Child, String> {
+/// Reads what a program prints until nobody can write there any more.
+fn collect(source: impl Read + Send + 'static) -> Receiver<String> {
+    let (sender, text) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = source.take(1 << 16).read_to_end(&mut bytes);
+        let _ = sender.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    text
+}
+
+/// Ends a program that nobody has waited for yet, and all that it started.
+fn end(child: &mut Child) {
+    if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+        let _ = kill_process_group(group, Signal::KILL);
+    }
+    let _ = child.wait();
+}
+
+fn start(path: &Path, deadline: Instant) -> Result<Child, String> {
     loop {
-        let copy = |output: &std::io::PipeWriter| {
-            output
-                .try_clone()
-                .map(Stdio::from)
-                .map_err(|error| error.to_string())
-        };
         let started = Command::new(path)
             .arg("--version")
             .stdin(Stdio::null())
-            .stdout(copy(output)?)
-            .stderr(copy(output)?)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
             .spawn();
         match started {
             Ok(child) => return Ok(child),
