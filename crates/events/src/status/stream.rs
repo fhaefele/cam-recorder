@@ -80,7 +80,7 @@ impl StatusStream {
         self.send_text(match self.line_limit {
             // The line end is written too.
             Some(limit) if line.len() >= limit => {
-                shorten(json::fields(event), limit.saturating_sub(1))
+                shorten(&json::fields(event), limit.saturating_sub(1))
             }
             _ => line,
         });
