@@ -69,6 +69,10 @@ impl Response {
         self.status
     }
 
+    pub fn body(&self) -> Vec<u8> {
+        self.body.concat()
+    }
+
     pub(crate) fn send(&self, stream: &mut TcpStream) -> io::Result<()> {
         let length: u64 = self.body.iter().map(|piece| piece.len() as u64).sum();
         let head = format!(
