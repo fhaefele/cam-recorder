@@ -138,8 +138,13 @@ fn a_run_is_kept_while_a_segment_can_still_be_created() {
     let scene = Scene::new();
     let mut run = unused_run(&scene, &open_gate());
     let reservation = run.reserve("s").unwrap();
-    let removal = remove(run).unwrap();
-    assert!(matches!(removal, Removal::Kept(KeptReason::Recorded)));
+    let Ok(Removal::Kept(reason)) = remove(run) else {
+        panic!("the run is still needed");
+    };
+    assert_eq!(
+        reason.to_string(),
+        "the name of a recording is still reserved in it"
+    );
     assert_complete(&scene);
     reservation.create().unwrap().publish().unwrap();
 

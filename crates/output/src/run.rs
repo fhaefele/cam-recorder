@@ -68,9 +68,10 @@ pub enum Removal {
 
 #[derive(Debug)]
 pub enum KeptReason {
-    /// The file of a segment was created in the run, wherever it is now, or a
-    /// reservation still allows it.
+    /// The file of a segment was created in the run, wherever it is now.
     Recorded,
+    /// A reservation still allows to create the file of a segment.
+    Reserved,
     /// The directory holds something besides the log and the first settings.
     HoldsOtherFile(OsString),
     /// The log or the settings are not known to be what the run wrote.
@@ -288,8 +289,8 @@ impl RunDirectory {
     /// created always stays. An error means that some files were removed before
     /// something unexpected happened.
     pub fn remove_unused(mut self, log_sha256: Option<[u8; 32]>) -> Result<Removal, RemovalError> {
-        if self.names.in_use() {
-            return Ok(Removal::Kept(KeptReason::Recorded));
+        if let Some(reason) = self.names.in_use() {
+            return Ok(Removal::Kept(reason));
         }
         // The log goes last because it explains what happened.
         let settings = self.settings.map(|own| (SETTINGS_NAME, own));
@@ -471,6 +472,7 @@ impl fmt::Display for KeptReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Recorded => f.write_str("a recording was started in it"),
+            Self::Reserved => f.write_str("the name of a recording is still reserved in it"),
             Self::HoldsOtherFile(name) => write!(f, "it also holds {}", name.display()),
             Self::FileChanged(name) => write!(f, "{name} is not known to be as the run wrote it"),
             Self::Moved => f.write_str("it was moved or replaced"),

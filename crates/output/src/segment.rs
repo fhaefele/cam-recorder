@@ -17,6 +17,7 @@ use cam_recorder_config::FilenameTemplate;
 
 use crate::{
     directory::{self, Directory, NameState, NotCreated, Retained, write_retained},
+    run::KeptReason,
     staged::{NotStored, PublishStep, Staged},
     state::{DataLocation, FileState, Published},
 };
@@ -97,10 +98,16 @@ impl SegmentNames {
         }
     }
 
-    /// Whether the run has or may still get the file of a segment.
-    pub fn in_use(&mut self) -> bool {
+    /// Why the run has to stay, if it has or may still get the file of a
+    /// segment.
+    pub fn in_use(&mut self) -> Option<KeptReason> {
         // Without other owners nobody can set it any more.
-        Arc::get_mut(&mut self.used).is_none_or(|used| *used.get_mut())
+        let is_reserved = Arc::get_mut(&mut self.used).is_none();
+        if self.used.load(Ordering::Relaxed) {
+            Some(KeptReason::Recorded)
+        } else {
+            is_reserved.then_some(KeptReason::Reserved)
+        }
     }
 }
 
