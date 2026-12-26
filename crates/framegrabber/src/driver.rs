@@ -11,12 +11,14 @@ use basler_framegrabber::{
 use cam_recorder_camera_process::{CameraDriver, OpenFailure};
 use cam_recorder_camera_protocol::{
     CameraError, CameraFacts, CameraLimits, OpenRequest, Opened, ReleaseReport, RequestedCamera,
+    driver_buffers,
 };
-use cam_recorder_config::Readback;
+use cam_recorder_config::{CameraReadback, Readback};
+use cam_recorder_images::ImageShape;
 use cam_recorder_model::CameraName;
 
 use crate::{
-    cameras::{BUFFERS, RealCameras},
+    cameras::RealCameras,
     configuration::{self, Connected},
     error::Channels,
     gpio_bank::GpioBank,
@@ -52,7 +54,10 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let grabber = opened.map_err(not_opened)?;
         let channels = Channels::new(&grabber, request);
         match self.set_up(&grabber, &channels, request) {
-            Ok((opened, generator)) => Ok((RealCameras::new(grabber, channels, generator), opened)),
+            Ok((opened, generator)) => {
+                let cameras = RealCameras::new(grabber, channels, generator, &opened);
+                Ok((cameras, opened))
+            }
             Err(error) => Err(OpenFailure {
                 error,
                 released: Some(Box::new(give_back(grabber, &channels))),
@@ -138,16 +143,17 @@ impl<I: Installation> Driver<I> {
             let applied = applied.map_err(|reason| {
                 CameraError::failed(format_args!("{name} has unusable settings: {reason}"))
             })?;
-            let hardware_id = camera.request.hardware_id.clone();
-            opened.applied.cameras.insert(hardware_id, applied);
             let facts = inspect(
                 grabber,
                 channels,
                 name,
                 camera.channel,
+                &applied,
                 hardware.frame_rate_hz,
             )?;
             opened.cameras.insert(name, facts);
+            let hardware_id = camera.request.hardware_id.clone();
+            opened.applied.cameras.insert(hardware_id, applied);
         }
         self.check_connection(request, &mut opened)?;
         Ok((opened, triggering.channel))
@@ -254,6 +260,7 @@ fn inspect(
     channels: &Channels,
     name: CameraName,
     channel: u32,
+    applied: &CameraReadback,
     frame_rate_hz: f64,
 ) -> Result<CameraFacts, CameraError> {
     let read = |parameter: Parameter<f64, ReadOnly>| {
@@ -277,13 +284,15 @@ fn inspect(
     limits
         .check(name, frame_rate_hz)
         .map_err(CameraError::failed)?;
+    let region = applied.settings.readout_region;
+    let shape = ImageShape::new(region, applied.pixel_format).map_err(CameraError::failed)?;
     let found = grabber.cameras();
     let found = found.iter().find(|found| found.dma == channel);
     let port = found.map_or(0, |found| found.port);
     Ok(CameraFacts {
         model: CAMERA_MODEL.to_owned(),
         connector: port as u8 + 1,
-        driver_buffers: BUFFERS,
+        driver_buffers: driver_buffers(shape, frame_rate_hz),
         sensor_readout_us: limits.readout_us,
         highest_acquisition_rate_hz: limits.sensor_hz,
         highest_transfer_rate_hz: limits.link_hz,

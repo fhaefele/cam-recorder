@@ -17,6 +17,7 @@ basler-framegrabber = { git = "https://github.com/fhaefele/basler-framegrabber-r
 cam-recorder-camera-process.workspace = true
 cam-recorder-camera-protocol.workspace = true
 cam-recorder-config.workspace = true
+cam-recorder-images.workspace = true
 cam-recorder-model.workspace = true
 rustix.workspace = true
 

@@ -2,7 +2,7 @@
 
 use std::{
     any::Any,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     io,
     sync::{Arc, Mutex, MutexGuard},
     time::Instant,
@@ -53,7 +53,8 @@ pub struct State {
     pub images: BTreeMap<u32, VecDeque<Frame>>,
     /// For the next image, once.
     pub image_error: Option<Error>,
-    pub acquiring: BTreeSet<u32>,
+    /// The channels that were started, with their buffers.
+    pub acquiring: BTreeMap<u32, u32>,
     pub counts: BTreeMap<(u32, &'static str), Count>,
     pub closed: bool,
 }
@@ -133,7 +134,7 @@ impl Fake {
             values: BTreeMap::new(),
             images: BTreeMap::new(),
             image_error: None,
-            acquiring: BTreeSet::new(),
+            acquiring: BTreeMap::new(),
             counts: BTreeMap::new(),
             closed: false,
         })));
@@ -365,8 +366,7 @@ impl FrameGrabber for Fake {
     }
 
     fn start(&self, channel: u32, buffers: u32) -> Result<()> {
-        assert!(buffers >= 2);
-        self.state().acquiring.insert(channel);
+        self.state().acquiring.insert(channel, buffers);
         self.try_call(channel, "start")
     }
 
@@ -378,7 +378,7 @@ impl FrameGrabber for Fake {
 
     fn wait_image(&self, channel: u32, _: Instant) -> Result<Option<FakeImage<'_>>> {
         let mut state = self.state();
-        if !state.acquiring.contains(&channel) {
+        if !state.acquiring.contains_key(&channel) {
             return Err(Error::NotAcquiring { channel });
         }
         if let Some(error) = state.image_error.take() {

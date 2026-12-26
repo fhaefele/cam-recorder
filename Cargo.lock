@@ -214,6 +214,7 @@ dependencies = [
  "cam-recorder-camera-protocol",
  "cam-recorder-camera-supervisor",
  "cam-recorder-config",
+ "cam-recorder-images",
  "cam-recorder-model",
  "rustix",
  "tempfile",

@@ -397,6 +397,8 @@ fn a_stop_reaches_every_camera_although_one_fails() {
     let fake = Fake::new(&SERIALS);
     let cameras = cameras(&fake);
     cameras.start_acquisition().unwrap();
+    // The images of 150 ms at 210 Hz.
+    assert_eq!(fake.state().acquiring, [(0, 32), (1, 32)].into());
     cameras.start_triggers().unwrap();
     let state = |channel| fake.get(channel, p::TRIGGER_STATE);
     // Only the generator that both listen to.
@@ -412,7 +414,7 @@ fn a_stop_reaches_every_camera_although_one_fails() {
     assert_eq!(state(1), Some(Reading::Known(TriggerState::SyncStop)));
     fail_next();
     assert!(cameras.stop_acquisition().is_err());
-    assert_eq!(fake.state().acquiring, [0].into());
+    assert!(fake.state().acquiring.keys().eq([&0]));
     cameras.stop_acquisition().unwrap();
     cameras.close().unwrap();
     assert!(fake.state().closed);
