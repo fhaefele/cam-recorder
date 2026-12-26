@@ -1,7 +1,7 @@
 //! Every way in which the process ends without being asked by its recorder.
 
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Command, Stdio},
     thread,
@@ -12,7 +12,8 @@ use cam_recorder_camera_process::{
     CLEAN_UP_LIMIT, ENDING_LIMIT, HELLO_LIMIT, OPENING_LIMIT, READING_LIMIT,
 };
 use cam_recorder_camera_protocol::{
-    ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, encode, send_all,
+    ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, VERSION, encode,
+    send_all,
 };
 use cam_recorder_camera_simulation::{Fault, PlannedFault, Script, Step};
 use cam_recorder_model::CameraName::Camera2;
@@ -403,6 +404,28 @@ fn a_process_that_was_not_started_by_its_recorder_ends() {
     other.kill().unwrap();
     other.wait().unwrap();
     assert_eq!(reason, Some(ExitReason::RecorderGone));
+}
+
+/// The versions tell the recorder what is wrong, before anything else can.
+#[test]
+fn a_program_that_does_not_know_the_request_still_says_its_version() {
+    for (version, reason) in [
+        (VERSION, None),
+        (VERSION + 1, Some(ExitReason::OtherVersion)),
+    ] {
+        let bench = Bench::new();
+        let mut recorder = Recorder::asking_for(bench.script(), "something-new");
+        let hello = Hello {
+            version,
+            ..Hello::of_this_process()
+        };
+        recorder.write(&hello.into_bytes());
+        let mut theirs = [0; Hello::BYTES];
+        recorder.socket.read_exact(&mut theirs).unwrap();
+        assert!(Hello::from_bytes(&theirs).is_ok());
+        assert_eq!(recorder.reason(), reason);
+        assert_eq!(bench.board().log, [""; 0]);
+    }
 }
 
 #[test]

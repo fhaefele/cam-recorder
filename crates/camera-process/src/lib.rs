@@ -87,7 +87,13 @@ pub fn run(driver: impl CameraDriver) -> ! {
         (Some(Role::Serve), Ok(socket), Ok(signals)) => serve(driver, socket, signals),
         // It takes only a short time, and nobody else would do its work.
         (Some(Role::CleanUp), Ok(socket), Ok(_)) => clean_up(driver, &socket),
-        (None, _, _) | (_, Err(_), _) => {
+        // A recorder of another release may ask for something new. It learns the reason
+        // from the versions.
+        (None, Ok(socket), Ok(_)) => match greet(&socket) {
+            Ok(_) => io::Error::new(io::ErrorKind::InvalidInput, "nobody knows this request"),
+            Err(error) => error,
+        },
+        (_, Err(_), _) => {
             let text = "this program is a part of cam-recorder and is started by it";
             io::Error::new(io::ErrorKind::InvalidInput, text)
         }
