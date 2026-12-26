@@ -2,6 +2,7 @@
 
 mod inspect;
 mod outcome;
+mod play;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use outcome::{Failure, Outcome};
@@ -11,11 +12,16 @@ use std::{
 };
 
 /// Inspect and play camera recordings.
+///
+/// Recordings are played in the browser. The address is printed, and only this
+/// machine can open it.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, args_conflicts_with_subcommands = true)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+    #[command(flatten)]
+    play: play::Arguments,
 }
 
 #[derive(Subcommand)]
@@ -24,12 +30,18 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let (mut output, mut errors) = (stdout().lock(), stderr().lock());
+    // Not locked, because threads that serve recordings can print as well.
+    let (mut output, mut errors) = (stdout(), stderr());
     match Cli::try_parse() {
         Ok(Cli {
             command: Some(Command::Inspect(arguments)),
+            ..
         }) => inspect::run(&arguments, &mut output, &mut errors),
-        Ok(Cli { command: None }) => {
+        Ok(Cli {
+            command: None,
+            play,
+        }) if !play.is_empty() => play::run(play, &mut output, &mut errors),
+        Ok(Cli { .. }) => {
             let help = Cli::command().render_long_help().to_string();
             outcome::deliver_report(Outcome::Ok, help.as_bytes(), &mut output, &mut errors)
         }
