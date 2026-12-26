@@ -232,7 +232,7 @@ mod tests {
             keyboard_enabled = false\nfront_gpio_enabled = true\n\
             pre_trigger_frames = 40\npost_trigger_frames = 85\nrecording_capacity = 1\n";
         fs::write(&config, content).unwrap();
-        let mut start = |is_stopped: bool| {
+        let start = |is_stopped: bool| {
             let (signals, _late) = StopSignals::install().unwrap();
             if is_stopped {
                 // The handler has run when this returns.

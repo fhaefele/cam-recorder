@@ -514,9 +514,12 @@ fn grouped(number: u128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check::required_comparisons;
     use cam_recorder_events::ColorChoice;
     use serde_json::json;
-    use std::{fs, io};
+    use std::{fs, io, path::Path};
+
+    const LEFT: &str = "camera1.hardware_id";
 
     struct Machine {
         memory: Option<u64>,
@@ -535,6 +538,10 @@ mod tests {
     }
 
     fn session(region: &str) -> LoadedSession {
+        session_with(region, 1)
+    }
+
+    fn session_with(region: &str, recording_capacity: u64) -> LoadedSession {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.toml");
         let content = format!(
@@ -543,7 +550,8 @@ mod tests {
              [camera]\nroi = {region}\n[camera1]\nhardware_id = \"cam-left\"\n\
              [camera2]\nhardware_id = \"cam-right\"\n\
              [recording]\ndirectory = \"recordings\"\nkeyboard_enabled = false\n\
-             pre_trigger_frames = 40\npost_trigger_frames = 85\n"
+             pre_trigger_frames = 40\npost_trigger_frames = 85\n\
+             recording_capacity = {recording_capacity}\n"
         );
         fs::write(&path, content).unwrap();
         cam_recorder_config::load(&path).unwrap()
@@ -554,20 +562,24 @@ mod tests {
         let settings = session.session.settings();
         Report {
             session,
-            comparisons: vec![Comparison {
-                name: "camera1.hardware_id".into(),
-                expected: "cam-left".into(),
-                actual: json!([]),
-                passed: connected,
-                exclusive_minimum: None,
-                unit: None,
-            }],
+            comparisons: required_comparisons(settings)
+                .into_iter()
+                .filter(|name| connected || !name.starts_with("camera1.") || name == LEFT)
+                .map(|name| Comparison {
+                    passed: connected || name != LEFT,
+                    name,
+                    expected: json!("synthetic"),
+                    actual: json!([]),
+                    exclusive_minimum: None,
+                    unit: None,
+                })
+                .collect(),
             output: Output {
                 will_create: false,
                 problem: Some("Cannot prepare /syn/recordings".into()),
                 retained: None,
             },
-            resources: Resources::new(settings, &counts.into(), machine, Path::new("/syn")),
+            resources: Resources::new(settings, &counts.into(), machine, Ok("/syn".into())),
         }
     }
 
@@ -592,7 +604,9 @@ mod tests {
         assert_eq!(missing.reasons(), reasons);
         let document: Value = serde_json::from_str(&missing.json()).unwrap();
         assert_eq!(document["operations"]["record"]["reasons"], json!(reasons));
-        assert_eq!(document["hardware_comparisons"][0]["passed"], false);
+        let passed = |comparison: &&Value| comparison["passed"] == false;
+        let comparisons = document["hardware_comparisons"].as_array().unwrap();
+        assert_eq!(comparisons.iter().filter(passed).count(), 1);
         let resources = &document["recording_resources"];
         assert_eq!(resources["free_disk_bytes"], Value::Null);
         assert_eq!(resources["available_memory_bytes"], 1_u64 << 40);
@@ -612,6 +626,63 @@ mod tests {
             connected.reasons()[0],
             "Cannot measure available memory: no such file"
         );
+    }
+
+    #[test]
+    fn hardware_that_nobody_compared_is_not_ready() {
+        let session = session("[16, 32, 800, 600]");
+        let ample = Machine {
+            memory: Some(1 << 40),
+            disk: Some(1 << 40),
+        };
+        let mut report = report(&session, &ample, true);
+        report.output.problem = None;
+        assert_eq!(report.outcome(), Outcome::Ok);
+        assert_eq!(report.comparisons.len(), 3 + 2 * 20);
+        let text = report.text(false, plain());
+        assert!(text.contains("  Hardware checks: 43/43 passed\n"), "{text}");
+
+        let all = std::mem::take(&mut report.comparisons);
+        assert_eq!(report.outcome(), Outcome::HardwareUnavailable);
+        let reason = "not compared with the connected hardware: \
+                      hardware.board_serial, camera1.hardware_id, camera2.hardware_id";
+        assert_eq!(report.reasons(), [reason]);
+        let document: Value = serde_json::from_str(&report.json()).unwrap();
+        assert_eq!(document["operations"]["record"]["status"], "failed");
+        assert!(report.text(false, plain()).contains(": 0/3 passed\n"));
+
+        for missing in 0..all.len() {
+            report.comparisons = all.clone();
+            let missing = report.comparisons.remove(missing).name;
+            assert_eq!(report.outcome(), Outcome::HardwareUnavailable, "{missing}");
+            assert!(report.reasons()[0].contains(&missing), "{missing}");
+        }
+    }
+
+    #[test]
+    fn no_reason_hides_another() {
+        // 5 billion images do not fit into one pool, whatever the machine has.
+        let session = session_with("[16, 32, 800, 600]", 40_000_000);
+        let machine = Machine {
+            memory: Some(u64::MAX),
+            disk: None,
+        };
+        let mut report = report(&session, &machine, false);
+        let settings = session.session.settings();
+        let disk = Ok("/syn".into());
+        report.resources = Resources::new(settings, &BTreeMap::new(), &machine, disk);
+        let reasons = report.reasons();
+        for (reason, part) in reasons.iter().zip([
+            "Cannot measure free disk space at /syn",
+            "more than one image pool can hold",
+            "do not support this session",
+            "acquisition buffer count unavailable for cam-left",
+            "acquisition buffer count unavailable for cam-right",
+            "Cannot prepare /syn/recordings",
+        ]) {
+            assert!(reason.contains(part), "{reason}");
+        }
+        assert_eq!(reasons.len(), 6);
     }
 
     #[test]

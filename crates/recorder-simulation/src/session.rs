@@ -1,7 +1,7 @@
 //! A session that stores its log and one small file for every recording.
 
 use cam_recorder::FinishedSession;
-use cam_recorder_config::LoadedSession;
+use cam_recorder_config::{LoadedSession, Settings};
 use cam_recorder_events::{
     AcknowledgementOutput, Capacity, CapacityReleased, CaptureComplete, Decision, Event, EventBody,
     EventId, FrameLoss, HostNanos, Lifecycle, LifecycleState, Machine, RecordStatus,
@@ -11,11 +11,13 @@ use cam_recorder_events::{
 };
 use cam_recorder_model::RunId;
 use cam_recorder_output::RunDirectory;
+use cam_recorder_requests::{Input, StopCause};
 use std::{
     error::Error,
     io::Write,
     num::NonZeroU64,
     path::Path,
+    sync::mpsc::{Receiver, RecvTimeoutError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -59,12 +61,38 @@ pub(crate) struct Plan {
     pub last_is_invalid: bool,
     /// Whether the session ends with the event that has them.
     pub has_totals: bool,
+    /// Whether the session goes on after its last segment.
+    pub waits_for_stop: bool,
+    /// The time before every segment.
+    pub pause: Duration,
+}
+
+/// Looks for a reason to end the session, for as long as `limit`.
+fn stop(inputs: &Receiver<Input>, limit: Duration) -> Result<Option<StopReason>, Box<dyn Error>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        return match inputs.recv_timeout(left) {
+            // Only the plan makes segments here.
+            Ok(Input::Request(_)) => continue,
+            Ok(Input::Stop(stop)) => Ok(Some(match stop.cause {
+                StopCause::CtrlC => StopReason::CtrlC,
+                StopCause::Sigterm => StopReason::Sigterm,
+                StopCause::Sighup => StopReason::Sighup,
+                StopCause::TerminalClosed => StopReason::TerminalClosed,
+            })),
+            Ok(Input::Failed(error)) => Err(error.into()),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(error @ RecvTimeoutError::Disconnected) => Err(error.into()),
+        };
+    }
 }
 
 pub(crate) fn record(
     loaded: &LoadedSession,
     plan: &Plan,
-    wait_for_stop: impl FnOnce(),
+    inputs: &Receiver<Input>,
+    at_the_end: impl FnOnce(),
     status: &mut RecordStatus,
 ) -> Result<FinishedSession, Box<dyn Error>> {
     let session = &loaded.session;
@@ -94,7 +122,12 @@ pub(crate) fn record(
 
     let mut recordings = Vec::new();
     let mut summary = RecordingSummary::default();
+    let mut stopped = None;
     for number in 1..=plan.segments {
+        stopped = stop(inputs, plan.pause)?;
+        if stopped.is_some() {
+            break;
+        }
         let is_valid = !(plan.last_is_invalid && number == plan.segments);
         let number = NonZeroU64::new(number).ok_or("recordings count from 1")?;
         let stem = session.recording_stem(SystemTime::now(), number, run_id)?;
@@ -105,10 +138,10 @@ pub(crate) fn record(
             capture_acquisition_index: FIRST,
             configuration_revision: 0,
         };
-        accept(&mut reporter, &segment)?;
+        accept(&mut reporter, session.settings(), &segment)?;
         writeln!(file.file(), "recording {number}, valid: {is_valid}")?;
         file.publish()?;
-        store(&mut reporter, &segment, &path, is_valid)?;
+        store(&mut reporter, session.settings(), &segment, &path, is_valid)?;
         recordings.push(path);
         if is_valid {
             summary.saved_valid += 1;
@@ -117,10 +150,13 @@ pub(crate) fn record(
         }
     }
 
-    wait_for_stop();
-    reporter.emit(EventBody::ShutdownRequested(ShutdownRequested {
-        reason: StopReason::CtrlC,
-    }))?;
+    while stopped.is_none() && plan.waits_for_stop {
+        stopped = stop(inputs, Duration::from_secs(1))?;
+    }
+    at_the_end();
+    // A plan that is over ends like a session after Ctrl+C.
+    let reason = stopped.unwrap_or(StopReason::CtrlC);
+    reporter.emit(EventBody::ShutdownRequested(ShutdownRequested { reason }))?;
     if plan.has_totals {
         reporter.emit(EventBody::ShutdownComplete(ShutdownComplete {
             summary,
@@ -160,12 +196,14 @@ fn startup(
         configuration_sha256: session.sha256().into(),
         effective_configuration_path: settings_file.into(),
         camera_count: settings.cameras.len() as u64,
-        capacity: capacity(0),
+        capacity: capacity(settings, 0),
         frame_rate_hz: Some(settings.hardware.frame_rate_hz),
         pre_trigger_frames: recording.window.pre_trigger_frames().into(),
         post_trigger_frames: recording.window.post_trigger_frames().into(),
-        keyboard_binding: None,
-        front_gpio_enabled: true,
+        keyboard_binding: recording
+            .keyboard_enabled
+            .then(|| recording.keyboard_binding.as_str().into()),
+        front_gpio_enabled: recording.front_gpio_enabled,
         resolved_configuration: serde_json::from_str(session.canonical_json())?,
         requested_configuration: serde_json::from_str(session.canonical_json())?,
         requested_configuration_sha256: session.sha256().into(),
@@ -177,25 +215,39 @@ fn startup(
     })
 }
 
-fn capacity(outstanding_segments: u64) -> Capacity {
+fn capacity(settings: &Settings, outstanding_segments: u64) -> Capacity {
     Capacity {
-        recording_capacity: FIRST,
+        recording_capacity: NonZeroU64::new(settings.recording.recording_capacity)
+            .expect("a session has at least one slot"),
         outstanding_segments,
     }
 }
 
-fn accept(reporter: &mut Reporter, segment: &SegmentRef) -> Result<(), Box<dyn Error>> {
+/// Requests come from the front input if it is enabled, otherwise from the
+/// keyboard.
+fn accept(
+    reporter: &mut Reporter,
+    settings: &Settings,
+    segment: &SegmentRef,
+) -> Result<(), Box<dyn Error>> {
+    let recording = &settings.recording;
+    let (source, configured_input) = if recording.front_gpio_enabled {
+        let edge = recording.front_gpio_active_edge.name();
+        (RequestSource::FrontGpi0, edge)
+    } else {
+        (RequestSource::Keyboard, recording.keyboard_binding.as_str())
+    };
     reporter.emit(EventBody::TriggerEligibility(TriggerEligibility {
         eligible: true,
         outstanding_segments: 0,
     }))?;
     let now = reporter.now();
     reporter.emit(EventBody::Request(Box::new(Request {
-        source: RequestSource::FrontGpi0,
+        source,
         detected_ns: now,
-        configured_input: "rising".into(),
+        configured_input: configured_input.into(),
         decision_timestamp_ns: now,
-        capacity: capacity(1),
+        capacity: capacity(settings, 1),
         route: RequestRoute::Changed(None),
         decision: Decision::Accepted {
             segment: segment.clone(),
@@ -210,6 +262,7 @@ fn accept(reporter: &mut Reporter, segment: &SegmentRef) -> Result<(), Box<dyn E
 
 fn store(
     reporter: &mut Reporter,
+    settings: &Settings,
     segment: &SegmentRef,
     path: &str,
     is_valid: bool,
@@ -246,6 +299,6 @@ fn store(
     }))?;
     reporter.emit(EventBody::CapacityReleased(CapacityReleased {
         segment: segment.clone(),
-        capacity: capacity(0),
+        capacity: capacity(settings, 0),
     }))
 }

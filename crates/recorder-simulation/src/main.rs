@@ -11,14 +11,16 @@ mod session;
 use cam_recorder::{
     Board, Camera, Cameras, Capabilities, Comparison, Controls, DiscoveryError, FinishedSession,
     FrameTriggerCapabilities, GpioRouting, HardwareFindings, Inventory, NumericRange, RecordError,
-    RecordProblem,
+    RecordProblem, required_comparisons,
 };
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::RecordStatus;
-use cam_recorder_requests::{Input, Keyboard};
+use cam_recorder_requests::Keyboard;
 use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use serde_json::json;
-use std::{collections::BTreeMap, env, ffi::OsString, io, process::ExitCode, thread};
+use std::{
+    collections::BTreeMap, env, ffi::OsString, io, process::ExitCode, thread, time::Duration,
+};
 
 /// Looks like an event, because that is the worst that a library can print.
 const VENDOR_LINES: &str = "NOTICE\u{1b}[2J board 0 opened\n{\"event\": \"finished\"}\n";
@@ -92,23 +94,32 @@ impl Cameras for Simulated {
         camera_output: &mut String,
     ) -> Result<HardwareFindings, DiscoveryError> {
         self.discover(camera_output)?;
+        let settings = session.session.settings();
+        let is_missing =
+            |name: &str| self.scenario.has("camera-missing") && name.starts_with("camera2.");
         let mut findings = HardwareFindings::default();
-        for (name, camera) in &session.session.settings().cameras {
-            let found = !self.scenario.has("camera-missing") || name.to_string() == "camera1";
-            let actual = if found {
-                json!([camera.hardware_id])
-            } else {
-                json!([])
-            };
+        for name in required_comparisons(settings) {
+            let camera = settings.cameras.iter().find_map(|(camera, settings)| {
+                (name == format!("{camera}.hardware_id")).then_some(&settings.hardware_id)
+            });
+            let passed = !is_missing(&name);
+            if !passed && camera.is_none() {
+                continue;
+            }
+            // Everything but the serial number of a camera fits without a value.
+            let expected = camera.map_or(json!("synthetic"), |id| json!(id));
+            let actual = if passed { json!([expected]) } else { json!([]) };
             findings.comparisons.push(Comparison {
-                name: format!("{name}.hardware_id"),
-                expected: camera.hardware_id.clone().into(),
+                name,
+                expected,
                 actual,
-                passed: found,
+                passed,
                 exclusive_minimum: None,
                 unit: None,
             });
-            if found {
+        }
+        for (name, camera) in &settings.cameras {
+            if !is_missing(&format!("{name}.")) {
                 findings
                     .buffer_counts
                     .insert(camera.hardware_id.clone(), 10);
@@ -150,12 +161,10 @@ impl Cameras for Simulated {
             segments: self.scenario.number("segments").unwrap_or(1),
             last_is_invalid: self.scenario.has("last-invalid"),
             has_totals: !self.scenario.has("no-totals"),
+            waits_for_stop: self.scenario.has("until-stop"),
+            pause: Duration::from_millis(self.scenario.number("pause-ms").unwrap_or(0)),
         };
-        let wait = || {
-            // A stop that was asked for twice counts once.
-            while self.scenario.has("until-stop")
-                && !matches!(controls.inputs.recv(), Ok(Input::Stop(_)) | Err(_))
-            {}
+        let at_the_end = || {
             for _ in 0..self.scenario.number("worker-panics").unwrap_or(0) {
                 let worker = thread::Builder::new().name("worker".into());
                 let worker = worker.spawn(|| panic!("a synthetic\n\u{1b}[2Jfault"));
@@ -163,7 +172,7 @@ impl Cameras for Simulated {
                 assert!(matches!(joined, Ok(Err(_))));
             }
         };
-        let finished = session::record(&session, &plan, wait, status);
+        let finished = session::record(&session, &plan, &controls.inputs, at_the_end, status);
         let finished = finished.map_err(|error| problem(&error))?;
         assert!(!self.scenario.has("panics"), "a synthetic fault");
         // The recordings are complete, whatever the terminal says.

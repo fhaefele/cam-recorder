@@ -86,7 +86,15 @@ impl Inventory {
             let board = position(boards, camera);
             let port = camera.cxp_port;
             let is_unknown = board.is_none() || port.is_none();
-            (is_unknown, board, port, camera.serial.clone())
+            let serial = camera.serial.clone();
+            (
+                is_unknown,
+                board.is_none(),
+                board,
+                port.is_none(),
+                port,
+                serial,
+            )
         });
     }
 
@@ -200,6 +208,57 @@ impl Camera {
                 shown(route.trigger_state.as_deref(), "unknown state"),
             ),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cameras_without_a_known_place_come_last() {
+        let board = |id: &str| Board {
+            serial: id.into(),
+            interface_id: id.into(),
+            model: String::new(),
+            applet: String::new(),
+        };
+        let camera = |serial: &str, board: &str, cxp_port| Camera {
+            serial: serial.into(),
+            model: String::new(),
+            friendly_name: String::new(),
+            board_interface_id: board.into(),
+            port: String::new(),
+            gpio_routing: GpioRouting::default(),
+            frame_trigger_capabilities: FrameTriggerCapabilities {
+                internal_generator: true,
+                external_input: false,
+            },
+            image_shape: None,
+            pixel_format: None,
+            exposure_us: None,
+            allocated_buffer_count: None,
+            cxp_port,
+            device_id: None,
+            capabilities: None,
+        };
+        let mut inventory = Inventory {
+            boards: vec![board("a"), board("b")],
+            cameras: vec![
+                camera("no board", "c", Some(1)),
+                camera("no port", "a", None),
+                camera("b1", "b", Some(1)),
+                camera("a2", "a", Some(2)),
+                camera("a1", "a", Some(1)),
+            ],
+        };
+        inventory.sort();
+        let order: Vec<_> = inventory
+            .cameras
+            .iter()
+            .map(|camera| &camera.serial)
+            .collect();
+        assert_eq!(order, ["a1", "a2", "b1", "no port", "no board"]);
     }
 }
 
