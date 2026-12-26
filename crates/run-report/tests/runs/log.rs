@@ -33,16 +33,13 @@ fn a_log_that_is_cut_anywhere_never_has_a_known_outcome() {
         run.write("runtime.jsonl", &log.as_bytes()[..cut]);
         let report = RunReport::new(run.path());
         assert_eq!(report.outcome(), Outcome::Unknown, "after {cut} bytes");
-        let at_line_end = cut == 0 || log.as_bytes()[cut - 1] == b'\n';
-        assert_eq!(report.has_errors(), !at_line_end, "after {cut} bytes");
-        if !at_line_end {
+        // A recorder that is still running can be in the middle of a line.
+        assert!(!report.has_errors(), "after {cut} bytes");
+        let has = |part| report.warnings().iter().any(|one| one.contains(part));
+        assert!(has("The log has no end"), "after {cut} bytes");
+        if cut > 0 && log.as_bytes()[cut - 1] != b'\n' {
             assert_eq!(unknown(&report), UnknownEnd::Truncated);
-            assert!(
-                report
-                    .errors()
-                    .iter()
-                    .any(|error| error.contains("truncated"))
-            );
+            assert!(has("truncated"), "after {cut} bytes");
         }
     }
 }
@@ -96,8 +93,38 @@ fn a_recorder_that_is_still_writing_is_no_error() {
     assert_eq!(report.outcome(), Outcome::Inconsistent);
     let errors = report.errors();
     let has = |start| errors.iter().any(|error| error.starts_with(start));
-    assert!(has("three.h5 is unfinished"), "{errors:?}");
+    assert!(has("three.h5: unfinished - "), "{errors:?}");
     assert!(has("four.incomplete.h5: "), "{errors:?}");
+}
+
+/// Without a clean stop nobody switched the outputs off.
+#[test]
+fn a_log_without_an_end_tells_what_can_still_be_on() {
+    let text = run().report().text();
+    let outcome =
+        "Outcome: unknown - the recorder is still running or was ended without a clean stop\n";
+    assert!(text.contains(outcome), "{text}");
+    let warning = "Warning: The log has no end. Either the recorder is still running, or it was \
+                   ended without a clean stop. Then the acknowledgement output and the pulses may \
+                   still be on\n";
+    assert!(text.contains(warning), "{text}");
+    let mut run = run();
+    run.stop();
+    let text = run.report().text();
+    assert!(!text.contains("clean stop"), "{text}");
+}
+
+/// A line after the end of the session is no sign of a running recorder.
+#[test]
+fn a_cut_line_after_the_end_of_the_session_is_an_error() {
+    let mut run = run();
+    run.stop();
+    let log = run.log() + "{\"event\":\"lifecy";
+    run.write("runtime.jsonl", log.as_bytes());
+    let report = RunReport::new(run.path());
+    assert_eq!(report.outcome(), Outcome::Unknown);
+    assert!(report.has_errors());
+    assert!(!report.text().contains("The log has no end"));
 }
 
 /// Only unfinished files are still written.

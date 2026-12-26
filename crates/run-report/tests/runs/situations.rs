@@ -81,7 +81,7 @@ fn an_accepted_recording_without_a_file_is_missing() {
         let report = run.report();
         assert_eq!(states(&report), [("one", Missing)]);
         assert_eq!(report.outcome(), Outcome::Inconsistent);
-        assert!(report.errors()[0].starts_with("one.h5 is missing: the log says"));
+        assert!(report.errors()[0].starts_with("one.h5: missing - the log says"));
         assert_eq!(document(&report)["summary"]["request_states"]["missing"], 1);
     }
     // The log is whole but has no result at all.
@@ -112,6 +112,68 @@ fn an_incomplete_recording_with_a_finished_name_is_renamed() {
     assert_eq!(states(&report), [("one", Renamed)]);
     assert_eq!(report.outcome(), Outcome::Inconsistent);
     assert!(reason(&report).contains("one.h5 is the name of a finished one"));
+}
+
+/// Somebody who wants to save the images has to find the file.
+#[test]
+fn the_text_names_the_file_that_exists() {
+    let run = stored(End::Incomplete);
+    let text = run.report().text();
+    assert!(
+        text.contains(": one.h5 (on disk: one.incomplete.h5): incomplete"),
+        "{text}"
+    );
+    let run = stored(End::Valid);
+    let text = run.report().text();
+    assert!(!text.contains("on disk"), "{text}");
+}
+
+#[test]
+fn the_text_starts_with_the_facts_of_the_session() {
+    let mut run = Run::start();
+    run.wait(61_000_000_000);
+    run.record("one", End::Valid);
+    run.tune();
+    run.stop();
+    let report = run.report();
+    let text = report.text();
+    let duration = text.lines().nth(2).unwrap();
+    assert!(
+        duration.starts_with("  Duration: 1 min 1.000 s, from"),
+        "{text}"
+    );
+    // The pulse width changed, which is not about the images.
+    let facts = "  Cameras: SYN-A, SYN-C\n  \
+                 Capture: 100 Hz; 2 frames before and 3 after each request\n  Requests: 1";
+    assert!(text.contains(facts), "{text}");
+}
+
+/// The time of the button, not of a line that was written later.
+#[test]
+fn the_text_tells_when_a_recording_was_requested() {
+    let mut run = Run::start();
+    run.accept("one");
+    // The first event is at 1010 ns.
+    run.events.last_mut().unwrap()["detected_ns"] = json!(61_250_001_010_u64);
+    let text = run.report().text();
+    assert!(
+        text.contains("\n    At 1 min 1.250 s: one.h5: missing"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_text_tells_when_the_settings_of_the_images_change() {
+    let mut run = Run::start();
+    run.tune();
+    let applied = run.events.last_mut().unwrap();
+    applied["resolved_configuration"]["hardware"]["frame_rate_hz"] = json!(50.5);
+    applied["resolved_configuration"]["recording"]["post_trigger_frames"] = json!(8);
+    run.stop();
+    let text = run.report().text();
+    let sentence = "\n  Capture since revision 1 of the settings: 50.5 Hz; 2 frames before and 8 \
+                    after each request\n";
+    assert!(text.contains(sentence), "{text}");
 }
 
 /// The images can be saved from it.

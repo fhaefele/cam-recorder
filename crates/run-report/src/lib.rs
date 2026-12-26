@@ -110,9 +110,13 @@ pub enum Outcome {
     /// early, or something changed while the report was made. The recorder can
     /// still be running.
     Unknown,
-    /// The log is whole, but the files are not what it says, or something is
-    /// damaged.
+    /// The log is whole, but log and files contradict each other, or something is
+    /// missing or damaged.
     Inconsistent,
+    /// Log and files agree, but a fault in the log can concern recordings that
+    /// both call valid. If a camera skipped a Frame Trigger, they can hold images
+    /// of different ones.
+    Doubtful,
     /// Every request and every file is accounted for, but something went wrong:
     /// a recording is not valid, or the session had a fault.
     Explained,
@@ -281,8 +285,10 @@ impl RunReport {
         let is_valid = |request: &RequestReport| request.state == RequestState::Valid;
         if !is_known {
             Outcome::Unknown
-        } else if self.has_errors() {
+        } else if self.problems.has_contradiction {
             Outcome::Inconsistent
+        } else if self.has_errors() {
+            Outcome::Doubtful
         } else if self.requests.iter().all(is_valid)
             && !history.incidents.are_serious()
             && !self.problems.has_doubt
@@ -293,9 +299,16 @@ impl RunReport {
         }
     }
 
-    /// Whether something is damaged, missing or contradictory. A log that only
-    /// ends early is no error, because the recorder can still be running. The
-    /// [outcome](Self::outcome) is unknown then.
+    /// Whether somebody has to look at the run, because something is damaged,
+    /// missing or contradictory, or because a recording is
+    /// [doubtful](RequestState::Doubtful).
+    ///
+    /// A recording that lost an image is no error. Its file says that it is
+    /// invalid, so nobody takes it for a good one. A doubtful recording calls
+    /// itself valid, and only this report says that it may not be.
+    ///
+    /// A log that only ends early is no error either, because the recorder can
+    /// still be running. The [outcome](Self::outcome) is unknown then.
     pub fn has_errors(&self) -> bool {
         !self.problems.errors.kept.is_empty()
     }
@@ -365,6 +378,7 @@ impl Outcome {
         match self {
             Self::Unknown => "unknown",
             Self::Inconsistent => "inconsistent",
+            Self::Doubtful => "doubtful",
             Self::Explained => "explained",
             Self::Complete => "complete",
         }
@@ -417,13 +431,23 @@ impl Log {
                 "{LOG_NAME} is not supported: its event_version is {version}, this version reads {}",
                 Event::VERSION
             ));
-        } else if let SessionEnd::Unknown(reason) = history.end {
-            let sentence = format!("How the session ended is unknown: {reason}");
-            match reason {
-                UnknownEnd::NoShutdown => problems.warning(sentence),
+        } else {
+            let is_open = history.shutdown.is_none();
+            match history.end {
                 // The line has a sentence of its own.
-                UnknownEnd::Unreadable { .. } => {}
-                _ => problems.error(sentence),
+                SessionEnd::Unknown(UnknownEnd::NoShutdown | UnknownEnd::Unreadable { .. }) => {}
+                SessionEnd::Unknown(UnknownEnd::Truncated) if is_open => {}
+                SessionEnd::Unknown(reason) => {
+                    problems.error(format!("How the session ended is unknown: {reason}"));
+                }
+                SessionEnd::Stopped(_) => {}
+            }
+            if is_open {
+                problems.warning(
+                    "The log has no end. Either the recorder is still running, or it was ended \
+                     without a clean stop. Then the acknowledgement output and the pulses may \
+                     still be on",
+                );
             }
         }
         Self {
@@ -724,6 +748,41 @@ mod tests {
         assert_eq!(report.outcome(), Outcome::Unknown);
         let sentence = "2 lines were left out";
         assert!(report.errors().iter().any(|error| error.contains(sentence)));
+    }
+
+    /// A log can name ever more files for the same settings.
+    #[test]
+    fn names_of_settings_files_beyond_the_limit_are_left_out() {
+        let applied = |name: u64| {
+            format!(
+                concat!(
+                    r#"{{"event":"configuration-applied","event_version":2,"monotonic_ns":7,"#,
+                    r#""acquisition_index":1,"configuration_revision":1,"#,
+                    r#""configuration_sha256":"1","resolved_configuration":{{}},"#,
+                    r#""requested_configuration":{{}},"snapshot":"/data/syn/{}.toml"}}"#
+                ),
+                name
+            )
+        };
+        let start = SESSION.lines().next().unwrap().to_owned();
+        let names = (0..100).map(applied);
+        let log: Vec<_> = std::iter::once(start).chain(names).collect();
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join(LOG_NAME), log.join("\n") + "\n").unwrap();
+        let names = |history_bytes| {
+            let limits = Limits {
+                history_bytes,
+                ..LIMITS
+            };
+            let report = RunReport::with(run.path(), limits, |_| ());
+            let history = &report.log.history;
+            (history.saved_settings.len() as u64, history.lines_left_out)
+        };
+        let all = names(LIMITS.history_bytes);
+        assert_eq!(all.1, 0);
+        let (kept, left_out) = names(2_000);
+        assert!((1..all.0).contains(&kept), "{kept}");
+        assert_eq!(kept + left_out, all.0);
     }
 
     /// The log itself is whole here, so only what was left out is not known.

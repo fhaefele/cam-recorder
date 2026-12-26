@@ -156,6 +156,7 @@ impl Run {
 
     pub fn startup(&mut self) {
         let path = format!("{RUN}/{}", self.settings_name());
+        let resolved: Value = serde_json::from_str(&settings(self.revision).json).unwrap();
         self.event(
             "startup",
             json!({"configuration_path": "/etc/syn.toml", "run_directory": RUN,
@@ -164,7 +165,7 @@ impl Run {
                 "effective_configuration_path": path, "camera_count": 2,
                 "recording_capacity": 2, "outstanding_segments": 0, "frame_rate_hz": 100.0,
                 "pre_trigger_frames": 2, "post_trigger_frames": 3, "keyboard_binding": "Ctrl+R",
-                "front_gpio_enabled": false, "resolved_configuration": {},
+                "front_gpio_enabled": false, "resolved_configuration": resolved,
                 "requested_configuration": {},
                 "requested_configuration_sha256": requested(self.revision).sha256,
                 "machine": {"node": "syn-host", "platform": "Linux-syn", "cpu_count": 8}}),
@@ -174,11 +175,12 @@ impl Run {
     pub fn tune(&mut self) {
         self.revision += 1;
         let applied = settings(self.revision);
+        let resolved: Value = serde_json::from_str(&applied.json).unwrap();
         let name = self.settings_name();
         self.write(&name, applied.toml.as_bytes());
         self.event(
             "configuration-applied",
-            json!({"configuration_sha256": applied.sha256, "resolved_configuration": {},
+            json!({"configuration_sha256": applied.sha256, "resolved_configuration": resolved,
                 "requested_configuration": {}, "snapshot": format!("{RUN}/{name}")}),
         );
     }

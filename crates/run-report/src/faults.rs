@@ -8,7 +8,7 @@ use cam_recorder_events::{
     EventBody, Fault, FaultEvidence, FrameLoss, IntegrityCounters, Record, SkippedFrameTriggers,
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU64,
@@ -76,6 +76,8 @@ struct Acquisition {
     first: Option<Position>,
     /// How many Frame Triggers each camera skipped in known groups of frames.
     located: BTreeMap<String, u64>,
+    /// The cameras that a count named, whether or not the skips are located.
+    counted: BTreeSet<String>,
     /// The recordings that were judged before the first fault, in this order.
     judged: Vec<usize>,
     /// How many of them each counter of each camera covers with its last
@@ -107,6 +109,13 @@ impl Faults {
     pub(crate) fn doubt(&self, acquisition: NonZeroU64) -> Option<&str> {
         let of_acquisition = || self.acquisitions.get(&acquisition)?.everywhere.as_deref();
         self.everywhere.as_deref().or_else(of_acquisition)
+    }
+
+    /// The cameras that skipped Frame Triggers in an acquisition.
+    pub(crate) fn skipping_cameras(&self, acquisition: NonZeroU64) -> BTreeSet<&str> {
+        let acquisition = self.acquisitions.get(&acquisition).into_iter();
+        let cameras = acquisition.flat_map(|one| one.counted.iter().chain(one.located.keys()));
+        cameras.map(String::as_str).collect()
     }
 
     /// Notes a line that cannot be read. It can tell of any fault.
@@ -290,6 +299,9 @@ impl Acquisition {
     /// spares the recordings before it if every skip was located by then.
     fn count(&mut self, at: Position, index: NonZeroU64, counts: &SkippedFrameTriggers) {
         let camera = &counts.camera_id;
+        if self.counted.len() < MAX_CAMERAS && camera.len() <= MAX_ID_BYTES {
+            self.counted.insert(camera.clone());
+        }
         let missing = counts
             .generated_frame_triggers
             .checked_sub(counts.delivered_frames);

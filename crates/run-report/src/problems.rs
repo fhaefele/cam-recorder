@@ -9,6 +9,9 @@ const MAX_CHARACTERS: usize = 2048;
 pub(crate) enum Severity {
     /// Something is damaged, missing or contradicts something else.
     Error,
+    /// Nothing contradicts anything, but a recording may be wrong. It is shown as
+    /// an error.
+    Doubt,
     /// Something is not known, so the run is not complete.
     Warning,
     /// Known to be harmless, but worth knowing. It is shown as a warning.
@@ -19,6 +22,8 @@ pub(crate) enum Severity {
 pub(crate) struct Problems {
     pub(crate) errors: Sentences,
     pub(crate) warnings: Sentences,
+    /// Whether there was a [`Severity::Error`].
+    pub(crate) has_contradiction: bool,
     /// Whether there was a [`Severity::Warning`].
     pub(crate) has_doubt: bool,
 }
@@ -31,9 +36,10 @@ pub(crate) struct Sentences {
 
 impl Problems {
     pub(crate) fn add(&mut self, severity: Severity, sentence: impl Into<String>) {
+        self.has_contradiction |= severity == Severity::Error;
         self.has_doubt |= severity == Severity::Warning;
         let sentences = match severity {
-            Severity::Error => &mut self.errors,
+            Severity::Error | Severity::Doubt => &mut self.errors,
             Severity::Warning | Severity::Note => &mut self.warnings,
         };
         if sentences.kept.len() == MAX_SENTENCES {

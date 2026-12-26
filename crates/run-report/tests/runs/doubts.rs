@@ -622,9 +622,14 @@ fn a_skipped_frame_trigger_makes_the_recordings_of_its_acquisition_doubtful() {
     run.stop();
     let report = run.report();
     assert_eq!(states(&report), [("before", Doubtful), ("after", Valid)]);
-    assert_eq!(report.outcome(), Outcome::Inconsistent);
+    assert_eq!(report.outcome(), Outcome::Doubtful);
     assert!(reason(&report, 0).starts_with("camera SYN-C skipped 1 Frame Triggers"));
+    // The files call themselves valid, so somebody has to look.
+    assert!(report.has_errors());
     let text = report.text();
+    let sentence = "Outcome: doubtful - recordings that log and files call valid may hold images \
+                    of different Frame Triggers. Check the link of camera SYN-C\n";
+    assert!(text.contains(sentence), "{text}");
     assert!(text.contains("Faults of camera SYN-C: skipped-frame-triggers=1"));
     let runtime = &document(&report)["runtime"];
     assert_eq!(
@@ -675,7 +680,7 @@ fn a_fault_affects_every_recording_that_is_judged_after_it() {
                 ("restarted", Valid)
             ]
         );
-        assert_eq!(report.outcome(), Outcome::Inconsistent);
+        assert_eq!(report.outcome(), Outcome::Doubtful);
         assert!(reason(&report, 1).contains("after the fault in line"));
     }
 }
@@ -786,7 +791,7 @@ fn a_fault_that_is_not_understood_makes_recordings_doubtful() {
     let report = run.report();
     assert_eq!(states(&report), [("one", Doubtful), ("two", Valid)]);
     assert!(reason(&report, 0).contains("skipped-frame-trigger3"));
-    assert_eq!(report.outcome(), Outcome::Inconsistent);
+    assert_eq!(report.outcome(), Outcome::Doubtful);
 
     let mut run = Run::start();
     run.record("one", End::Valid);
@@ -928,6 +933,42 @@ fn the_oldest_reading_of_a_risen_counter_decides() {
     assert_eq!(states(&report), [("one", Doubtful), ("two", Doubtful)]);
 }
 
+/// Which camera to look at is known, also if something else is wrong.
+#[test]
+fn the_hint_to_the_camera_stays_next_to_a_contradiction() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    skipped(&mut run, "SYN-C", 1);
+    run.recover();
+    run.record("two", End::Valid);
+    // Its recordings are not in doubt, so its camera is not named.
+    run.recover();
+    skipped(&mut run, "SYN-A", 1);
+    run.stop();
+    run.remove("two.h5");
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful), ("two", Missing)]);
+    assert_eq!(report.outcome(), Outcome::Inconsistent);
+    let text = report.text();
+    let sentence = "something is missing or damaged. Doubtful recordings may hold images of \
+                    different Frame Triggers. Check the link of camera SYN-C\n";
+    assert!(text.contains(sentence), "{text}");
+}
+
+#[test]
+fn a_doubt_without_a_skip_names_no_camera_to_check() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", transport(2));
+    run.stop();
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Doubtful);
+    let text = report.text();
+    let sentence = "Outcome: doubtful - log and files agree, but a fault can concern recordings \
+                    that they call valid\n";
+    assert!(text.contains(sentence), "{text}");
+}
+
 /// The recorder writes a fault for such a rise, so its line is missing here.
 #[test]
 fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
@@ -945,7 +986,7 @@ fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
     for (before, after, state, outcome) in [
         (json!(3), json!(3), Valid, Outcome::Complete),
         (Value::Null, Value::Null, Valid, Outcome::Complete),
-        (json!(0), json!(999_999), Doubtful, Outcome::Inconsistent),
+        (json!(0), json!(999_999), Doubtful, Outcome::Doubtful),
         // Nobody knows whether it rose, but no fault says so.
         (json!(3), Value::Null, Valid, Outcome::Explained),
     ] {

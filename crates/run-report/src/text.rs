@@ -6,6 +6,7 @@ use crate::{
 };
 use cam_recorder_events::SessionEnd;
 use cam_recorder_recording::report::safe;
+use std::collections::BTreeSet;
 
 pub(crate) fn lines(report: &RunReport) -> Vec<String> {
     let mut lines = vec![format!(
@@ -17,6 +18,15 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
     };
     line(1, format!("Outcome: {}", explain(report)));
     let history = &report.log.history;
+    if let Some(last) = history.last_ns {
+        let duration = shown(history.since_start(last));
+        let duration = format!("Duration: {duration}, from the first to the last event of the log");
+        line(1, duration);
+        line(1, format!("Cameras: {}", list(history.cameras.clone())));
+    }
+    for sentence in captures(history) {
+        line(1, sentence);
+    }
     line(
         1,
         format!(
@@ -36,9 +46,22 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
         1,
         format!("Recordings of accepted requests: {}", list(states)),
     );
-    for request in &report.requests {
+    for (request, logged) in report.requests.iter().zip(&history.requests) {
         let reserved = request.event_id.rsplit_once('/');
-        let name = reserved.map_or(&*request.event_id, |(_, name)| name);
+        let mut name = reserved
+            .map_or(&*request.event_id, |(_, name)| name)
+            .to_owned();
+        let file = request.file.map(|file| &report.recordings[file].name);
+        if let Some(file) = file.filter(|file| **file != name) {
+            name += &format!(" (on disk: {file})");
+        }
+        let time = logged
+            .acceptance
+            .as_ref()
+            .map(|request| request.detected_ns);
+        if let Some(time) = time.and_then(|time| history.since_start(time)) {
+            name = format!("At {time}: {name}");
+        }
         let reason = request.reason.as_deref();
         let reason = reason.map_or(String::new(), |reason| format!(" - {reason}"));
         line(2, format!("{name}: {}{reason}", request.state.as_str()));
@@ -175,10 +198,45 @@ fn happened(incident: &Incident, history: &History) -> String {
     )
 }
 
-fn explain(report: &RunReport) -> &'static str {
-    match report.outcome() {
+/// The settings of the images, and each change of them.
+fn captures(history: &History) -> Vec<String> {
+    let mut before = None;
+    let changes = history.revisions.iter().filter_map(|(revision, settings)| {
+        let capture = settings.capture;
+        if before.replace(capture) == Some(capture) {
+            return None;
+        }
+        let since = match revision {
+            0 => String::new(),
+            _ => format!(" since revision {revision} of the settings"),
+        };
+        let rate = capture.frame_rate_hz.map(|rate| format!("{rate} Hz"));
+        Some(format!(
+            "Capture{since}: {}; {} frames before and {} after each request",
+            shown(rate),
+            shown(capture.pre_trigger_frames),
+            shown(capture.post_trigger_frames)
+        ))
+    });
+    changes.collect()
+}
+
+fn explain(report: &RunReport) -> String {
+    let history = &report.log.history;
+    let is_open = report.log.absence.is_none()
+        && history.other_version.is_none()
+        && history.shutdown.is_none();
+    let sentence = match report.outcome() {
+        Outcome::Unknown if is_open => {
+            "unknown - the recorder is still running or was ended without a clean stop"
+        }
         Outcome::Unknown => "unknown - log and files do not show everything that happened",
-        Outcome::Inconsistent => "inconsistent - the files are not what the log says",
+        Outcome::Inconsistent => {
+            "inconsistent - log and files contradict each other, or something is missing or damaged"
+        }
+        Outcome::Doubtful => {
+            "doubtful - log and files agree, but a fault can concern recordings that they call valid"
+        }
         Outcome::Explained => {
             "explained - every request and file is accounted for, but something went wrong"
         }
@@ -186,7 +244,39 @@ fn explain(report: &RunReport) -> &'static str {
             "complete - no request was accepted, and nothing went wrong"
         }
         Outcome::Complete => "complete - every accepted request has a valid recording",
+    };
+    let cameras = skipping_cameras(report);
+    if cameras.is_empty() {
+        return sentence.into();
     }
+    let word = if cameras.len() == 1 {
+        "camera"
+    } else {
+        "cameras"
+    };
+    let hint = format!(
+        "may hold images of different Frame Triggers. Check the link of {word} {}",
+        cameras.join(", ")
+    );
+    if report.outcome() == Outcome::Doubtful {
+        format!("doubtful - recordings that log and files call valid {hint}")
+    } else {
+        format!("{sentence}. Doubtful recordings {hint}")
+    }
+}
+
+/// The cameras that make recordings doubtful because they skipped a Frame
+/// Trigger.
+fn skipping_cameras(report: &RunReport) -> Vec<&str> {
+    let history = &report.log.history;
+    let requests = report.requests.iter().zip(&history.requests);
+    let doubtful = requests.filter(|(request, _)| request.state == RequestState::Doubtful);
+    let cameras = doubtful.flat_map(|(_, logged)| {
+        let acquisition = logged.recording.segment().capture_acquisition_index;
+        history.faults.skipping_cameras(acquisition)
+    });
+    let cameras: BTreeSet<_> = cameras.collect();
+    cameras.into_iter().collect()
 }
 
 fn yes(is: bool) -> &'static str {

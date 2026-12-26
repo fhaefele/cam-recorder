@@ -346,8 +346,10 @@ proptest! {
         let is_doubtful = found.iter().any(|(_, state)| *state == RequestState::Doubtful);
         let outcome = if !matches!(log_damage, LogDamage::None) {
             Outcome::Unknown
-        } else if stranger || is_doubtful || !steps.iter().all(is_good) {
+        } else if stranger || !steps.iter().all(is_good) {
             Outcome::Inconsistent
+        } else if is_doubtful {
+            Outcome::Doubtful
         } else if steps.iter().any(|step| {
             step.recovers || step.fault != Fault::None || step.end != End::Valid
         }) {

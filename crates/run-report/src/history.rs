@@ -13,6 +13,7 @@ use cam_recorder_events::{
     LineProblem, LogReader, LoggedRecording, PerCamera, ReadLimits, Record, Request, SegmentRef,
     SessionEnd, ShutdownComplete, UnknownEnd, Validity,
 };
+use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
     fmt,
@@ -33,6 +34,8 @@ pub(crate) struct History {
     pub(crate) rejected: Tally,
     pub(crate) sources: Tally,
     pub(crate) revisions: BTreeMap<u64, LoggedSettings>,
+    /// The serial numbers in the first settings.
+    pub(crate) cameras: Vec<String>,
     /// The revision that each settings file must hold, by the name of the file.
     pub(crate) saved_settings: BTreeMap<String, u64>,
     pub(crate) incidents: Incidents,
@@ -101,12 +104,33 @@ pub(crate) struct LoggedConflict {
 }
 
 /// Settings as the session applied them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LoggedSettings {
     pub(crate) line: u64,
     pub(crate) sha256: Excerpt,
     /// Not in every event with settings.
     pub(crate) requested_sha256: Option<Excerpt>,
+    pub(crate) capture: Capture,
+}
+
+/// What the settings say about the images of a recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Capture {
+    pub(crate) frame_rate_hz: Option<f64>,
+    pub(crate) pre_trigger_frames: Option<u64>,
+    pub(crate) post_trigger_frames: Option<u64>,
+}
+
+impl Capture {
+    fn of(settings: &Map<String, Value>) -> Self {
+        let value = |section: &str, key: &str| settings.get(section)?.get(key);
+        let frames = |key| value("recording", key)?.as_u64();
+        Self {
+            frame_rate_hz: value("hardware", "frame_rate_hz").and_then(Value::as_f64),
+            pre_trigger_frames: frames("pre_trigger_frames"),
+            post_trigger_frames: frames("post_trigger_frames"),
+        }
+    }
 }
 
 impl LoggedSettings {
@@ -168,6 +192,8 @@ impl History {
                     first.get_or_insert((entry.line, version.clone()));
                     last_version = version;
                 }
+                // A recorder that is still running can be in the middle of it.
+                LineProblem::Truncated => problems.warning(damaged(entry.line, &problem)),
                 problem => problems.error(damaged(entry.line, &problem)),
             }
         }
@@ -205,6 +231,7 @@ impl History {
             rejected: Tally::default(),
             sources: Tally::default(),
             revisions: BTreeMap::new(),
+            cameras: Vec::new(),
             saved_settings: BTreeMap::new(),
             incidents: Incidents::default(),
             faults: Faults::default(),
@@ -285,7 +312,15 @@ impl History {
                     line,
                     sha256: Excerpt::new(&startup.configuration_sha256),
                     requested_sha256: Some(Excerpt::new(&startup.requested_configuration_sha256)),
+                    capture: Capture {
+                        frame_rate_hz: startup.frame_rate_hz,
+                        pre_trigger_frames: Some(startup.pre_trigger_frames),
+                        post_trigger_frames: Some(startup.post_trigger_frames),
+                    },
                 };
+                if self.cameras.is_empty() {
+                    self.cameras = cameras(&startup.resolved_configuration);
+                }
                 let path = &startup.effective_configuration_path;
                 self.settings(revision, settings, path, problems);
             }
@@ -294,6 +329,7 @@ impl History {
                     line,
                     sha256: Excerpt::new(&applied.configuration_sha256),
                     requested_sha256: None,
+                    capture: Capture::of(&applied.resolved_configuration),
                 };
                 self.settings(revision, settings, &applied.snapshot, problems);
             }
@@ -503,8 +539,7 @@ impl History {
                 let requested = settings.requested_sha256.as_ref();
                 self.held_bytes += settings.sha256.held_bytes()
                     + requested.map_or(0, Excerpt::held_bytes)
-                    + size_of::<LoggedSettings>()
-                    + 2 * MAX_ID_BYTES;
+                    + size_of::<LoggedSettings>();
                 self.revisions.insert(revision, settings);
             }
         }
@@ -515,6 +550,13 @@ impl History {
                 "Line {line} of the log names no file for its settings"
             ));
         }
+        if !self.saved_settings.contains_key(name) {
+            if self.held_bytes > self.max_held_bytes {
+                self.lines_left_out += 1;
+                return;
+            }
+            self.held_bytes += name.len() + 2 * size_of::<(String, u64)>();
+        }
         let first = *self.saved_settings.entry(name.into()).or_insert(revision);
         if first != revision {
             problems.error(format!(
@@ -523,6 +565,15 @@ impl History {
             ));
         }
     }
+}
+
+/// The serial numbers in the settings of a session.
+fn cameras(settings: &Map<String, Value>) -> Vec<String> {
+    let id = |section: &Value| Some(section.get("hardware_id")?.as_str()?.to_owned());
+    let ids = settings.values().filter_map(id);
+    ids.filter(|id| id.len() <= MAX_ID_BYTES)
+        .take(MAX_CAMERAS)
+        .collect()
 }
 
 /// Nothing if no recorder has so many cameras or such names.

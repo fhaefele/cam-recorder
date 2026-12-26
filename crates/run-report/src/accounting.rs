@@ -670,13 +670,14 @@ impl Judge<'_> {
                     Severity::Warning
                 }
             }
+            RequestState::Doubtful => Severity::Doubt,
             _ => Severity::Error,
         };
         let name = self.request.id().as_str();
         let name = name.rsplit_once('/').map_or(name, |(_, name)| name);
         let reason = judged.reason.as_deref().unwrap_or_default();
         let state = judged.state.as_str();
-        problems.add(severity, format!("{name} is {state}: {reason}"));
+        problems.add(severity, format!("{name}: {state} - {reason}"));
     }
 }
 

@@ -13,11 +13,11 @@ cam-recorder-config.workspace = true
 cam-recorder-events.workspace = true
 cam-recorder-recording.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 rust-hdf5.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]
