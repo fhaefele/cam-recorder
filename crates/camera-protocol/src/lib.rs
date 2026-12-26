@@ -1,0 +1,52 @@
+//! What the recorder and the camera process say to each other.
+//!
+//! The camera process is the only one that calls the library of the camera
+//! vendor. Nothing here names a type of that library, so the recorder builds and
+//! runs without it.
+//!
+//! # Conversation
+//!
+//! Each camera process has one pair of connected Unix sockets. Both sides first
+//! send a [`Hello`] with their version. Then the recorder sends [`ToCameras`] and
+//! the camera process [`FromCameras`], each as its length and its bytes. A
+//! cleanup process only sends [`FromCameras::CleanedUp`].
+//!
+//! | Exchange | Kind | Reason |
+//! | --- | --- | --- |
+//! | open, take the pool, start, stop, return the pool, close | request and answer | The recorder must know the result before it continues, and it limits the time. |
+//! | acknowledgement high and low | request and answer | Whether and when the output changed belongs to the recording. |
+//! | grants | stream | A lost grant is impossible, and a wrong one ends the process. An answer would only add delay. |
+//! | groups, counters, front input, faults | stream | They come from the hardware, not from a question. Asking for each group would cost a round trip per frame. |
+//!
+//! # One connection
+//!
+//! Everything shares one socket, because its order carries meaning. The answer
+//! that the pool was dropped has to come after all groups in it, and with a
+//! second socket nobody could tell. A message cannot delay a group noticeably:
+//! it has at most [`MAX_MESSAGE_BYTES`], and an answer is sent when it is known
+//! and holds nothing while the cameras work on it.
+//!
+//! # Time limits
+//!
+//! The recorder's clock limits every wait. No message can ask the driver of the
+//! frame grabber for a time limit of its own, because its expiry can stop the
+//! whole computer.
+
+mod framing;
+mod hello;
+mod messages;
+mod program;
+mod time;
+mod wire;
+
+pub use framing::{MAX_MESSAGE_BYTES, MessageReader, MessageTooLong, ReadError, encode, send_all};
+pub use hello::{Hello, VERSION, WrongHello};
+pub use messages::{
+    BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CompletedGroup,
+    CounterReading, CounterReport, Deliveries, Frame, FrameFacts, FromCameras, InputSample,
+    OpenRequest, Opened, QuietBoundaries, ReleaseReport, RequestedCamera, StartCapture,
+    StopCapture, Switched, ToCameras,
+};
+pub use program::{ExitReason, Role};
+pub use time::MonotonicNanos;
+pub use wire::{Input, Malformed, Wire};

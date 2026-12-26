@@ -1,0 +1,94 @@
+use std::fmt;
+
+use cam_recorder_images::WRITABLE_MEMORY_EXIT_CODE;
+
+/// What the recorder starts the camera program for, its last argument.
+///
+/// Standard input is the socket to the recorder in both cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Serve the recorder for one session.
+    Serve,
+    /// Stop the pulses, lower the outputs, report and end. The recorder asks for
+    /// this after a camera process ended without doing so.
+    CleanUp,
+}
+
+impl Role {
+    pub const fn argument(self) -> &'static str {
+        match self {
+            Self::Serve => "serve",
+            Self::CleanUp => "clean-up",
+        }
+    }
+
+    pub fn from_argument(argument: &str) -> Option<Self> {
+        [Self::Serve, Self::CleanUp]
+            .into_iter()
+            .find(|role| role.argument() == argument)
+    }
+}
+
+/// Why a camera process ended itself, as its exit code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitReason {
+    /// As the recorder asked, and after a report.
+    Finished,
+    /// Image memory could not be protected or freed.
+    ImageMemory,
+    /// The recorder ended or closed the connection.
+    RecorderGone,
+    /// The recorder did not read messages any more.
+    RecorderNotReading,
+    WrongMessage,
+    OtherVersion,
+    Panicked,
+    /// The process had to end for another reason, but the cameras did not return
+    /// in time.
+    Hung,
+}
+
+impl ExitReason {
+    const ALL: [Self; 8] = [
+        Self::Finished,
+        Self::ImageMemory,
+        Self::RecorderGone,
+        Self::RecorderNotReading,
+        Self::WrongMessage,
+        Self::OtherVersion,
+        Self::Panicked,
+        Self::Hung,
+    ];
+
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Finished => 0,
+            Self::ImageMemory => WRITABLE_MEMORY_EXIT_CODE,
+            Self::RecorderGone => 72,
+            Self::RecorderNotReading => 73,
+            Self::WrongMessage => 74,
+            Self::OtherVersion => 75,
+            Self::Panicked => 76,
+            Self::Hung => 77,
+        }
+    }
+
+    pub fn from_code(code: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.code() == code)
+    }
+}
+
+impl fmt::Display for ExitReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Finished => "it finished",
+            Self::ImageMemory => "the system did not protect or free its image memory",
+            Self::RecorderGone => "the recorder ended",
+            Self::RecorderNotReading => "the recorder did not read its messages",
+            Self::WrongMessage => "it received a message that it does not know",
+            Self::OtherVersion => "the recorder has another version",
+            Self::Panicked => "it found an error in itself",
+            Self::Hung => "it had to end while the cameras did not respond",
+        })
+    }
+}

@@ -85,6 +85,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-camera-protocol"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-config",
+ "cam-recorder-images",
+ "cam-recorder-model",
+ "proptest",
+ "rustix",
+]
+
+[[package]]
 name = "cam-recorder-config"
 version = "1.0.0-dev"
 dependencies = [

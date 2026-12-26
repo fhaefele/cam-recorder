@@ -1,0 +1,21 @@
+[package]
+name = "cam-recorder-camera-protocol"
+description = "Messages between the recorder and the camera process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-config.workspace = true
+cam-recorder-images.workspace = true
+cam-recorder-model.workspace = true
+rustix = { workspace = true, features = ["net", "time"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,483 @@
+use std::{collections::BTreeMap, error::Error, fmt, time::Duration};
+
+use cam_recorder_config::{CameraSettings, Hardware, Readback, Settings};
+use cam_recorder_images::{FilledSlot, Grant, ImageShape, SlotLayout};
+use cam_recorder_model::{CameraName, PixelFormat};
+
+use crate::{MonotonicNanos, wire_enum, wire_struct};
+
+/// What the recorder sends.
+///
+/// Each kind of request has at most one answer outstanding. `Grants` has none.
+#[derive(Debug, PartialEq)]
+pub enum ToCameras {
+    /// Answered by [`FromCameras::Opened`]. A process can do this once.
+    Open(OpenRequest),
+    /// The bytes of [`ImagePool::send_to`](cam_recorder_images::ImagePool::send_to)
+    /// follow directly. Answered by [`FromCameras::PoolTaken`]. The process must
+    /// not have a pool.
+    TakePool,
+    /// Slots that may be filled. Those that arrive while the process has no pool
+    /// are discarded.
+    Grants(Vec<Grant>),
+    /// Answered by [`FromCameras::Started`] when the pulses run. The first groups
+    /// can arrive before that.
+    Start(StartCapture),
+    /// Answered by [`FromCameras::Stopped`], after all groups.
+    Stop(StopCapture),
+    /// Asks for the pool while no capture runs. Answered by
+    /// [`FromCameras::PoolReturned`].
+    ReturnPool,
+    /// Raises the acknowledgement output and lowers it after `length`. Answered
+    /// by [`FromCameras::AcknowledgementRaised`] and later
+    /// [`FromCameras::AcknowledgementLowered`], also if raising failed. If the
+    /// output is still high from an earlier pulse, only the first answer comes.
+    PulseAcknowledgement { length: Duration },
+    /// Lowers the output at once, whatever its state is. Answered by
+    /// [`FromCameras::AcknowledgementLowered`].
+    LowerAcknowledgement,
+    /// Ends everything. Answered by [`FromCameras::Closed`], the last message.
+    Close,
+}
+
+/// What the camera process sends.
+#[derive(Debug, PartialEq)]
+pub enum FromCameras {
+    Opened(Result<Opened, CameraError>),
+    PoolTaken,
+    Started(Result<QuietBoundaries, CameraError>),
+    Stopped(Result<CaptureEnd, CameraError>),
+    /// The process has no access to the slots any more.
+    PoolReturned(Result<(), CameraError>),
+    AcknowledgementRaised(Result<Switched, CameraError>),
+    AcknowledgementLowered(Result<Switched, CameraError>),
+    /// `None` if this process did not touch the pulses or the outputs, so that
+    /// they are as before.
+    Closed(Option<ReleaseReport>),
+
+    Group(CompletedGroup),
+    Counters(CounterReport),
+    Input(InputSample),
+    /// The front input was not read in between, so a pulse can have been missed.
+    InputPaused {
+        from: MonotonicNanos,
+        to: MonotonicNanos,
+    },
+    /// The front input is not read any more.
+    InputFailed(CameraError),
+    /// No further group arrives until the next start.
+    Fault(CameraError),
+
+    /// The only message of a cleanup process.
+    CleanedUp(ReleaseReport),
+}
+
+/// The settings that the cameras and the trigger generator shall have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenRequest {
+    pub hardware: Hardware,
+    pub pixel_format: PixelFormat,
+    pub cameras: BTreeMap<CameraName, RequestedCamera>,
+    /// The board whose front connector is checked before outputs are used.
+    pub front_gpio_board_index: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestedCamera {
+    /// The serial number.
+    pub hardware_id: String,
+    pub settings: CameraSettings,
+}
+
+impl From<&Settings> for OpenRequest {
+    fn from(settings: &Settings) -> Self {
+        let cameras = settings.cameras.iter().map(|(&name, camera)| {
+            let camera = RequestedCamera {
+                hardware_id: camera.hardware_id.clone(),
+                settings: camera.settings.clone(),
+            };
+            (name, camera)
+        });
+        Self {
+            hardware: settings.hardware.clone(),
+            pixel_format: settings.pixel_format,
+            cameras: cameras.collect(),
+            front_gpio_board_index: settings.recording.acknowledgement_board_index,
+        }
+    }
+}
+
+impl OpenRequest {
+    /// The image slots for the settings that were read back, or `None` if they do
+    /// not name the cameras of this request or no memory could hold them.
+    pub fn slot_layout(&self, applied: &Readback) -> Option<SlotLayout> {
+        let mut shapes = BTreeMap::new();
+        for (&name, camera) in &self.cameras {
+            let applied = applied.cameras.get(&camera.hardware_id)?;
+            let region = applied.settings.readout_region;
+            shapes.insert(name, ImageShape::new(region, applied.pixel_format).ok()?);
+        }
+        SlotLayout::new(&shapes).ok()
+    }
+}
+
+/// The cameras are set up, the pulses are stopped, the acknowledgement is low,
+/// and all of this was read back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opened {
+    pub applied: Readback,
+    pub cameras: BTreeMap<CameraName, CameraFacts>,
+    /// The camera whose channel generates the Frame Triggers for all.
+    pub generator: CameraName,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraFacts {
+    pub model: String,
+    /// The connector on the board, from 1.
+    pub connector: u8,
+    /// Needed to compare the transfer times of different cameras.
+    pub sensor_readout_us: f64,
+    /// The highest rate that sensor and link allow with the applied settings.
+    pub highest_frame_rate_hz: f64,
+}
+
+/// No time in this message limits a wait of the driver, which has no limit. The
+/// camera process looks for images itself and stops looking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartCapture {
+    /// How long after the first image of a group the others may arrive.
+    pub group_limit: Duration,
+    /// Time between the two readings of [`QuietBoundaries`].
+    pub quiet: Duration,
+    /// Whether to read the front input during the capture.
+    pub watch_front_input: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopCapture {
+    /// Has to cover exposure, readout and transfer of one frame.
+    pub quiet: Duration,
+    /// When to give up waiting for equal readings.
+    pub limit: Duration,
+}
+
+/// Two readings with stopped pulses. If they are equal and nothing is queued,
+/// every pulse before has been answered or never will be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuietBoundaries {
+    pub earlier: BoundaryReading,
+    pub later: BoundaryReading,
+}
+
+impl QuietBoundaries {
+    pub fn settled(&self) -> bool {
+        self.earlier == self.later && self.later.cameras.values().all(|camera| camera.queued == 0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundaryReading {
+    /// The counter of the generator as read. It wraps and starts anywhere.
+    pub pulse_count: u64,
+    pub cameras: BTreeMap<CameraName, Deliveries>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Deliveries {
+    /// Images in groups that were sent since the start.
+    pub received: u64,
+    /// Images that wait in the driver or for a slot.
+    pub queued: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureEnd {
+    pub boundaries: QuietBoundaries,
+    /// Images since the start that the driver discarded, read after the last one.
+    pub lost: BTreeMap<CameraName, u64>,
+}
+
+/// One image of each camera in the order of their arrival.
+///
+/// That they belong to the same Frame Trigger is not proven.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompletedGroup {
+    /// Names the cameras whose image can be used.
+    pub slot: FilledSlot,
+    /// Has an entry for every camera of the session.
+    pub frames: BTreeMap<CameraName, Frame>,
+    /// The counter of the generator after the last image was received, if it
+    /// could be read.
+    pub pulse_count: Option<u64>,
+    /// When the slot was full and this message was made.
+    pub finished: MonotonicNanos,
+}
+
+/// A group with anything but delivered frames is the last one before a
+/// [`FromCameras::Fault`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Frame {
+    Delivered(FrameFacts),
+    /// No image arrived within [`StartCapture::group_limit`].
+    Missing,
+    /// The driver delivered something unusable.
+    Failed(CameraError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameFacts {
+    /// Counts the images of this camera since the start, from 1. Lost images
+    /// count, but a pulse that the camera skipped does not.
+    pub number: u64,
+    /// End of the transfer on the clock of the board, which all cameras share.
+    pub transferred_ns: u64,
+    /// When the camera process received the image.
+    pub received: MonotonicNanos,
+    /// Images between the previous frame and this one that were not delivered.
+    pub missing_before: u64,
+    /// Images since the start that the driver discarded because all buffers were
+    /// occupied.
+    pub lost: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CounterReport {
+    pub at: MonotonicNanos,
+    pub cameras: BTreeMap<CameraName, CameraCounters>,
+}
+
+/// Counters of the board for one camera, as read. They start at any value and
+/// some wrap, so only differences mean something.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CameraCounters {
+    pub packet_buffer_overflows: CounterReading,
+    pub frames_lost: CounterReading,
+    pub frames_corrupt: CounterReading,
+    pub trigger_acks_missing: CounterReading,
+    pub period_limit_exceeded: CounterReading,
+    pub pulses_in: CounterReading,
+    pub pulses_out: CounterReading,
+    pub missed_triggers: CounterReading,
+    pub missing_response: CounterReading,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CounterReading {
+    Value(u64),
+    /// The number means nothing any more.
+    Overflowed,
+    #[default]
+    Unavailable,
+}
+
+/// The level of the front input for recording requests.
+///
+/// The first and the last sample of every level are sent, and while nothing
+/// changes about one per millisecond.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputSample {
+    /// When the level was read.
+    pub at: MonotonicNanos,
+    pub high: bool,
+}
+
+/// An output has a new level, which was read back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Switched {
+    pub started: MonotonicNanos,
+    pub completed: MonotonicNanos,
+}
+
+/// The result of each step that makes the hardware safe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseReport {
+    /// The generator is stopped, which was read back.
+    pub triggers_stopped: Result<(), CameraError>,
+    /// The acknowledgement is low, which was read back.
+    pub acknowledgement_low: Result<(), CameraError>,
+    /// The cameras and the board were given back.
+    pub released: Result<(), CameraError>,
+}
+
+impl ReleaseReport {
+    /// Whether pulses and acknowledgement are known to be off.
+    pub fn outputs_are_safe(&self) -> bool {
+        self.triggers_stopped.is_ok() && self.acknowledgement_low.is_ok()
+    }
+}
+
+/// Why the cameras did not do what was asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CameraError {
+    /// These cameras did not answer. They may do so later, and a new process can
+    /// find them then.
+    CamerasMissing {
+        missing: Vec<String>,
+    },
+    /// The hardware did not accept a value exactly enough.
+    SettingDiffers {
+        /// `None` for a setting of the board.
+        camera: Option<CameraName>,
+        setting: String,
+        requested: String,
+        actual: String,
+    },
+    /// The request does not fit the state of the camera process.
+    NotPossibleNow(String),
+    Failed(String),
+}
+
+impl CameraError {
+    const LONGEST_TEXT: usize = 2000;
+
+    /// Texts of vendors are cut to a length that fits every message, and their
+    /// control characters are replaced.
+    pub fn failed(text: impl fmt::Display) -> Self {
+        let text = text.to_string();
+        let mut end = text.len().min(Self::LONGEST_TEXT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self::Failed(text[..end].replace(char::is_control, " "))
+    }
+}
+
+impl fmt::Display for CameraError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CamerasMissing { missing } => {
+                write!(f, "missing required cameras {}", missing.join(", "))
+            }
+            Self::SettingDiffers {
+                camera,
+                setting,
+                requested,
+                actual,
+            } => {
+                match camera {
+                    Some(camera) => write!(f, "{camera} ")?,
+                    None => f.write_str("board ")?,
+                }
+                write!(
+                    f,
+                    "parameter {setting} requested {requested} but read back {actual}"
+                )
+            }
+            Self::NotPossibleNow(text) | Self::Failed(text) => f.write_str(text),
+        }
+    }
+}
+
+impl Error for CameraError {}
+
+wire_enum!(ToCameras {
+    1 => Open(request),
+    2 => TakePool,
+    3 => Grants(grants),
+    4 => Start(capture),
+    5 => Stop(capture),
+    6 => ReturnPool,
+    7 => PulseAcknowledgement { length },
+    8 => LowerAcknowledgement,
+    9 => Close,
+});
+wire_enum!(FromCameras {
+    1 => Opened(result),
+    2 => PoolTaken,
+    3 => Started(result),
+    4 => Stopped(result),
+    5 => PoolReturned(result),
+    6 => AcknowledgementRaised(result),
+    7 => AcknowledgementLowered(result),
+    8 => Closed(report),
+    9 => Group(group),
+    10 => Counters(report),
+    11 => Input(sample),
+    12 => InputPaused { from, to },
+    13 => InputFailed(error),
+    14 => Fault(error),
+    15 => CleanedUp(report),
+});
+wire_struct!(OpenRequest {
+    hardware,
+    pixel_format,
+    cameras,
+    front_gpio_board_index,
+});
+wire_struct!(RequestedCamera {
+    hardware_id,
+    settings,
+});
+wire_struct!(Opened {
+    applied,
+    cameras,
+    generator,
+});
+wire_struct!(CameraFacts {
+    model,
+    connector,
+    sensor_readout_us,
+    highest_frame_rate_hz,
+});
+wire_struct!(StartCapture {
+    group_limit,
+    quiet,
+    watch_front_input,
+});
+wire_struct!(StopCapture { quiet, limit });
+wire_struct!(QuietBoundaries { earlier, later });
+wire_struct!(BoundaryReading {
+    pulse_count,
+    cameras,
+});
+wire_struct!(Deliveries { received, queued });
+wire_struct!(CaptureEnd { boundaries, lost });
+wire_struct!(CompletedGroup {
+    slot,
+    frames,
+    pulse_count,
+    finished,
+});
+wire_enum!(Frame {
+    1 => Delivered(facts),
+    2 => Missing,
+    3 => Failed(error),
+});
+wire_struct!(FrameFacts {
+    number,
+    transferred_ns,
+    received,
+    missing_before,
+    lost,
+});
+wire_struct!(CounterReport { at, cameras });
+wire_struct!(CameraCounters {
+    packet_buffer_overflows,
+    frames_lost,
+    frames_corrupt,
+    trigger_acks_missing,
+    period_limit_exceeded,
+    pulses_in,
+    pulses_out,
+    missed_triggers,
+    missing_response,
+});
+wire_enum!(CounterReading {
+    1 => Value(count),
+    2 => Overflowed,
+    3 => Unavailable,
+});
+wire_struct!(InputSample { at, high });
+wire_struct!(Switched { started, completed });
+wire_struct!(ReleaseReport {
+    triggers_stopped,
+    acknowledgement_low,
+    released,
+});
+wire_enum!(CameraError {
+    1 => CamerasMissing { missing },
+    2 => SettingDiffers { camera, setting, requested, actual },
+    3 => NotPossibleNow(text),
+    4 => Failed(text),
+});
