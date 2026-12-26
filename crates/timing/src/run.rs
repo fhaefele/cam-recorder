@@ -109,9 +109,10 @@ impl std::error::Error for WrongBaseline {}
 /// so the frames are also compared with the pulse counter.
 ///
 /// A reading that finds `n` pulses shows that pulse `n`, counted from 0, had not come
-/// when the reading began, if a later reading finds that it has come. The last group received ties that moment to the clock of the
-/// transfers: its transfers had ended when the program had its frames. From there the
-/// earliest time of any other pulse follows, because the pulses are regular.
+/// when the reading began. It counts as soon as a later reading finds that this pulse has
+/// come. The last group received ties the moment to the clock of the transfers: its
+/// transfers had ended when the program had its frames. From there the earliest time of
+/// any other pulse follows, because the pulses are regular.
 ///
 /// A camera that has skipped a pulse shows a later pulse than its group from then on.
 /// So if its frame of group `g` ended before a frame of pulse `g + 1` could have, the
@@ -133,9 +134,9 @@ impl std::error::Error for WrongBaseline {}
 /// - No frame ends sooner after its pulse than exposure plus readout less 0.2 ms. On the
 ///   hardware the least was 0.07 ms less.
 /// - The clock of the host is off by at most an eighth between receiving a group and a
-///   reading, also while it is being set. `began` is not after the reading and `received` not before the program had
-///   the last frame of the group. An earlier `began` or a later `received` only makes the
-///   proof weaker.
+///   reading, also while it is being set. `began` is not after the reading and `received`
+///   not before the program had the last frame of the group. An earlier `began` or a later
+///   `received` only makes the proof weaker.
 ///
 /// ## When a segment is proven
 ///
