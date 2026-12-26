@@ -19,11 +19,10 @@ pub fn deliver_report(
 ) -> u8 {
     match write(output, report) {
         Err(error) if error.kind() != ErrorKind::BrokenPipe => {
+            let error = error.to_string();
+            let line = format!("Cannot write the output: {}\n", one_line(&error));
             // Nobody is left to tell if this fails as well.
-            let _ = write(
-                errors,
-                format!("Cannot write the output: {error}\n").as_bytes(),
-            );
+            let _ = write(errors, line.as_bytes());
             outcome.exit_code().max(1)
         }
         _ => outcome.exit_code(),

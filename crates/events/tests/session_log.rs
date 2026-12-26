@@ -559,6 +559,32 @@ fn a_line_with_a_repeated_key_is_damaged() {
 }
 
 #[test]
+fn no_problem_of_a_log_can_control_the_terminal() {
+    let hostile = || io::Error::other("disk\n\x1b[2J\u{9b}2J");
+    let escaped = r"disk\n\u{1b}[2J\u{9b}2J";
+    for (problem, expected) in [
+        (
+            LineProblem::Read(hostile()).to_string(),
+            format!("cannot read the log: {escaped}"),
+        ),
+        (
+            LogFailure::Write(hostile().into()).to_string(),
+            format!("cannot write the session log: {escaped}"),
+        ),
+        (
+            LogFailure::Sync(hostile().into()).to_string(),
+            format!("cannot sync the session log: {escaped}"),
+        ),
+    ] {
+        assert_eq!(problem, expected);
+    }
+    let repeated = "{\"a\\n\u{9b}2J\":1,\"a\\n\u{9b}2J\":2}\n";
+    let entry = LogReader::new(repeated.as_bytes()).next().unwrap();
+    let problem = entry.content.unwrap_err().to_string();
+    assert!(problem.contains(r"a\n\u{9b}2J"), "{problem}");
+}
+
+#[test]
 fn an_event_of_a_later_version_does_not_make_the_outcome_unknown() {
     let log = SESSION.replacen("\"lifecycle\"", "\"lens-changed\"", 1);
     assert!(matches!(end_of(log), SessionEnd::Stopped(_)));

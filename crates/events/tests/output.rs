@@ -13,15 +13,22 @@ use std::{
     io::{self, Read, Seek, Write},
 };
 
+/// An output whose driver has a message that would clear the terminal.
 struct Broken(io::ErrorKind);
+
+impl Broken {
+    fn error(&self) -> io::Error {
+        io::Error::new(self.0, "disk\n\x1b[2J\u{9b}2J")
+    }
+}
 
 impl Write for Broken {
     fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        Err(self.0.into())
+        Err(self.error())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Err(self.0.into())
+        Err(self.error())
     }
 }
 
@@ -43,9 +50,10 @@ fn a_report_that_cannot_be_stored_is_an_error() {
         let mut full = Broken(io::ErrorKind::StorageFull);
         let code = deliver_report(outcome, b"report\n", &mut full, &mut errors);
         assert_eq!(code, expected);
-        let errors = String::from_utf8(errors).unwrap();
-        assert!(errors.starts_with("Cannot write the output: "), "{errors}");
-        assert_eq!(errors.lines().count(), 1);
+        assert_eq!(
+            String::from_utf8(errors).unwrap(),
+            "Cannot write the output: disk\\n\\u{1b}[2J\\u{9b}2J\n"
+        );
 
         let mut nowhere = Broken(io::ErrorKind::StorageFull);
         assert_eq!(

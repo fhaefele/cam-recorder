@@ -169,6 +169,7 @@ pub enum LineProblem {
     TooLong {
         limit: u64,
     },
+    /// The reason is one line without control characters.
     Malformed(String),
     /// The version that was found, or nothing if there is none.
     UnsupportedVersion(Option<Value>),
@@ -202,7 +203,9 @@ impl fmt::Display for LineProblem {
                     "the log is longer than {limit} bytes, the rest is not read"
                 )
             }
-            Self::Read(error) => write!(f, "cannot read the log: {error}"),
+            Self::Read(error) => {
+                write!(f, "cannot read the log: {}", one_line(&error.to_string()))
+            }
         }
     }
 }
@@ -348,7 +351,8 @@ impl<R: BufRead> LogReader<R> {
     }
 
     fn parse(&mut self, line: &[u8]) -> Result<Record, LineProblem> {
-        let malformed = |error: serde_json::Error| LineProblem::Malformed(error.to_string());
+        let malformed =
+            |error: serde_json::Error| LineProblem::Malformed(one_line(&error.to_string()).into());
         let fields = json::object(line).map_err(malformed)?;
         if !matches!(fields.get("event"), Some(Value::String(_))) {
             return Err(LineProblem::Malformed("`event` is not a text".into()));
