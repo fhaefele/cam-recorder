@@ -72,6 +72,24 @@ fn files_come_before_the_directory_and_nothing_is_listed_twice() {
     assert_eq!(browser.recording()["filename"], "clip10.h5");
 }
 
+/// Opening all recordings of a large directory would take long.
+#[test]
+fn only_the_first_recordings_are_searched_for_one_that_can_be_aligned() {
+    for (aligned, selected) in [(5, "05.h5"), (30, "00.h5")] {
+        let directory = tempfile::tempdir().unwrap();
+        for number in 0..40 {
+            let path = directory.path().join(format!("{number:02}.h5"));
+            if number == aligned {
+                Recording::simple(number).write_with_log(&path);
+            } else {
+                Recording::simple(number).write(&path);
+            }
+        }
+        let browser = Browser::watching(directory.path());
+        assert_eq!(browser.recording()["filename"], selected);
+    }
+}
+
 #[test]
 fn nothing_to_show_is_an_error_with_all_reasons() {
     let directory = tempfile::tempdir().unwrap();

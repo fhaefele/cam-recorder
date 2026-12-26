@@ -18,6 +18,9 @@ pub use entries::{EntryState, Listed, Overview, RecordingId};
 
 /// Failures that are named if nothing can be shown at all.
 const MAX_REPORTED: usize = 8;
+/// Recordings that are opened at the start to find one that can be aligned after
+/// another one could be shown.
+const MAX_FURTHER: usize = 16;
 
 /// Where the recordings come from.
 #[derive(Clone, Debug, Default)]
@@ -149,17 +152,21 @@ impl Collection {
 
     fn select_first(&self) -> Result<(), String> {
         let candidates = lock(&self.entries).overview().recordings;
-        let (mut problems, mut second_choice) = (Vec::new(), None);
-        for Listed { id, path, .. } in candidates {
+        let mut problems = Vec::new();
+        let mut second_choice: Option<(usize, RecordingId)> = None;
+        for (index, Listed { id, path, .. }) in candidates.into_iter().enumerate() {
+            if second_choice.is_some_and(|(found, _)| index > found + MAX_FURTHER) {
+                break;
+            }
             match self.clip(id) {
                 Ok(clip) if clip.usual_order().is_some() => {
                     return self.select(id).map(|_| ());
                 }
-                Ok(_) => second_choice = second_choice.or(Some(id)),
+                Ok(_) => second_choice = second_choice.or(Some((index, id))),
                 Err(problem) => problems.push(format!("{}: {problem}", path.display())),
             }
         }
-        if let Some(id) = second_choice {
+        if let Some((_, id)) = second_choice {
             return self.select(id).map(|_| ());
         }
         problems.extend(lock(&self.entries).directory_problem.clone());
