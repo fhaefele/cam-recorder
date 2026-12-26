@@ -993,6 +993,18 @@ fn a_delay_while_settling_sets_no_limit_for_another_cameras_loss() {
 }
 
 #[test]
+fn the_pause_of_a_camera_limits_its_missing_frames_as_well_as_its_lag() {
+    // The frames after the skip lag by 1.6 periods, which leaves room for two skips. But
+    // the frame before it was already 2 ms late, so the pause is only 1.2 periods.
+    let skip = START + 23;
+    let camera = Camera::steady(START + 63).delayed(skip - 1, [2 * MS, 0, 3 * MS, 3 * MS, 3 * MS]);
+    let cameras = vec![Camera::steady(START + 63), camera.skipping(&[skip])];
+    let fault = fault(&Rig::at(200.0, cameras));
+    assert!(fault.groups.last().unwrap().frames[1].lag_ns >= Some(8 * MS));
+    assert_eq!(fault.missing, [missing(1, 1)]);
+}
+
+#[test]
 fn a_clock_that_fails_hides_no_loss_of_another_camera() {
     let at = START + 3;
     for clock in [None, Some(0), Some(12_345)] {

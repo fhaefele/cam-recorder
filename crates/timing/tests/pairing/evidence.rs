@@ -133,6 +133,21 @@ impl Trouble {
         truth
     }
 
+    /// Whether a frame of the camera around the fault was later by half a period than its
+    /// last one. Then its pause looks shorter than it was, and the fault may state one
+    /// frame too few.
+    fn hides_a_part(&self, fault: &PairingFault, camera: usize, observed: usize) -> bool {
+        let first = (fault.first_group() as usize).saturating_sub(1);
+        let frames = &self.frames(camera)[first..observed];
+        let deviations = &self.rig.cameras[camera].deviations;
+        let deviation = |&(pulse, _): &(usize, u64)| deviations[pulse];
+        let latest = frames.iter().map(deviation).max();
+        let fell = latest.zip(frames.last().map(deviation));
+        // Drift and rounding.
+        let least = 49 * self.rig.rate().period_ns() / 100;
+        fell.is_some_and(|(latest, last)| latest - last > least)
+    }
+
     fn is_torn(&self, group: usize) -> bool {
         let shown: BTreeSet<_> = (0..self.lost.len())
             .map(|camera| self.frames(camera)[group].0)
@@ -211,12 +226,14 @@ proptest! {
     #[test]
     fn a_fault_states_what_really_is_missing(trouble in trouble()) {
         let (run, Some(fault)) = trouble.play() else { return Ok(()) };
-        let truth = trouble.truth(run.pairing().received_groups() as usize);
+        let observed = run.pairing().received_groups() as usize;
+        let truth = trouble.truth(observed);
         for (camera, &missing) in truth.missing.iter().enumerate() {
             let range = range(&fault, camera);
             prop_assert!(range.at_least >= truth.lost[camera] as u64, "{range:?}, {fault:?}");
             prop_assert!(range.at_least <= missing as u64, "{range:?}, not {missing}, {fault:?}");
-            let most = range.at_most.is_none_or(|most| most >= missing as u64);
+            let hidden = trouble.hides_a_part(&fault, camera, observed);
+            let most = range.at_most.is_none_or(|most| most + u64::from(hidden) >= missing as u64);
             prop_assert!(most, "{range:?}, not {missing}, {fault:?}");
         }
     }
@@ -240,8 +257,13 @@ proptest! {
         let unexplained = any_missing
             && (fault.is_none() || lost_proof && !confirmed.is_empty());
         run.stop_counted(truth.pulses, &received(&truth.missing), unwatched);
-        prop_assert_eq!(run.has_contradiction(), unexplained, "{:?}", fault);
-        if !unexplained && !lost_proof {
+        let hidden = fault.as_ref().is_some_and(|fault| {
+            let observed = run.pairing().received_groups() as usize;
+            (0..truth.missing.len()).any(|camera| trouble.hides_a_part(fault, camera, observed))
+        });
+        prop_assert!(unexplained <= run.has_contradiction());
+        prop_assert!(run.has_contradiction() <= (unexplained || hidden), "{:?}", fault);
+        if !run.has_contradiction() && !lost_proof {
             for group in confirmed {
                 prop_assert_eq!(run.judge(group..group + 1), Ok(SegmentProof::Proven));
             }
