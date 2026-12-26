@@ -48,9 +48,9 @@
 //!   stays unused and it is empty. Linux cannot create and open a directory in
 //!   one step. It still replaces nothing.
 //! - What is said about a power failure refers to the names that the recorder
-//!   gave. If another program deletes the final name of a recording and gives
-//!   the same file that name again between two steps, the new name counts as
-//!   synced although it is not.
+//!   gave. If another program takes the temporary or the final name away from a
+//!   recording and gives it back between two steps, the name counts as synced
+//!   although it may not be.
 //! - A recording directory on a network file system can be changed by other
 //!   computers, and the guarantees are those of its server. It can report an
 //!   error although it created a file or directory. That one is empty and stays

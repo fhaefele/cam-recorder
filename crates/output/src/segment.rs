@@ -388,7 +388,22 @@ impl fmt::Display for PublishError {
         match state.published {
             Published::Yes => {
                 write!(f, "recording published to {published}, but ")?;
+                let is_moved =
+                    matches!(state.final_name, NameState::Missing | NameState::OtherFile);
                 match step {
+                    // The temporary name may be the last one, so do not make it
+                    // look like a leftover.
+                    PublishStep::SyncFinalName
+                    | PublishStep::RemoveTemporaryName
+                    | PublishStep::SyncRemoval
+                        if is_moved =>
+                    {
+                        write!(
+                            f,
+                            "this name does not lead to it any more, and storing it did not \
+                             finish: {source}"
+                        )
+                    }
                     PublishStep::SyncFinalName => {
                         write!(f, "this name may not survive a power failure: {source}")
                     }

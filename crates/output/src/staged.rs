@@ -61,7 +61,8 @@ fn second_name() -> io::Error {
 /// A name in the directory of the file.
 struct Name {
     text: String,
-    /// Whether the directory was synced while the file had the name.
+    /// Whether the directory was synced after the recorder gave the file the
+    /// name.
     synced: bool,
 }
 
@@ -173,6 +174,7 @@ impl Staged {
         }
     }
 
+    /// The steps of [`publish`](Self::publish).
     pub fn give_final_name(&mut self) -> Result<(), Failure> {
         self.store()?;
         self.link().map_err(at(PublishStep::Link))?;
@@ -189,6 +191,7 @@ impl Staged {
         self.directory.sync().map_err(at(PublishStep::SyncRemoval))
     }
 
+    /// The steps of [`keep`](Self::keep).
     pub fn store(&mut self) -> Result<(), Failure> {
         // The data gets to the disk first, whatever happened to its name.
         let file = self.sync_file();

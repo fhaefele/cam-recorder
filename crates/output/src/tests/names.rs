@@ -153,13 +153,14 @@ fn success_means_that_the_final_name_leads_to_the_recording() {
 /// Marking it as failed would damage a finished recording.
 #[test]
 fn a_published_recording_that_was_moved_is_not_given_back() {
-    for (after, step) in [
-        (LINKED, PublishStep::SyncFinalName),
-        (REMOVED, PublishStep::SyncRemoval),
+    for (after, before, step) in [
+        (LINKED, Step::SyncDirectory, PublishStep::SyncFinalName),
+        (LINKED, Step::RemoveFile, PublishStep::RemoveTemporaryName),
+        (REMOVED, Step::SyncDirectory, PublishStep::SyncRemoval),
     ] {
         let scene = Scene::new();
         let changed = change_final_name(&scene, Change::Move);
-        let gate = gate_after(after, Step::SyncDirectory, move || {
+        let gate = gate_after(after, before, move || {
             changed();
             Err(Errno::IO.into())
         });
@@ -169,11 +170,16 @@ fn a_published_recording_that_was_moved_is_not_given_back() {
             (step, NameState::Missing)
         );
         assert_published(&error, &scene);
-        if step == PublishStep::SyncFinalName {
+        if step != PublishStep::SyncRemoval {
             assert_names_data(&error, &incomplete(&scene));
         } else {
             assert_names_data(&error, &moved(&scene));
         }
+        let text = error.to_string();
+        assert!(
+            text.contains("this name does not lead to it any more"),
+            "{text}"
+        );
         assert!(error.into_unpublished().is_none());
     }
 }
