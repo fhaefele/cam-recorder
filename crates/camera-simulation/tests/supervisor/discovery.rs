@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use cam_recorder_camera_protocol::{CameraError, FromCameras, Hello, Inventory, encode};
+use cam_recorder_camera_protocol::{
+    CameraError, ExitReason, FromCameras, Hello, Inventory, encode,
+};
 use cam_recorder_camera_simulation::{Fault, PlannedFault, Script, Step, inventory};
 use cam_recorder_camera_supervisor::{DiscoverError, Limits, Outputs, StartError};
 
@@ -69,6 +71,9 @@ fn a_search_that_fails_says_why_and_the_outputs_are_made_safe() {
         "{crashed}"
     );
     assert!(crashed.contains("signal 6"), "{crashed}");
+    let panicked = search(Fault::Panic, long_limits());
+    let unknown = ExitReason::OutputsUnknown.to_string();
+    assert!(panicked.contains(&unknown), "{panicked}");
     let limits = Limits {
         discover: Duration::from_millis(700),
         ..long_limits()

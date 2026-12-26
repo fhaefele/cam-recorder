@@ -111,13 +111,15 @@ impl CameraDriver for SimulatedDriver {
                 };
             }
         };
+        // As on a real board, before the search can fail.
+        let safe = hardware.make_safe();
         let found = hardware.call(Step::Discover, || {
             let planned = hardware.script.inventory.clone();
             Ok(planned.unwrap_or_else(inventory))
         });
         Discovery {
             found,
-            released: Some(hardware.make_safe()),
+            released: Some(safe),
         }
     }
 
