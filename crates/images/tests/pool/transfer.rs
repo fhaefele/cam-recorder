@@ -54,7 +54,7 @@ fn unequal_images_of_every_format_arrive_unchanged() {
             });
         }
     });
-    let lease = pool.accept(slot.finish().unwrap()).unwrap();
+    let lease = pool.accept(slot.finish()).unwrap();
 
     assert_eq!(
         lease.cameras(),
@@ -182,7 +182,7 @@ fn the_camera_side_refuses_grants_that_would_share_a_slot() {
         camera_side.add_grant(early),
         Err(InvalidMessage::AlreadyGranted(id))
     );
-    slot.finish().unwrap();
+    let _filled = slot.finish();
     assert_eq!(
         camera_side.add_grant(grant.receive()),
         Err(InvalidMessage::NotGranted(grant.receive().id()))
@@ -316,7 +316,7 @@ fn an_image_that_was_not_written_completely_is_not_offered() {
     );
     third.fill(&[0; 90]).unwrap();
     drop(images);
-    let lease = pool.accept(slot.finish().unwrap()).unwrap();
+    let lease = pool.accept(slot.finish()).unwrap();
     assert_eq!(lease.cameras(), &BTreeSet::from([Camera3]));
     assert!(lease.image(Camera1).is_none());
 }

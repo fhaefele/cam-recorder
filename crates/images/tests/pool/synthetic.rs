@@ -97,7 +97,7 @@ pub fn fill(pool: &CameraPool, group: u64, cameras: &[CameraName]) -> FilledSlot
             image.fill(&delivered(group, camera, shape)).unwrap();
         }
     }
-    slot.finish().unwrap()
+    slot.finish()
 }
 
 pub fn assert_holds(lease: &ImageLease, group: u64) {

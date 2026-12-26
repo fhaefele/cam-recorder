@@ -196,7 +196,7 @@ fn retained_group(pool: &ImagePool) -> ImageLease {
     pool.send_to(&recorder).unwrap();
     let camera_side = CameraPool::receive_from(&camera).unwrap();
     camera_side.add_grant(pool.grant().unwrap()).unwrap();
-    let filled = camera_side.begin().unwrap().finish().unwrap();
+    let filled = camera_side.begin().unwrap().finish();
     pool.accept(filled).unwrap()
 }
 
@@ -253,7 +253,7 @@ impl BusySession {
             let samples = vec![self.next_group; image.shape().bytes()];
             image.fill(&samples).unwrap();
         }
-        self.messages.push_back(slot.finish().unwrap());
+        self.messages.push_back(slot.finish());
         self.next_group += 1;
         Ok(())
     }
@@ -415,7 +415,7 @@ fn a_pool_that_was_not_replaced_can_be_used_again_with_all_slots() {
     let mut refilled = Vec::new();
     while let Some(grant) = pool.grant() {
         camera_side.add_grant(grant).unwrap();
-        let filled = camera_side.begin().unwrap().finish().unwrap();
+        let filled = camera_side.begin().unwrap().finish();
         refilled.push(pool.accept(filled).unwrap());
     }
     assert_eq!(refilled.len() as u32, pool.slots() - retained);

@@ -152,6 +152,7 @@ impl ImagePool {
     ///
     /// The caller has to send the grant. `None` means that leases and earlier
     /// grants hold all slots.
+    #[must_use = "the slot stays granted, even if no camera process gets the grant"]
     pub fn grant(&self) -> Option<Grant> {
         self.ledger.lock().grant().map(Grant::new)
     }

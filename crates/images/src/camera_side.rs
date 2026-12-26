@@ -130,7 +130,8 @@ impl CameraPool {
             .waiting
             .pop_front()
             .ok_or(BeginError::NoGrantedSlot)?;
-        // From here on, dropping the writer returns the grant.
+        // From here on, dropping the writer closes the slot and returns the
+        // grant.
         let writer = SlotWriter {
             pool: self,
             grant,
@@ -142,7 +143,7 @@ impl CameraPool {
             submitted: false,
         };
         self.mapping
-            .set_writable(self.layout.slot_range(grant.slot), true)
+            .allow_writes(self.layout.slot_range(grant.slot))
             .map_err(BeginError::Protection)?;
         Ok(writer)
     }
@@ -188,9 +189,12 @@ impl SlotWriter<'_> {
 
     /// Ends the right to write and returns the message for the recorder.
     ///
-    /// Images that were not written completely are left out of the message.
-    pub fn finish(mut self) -> io::Result<FilledSlot> {
-        self.close()?;
+    /// Images that were not written completely are left out of the message. If
+    /// the system does not end the right to write, this process ends, as it does
+    /// when the writer is dropped.
+    #[must_use = "the recorder gets the slot back only with this message"]
+    pub fn finish(mut self) -> FilledSlot {
+        self.close();
         self.submitted = true;
         self.pool.grants().slots[self.grant.slot as usize].held = false;
         // Pairs with the fence after the recorder receives the message, if the
@@ -201,21 +205,20 @@ impl SlotWriter<'_> {
             .iter()
             .filter_map(|&(camera, complete)| complete.then_some(camera))
             .collect::<BTreeSet<_>>();
-        Ok(FilledSlot::new(self.grant, complete))
+        FilledSlot::new(self.grant, complete)
     }
 
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) {
         self.pool
             .mapping
-            .set_writable(self.pool.layout.slot_range(self.grant.slot), false)
+            .forbid_writes(self.pool.layout.slot_range(self.grant.slot));
     }
 }
 
 impl Drop for SlotWriter<'_> {
     fn drop(&mut self) {
         if !self.submitted {
-            // The slot stays with this process, so an open one does no harm.
-            let _ = self.close();
+            self.close();
             self.pool.grants().waiting.push_front(self.grant);
         }
     }
@@ -339,7 +342,7 @@ mod tests {
         });
         assert_eq!(pool.add_grant(Grant::new(beyond)), refused);
         pool.add_grant(grant).unwrap();
-        pool.begin().unwrap().finish().unwrap();
+        let _filled = pool.begin().unwrap().finish();
 
         let accept = |id, cameras: &[CameraName]| {
             let filled = FilledSlot::new(id, cameras.iter().copied().collect());
@@ -384,7 +387,7 @@ mod tests {
         assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
         assert_eq!(status, 0, "the child wrote to the slot");
 
-        let lease = recorder.accept(slot.finish().unwrap()).unwrap();
+        let lease = recorder.accept(slot.finish()).unwrap();
         let mut row = [0; 300];
         let image = lease.image(CameraName::Camera1).unwrap();
         image.copy_rows(0..1, &mut row);
@@ -409,7 +412,7 @@ mod tests {
         assert_eq!(writable(), [true, false, false]);
         let second = pool.begin().unwrap();
         assert_eq!(writable(), [true, true, false]);
-        first.finish().unwrap();
+        let _filled = first.finish();
         assert_eq!(writable(), [false, true, false]);
         drop(second);
         assert_eq!(writable(), [false; 3]);

@@ -2,12 +2,14 @@ use std::{
     io,
     ops::Range,
     os::fd::{AsFd, OwnedFd},
+    process,
     ptr::{self, NonNull},
     sync::atomic::AtomicU64,
     thread,
 };
 
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{self, MemfdFlags, SealFlags},
     io::Errno,
     mm::{self, Advice, MapFlags, MprotectFlags, ProtFlags},
@@ -48,7 +50,7 @@ pub fn has_fixed_size(memory: impl AsFd, bytes: usize) -> io::Result<bool> {
 /// Shared memory in the address space of this process.
 ///
 /// All pages are present and read-only from the start. Only
-/// [`Mapping::set_writable`] ever allows writing.
+/// [`Mapping::allow_writes`] ever changes that.
 #[derive(Debug)]
 pub struct Mapping {
     start: NonNull<AtomicU64>,
@@ -169,11 +171,25 @@ impl Mapping {
         Ok(resident_pages * PAGE_BYTES)
     }
 
-    /// Allows or forbids this process to store words in the given bytes, which
-    /// must be whole pages.
-    pub fn set_writable(&self, part: Range<usize>, writable: bool) -> io::Result<()> {
-        let mut access = MprotectFlags::READ;
-        access.set(MprotectFlags::WRITE, writable);
+    /// Allows this process to store words in the given bytes, which must be whole
+    /// pages. If it fails, call [`Self::forbid_writes`], because a part of them
+    /// may be writable.
+    pub fn allow_writes(&self, part: Range<usize>) -> io::Result<()> {
+        self.protect(part, MprotectFlags::READ | MprotectFlags::WRITE)
+    }
+
+    /// Makes the given bytes, which must be whole pages, read-only again.
+    ///
+    /// The system can refuse this, for example if the process has too many
+    /// memory areas. The process ends then, because it could change images that
+    /// the recorder keeps.
+    pub fn forbid_writes(&self, part: Range<usize>) {
+        if let Err(error) = self.protect(part, MprotectFlags::READ) {
+            end_process(&format!("cannot make image memory read-only: {error}\n"));
+        }
+    }
+
+    fn protect(&self, part: Range<usize>, access: MprotectFlags) -> io::Result<()> {
         // SAFETY: The range is inside the mapping, which stays readable. Stores
         // without permission end the process and cannot change memory.
         Ok(unsafe { mm::mprotect(self.address(&part), part.len(), access) }?)
@@ -181,7 +197,7 @@ impl Mapping {
 
     /// The words in the given bytes, which must start and end on a word.
     ///
-    /// Store only where [`Self::set_writable`] allows it.
+    /// Store only where [`Self::allow_writes`] allows it.
     pub fn words(&self, part: Range<usize>) -> &[AtomicU64] {
         assert!(part.start.is_multiple_of(WORD_BYTES) && part.end.is_multiple_of(WORD_BYTES));
         // SAFETY: The mapping starts on a page, covers its size for as long as
@@ -202,9 +218,24 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: The range was mapped by `new`, and words borrowed from it are
-        // gone. Failing would only leave the memory mapped.
-        let _ = unsafe { mm::munmap(self.start.as_ptr().cast(), self.bytes) };
+        // gone.
+        if unsafe { mm::munmap(self.start.as_ptr().cast(), self.bytes) }.is_err() {
+            // The memory stays mapped. A slot is still open if its writer was
+            // forgotten instead of dropped.
+            self.forbid_writes(0..self.bytes);
+        }
     }
+}
+
+/// Ends the process without returning to the caller or running its destructors.
+fn end_process(reason: &str) -> ! {
+    let stderr = io::stderr();
+    // Nobody may be reading the messages, and waiting would delay the end.
+    let mut ready = [PollFd::new(&stderr, PollFlags::OUT)];
+    if poll(&mut ready, Some(&Timespec::default())) == Ok(1) {
+        let _ = rustix::io::write(&stderr, reason.as_bytes());
+    }
+    process::abort()
 }
 
 #[cfg(all(test, not(miri)))]
@@ -254,9 +285,7 @@ mod tests {
         let bytes = 4 * PAGE_BYTES;
         let mapping = Mapping::new(create_memory(bytes).unwrap(), bytes).unwrap();
         // Opening a slot splits the area into several ones.
-        mapping
-            .set_writable(PAGE_BYTES..2 * PAGE_BYTES, true)
-            .unwrap();
+        mapping.allow_writes(PAGE_BYTES..2 * PAGE_BYTES).unwrap();
         let start = mapping.start.as_ptr() as usize;
         for page in 0..4 {
             assert!(Area::containing(start + page * PAGE_BYTES).has("dd"));
@@ -272,11 +301,11 @@ mod tests {
         let second = PAGE_BYTES..2 * PAGE_BYTES;
         let start = mapping.start.as_ptr() as usize;
 
-        mapping.set_writable(second.clone(), true).unwrap();
+        mapping.allow_writes(second.clone()).unwrap();
         let writable = |page| Area::containing(start + page * PAGE_BYTES).writable();
         assert_eq!([0, 1, 2].map(writable), [false, true, false]);
         mapping.words(second.clone())[3].store(0x1122, Relaxed);
-        mapping.set_writable(second.clone(), false).unwrap();
+        mapping.forbid_writes(second.clone());
         assert_eq!([0, 1, 2].map(writable), [false; 3]);
         assert_eq!(reader.words(second)[3].load(Relaxed), 0x1122);
     }
