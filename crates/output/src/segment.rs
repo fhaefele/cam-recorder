@@ -48,7 +48,7 @@ impl SegmentNames {
         let existing: HashSet<String> = directory
             .names()
             .map_err(|source| ReserveError::Read {
-                directory: directory.path().to_owned(),
+                directory: directory.current_path(),
                 source,
             })?
             .iter()
@@ -80,7 +80,7 @@ impl SegmentNames {
                 Ok(false) => {}
                 Err(source) => {
                     return Err(ReserveError::Unavailable {
-                        path: reservation.path(),
+                        path: reservation.current_path(),
                         source,
                     });
                 }
@@ -195,6 +195,9 @@ pub struct SegmentReservation {
 
 impl SegmentReservation {
     /// The path of the finished recording, which also identifies the segment.
+    ///
+    /// It stays the same if the run directory is moved. Results and errors have
+    /// the path where things are then.
     pub fn path(&self) -> PathBuf {
         self.directory.path().join(&self.names.published)
     }
@@ -202,6 +205,11 @@ impl SegmentReservation {
     /// The path while the recording is written, and of an unfinished one.
     pub fn incomplete_path(&self) -> PathBuf {
         self.directory.path().join(&self.names.incomplete)
+    }
+
+    /// Where the finished recording would be now.
+    fn current_path(&self) -> PathBuf {
+        self.directory.current_path().join(&self.names.published)
     }
 
     /// Creates the empty file under its temporary name and syncs the directory,
@@ -226,7 +234,7 @@ impl SegmentReservation {
                 staged,
             }),
             Err(NotCreated { source, leftovers }) => Err(CreateError {
-                path: self.path(),
+                path: self.current_path(),
                 source,
                 retained: leftovers.into_iter().map(|left| left.retained).collect(),
             }),
@@ -337,10 +345,12 @@ impl SegmentFile {
                  step,
                  source,
                  state,
+                 directory,
              }| PublishError {
                 step,
                 source,
                 state,
+                directory,
                 segment: Box::new(self),
             },
         )
@@ -363,6 +373,8 @@ pub struct PublishError {
     pub source: io::Error,
     /// What is true of the file after the failure.
     pub state: FileState,
+    /// Where the run directory was after the failure, if that is known.
+    directory: Option<PathBuf>,
     segment: Box<SegmentFile>,
 }
 
@@ -381,6 +393,16 @@ impl PublishError {
             Published::Failed | Published::Yes => None,
         }
     }
+
+    /// What a message calls the file that was `reserved` in the run directory
+    /// as it was opened.
+    fn describe(&self, reserved: &Path) -> String {
+        let name = Path::new(reserved.file_name().unwrap_or_default());
+        match &self.directory {
+            Some(directory) => directory.join(name).display().to_string(),
+            None => format!("{} (reserved as {})", name.display(), reserved.display()),
+        }
+    }
 }
 
 impl fmt::Display for PublishError {
@@ -390,9 +412,10 @@ impl fmt::Display for PublishError {
             source,
             state,
             segment,
+            ..
         } = self;
-        let (path, incomplete_path) = (segment.path(), segment.incomplete_path());
-        let (published, incomplete) = (path.display(), incomplete_path.display());
+        let published = self.describe(&segment.path());
+        let incomplete = self.describe(&segment.incomplete_path());
         match state.published {
             Published::Yes => {
                 write!(f, "recording published to {published}, but ")?;
@@ -432,7 +455,10 @@ impl fmt::Display for PublishError {
                     ),
                     _ => source.fmt(f),
                 }?;
-                if state.data == DataLocation::At(path) {
+                if let DataLocation::At(data) = &state.data
+                    && data.display().to_string() == published
+                {
+                    // The message named this path already.
                     return state.durability.fmt(f);
                 }
             }

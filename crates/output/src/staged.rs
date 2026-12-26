@@ -1,6 +1,11 @@
 //! Writing under a temporary name and publishing without overwriting.
 
-use std::{fs::File, io, path::PathBuf, sync::Arc};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use rustix::fs::OFlags;
 
@@ -46,6 +51,8 @@ pub(crate) struct NotStored {
     pub step: PublishStep,
     pub source: io::Error,
     pub state: FileState,
+    /// Where the directory of the file is, if the system knows a path to it.
+    pub directory: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +149,8 @@ impl Staged {
     /// Looks at the file once. The result and everything that is said about it
     /// come from this look.
     pub fn conclude(&self, goal: Goal, result: Result<(), Failure>) -> Result<PathBuf, NotStored> {
-        let state = self.state();
+        let directory = self.directory.location();
+        let state = self.state(directory.as_deref());
         let (step, source) = match result {
             Err(failure) => failure,
             Ok(()) => match self.confirm(goal, &state) {
@@ -154,6 +162,7 @@ impl Staged {
             step,
             source,
             state,
+            directory,
         })
     }
 
@@ -274,8 +283,8 @@ impl Staged {
         self.published_file.iter().chain([&self.file])
     }
 
-    /// Finds out what is true of the file now.
-    fn state(&self) -> FileState {
+    /// Finds out what is true of the file now. Its directory is at `directory`.
+    fn state(&self, directory: Option<&Path>) -> FileState {
         let final_name = self.name_state(&self.final_name);
         let temporary_name = self.name_state(&self.temporary_name);
         let mut own = Vec::new();
@@ -291,7 +300,7 @@ impl Staged {
         }
         let path = own
             .first()
-            .and_then(|name| Some(self.directory.location()?.join(&name.text)))
+            .and_then(|name| Some(directory?.join(&name.text)))
             .or_else(|| self.handles().find_map(directory::location));
         FileState {
             published: self.published,

@@ -144,7 +144,7 @@ impl RunDirectory {
     /// Creates the empty `runtime.jsonl` and opens it for appending.
     pub fn create_log(&mut self) -> Result<File, RunFileError> {
         let fail = |source, leftovers| RunFileError {
-            path: self.directory.path().join(LOG_NAME),
+            path: self.directory.current_path().join(LOG_NAME),
             source,
             retained: what_remains(leftovers),
         };
@@ -199,7 +199,7 @@ impl RunDirectory {
             }
         }
         Err(RunFileError {
-            path: self.directory.path().join(revision_name(revision)),
+            path: self.directory.current_path().join(revision_name(revision)),
             source: io::Error::other("configuration revision reservations exhausted"),
             retained: Vec::new(),
         })
@@ -207,7 +207,7 @@ impl RunDirectory {
 
     fn save(&self, name: &str, content: &str) -> Result<(PathBuf, Staged), RunFileError> {
         let fail = |source, leftovers| RunFileError {
-            path: self.directory.path().join(name),
+            path: self.directory.current_path().join(name),
             source,
             retained: what_remains(leftovers),
         };
@@ -234,6 +234,7 @@ impl RunDirectory {
                         ..
                     },
                 source,
+                ..
             }) => {
                 let source = io::Error::other(format!("the settings are complete, but {source}"));
                 Err(RunFileError {

@@ -270,6 +270,75 @@ fn a_final_name_that_appears_late_is_not_denied() {
     );
 }
 
+/// The run directory was moved, so its old path leads nowhere.
+#[test]
+fn errors_name_where_things_are_after_a_move() {
+    let access = io::Error::from(Errno::ACCESS);
+    let stop_at = |stop: (Step, &'static str)| -> Gate {
+        Arc::new(move |step, name| match (step, name.to_str()) {
+            (step, Some(name)) if (step, name) == stop => Err(Errno::ACCESS.into()),
+            _ => Ok(()),
+        })
+    };
+    let written = (Step::SyncFile, "s.incomplete.h5");
+    for (stop, begin) in [
+        (
+            REMOVED,
+            "recording published to {}/s.h5, but could not remove incomplete link \
+             {}/s.incomplete.h5: ",
+        ),
+        (
+            LINKED,
+            "the recording is complete but does not have its final name {}/s.h5: ",
+        ),
+        (written, "cannot store the recording {}/s.h5: "),
+    ] {
+        let scene = Scene::new();
+        let segment = segment(&scene, &stop_at(stop));
+        let to = scene.root().join("moved");
+        fs::rename(scene.run(), &to).unwrap();
+        let text = segment.publish().unwrap_err().to_string();
+        let begin = begin.replace("{}", to.to_str().unwrap()) + &access.to_string();
+        assert!(text.starts_with(&begin), "{text}");
+        assert!(!text.contains(RUN), "{text}");
+    }
+
+    let scene = Scene::new();
+    let gate = stop_at((Step::CreateFile, "s.incomplete.h5"));
+    let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
+    let to = scene.root().join("moved");
+    fs::rename(scene.run(), &to).unwrap();
+    for name in ["runtime.jsonl", "effective-session.toml"] {
+        fs::create_dir(to.join(name)).unwrap();
+    }
+    let created = run.reserve("s").unwrap().create().unwrap_err();
+    let reservation = run.reserve("t").unwrap();
+    fs::create_dir(to.join("t.h5")).unwrap();
+    assert_eq!(created.path, to.join("s.h5"));
+    assert_eq!(reservation.create().unwrap_err().path, to.join("t.h5"));
+    assert_eq!(run.create_log().unwrap_err().path, to.join("runtime.jsonl"));
+    assert_eq!(
+        run.save_settings(0, "").unwrap_err().path,
+        to.join("effective-session.toml")
+    );
+    let last = to.join("effective-session-4294967295.toml");
+    fs::create_dir(&last).unwrap();
+    assert_eq!(run.save_settings(u32::MAX, "").unwrap_err().path, last);
+    if geteuid().is_root() {
+        return;
+    }
+    // The directory can only be read or only be written.
+    for (mode, path) in [(0o555, to.join("u.h5")), (0o333, to.clone())] {
+        fs::set_permissions(&to, Permissions::from_mode(mode)).unwrap();
+        let refused = run.reserve("u").err().unwrap().to_string();
+        fs::set_permissions(&to, Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            refused.contains(&format!(" {}: ", path.display())),
+            "{refused}"
+        );
+    }
+}
+
 /// A reader does not count as a name of the file.
 #[test]
 fn a_recording_that_somebody_reads_is_not_given_back() {
@@ -709,6 +778,9 @@ fn a_stored_recording_without_a_known_path_is_reported() {
         assert!(!text.contains("cannot store"), "{text}");
         assert!(!text.contains("no path leads to it"), "{text}");
         assert!(text.contains("the system gives no path for it"), "{text}");
+        let reserved = scene.run().join("s.");
+        let reserved = format!("(reserved as {}", reserved.display());
+        assert!(text.contains(&reserved), "{text}");
     }
 }
 
