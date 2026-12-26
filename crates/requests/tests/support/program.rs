@@ -285,8 +285,10 @@ fn shell(recorder: &str, in_foreground: bool) -> ! {
         report("job stopped");
         let mut line = String::new();
         io::stdin().read_line(&mut line).unwrap();
-        // Shells set the terminal as a job expects it.
-        tcsetattr(&terminal, OptionalActions::Now, &normal).unwrap();
+        if line.trim() != "bg as it is" {
+            // Shells set the terminal as a job expects it.
+            tcsetattr(&terminal, OptionalActions::Now, &normal).unwrap();
+        }
         if line.trim() == "bg and edit" {
             // Like a shell that edits a line, in a terminal that stops output from the
             // background.

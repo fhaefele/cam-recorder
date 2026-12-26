@@ -305,13 +305,20 @@ fn this_thread() -> i32 {
 }
 
 impl Mode {
+    fn is_in_force(&self) -> bool {
+        tcgetattr(self.terminal.as_fd()).is_ok_and(|now| {
+            now.input_modes == self.settings.input_modes
+                && now.local_modes == self.settings.local_modes
+        })
+    }
+
     fn undo(&self, limit: Duration) -> Result<(), Errno> {
         let terminal = self.terminal.as_fd();
         without_job_control(|| {
-            // Another job sets the terminal as it needs it.
             let is_ours = has_foreground(terminal) != Ok(false);
-            // First, because it never waits.
-            let settings = if is_ours {
+            // First, because it never waits. Another job sets the terminal as it needs it,
+            // but nobody else needs what the recorder has set.
+            let settings = if is_ours || self.is_in_force() {
                 tcsetattr(terminal, OptionalActions::Now, &self.settings_before)
             } else {
                 Ok(())

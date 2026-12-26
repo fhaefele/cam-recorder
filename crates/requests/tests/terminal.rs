@@ -509,6 +509,17 @@ fn a_key_that_is_held_while_the_recorder_continues_makes_one_request() {
 }
 
 #[test]
+fn a_recorder_in_the_background_leaves_none_of_its_own_settings() {
+    let mut terminal = open("shell ");
+    terminal.signal_job(Signal::STOP);
+    terminal.wait_for("job stopped");
+    assert!(terminal.is_changed());
+    terminal.press("bg as it is\n");
+    terminal.wait_for("job in background");
+    terminal.wait_for_normal_mode();
+}
+
+#[test]
 fn other_keys_and_text_mean_nothing() {
     let mut terminal = open("");
     terminal.press("\u{c3}\r\n\t\x7f\x1b[13u\x1b[200~one\rtwo\n\x1b[201~\x04");
