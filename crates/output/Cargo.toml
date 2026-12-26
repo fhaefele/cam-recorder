@@ -1,0 +1,22 @@
+[package]
+name = "cam-recorder-output"
+description = "Run directories and segment files that never replace anything"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-config.workspace = true
+cam-recorder-model.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+sha2.workspace = true
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
