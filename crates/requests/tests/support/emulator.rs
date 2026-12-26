@@ -151,6 +151,10 @@ impl Emulator {
         });
     }
 
+    pub fn wait_for_features(&mut self, features: &[u32]) {
+        self.wait_until("change of features", |this| this.features == features);
+    }
+
     pub fn wait_for_normal_mode(&mut self) {
         self.wait_until("normal mode", |this| {
             (&this.features, this.marks_pastes) == (&this.normal.0, this.normal.1)

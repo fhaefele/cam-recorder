@@ -20,7 +20,7 @@ use rustix::{
         Pid, Resource, Rlimit, Signal, WaitOptions, getpid, kill_process_group, setpgid, setrlimit,
         waitpid,
     },
-    termios::{OptionalActions, tcgetattr, tcsetattr, tcsetpgrp},
+    termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr, tcsetpgrp},
 };
 
 /// The variable that names the program to run.
@@ -237,7 +237,15 @@ fn shell(recorder: &str, in_foreground: bool) -> ! {
         io::stdin().read_line(&mut line).unwrap();
         // Shells set the terminal as a job expects it.
         tcsetattr(&terminal, OptionalActions::Now, &normal).unwrap();
-        if line.trim() == "bg" {
+        if line.trim() == "bg and edit" {
+            // Like a shell that edits a line, in a terminal that stops output from the
+            // background.
+            let mut editing = normal.clone();
+            editing.local_modes -= LocalModes::ECHO | LocalModes::ICANON;
+            editing.local_modes |= LocalModes::TOSTOP;
+            tcsetattr(&terminal, OptionalActions::Now, &editing).unwrap();
+        }
+        if line.starts_with("bg") {
             kill_process_group(job, Signal::CONT).unwrap();
             report("job in background");
             line.clear();

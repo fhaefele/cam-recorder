@@ -291,6 +291,19 @@ fn the_key_mode_returns_after_a_stop_that_nobody_can_catch() {
 }
 
 #[test]
+fn a_recorder_that_wakes_in_the_background_leaves_the_settings_of_the_shell() {
+    let mut terminal = open("shell ");
+    terminal.signal_job(Signal::STOP);
+    terminal.wait_for("job stopped");
+    terminal.press("bg and edit\n");
+    terminal.wait_for("job in background");
+    terminal.wait_for_features(&[0]);
+    terminal.signal_job(Signal::TERM);
+    terminal.wait_for("closed");
+    assert!(terminal.is_changed());
+}
+
+#[test]
 fn a_recorder_started_in_the_background_is_refused() {
     let mut terminal = Emulator::start("shell-in-background ", Protocol::Complete);
     terminal.wait_for(
