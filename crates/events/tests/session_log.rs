@@ -407,6 +407,35 @@ fn a_log_of_another_version_is_refused_with_its_version() {
 }
 
 #[test]
+fn a_damaged_first_line_does_not_hide_the_session() {
+    let count = SESSION.lines().count();
+    let first = &SESSION[..SESSION.find('\n').unwrap() + 1];
+    let version = "\"event_version\":2";
+    for damaged in [
+        "{\"event\":null}\n".into(),
+        "{\"event\":null}\n{\"event\":7,\"event_version\":1}\n".into(),
+        first.replace(version, "\"event_version\":3"),
+        first.replace(version, "\"event_version\":\"2\""),
+        first.replace(version, "\"event-version\":2"),
+        // Two damaged versions that are not the same are no other version.
+        [
+            first.replace(version, "\"event_version\":3"),
+            first.replace(version, "\"event_version\":null"),
+        ]
+        .concat(),
+    ] {
+        let log = [&*damaged, SESSION].concat();
+        let entries: Vec<_> = LogReader::new(log.as_bytes()).collect();
+        let unreadable = damaged.lines().count();
+        assert_eq!(entries.len(), unreadable + count, "{damaged}");
+        let (before, session) = entries.split_at(unreadable);
+        assert!(before.iter().all(|entry| entry.content.is_err()));
+        assert!(session.iter().all(|entry| entry.content.is_ok()));
+        assert!(matches!(end_of(log), SessionEnd::Unknown(_)));
+    }
+}
+
+#[test]
 fn only_a_final_shutdown_event_proves_the_outcome() {
     let without_last = &SESSION[..SESSION.trim_end().rfind('\n').unwrap() + 1];
     let last = &SESSION[without_last.len()..];

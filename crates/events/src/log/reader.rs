@@ -15,9 +15,9 @@ const SESSION_START: &[u8] = b"\"session-start\"";
 ///
 /// A damaged line and an unknown event are reported in their place and reading
 /// goes on. Reading ends early only if the input fails, if it is larger than
-/// [`ReadLimits::total_bytes`], or if the first event has another version than
-/// [`Event::VERSION`], because then the whole log was written by another
-/// recorder version.
+/// [`ReadLimits::total_bytes`], or if its first two events have the same other
+/// version than [`Event::VERSION`], because then the whole log was written by
+/// another recorder version. A single one can be a damaged line.
 ///
 /// A line with half of a surrogate pair, such as `\udcff`, counts as damaged.
 /// The Python recorder writes one for a path that is not UTF-8, and a Rust
@@ -31,7 +31,7 @@ pub struct LogReader<R> {
     lines: u64,
     bytes: u64,
     position: Position,
-    version_seen: bool,
+    version: LogVersion,
     session: Session,
 }
 
@@ -43,6 +43,29 @@ enum Position {
     Truncated,
     /// Reading was given up before the end of the input.
     Abandoned,
+}
+
+/// The recorder version that wrote the log, as far as its events tell.
+enum LogVersion {
+    NoEvent,
+    /// The first event has this version, or none.
+    Other(Option<Value>),
+    Supported,
+}
+
+impl LogVersion {
+    /// Takes note of an event of another version. Returns true if the first
+    /// event had the same one.
+    fn is_confirmed_by(&mut self, found: &Option<Value>) -> bool {
+        match self {
+            Self::NoEvent => {
+                *self = Self::Other(found.clone());
+                false
+            }
+            Self::Other(first) => first == found,
+            Self::Supported => false,
+        }
+    }
 }
 
 /// What the lines so far say about the session.
@@ -207,7 +230,7 @@ impl<R: BufRead> LogReader<R> {
             lines: 0,
             bytes: 0,
             position: Position::Reading,
-            version_seen: false,
+            version: LogVersion::NoEvent,
             session: Session::Empty,
         }
     }
@@ -281,18 +304,14 @@ impl<R: BufRead> LogReader<R> {
     fn parse(&mut self, line: &[u8]) -> Result<Record, LineProblem> {
         let malformed = |error: serde_json::Error| LineProblem::Malformed(error.to_string());
         let fields: Fields = serde_json::from_slice(line).map_err(malformed)?;
-        if !fields.contains_key("event") {
-            return Err(LineProblem::Malformed("missing field `event`".into()));
+        if !matches!(fields.get("event"), Some(Value::String(_))) {
+            return Err(LineProblem::Malformed("`event` is not a text".into()));
         }
         let version = fields.get("event_version");
         if version != Some(&Event::VERSION.into()) {
-            let version = version.cloned();
-            if !self.version_seen {
-                self.position = Position::Abandoned;
-            }
-            return Err(LineProblem::UnsupportedVersion(version));
+            return Err(LineProblem::UnsupportedVersion(version.cloned()));
         }
-        self.version_seen = true;
+        self.version = LogVersion::Supported;
         Record::new(fields).map_err(malformed)
     }
 }
@@ -381,6 +400,13 @@ impl<R: BufRead> Iterator for LogReader<R> {
                 Err(problem)
             }
         };
+        if let Err(LineProblem::UnsupportedVersion(found)) = &content
+            && self.version.is_confirmed_by(found)
+        {
+            // The first event has already told the version.
+            self.position = Position::Abandoned;
+            return None;
+        }
         self.lines += 1;
         let event = match &content {
             Ok(Record {
