@@ -1,87 +1,50 @@
-use cam_recorder_events::{FrameStatus, HostNanos};
-use std::{fmt, num::NonZeroU32};
+use cam_recorder_events::{DeviceNanos, FrameStatus, HostNanos};
+use std::fmt;
 
-/// The number of frames that every camera contributes to a segment. The session
-/// configuration limits them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Windows {
-    pub pre_trigger_frames: u32,
-    pub post_trigger_frames: NonZeroU32,
-}
-
-impl Windows {
-    pub const fn total(self) -> usize {
-        self.pre_trigger_frames as usize + self.post_trigger_frames.get() as usize
-    }
-}
-
-/// What all cameras delivered for one Frame Trigger, as far as is known.
+/// The next frame of every camera.
 #[derive(Debug)]
 pub struct Group<H> {
-    /// Position since the pulses started, from 0. The pairing check counts the
-    /// same way.
+    /// Position since the pulses started, from 0.
     pub index: u64,
-    /// One entry per camera, in the order given to the selector.
-    pub frames: Vec<Frame<H>>,
+    /// One entry per camera, in the order given to the selector. `None` if the
+    /// camera delivered nothing before the capture deadline.
+    pub frames: Vec<Option<Frame<H>>>,
 }
 
 #[derive(Debug)]
 pub struct Frame<H> {
-    /// When the host received the frame or noticed its loss.
+    /// Counts the deliveries of the camera.
+    pub frame_id: u64,
+    /// End of the transfer. `None` if the driver does not know it.
+    pub timestamp_ns: Option<DeviceNanos>,
+    /// When the host received the frame or noticed its damage.
     pub received_ns: HostNanos,
-    pub delivery: Delivery<H>,
+    pub image: Result<H, Damage>,
 }
 
-#[derive(Debug)]
-pub enum Delivery<H> {
-    Accepted {
-        frame_id: u64,
-        image: H,
-    },
-    /// The position is taken, but there is no usable image.
-    Lost(LostFrame),
-}
-
-/// A frame that the transport reported as lost or damaged.
+/// Why a frame has no usable image, as the driver reported it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LostFrame {
-    pub kind: LossKind,
-    pub frame_id: Option<u64>,
+pub struct Damage {
+    pub kind: DamageKind,
     pub error_code: Option<i64>,
     pub error_description: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LossKind {
+pub enum DamageKind {
     Dropped,
     Corrupt,
     Incomplete,
     FailedBuffer,
 }
 
-impl From<LossKind> for FrameStatus {
-    fn from(kind: LossKind) -> Self {
+impl From<DamageKind> for FrameStatus {
+    fn from(kind: DamageKind) -> Self {
         match kind {
-            LossKind::Dropped => Self::Dropped,
-            LossKind::Corrupt => Self::Corrupt,
-            LossKind::Incomplete => Self::Incomplete,
-            LossKind::FailedBuffer => Self::FailedBuffer,
-        }
-    }
-}
-
-impl<H> Frame<H> {
-    pub fn frame_id(&self) -> Option<u64> {
-        match &self.delivery {
-            Delivery::Accepted { frame_id, .. } => Some(*frame_id),
-            Delivery::Lost(lost) => lost.frame_id,
-        }
-    }
-
-    pub fn image(&self) -> Option<&H> {
-        match &self.delivery {
-            Delivery::Accepted { image, .. } => Some(image),
-            Delivery::Lost(_) => None,
+            DamageKind::Dropped => Self::Dropped,
+            DamageKind::Corrupt => Self::Corrupt,
+            DamageKind::Incomplete => Self::Incomplete,
+            DamageKind::FailedBuffer => Self::FailedBuffer,
         }
     }
 }
@@ -97,16 +60,19 @@ pub struct Boundary {
 }
 
 impl Boundary {
-    /// Nothing if a camera has no usable frame in this group.
+    /// Nothing if a camera has no usable image in this group.
     pub(crate) fn of<H>(group: &Group<H>) -> Option<Self> {
-        let frame_ids = group.frames.iter().map(|frame| match frame.delivery {
-            Delivery::Accepted { frame_id, .. } => Some(frame_id),
-            Delivery::Lost(_) => None,
+        let frames = group.frames.iter().map(|frame| {
+            let frame = frame.as_ref()?;
+            frame.image.as_ref().ok()?;
+            Some((frame.frame_id, frame.received_ns))
         });
+        let (frame_ids, times): (Vec<_>, Vec<_>) =
+            frames.collect::<Option<Vec<_>>>()?.into_iter().unzip();
         Some(Self {
             group: group.index,
-            timestamp_ns: group.frames.iter().map(|frame| frame.received_ns).max()?,
-            frame_ids: frame_ids.collect::<Option<_>>()?,
+            timestamp_ns: times.into_iter().max()?,
+            frame_ids,
         })
     }
 }

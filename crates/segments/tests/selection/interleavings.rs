@@ -2,6 +2,7 @@
 
 use crate::rig::*;
 use cam_recorder_events::HostNanos;
+use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 
 /// Runs a script on two cameras and returns the answers to all requests and
@@ -9,21 +10,22 @@ use cam_recorder_segments::*;
 ///
 /// | Word | Meaning |
 /// | --- | --- |
-/// | `group`, `unsure` | a group arrives, with confirmed or unconfirmed pairing |
+/// | `group`, `late` | a group arrives, whose pairing is known at once or only one group later |
 /// | `request` | a request that is committed at once if admitted, with the output high |
 /// | `admit`, `commit`, `timeout`, `no-name` | the steps of one slow request |
 /// | `old`, `early` | a request detected before the last reopening, or begun while filling |
 /// | `low`, `low-fails` | the output is switched back |
-/// | `write`, `release`, `release-newest` | a segment goes to a writer, a writer finishes |
+/// | `write`, `release`, `release-newest` | a segment goes to a writer, a writer publishes it |
+/// | `open` | the finished segment waits for its proof |
 /// | `error`, `fatal`, `evidence` | a fault from the next group on that is recovered from, stops, or stops after the capture |
 /// | `pulses-off` | the acquisition ends with an agreeing audit |
-/// | `restart`, `reopen` | the next acquisition |
+/// | `restart`, `reopen` | the next acquisition, already settled |
 /// | `unlock`, `stop` | camera tuning is requested, the session stops |
 struct Script {
     rig: Rig,
-    windows: Windows,
+    window: SegmentWindow,
     ticket: Option<Ticket>,
-    slots: Vec<Slot>,
+    writers: Vec<(Slot, SegmentOutcome)>,
     reopened_ns: HostNanos,
     answers: Vec<String>,
     outcomes: Vec<&'static str>,
@@ -34,8 +36,12 @@ impl Script {
         let rig = &mut self.rig;
         let decision = match word {
             "group" => return rig.groups(1),
-            "unsure" => {
-                rig.observe();
+            "late" => {
+                rig.delay_next();
+                return rig.groups(1);
+            }
+            "open" => {
+                assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
                 return;
             }
             "request" => {
@@ -79,18 +85,25 @@ impl Script {
                 return rig.selector.acknowledged_low(low).unwrap();
             }
             "write" => {
-                let Handoff { slot, segment } = rig.selector.hand_over().unwrap();
-                assert_eq!(slot.recording_number(), segment.recording_number);
-                self.slots.push(slot);
-                self.outcomes.push(match segment.outcome {
+                let handoff = rig.selector.hand_over().unwrap();
+                let number = handoff.segment.recording_number;
+                assert_eq!(handoff.slot.recording_number(), number);
+                self.outcomes.push(match handoff.provisional_outcome {
                     SegmentOutcome::Valid => "valid",
                     SegmentOutcome::Invalid { .. } => "invalid",
                     SegmentOutcome::Incomplete { .. } => "incomplete",
                 });
+                self.writers
+                    .push((handoff.slot, handoff.provisional_outcome));
                 return;
             }
-            "release" => return rig.selector.release(self.slots.remove(0)),
-            "release-newest" => return rig.selector.release(self.slots.pop().unwrap()),
+            "release" | "release-newest" => {
+                let newest = self.writers.len() - 1;
+                let index = if word == "release" { 0 } else { newest };
+                let (slot, outcome) = self.writers.remove(index);
+                let cleared = rig.selector.clear_for_publication(slot, &outcome);
+                return rig.selector.release(cleared.unwrap().into_slot());
+            }
             "error" | "fatal" | "evidence" => {
                 let after = match word {
                     "error" => AfterFault::Recover,
@@ -98,12 +111,14 @@ impl Script {
                     _ => AfterFault::FinishThenStop,
                 };
                 let group = rig.next_group;
-                let extent = Extent::From { group };
-                rig.selector.fault(fault("camera error"), extent, after);
+                rig.selector.fault(fault("camera error"), group, after);
                 return;
             }
-            "pulses-off" => return rig.selector.end_acquisition(Audit::Agreed),
-            "restart" => return rig.restart(self.windows).unwrap(),
+            "pulses-off" => return assert!(!rig.end()),
+            "restart" => {
+                rig.restart(self.window).unwrap();
+                return rig.settle();
+            }
             "reopen" => {
                 self.reopened_ns = rig.now();
                 return rig.selector.reopen(self.reopened_ns).unwrap();
@@ -187,6 +202,15 @@ const CASES: &[Case] = &[
         "group request low group write request low group write release-newest request low group release write",
         "accepted accepted accepted", "valid valid valid", State::Armed),
 
+    // Late proof.
+    case("a request while the last segment is open", (0, 1, 2),
+        "group request low late open request low open group write write",
+        "accepted accepted", "valid valid", State::Armed),
+    case("an open segment needs its slot", (0, 1, 1), "group request low late open request group request write release request",
+        "accepted writer_busy writer_busy accepted", "valid", State::Capturing),
+    case("the pulses end while a segment is open", (1, 1, 1), "group request low late open pulses-off write",
+        "accepted", "valid", State::Filling),
+
     // Faults and recovery.
     case("a fault while another segment is written", (1, 2, 2),
         "group request low group group write group request low group error pulses-off write",
@@ -251,9 +275,9 @@ fn every_order_has_its_own_answer() {
         let (pre, post, capacity) = case.settings;
         let mut script = Script {
             rig: Rig::new(2, pre, post, capacity),
-            windows: windows(pre, post),
+            window: window(pre, post),
             ticket: None,
-            slots: Vec::new(),
+            writers: Vec::new(),
             reopened_ns: HostNanos(0),
             answers: Vec::new(),
             outcomes: Vec::new(),
@@ -278,40 +302,38 @@ fn an_acquisition_cannot_be_replaced_too_early() {
     let mut rig = Rig::new(2, 1, 2, 2);
     rig.groups(1);
     let now = rig.now();
-    assert_eq!(rig.restart(windows(1, 2)), Err(RestartRefused::NotClosed));
+    let refused = |rig: &mut Rig, reason| {
+        assert_eq!(rig.restart(window(2, 1)), Err(reason));
+    };
+    refused(&mut rig, RestartRefused::NotClosed);
     assert_eq!(rig.selector.reopen(now), Err(NotReady::NotClosed));
 
-    let request = rig.key_press();
-    let Admission::Admitted(ticket) = rig.selector.request(request, now) else {
-        panic!("refused");
-    };
+    let ticket = rig.admit();
     rig.selector.begin_tuning().unwrap();
     assert_eq!(rig.selector.begin_tuning(), Err(NotRecording));
-    let pending = Err(RestartRefused::RequestPending);
-    assert_eq!(rig.restart(windows(1, 2)), pending);
+    refused(&mut rig, RestartRefused::RequestPending);
     let _ = rig.commit(ticket);
-    rig.restart(windows(2, 1)).unwrap();
+    refused(&mut rig, RestartRefused::NotEnded);
+    assert!(!rig.end());
+    rig.restart(window(2, 1)).unwrap();
+    rig.settle();
     rig.groups(1);
     let not_full = Err(NotReady::HistoryNotFull);
     assert_eq!(rig.selector.reopen(now), not_full);
     rig.groups(1);
     rig.selector.reopen(now).unwrap();
 
-    // The new windows are used.
+    // The new window is used.
     rig.trigger();
     let group = rig.next_group;
     let error = fault("cable");
-    let extent = Extent::From { group };
-    assert!(
-        rig.selector
-            .fault(error.clone(), extent.clone(), AfterFault::Recover)
-    );
-    assert!(!rig.selector.fault(error, extent, AfterFault::Recover));
-    let pending = Err(RestartRefused::SegmentPending);
-    assert_eq!(rig.restart(windows(2, 1)), pending);
-    rig.selector.end_acquisition(Audit::Agreed);
-    assert_eq!(frame_ids(&rig.segment()), [[1, 2], [1, 2]]);
-    rig.restart(windows(2, 1)).unwrap();
+    let selector = &mut rig.selector;
+    assert!(selector.fault(error.clone(), group, AfterFault::Recover));
+    assert!(!selector.fault(error, group, AfterFault::Recover));
+    assert!(!rig.end());
+    refused(&mut rig, RestartRefused::SegmentPending);
+    assert_eq!(frame_ids(&rig.publish().0), [[1, 2], [1, 2]]);
+    rig.restart(window(2, 1)).unwrap();
 }
 
 #[test]
@@ -321,10 +343,10 @@ fn a_recovery_ends_only_with_a_free_slot() {
     rig.trigger();
     rig.groups(1);
     let Handoff { slot, .. } = rig.selector.hand_over().unwrap();
-    let error = fault("cable");
-    rig.selector
-        .fault(error, Extent::Unknown, AfterFault::Recover);
-    rig.restart(windows(1, 1)).unwrap();
+    rig.selector.fault(fault("cable"), 0, AfterFault::Recover);
+    assert!(!rig.end());
+    rig.restart(window(1, 1)).unwrap();
+    rig.settle();
     rig.groups(1);
     let now = rig.now();
     assert_eq!(rig.selector.reopen(now), Err(NotReady::NoFreeSlot));
@@ -350,5 +372,5 @@ fn only_an_accepted_request_is_acknowledged_and_only_once() {
     );
     rig.low();
     assert_eq!(rig.selector.acknowledged_low(switch), unexpected);
-    assert!(rig.segment().outcome.is_valid());
+    assert!(rig.publish().1.is_valid());
 }

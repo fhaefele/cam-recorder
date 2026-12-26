@@ -2,67 +2,65 @@
 
 use crate::rig::*;
 use cam_recorder_events::{
-    Fault, FaultEvidence, FrameIdSource, FrameSource, FrameStatus, ObservationFault,
+    CorrespondenceFault, DeviceNanos, ErrorType, Fault, FaultEvidence, FrameIdSource, FrameSource,
+    FrameStatus, ObservationFault,
 };
 use cam_recorder_segments::*;
 
-fn incomplete_cause(segment: &Segment<Image>) -> &str {
-    match &segment.outcome {
+const SKIPPED: &str = "imaWorx deliveries span different Frame Triggers";
+
+fn incomplete_cause(outcome: &SegmentOutcome) -> &str {
+    match outcome {
         SegmentOutcome::Incomplete { cause, .. } => cause,
         outcome => panic!("expected an incomplete segment, not {outcome:?}"),
     }
 }
 
 #[test]
-fn a_segment_waits_until_its_last_group_is_confirmed() {
-    let mut rig = Rig::new(2, 1, 1, 2);
-    rig.groups(1);
-    rig.trigger();
-    rig.observe();
-    assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
-    assert_eq!(rig.selector.capacity().outstanding_segments, 1);
-
-    // Recording goes on in the meantime.
-    rig.observe();
-    rig.trigger();
-    rig.selector.confirm_groups(2);
-    assert_eq!(rig.segment().outcome, SegmentOutcome::Valid);
-    rig.observe();
-    assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
-    rig.selector.confirm_groups(4);
-    assert_eq!(rig.segment().outcome, SegmentOutcome::Valid);
-}
-
-#[test]
-fn the_audit_decides_about_groups_that_no_later_group_confirms() {
-    let refuted = "Frame Trigger correspondence is refuted: 5 pulses, 4 frames";
+fn the_end_decides_about_groups_that_no_later_group_proves() {
+    let refuted = "Frame Trigger correspondence is refuted: 8 Frame Triggers were generated, \
+                   but cam-green delivered 7 frames";
     let unknown = "Frame Trigger correspondence could not be confirmed: no pulse count";
-    let mismatch = || Audit::Mismatch("5 pulses, 4 frames".into());
-    let inconclusive = || Audit::Inconclusive("no pulse count".into());
-    let cases = [
-        (1, Audit::Agreed, None),
-        (1, mismatch(), Some(refuted)),
-        (1, inconclusive(), Some(unknown)),
-        // The groups were confirmed, but the segment is still here.
-        (2, mismatch(), Some(refuted)),
-        (2, inconclusive(), None),
+    let short = "Frame Trigger correspondence could not be confirmed: \
+                 every camera delivered one frame for each of 8 Frame Triggers";
+    let unread = |_: &Rig| Err("no pulse count".to_owned());
+    let agreed = |rig: &Rig| Ok(rig.audit());
+    // The camera skipped a pulse that the timestamps do not show.
+    let mismatch = |rig: &Rig| {
+        let mut rig = Rig::new(rig.cameras, 1, 1, 1);
+        rig.skipped[1] = 1;
+        Ok(rig.audit_with(8))
+    };
+    // A group is still queued.
+    let more = |rig: &Rig| Ok(rig.audit_with(8));
+    type Audit = fn(&Rig) -> Result<cam_recorder_timing::AuditDecision, String>;
+    let cases: [(bool, Audit, Option<&str>); 7] = [
+        (true, agreed, None),
+        (true, mismatch, Some(refuted)),
+        (true, unread, Some(unknown)),
+        (true, more, Some(short)),
+        // The groups are proven, but the segment is still here.
+        (false, mismatch, Some(refuted)),
+        (false, unread, None),
+        (false, more, None),
     ];
-    for (confirmed, audit, cause) in cases {
+    for (last_is_late, audit, cause) in cases {
         let mut rig = Rig::new(2, 1, 1, 1);
-        rig.observe();
+        rig.groups(1);
         rig.trigger();
-        rig.observe();
-        rig.selector.confirm_groups(confirmed);
+        if last_is_late {
+            rig.delay_next();
+        }
+        rig.groups(1);
         rig.selector.stop();
-        rig.selector.end_acquisition(audit.clone());
-        rig.selector.end_acquisition(Audit::Agreed);
-        let segment = rig.segment();
-        assert_eq!(
-            segment.outcome.failure_cause().as_deref(),
-            cause,
-            "{audit:?}"
-        );
-        assert_eq!(segment.outcome.is_valid(), cause.is_none());
+        let audit = audit(&rig);
+        let contradicts = rig.selector.end_acquisition(audit);
+        assert_eq!(contradicts, cause == Some(refuted));
+        // The first one counts.
+        assert_eq!(rig.end(), contradicts);
+        let (segment, outcome) = rig.publish();
+        assert_eq!(outcome.failure_cause().as_deref(), cause);
+        assert_eq!(outcome.is_valid(), cause.is_none());
         assert_eq!(frame_ids(&segment), [[1, 2], [1, 2]]);
     }
 }
@@ -71,71 +69,136 @@ fn the_audit_decides_about_groups_that_no_later_group_confirms() {
 /// pairing check needs the next group to be sure.
 #[test]
 fn frames_of_another_pulse_are_taken_out_of_a_finished_window() {
-    let mut rig = Rig::new(2, 1, 1, 2);
-    rig.groups(1);
-    rig.trigger();
-    assert_eq!(rig.observe(), Observed::WindowComplete);
-    rig.observe();
-    let reason = "imaWorx deliveries span different Frame Triggers";
-    let extent = Extent::Pairing {
-        first_group: 1,
-        on_time: vec![vec![true, false], vec![true, false]],
-    };
-    rig.selector
-        .fault(fault(reason), extent, AfterFault::Recover);
+    for (auto_recovery, state) in [(true, State::Recovering), (false, State::Stopping)] {
+        let mut rig = match auto_recovery {
+            true => Rig::new(2, 1, 1, 2),
+            false => Rig::without_recovery(2, 1, 1, 2),
+        };
+        rig.groups(1);
+        rig.trigger();
+        rig.skipped[1] = 1;
+        let observed = rig.observe();
+        assert!(observed.window_complete && observed.faults.is_empty());
+        assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
+        let observed = rig.observe();
+        let cameras = |red, green| [(camera_id(0), red), (camera_id(1), green)].into();
+        let period = 20_000_000;
+        assert_eq!(
+            observed.faults,
+            [Fault {
+                reason: SKIPPED.into(),
+                evidence: FaultEvidence::FrameTriggerCorrespondence(CorrespondenceFault {
+                    frame_intervals_ns: cameras(period, 2 * period),
+                    frame_period_ns: period as u64,
+                    frame_ids: [(camera_id(0), Some(102)), (camera_id(1), Some(102))].into(),
+                    frame_timestamps_ns: [
+                        (camera_id(0), DeviceNanos(7_120_000_000)),
+                        (camera_id(1), DeviceNanos(7_140_000_000)),
+                    ]
+                    .into(),
+                }),
+            }]
+        );
+        assert_eq!(rig.selector.state(), state);
+        // It is reported once.
+        assert_eq!(rig.observe(), Observed::default());
 
-    let segment = rig.segment();
-    assert_eq!(incomplete_cause(&segment), reason);
-    assert_eq!(frame_ids(&segment), [vec![1, 2], vec![1]]);
-    assert!(segment.cameras[0].accounting.missing_positions.is_empty());
-    assert_eq!(segment.cameras[1].accounting.missing_positions, [1]);
-    drop(segment);
-    assert!(rig.ledger.is_empty());
+        let (segment, outcome) = rig.publish();
+        assert_eq!(incomplete_cause(&outcome), SKIPPED);
+        assert_eq!(frame_ids(&segment), [vec![1, 2], vec![1]]);
+        assert!(segment.cameras[0].accounting.missing_positions.is_empty());
+        assert_eq!(segment.cameras[1].accounting.missing_positions, [1]);
+        drop(segment);
+        assert_eq!(rig.ledger.groups(), 0);
+    }
 }
 
 #[test]
-fn a_fault_after_a_confirmed_window_does_not_concern_it() {
+fn a_skip_after_a_segment_does_not_concern_it() {
     let mut rig = Rig::new(2, 1, 1, 2);
     rig.groups(1);
     rig.trigger();
-    rig.observe();
-    let extent = Extent::Pairing {
-        first_group: 2,
-        on_time: vec![vec![true, false]],
-    };
-    rig.observe();
-    rig.selector
-        .fault(fault("skipped"), extent, AfterFault::Recover);
-    rig.selector
-        .end_acquisition(Audit::Mismatch("4 to 3".into()));
-    assert_eq!(rig.segment().outcome, SegmentOutcome::Valid);
+    rig.groups(1);
+    rig.skipped[1] = 1;
+    let _ = rig.observe();
+    assert_eq!(rig.observe().faults.len(), 1);
+    // The audit confirms what the fault says.
+    assert!(!rig.end());
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
+/// A missing camera ends the use of the acquisition, whatever the session does
+/// about faults and even if the pairing check has already given up.
+#[test]
+fn a_group_without_a_camera_is_never_part_of_a_segment() {
+    for gap_before in [false, true] {
+        let mut rig = Rig::without_recovery(2, 1, 4, 1);
+        rig.groups(1);
+        rig.trigger();
+        rig.lost_ids[0] = u64::from(gap_before);
+        let gaps = rig.observe().faults.len();
+        assert_eq!(gaps, usize::from(gap_before));
+        assert!(rig.selector.is_capturing());
+        let mut group = rig.next();
+        group.frames[1] = None;
+        let reason = "no frame before the capture deadline from cam-green";
+        let missing = Fault {
+            reason: reason.into(),
+            evidence: FaultEvidence::AcquisitionError {
+                error_type: ErrorType::Timeout,
+            },
+        };
+        assert_eq!(rig.selector.observe(group).unwrap().faults, [missing]);
+        assert!(!rig.selector.is_capturing());
+        let _ = rig.end();
+        let (segment, outcome) = rig.publish();
+        assert_eq!(incomplete_cause(&outcome), reason);
+        let kept = segment.cameras.iter().map(|camera| camera.frames.len());
+        // The other camera was on time. After a gap that is not known.
+        assert_eq!(kept.collect::<Vec<_>>(), [3 - gaps, 2]);
+    }
 }
 
 #[test]
-fn a_fault_of_unknown_extent_concerns_every_segment_that_is_still_here() {
+fn a_fault_from_outside_concerns_unpublished_segments_from_its_group_on() {
     let mut rig = Rig::new(2, 0, 1, 3);
-    rig.groups(1);
-    for _ in 0..2 {
+    for _ in 0..3 {
         rig.trigger();
         rig.groups(1);
     }
-    let first = rig.segment();
+    let first = rig.publish().1;
+    let second = rig.selector.hand_over().unwrap();
+    assert_eq!(second.provisional_outcome, SegmentOutcome::Valid);
+    // The segments are the groups 5, 6 and 7.
     let error = fault("transport fault evidence increased");
-    rig.selector
-        .fault(error, Extent::Unknown, AfterFault::Recover);
-    let second = rig.segment();
-    assert_eq!(first.outcome, SegmentOutcome::Valid);
-    assert_eq!(
-        loss_texts(&second),
-        [concat!(
-            r#"acquisition-integrity: {"error_type":"acquisition","#,
-            r#""kind":"acquisition-error","reason":"transport fault evidence increased"}"#
-        )]
-    );
-    assert_eq!(frame_ids(&second), [[3], [3]]);
+    rig.selector.fault(error.clone(), 7, AfterFault::Recover);
+    let clear = |rig: &Rig, slot, outcome| rig.selector.clear_for_publication(slot, outcome);
+    let clearance = clear(&rig, second.slot, &second.provisional_outcome).unwrap();
+    // The same fault was noticed earlier than it seemed.
+    rig.selector.fault(error, 6, AfterFault::Recover);
+    let slot = clearance.into_slot();
+    let NotCleared::Changed { slot, outcome } =
+        clear(&rig, slot, &second.provisional_outcome).unwrap_err()
+    else {
+        panic!("the outcome is known");
+    };
+    assert!(clear(&rig, slot, &outcome).is_ok());
+
+    let third = rig.publish().1;
+    assert_eq!(first, SegmentOutcome::Valid);
+    for outcome in [outcome, third] {
+        assert_eq!(
+            loss_texts(&outcome),
+            [concat!(
+                r#"acquisition-integrity: {"error_type":"hardware","#,
+                r#""kind":"acquisition-error","reason":"transport fault evidence increased"}"#
+            )]
+        );
+        assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+    }
 }
 
-fn failed_observation(camera: usize, previous: u64, frame: u64, status: FrameStatus) -> Fault {
+fn observation(camera: usize, previous: u64, frame: u64, status: FrameStatus) -> Fault {
     let observation = ObservationFault {
         camera_id: camera_id(camera),
         previous_frame_id: Some(previous),
@@ -158,67 +221,55 @@ fn failed_observation(camera: usize, previous: u64, frame: u64, status: FrameSta
     }
 }
 
-/// Without recovery the window is finished, and the loss is listed once.
+/// Without recovery the window is finished, and every loss is listed once.
 #[test]
 fn losses_are_listed_with_their_position() {
-    let mut rig = Rig::new(2, 0, 4, 1);
+    let mut rig = Rig::without_recovery(2, 0, 4, 1);
     rig.groups(1);
     rig.trigger();
 
-    // The second camera loses its frame 2 without a report.
-    rig.skipped[1] = 1;
-    rig.observe();
-    let gap = failed_observation(1, 1, 3, FrameStatus::Accepted);
-    let extent = Extent::From { group: 1 };
-    rig.selector.fault(gap, extent, AfterFault::FinishThenStop);
+    // The second camera loses its frame 102 without a report.
+    rig.lost_ids[1] = 1;
+    let gap = observation(1, 101, 103, FrameStatus::Accepted);
+    assert_eq!(rig.observe().faults, [gap]);
 
-    // The first one reports a damaged frame and a lost one without a number.
-    let mut group = rig.next();
-    group.frames[0] = lost(LossKind::Corrupt, Some(3), 3000);
-    rig.selector.observe(group).unwrap();
-    let damaged = failed_observation(0, 2, 3, FrameStatus::Corrupt);
-    let extent = Extent::From { group: 2 };
-    rig.selector
-        .fault(damaged, extent, AfterFault::FinishThenStop);
-    let mut group = rig.next();
-    group.frames[0] = lost(LossKind::Dropped, None, 4000);
-    group.frames[1].received_ns.0 = 4000;
-    rig.selector.observe(group).unwrap();
+    // The first one reports a damaged frame and a lost one.
+    for (kind, id, status) in [
+        (DamageKind::Corrupt, 103, FrameStatus::Corrupt),
+        (DamageKind::Dropped, 104, FrameStatus::Dropped),
+    ] {
+        let mut group = rig.next();
+        group.frames[0].as_mut().unwrap().image = Err(damage(kind));
+        let faults = rig.selector.observe(group).unwrap().faults;
+        assert_eq!(faults, [observation(0, id - 1, id, status)]);
+    }
 
     // It also starts to count again.
     let mut group = rig.next();
-    group.frames[1].received_ns.0 = 5000;
-    group.frames[0].received_ns.0 = 5000;
-    let Delivery::Accepted { frame_id, .. } = &mut group.frames[0].delivery else {
-        unreachable!()
-    };
-    *frame_id = 1;
-    rig.selector.observe(group).unwrap();
-    rig.selector.end_acquisition(Audit::Agreed);
+    group.frames[0].as_mut().unwrap().frame_id = 1;
+    assert!(rig.selector.observe(group).unwrap().window_complete);
 
-    let segment = rig.segment();
+    let (segment, outcome) = rig.publish();
     let prefix = "source=framegrabber_sdk; camera=cam-";
     assert_eq!(
-        loss_texts(&segment),
+        loss_texts(&outcome),
         [
-            format!("kind=corrupt_frame; {prefix}red; expected_position=1; frame_id=3"),
+            format!("kind=corrupt_frame; {prefix}red; expected_position=1; frame_id=103"),
             format!(
-                "kind=dropped_frame; {prefix}red; expected_position=2; reported_by_transport=True"
+                "kind=dropped_frame; {prefix}red; expected_position=2; frame_id=104; \
+                 reported_by_transport=True"
             ),
             format!(
-                "kind=counter_mismatch; {prefix}red; previous_frame_id=3; next_frame_id=1; \
-                 counter_name=sdk_dma_number_sequence; expected_count=5; actual_count=1"
+                "kind=counter_mismatch; {prefix}red; previous_frame_id=104; next_frame_id=1; \
+                 counter_name=sdk_dma_number_sequence; expected_count=105; actual_count=1"
             ),
             format!(
-                "kind=dropped_frame; {prefix}green; expected_position=0; expected_frame_id=2; \
-                 previous_frame_id=1; next_frame_id=3; reported_by_transport=False"
+                "kind=dropped_frame; {prefix}green; expected_position=0; expected_frame_id=102; \
+                 previous_frame_id=101; next_frame_id=103; reported_by_transport=False"
             ),
         ]
     );
-    assert_eq!(
-        segment.outcome.failure_cause().unwrap(),
-        loss_texts(&segment)[0]
-    );
+    assert_eq!(outcome.failure_cause().unwrap(), loss_texts(&outcome)[0]);
     let accounting = &segment.cameras[0].accounting;
     assert_eq!(accounting.missing_positions, [1, 2]);
     assert_eq!(
@@ -232,65 +283,73 @@ fn losses_are_listed_with_their_position() {
     assert_eq!((accounting.corrupt, accounting.dropped), (1, 1));
 }
 
-/// The gap is known to the pairing check, so the segment does not have to wait
-/// for the audit.
+/// With recovery the faulty group is not kept.
+#[test]
+fn a_loss_ends_the_segment_before_a_recovery() {
+    for damaged in [false, true] {
+        let mut rig = Rig::new(2, 1, 2, 1);
+        rig.groups(1);
+        rig.trigger();
+        rig.groups(1);
+        rig.lost_ids[1] = u64::from(!damaged);
+        let mut group = rig.next();
+        if damaged {
+            group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::FailedBuffer));
+        }
+        let observed = rig.selector.observe(group).unwrap();
+        assert!(observed.window_complete);
+        let [fault] = &observed.faults[..] else {
+            panic!("{observed:?}");
+        };
+        let (segment, outcome) = rig.publish();
+        assert_eq!(incomplete_cause(&outcome), fault.reason);
+        // A gap says nothing against the frame of the other camera.
+        let red = if damaged { vec![1, 2] } else { vec![1, 2, 3] };
+        assert_eq!(frame_ids(&segment), [red, vec![1, 2]]);
+        assert_eq!(outcome.losses().count(), 2);
+    }
+}
+
 #[test]
 fn a_gap_at_the_trigger_frame_is_one_lost_frame() {
-    let mut rig = Rig::new(2, 0, 1, 1);
+    let mut rig = Rig::without_recovery(2, 0, 1, 1);
     rig.groups(1);
     rig.trigger();
-    rig.skipped[1] = 1;
-    rig.observe();
-    let gap = failed_observation(1, 1, 3, FrameStatus::Accepted);
-    let extent = Extent::Pairing {
-        first_group: 1,
-        on_time: vec![vec![true, false]],
-    };
-    rig.selector.fault(gap, extent, AfterFault::FinishThenStop);
-    let segment = rig.segment();
+    rig.lost_ids[1] = 1;
+    let _ = rig.observe();
+    let (segment, outcome) = rig.publish();
     let [
         Loss::Skipped {
             position: 0,
-            frame_id: 2,
+            frame_id: 102,
             ..
         },
-    ] = segment.outcome.losses().collect::<Vec<_>>()[..]
+    ] = outcome.losses().collect::<Vec<_>>()[..]
     else {
-        panic!("{:?}", segment.outcome);
+        panic!("{outcome:?}");
     };
-    assert!(matches!(segment.outcome, SegmentOutcome::Invalid { .. }));
+    assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
     assert_eq!(frame_ids(&segment), [[2], [3]]);
 }
 
 #[test]
-fn the_widest_extent_of_a_repeated_fault_counts() {
-    let mut rig = Rig::new(2, 0, 1, 1);
-    rig.groups(1);
-    rig.trigger();
-    rig.groups(1);
-    let later = Extent::From { group: 2 };
-    let report = |rig: &mut Rig, extent| {
-        let error = fault("overflow");
-        rig.selector.fault(error, extent, AfterFault::Recover)
-    };
-    assert!(report(&mut rig, later));
-    assert!(!report(&mut rig, Extent::Unknown));
-    assert_eq!(rig.segment().outcome.losses().count(), 1);
-}
-
-#[test]
 fn a_jump_is_a_loss_up_to_4096_frames() {
-    for (jump, entries, kind) in [(4096, 4096, "dropped_frame"), (4097, 1, "counter_mismatch")] {
-        let mut rig = Rig::new(1, 1, 1, 1);
+    // The broken counter is also listed as the fault that it caused.
+    for (jump, kinds) in [
+        (4096, vec!["kind=dropped_frame"; 4096]),
+        (4097, vec!["kind=counter_mismatch", "acquisition-integrity"]),
+    ] {
+        let mut rig = Rig::without_recovery(1, 1, 1, 1);
         rig.groups(1);
         rig.trigger();
-        rig.skipped[0] = jump;
-        rig.groups(1);
-        let segment = rig.segment();
-        let losses = loss_texts(&segment);
-        assert_eq!(losses.len(), entries);
-        assert!(losses.iter().all(|loss| loss.contains(kind)));
-        assert!(matches!(segment.outcome, SegmentOutcome::Invalid { .. }));
+        rig.lost_ids[0] = jump;
+        let _ = rig.observe();
+        let (_, outcome) = rig.publish();
+        let losses = loss_texts(&outcome);
+        assert_eq!(losses.len(), kinds.len());
+        let mut pairs = losses.iter().zip(kinds);
+        assert!(pairs.all(|(loss, kind)| loss.starts_with(kind)));
+        assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
     }
 }
 
@@ -305,70 +364,52 @@ fn a_failed_acknowledgement_makes_the_segment_invalid() {
     for (high, low, text) in cases {
         let mut rig = Rig::new(2, 1, 1, 1);
         rig.groups(1);
-        let request = rig.key_press();
-        let now = rig.now();
-        let Admission::Admitted(ticket) = rig.selector.request(request, now) else {
-            panic!("refused");
-        };
+        let ticket = rig.admit();
         let commitment = rig.commitment();
         let _ = rig.selector.commit(ticket, commitment);
         let (high, low) = (rig.switch(high), rig.switch(low));
         rig.selector.acknowledged_high(high).unwrap();
         rig.selector.acknowledged_low(low).unwrap();
         rig.groups(1);
-        let segment = rig.segment();
+        let (segment, outcome) = rig.publish();
         assert_eq!(frame_ids(&segment), [[1, 2], [1, 2]]);
         assert_eq!(
-            loss_texts(&segment),
+            loss_texts(&outcome),
             [format!("Recording Trigger Acknowledgement failed: {text}")]
         );
     }
 }
 
-/// A capture that ends early keeps what it has, whatever the reason.
+/// A capture that ends early keeps what it has.
 #[test]
 fn an_unfinished_window_is_incomplete() {
     let stopped = "acquisition stopped before the segment was complete";
-    type End = fn(&mut Rig);
-    let ends: [(End, &str, usize); 3] = [
-        (|_| (), stopped, 3),
-        (
-            |rig| {
-                let from = Extent::From { group: 2 };
-                rig.selector.fault(fault("timeout"), from, AfterFault::Stop);
-            },
-            "timeout",
-            2,
-        ),
-        (
-            |rig| {
-                let error = fault("counter");
-                rig.selector.fault(error, Extent::Unknown, AfterFault::Stop);
-            },
-            "counter",
-            3,
-        ),
-    ];
-    for (end, cause, kept) in ends {
+    for (reason, cause) in [(None, stopped), (Some("cable"), "cable")] {
         let mut rig = Rig::new(2, 1, 5, 1);
         rig.groups(1);
         rig.trigger();
-        rig.groups(2);
-        end(&mut rig);
-        rig.selector.end_acquisition(Audit::Agreed);
-        // Groups that were still queued are released.
-        rig.observe();
-        assert_eq!([rig.ledger.live(0), rig.ledger.live(1)], [kept, kept]);
-        let segment = rig.segment();
-        assert_eq!(incomplete_cause(&segment), cause);
-        let last = loss_texts(&segment).pop();
-        assert_eq!(last, Some(format!("capture incomplete: {cause}")));
-        let missing: Vec<u64> = (kept as u64..6).collect();
+        rig.groups(1);
+        // The last kept group is proven only by one that is not kept.
+        rig.delay_next();
+        rig.groups(1);
+        if let Some(reason) = reason {
+            rig.selector.fault(fault(reason), 7, AfterFault::Stop);
+            assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
+            rig.groups(1);
+        } else {
+            assert!(!rig.end());
+        }
+        let (segment, outcome) = rig.publish();
+        assert_eq!([rig.ledger.live(0), rig.ledger.live(1)], [3, 3]);
+        assert_eq!(incomplete_cause(&outcome), cause);
+        let losses = loss_texts(&outcome);
+        assert_eq!(losses.len(), 1 + usize::from(reason.is_some()));
+        assert_eq!(losses.last(), Some(&format!("capture incomplete: {cause}")));
         for camera in &segment.cameras {
-            assert_eq!(camera.frames.len(), kept);
-            assert_eq!(camera.accounting.missing_positions, missing);
+            assert_eq!(camera.frames.len(), 3);
+            assert_eq!(camera.accounting.missing_positions, [3, 4, 5]);
         }
         drop(segment);
-        assert!(rig.ledger.is_empty());
+        assert_eq!(rig.ledger.groups(), 0);
     }
 }

@@ -26,6 +26,8 @@ refusals! {
     RestartRefused {
         /// Only camera tuning and a recovery start the pulses again.
         NotClosed = "acquisition can only restart for camera tuning or a recovery",
+        /// The segments of the running acquisition could not be judged any more.
+        NotEnded = "the running acquisition was not ended yet",
         RequestPending = "a Recording Trigger Request is still being decided",
         SegmentPending = "an accepted segment was not handed over yet",
     }

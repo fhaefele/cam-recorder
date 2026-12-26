@@ -31,7 +31,7 @@ fn a_recording_lists_the_requests_before_its_handoff_in_order_of_detection() {
         };
     }
     rig.groups(1);
-    let rejections = rig.segment().rejections;
+    let rejections = rig.publish().0.rejections;
     let rows = rejections.rows.iter();
     let rows: Vec<_> = rows
         .map(|row| (row.detected_ns.0, row.source.as_str(), row.reason.as_str()))
@@ -47,7 +47,7 @@ fn a_recording_lists_the_requests_before_its_handoff_in_order_of_detection() {
 
     rig.trigger();
     rig.groups(1);
-    assert_eq!(rig.segment().rejections, Rejections::default());
+    assert_eq!(rig.publish().0.rejections, Rejections::default());
 }
 
 #[test]
@@ -55,16 +55,16 @@ fn a_new_acquisition_starts_without_rejections() {
     let mut rig = Rig::new(2, 1, 1, 1);
     let request = rig.key_press();
     reject(&mut rig, request);
-    let error = fault("cable");
-    rig.selector
-        .fault(error, Extent::Unknown, AfterFault::Recover);
-    rig.restart(windows(1, 1)).unwrap();
+    rig.selector.fault(fault("cable"), 0, AfterFault::Recover);
+    assert!(!rig.end());
+    rig.restart(window(1, 1)).unwrap();
+    rig.settle();
     rig.groups(1);
     let now = rig.now();
     rig.selector.reopen(now).unwrap();
     rig.trigger();
     rig.groups(1);
-    assert_eq!(rig.segment().rejections.rows, []);
+    assert_eq!(rig.publish().0.rejections.rows, []);
 }
 
 #[test]
@@ -103,10 +103,10 @@ fn requests_beyond_a_limit_are_only_counted() {
         assert_eq!(reject(&mut rig, fits), Some(limit.clone()));
 
         rig.groups(1);
-        let segment = rig.segment();
+        let (segment, outcome) = rig.publish();
         assert_eq!(segment.rejections.rows.len(), kept);
         assert_eq!(segment.rejections.omitted, 2);
         assert_eq!(segment.rejections.limit, Some(limit));
-        assert!(segment.outcome.is_valid());
+        assert!(outcome.is_valid());
     }
 }

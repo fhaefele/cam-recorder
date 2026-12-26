@@ -1,14 +1,16 @@
 use crate::{
-    Acknowledgement, Admission, AfterFault, Audit, Boundary, Commitment, Extent, Group,
-    InvalidGroup, NoAcknowledgementExpected, NotReady, NotRecording, Obstacle, OutputSwitch,
-    Rejection, RestartRefused, Segment, Ticket, TriggerRequest, Windows,
+    Acknowledgement, AcquisitionSettings, Admission, AfterFault, Boundary, Clearance, Commitment,
+    Group, Handoff, InvalidGroup, NoAcknowledgementExpected, NotCleared, NotReady, NotRecording,
+    Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome, Slot, Ticket,
+    TriggerRequest,
     acquisition::Acquisition,
     capture::{Capture, Commit, Progress},
-    fault::ReportedFault,
-    pairing::Proof,
+    fault::{Finding, damaged_frames},
+    publication::{Outstanding, Standing},
     rejection::RejectionHistory,
 };
 use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, RejectionReason};
+use cam_recorder_timing::AuditDecision;
 use std::{collections::VecDeque, num::NonZeroU64};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
@@ -16,7 +18,7 @@ use std::{collections::VecDeque, num::NonZeroU64};
 /// the acknowledgement output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
-    /// The pre-trigger window is not full yet.
+    /// The pairing check is settling or the pre-trigger window is not full yet.
     Filling,
     Armed,
     /// The post-trigger window of a segment is being filled.
@@ -44,35 +46,15 @@ enum Phase {
     Stopping,
 }
 
-/// The effect of a group on the open capture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Observed {
-    Continuing,
+/// What a group changed.
+#[derive(Debug, Default, PartialEq)]
+#[must_use = "faults have to be reported"]
+pub struct Observed {
     /// The group was the last one of a segment.
-    WindowComplete,
-}
-
-/// A segment for the writer.
-#[derive(Debug)]
-pub struct Handoff<H> {
-    pub slot: Slot,
-    pub segment: Segment<H>,
-}
-
-/// The recording slot of a segment that left the selector. Give it back with
-/// [`Selector::release`] once the outcome is reported and all images are
-/// released. Keep it away from code that can fail, because a lost slot is never
-/// free again.
-#[derive(Debug, PartialEq, Eq)]
-#[must_use = "a lost slot reduces the recording capacity"]
-pub struct Slot {
-    recording_number: u64,
-}
-
-impl Slot {
-    pub const fn recording_number(&self) -> u64 {
-        self.recording_number
-    }
+    pub window_complete: bool,
+    /// New faults that the group shows, the most important one first. They are
+    /// already applied, and admission is closed.
+    pub faults: Vec<Fault>,
 }
 
 /// Why there is no segment for the writer yet.
@@ -82,8 +64,8 @@ pub enum Waiting {
     ForSegment,
     /// The acknowledgement output was not switched back yet.
     ForAcknowledgement,
-    /// The last groups are not confirmed. The next group or the end of the
-    /// acquisition decides.
+    /// The pairing of its groups is not proven yet. Later groups or the end of
+    /// the acquisition decide. Requests are accepted in the meantime.
     ForPairing,
 }
 
@@ -93,20 +75,23 @@ pub enum Waiting {
 ///
 /// An acquisition goes through these calls:
 ///
-/// 1. [`observe`](Self::observe) and [`confirm_groups`](Self::confirm_groups)
-///    for every group. A finished segment leaves with
+/// 1. [`observe`](Self::observe) for every group. A finished segment leaves with
 ///    [`hand_over`](Self::hand_over).
-/// 2. [`stop`](Self::stop), [`begin_tuning`](Self::begin_tuning) or
-///    [`fault`](Self::fault) closes admission.
-/// 3. After the pulses are stopped, [`end_acquisition`](Self::end_acquisition)
-///    settles the segments that are still waiting.
+/// 2. [`stop`](Self::stop), [`begin_tuning`](Self::begin_tuning) or a fault
+///    closes admission.
+/// 3. After the pulses are stopped and the last group is observed,
+///    [`end_acquisition`](Self::end_acquisition) decides about the segments that
+///    are still open.
 /// 4. After tuning or a recovery, [`restart`](Self::restart) begins the next
 ///    acquisition and [`reopen`](Self::reopen) accepts requests again.
-#[derive(Debug)]
+///
+/// Every segment that was handed over is published with
+/// [`clear_for_publication`](Self::clear_for_publication) and ends with
+/// [`release`](Self::release), in any of these phases.
 pub struct Selector<H> {
     camera_ids: Vec<String>,
-    windows: Windows,
     capacity: NonZeroU64,
+    auto_recovery: bool,
     phase: Phase,
     /// A ticket is out.
     deciding: bool,
@@ -114,8 +99,7 @@ pub struct Selector<H> {
     capture: Option<Capture<H>>,
     /// Segments whose capture ended, oldest first.
     captured: VecDeque<Capture<H>>,
-    /// Segments whose slot is held outside.
-    handed_over: u64,
+    handed_over: Vec<Outstanding>,
     accepted: u64,
     output: Output,
     rejections: RejectionHistory,
@@ -134,24 +118,31 @@ enum Output {
 }
 
 impl<H> Selector<H> {
-    /// The cameras are running and requests are accepted once the pre-trigger
-    /// window is full.
+    /// The pulses are about to start. Requests are accepted once the pairing
+    /// check has settled and the pre-trigger window is full.
+    ///
+    /// With `auto_recovery` a fault that a group shows leads to a recovery.
+    /// Without it the session ends.
     ///
     /// # Panics
     ///
-    /// If there is no camera.
-    pub fn new(camera_ids: Vec<String>, windows: Windows, capacity: NonZeroU64) -> Self {
-        assert!(!camera_ids.is_empty(), "a segment needs a camera");
+    /// If there is no camera, or not one timing per camera.
+    pub fn new(
+        camera_ids: Vec<String>,
+        capacity: NonZeroU64,
+        auto_recovery: bool,
+        settings: &AcquisitionSettings,
+    ) -> Self {
         Self {
-            acquisition: Acquisition::new(camera_ids.len()),
+            acquisition: Acquisition::new(camera_ids.len(), settings),
             camera_ids,
-            windows,
             capacity,
+            auto_recovery,
             phase: Phase::Open,
             deciding: false,
             capture: None,
             captured: VecDeque::new(),
-            handed_over: 0,
+            handed_over: Vec::new(),
             accepted: 0,
             output: Output::Ready,
             rejections: RejectionHistory::default(),
@@ -162,7 +153,7 @@ impl<H> Selector<H> {
     pub fn state(&self) -> State {
         match self.phase {
             Phase::Open if self.capture.is_some() => State::Capturing,
-            Phase::Open if self.acquisition.is_ready(self.windows) => State::Armed,
+            Phase::Open if self.acquisition.is_ready() => State::Armed,
             Phase::Open => State::Filling,
             Phase::Draining => State::Draining,
             Phase::Tuning => State::Tuning,
@@ -188,7 +179,7 @@ impl<H> Selector<H> {
             recording_capacity: self.capacity,
             outstanding_segments: u64::from(self.capture.is_some())
                 + self.captured.len() as u64
-                + self.handed_over,
+                + self.handed_over.len() as u64,
         }
     }
 
@@ -207,51 +198,84 @@ impl<H> Selector<H> {
         self.acquisition.boundary.as_ref()
     }
 
-    /// Takes the next group of the acquisition.
+    /// Takes the next group of the acquisition, also if cameras are missing in it
+    /// or a fault was found before. Groups after the end are released.
     ///
-    /// Observe a group before its verdict is reported with
-    /// [`confirm_groups`](Self::confirm_groups) or [`fault`](Self::fault), also
-    /// if cameras are missing in it. Groups after the end of an acquisition are
-    /// released.
+    /// Damaged frames, gaps and wrong pairing are found here. What a group
+    /// cannot show is reported with [`fault`](Self::fault).
     ///
     /// An invalid group is released and changes nothing. It has to be reported
     /// as a fault.
     pub fn observe(&mut self, group: Group<H>) -> Result<Observed, InvalidGroup> {
-        if !self.acquisition.running {
-            return Ok(Observed::Continuing);
+        let acquisition = &mut self.acquisition;
+        if acquisition.evidence.pairing.has_ended() {
+            return Ok(Observed::default());
         }
-        self.acquisition.check(&group)?;
-        self.acquisition.next_group += 1;
-        self.acquisition.boundary = Boundary::of(&group);
-        for (last, frame) in self.acquisition.last_received.iter_mut().zip(&group.frames) {
-            *last = Some(frame.received_ns);
+        acquisition.check(&group)?;
+        let index = group.index;
+        let is_usable = acquisition.is_usable();
+        let mut findings = Vec::new();
+        if is_usable {
+            let previous = acquisition.last_frame_ids();
+            let faults = damaged_frames(&group, &previous, &self.camera_ids);
+            if !faults.is_empty() {
+                findings.push(Finding {
+                    faults,
+                    first_group: index,
+                    on_time: Vec::new(),
+                    can_finish: true,
+                });
+            }
         }
+        let pairing = &mut acquisition.evidence.pairing;
+        findings.extend(pairing.observe(&group, &self.camera_ids));
+        acquisition.advance(&group);
 
+        let mut observed = Observed::default();
         if let Some(mut capture) = self.capture.take() {
             capture.push(group);
             if capture.is_full() {
                 self.captured.push_back(capture);
-                return Ok(Observed::WindowComplete);
+                observed.window_complete = true;
+            } else {
+                self.capture = Some(capture);
             }
-            self.capture = Some(capture);
         } else if self.needs_history() {
-            self.acquisition.remember(group, self.windows);
+            self.acquisition.remember(group);
         }
-        Ok(Observed::Continuing)
+        for finding in findings {
+            observed.faults.extend(self.apply(finding));
+        }
+        Ok(observed)
     }
 
     /// Without this, images would be held for a segment that cannot come.
     fn needs_history(&self) -> bool {
         match self.phase {
-            Phase::Open | Phase::Tuning | Phase::Recovering { .. } => self.acquisition.running,
+            Phase::Open | Phase::Tuning | Phase::Recovering { .. } => self.acquisition.is_usable(),
             Phase::Draining | Phase::Stopping => false,
         }
     }
 
-    /// The frames of every group before `groups` are known to belong to one
-    /// Frame Trigger each. That is never withdrawn.
-    pub fn confirm_groups(&mut self, groups: u64) {
-        self.acquisition.pairing.confirm(groups);
+    /// Closes admission because of what a group shows. Returns the new faults.
+    fn apply(&mut self, finding: Finding) -> Vec<Fault> {
+        let after = match (self.auto_recovery, finding.can_finish) {
+            (true, _) => AfterFault::Recover,
+            (false, true) => AfterFault::FinishThenStop,
+            (false, false) => AfterFault::Stop,
+        };
+        if after != AfterFault::FinishThenStop {
+            let cause = finding.faults.first().map_or("", |fault| &fault.reason);
+            self.captured.extend(self.capture.take());
+            for segment in &mut self.captured {
+                segment.cut(finding.first_group, &finding.on_time, cause);
+            }
+        }
+        self.close(after);
+        let evidence = &mut self.acquisition.evidence;
+        let mut faults = finding.faults;
+        faults.retain(|fault| evidence.add(fault.clone(), finding.first_group));
+        faults
     }
 
     /// Decides whether a request may go on. Everything but its boundary and
@@ -275,7 +299,7 @@ impl<H> Selector<H> {
         if let Some(reason) = self.closed() {
             return Some(reason);
         }
-        let is_ready = self.acquisition.is_ready(self.windows);
+        let is_ready = self.acquisition.is_ready();
         if let Phase::Recovering { .. } = self.phase {
             return Some(if is_ready && !self.has_free_slot() {
                 RejectionReason::WriterBusy
@@ -331,7 +355,7 @@ impl<H> Selector<H> {
         if let Some(reason) = closed {
             return self.reject(request, reason, None, commitment.decided_ns);
         }
-        let is_ready = self.acquisition.is_ready(self.windows);
+        let is_ready = self.acquisition.is_ready();
         let boundary = self.acquisition.boundary.clone();
         let Some(boundary) =
             boundary.filter(|boundary| is_ready && boundary.group == commitment.boundary_group)
@@ -345,14 +369,14 @@ impl<H> Selector<H> {
         self.capture = Some(Capture::new(
             self.accepted,
             commitment.segment.clone(),
-            self.windows,
+            self.acquisition.window,
             Commit {
                 request,
                 decided_ns: commitment.decided_ns,
                 committed_ns: commitment.committed_ns,
                 boundary,
             },
-            self.acquisition.history.drain(..),
+            self.acquisition.take_history(),
         ));
         Decision::Accepted {
             segment: commitment.segment,
@@ -430,12 +454,25 @@ impl<H> Selector<H> {
         Ok(&mut newest.acknowledgement)
     }
 
-    /// Reports a fault and closes admission. Returns whether the fault is new.
+    /// Reports a fault that the groups do not show, and closes admission.
+    /// Returns whether the fault is new.
     ///
-    /// A segment that was handed over is not changed. One that is still here
-    /// loses its unusable frames unless the window shall be finished, and is
-    /// not valid if the fault may concern it.
-    pub fn fault(&mut self, fault: Fault, extent: Extent, after: AfterFault) -> bool {
+    /// No unpublished segment with `first_group` or a later one is valid. For a
+    /// counter that is read from time to time this is the first group after the
+    /// previous reading, and 0 if nothing is known. An unfinished segment keeps
+    /// its frames.
+    pub fn fault(&mut self, fault: Fault, first_group: u64, after: AfterFault) -> bool {
+        if after != AfterFault::FinishThenStop
+            && let Some(mut capture) = self.capture.take()
+        {
+            capture.end(&fault.reason);
+            self.captured.push_back(capture);
+        }
+        self.close(after);
+        self.acquisition.evidence.add(fault, first_group)
+    }
+
+    fn close(&mut self, after: AfterFault) {
         self.phase = match (after, self.phase) {
             (_, Phase::Stopping) | (AfterFault::Stop | AfterFault::FinishThenStop, _) => {
                 Phase::Stopping
@@ -446,82 +483,97 @@ impl<H> Selector<H> {
             }
             (AfterFault::Recover, recovering @ Phase::Recovering { .. }) => recovering,
         };
-        if let Extent::Pairing { first_group, .. } = extent {
-            self.acquisition.pairing.fail(first_group);
-        }
-        if after != AfterFault::FinishThenStop {
-            self.acquisition.running = false;
-            self.captured.extend(self.capture.take());
-            for segment in &mut self.captured {
-                segment.cut(&extent, &fault.reason);
-            }
-        }
+        self.acquisition.failed |= after != AfterFault::FinishThenStop;
         self.release_history();
-
-        let first_group = extent.first_group();
-        let faults = &mut self.acquisition.faults;
-        if let Some(known) = faults.iter_mut().find(|known| known.fault == fault) {
-            // `None` means every group and is also the smallest value.
-            known.first_group = known.first_group.min(first_group);
-            return false;
-        }
-        faults.push(ReportedFault { fault, first_group });
-        true
     }
 
     /// The pulses are stopped and no further group will come. An open capture
-    /// ends as incomplete.
+    /// ends as incomplete. `audit` compares pulses and frames, or says why that
+    /// is not possible.
     ///
-    /// Report a fault before this. If this is called again, the first audit
-    /// stays.
-    pub fn end_acquisition(&mut self, audit: Audit) {
-        self.acquisition.running = false;
+    /// Observe every group before this, because the audit counts them. If this
+    /// is called again, the first audit stays.
+    ///
+    /// Returns whether the audit is an integrity fault of its own. It then also
+    /// casts doubt on segments of this acquisition that are already published.
+    #[must_use = "a contradiction has to be reported"]
+    pub fn end_acquisition(&mut self, audit: Result<AuditDecision, String>) -> bool {
         if let Some(mut capture) = self.capture.take() {
             capture.end("acquisition stopped before the segment was complete");
             self.captured.push_back(capture);
         }
-        self.acquisition.pairing.end(audit);
+        let contradicts = self.acquisition.evidence.pairing.end(audit);
         self.release_history();
+        contradicts
     }
 
     fn release_history(&mut self) {
         if !self.needs_history() {
-            self.acquisition.history.clear();
+            self.acquisition.take_history();
         }
     }
 
-    /// The oldest segment whose capture ended, with its final evidence and the
-    /// requests that were rejected until now.
+    /// The oldest segment whose capture ended, once its outcome is known, with
+    /// the requests that were rejected until now.
     pub fn hand_over(&mut self) -> Result<Handoff<H>, Waiting> {
         let oldest = self.captured.front().ok_or(Waiting::ForSegment)?;
         let Progress::Finished(acknowledgement) = &oldest.acknowledgement else {
             return Err(Waiting::ForAcknowledgement);
         };
-        let Proof::Closed { objection } = self.acquisition.pairing.proof(oldest.unproven_end())
-        else {
-            return Err(Waiting::ForPairing);
-        };
+        let evidence = &self.acquisition.evidence;
+        let proof = evidence
+            .proof(oldest.whole_groups(), &self.camera_ids)
+            .ok_or(Waiting::ForPairing)?;
         let acknowledgement = acknowledgement.clone();
-        let segment = self.captured.pop_front().ok_or(Waiting::ForSegment)?;
-        self.handed_over += 1;
+        let oldest = self.captured.pop_front().ok_or(Waiting::ForSegment)?;
+        let recording_number = oldest.recording_number;
+        let rejections = self.rejections.take();
+        let (segment, claim) = oldest.split(acknowledgement, &self.camera_ids, rejections);
+        let provisional_outcome = evidence.outcome(&claim, proof);
+        self.handed_over.push(Outstanding {
+            recording_number,
+            standing: Standing::Current(claim),
+        });
         Ok(Handoff {
-            slot: Slot {
-                recording_number: segment.recording_number,
-            },
-            segment: segment.freeze(
-                acknowledgement,
-                &self.camera_ids,
-                &self.acquisition.faults,
-                objection,
-                self.rejections.take(),
-            ),
+            slot: Slot { recording_number },
+            segment,
+            provisional_outcome,
         })
+    }
+
+    /// Asks for the outcome of a segment again. Do this immediately before it
+    /// is published, because later groups, faults and the end of the acquisition
+    /// can still speak against it. `written` is the outcome in the file.
+    pub fn clear_for_publication(
+        &self,
+        slot: Slot,
+        written: &SegmentOutcome,
+    ) -> Result<Clearance, NotCleared> {
+        let number = slot.recording_number;
+        let mut segments = self.handed_over.iter();
+        let outcome = match segments.find(|segment| segment.recording_number == number) {
+            Some(Outstanding {
+                standing: Standing::Current(claim),
+                ..
+            }) => self.acquisition.evidence.judge(claim, &self.camera_ids),
+            Some(Outstanding {
+                standing: Standing::Settled(outcome),
+                ..
+            }) => Some(outcome.clone()),
+            None => None,
+        };
+        match outcome {
+            None => Err(NotCleared::Undecided(slot)),
+            Some(outcome) if outcome == *written => Ok(Clearance { slot, outcome }),
+            Some(outcome) => Err(NotCleared::Changed { slot, outcome }),
+        }
     }
 
     /// The segment is reported and its images are released.
     pub fn release(&mut self, slot: Slot) {
-        debug_assert!(slot.recording_number <= self.accepted, "a foreign slot");
-        self.handed_over -= 1;
+        let number = slot.recording_number;
+        self.handed_over
+            .retain(|segment| segment.recording_number != number);
         self.finish_draining();
     }
 
@@ -554,23 +606,37 @@ impl<H> Selector<H> {
     /// tuning. Groups are counted from 0, and nothing of the previous
     /// acquisition is used, including its rejected requests.
     ///
-    /// Hand over every captured segment before.
-    pub fn restart(&mut self, windows: Windows) -> Result<(), RestartRefused> {
+    /// End the acquisition and hand over every captured segment before. The
+    /// outcome of segments that are still being written is final from here on.
+    ///
+    /// # Panics
+    ///
+    /// If there is not one timing per camera.
+    pub fn restart(&mut self, settings: &AcquisitionSettings) -> Result<(), RestartRefused> {
         if !matches!(self.phase, Phase::Tuning | Phase::Recovering { .. }) {
             return Err(RestartRefused::NotClosed);
         }
         if self.deciding {
             return Err(RestartRefused::RequestPending);
         }
-        if self.capture.is_some() || !self.captured.is_empty() {
+        if !self.acquisition.evidence.pairing.has_ended() {
+            return Err(RestartRefused::NotEnded);
+        }
+        if !self.captured.is_empty() {
             return Err(RestartRefused::SegmentPending);
+        }
+        for segment in &mut self.handed_over {
+            if let Standing::Current(claim) = &segment.standing {
+                let outcome = self.acquisition.evidence.judge(claim, &self.camera_ids);
+                let outcome = outcome.ok_or(RestartRefused::SegmentPending)?;
+                segment.standing = Standing::Settled(outcome);
+            }
         }
         if let Phase::Recovering { .. } = self.phase {
             // Startup proved again that the output is low.
             self.output = Output::Ready;
         }
-        self.windows = windows;
-        self.acquisition = Acquisition::new(self.camera_ids.len());
+        self.acquisition = Acquisition::new(self.camera_ids.len(), settings);
         self.rejections = RejectionHistory::default();
         Ok(())
     }
@@ -585,7 +651,7 @@ impl<H> Selector<H> {
             Phase::Tuning => (Phase::Open, Some(RejectionReason::Tuning)),
             Phase::Open | Phase::Draining | Phase::Stopping => return Err(NotReady::NotClosed),
         };
-        if !self.acquisition.is_ready(self.windows) {
+        if !self.acquisition.is_ready() {
             return Err(NotReady::HistoryNotFull);
         }
         if !self.has_free_slot() {

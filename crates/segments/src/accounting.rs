@@ -1,7 +1,8 @@
-use crate::{Delivery, Frame, LossKind, LostFrame, Windows};
+use crate::{Damage, DamageKind, Frame};
 use cam_recorder_events::{
     Fault, FaultEvidence, FrameIdSource, FrameSource, FrameStatus, ObservationFault,
 };
+use cam_recorder_model::SegmentWindow;
 use std::fmt;
 
 /// Up to this many identifiers in a window are explained as lost frames. More
@@ -17,7 +18,8 @@ pub enum Loss {
     Reported {
         camera_id: String,
         position: u64,
-        frame: LostFrame,
+        frame_id: u64,
+        damage: Damage,
     },
     /// The identifiers skip a frame that nobody reported. It would have been at
     /// this position.
@@ -54,28 +56,27 @@ impl fmt::Display for Loss {
             Self::Reported {
                 camera_id,
                 position,
-                frame,
+                frame_id,
+                damage,
             } => {
-                let kind = match frame.kind {
-                    LossKind::Dropped => "dropped_frame",
-                    LossKind::Corrupt => "corrupt_frame",
-                    LossKind::Incomplete => "incomplete_frame",
-                    LossKind::FailedBuffer => "failed_buffer",
+                let kind = match damage.kind {
+                    DamageKind::Dropped => "dropped_frame",
+                    DamageKind::Corrupt => "corrupt_frame",
+                    DamageKind::Incomplete => "incomplete_frame",
+                    DamageKind::FailedBuffer => "failed_buffer",
                 };
                 write!(
                     f,
-                    "kind={kind}; source={source}; camera={camera_id}; expected_position={position}"
+                    "kind={kind}; source={source}; camera={camera_id}; \
+                     expected_position={position}; frame_id={frame_id}"
                 )?;
-                if let Some(id) = frame.frame_id {
-                    write!(f, "; frame_id={id}")?;
-                }
-                if let Some(code) = frame.error_code {
+                if let Some(code) = damage.error_code {
                     write!(f, "; error_code={code}")?;
                 }
-                if let Some(description) = &frame.error_description {
+                if let Some(description) = &damage.error_description {
                     write!(f, "; error_description={description}")?;
                 }
-                if frame.kind == LossKind::Dropped {
+                if damage.kind == DamageKind::Dropped {
                     f.write_str("; reported_by_transport=True")?;
                 }
                 Ok(())
@@ -136,22 +137,22 @@ pub struct CameraAccounting {
 }
 
 impl CameraAccounting {
-    pub(crate) fn of<H>(windows: Windows, frames: &[Frame<H>]) -> Self {
+    pub(crate) fn of<H>(window: SegmentWindow, frames: &[Frame<H>]) -> Self {
         let mut accounting = Self {
-            expected: windows.total() as u64,
+            expected: window.total_frames().into(),
             observed: frames.len() as u64,
             ..Self::default()
         };
         for (position, frame) in (0..).zip(frames) {
-            let Delivery::Lost(lost) = &frame.delivery else {
+            let Err(damage) = &frame.image else {
                 accounting.accepted += 1;
                 continue;
             };
             accounting.missing_positions.push(position);
-            match lost.kind {
-                LossKind::Dropped => accounting.dropped += 1,
-                LossKind::Corrupt => accounting.corrupt += 1,
-                LossKind::Incomplete | LossKind::FailedBuffer => accounting.incomplete += 1,
+            match damage.kind {
+                DamageKind::Dropped => accounting.dropped += 1,
+                DamageKind::Corrupt => accounting.corrupt += 1,
+                DamageKind::Incomplete | DamageKind::FailedBuffer => accounting.incomplete += 1,
             }
         }
         let never_observed = accounting.observed..accounting.expected;
@@ -169,11 +170,12 @@ pub(crate) fn frame_losses<H>(
 ) -> Vec<Loss> {
     let mut losses = Vec::new();
     for (position, frame) in (0..).zip(frames) {
-        if let Delivery::Lost(lost) = &frame.delivery {
+        if let Err(damage) = &frame.image {
             losses.push(Loss::Reported {
                 camera_id: camera_id.into(),
                 position,
-                frame: lost.clone(),
+                frame_id: frame.frame_id,
+                damage: damage.clone(),
             });
         }
     }
@@ -182,9 +184,7 @@ pub(crate) fn frame_losses<H>(
     let mut previous = boundary_frame_id.map(|id| (0, id));
     let mut explainable = MAX_INFERRED_LOSSES;
     for (place, frame) in (1_u64..).zip(frames) {
-        let Some(id) = frame.frame_id() else {
-            continue;
-        };
+        let id = frame.frame_id;
         if let Some((previous_place, previous_id)) = previous.replace((place, id)) {
             let steps = place - previous_place;
             let expected = previous_id.saturating_add(steps);
@@ -222,17 +222,17 @@ pub(crate) fn is_listed(fault: &Fault, losses: &[Loss]) -> bool {
                     && Some(*next_frame_id) == gap.frame_id)
         }),
         FaultEvidence::FailedObservation(failed) => losses.iter().any(|loss| {
-            matches!(loss, Loss::Reported { camera_id, frame, .. }
-                if *camera_id == failed.camera_id && describes(failed, frame))
+            matches!(loss, Loss::Reported { camera_id, frame_id, damage, .. }
+                if *camera_id == failed.camera_id
+                    && failed.frame_id == Some(*frame_id)
+                    && describes(failed, damage))
         }),
         _ => false,
     }
 }
 
-fn describes(fault: &ObservationFault, frame: &LostFrame) -> bool {
-    fault.frame_id.is_some()
-        && fault.frame_id == frame.frame_id
-        && fault.status == FrameStatus::from(frame.kind)
-        && fault.error_code == frame.error_code
-        && fault.error_description == frame.error_description
+fn describes(fault: &ObservationFault, damage: &Damage) -> bool {
+    fault.status == FrameStatus::from(damage.kind)
+        && fault.error_code == damage.error_code
+        && fault.error_description == damage.error_description
 }

@@ -1,26 +1,53 @@
 //! A selector with simulated cameras, a writer that never finishes by itself
 //! and images that know whether they were released.
+//!
+//! The simulated cameras answer pulses. Only the real pairing check judges their
+//! frames.
 
 use cam_recorder_events::{
-    Decision, ErrorType, EventId, Fault, FaultEvidence, HostNanos, RejectionReason, RequestSource,
+    Decision, DeviceNanos, ErrorType, EventId, Fault, FaultEvidence, HostNanos, RequestSource,
     SegmentRef,
 };
+use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
+use cam_recorder_timing::{
+    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, FrameRate, PairingMonitor,
+    PulseAudit, QuietBoundary,
+};
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
-    num::{NonZeroU32, NonZeroU64},
+    collections::{BTreeSet, VecDeque},
+    num::NonZeroU64,
     rc::Rc,
+    time::Duration,
 };
 
-/// The images that are not released yet, as (acquisition, camera, group).
+/// The images that are not released yet, as (acquisition, group, camera).
 #[derive(Clone, Default)]
-pub struct Ledger(Rc<RefCell<BTreeSet<Key>>>);
-type Key = (u64, usize, u64);
+pub struct Ledger(Rc<RefCell<Lent>>);
+type Key = (u64, u64, usize);
+
+#[derive(Default)]
+struct Lent {
+    images: BTreeSet<Key>,
+    /// Groups with at least one image. The images of a group share a slot.
+    groups: usize,
+    most_groups: usize,
+}
+
+impl Lent {
+    fn has_group(&self, (acquisition, group, _): Key) -> bool {
+        let group = (acquisition, group, 0)..(acquisition, group + 1, 0);
+        self.images.range(group).next().is_some()
+    }
+}
 
 impl Ledger {
     pub fn lend(&self, key: Key) -> Image {
-        assert!(self.0.borrow_mut().insert(key), "{key:?} was lent twice");
+        let mut lent = self.0.borrow_mut();
+        lent.groups += usize::from(!lent.has_group(key));
+        lent.most_groups = lent.most_groups.max(lent.groups);
+        assert!(lent.images.insert(key), "{key:?} was lent twice");
         Image {
             key,
             ledger: self.clone(),
@@ -28,12 +55,17 @@ impl Ledger {
     }
 
     pub fn live(&self, camera: usize) -> usize {
-        let images = self.0.borrow();
-        images.iter().filter(|(_, c, _)| *c == camera).count()
+        let lent = self.0.borrow();
+        lent.images.iter().filter(|(.., c)| *c == camera).count()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.borrow().is_empty()
+    pub fn groups(&self) -> usize {
+        self.0.borrow().groups
+    }
+
+    /// The most groups that were held at once, with the one that arrives.
+    pub fn most_groups(&self) -> usize {
+        self.0.borrow().most_groups
     }
 }
 
@@ -45,8 +77,9 @@ pub struct Image {
 
 impl Drop for Image {
     fn drop(&mut self) {
-        let released = self.ledger.0.borrow_mut().remove(&self.key);
-        assert!(released, "{:?} was released twice", self.key);
+        let mut lent = self.ledger.0.borrow_mut();
+        assert!(lent.images.remove(&self.key), "{:?} came twice", self.key);
+        lent.groups -= usize::from(!lent.has_group(self.key));
     }
 }
 
@@ -56,46 +89,34 @@ impl std::fmt::Debug for Image {
     }
 }
 
-pub fn windows(pre: u32, post: u32) -> Windows {
-    Windows {
-        pre_trigger_frames: pre,
-        post_trigger_frames: NonZeroU32::new(post).unwrap(),
-    }
+pub fn window(pre: u32, post: u32) -> SegmentWindow {
+    SegmentWindow::new(pre, post).unwrap()
 }
 
 pub fn camera_id(camera: usize) -> String {
     format!("cam-{}", ["red", "green", "blue", "grey"][camera])
 }
 
-pub fn accepted(frame_id: u64, received_ns: u64, image: Image) -> Frame<Image> {
-    Frame {
-        received_ns: HostNanos(received_ns),
-        delivery: Delivery::Accepted { frame_id, image },
+pub fn damage(kind: DamageKind) -> Damage {
+    Damage {
+        kind,
+        error_code: None,
+        error_description: None,
     }
 }
 
-pub fn lost(kind: LossKind, frame_id: Option<u64>, received_ns: u64) -> Frame<Image> {
-    Frame {
-        received_ns: HostNanos(received_ns),
-        delivery: Delivery::Lost(LostFrame {
-            kind,
-            frame_id,
-            error_code: None,
-            error_description: None,
-        }),
-    }
-}
-
-/// A fault without facts that matter here. Different reasons are different
-/// faults.
+/// A fault that the groups do not show. Different reasons are different faults.
 pub fn fault(reason: &str) -> Fault {
     Fault {
         reason: reason.into(),
         evidence: FaultEvidence::AcquisitionError {
-            error_type: ErrorType::Acquisition,
+            error_type: ErrorType::Hardware,
         },
     }
 }
+
+/// The identifier of the frame before the first one that can be recorded.
+const SETTLED_ID: u64 = 100;
 
 pub struct Rig {
     pub selector: Selector<Image>,
@@ -103,25 +124,64 @@ pub struct Rig {
     pub cameras: usize,
     pub acquisition: u64,
     /// Added to the frame numbers of a camera, for gaps.
+    pub lost_ids: Vec<u64>,
+    /// How many pulses each camera has not answered.
     pub skipped: Vec<u64>,
+    /// How late the next frames of a camera are, in hundredths of a period.
+    pub delays: Vec<VecDeque<i64>>,
     /// The index of the next group.
     pub next_group: u64,
+    rate: FrameRate,
     clock: u64,
 }
 
 impl Rig {
+    /// Settled at 50 Hz, with recovery after a fault.
     pub fn new(cameras: usize, pre: u32, post: u32, capacity: u64) -> Self {
+        Self::with(cameras, window(pre, post), capacity, true)
+    }
+
+    pub fn without_recovery(cameras: usize, pre: u32, post: u32, capacity: u64) -> Self {
+        Self::with(cameras, window(pre, post), capacity, false)
+    }
+
+    fn with(cameras: usize, window: SegmentWindow, capacity: u64, auto_recovery: bool) -> Self {
+        let mut rig = Self::unsettled(cameras, window, capacity, auto_recovery, 50.0);
+        rig.settle();
+        rig
+    }
+
+    pub fn unsettled(
+        cameras: usize,
+        window: SegmentWindow,
+        capacity: u64,
+        auto_recovery: bool,
+        hz: f64,
+    ) -> Self {
+        let rate = FrameRate::from_hz(hz).unwrap();
         let ids = (0..cameras).map(camera_id).collect();
         let capacity = NonZeroU64::new(capacity).unwrap();
+        let settings = settings(cameras, window, rate);
         Self {
-            selector: Selector::new(ids, windows(pre, post), capacity),
+            selector: Selector::new(ids, capacity, auto_recovery, &settings),
             ledger: Ledger::default(),
             cameras,
             acquisition: 1,
+            lost_ids: vec![0; cameras],
             skipped: vec![0; cameras],
+            delays: vec![VecDeque::new(); cameras],
             next_group: 0,
+            rate,
             clock: 1000,
         }
+    }
+
+    pub fn settling_groups(&self) -> u64 {
+        PairingMonitor::settling_groups(self.rate)
+    }
+
+    pub fn settle(&mut self) {
+        self.groups(self.settling_groups() as usize);
     }
 
     pub fn now(&mut self) -> HostNanos {
@@ -129,16 +189,23 @@ impl Rig {
         HostNanos(self.clock)
     }
 
-    /// The next group. Frame numbers start at 1. Cameras are received one
-    /// nanosecond after another.
+    /// The next group. Cameras are received one nanosecond after another.
     pub fn next(&mut self) -> Group<Image> {
         let index = self.next_group;
         self.next_group += 1;
         let received = self.now().0;
-        let frame = |camera| {
-            let image = self.ledger.lend((self.acquisition, camera, index));
-            let frame_id = index + 1 + self.skipped[camera];
-            accepted(frame_id, received + camera as u64, image)
+        let period = self.rate.period_ns();
+        let settling = self.settling_groups();
+        let frame = |camera: usize| {
+            let delay = self.delays[camera].pop_front().unwrap_or(0) * period / 100;
+            let pulse = index + self.skipped[camera];
+            let transfer = 7_000_000_000 + pulse as i64 * period + delay;
+            Some(Frame {
+                frame_id: SETTLED_ID + 1 + index + self.lost_ids[camera] - settling,
+                timestamp_ns: Some(DeviceNanos(transfer.try_into().unwrap())),
+                received_ns: HostNanos(received + camera as u64),
+                image: Ok(self.ledger.lend((self.acquisition, index, camera))),
+            })
         };
         Group {
             index,
@@ -151,12 +218,44 @@ impl Rig {
         self.selector.observe(group).unwrap()
     }
 
-    /// Observes groups whose pairing is known at once.
+    /// Observes groups that show no fault.
     pub fn groups(&mut self, count: usize) {
         for _ in 0..count {
-            self.observe();
-            self.selector.confirm_groups(self.next_group);
+            assert_eq!(self.observe().faults, []);
         }
+    }
+
+    /// The next group is not proven before the one after it.
+    pub fn delay_next(&mut self) {
+        self.delays[0].push_back(60);
+    }
+
+    /// The comparison of all pulses and frames, as the hardware would allow it.
+    /// Pulses that a camera did not answer follow from what was simulated.
+    pub fn audit(&self) -> AuditDecision {
+        let most = self.skipped.iter().max().unwrap();
+        self.audit_with(self.next_group + most)
+    }
+
+    pub fn audit_with(&self, pulses: u64) -> AuditDecision {
+        let boundary = |pulses: u64| {
+            let cameras = self.skipped.iter().map(|skipped| CameraDeliveries {
+                received: pulses.saturating_sub(*skipped),
+                queued: 0,
+            });
+            let reading = BoundaryReading {
+                pulse_count: pulses,
+                cameras: cameras.collect(),
+            };
+            QuietBoundary::settled(&reading, reading.clone()).unwrap()
+        };
+        let elapsed = Duration::from_secs_f64((pulses + 1) as f64 / self.rate.hz());
+        PulseAudit::begin(self.rate, boundary(0)).finish(Ok(boundary(pulses)), elapsed)
+    }
+
+    /// Stops the pulses. Returns whether the audit is a fault of its own.
+    pub fn end(&mut self) -> bool {
+        self.selector.end_acquisition(Ok(self.audit()))
     }
 
     pub fn key_press(&mut self) -> TriggerRequest {
@@ -210,6 +309,15 @@ impl Rig {
         }
     }
 
+    pub fn admit(&mut self) -> Ticket {
+        let request = self.key_press();
+        let now = self.now();
+        match self.selector.request(request, now) {
+            Admission::Admitted(ticket) => ticket,
+            Admission::Refused(decision) => panic!("refused: {}", answer(&decision)),
+        }
+    }
+
     pub fn low(&mut self) {
         let low = self.switch(None);
         self.selector.acknowledged_low(low).unwrap();
@@ -222,38 +330,54 @@ impl Rig {
         self.low();
     }
 
-    pub fn segment(&mut self) -> Segment<Image> {
-        self.selector.hand_over().unwrap().segment
+    /// The oldest segment with its final outcome. Its slot is free again.
+    pub fn publish(&mut self) -> (Segment<Image>, SegmentOutcome) {
+        let handoff = self.selector.hand_over().unwrap();
+        let written = &handoff.provisional_outcome;
+        let cleared = self.selector.clear_for_publication(handoff.slot, written);
+        let clearance = cleared.unwrap();
+        let outcome = clearance.outcome().clone();
+        self.selector.release(clearance.into_slot());
+        (handoff.segment, outcome)
     }
 
-    pub fn restart(&mut self, windows: Windows) -> Result<(), RestartRefused> {
-        self.selector.restart(windows)?;
+    pub fn restart(&mut self, window: SegmentWindow) -> Result<(), RestartRefused> {
+        let settings = settings(self.cameras, window, self.rate);
+        self.selector.restart(&settings)?;
         self.acquisition += 1;
         self.next_group = 0;
+        self.lost_ids.fill(0);
         self.skipped.fill(0);
+        self.delays.fill(VecDeque::new());
         Ok(())
+    }
+}
+
+fn settings(cameras: usize, window: SegmentWindow, frame_rate: FrameRate) -> AcquisitionSettings {
+    let timing = CameraTiming::new(4000.0, 4680.0).unwrap();
+    AcquisitionSettings {
+        window,
+        frame_rate,
+        cameras: vec![timing; cameras],
     }
 }
 
 pub fn answer(decision: &Decision) -> &str {
     match decision {
         Decision::Accepted { .. } => "accepted",
-        Decision::Rejected { reason, .. } => reason_word(reason),
+        Decision::Rejected { reason, .. } => reason.as_str(),
     }
 }
 
-pub fn reason_word(reason: &RejectionReason) -> &str {
-    reason.as_str()
-}
-
+/// By camera. The first frame that can be recorded has number 1.
 pub fn frame_ids(segment: &Segment<Image>) -> Vec<Vec<u64>> {
     let ids = |camera: &CameraFrames<Image>| {
-        let ids = camera.frames.iter().map(|frame| frame.frame_id().unwrap());
-        ids.collect()
+        let ids = camera.frames.iter().map(|frame| frame.frame_id);
+        ids.map(|id| id - SETTLED_ID).collect()
     };
     segment.cameras.iter().map(ids).collect()
 }
 
-pub fn loss_texts(segment: &Segment<Image>) -> Vec<String> {
-    segment.outcome.losses().map(ToString::to_string).collect()
+pub fn loss_texts(outcome: &SegmentOutcome) -> Vec<String> {
+    outcome.losses().map(ToString::to_string).collect()
 }

@@ -1,25 +1,22 @@
 use crate::{
-    Acknowledgement, Boundary, CameraAccounting, CameraFrames, Extent, Frame, Group, Loss,
-    OutputSwitch, Rejections, Segment, SegmentOutcome, TriggerEvidence, TriggerRequest, Windows,
-    accounting::{frame_losses, is_listed},
-    fault::ReportedFault,
+    Acknowledgement, Boundary, CameraAccounting, CameraFrames, Frame, Group, Loss, OutputSwitch,
+    Rejections, Segment, TriggerEvidence, TriggerRequest, accounting::frame_losses, claim::Claim,
 };
 use cam_recorder_events::{HostNanos, SegmentRef};
+use cam_recorder_model::SegmentWindow;
+use std::{collections::VecDeque, ops::Range};
 
 /// An accepted segment that still belongs to the selector.
-#[derive(Debug)]
 pub(crate) struct Capture<H> {
     pub recording_number: u64,
-    pub identity: SegmentRef,
-    pub windows: Windows,
-    pub trigger: Commit,
+    identity: SegmentRef,
+    window: SegmentWindow,
+    trigger: Commit,
     pub acknowledgement: Progress,
-    /// The group at position 0.
-    first_group: u64,
-    /// The group after the last one that was observed for this segment.
-    end_group: u64,
-    /// The group after the last one whose pairing has to be proven.
-    unproven_end: u64,
+    /// The groups that were observed for this segment.
+    groups: Range<u64>,
+    /// The end of the groups whose frames were not cut.
+    whole_end: u64,
     /// By camera, then by position.
     frames: Vec<Vec<Frame<H>>>,
     /// Why the window is not full.
@@ -27,7 +24,6 @@ pub(crate) struct Capture<H> {
 }
 
 /// The evidence of a trigger without its acknowledgement.
-#[derive(Debug)]
 pub(crate) struct Commit {
     pub request: TriggerRequest,
     pub decided_ns: HostNanos,
@@ -36,7 +32,6 @@ pub(crate) struct Commit {
 }
 
 /// How far the pulse on the acknowledgement output has come.
-#[derive(Debug)]
 pub(crate) enum Progress {
     Committed,
     High(OutputSwitch),
@@ -48,64 +43,72 @@ impl<H> Capture<H> {
     pub fn new(
         recording_number: u64,
         identity: SegmentRef,
-        windows: Windows,
+        window: SegmentWindow,
         trigger: Commit,
-        history: impl ExactSizeIterator<Item = Vec<Frame<H>>>,
+        history: VecDeque<Vec<Frame<H>>>,
     ) -> Self {
+        let end = trigger.boundary.group + 1;
         let cameras = trigger.boundary.frame_ids.len();
-        let end_group = trigger.boundary.group + 1;
+        let total = window.total_frames() as usize;
         let mut capture = Self {
             recording_number,
             identity,
-            windows,
+            window,
             trigger,
             acknowledgement: Progress::Committed,
-            first_group: end_group - history.len() as u64,
-            end_group,
-            unproven_end: end_group,
-            frames: (0..cameras)
-                .map(|_| Vec::with_capacity(windows.total()))
-                .collect(),
+            groups: end - history.len() as u64..end,
+            whole_end: end,
+            frames: (0..cameras).map(|_| Vec::with_capacity(total)).collect(),
             ended: None,
         };
-        history.for_each(|frames| capture.append(frames));
+        for frames in history {
+            capture.append(frames.into_iter().map(Some));
+        }
         capture
     }
 
-    fn append(&mut self, frames: Vec<Frame<H>>) {
+    fn append(&mut self, frames: impl IntoIterator<Item = Option<Frame<H>>>) {
         for (camera, frame) in self.frames.iter_mut().zip(frames) {
-            camera.push(frame);
+            camera.extend(frame);
         }
     }
 
+    /// A group without a camera has to be [`cut`](Self::cut) afterwards.
     pub fn push(&mut self, group: Group<H>) {
-        self.end_group = group.index + 1;
-        self.unproven_end = self.end_group;
+        self.groups.end = group.index + 1;
+        self.whole_end = self.groups.end;
         self.append(group.frames);
     }
 
     pub fn is_full(&self) -> bool {
-        let total = self.windows.total();
+        let total = self.window.total_frames() as usize;
         self.frames.iter().all(|frames| frames.len() == total)
     }
 
-    pub const fn unproven_end(&self) -> u64 {
-        self.unproven_end
+    /// The groups whose pairing has to be proven.
+    pub const fn whole_groups(&self) -> Range<u64> {
+        self.groups.start..self.whole_end
     }
 
-    /// Takes away the frames that a fault makes unusable. A window that is not
-    /// full afterwards has ended with this cause.
-    pub fn cut(&mut self, extent: &Extent, cause: &str) {
-        if let Some(first_bad) = extent.first_group() {
-            for (camera, frames) in self.frames.iter_mut().enumerate() {
-                let usable = (self.first_group..)
-                    .take(frames.len())
-                    .take_while(|&group| extent.is_usable(group, camera))
-                    .count();
-                frames.truncate(usable);
-            }
-            self.unproven_end = self.unproven_end.min(first_bad);
+    /// Takes away the frames of `first_group` and all later ones, except for
+    /// those that are known to belong to their group, up to the first other one
+    /// of the same camera.
+    pub fn cut(&mut self, first_group: u64, on_time: &[Vec<bool>], cause: &str) {
+        let is_usable = |group: u64, camera: usize| {
+            let Some(offset) = group.checked_sub(first_group) else {
+                return true;
+            };
+            let cameras = usize::try_from(offset).ok().and_then(|n| on_time.get(n));
+            cameras.is_some_and(|cameras| cameras[camera])
+        };
+        for (camera, frames) in self.frames.iter_mut().enumerate() {
+            let usable = (self.groups.start..)
+                .take(frames.len())
+                .take_while(|&group| is_usable(group, camera));
+            let usable = usable.count();
+            frames.truncate(usable);
         }
+        self.whole_end = self.whole_end.min(first_group.max(self.groups.start));
         self.end(cause);
     }
 
@@ -115,17 +118,15 @@ impl<H> Capture<H> {
         }
     }
 
-    /// Fixes the evidence. `objection` speaks against the pairing.
-    pub fn freeze(
+    /// Separates the images from what is needed to judge them.
+    pub fn split(
         self,
         acknowledgement: Acknowledgement,
         camera_ids: &[String],
-        faults: &[ReportedFault],
-        objection: Option<String>,
         rejections: Rejections,
-    ) -> Segment<H> {
+    ) -> (Segment<H>, Claim) {
         let boundary_ids = &self.trigger.boundary.frame_ids;
-        let boundary_is_outside = self.windows.pre_trigger_frames == 0;
+        let boundary_is_outside = self.window.pre_trigger_frames() == 0;
         let mut losses = Vec::new();
         for ((camera_id, frames), &id) in camera_ids.iter().zip(&self.frames).zip(boundary_ids) {
             let boundary = boundary_is_outside.then_some(id);
@@ -133,27 +134,17 @@ impl<H> Capture<H> {
         }
         let failure = acknowledgement.failure();
         losses.extend(failure.map(|failure| Loss::Acknowledgement { failure }));
-        let concerns = |fault: &&ReportedFault| {
-            let first = fault.first_group;
-            first.is_none_or(|first| first < self.end_group) && !is_listed(&fault.fault, &losses)
-        };
-        let faults: Vec<_> = faults.iter().filter(concerns).collect();
-        losses.extend(faults.iter().map(|f| Loss::Integrity(f.fault.clone())));
-        losses.extend(objection.map(Loss::Correspondence));
-        let outcome = match self.ended {
-            None => SegmentOutcome::of_full_window(losses),
-            Some(cause) => {
-                losses.push(Loss::CaptureEnded {
-                    cause: cause.clone(),
-                });
-                SegmentOutcome::Incomplete { cause, losses }
-            }
+        let claim = Claim {
+            whole_groups: self.whole_groups(),
+            end_group: self.groups.end,
+            losses,
+            ended: self.ended,
         };
         let cameras = camera_ids.iter().zip(self.frames);
-        Segment {
+        let segment = Segment {
             recording_number: self.recording_number,
             identity: self.identity,
-            windows: self.windows,
+            window: self.window,
             trigger: TriggerEvidence {
                 request: self.trigger.request,
                 decided_ns: self.trigger.decided_ns,
@@ -164,12 +155,12 @@ impl<H> Capture<H> {
             cameras: cameras
                 .map(|(camera_id, frames)| CameraFrames {
                     camera_id: camera_id.clone(),
-                    accounting: CameraAccounting::of(self.windows, &frames),
+                    accounting: CameraAccounting::of(self.window, &frames),
                     frames,
                 })
                 .collect(),
-            outcome,
             rejections,
-        }
+        };
+        (segment, claim)
     }
 }
