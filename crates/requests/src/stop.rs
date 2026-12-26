@@ -11,8 +11,8 @@ use std::{
 use crate::{
     Input, MonotonicNanos, StopCause, StopRequest,
     signals::{
-        Handlers, Installed, Pipe, SignalPipe, is_ignored, refuse_to_suspend,
-        restore_terminal_in_crash,
+        Handlers, Installed, Pipe, SignalPipe, accept_in_this_thread, is_ignored,
+        refuse_to_suspend, restore_terminal_in_crash,
     },
     terminal::is_closed,
 };
@@ -71,7 +71,12 @@ impl StopSignals {
         let pipe = handling.signals.pipe;
         let thread = thread::Builder::new()
             .name("stop-signals".into())
-            .spawn(move || forward(pipe, terminal.as_ref(), &inputs))?;
+            .spawn(move || {
+                // `SIGCONT` is for the keyboard.
+                signals.push(libc::SIGCONT);
+                accept_in_this_thread(&signals);
+                forward(pipe, terminal.as_ref(), &inputs);
+            })?;
         handling.thread = Some(thread);
         let shared = Arc::new(handling);
         Ok((Self { shared }, receiver))

@@ -84,9 +84,15 @@ impl Emulator {
             .stdin(program_side.try_clone().unwrap())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        let blocks_signals = program == "blocked signals";
         // SAFETY: The calls may run in a signal handler, as a new process requires.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                if blocks_signals {
+                    let mut all = std::mem::zeroed();
+                    libc::sigfillset(&mut all);
+                    libc::sigprocmask(libc::SIG_SETMASK, &all, std::ptr::null_mut());
+                }
                 // A script that runs the tests in the background turns these off.
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGQUIT, libc::SIG_DFL);

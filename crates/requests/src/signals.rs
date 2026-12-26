@@ -337,17 +337,37 @@ pub fn without_job_control<T>(work: impl FnOnce() -> T) -> T {
         }
     }
 
-    // SAFETY: A signal set is plain data, and `sigemptyset` makes it valid.
+    // SAFETY: A signal set is plain data, and the call fills it.
     let _mask = unsafe {
-        let mut blocked = mem::zeroed();
-        libc::sigemptyset(&mut blocked);
-        libc::sigaddset(&mut blocked, libc::SIGTTIN);
-        libc::sigaddset(&mut blocked, libc::SIGTTOU);
         let mut before = Mask(mem::zeroed());
+        let blocked = signal_set(&[libc::SIGTTIN, libc::SIGTTOU]);
         libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut before.0);
         before
     };
     work()
+}
+
+/// Makes sure that `signals` reach the process even if it was started with them blocked.
+///
+/// One thread that takes them is enough. All others keep the mask, and so do the programs
+/// that they start.
+pub fn accept_in_this_thread(signals: &[c_int]) {
+    // SAFETY: The set is valid. The handlers may run in any thread.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &signal_set(signals), ptr::null_mut());
+    }
+}
+
+fn signal_set(signals: &[c_int]) -> libc::sigset_t {
+    // SAFETY: A signal set is plain data, and `sigemptyset` makes it valid.
+    unsafe {
+        let mut set = mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for &signal in signals {
+            libc::sigaddset(&mut set, signal);
+        }
+        set
+    }
 }
 
 fn action(handler: libc::sighandler_t, flags: c_int) -> libc::sigaction {

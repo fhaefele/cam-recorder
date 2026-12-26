@@ -196,6 +196,24 @@ fn a_signal_to_stop_ends_the_session_in_order() {
 }
 
 #[test]
+fn signals_count_that_the_parent_process_had_blocked() {
+    for (signal, cause) in [
+        (Signal::INT, "CtrlC"),
+        (Signal::TERM, "Sigterm"),
+        (Signal::HUP, "Sighup"),
+    ] {
+        let mut terminal = open("blocked signals");
+        // As if another program had used the terminal.
+        terminal.features = 0;
+        terminal.signal(Signal::CONT);
+        terminal.wait_for_key_mode();
+        terminal.signal(signal);
+        terminal.wait_for(&format!("stop by {cause}"));
+        assert!(terminal.wait_for_end().success());
+    }
+}
+
+#[test]
 fn further_signals_do_not_cut_the_end_short() {
     let mut terminal = open("slow end");
     terminal.press(CTRL_C);
