@@ -12,9 +12,10 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, CompletedGroup, CounterReport, Frame, FromCameras, InputSample,
-    MessageReader, MessageTooLong, MonotonicNanos, OpenRequest, Opened, QuietBoundaries, ReadError,
-    ReleaseReport, StartCapture, StopCapture, Switched, ToCameras, encode, send_all,
+    CameraError, CaptureEnd, CompletedGroup, CounterReport, ExitReason, Frame, FromCameras,
+    InputSample, MessageReader, MessageTooLong, MonotonicNanos, OpenRequest, Opened,
+    QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, Switched, ToCameras,
+    encode, send_all,
 };
 use cam_recorder_images::{ImageLease, ImagePool};
 use cam_recorder_model::CameraName;
@@ -646,6 +647,8 @@ impl<'a> CameraProcess<'a> {
 
         let release = self.closed.take();
         let outputs = match &release {
+            // Counts more than a report, which can be from before a late call.
+            _ if exit == Exit::Reason(ExitReason::OutputsUnknown) => Outputs::Unknown,
             Some(None) => Outputs::Untouched,
             Some(Some(report)) if report.outputs_are_safe() => Outputs::Safe,
             None if !self.open_requested => Outputs::Untouched,

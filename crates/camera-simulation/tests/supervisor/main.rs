@@ -12,8 +12,8 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CounterReport, FromCameras, Hello, MonotonicNanos, ReleaseReport, StartCapture,
-    VERSION, encode,
+    CameraError, CounterReport, ExitReason, FromCameras, Hello, MonotonicNanos, ReleaseReport,
+    StartCapture, VERSION, encode,
 };
 use cam_recorder_camera_simulation::{Fault, Pace, PlannedFault, Script, Step};
 use cam_recorder_camera_supervisor::{
@@ -317,6 +317,87 @@ fn a_process_that_does_not_read_is_noticed_and_killed() {
         (end.exit, end.outputs),
         (Exit::Signal(9), Outputs::Untouched)
     );
+}
+
+#[test]
+fn a_pulse_ends_once_and_only_then_the_next_one_begins() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    // Without a pulse this asks for nothing.
+    process.lower_acknowledgement();
+    for _ in 0..3 {
+        process.pulse_acknowledgement(FOREVER).unwrap();
+        let event = next(&mut process).unwrap();
+        assert!(matches!(event, Event::AcknowledgementRaised(Ok(_))));
+        assert_eq!(
+            process.pulse_acknowledgement(FOREVER),
+            Err(RequestError::NotAnsweredYet(
+                Operation::LowerAcknowledgement
+            ))
+        );
+        process.lower_acknowledgement();
+        process.lower_acknowledgement();
+        let event = next(&mut process).unwrap();
+        assert!(matches!(event, Event::AcknowledgementLowered(Ok(_))));
+        process.lower_acknowledgement();
+    }
+    let end = process.finish();
+    assert!(
+        end.events
+            .iter()
+            .all(|event| matches!(event, Event::Counters(_)))
+    );
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+}
+
+#[test]
+fn outputs_that_the_process_cannot_switch_off_are_cleaned_up() {
+    let bench = Bench::new();
+    let fault = Fault::Fail("stuck".to_owned());
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::LowerAcknowledgement, fault)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    process.pulse_acknowledgement(QUIET).unwrap();
+    let failure = loop {
+        if let Err(failure) = next(&mut process) {
+            break failure;
+        }
+    };
+    assert_eq!(failure, Failure::Ended);
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Reason(ExitReason::OutputsUnknown));
+    assert_eq!(end.outputs, Outputs::Unknown);
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
+/// The report can be older than what the process noticed at its very end.
+#[test]
+fn the_exit_reason_counts_more_than_the_report() {
+    let bench = Bench::new();
+    let file = bench.path("messages");
+    let hello = Hello::of_this_process().into_bytes();
+    let safe = FromCameras::Closed(Some(ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Ok(()),
+    }));
+    fs::write(&file, [&hello[..], &encode(safe).unwrap()].concat()).unwrap();
+    for (reason, outputs) in [
+        (ExitReason::Finished, Outputs::Safe),
+        (ExitReason::OutputsUnknown, Outputs::Unknown),
+    ] {
+        let script = format!(r#"cat "$0" >&0; exit {}"#, reason.code());
+        let mut supervisor = bench.supervisor(shell(&script, &file), long_limits());
+        let end = supervisor.start().unwrap().finish();
+        assert_eq!((end.exit, end.outputs), (Exit::Reason(reason), outputs));
+        assert_eq!(supervisor.settle().is_some(), outputs == Outputs::Unknown);
+    }
 }
 
 /// The process waits as long as the recorder needs its slots.
