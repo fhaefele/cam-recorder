@@ -302,6 +302,22 @@ fn thousands_of_losses_fit_into_one_readable_line() {
 }
 
 #[test]
+fn reducing_losses_cannot_wrap_the_omitted_count() {
+    let log = SessionLog::start(tempfile::tempfile().unwrap()).unwrap();
+    let mut large = event("frame-loss");
+    let EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) = &mut large.body else {
+        unreachable!()
+    };
+    summary.valid = false;
+    summary.losses_omitted = u64::MAX;
+    summary.losses = vec!["x".repeat(1024 * 1024)];
+    assert!(matches!(log.append(&large), Err(LogFailure::EventTooLarge)));
+    let report = log.close(LONG);
+    assert_eq!((report.written, report.lost), (0, 1));
+    assert!(!report.synced);
+}
+
+#[test]
 fn an_event_that_fits_no_line_ends_the_log() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("runtime.jsonl");

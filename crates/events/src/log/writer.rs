@@ -235,7 +235,8 @@ fn with_fewer_losses(event: &Event) -> Option<String> {
             return None;
         }
         let kept = summary.losses.len() / 2;
-        summary.losses_omitted += (summary.losses.len() - kept) as u64;
+        let removed = (summary.losses.len() - kept) as u64;
+        summary.losses_omitted = summary.losses_omitted.checked_add(removed)?;
         summary.losses.truncate(kept);
         let json = event.to_json();
         if json.len() < MAX_LINE_BYTES {
