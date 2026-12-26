@@ -111,6 +111,8 @@ pub struct MissingFrames {
     pub camera: usize,
     pub at_least: u64,
     /// `None` for a camera that stopped delivering, which can miss any number.
+    /// If one frame is very late and the next one early, the number can be too low.
+    /// The verdict is then stricter than necessary.
     pub at_most: Option<u64>,
 }
 
@@ -291,7 +293,8 @@ impl PairingFault {
 ///   all later ones.
 ///
 /// Otherwise the confirmed groups lose their proof. That also happens if a camera
-/// skips a pulse while the rest of a large delay drains, or if a frame just after the skip is
+/// skips a pulse while the rest of a large delay drains, if the frame just before
+/// the skip is late by more than about 0.3 periods, or if the one just after it is
 /// early by more than about 0.15 periods. It costs good groups but proves no
 /// wrong one.
 ///
@@ -306,8 +309,9 @@ impl PairingFault {
 /// groups after it are paired correctly, but pulses and frames differ, which the
 /// [pulse audit](crate::PulseAudit) reports. A camera that is delayed for longer
 /// than `longest_delay` from the start on can hide a skip of another camera.
-/// The audit reports that as well, unless a later fault happens to account for
-/// the same number of missing frames of the same camera.
+/// The audit reports that as well, unless a later fault accounts for the missing
+/// frame of the same camera. A camera that stops delivering accounts for any
+/// number, so its silence can cover its own earlier skip.
 pub struct PairingMonitor {
     offsets: TransferOffsets,
     period_ns: i64,
