@@ -3,12 +3,9 @@ use std::{
     time::Instant,
 };
 
-use cam_recorder_camera_protocol::{FromCameras, MessageReader, ReleaseReport, Role};
+use cam_recorder_camera_protocol::{FromCameras, ReleaseReport, Role};
 
-use crate::{
-    CameraProgram, Exit, Limits, Output, StartError,
-    child::{Child, ReadUntil},
-};
+use crate::{CameraProgram, Exit, Limits, Output, StartError, child::Child};
 
 /// What the cleanup after a camera process has reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,27 +76,16 @@ fn clean_up(program: &CameraProgram, limits: &Limits) -> (CleanUpEnd, Option<Chi
             return (CleanUpEnd::failed(error.to_string()), None);
         }
     };
-    let message = child.greet(&socket, deadline).ok().and_then(|()| {
-        let source = ReadUntil {
-            socket: &socket,
-            deadline,
-        };
-        MessageReader::new().read(source).ok().flatten()
-    });
-    let rest = deadline.saturating_duration_since(Instant::now());
-    let mut exit = child.wait(rest);
-    let killed = exit == Exit::StillRunning;
-    if killed {
-        exit = child.kill(limits.kill);
-    }
-    let report = match message {
-        Some(FromCameras::CleanedUp(report)) => Ok(report),
-        _ if killed => Err("the cleanup of the cameras did not end in time".to_owned()),
-        _ => Err(format!("the cleanup of the cameras failed: {exit}")),
+    // Another version can mean something else with the same bytes.
+    let greeted = child.greet(&socket, deadline).is_ok();
+    let mut answer = child.report(&socket, deadline, limits.kill);
+    let report = match answer.message.take() {
+        Some(FromCameras::CleanedUp(report)) if greeted => Ok(report),
+        _ => Err(answer.failure("the cleanup of the cameras")),
     };
     let end = CleanUpEnd {
         report,
         output: child.output(),
     };
-    (end, (exit == Exit::StillRunning).then_some(child))
+    (end, (answer.exit == Exit::StillRunning).then_some(child))
 }

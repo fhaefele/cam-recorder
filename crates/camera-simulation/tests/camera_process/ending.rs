@@ -9,7 +9,7 @@ use std::{
 };
 
 use cam_recorder_camera_process::{
-    CLEAN_UP_LIMIT, ENDING_LIMIT, HELLO_LIMIT, OPENING_LIMIT, READING_LIMIT,
+    ENDING_LIMIT, HELLO_LIMIT, OPENING_LIMIT, READING_LIMIT, SHORT_RUN_LIMIT,
 };
 use cam_recorder_camera_protocol::{
     ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, VERSION, encode,
@@ -485,7 +485,7 @@ fn a_cleanup_says_whether_it_has_succeeded() {
             recorder.write(&Hello::of_this_process().into_bytes());
             assert_eq!(recorder.reason(), Some(reason));
             assert_eq!(bench.board().is_safe(), reason == ExitReason::Finished);
-            assert_eq!(begin.elapsed() >= CLEAN_UP_LIMIT, hangs);
+            assert_eq!(begin.elapsed() >= SHORT_RUN_LIMIT, hangs);
         },
     );
 }

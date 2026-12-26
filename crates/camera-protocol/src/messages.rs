@@ -4,7 +4,7 @@ use cam_recorder_config::{CameraSettings, Hardware, Readback, Settings};
 use cam_recorder_images::{FilledSlot, Grant, ImageShape, SlotLayout};
 use cam_recorder_model::{CameraName, PixelFormat};
 
-use crate::{MonotonicNanos, wire_enum, wire_struct};
+use crate::{Discovery, MonotonicNanos, wire_enum, wire_struct};
 
 /// What the recorder sends.
 ///
@@ -78,6 +78,8 @@ pub enum FromCameras {
 
     /// The only message of a cleanup process.
     CleanedUp(ReleaseReport),
+    /// The only message of a process that looks for cameras.
+    Found(Discovery),
 }
 
 /// The settings that the cameras and the trigger generator shall have.
@@ -397,7 +399,10 @@ pub struct CameraCounters {
     pub frames_lost: CounterReading,
     pub frames_corrupt: CounterReading,
     /// Trigger packets that the camera did not confirm. It may have skipped the pulse
-    /// then, and its frame numbers do not show that.
+    /// then, and its frame numbers do not show that. This points to the connection.
+    ///
+    /// A camera that is not ready confirms the packet and skips the pulse as well. So
+    /// images that are missing without a rise here point to the settings.
     pub trigger_acks_missing: CounterReading,
     pub period_limit_exceeded: CounterReading,
     pub pulses_in: CounterReading,
@@ -593,6 +598,7 @@ wire_enum!(FromCameras {
     14 => Fault(fault),
     15 => CleanedUp(report),
     16 => Pulses(reading),
+    17 => Found(discovery),
 });
 wire_struct!(OpenRequest {
     hardware,

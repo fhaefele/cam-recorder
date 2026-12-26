@@ -11,7 +11,7 @@ use std::{
 
 use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
 use cam_recorder_camera_protocol::{
-    BoardFacts, CameraCounters, CameraError, CameraFacts, CounterReading, FailedImage, ImageStatus,
+    CameraCounters, CameraError, CameraFacts, CounterReading, Discovery, FailedImage, ImageStatus,
     MonotonicNanos, OpenRequest, Opened, ReleaseReport, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
@@ -23,7 +23,7 @@ use crate::{
     board::{
         ACKNOWLEDGEMENT_HIGH, ACKNOWLEDGEMENT_LOW, CLOSED, Connection, PULSES_OFF, PULSES_ON, begun,
     },
-    picture,
+    inventory, picture,
 };
 
 /// With [`Pace::WhenTaken`], images of a camera that may wait before the next pulse.
@@ -94,6 +94,26 @@ impl CameraDriver for SimulatedDriver {
                 error,
                 released: Some(Box::new(hardware.make_safe())),
             }),
+        }
+    }
+
+    fn discover(self) -> Discovery {
+        let hardware = match Hardware::connect(self.script) {
+            Ok(hardware) => hardware,
+            Err(error) => {
+                return Discovery {
+                    found: Err(error),
+                    released: None,
+                };
+            }
+        };
+        let found = hardware.call(Step::Discover, || {
+            let planned = hardware.script.inventory.clone();
+            Ok(planned.unwrap_or_else(inventory))
+        });
+        Discovery {
+            found,
+            released: Some(hardware.make_safe()),
         }
     }
 
@@ -343,12 +363,7 @@ fn set_up(
     }
     let generator = cameras.keys().next().copied();
     let opened = Opened {
-        board: BoardFacts {
-            serial: "simulated".to_owned(),
-            model: "simulated".to_owned(),
-            applet: "simulated".to_owned(),
-            sdk_version: "0".to_owned(),
-        },
+        board: inventory().board,
         applied: Readback {
             frame_rate_hz: request.hardware.frame_rate_hz,
             pulse_width_us: request.hardware.pulse_width_us,

@@ -1,6 +1,6 @@
 use std::{fmt::Write, time::Duration};
 
-use cam_recorder_camera_protocol::{Input, Malformed, Wire, wire_enum, wire_struct};
+use cam_recorder_camera_protocol::{Input, Inventory, Malformed, Wire, wire_enum, wire_struct};
 use cam_recorder_model::CameraName;
 
 /// What the simulated cameras do.
@@ -23,6 +23,8 @@ pub struct Script {
     /// Lets the front input change its level each time this has passed, as a loose
     /// contact would. `front_input` means nothing then.
     pub front_input_flutter: Option<Duration>,
+    /// What a search for cameras finds. `None` is [`inventory`](crate::inventory).
+    pub inventory: Option<Inventory>,
     /// A file that stands for the board, see [`Board`](crate::Board).
     pub board: Option<String>,
 }
@@ -120,6 +122,7 @@ pub enum Step {
     ReadCounters,
     Close,
     CleanUp,
+    Discover,
 }
 
 /// A fault and when it happens.
@@ -193,6 +196,7 @@ wire_struct!(Script {
     faults,
     front_input,
     front_input_flutter,
+    inventory,
     board,
 });
 wire_enum!(Pace { 1 => WhenTaken, 2 => RealTime });
@@ -238,6 +242,7 @@ wire_enum!(Step {
     14 => ReleaseImage { camera, pulse },
     15 => ReadLostImages { camera },
     16 => ReadPulseCount,
+    17 => Discover,
 });
 wire_struct!(PlannedFault {
     step,

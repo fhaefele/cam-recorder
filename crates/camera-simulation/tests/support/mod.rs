@@ -114,6 +114,13 @@ impl Bench {
         read(&self.board_file())
     }
 
+    /// Lets the board be as a killed process left it.
+    pub fn leave_outputs_on(&self) {
+        let board = self.script().board.unwrap();
+        std::fs::write(board, "pulses on\nacknowledgement high\n").unwrap();
+        assert!(!self.board().is_safe());
+    }
+
     pub fn wait_for_board(&self, what: &str, condition: impl Fn(&Board) -> bool) -> Board {
         eventually(what, || Some(self.board()).filter(&condition))
     }

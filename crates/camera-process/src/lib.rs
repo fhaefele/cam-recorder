@@ -54,7 +54,9 @@ use std::{
     time::Duration,
 };
 
-use cam_recorder_camera_protocol::{ExitReason, FromCameras, Hello, Role, encode, send_all};
+use cam_recorder_camera_protocol::{
+    ExitReason, FromCameras, Hello, ReleaseReport, Role, encode, send_all,
+};
 use rustix::process::{Pid, PidfdFlags, getppid, pidfd_open};
 
 use crate::{
@@ -72,9 +74,9 @@ pub use signals::tool;
 
 /// How long the first bytes of the recorder may take.
 pub const HELLO_LIMIT: Duration = Duration::from_secs(5);
-/// How long a cleanup process lives at most. Opening a board and looking for
-/// cameras twice takes less.
-pub const CLEAN_UP_LIMIT: Duration = Duration::from_secs(10);
+/// How long a process lives at most that only cleans up or looks for cameras.
+/// Opening a board and looking for cameras twice takes less.
+pub const SHORT_RUN_LIMIT: Duration = Duration::from_secs(10);
 
 /// Serves the recorder as the last argument of this program says.
 ///
@@ -88,8 +90,18 @@ pub fn run(driver: impl CameraDriver) -> ! {
     let failure = match (role, alarm::take_socket(), signals) {
         (_, _, Err(error)) => error,
         (Some(Role::Serve), Ok(socket), Ok(signals)) => serve(driver, socket, signals),
-        // It takes only a short time, and nobody else would do its work.
-        (Some(Role::CleanUp), Ok(socket), Ok(_)) => clean_up(driver, &socket),
+        // Both take only a short time. Nobody else would do the work of a cleanup, and
+        // the board must not stay open after a discovery.
+        (Some(Role::CleanUp), Ok(socket), Ok(_)) => report(&socket, || {
+            let report = driver.clean_up();
+            (report.outputs_are_safe(), FromCameras::CleanedUp(report))
+        }),
+        (Some(Role::Discover), Ok(socket), Ok(_)) => report(&socket, || {
+            let discovery = driver.discover();
+            let released = discovery.released.as_ref();
+            let safe = released.is_none_or(ReleaseReport::outputs_are_safe);
+            (safe, FromCameras::Found(discovery))
+        }),
         // A recorder of another release may ask for something new. It learns the reason
         // from the versions.
         (None, Ok(socket), Ok(_)) => match greet(&socket) {
@@ -182,24 +194,26 @@ fn serve(driver: impl CameraDriver, socket: UnixStream, signals: OwnedFd) -> io:
     }
 }
 
-fn clean_up(driver: impl CameraDriver, socket: &UnixStream) -> io::Error {
+/// Does the only work of this process, sends its message and ends. `work` says
+/// whether all outputs are off as well.
+fn report(socket: &UnixStream, work: impl FnOnce() -> (bool, FromCameras)) -> io::Error {
     if let Err(error) = greet(socket) {
         return error;
     }
     let limit = spawn("limit", || {
-        thread::sleep(CLEAN_UP_LIMIT);
+        thread::sleep(SHORT_RUN_LIMIT);
         exit(ExitReason::OutputsUnknown)
     });
     if let Err(error) = limit {
         return error;
     }
-    let report = driver.clean_up();
-    let reason = if report.outputs_are_safe() {
+    let (outputs_are_safe, message) = work();
+    let reason = if outputs_are_safe {
         ExitReason::Finished
     } else {
         ExitReason::OutputsUnknown
     };
-    if let Ok(bytes) = encode(FromCameras::CleanedUp(report)) {
+    if let Ok(bytes) = encode(message) {
         // The board is safe, even if the recorder is gone in the meantime.
         let _ = send_all(socket, &bytes);
     }

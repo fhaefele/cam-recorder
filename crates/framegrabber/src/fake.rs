@@ -11,7 +11,7 @@ use std::{
 use basler_framegrabber::{
     Camera, Count, Counter, Error, Fault, Frame, Library, OpenFailure, Operation, OutputState,
     Parameter, Result, Value,
-    parameter::{self as p, FrontOutput, Reading, TriggerState},
+    parameter::{self as p, FrontOutput, Limits, Number, Reading, TriggerState},
 };
 use cam_recorder_camera_protocol::{BoardConnection, BoardFacts, CameraError, PciLink};
 
@@ -50,6 +50,7 @@ pub struct State {
     /// The number of a call, and what goes wrong with it.
     pub trouble: Option<(usize, Trouble)>,
     values: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
+    ranges: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
     pub images: BTreeMap<u32, VecDeque<Frame>>,
     /// For the next image, once.
     pub image_error: Option<Error>,
@@ -132,6 +133,7 @@ impl Fake {
             calls: Vec::new(),
             trouble: None,
             values: BTreeMap::new(),
+            ranges: BTreeMap::new(),
             images: BTreeMap::new(),
             image_error: None,
             acquiring: BTreeMap::new(),
@@ -158,6 +160,21 @@ impl Fake {
         self.state()
             .values
             .insert((channel, parameter.name()), value);
+    }
+
+    pub fn put_range<T: Number + Send + 'static>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T>,
+        (min, max, increment): (T, T, Option<T>),
+    ) {
+        let limits = Limits {
+            min,
+            max,
+            increment,
+        };
+        let ranges = &mut self.state().ranges;
+        ranges.insert((channel, parameter.name()), Box::new(limits));
     }
 
     pub fn get<T: Readable, A>(
@@ -340,6 +357,26 @@ impl FrameGrabber for Fake {
                 requested,
                 actual: Value::Text("Other".to_owned()),
                 tolerance: parameter.tolerance(),
+            }),
+        }
+    }
+
+    fn limits<T: Number + 'static>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T>,
+    ) -> Result<Limits<T>> {
+        let name = parameter.name();
+        let trouble = self.call(format!("limits {channel} {name}"));
+        let state = self.state();
+        let limits = state.ranges.get(&(channel, name));
+        let limits = limits.and_then(|limits| limits.downcast_ref::<Limits<T>>());
+        match (trouble, limits) {
+            (None, Some(&limits)) => Ok(limits),
+            _ => Err(Error::Unreadable {
+                channel,
+                parameter: name,
+                fault: fault("not readable"),
             }),
         }
     }

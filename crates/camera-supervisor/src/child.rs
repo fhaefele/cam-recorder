@@ -14,7 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_protocol::{ExitReason, Hello, Role, WrongHello, send_all};
+use cam_recorder_camera_protocol::{
+    ExitReason, FromCameras, Hello, MessageReader, Role, WrongHello, send_all,
+};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
@@ -188,6 +190,23 @@ impl Child {
         Hello::from_bytes(&bytes).map_err(GreetError::Wrong)?;
         Ok(())
     }
+
+    /// The only message of a process that does one thing and ends. A process that
+    /// has not ended at the deadline is killed.
+    pub fn report(&mut self, socket: &UnixStream, deadline: Instant, kill: Duration) -> Report {
+        let message = MessageReader::new().read(ReadUntil { socket, deadline });
+        let rest = deadline.saturating_duration_since(Instant::now());
+        let mut exit = self.wait(rest);
+        let timed_out = exit == Exit::StillRunning;
+        if timed_out {
+            exit = self.kill(kill);
+        }
+        Report {
+            message: message.ok().flatten(),
+            timed_out,
+            exit,
+        }
+    }
 }
 
 impl Drop for Child {
@@ -211,6 +230,25 @@ fn separate() -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+/// See [`Child::report`].
+#[derive(Debug)]
+pub struct Report {
+    pub message: Option<FromCameras>,
+    pub timed_out: bool,
+    pub exit: Exit,
+}
+
+impl Report {
+    /// Why there is no message, for the operator.
+    pub fn failure(&self, work: &str) -> String {
+        if self.timed_out {
+            format!("{work} did not end in time")
+        } else {
+            format!("{work} failed: {}", self.exit)
+        }
     }
 }
 
