@@ -94,7 +94,9 @@ impl Expectations {
     }
 
     /// Leaves an operation at most this much time.
-    pub fn shorten(&mut self, operation: Operation, limit: Duration) {
+    pub fn shorten(&mut self, operation: Operation, limit: Duration, now: Instant) {
+        // The time until now was not a part of this limit.
+        self.look(Duration::ZERO, now);
         for expected in &mut self.waiting {
             if expected.operation == operation {
                 expected.left = expected.left.min(limit);
@@ -127,10 +129,15 @@ impl Expectations {
             .map(|expected| (expected.operation, expected.left))
     }
 
-    /// The first operation of each worker.
+    /// The first operation of each worker. The one for the slots also reads all
+    /// requests, so nothing begins that was asked for while it takes a pool.
     fn running(&self) -> Vec<usize> {
-        let worker = |index: usize| worker(self.waiting[index].operation);
-        let is_first = |&index: &usize| (0..index).all(|before| worker(before) != worker(index));
+        let operation = |index: usize| self.waiting[index].operation;
+        let holds_up = |before: usize, index: usize| {
+            operation(before) == Operation::TakePool
+                || worker(operation(before)) == worker(operation(index))
+        };
+        let is_first = |&index: &usize| !(0..index).any(|before| holds_up(before, index));
         (0..self.waiting.len()).filter(is_first).collect()
     }
 }
@@ -157,6 +164,11 @@ mod tests {
         fn expect(&mut self, operation: Operation, milliseconds: u64) {
             let limit = Duration::from_millis(milliseconds);
             self.expected.expect(operation, limit, self.now);
+        }
+
+        fn shorten(&mut self, operation: Operation, milliseconds: u64) {
+            let limit = Duration::from_millis(milliseconds);
+            self.expected.shorten(operation, limit, self.now);
         }
 
         /// Without a message.
@@ -190,6 +202,24 @@ mod tests {
         clock.pass(5000);
         assert_eq!(clock.next(), Some((Operation::Close, 0)));
         assert!(!clock.expected.end(Operation::Open));
+    }
+
+    #[test]
+    fn nothing_begins_while_the_process_takes_a_pool() {
+        let mut clock = Clock::new();
+        clock.expect(Operation::Open, 8000);
+        clock.expect(Operation::TakePool, 9000);
+        clock.expect(Operation::RaiseAcknowledgement, 1000);
+        clock.expect(Operation::Close, 5000);
+        clock.pass(6000);
+        // The opening began before.
+        assert_eq!(clock.next(), Some((Operation::Open, 2000)));
+        clock.expected.end(Operation::Open);
+        clock.pass(1000);
+        assert_eq!(clock.next(), Some((Operation::TakePool, 2000)));
+        clock.expected.end(Operation::TakePool);
+        clock.pass(500);
+        assert_eq!(clock.next(), Some((Operation::RaiseAcknowledgement, 500)));
     }
 
     #[test]
@@ -242,14 +272,13 @@ mod tests {
         clock.expect(Operation::Stop, 6000);
         clock.pass(1000);
         clock.expect(Operation::DeliverGroup, 2000);
-        clock
-            .expected
-            .shorten(Operation::Stop, Duration::from_millis(9000));
+        clock.shorten(Operation::Stop, 9000);
         clock.expected.end(Operation::DeliverGroup);
         assert_eq!(clock.next(), Some((Operation::Stop, 5000)));
-        clock
-            .expected
-            .shorten(Operation::Stop, Duration::from_millis(100));
+        // Nobody has looked for a while.
+        clock.now += Duration::from_millis(350);
+        clock.shorten(Operation::Stop, 700);
+        clock.pass(600);
         assert_eq!(clock.next(), Some((Operation::Stop, 100)));
     }
 }

@@ -50,7 +50,7 @@ impl<G: FrameGrabber> RealCameras<G> {
     }
 
     fn count(&self, channel: u32, counter: Counter) -> CounterReading {
-        reading(
+        self.reading(
             self.grabber.counter(channel, counter),
             |count| match count {
                 Count::Valid(count) => CounterReading::Value(count.into()),
@@ -58,11 +58,16 @@ impl<G: FrameGrabber> RealCameras<G> {
             },
         )
     }
-}
 
-/// A counter that cannot be read is not an error of the capture.
-fn reading<T>(result: Result<T, Error>, known: impl FnOnce(T) -> CounterReading) -> CounterReading {
-    result.map_or(CounterReading::Unavailable, known)
+    /// A counter that cannot be read is not an error of the capture.
+    fn reading<T>(
+        &self,
+        result: Result<T, Error>,
+        known: impl FnOnce(T) -> CounterReading,
+    ) -> CounterReading {
+        let unavailable = |error| CounterReading::unavailable(self.channels.error(error), None);
+        result.map_or_else(unavailable, known)
+    }
 }
 
 impl<G: FrameGrabber> Cameras for RealCameras<G> {
@@ -119,20 +124,21 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
     }
 
     fn counters(&self, camera: CameraName) -> CameraCounters {
-        let Ok(channel) = self.channel(camera) else {
-            return CameraCounters::default();
+        let channel = match self.channel(camera) {
+            Ok(channel) => channel,
+            Err(error) => return CameraCounters::unavailable(error),
         };
         let flag = |parameter| {
             let flag = self.grabber.read(channel, parameter);
-            reading(flag, |flag: bool| CounterReading::Value(flag.into()))
+            self.reading(flag, |flag: bool| CounterReading::Value(flag.into()))
         };
         // The generator of any other channel is idle. What the board counts there says
         // nothing about its camera.
-        let of_generator = |reading: &dyn Fn() -> CounterReading| {
+        let of_generator = |reading: CounterReading| {
             if channel == self.generator {
-                reading()
+                reading
             } else {
-                CounterReading::Unavailable
+                reading.of_idle_generator()
             }
         };
         CameraCounters {
@@ -142,12 +148,11 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
             trigger_acks_missing: self.count(channel, Counter::TriggerAcksMissing),
             period_limit_exceeded: flag(TRIGGER_EXCEEDED_PERIOD_LIMITS),
             pulses_in: self.count(channel, Counter::PulsesIn),
-            pulses_out: of_generator(&|| self.count(channel, Counter::PulsesOut)),
-            missed_triggers: of_generator(&|| {
-                let missed = self.grabber.missed_events(channel);
-                reading(missed, CounterReading::Value)
-            }),
-            missing_response: of_generator(&|| flag(MISSING_CAMERA_FRAME_RESPONSE)),
+            pulses_out: of_generator(self.count(channel, Counter::PulsesOut)),
+            missed_triggers: of_generator(
+                self.reading(self.grabber.missed_events(channel), CounterReading::Value),
+            ),
+            missing_response: of_generator(flag(MISSING_CAMERA_FRAME_RESPONSE)),
         }
     }
 

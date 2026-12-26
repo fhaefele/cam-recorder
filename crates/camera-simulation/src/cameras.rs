@@ -12,7 +12,7 @@ use std::{
 use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
 use cam_recorder_camera_protocol::{
     CameraCounters, CameraError, CameraFacts, CounterReading, FailedImage, ImageStatus,
-    MonotonicNanos, OpenRequest, Opened, ReleaseReport,
+    MonotonicNanos, OpenRequest, Opened, ReleaseReport, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::ImageShape;
@@ -26,8 +26,8 @@ use crate::{
     picture,
 };
 
-/// Driver buffers of each camera.
-pub const BUFFERS: u32 = 10;
+/// With [`Pace::WhenTaken`], images of a camera that may wait before the next pulse.
+const AHEAD: usize = 5;
 /// The code of the driver for an image that the transfer damaged.
 pub const TRANSFER_ERROR: i32 = -7001;
 /// Largest accepted difference between a requested setting and its readback.
@@ -290,6 +290,7 @@ struct Stream {
     trigger_acks_missing: u64,
     waiting: VecDeque<Arrived>,
     held: usize,
+    /// Those that no held image occupies, so an image waits in some of them.
     free_buffers: Vec<Vec<u8>>,
 }
 
@@ -328,7 +329,7 @@ fn set_up(
             model: "simulated".to_owned(),
             connector,
             sensor_readout_us,
-            driver_buffers: BUFFERS,
+            driver_buffers: driver_buffers(shape, request.hardware.frame_rate_hz),
             highest_acquisition_rate_hz: 1e6 / sensor_readout_us,
             highest_transfer_rate_hz: 1.25e6 / sensor_readout_us,
         };
@@ -357,8 +358,9 @@ impl SimulatedCameras {
     fn new(hardware: Hardware, opened: &Opened, cameras: BTreeMap<CameraName, Camera>) -> Self {
         // Drawing a whole image takes too long during a capture.
         let streams = cameras.iter().map(|(&name, camera)| {
+            let buffers = opened.cameras[&name].driver_buffers as usize;
             let stream = Stream {
-                free_buffers: vec![picture::new_buffer(name, camera.shape); BUFFERS as usize],
+                free_buffers: vec![picture::new_buffer(name, camera.shape); buffers],
                 ..Stream::default()
             };
             (name, stream)
@@ -459,7 +461,7 @@ impl SimulatedCameras {
             if skipped {
                 continue;
             }
-            if lost || stream.waiting.len() + stream.held >= BUFFERS as usize {
+            if lost || stream.waiting.len() >= stream.free_buffers.len() {
                 stream.lose_image();
                 continue;
             }
@@ -476,7 +478,7 @@ impl SimulatedCameras {
     /// stopped delivering would then make the others lose images. Returns whether
     /// it did.
     fn request_pulse(&self, state: &mut State) -> bool {
-        let room = |stream: &Stream| stream.waiting.len() + stream.held < BUFFERS as usize / 2;
+        let room = |stream: &Stream| stream.waiting.len() + stream.held < AHEAD;
         let possible = self.hardware.script.pace == Pace::WhenTaken
             && (state.generator.running || self.has(&Incident::ForeignPulses))
             && state.streams.values().all(room);
@@ -702,23 +704,26 @@ impl Cameras for SimulatedCameras {
             let state = self.state();
             let count = CounterReading::Value;
             let stream = state.streams.get(&camera);
-            let mut counters = CameraCounters {
+            let of_generator = |reading: CounterReading| {
+                if camera == self.generator {
+                    reading
+                } else {
+                    count(0).of_idle_generator()
+                }
+            };
+            Ok(CameraCounters {
                 packet_buffer_overflows: count(0),
                 frames_lost: count(stream.map_or(0, |stream| stream.lost_on_board)),
                 frames_corrupt: count(0),
                 trigger_acks_missing: count(stream.map_or(0, |stream| stream.trigger_acks_missing)),
                 period_limit_exceeded: count(0),
                 pulses_in: count(0),
-                ..CameraCounters::default()
-            };
-            if camera == self.generator {
-                counters.pulses_out = pulses;
-                counters.missed_triggers = count(0);
-                counters.missing_response = count(0);
-            }
-            Ok(counters)
+                pulses_out: of_generator(pulses),
+                missed_triggers: of_generator(count(0)),
+                missing_response: of_generator(count(0)),
+            })
         });
-        counters.unwrap_or_default()
+        counters.unwrap_or_else(CameraCounters::unavailable)
     }
 
     fn front_input(&self) -> Result<bool, CameraError> {

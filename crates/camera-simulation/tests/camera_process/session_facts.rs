@@ -7,7 +7,7 @@ use cam_recorder_camera_protocol::{
     CaptureFault, FailedImage, FromCameras, ImageStatus, OpenRequest, Opened, RequestedCamera,
     ToCameras,
 };
-use cam_recorder_camera_simulation::{BUFFERS, Incident, Script, TRANSFER_ERROR};
+use cam_recorder_camera_simulation::{Incident, Script, TRANSFER_ERROR};
 use cam_recorder_config::{DeclaredSession, Settings};
 use cam_recorder_events::{FrameIdSource, FrameSource, FrameStatus, ObservationFault};
 use cam_recorder_model::CameraName::Camera2;
@@ -104,8 +104,8 @@ fn the_messages_have_what_the_budget_and_an_event_of_a_fault_need() {
     let opened = recorder.open(&request);
     let budget = Budget::new(settings, &buffer_counts(settings, &opened)).unwrap();
     assert_eq!(budget.unknown_buffer_counts, [""; 0]);
-    let images = u128::from(2 * BUFFERS);
-    assert_eq!(budget.acquisition_buffer_bytes, images * 40 * 20);
+    // 150 ms of both cameras.
+    assert_eq!(budget.acquisition_buffer_bytes, 2 * 30 * 40 * 20);
 
     let pool = pool(request.slot_layout(&opened.applied).unwrap(), 6);
     recorder.hand_over(&pool);

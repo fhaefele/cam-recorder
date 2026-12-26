@@ -32,6 +32,7 @@
 //! frame grabber for a time limit of its own, because its expiry can stop the
 //! whole computer.
 
+mod buffers;
 mod capacity;
 mod framing;
 mod hello;
@@ -40,6 +41,7 @@ mod program;
 mod time;
 mod wire;
 
+pub use buffers::driver_buffers;
 pub use capacity::{
     BoardConnection, CameraLimits, PciLink, RATE_MARGIN, TooMuchData, check_camera_link,
 };

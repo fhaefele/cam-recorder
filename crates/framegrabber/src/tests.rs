@@ -268,12 +268,11 @@ fn hardware_that_cannot_do_the_recording_is_refused() {
     );
     check(
         &|fake| fake.put(1, p::RESULTING_ACQUISITION_FRAME_RATE, 209.99),
-        "camera2 cannot deliver 210 Hz with the applied settings: its sensor reaches 209.99 Hz",
+        "camera2 cannot deliver 210 Hz: it reports at most 209.99 Hz",
     );
     check(
         &|fake| fake.put(0, p::RESULTING_TRANSFER_FRAME_RATE, 105.0),
-        "camera1 cannot deliver 210 Hz with the applied settings: its connection to the frame \
-         grabber carries 105.00 Hz",
+        "camera1 cannot deliver 210 Hz: it reports at most 105.00 Hz",
     );
     check(
         &|fake| fake.put(1, p::RESULTING_TRANSFER_FRAME_RATE, f64::NAN),
@@ -524,15 +523,25 @@ fn counters_come_from_the_channel_that_counts() {
     }
     fake.put(1, p::TRIGGER_EXCEEDED_PERIOD_LIMITS, true);
     let value = CounterReading::Value;
+    let idle = |raw| CounterReading::Value(raw).of_idle_generator();
+    let unreadable = |camera| {
+        let text = format!(
+            "could not read {camera} parameter CxpCameraFrameCorruptCount: could not read a \
+             parameter (fglib5 -7: not readable)"
+        );
+        CounterReading::unavailable(text, None)
+    };
     let of_listener = CameraCounters {
         packet_buffer_overflows: value(10),
         frames_lost: CounterReading::Overflowed,
         // It cannot be read, which is no error.
-        frames_corrupt: CounterReading::Unavailable,
+        frames_corrupt: unreadable(Camera1),
         trigger_acks_missing: value(13),
         period_limit_exceeded: value(0),
         pulses_in: value(14),
-        ..CameraCounters::default()
+        pulses_out: idle(15),
+        missed_triggers: idle(70),
+        missing_response: idle(0),
     };
     assert_eq!(cameras.counters(Camera1), of_listener);
     let of_generator = CameraCounters {
@@ -543,6 +552,7 @@ fn counters_come_from_the_channel_that_counts() {
         pulses_out: value(25),
         missed_triggers: value(71),
         missing_response: value(1),
+        frames_corrupt: unreadable(Camera2),
         ..of_listener
     };
     assert_eq!(cameras.counters(Camera2), of_generator);
