@@ -333,6 +333,22 @@ fn the_final_name_decides_before_the_error_of_the_link() {
     }
 }
 
+/// The second handle only helps to find a file that is moved later.
+#[test]
+fn a_recording_that_cannot_be_opened_again_is_published() {
+    if geteuid().is_root() {
+        return;
+    }
+    let scene = Scene::new();
+    let segment = segment(&scene, &open_gate());
+    let write_only = Permissions::from_mode(0o200);
+    fs::set_permissions(segment.incomplete_path(), write_only).unwrap();
+    let path = segment.publish().unwrap();
+    assert_eq!(path, scene.run().join("s.h5"));
+    fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read(path).unwrap(), FINISHED);
+}
+
 #[test]
 fn a_name_that_leads_elsewhere_is_not_said_to_be_kept() {
     let scene = Scene::new();
