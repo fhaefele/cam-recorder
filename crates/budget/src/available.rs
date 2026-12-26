@@ -117,7 +117,7 @@ impl Available {
 /// Before this call
 /// 1. the cameras must have stopped,
 /// 2. the camera process must have confirmed that it dropped its side of the old
-///    pool, or have ended, and
+///    pool, or have ended and its socket must be closed, and
 /// 3. the recorder must have [accepted](ImagePool::accept) all messages that the
 ///    process sent before that. The new pool refuses them, although the process
 ///    did nothing wrong, and their images are lost.
@@ -125,7 +125,9 @@ impl Available {
 /// While images are in use, nothing is freed and the old pool comes back in
 /// [`ReplaceError::ImagesInUse`]. The caller can try again when the images are
 /// released. If the system does not take the memory back, the old pool comes back
-/// in [`ReplaceError::NotFreed`], and no other pool is allocated. To continue with the old pool instead, it calls
+/// in [`ReplaceError::NotFreed`], and no other pool is allocated.
+///
+/// To continue with an old pool that came back, the caller calls
 /// [`ImagePool::reclaim_granted`], which the second condition allows, then
 /// [`ImagePool::send_to`], and then issues new grants. After any other error the
 /// old pool is gone.

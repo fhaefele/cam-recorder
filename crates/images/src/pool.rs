@@ -218,7 +218,9 @@ impl ImagePool {
     ///
     /// Leases prevent it until [`Self::usage`] shows no retained slot. The system
     /// has the memory back once the camera process has dropped its side too. A
-    /// pool that is dropped instead does not report a failure.
+    /// handover that nobody read also holds the memory until its socket is
+    /// closed, so close the sockets of ended camera processes first. A pool that
+    /// is dropped instead does not report a failure.
     pub fn free(self) -> Result<(), FreeError> {
         let Self {
             slots,
