@@ -1,0 +1,431 @@
+mod common;
+
+use cam_recorder_events::{
+    ColorChoice, Diagnostic, EventBody, EventRenderer, Failure, Outcome, RecordStatus,
+    RecordingSummary, StatusStream, Style, deliver_failure, deliver_report,
+};
+use common::{SESSION, event, events};
+use serde_json::{Value, json};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, Write},
+};
+
+/// An output whose driver has a message that would clear the terminal.
+struct Broken(io::ErrorKind);
+
+impl Broken {
+    fn error(&self) -> io::Error {
+        io::Error::new(self.0, "disk\n\x1b[2J\u{9b}2J")
+    }
+}
+
+impl Write for Broken {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(self.error())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(self.error())
+    }
+}
+
+#[test]
+fn a_reader_that_leaves_early_does_not_change_the_result_of_a_report() {
+    for outcome in [Outcome::Ok, Outcome::HardwareUnavailable] {
+        let mut errors = Vec::new();
+        let mut closed = Broken(io::ErrorKind::BrokenPipe);
+        let code = deliver_report(outcome, b"report\n", &mut closed, &mut errors);
+        assert_eq!(code, outcome.exit_code());
+        assert!(errors.is_empty());
+    }
+}
+
+#[test]
+fn a_report_that_cannot_be_stored_is_an_error() {
+    for (outcome, expected) in [(Outcome::Ok, 1), (Outcome::DiscoveryFailed, 3)] {
+        let mut errors = Vec::new();
+        let mut full = Broken(io::ErrorKind::StorageFull);
+        let code = deliver_report(outcome, b"report\n", &mut full, &mut errors);
+        assert_eq!(code, expected);
+        assert_eq!(
+            String::from_utf8(errors).unwrap(),
+            "Cannot write the output: disk\\n\\u{1b}[2J\\u{9b}2J\n"
+        );
+
+        let mut nowhere = Broken(io::ErrorKind::StorageFull);
+        assert_eq!(
+            deliver_report(outcome, b"report\n", &mut full, &mut nowhere),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_failure_is_one_line_for_people_and_a_document_for_programs() {
+    let failure = Failure::new(
+        Outcome::DiscoveryFailed,
+        "Hardware discovery failed",
+        "driver\nsays é",
+    )
+    .with_diagnostic(Diagnostic::new().with("board", 0_u64));
+    let deliver = |machine, choice| {
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let terminal = tempfile::tempfile().unwrap();
+        let style = Style::for_stream(choice, &terminal);
+        let code = deliver_failure(&failure, machine, style, &mut output, &mut errors);
+        assert_eq!(code, 3);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (text(output), text(errors))
+    };
+
+    let (output, errors) = deliver(false, ColorChoice::Always);
+    assert_eq!(output, "");
+    assert_eq!(
+        errors,
+        "\x1b[31mHardware discovery failed:\x1b[0m driver\\nsays é\n"
+    );
+    let (output, errors) = deliver(true, ColorChoice::Auto);
+    assert_eq!(errors, "Hardware discovery failed: driver\\nsays é\n");
+    assert!(output.is_ascii() && output.ends_with("}\n"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        json!({
+            "command_version": 1, "code": "discovery_failed", "severity": "error", "exit_code": 3,
+            "error": {
+                "message": "Hardware discovery failed: driver\nsays é",
+                "diagnostic": {"board": 0},
+            },
+        })
+    );
+}
+
+#[test]
+fn a_label_cannot_control_the_terminal() {
+    let deliver = |failure: &Failure| {
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        deliver_failure(failure, false, Style::PLAIN, &mut output, &mut errors);
+        String::from_utf8(errors).unwrap()
+    };
+    let label = "Cannot open /data/a\nb\u{9b}2J";
+    let mut failure = Failure::new(Outcome::ResourcesUnavailable, label, "gone");
+    assert_eq!(
+        deliver(&failure),
+        "Cannot open /data/a\\nb\\u{9b}2J: gone\n"
+    );
+    failure.reason = None;
+    assert_eq!(deliver(&failure), "Cannot open /data/a\\nb\\u{9b}2J\n");
+}
+
+/// Shows a session on regular files and returns stdout and stderr.
+fn show(
+    status: impl FnOnce(StatusStream, StatusStream) -> RecordStatus,
+    session: impl FnOnce(&mut RecordStatus),
+) -> (String, String) {
+    let files = [(); 2].map(|()| tempfile::tempfile().unwrap());
+    let [output, errors] = files
+        .each_ref()
+        .map(|file| StatusStream::new(file.try_clone().unwrap()));
+    let mut status = status(output, errors);
+    session(&mut status);
+    status.close();
+    let [output, errors] = files.map(|mut file: File| {
+        let mut text = String::new();
+        file.rewind().unwrap();
+        file.read_to_string(&mut text).unwrap();
+        text
+    });
+    (output, errors)
+}
+
+fn text_status(output: StatusStream, errors: StatusStream) -> RecordStatus {
+    let renderer = EventRenderer::new(Style::PLAIN, false);
+    RecordStatus::text(output, errors, renderer, Style::PLAIN)
+}
+
+fn json_lines(text: &str) -> Vec<Value> {
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_client_gets_the_documented_events_and_one_final_verdict() {
+    let summary = RecordingSummary {
+        saved_valid: 1,
+        saved_invalid: 1,
+        rejected: 2,
+        ..Default::default()
+    };
+    let paths = ["/data/run/a.h5".to_owned(), "/data/run/b.h5".to_owned()];
+    let (output, errors) = show(RecordStatus::json, |status| {
+        for event in events(SESSION) {
+            status.event(&event);
+        }
+        let outcome = status.finished(summary, Some("/data/run"), &paths);
+        assert_eq!(outcome, Outcome::CaptureInvalid);
+    });
+    assert_eq!(errors, "");
+    let lines = json_lines(&output);
+    let names: Vec<_> = lines
+        .iter()
+        .map(|line| line["event"].as_str().unwrap())
+        .collect();
+    for hidden in [
+        "integrity-counters",
+        "camera-timing",
+        "hardware-configuration",
+        "writer-start",
+        "acquisition-stopped",
+        "tuning-unlocked",
+        "failure",
+    ] {
+        assert!(!names.contains(&hidden), "{hidden}");
+    }
+    let count = |name| names.iter().filter(|&&seen| seen == name).count();
+    // Only the failed acknowledgement and the invalid segment.
+    assert_eq!((count("acknowledgement"), count("frame-loss")), (1, 1));
+    assert_eq!((count("request"), count("trigger-eligibility")), (6, 1));
+    assert_eq!(names[names.len() - 2..], ["shutdown-complete", "finished"]);
+    assert_eq!(
+        lines[lines.len() - 1],
+        json!({
+            "event": "finished", "event_version": 2, "command_version": 1,
+            "code": "capture_invalid", "severity": "error", "exit_code": 1,
+            "run_directory": "/data/run", "artifact_paths": paths,
+            "summary": {"accepted": 2, "saved_valid": 1, "saved_invalid": 1, "incomplete": 0,
+                "publication_failures": 0, "rejected": 2},
+        })
+    );
+}
+
+#[test]
+fn readiness_is_only_told_if_something_can_be_requested() {
+    let mut startup = event("startup");
+    let EventBody::Startup(facts) = &mut startup.body else {
+        unreachable!()
+    };
+    facts.keyboard_binding = None;
+    facts.front_gpio_enabled = false;
+    let shown = |status: fn(StatusStream, StatusStream) -> RecordStatus| {
+        show(status, |status| {
+            status.event(&startup);
+            status.event(&event("trigger-eligibility"));
+        })
+        .0
+    };
+    assert_eq!(json_lines(&shown(RecordStatus::json)).len(), 1);
+    let text = shown(text_status);
+    assert!(text.contains("Recording Triggers: none enabled\n"));
+    assert!(!text.contains("Ready for a Recording Trigger"));
+}
+
+#[test]
+fn an_error_ends_both_streams_with_the_totals_if_there_are_any() {
+    let failure = Failure::new(Outcome::PublicationFailed, "Recording failed", "disk full");
+    let session = |status: &mut RecordStatus| {
+        status.event(&event("shutdown-complete"));
+        assert_eq!(status.failed(&failure), Outcome::PublicationFailed);
+    };
+    let (output, errors) = show(RecordStatus::json, session);
+    assert_eq!(errors, "Recording failed: disk full\n");
+    let last = &json_lines(&output)[1];
+    assert_eq!(last["event"], "error");
+    assert_eq!(last["code"], "publication_failed");
+    assert_eq!(last["message"], "Recording failed: disk full");
+    assert_eq!(last["summary"]["accepted"], 4);
+
+    let (output, errors) = show(text_status, session);
+    assert_eq!(errors, "Recording failed: disk full\n");
+    assert_eq!(
+        output,
+        "Session stopped  4 accepted, 1 saved valid, 1 saved invalid, 1 incomplete, \
+         1 publication failures, 2 rejected\n"
+    );
+
+    let (output, _) = show(RecordStatus::json, |status| {
+        status.failed(&failure);
+    });
+    assert_eq!(json_lines(&output)[0].get("summary"), None);
+}
+
+#[test]
+fn an_operator_can_follow_a_session() {
+    let (output, _) = show(text_status, |status| {
+        for event in events(SESSION) {
+            status.event(&event);
+        }
+        status.finished(RecordingSummary::default(), None, &[]);
+    });
+    let expected = "\
+Recording session
+  Configuration: /etc/syn/séance.toml
+  Run directory:  /data/record-20300102T030405.000006Z
+  Preview: http://127.0.0.1:8123/
+  SSH forwarding: ssh -N -L 8123:127.0.0.1:8123 <camera-host>
+  Capture: 2 cameras at 100.0 Hz  /  50 pre + 150 post frames
+  Recording Triggers: Ctrl+R, Front GPI0
+  Applied SHA-256: abababababababababababababababababababababababababababababababab
+  Applied TOML:    /data/record-20300102T030405.000006Z/effective-session.toml
+Recording Capacity  0/2 in flight  /  2 slots free
+Hardware ready
+  Front GPIO: single-ended, pull-up, output not-inverted
+  Acknowledgement: GPI1 high / GPO1 NotBypassFrontGPI1
+Armed  Ready for a Recording Trigger (Ctrl+C to stop)
+Recording Trigger accepted  keyboard  /  /data/record-20300102T030405.000006Z/clip-000001.h5
+Recording Capacity  1/2 in flight  /  1 slot free
+Recording Trigger declined  front-gpi0  /  capturing post (1/2 in flight)
+HDF5 rejection limit reached  rows  /  Further details are in runtime.jsonl
+Recording Trigger declined  keyboard  /  recording filename unavailable (clip-000002.h5 exists) (1/2 in flight)
+Recording Segment:  /data/record-20300102T030405.000006Z/clip-000001.h5
+Recording Capacity  0/2 in flight  /  2 slots free
+Recording Trigger accepted  keyboard  /  /data/record-20300102T030405.000006Z/clip-000002.h5
+Recording Capacity  1/2 in flight  /  1 slot free
+Recording Segment invalid  /data/record-20300102T030405.000006Z/clip-000002.h5  /  Acknowledgement failed: output stayed high
+Recording Segment invalid  /data/record-20300102T030405.000006Z/clip-000002.h5  /  kind=corrupt_frame; camera=SYN-LEFT
+Saved invalid Recording Segment  /data/record-20300102T030405.000006Z/clip-000002.h5  /  kind=corrupt_frame; camera=SYN-LEFT
+";
+    assert!(output.starts_with(expected), "{output}");
+    for line in [
+        "Recovery started. Pending recordings continue writing\n",
+        "Incomplete Recording Segment queued  clip-000003.incomplete.h5\n",
+        "Waiting to reopen cameras  cameras are not available\n",
+        "Camera acquisition recovered\n",
+        "clip-000004.h5\nRecording Capacity  1/2 in flight  /  1 slot free\n",
+        "Cleanup failed  keyboard-terminal-restore: the terminal is gone\n",
+    ] {
+        assert!(output.contains(line), "{line}{output}");
+    }
+    assert!(output.ends_with("0 rejected\nNo run directory retained.\n"));
+}
+
+/// Shows many events, and returns how long the end took.
+#[cfg(unix)]
+fn stop_with(output: StatusStream) -> Duration {
+    let mut status = RecordStatus::json(output, StatusStream::disabled());
+    let session = events(SESSION);
+    for _ in 0..50 {
+        for event in &session {
+            status.event(event);
+        }
+    }
+    let outcome = status.finished(RecordingSummary::default(), None, &[]);
+    assert_eq!(outcome, Outcome::Ok);
+    let started = Instant::now();
+    status.close();
+    started.elapsed()
+}
+
+/// The size of an atomic write, and so of a line, differs between systems. The
+/// recorder runs on Linux.
+#[cfg(unix)]
+fn pipe() -> (io::PipeReader, StatusStream) {
+    let (reader, writer) = io::pipe().unwrap();
+    let writer = File::from(std::os::fd::OwnedFd::from(writer));
+    (reader, StatusStream::new(writer))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_closed_or_full_stdout_does_not_reach_the_recording() {
+    let (reader, output) = pipe();
+    drop(reader);
+    stop_with(output);
+    if cfg!(target_os = "linux") {
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        stop_with(StatusStream::new(full));
+    }
+    stop_with(StatusStream::disabled());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stalled_client_gets_an_unbroken_beginning_and_delays_the_end_by_a_quarter_second() {
+    let (mut reader, output) = pipe();
+    // The waiting lines alone must not fit, however fast they are sent.
+    rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
+    let elapsed = stop_with(output);
+    assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+
+    // The abandoned writer goes on once somebody reads, and then ends the pipe.
+    let mut received = String::new();
+    reader.read_to_string(&mut received).unwrap();
+    let (complete, _) = show(RecordStatus::json, |status| {
+        for event in events(SESSION) {
+            status.event(&event);
+        }
+    });
+    let complete = json_lines(&complete);
+    let received = json_lines(&received);
+    assert!(received.len() >= 64);
+    for (line, expected) in received.iter().zip(complete.iter().cycle()) {
+        assert_eq!(line["monotonic_ns"], expected["monotonic_ns"]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_gets_every_event_in_one_atomic_write() {
+    let (mut reader, output) = pipe();
+    let mut status = RecordStatus::json(output, StatusStream::disabled());
+    let mut startup = event("startup");
+    let EventBody::Startup(facts) = &mut startup.body else {
+        unreachable!()
+    };
+    facts
+        .resolved_configuration
+        .insert("comment".into(), "é".repeat(4000).into());
+    status.event(&startup);
+    // A parser refuses a value that is nested as deep as this one.
+    let nested = (0..1000).fold(Value::Null, |inner, _| Value::Array(vec![inner]));
+    let EventBody::Startup(facts) = &mut startup.body else {
+        unreachable!()
+    };
+    facts.resolved_configuration.insert("nested".into(), nested);
+    status.event(&startup);
+    let mut written = event("writer-complete");
+    let EventBody::WriterComplete(facts) = &mut written.body else {
+        unreachable!()
+    };
+    facts.path = "é".repeat(2000);
+    status.event(&written);
+    status.close();
+
+    let mut received = String::new();
+    reader.read_to_string(&mut received).unwrap();
+    assert!(received.lines().all(|line| line.len() < 4096));
+    let lines = json_lines(&received);
+    assert_eq!(lines[0]["details_omitted"], true);
+    assert_eq!(lines[0]["camera_count"], 2);
+    assert_eq!(lines[1], lines[0]);
+    assert_eq!(lines[2]["valid"], true);
+    assert!(
+        lines[2]["event_id"]
+            .as_str()
+            .unwrap()
+            .ends_with("clip-000001.h5")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_failure_label_keeps_the_reason() {
+    let (mut reader, output) = pipe();
+    let mut status = RecordStatus::json(output, StatusStream::disabled());
+    let label = format!("Cannot open /{}", "é/".repeat(900));
+    let failure = Failure::new(Outcome::ResourcesUnavailable, label, "disk full");
+    status.failed(&failure);
+    status.close();
+
+    let mut received = String::new();
+    reader.read_to_string(&mut received).unwrap();
+    let line = &json_lines(&received)[0];
+    assert_eq!(line["details_omitted"], true);
+    assert_eq!(line["code"], "resources_unavailable");
+    let message = line["message"].as_str().unwrap();
+    assert!(message.starts_with("Cannot open /é/"), "{message}");
+    assert!(message.ends_with(": disk full"), "{message}");
+}
