@@ -41,6 +41,9 @@ const RETRY: Timespec = Timespec {
 /// [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/),
 /// because others report a held key as many presses.
 ///
+/// The kernel makes no signal from Ctrl+C meanwhile, because the character could be part of
+/// a paste. It does so again as soon as this stops reading, also after a failure.
+///
 /// # The terminal comes back to normal
 ///
 /// - when this is closed or dropped, also by an error or a panic;
@@ -93,7 +96,8 @@ impl Keyboard {
     /// Changes the mode of `terminal`, normally standard input, and begins to read.
     ///
     /// Of the keys pressed before this returns, only Ctrl+C is sure to count. A request
-    /// may count from the moment the terminal has changed.
+    /// may count from the moment the terminal has changed. If this fails, all of them are
+    /// lost, also Ctrl+C.
     pub fn open(
         terminal: impl AsFd,
         binding: &KeyboardBinding,

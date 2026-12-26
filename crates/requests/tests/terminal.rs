@@ -105,6 +105,12 @@ fn keys_that_are_typed_before_the_terminal_answers_count() {
     assert_eq!(terminal.reported, ["open", "stop by CtrlC", "closed"]);
     terminal.wait_for_normal_mode();
 
+    // And as every other terminal sends it.
+    let mut terminal = Emulator::start("", Protocol::Complete);
+    terminal.typed_before_answers = vec!["\x03"];
+    assert!(terminal.wait_for_end().success());
+    assert_eq!(terminal.reported, ["open", "stop by CtrlC", "closed"]);
+
     let mut terminal = Emulator::start("typed early", Protocol::Complete);
     terminal.answer_delay = ANSWER_DELAY;
     terminal.typed_before_answers = vec!["", REQUEST];
@@ -123,7 +129,7 @@ fn keys_that_are_typed_before_the_terminal_answers_count() {
 #[test]
 fn control_characters_in_a_paste_change_nothing() {
     let mut terminal = open("");
-    for paste in ["abc\x1cdef", "abc\x13def"] {
+    for paste in ["abc\x03def", "abc\x1cdef", "abc\x13def"] {
         terminal.press(&format!("\x1b[200~{paste}\x1b[201~"));
         request(&mut terminal);
     }

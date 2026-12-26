@@ -2,8 +2,9 @@
 //!
 //! See <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>. With the features that
 //! the recorder turns on, a key together with Ctrl arrives as
-//! `ESC [ key : shifted key : base key ; modifiers : event u`, never as a control
-//! character. The other two keys may be missing.
+//! `ESC [ key : shifted key : base key ; modifiers : event u`. The other two keys may be
+//! missing. Before that, and after a reset of the terminal, Ctrl+C arrives as a control
+//! character.
 
 use crate::{
     MonotonicNanos,
@@ -32,6 +33,9 @@ pub enum KeyAction {
     /// Ctrl+C
     Stop,
 }
+
+/// Ctrl+C from a terminal without the protocol.
+const INTERRUPT: u8 = 0x03;
 
 /// Finds the keys that mean something to the recorder.
 #[derive(Debug)]
@@ -83,6 +87,9 @@ impl KeyReader {
             .pasting
             .filter(|&last| now.since(last) < PASTE_SILENCE_NS);
         let Some(sequence) = self.sequences.feed(byte) else {
+            if byte == INTERRUPT {
+                return self.pasting.is_none().then_some((KeyAction::Stop, now));
+            }
             if self.sequences.is_between_sequences() {
                 self.extend_paste(now);
             }
@@ -336,14 +343,15 @@ mod tests {
 
     #[test]
     fn keys_do_not_extend_a_paste_without_an_end() {
-        const CTRL_C: &[u8] = b"\x1b[99;5u";
-        let pieces: [(u64, &[u8]); 4] = [
-            (0, b"\x1b[200~abc"),
-            (1000, CTRL_C),
-            (1900, CTRL_C),
-            (2100, CTRL_C),
-        ];
-        assert_eq!(actions_at('r', &pieces), [(KeyAction::Stop, 2100)]);
+        for ctrl_c in [&b"\x1b[99;5u"[..], b"\x03"] {
+            let pieces: [(u64, &[u8]); 4] = [
+                (0, b"\x1b[200~abc"),
+                (1000, ctrl_c),
+                (1900, ctrl_c),
+                (2100, ctrl_c),
+            ];
+            assert_eq!(actions_at('r', &pieces), [(KeyAction::Stop, 2100)]);
+        }
     }
 
     /// Input whose meaning is known without parsing it.
@@ -413,7 +421,11 @@ mod tests {
                         expected.push(KeyAction::Stop);
                     }
                     // A cut sequence and the text after it could form a key.
-                    Piece::Noise(noise) => bytes.extend(noise.iter().chain(b"\x1b\x00")),
+                    Piece::Noise(noise) => {
+                        bytes.extend(noise.iter().chain(b"\x1b\x00"));
+                        let stops = noise.iter().filter(|&&byte| byte == INTERRUPT);
+                        expected.extend(stops.map(|_| KeyAction::Stop));
+                    }
                     Piece::Paste(text) => {
                         bytes.extend(b"\x1b[200~");
                         bytes.extend(text);

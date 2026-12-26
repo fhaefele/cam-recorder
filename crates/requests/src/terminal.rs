@@ -38,9 +38,6 @@ pub const AT_ONCE: Duration = Duration::ZERO;
 /// Between two looks at something that will change soon.
 const PAUSE: Duration = Duration::from_micros(20);
 
-/// Turns a special character off.
-const DISABLED: u8 = 0;
-
 /// Asks for the active features of the keyboard protocol, for the state of
 /// bracketed paste, and for the kind of terminal, which every terminal answers.
 const QUERY: &[u8] = b"\x1b[?u\x1b[?2004$p\x1b[c";
@@ -197,15 +194,12 @@ impl KeyMode {
         undo()?;
         let settings_before = tcgetattr(terminal.as_fd())?;
         let mut settings = settings_before.clone();
-        settings.local_modes -= LocalModes::ICANON | LocalModes::ECHO;
+        // No control character means anything to the kernel, because it could be part of a
+        // paste. The recorder looks for Ctrl+C itself.
+        settings.local_modes -= LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG;
+        settings.input_modes -= InputModes::IXON | InputModes::IXOFF | InputModes::IXANY;
         settings.special_codes[SpecialCodeIndex::VMIN] = 1;
         settings.special_codes[SpecialCodeIndex::VTIME] = 0;
-        // Of the control characters, only Ctrl+C still means something to the kernel.
-        // The others may be part of a paste, and would end or suspend the recorder or
-        // stop its output.
-        settings.special_codes[SpecialCodeIndex::VQUIT] = DISABLED;
-        settings.special_codes[SpecialCodeIndex::VSUSP] = DISABLED;
-        settings.input_modes -= InputModes::IXON | InputModes::IXOFF | InputModes::IXANY;
         Ok(Self(Arc::new(Mode {
             terminal: terminal.clone(),
             process: getpid(),
