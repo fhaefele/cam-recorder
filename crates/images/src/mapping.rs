@@ -54,6 +54,15 @@ pub fn has_fixed_size(memory: impl AsFd, bytes: usize) -> io::Result<bool> {
 pub struct Mapping {
     start: NonNull<AtomicU64>,
     bytes: usize,
+    side: Side,
+}
+
+/// The process that maps the memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// Never writes.
+    Recorder,
+    Camera,
 }
 
 // SAFETY: The mapping belongs to the value, not to the thread that made it.
@@ -67,7 +76,7 @@ impl Mapping {
     ///
     /// Missing pages are reserved, and running out of memory is an error here
     /// instead of a signal later.
-    pub fn new(memory: impl AsFd, bytes: usize) -> io::Result<Self> {
+    pub fn new(memory: impl AsFd, bytes: usize, side: Side) -> io::Result<Self> {
         if !has_fixed_size(&memory, bytes)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -88,6 +97,7 @@ impl Mapping {
         let mapping = Self {
             start: NonNull::new(start.cast()).ok_or(io::ErrorKind::OutOfMemory)?,
             bytes,
+            side,
         };
         // A crash report with all images takes many seconds and gigabytes, and
         // the recorder has to wait for it before it can start another camera
@@ -237,16 +247,17 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: Nothing uses the value after this, and words borrowed from it
         // are gone.
-        if unsafe { self.unmap_in_place() }.is_err() {
-            // The memory stays mapped. A slot is still open if its writer was
-            // forgotten instead of dropped.
-            self.forbid_writes(0..self.bytes);
+        let stays_mapped = unsafe { self.unmap_in_place() }.is_err();
+        // The recorder relies on the end of the camera side: the memory is free
+        // then, and no slot is open, also none whose writer was forgotten.
+        if stays_mapped && self.side == Side::Camera {
+            end_process();
         }
     }
 }
 
 /// The camera process ends with this code if the system refuses to make image
-/// memory read-only again.
+/// memory read-only again or to take it back.
 ///
 /// The code is the only sign of the reason. Writing a message could wait for
 /// whoever reads the output of the process, or for others that write to it, and
@@ -269,7 +280,7 @@ mod tests {
     fn memory_is_present_read_only_and_cannot_be_resized() {
         let bytes = 9 * PAGE_BYTES;
         let memory = create_memory(bytes).unwrap();
-        let mapping = Mapping::new(&memory, bytes).unwrap();
+        let mapping = Mapping::new(&memory, bytes, Side::Camera).unwrap();
         let start = mapping.start.as_ptr() as usize;
         let resident = Area::containing(start);
         assert!(!resident.writable());
@@ -289,7 +300,7 @@ mod tests {
         // More pages than one question to the system covers.
         let bytes = ((1 << 16) + 7) * PAGE_BYTES;
         let memory = create_memory(bytes).unwrap();
-        let mapping = Mapping::new(&memory, bytes).unwrap();
+        let mapping = Mapping::new(&memory, bytes, Side::Camera).unwrap();
         assert_eq!(mapping.resident_bytes().unwrap(), bytes);
 
         // Removed pages stand for swapped ones, which no test can enforce.
@@ -304,7 +315,7 @@ mod tests {
     #[test]
     fn crash_reports_leave_out_all_images() {
         let bytes = 4 * PAGE_BYTES;
-        let mapping = Mapping::new(create_memory(bytes).unwrap(), bytes).unwrap();
+        let mapping = Mapping::new(create_memory(bytes).unwrap(), bytes, Side::Camera).unwrap();
         // Opening a slot splits the area into several ones.
         mapping.allow_writes(PAGE_BYTES..2 * PAGE_BYTES).unwrap();
         let start = mapping.start.as_ptr() as usize;
@@ -317,8 +328,8 @@ mod tests {
     fn only_the_opened_pages_can_be_written() {
         let bytes = 5 * PAGE_BYTES;
         let memory = create_memory(bytes).unwrap();
-        let mapping = Mapping::new(&memory, bytes).unwrap();
-        let reader = Mapping::new(&memory, bytes).unwrap();
+        let mapping = Mapping::new(&memory, bytes, Side::Camera).unwrap();
+        let reader = Mapping::new(&memory, bytes, Side::Recorder).unwrap();
         let second = PAGE_BYTES..2 * PAGE_BYTES;
         let start = mapping.start.as_ptr() as usize;
 
@@ -343,7 +354,7 @@ mod tests {
             (&unsealed, 2 * PAGE_BYTES),
             (&device, 2 * PAGE_BYTES),
         ] {
-            let error = Mapping::new(memory, bytes).unwrap_err();
+            let error = Mapping::new(memory, bytes, Side::Camera).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
     }

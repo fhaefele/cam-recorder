@@ -18,7 +18,7 @@ use crate::{
     handover::{self, SendError},
     layout::{ImageShape, PAGE_BYTES, Placement, SlotLayout, TooLarge},
     ledger::{Ledger, Usage},
-    mapping::{self, Mapping},
+    mapping::{self, Mapping, Side},
     pool_id::PoolId,
     samples,
 };
@@ -92,7 +92,7 @@ impl ImagePool {
         };
         let id = PoolId::random().map_err(failed)?;
         let memory = mapping::create_memory(bytes).map_err(failed)?;
-        let mapping = Mapping::new(&memory, bytes).map_err(failed)?;
+        let mapping = Mapping::new(&memory, bytes, Side::Recorder).map_err(failed)?;
         let pages = match mapping.lock() {
             Ok(()) => PageResidence::Locked,
             Err(_) => PageResidence::Present,

@@ -49,7 +49,8 @@
 //! hold there: a slot is writable for the camera process only from
 //! [`CameraPool::begin`] to [`SlotWriter::finish`]. A stray write of the camera
 //! SDK to any other slot ends that process. If the system
-//! refuses to make a slot read-only again, the process ends at once with
+//! refuses to make a slot read-only again, or to take the memory back when the
+//! [`CameraPool`] is dropped, the process ends at once with
 //! [`WRITABLE_MEMORY_EXIT_CODE`]. A program that maps the memory without this
 //! crate, or an SDK error that hits the slot being filled, can still store wrong
 //! samples without notice.

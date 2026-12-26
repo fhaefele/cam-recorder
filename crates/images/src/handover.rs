@@ -25,7 +25,7 @@ use rustix::{
 use crate::{
     camera_side::CameraPool,
     layout::{ImageShape, SlotLayout},
-    mapping::Mapping,
+    mapping::{Mapping, Side},
     pool::ImagePool,
     pool_id::PoolId,
 };
@@ -158,7 +158,7 @@ impl CameraPool {
             .total_bytes(description.slots)
             .map_err(|_| ReceiveError::NotAPool)?;
         let memory = memory.ok_or(ReceiveError::NotAPool)?;
-        let mapping = Mapping::new(&memory, bytes)?;
+        let mapping = Mapping::new(&memory, bytes, Side::Camera)?;
         // Grants of an earlier handover may still exist, and their slots may hold
         // images by now.
         if !is_latest(&memory, description.handover)? {

@@ -140,23 +140,41 @@ fn a_pool_that_cannot_be_freed_comes_back() {
     pool.free().unwrap();
 }
 
-#[test]
-fn a_pool_that_stays_mapped_is_read_only() {
-    in_own_process("a_pool_that_stays_mapped_is_read_only", || {
+/// The recorder takes the end of the camera side for free memory without open
+/// slots.
+fn assert_ends_with_its_camera_side(name: &str, open_slot: bool) {
+    let output = output_of(name, || {
         let pool = allocate(layout(&[(Camera1, 64, 64, Mono8)]), 3).unwrap();
         let camera_side = connect(&pool);
-        camera_side.add_grant(pool.grant().unwrap()).unwrap();
-        std::mem::forget(camera_side.begin().unwrap());
-        let writable = || {
-            fs::read_to_string("/proc/self/maps")
-                .unwrap()
-                .lines()
-                .filter(|area| area.contains("/memfd:cam-recorder-images") && area.contains(" rw"))
-                .count()
-        };
-        assert_eq!(writable(), 1);
+        if open_slot {
+            camera_side.add_grant(pool.grant().unwrap()).unwrap();
+            std::mem::forget(camera_side.begin().unwrap());
+        }
         refuse(libc::SYS_munmap);
         drop(camera_side);
-        assert_eq!(writable(), 0);
+    });
+    let Some(output) = output else { return };
+    assert_eq!(output.status.code(), Some(WRITABLE_MEMORY_EXIT_CODE));
+}
+
+#[test]
+fn a_camera_side_that_cannot_be_freed_ends_the_process() {
+    assert_ends_with_its_camera_side("a_camera_side_that_cannot_be_freed_ends_the_process", false);
+}
+
+#[test]
+fn a_camera_side_that_stays_open_ends_the_process() {
+    assert_ends_with_its_camera_side("a_camera_side_that_stays_open_ends_the_process", true);
+}
+
+#[test]
+fn a_recorder_that_cannot_free_its_pool_goes_on() {
+    in_own_process("a_recorder_that_cannot_free_its_pool_goes_on", || {
+        let pool = allocate(layout(&[(Camera1, 64, 64, Mono8)]), 3).unwrap();
+        refuse(libc::SYS_munmap);
+        refuse(libc::SYS_mprotect);
+        let error = pool.free().unwrap_err();
+        assert!(matches!(error, FreeError::System { .. }), "{error:?}");
+        drop(error);
     });
 }
