@@ -332,16 +332,21 @@ impl<'a> CameraProcess<'a> {
 
     /// Answered by [`Event::Started`]. The process has the free slots before the
     /// first pulse, even if [`Self::next`] is called only later. The images of the
-    /// pulses are lost while leases hold all slots.
+    /// pulses are lost while leases hold all slots. An earlier start or a request for
+    /// the pool must have its answer.
     pub fn start_capture(&mut self, capture: StartCapture) -> Result<(), RequestError> {
         if self.pool.is_none() {
             return Err(RequestError::NoPool);
         }
-        if !self.expected.has(Operation::ReturnPool) {
-            // The process reads this before the start. It may still be taking the pool
-            // and read nothing, so more than one message could hold up the recorder.
-            self.grant_some();
+        // Before anything is sent. A pool that was asked back gets no more slots.
+        for operation in [Operation::Start, Operation::ReturnPool] {
+            if self.expected.has(operation) {
+                return Err(RequestError::NotAnsweredYet(operation));
+            }
         }
+        // The process reads this before the start. It may still be taking the pool
+        // and read nothing, so more than one message could hold up the recorder.
+        self.grant_some();
         let quiet = capture.quiet.saturating_mul(2);
         let limit = self.supervisor.limits.start.saturating_add(quiet);
         let requested = CaptureTimes {
