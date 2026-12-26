@@ -157,9 +157,14 @@ fn serve(driver: impl CameraDriver, socket: UnixStream, signals: OwnedFd) -> io:
     };
     match begin() {
         Ok((shared, acknowledging, received)) => {
+            let outputs = Arc::clone(&shared.outputs);
             let mut session = Session::new(driver, shared, acknowledging);
             // A panic would otherwise end the process before the outputs are safe.
             let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| session.run(&received)));
+            if outputs.is_opening() {
+                // Nobody has the cameras, so only a cleanup can switch anything off.
+                outputs.exit(ExitReason::Panicked);
+            }
             loop {
                 thread::park();
             }
