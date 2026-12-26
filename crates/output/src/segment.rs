@@ -16,7 +16,7 @@ use std::{
 use cam_recorder_config::FilenameTemplate;
 
 use crate::{
-    directory::{self, Directory, NotCreated},
+    directory::{self, Directory, NameState, NotCreated},
     staged::{PublishStep, Staged},
     state::{DataLocation, FileState, Published},
 };
@@ -385,6 +385,9 @@ impl fmt::Display for PublishError {
                 match step {
                     PublishStep::SyncFinalName => {
                         write!(f, "this name may not survive a power failure: {source}")
+                    }
+                    PublishStep::RemoveTemporaryName if state.final_name != NameState::ThisFile => {
+                        write!(f, "{source}, so {incomplete} was kept on purpose")
                     }
                     PublishStep::RemoveTemporaryName => {
                         write!(f, "could not remove incomplete link {incomplete}: {source}")

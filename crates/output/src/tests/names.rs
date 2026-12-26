@@ -3,9 +3,10 @@
 use std::{
     fs::{self, Permissions},
     os::unix::fs::PermissionsExt as _,
+    sync::atomic::AtomicBool,
 };
 
-use rustix::{io::Errno, process::geteuid};
+use rustix::{fs::OFlags, io::Errno, process::geteuid};
 
 use super::*;
 use crate::{
@@ -94,6 +95,9 @@ fn the_temporary_name_stays_if_the_final_one_leads_elsewhere() {
             assert_eq!(error.step, PublishStep::RemoveTemporaryName);
             assert_published(&error, &scene);
             assert_names_data(&error, &incomplete(&scene));
+            // An operator must not take the last name for a leftover.
+            let text = error.to_string();
+            assert!(text.contains("was kept on purpose"), "{text}");
             if change == Change::Replace {
                 assert_eq!(error.state.final_name, NameState::OtherFile);
                 assert_eq!(fs::read(scene.run().join("s.h5")).unwrap(), FOREIGN);
@@ -101,6 +105,40 @@ fn the_temporary_name_stays_if_the_final_one_leads_elsewhere() {
             assert!(error.into_unpublished().is_none());
         }
     }
+}
+
+#[test]
+fn a_name_stays_if_the_other_one_cannot_be_examined() {
+    let scene = Scene::new();
+    let (directory, _) = Directory::open_nearest(&scene.root(), &open_gate()).unwrap();
+    let file = directory.create_file("only", OFlags::RDWR).unwrap();
+    let too_long = "x".repeat(300);
+    assert_eq!(directory.state_of(&too_long, &file), NameState::Unknown);
+    directory
+        .remove_second_name("only", &too_long, &file)
+        .unwrap_err();
+    assert!(scene.root().join("only").exists());
+}
+
+#[test]
+fn a_final_name_is_not_called_safe_before_it_was_synced() {
+    let scene = Scene::new();
+    let (temporary, elsewhere) = (incomplete(&scene), moved(&scene));
+    let linked = AtomicBool::new(false);
+    let gate: Gate = Arc::new(move |step, name: &OsStr| match step {
+        Step::Link if name == "s.h5" => {
+            fs::rename(&temporary, &elsewhere).unwrap();
+            linked.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        Step::SyncDirectory if linked.load(Ordering::Relaxed) => Err(Errno::IO.into()),
+        _ => Ok(()),
+    });
+    let error = segment(&scene, &gate).publish().unwrap_err();
+    assert_eq!(error.step, PublishStep::SyncFinalName);
+    assert_published(&error, &scene);
+    assert_eq!(data(&error), scene.run().join("s.h5"));
+    assert_eq!(error.state.durability, Durability::NotSynced);
 }
 
 #[test]
