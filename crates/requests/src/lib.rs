@@ -1,4 +1,6 @@
+mod csi;
 mod front_input;
+mod keys;
 mod time;
 
 pub use front_input::{FrontInput, InputSample};
