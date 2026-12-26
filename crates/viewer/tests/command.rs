@@ -211,7 +211,11 @@ struct Serving {
 
 impl Serving {
     fn start(args: &[&str]) -> Self {
-        let mut process = command(args).stdout(Stdio::piped()).spawn().unwrap();
+        Self::of_command(command(args).arg("--no-browser"))
+    }
+
+    fn of_command(command: &mut Command) -> Self {
+        let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         let output = process.stdout.take().unwrap();
         BufReader::new(output).read_line(&mut line).unwrap();
@@ -251,6 +255,53 @@ fn recordings_are_served_at_the_printed_address() {
     // There is no log beside it, so nothing is paired without being asked.
     assert!(described.contains("runtime.jsonl"), "{described}");
     assert!(serving.request("GET /other").starts_with("HTTP/1.1 404 "));
+    let page = serving.request("GET /");
+    assert!(page.contains("Content-Type: text/html"), "{page}");
+    assert!(page.contains("<title>Player</title>"), "{page}");
+}
+
+/// The desktop has a program that opens addresses, here one that notes them.
+#[cfg(unix)]
+#[test]
+fn the_browser_is_opened_only_if_it_is_wanted_and_there_is_a_desktop() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let opened = directory.path().join("opened");
+    for name in ["xdg-open", "open"] {
+        let program = directory.path().join(name);
+        let text = format!(
+            "#!/bin/sh\necho \"$1\" >'{0}.new'\nmv '{0}.new' '{0}'\n",
+            opened.display()
+        );
+        std::fs::write(&program, text).unwrap();
+        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:/usr/bin:/bin", directory.path().display());
+    let start = |args: &[&str], display: &str| {
+        let mut command = command(args);
+        command
+            .env("PATH", &path)
+            .env("DISPLAY", display)
+            .env_remove("WAYLAND_DISPLAY");
+        Serving::of_command(&mut command)
+    };
+    let file = recording("valid.h5");
+    let quiet = start(&[&file, "--no-browser"], ":0");
+    let without_desktop = cfg!(target_os = "linux").then(|| start(&[&file], ""));
+    // Both had the same time to do something wrong as this one needs.
+    let serving = start(&[&file], ":0");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !opened.exists() {
+        assert!(Instant::now() < deadline, "nothing was opened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let expected = format!("http://127.0.0.1:{}/\n", serving.port);
+    assert_eq!(std::fs::read_to_string(&opened).unwrap(), expected);
+    drop((quiet, without_desktop));
 }
 
 #[test]
@@ -290,6 +341,7 @@ fn impossible_ways_to_play_are_usage_errors() {
         (vec!["--port", "99999", &file], "99999"),
         (vec!["--port", "0x", &file], "0x"),
         (vec!["--port", "0"], "--directory"),
+        (vec!["--no-browser"], "--directory"),
         (vec![&directory], "use --directory"),
     ] {
         let output = viewer(&args);
