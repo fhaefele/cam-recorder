@@ -163,8 +163,6 @@ impl TryFrom<RequestFields> for Request {
                     .boundary_committed_ns
                     .ok_or_else(|| required("boundary_committed_ns"))?,
             }
-        } else if fields.rejection_reason.as_ref() != Some(&fields.decision) {
-            return Err("the rejection_reason is not the decision".into());
         } else {
             Decision::Rejected {
                 reason: fields.decision.into(),

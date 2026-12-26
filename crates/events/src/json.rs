@@ -136,19 +136,26 @@ impl<'de> Visitor<'de> for ValueVisitor {
 /// Checks that `source` really said what was read from it.
 ///
 /// Serde reads a missing key of an optional value as nothing, and a list as an
-/// object by the order of its fields. So everything that would be written for
+/// object by the order of its fields. A value that contradicts another one can
+/// also be dropped while reading. So everything that would be written for
 /// `value` has to be in `source`, under the same keys. Other keys are allowed.
+/// Numbers can be written in another way than they were read.
 pub(crate) fn confirm(value: &impl Serialize, source: &Fields) -> Result<(), String> {
     fn within(written: &Value, source: &Value, key: &str) -> Result<(), String> {
-        match (written, source) {
-            (Value::Object(written), Value::Object(source)) => all(written, source),
-            (Value::Object(_), _) => Err(format!("`{key}` is not an object")),
+        let same = match (written, source) {
+            (Value::Object(written), Value::Object(source)) => return all(written, source),
+            (Value::Object(_), _) => return Err(format!("`{key}` is not an object")),
             (Value::Array(written), Value::Array(source)) if written.len() == source.len() => {
                 let mut pairs = written.iter().zip(source);
-                pairs.try_for_each(|(written, source)| within(written, source, key))
+                return pairs.try_for_each(|(written, source)| within(written, source, key));
             }
-            (Value::Array(_), _) => Err(format!("`{key}` is not the list that was read")),
-            _ => Ok(()),
+            (Value::Number(_), Value::Number(_)) => true,
+            _ => written == source,
+        };
+        if same {
+            Ok(())
+        } else {
+            Err(format!("`{key}` contradicts the rest of the event"))
         }
     }
     fn all(written: &Fields, source: &Fields) -> Result<(), String> {

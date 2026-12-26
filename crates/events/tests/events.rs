@@ -308,14 +308,23 @@ fn damaged_measurement_keys_are_not_missing_measurements() {
 }
 
 #[test]
-fn a_rejection_that_contradicts_its_decision_is_not_read() {
-    let rejected = SESSION
-        .lines()
-        .find(|line| line.contains("\"decision\":\"capturing_post\""))
-        .unwrap();
-    let changed = rejected.replacen("capturing_post", "writer_busy", 1);
-    let (body, _) = read_changed(rejected, &changed);
-    assert!(matches!(body, Decoded::Invalid(_)), "{body:?}");
+fn a_request_is_not_read_if_it_contradicts_its_decision() {
+    let line_with = |text: &str| SESSION.lines().find(|line| line.contains(text)).unwrap();
+    let rejected = line_with("\"decision\":\"capturing_post\"");
+    let accepted = line_with("\"decision\":\"accepted\"");
+    for (line, key, value) in [
+        (rejected, "decision", json!("writer_busy")),
+        (rejected, "rejection_reason", Value::Null),
+        (rejected, "event_id", json!("/data/clip.h5")),
+        (rejected, "boundary_committed_ns", json!(5)),
+        (accepted, "rejection_reason", json!("writer_busy")),
+    ] {
+        let mut fields: Value = serde_json::from_str(line).unwrap();
+        fields[key] = value;
+        let (body, end) = read_changed(line, &fields.to_string());
+        assert!(matches!(body, Decoded::Invalid(_)), "{key}: {body:?}");
+        assert!(matches!(end, SessionEnd::Unknown(_)));
+    }
 }
 
 /// Calls `visit` with a pointer to every object within a value.
