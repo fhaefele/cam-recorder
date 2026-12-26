@@ -330,6 +330,20 @@ fn a_panic_on_any_thread_makes_the_outputs_safe_and_ends_the_process() {
     );
 }
 
+/// Nothing is left to wait for, and only a cleanup can stop the pulses.
+#[test]
+fn a_panic_while_the_board_is_opened_ends_the_process_at_once() {
+    let bench = Bench::new();
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Panic)],
+        ..bench.script()
+    });
+    let begin = Instant::now();
+    recorder.send(ToCameras::Open(request(2)));
+    assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
+    assert!(begin.elapsed() < OPENING_LIMIT);
+}
+
 /// The recorder's end of the socket stays open, as in a child that it started.
 #[test]
 fn a_dead_recorder_is_noticed_although_its_socket_is_open() {
