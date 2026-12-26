@@ -230,7 +230,13 @@ impl KeyMode {
 
     /// Whether the kernel still has the settings of the recorder.
     pub fn is_in_force(&self) -> bool {
-        tcgetattr(self.0.terminal.as_fd()).is_ok_and(|now| self.0.is_in_force(&now))
+        let Mode { settings, .. } = &*self.0;
+        tcgetattr(self.0.terminal.as_fd()).is_ok_and(|now| {
+            // Whoever changed the last two may have ended the protocol too.
+            self.0.is_in_force(&now)
+                && now.output_modes == settings.output_modes
+                && now.control_modes == settings.control_modes
+        })
     }
 
     /// Changes the terminal, or changes it again after another program used it. Fails

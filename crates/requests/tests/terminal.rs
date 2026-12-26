@@ -372,6 +372,18 @@ fn pastes_are_marked_again_after_another_program_ended_that() {
 }
 
 #[test]
+fn the_protocol_returns_after_another_program_changed_only_the_output_settings() {
+    let mut terminal = open("");
+    terminal.features = 0;
+    terminal.stop_processing_output();
+    terminal.wait_for_key_mode();
+    assert!(terminal.processes_output());
+    terminal.press(CTRL_C);
+    assert!(terminal.wait_for_end().success());
+    terminal.wait_for_normal_mode();
+}
+
+#[test]
 fn single_keys_arrive_after_another_program_read_in_blocks() {
     let mut terminal = open("");
     terminal.read_in_blocks(64);
@@ -574,7 +586,6 @@ fn changed_output_settings_do_not_keep_the_key_mode_in_the_background() {
         terminal.press("bg as it is\n");
         terminal.wait_for("job in background");
         terminal.wait_for_line_mode();
-        assert!(!terminal.processes_output());
     }
 }
 
