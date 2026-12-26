@@ -3,9 +3,9 @@
 use std::{ops::Range, time::Duration};
 
 use cam_recorder_timing::{
-    AuditDecision, CameraTiming, Delivery, FrameRate, GroupStatus, Inconclusive, InvalidSegment,
-    MissingFrames, PairingFault, PairingFaultCause, PairingMonitor, PulseRun, SegmentProof,
-    Unsettled, capture_deadline,
+    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, Delivery, FrameRate,
+    GroupStatus, Inconclusive, InvalidSegment, MissingFrames, PairingFault, PairingFaultCause,
+    PairingMonitor, PulseRun, QuietBoundary, SegmentProof, Unsettled, capture_deadline,
 };
 
 use crate::simulator::{Camera, Deviation, Rig};
@@ -909,6 +909,22 @@ fn frames_that_were_lost_or_not_observed_do_not_refute_the_run() {
     rig.stop_with(&mut run, &[all, all - 1]);
     assert!(!run.has_contradiction());
     assert_eq!(judge(segment, &run), SegmentProof::Proven);
+}
+
+#[test]
+#[should_panic = "the baseline counts the frames of every camera"]
+fn a_baseline_with_another_number_of_cameras_is_refused() {
+    let timing = Camera::steady(1).timing();
+    let reading = BoundaryReading {
+        pulse_count: 0,
+        cameras: vec![CameraDeliveries {
+            received: 0,
+            queued: 0,
+        }],
+    };
+    let baseline = QuietBoundary::settled(&reading, reading.clone()).unwrap();
+    let rate = FrameRate::from_hz(200.0).unwrap();
+    PulseRun::begin(rate, &[timing; 2], baseline);
 }
 
 #[test]

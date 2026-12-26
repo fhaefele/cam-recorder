@@ -76,8 +76,13 @@ impl PulseRun {
     ///
     /// # Panics
     ///
-    /// If `cameras` is empty.
+    /// If `cameras` is empty or the baseline has another number of cameras.
     pub fn begin(rate: FrameRate, cameras: &[CameraTiming], baseline: QuietBoundary) -> Self {
+        assert_eq!(
+            baseline.camera_count(),
+            cameras.len(),
+            "the baseline counts the frames of every camera"
+        );
         Self {
             pairing: PairingMonitor::new(rate, cameras),
             pulses: PulseAudit::begin(rate, baseline),

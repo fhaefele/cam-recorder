@@ -139,6 +139,10 @@ impl std::error::Error for Unsettled {}
 pub struct QuietBoundary(BoundaryReading);
 
 impl QuietBoundary {
+    pub(crate) fn camera_count(&self) -> usize {
+        self.0.cameras.len()
+    }
+
     /// Accepts two equal readings with empty queues. The caller stops the pulses
     /// first and leaves enough time between the readings for exposure, readout
     /// and transfer of a frame.
