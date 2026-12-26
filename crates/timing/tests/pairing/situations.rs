@@ -6,7 +6,7 @@ use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
     GroupStatus, Inconclusive, InvalidSegment, MissingFrames, OtherCapture, PairingFault,
     PairingFaultCause, PairingMonitor, PulseRun, QuietBoundary, SegmentProof, Unsettled,
-    WrongBaseline, capture_deadline,
+    UnsettledReason, WrongBoundary, capture_deadline,
 };
 
 use crate::simulator::{Camera, Deviation, Rig, Run};
@@ -846,18 +846,32 @@ fn counts_that_do_not_belong_to_the_groups_prove_nothing() {
     let (mut run, _, _) = play(&rig);
     shorter.stop(&mut run);
     assert_eq!(judge(START..last + 1, &run), SegmentProof::Refuted);
+}
 
-    let mut more_cameras = Rig::at(200.0, vec![Camera::steady(last + 1); 3]);
-    more_cameras.capture = rig.capture;
+#[test]
+fn a_final_reading_of_other_cameras_is_refused_and_a_right_one_still_decides() {
+    // Camera 1 skips the last pulse, so nothing but the counts can show it.
+    let all = START + 13;
+    let skipping = Camera::steady(all).skipping(&[all - 1]);
+    let rig = Rig::at(200.0, vec![Camera::steady(all), skipping]);
+    let segment = START..all - 1;
     let (mut run, _, _) = play(&rig);
-    more_cameras.stop(&mut run);
+    for counts in [&[all - 1; 3][..], &[all]] {
+        let refused = run.try_to_stop(all, counts);
+        assert_eq!(
+            refused,
+            Err(WrongBoundary::OtherCameras {
+                counted_cameras: counts.len(),
+                cameras: 2,
+            })
+        );
+        assert_eq!(run.audit(), None);
+        assert_eq!(judge(segment.clone(), &run), SegmentProof::Proven);
+    }
     assert_eq!(
-        run.audit(),
-        Some(&AuditDecision::Inconclusive(
-            Inconclusive::FramesNotComparable
-        ))
+        judge_after_the_stop(segment, &mut run, &rig),
+        SegmentProof::Refuted
     );
-    assert_eq!(judge(START..last + 1, &run), SegmentProof::Open);
 }
 
 #[test]
@@ -931,7 +945,13 @@ fn a_baseline_of_other_cameras_or_another_capture_is_refused() {
     };
     let settled = |earlier, later| QuietBoundary::settled(&reading(earlier), reading(later));
     let (own, other) = (CaptureId(8), CaptureId(7));
-    assert_eq!(settled(other, own), Err(Unsettled::DifferentCaptures));
+    assert_eq!(
+        settled(other, own),
+        Err(Unsettled {
+            capture: own,
+            reason: UnsettledReason::DifferentCaptures { earlier: other },
+        })
+    );
     let rate = FrameRate::from_hz(200.0).unwrap();
     let begin = |cameras: &[CameraTiming], capture| {
         let baseline = settled(capture, capture).unwrap();
@@ -941,11 +961,11 @@ fn a_baseline_of_other_cameras_or_another_capture_is_refused() {
     let error = begin(&[timing; 2], own).unwrap();
     assert_eq!(
         error.to_string(),
-        "the frame counts before the start are for 1 cameras, not for 2"
+        "the frame counts are for 1 cameras, not for 2"
     );
     assert_eq!(
         begin(&[timing], other),
-        Some(WrongBaseline::OtherCapture(OtherCapture {
+        Some(WrongBoundary::OtherCapture(OtherCapture {
             expected: own,
             received: other,
         }))
@@ -979,6 +999,48 @@ fn a_stop_decides_once_and_only_about_its_own_run() {
     previous.stop(&mut run);
     run.stop_unsettled();
     assert_eq!(judge(22..23, &run), SegmentProof::Refuted);
+}
+
+#[test]
+fn a_segment_cannot_be_judged_by_another_run() {
+    // Both runs have received a group of this number, and it is right in one of them.
+    let skipping = Camera::steady(24).skipping(&[22]);
+    let first = Rig::at(200.0, vec![Camera::steady(24), skipping]);
+    let second = Rig::at(200.0, vec![Camera::steady(23); 2]);
+    let (mut run, _, _) = play(&first);
+    let (other_run, _, _) = play(&second);
+    let segment = run.segment(22..23);
+    assert!(first.is_torn(22));
+    first.stop(&mut run);
+    assert_eq!(run.judge_segment(&segment), Ok(SegmentProof::Refuted));
+    let other = OtherCapture {
+        expected: second.capture,
+        received: first.capture,
+    };
+    assert_eq!(
+        other_run.judge_segment(&segment),
+        Err(InvalidSegment::OtherCapture(other))
+    );
+    assert_eq!(judge(22..23, &other_run), SegmentProof::Proven);
+    // Groups of two runs make no segment.
+    assert!(other_run.segment(20..21).through(&segment).is_err());
+}
+
+#[test]
+fn a_boundary_of_another_capture_that_did_not_settle_changes_nothing() {
+    let (mut run, _) = settled(START + 5);
+    let own = run.segment(0..1).capture();
+    let other = CaptureId(u64::MAX);
+    let refused = Err(WrongBoundary::OtherCapture(OtherCapture {
+        expected: own,
+        received: other,
+    }));
+    let queued = UnsettledReason::FramesQueued { camera: 0 };
+    let mixed = UnsettledReason::DifferentCaptures { earlier: other };
+    for (capture, reason) in [(other, queued), (own, mixed)] {
+        assert_eq!(run.give_up(Unsettled { capture, reason }), refused);
+        assert_eq!(run.audit(), None);
+    }
 }
 
 #[test]
@@ -1318,6 +1380,56 @@ fn groups_resolved_by_the_group_of_a_skip_are_confirmed() {
 }
 
 #[test]
+fn an_unusable_clock_keeps_the_losses_that_earlier_frames_have_proven() {
+    // No delay is as long as the pause of camera 1, but only one frame shows it.
+    let first = START + 3;
+    for (skips, proven) in [(16, 0), (17, 1), (20, 4)] {
+        let skipped: Vec<_> = (first..first + skips).collect();
+        let all = first + skips + 2;
+        let camera = Camera::steady(all).skipping(&skipped);
+        let rig = Rig::at(200.0, vec![Camera::steady(all), camera]);
+        for clock in unusable_clocks() {
+            let mut groups = rig.groups();
+            let before = groups[first][1].unwrap().timestamp_ns;
+            groups[first + 1][1].as_mut().unwrap().timestamp_ns = clock(before);
+            // The driver has lost a frame just then as well.
+            for lost in [0, 1] {
+                groups[first + 1][1].as_mut().unwrap().number += lost;
+                let mut run = rig.begin();
+                for group in &groups[..=first] {
+                    run.observe(group).unwrap();
+                }
+                let fault = run.observe(&groups[first + 1]).unwrap_err();
+                let expected = missing(1, proven + lost);
+                let expected = [expected].into_iter().filter(|_| proven + lost > 0);
+                assert_eq!(fault.missing, Vec::from_iter(expected), "{skips}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_pause_is_counted_with_the_exact_rate() {
+    // The rounded period is 0.01 % too long, and the generator may be 0.02 % off.
+    let skips = 5000;
+    let skipped: Vec<_> = (START..START + skips).collect();
+    let mut camera = Camera::steady(START + skips + 2);
+    (camera.exposure_us, camera.readout_us) = (1.0, 1.0);
+    let mut rig = Rig::at(250_030.0, vec![camera.clone(), camera.skipping(&skipped)]);
+    for slow_ppm in [0.0, 200.0, -200.0] {
+        rig.slow_ppm = slow_ppm;
+        let fault = fault(&rig);
+        let [loss] = fault.missing[..] else {
+            panic!("{fault:?}")
+        };
+        let skips = skips as u64;
+        let most = loss.at_most.unwrap();
+        assert!(loss.at_least <= skips && skips <= most, "{loss:?}");
+        assert!(loss.at_least >= skips - 20 && most <= skips + 3, "{loss:?}");
+    }
+}
+
+#[test]
 fn a_missing_timestamp_excuses_no_mismatch() {
     let rig = Rig::at(
         200.0,
@@ -1345,8 +1457,10 @@ fn a_range_that_is_no_segment_is_an_error() {
     let (run, _) = settled(START + 5);
     let start = START as u64;
     let judged = |groups: Range<u64>| run.judge(groups);
+    // Joined in the wrong order.
+    let (first, last) = (run.segment(start..start + 1), run.segment(20..21));
+    assert_eq!(last.through(&first).unwrap().numbers(), 20..start + 1);
     assert_eq!(judged(start..start + 5), Ok(SegmentProof::Proven));
-    assert_eq!(judged(start..start + 6), Err(InvalidSegment::NotReceived));
     assert_eq!(judged(start + 2..start + 2), Err(InvalidSegment::Empty));
     assert_eq!(judged(0..start + 5), Err(InvalidSegment::Settling));
 }
