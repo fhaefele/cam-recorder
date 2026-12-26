@@ -271,8 +271,9 @@ pub fn restore_terminal_in_crash() -> io::Result<Handlers> {
 /// stack, and lets every other fault end the process.
 ///
 /// Its function has no name to compare, so this compares the signal, the flags, and that
-/// the function is part of the program and not of a loaded library. Another handler that
-/// looks the same still runs, after the terminal is restored.
+/// the function is part of the program and not of a loaded library. Another handler in the
+/// program itself with the same flags would be taken for Rust's. It would still run after
+/// a fault, but not when a process sends the signal. The recorder contains none.
 fn is_rust_fault_handler(signal: c_int, action: &libc::sigaction) -> bool {
     // The C library adds it.
     const SA_RESTORER: c_int = 0x0400_0000;

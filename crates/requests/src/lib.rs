@@ -5,9 +5,9 @@
 //! - [`FrontInput`] turns samples of Front GPI0 into requests. It is a plain value
 //!   without a thread, for whoever receives the samples.
 //!
-//! None of them decides whether a request is accepted. They tell when it was made,
-//! so that the session can refuse a request from before it was armed even if it
-//! learns about it later.
+//! None of them decides whether a request is accepted. They tell when they noticed it, so
+//! that the session can refuse a request from before it was armed even if it learns about
+//! it later.
 //!
 //! ```no_run
 //! # fn session(recording: &cam_recorder_config::Recording) -> Result<(), Box<dyn std::error::Error>> {
@@ -54,8 +54,12 @@ pub use time::MonotonicNanos;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordingRequest {
     pub source: RequestSource,
-    /// When the request reached the computer: the first byte of the key, or the
-    /// first sample with the active level.
+    /// When the recorder read the first byte of the key, or the time of the first sample
+    /// with the active level.
+    ///
+    /// A key may have waited in the terminal before that, so it can be older than this
+    /// says. A key that was typed while [`Keyboard::open`] waited for the terminal has the
+    /// time when the wait began, so it counts as too early rather than too late.
     pub detected: MonotonicNanos,
 }
 

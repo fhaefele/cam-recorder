@@ -60,7 +60,8 @@ const RETRY: Duration = Duration::from_millis(200);
 /// recorder. It may then show no typed text, and it sends sequences instead of control
 /// characters until it is reset from the menu of its window or closed, or until the
 /// recorder continues. A recorder that continues in the background gives the terminal
-/// back, and takes it again in the foreground.
+/// back, and takes it again in the foreground. If the shell has set a keyboard mode of its
+/// own by then, giving it back overwrites that, because the recorder cannot know it.
 ///
 /// # Blocking
 ///

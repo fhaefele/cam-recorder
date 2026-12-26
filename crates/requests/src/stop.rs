@@ -45,8 +45,9 @@ pub(crate) struct Handling {
 }
 
 impl StopSignals {
-    /// The receiver gets the inputs of the signals and of a keyboard that is opened
-    /// with them, in the order they happened.
+    /// The receiver gets the inputs of the signals and of a keyboard that is opened with
+    /// them. Keys arrive in the order they were typed, but a signal can overtake a key
+    /// from before it. A stop ends the session in either order.
     pub fn install() -> io::Result<(Self, Receiver<Input>)> {
         let installed = Installed::claim()?;
         let mut signals = vec![libc::SIGINT, libc::SIGTERM];
