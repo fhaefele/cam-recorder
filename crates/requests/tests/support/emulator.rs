@@ -85,7 +85,7 @@ impl Emulator {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let has_terminal = program != "other session";
-        let blocks_signals = program == "blocked signals";
+        let blocks_signals = program.ends_with("blocked signals");
         // SAFETY: The calls may run in a signal handler, as a new process requires.
         unsafe {
             command.pre_exec(move || {

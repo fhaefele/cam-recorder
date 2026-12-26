@@ -236,6 +236,17 @@ pub fn restore_terminal_in_crash() -> io::Result<Handlers> {
         libc::SIGXCPU,
         libc::SIGXFSZ,
     ];
+    // The kernel does not call a handler for a fault while its signal is blocked, as a parent
+    // process can leave it. Threads that start later inherit this.
+    accept_in_this_thread(&[
+        libc::SIGBUS,
+        libc::SIGFPE,
+        libc::SIGILL,
+        libc::SIGSEGV,
+        libc::SIGSYS,
+        libc::SIGTRAP,
+    ]);
+
     static AT_EXIT: Once = Once::new();
     AT_EXIT.call_once(|| {
         // SAFETY: The function does not unwind. A failure to register only leaves out
@@ -350,8 +361,7 @@ pub fn without_job_control<T>(work: impl FnOnce() -> T) -> T {
 
 /// Makes sure that `signals` reach the process even if it was started with them blocked.
 ///
-/// One thread that takes them is enough. All others keep the mask, and so do the programs
-/// that they start.
+/// For a signal from another process, one thread that takes it is enough.
 pub fn accept_in_this_thread(signals: &[c_int]) {
     // SAFETY: The set is valid. The handlers may run in any thread.
     unsafe {

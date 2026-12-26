@@ -161,6 +161,7 @@ fn the_terminal_is_restored_however_the_program_ends() {
         ("exit", Some(7), None),
         ("abort", None, Some(Signal::ABORT)),
         ("fault", None, Some(Signal::SEGV)),
+        ("fault with blocked signals", None, Some(Signal::SEGV)),
         ("overflow", None, Some(Signal::ABORT)),
     ] {
         let mut terminal = open(reaction);

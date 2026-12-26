@@ -123,7 +123,7 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
             }
             Some("exit") => exit(7),
             Some("abort") => std::process::abort(),
-            Some("fault") => fault(),
+            Some("fault" | "fault with blocked signals") => fault(),
             Some("overflow") => println!("{}", overflow(1)),
             Some("other thread") => {
                 thread::spawn(|| panic!("a writer panicked"))

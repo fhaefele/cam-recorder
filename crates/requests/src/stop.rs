@@ -24,6 +24,9 @@ use crate::{
 /// signals end or suspend the process at once. A [`Keyboard`](crate::Keyboard) keeps it
 /// alive too.
 ///
+/// Install it before other threads start. They inherit that faults are not blocked, without
+/// which the terminal would not come back after one.
+///
 /// `SIGHUP` stays ignored if it was ignored when the program started, as `nohup`
 /// does.
 #[derive(Debug)]
