@@ -15,7 +15,8 @@ const BASH: &str = r#"
     registered=$(complete -p "$NAME")
     registered=${registered#*-F }
     for line; do
-        read -ra COMP_WORDS <<< "$line"
+        # bash also ends a word at an equals sign.
+        read -ra COMP_WORDS <<< "${line//=/ = }"
         [[ $line == *' ' ]] && COMP_WORDS+=("")
         COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
         COMPREPLY=()
@@ -120,8 +121,11 @@ fn completed(shell: &str, program: &str, lines: &[&str]) -> Option<Vec<BTreeSet<
         if reply.is_empty() {
             finished.push(mem::take(&mut current));
         } else {
-            // Shells mark a directory or an option with a value in several ways.
-            current.insert(reply.trim_end_matches(['/', '=', ' ']).to_owned());
+            // Shells mark a directory or an option with a value in several ways,
+            // and some repeat the option before a value.
+            let reply = reply.trim_end_matches(['/', '=', ' ']);
+            let value = reply.rsplit_once('=').map_or(reply, |(_, value)| value);
+            current.insert(value.to_owned());
         }
     }
     Some(finished)

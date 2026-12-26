@@ -18,6 +18,8 @@ fn shells_complete_files_commands_and_the_options_of_each() {
             ("--watch --dir", &["--directory"], &[]),
             ("synthetic.h5 syn", &["synthetic.h5"], &[]),
             ("synthetic.h5 --", &["--port", "--no-browser"], &["--json"]),
+            ("a.h5 b.h5 --", &["--port", "--no-browser"], &["--json"]),
+            ("--color=al", &["always"], &["never"]),
             ("inspect --", &["--json", "--effective-toml"], &["--watch"]),
             ("inspect syn", &["synthetic.h5"], &[]),
             ("self ", &["completion", "update"], &["inspect", "help"]),

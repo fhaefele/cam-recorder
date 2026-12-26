@@ -17,6 +17,9 @@ pub(crate) enum ShellName {
 }
 
 pub(crate) fn code(shell: ShellName, command: &Command) -> String {
+    // The generator also offers commands that the help does not show.
+    let offered = command.get_subcommands().filter(|own| !own.is_hide_set());
+    let command = &without_commands(command).subcommands(offered.cloned());
     match shell {
         ShellName::Bash => bash(command),
         ShellName::Zsh => zsh(command),
@@ -33,11 +36,18 @@ fn generated(shell: Shell, mut command: Command) -> String {
 }
 
 /// Two spellings of a name with a hyphen would complete the commands but not
-/// their options.
+/// their options. For `--color=al`, bash gives the three words `--color`, `=` and
+/// `al`.
 fn bash(command: &Command) -> String {
     let name = command.get_name();
     let [wrong, right] = ["__subcmd__", "__"].map(|hyphen| name.replace('-', hyphen));
-    generated(Shell::Bash, command.clone()).replace(&wrong, &right)
+    generated(Shell::Bash, command.clone())
+        .replace(&wrong, &right)
+        .replacen(
+            "    prev=\"$3\"\n",
+            "    prev=\"$3\"\n    [[ $prev == = ]] && prev=\"${COMP_WORDS[COMP_CWORD-2]}\"\n",
+            1,
+        )
 }
 
 /// A program that takes a command or files would look for the command behind the
@@ -57,7 +67,9 @@ fn zsh(command: &Command) -> String {
         .find(ARGUMENTS)
         .map(|start| &files[start..])
         .and_then(|rest| rest.split_once(ARGUMENTS_END))
-        .map_or("", |(arguments, _)| arguments);
+        .map_or("", |(arguments, _)| arguments)
+        // With two colons, nothing but files would follow the second one.
+        .replace("'*::", "'*:");
     generated(Shell::Zsh, without_positionals(command))
         .replacen(
             &format!("\":: :_{name}_commands\""),
