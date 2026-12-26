@@ -1004,15 +1004,42 @@ fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
                 "transport_counters_after": counters(after.clone()), "recorder_state": "armed",
                 "transport_counter_errors": {"before": null, "after": null}}),
         );
+        run.record("after", End::Valid);
         run.stop();
         let report = run.report();
         assert_eq!(
             states(&report),
-            [("before", Valid), ("one", state)],
+            [("before", Valid), ("one", state), ("after", state)],
             "{before} {after}"
         );
         assert_eq!(report.outcome(), outcome, "{before} {after}");
     }
+}
+
+#[test]
+fn a_camera_that_has_counters_only_after_a_recording_is_shown() {
+    let values = json!({"trigger_input_count": 0, "camera_trigger_output_count": 9,
+        "overflow_count": 7, "camera_frame_lost_count": 0, "camera_frame_corrupt_count": 0,
+        "trigger_ack_missing_count": 0, "period_limit_violations": 0,
+        "frame_trigger_missed_count": 0, "missing_camera_response_count": 0,
+        "unavailable_reasons": {}, "raw_diagnostics": {}});
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.about(
+        "one",
+        "publication-continuity",
+        json!({"frame_ids_before": {}, "frame_id_sources": {}, "frame_ids_after": {},
+            "transport_counters_before": {"SYN-A": values},
+            "transport_counters_after": {"SYN-A": values, "SYN-C": values},
+            "recorder_state": "armed",
+            "transport_counter_errors": {"before": null, "after": null}}),
+    );
+    run.stop();
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Explained);
+    let text = report.text();
+    let sentence = "overflow_count of camera SYN-C was unknown before and 7 after it";
+    assert!(text.contains(sentence), "{text}");
 }
 
 /// The interval is measured, so it is never exactly two periods.
