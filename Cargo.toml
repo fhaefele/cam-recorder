@@ -20,6 +20,7 @@ undocumented_unsafe_blocks = "deny"
 [workspace.dependencies]
 cam-recorder-config = { path = "crates/config" }
 cam-recorder-display = { path = "crates/display" }
+cam-recorder-events = { path = "crates/events" }
 cam-recorder-images = { path = "crates/images" }
 cam-recorder-model = { path = "crates/model" }
 cam-recorder-playback = { path = "crates/playback" }

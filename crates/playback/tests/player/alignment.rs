@@ -1,0 +1,189 @@
+use crate::{
+    browser::Browser,
+    synthetic::{Camera, PERIOD_NS, Recording},
+};
+use serde_json::json;
+use std::{fs, path::Path};
+
+/// The frames that are shown at every position, checked by their samples.
+fn shown(browser: &Browser, recording: &Recording, order: &str) -> Vec<String> {
+    let count = browser.recording()[order]["position_count"]
+        .as_u64()
+        .unwrap();
+    let id = browser.recording()["recording_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let position = |position| browser.frame(&id, position, order).unwrap();
+    let positions: Vec<_> = (0..count).map(position).collect();
+    let camera = |(index, camera): (usize, &Camera)| {
+        let cells = positions.iter().map(|shown| match shown.picture(index) {
+            Ok(picture) => {
+                let mut frames = 0..camera.frames.len();
+                let frame = frames.find(|&f| camera.samples(recording.shade, f) == picture.samples);
+                frame.unwrap().to_string()
+            }
+            Err(state) => state.replace("missing", "-").replace("uncertain", "?"),
+        });
+        cells.collect::<Vec<_>>().join(" ")
+    };
+    recording.cameras.iter().enumerate().map(camera).collect()
+}
+
+fn written(recording: &Recording) -> (tempfile::TempDir, Browser) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write_with_log(&path);
+    let browser = Browser::of_files(&[&path]);
+    (directory, browser)
+}
+
+#[test]
+fn a_camera_that_is_one_frame_behind_is_paired_by_time_and_its_gap_stays_visible() {
+    let recording = Recording::new(vec![Camera::new(1, 0..8), Camera::new(2, 1..9)]);
+    let (_directory, browser) = written(&recording);
+
+    let described = browser.recording();
+    assert_eq!(described["alignment"], "timestamps");
+    assert_eq!(described["timestamps"]["first_trigger_relative"], -2);
+    assert_eq!(described["recorded"]["position_count"], 8);
+    assert_eq!(
+        shown(&browser, &recording, "timestamps"),
+        ["0 1 2 3 4 5 6 7 -", "- 0 1 2 3 4 5 6 7"]
+    );
+    // This order pairs different pulses, so the browser has to ask for it.
+    assert_eq!(
+        shown(&browser, &recording, "recorded"),
+        ["0 1 2 3 4 5 6 7", "0 1 2 3 4 5 6 7"]
+    );
+}
+
+#[test]
+fn a_skipped_pulse_and_a_late_stretch_are_marked_and_not_filled() {
+    let mut late = Camera::new(2, (0..4).chain(5..12));
+    for (frame, late_ns) in [(6, 1_600_000), (7, 1_200_000), (8, 700_000)] {
+        late.frames[frame].late_ns = late_ns;
+    }
+    let recording = Recording::new(vec![Camera::new(1, 0..11), late]);
+    let (_directory, browser) = written(&recording);
+    assert_eq!(
+        shown(&browser, &recording, "timestamps"),
+        ["0 1 2 3 4 5 6 7 8 9 10 -", "0 1 2 3 - 4 5 ? ? ? 9 10"]
+    );
+}
+
+#[test]
+fn a_lost_image_leaves_a_hole_in_both_orders() {
+    let mut recording = Recording::simple(3);
+    recording.cameras[1].frames[4].is_lost = true;
+    let (_directory, browser) = written(&recording);
+    assert_eq!(browser.recording()["valid"], false);
+    assert_eq!(browser.recording()["losses"].as_array().unwrap().len(), 1);
+    for order in ["timestamps", "recorded"] {
+        assert_eq!(
+            shown(&browser, &recording, order),
+            ["0 1 2 3 4 5 6 7 8 9", "0 1 2 3 - 5 6 7 8 9"],
+            "{order}"
+        );
+    }
+}
+
+/// Without the correction, the images of camera 2 look one pulse late.
+#[test]
+fn exposure_and_readout_times_are_taken_out_first() {
+    let mut recording = Recording::simple(0);
+    recording.cameras[1].exposure_us += 1500.0;
+    recording.cameras[1].readout_us += PERIOD_NS as f64 / 1000.0 - 1500.0;
+    let (_directory, browser) = written(&recording);
+    let both = "0 1 2 3 4 5 6 7 8 9";
+    assert_eq!(shown(&browser, &recording, "timestamps"), [both, both]);
+}
+
+#[test]
+fn without_a_usable_log_the_reason_is_given_and_nothing_is_guessed() {
+    let recording = Recording::simple(0);
+    let missing_time = |log: String| {
+        log.replace(
+            "\"sensor_readout_time_us\":2000.0",
+            "\"sensor_readout_time_us\":null",
+        )
+    };
+    let other_session = |log: String| log.replace("\"detected_ns\":9", "\"detected_ns\":8");
+    let other_region = |log: String| log.replace("[0,0,7,5]", "[0,0,7,6]");
+    type Change<'a> = &'a dyn Fn(String) -> String;
+    let cases: [(Option<Change>, &str); 4] = [
+        (None, "no readable runtime.jsonl"),
+        (Some(&missing_time), "no sensor readout time"),
+        (Some(&other_session), "does not contain its request"),
+        (Some(&other_region), "set up differently"),
+    ];
+    for (change, reason) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.h5");
+        recording.write(&path);
+        if let Some(change) = change {
+            let log = recording.log(&path);
+            let changed = change(log.clone());
+            assert_ne!(changed, log);
+            fs::write(directory.path().join("runtime.jsonl"), changed).unwrap();
+        }
+        let browser = Browser::of_files(&[&path]);
+        let described = browser.recording();
+        assert_eq!(described["alignment"], json!(null));
+        let error = described["timestamps"]["error"].as_str().unwrap();
+        assert!(error.contains(reason), "{error}");
+        let id = described["recording_id"].as_str().unwrap();
+        assert_eq!(browser.frame(id, 0, "timestamps").err().unwrap(), error);
+        assert_eq!(shown(&browser, &recording, "recorded").len(), 2);
+    }
+}
+
+/// The images would be paired rightly, but with wrong numbers.
+#[test]
+fn a_trigger_that_contradicts_the_window_is_refused_in_both_orders() {
+    let mut recording = Recording::simple(0);
+    recording.boundary_error = 1;
+    let (_directory, browser) = written(&recording);
+    let described = browser.recording();
+    assert_eq!(described["alignment"], json!(null));
+    for order in ["timestamps", "recorded"] {
+        let error = described[order]["error"].as_str().unwrap();
+        assert!(error.contains("contradicts"), "{order}: {error}");
+    }
+}
+
+#[test]
+fn an_unmeasured_clock_is_used_for_equal_cameras_only() {
+    let mut recording = Recording::simple(0);
+    recording.clock = "gentl-buffer-acquisition";
+    let (_directory, browser) = written(&recording);
+    assert_eq!(browser.recording()["alignment"], "timestamps");
+
+    recording.cameras[1].exposure_us += 1.0;
+    let (_directory, browser) = written(&recording);
+    let error = &browser.recording()["timestamps"]["error"];
+    assert!(error.as_str().unwrap().contains("differ"), "{error}");
+}
+
+#[test]
+fn one_camera_needs_no_log() {
+    let recording = Recording::new(vec![Camera::new(3, 0..4)]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let browser = Browser::of_files(&[&path]);
+    assert_eq!(browser.recording()["alignment"], "recorded");
+    assert_eq!(shown(&browser, &recording, "recorded"), ["0 1 2 3"]);
+}
+
+#[test]
+fn a_moved_session_keeps_its_alignment() {
+    let recording = Recording::simple(0);
+    let directory = tempfile::tempdir().unwrap();
+    let (old, new) = (directory.path().join("old"), directory.path().join("new"));
+    fs::create_dir(&old).unwrap();
+    recording.write_with_log(&old.join("clip.h5"));
+    fs::rename(&old, &new).unwrap();
+    let browser = Browser::of_files(&[Path::new(&new.join("clip.h5"))]);
+    assert_eq!(browser.recording()["alignment"], "timestamps");
+}

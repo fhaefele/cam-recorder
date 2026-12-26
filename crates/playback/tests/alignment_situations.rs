@@ -141,8 +141,9 @@ fn constant_differences_are_not_explained_away() {
 
 #[test]
 fn recordings_that_cannot_be_judged_are_refused() {
+    type Change = fn(&mut [CameraFrames]);
     let good = cameras([STEADY, STEADY]);
-    let refused = |rate_hz: f64, change: fn(&mut [CameraFrames])| {
+    let refused = |rate_hz: f64, change: Change| {
         let mut cameras = good.clone();
         change(&mut cameras);
         align(rate_hz, &cameras).unwrap_err()
@@ -150,7 +151,7 @@ fn recordings_that_cannot_be_judged_are_refused() {
     for rate_hz in [0.0, -200.0, 1001.0, f64::NAN, f64::INFINITY] {
         assert_eq!(refused(rate_hz, |_| ()), AlignmentError::Rate, "{rate_hz}");
     }
-    let cases: [(fn(&mut [CameraFrames]), AlignmentError); 7] = [
+    let cases: [(Change, AlignmentError); 7] = [
         (
             |c| c[1].frames[3].time_ns -= 6_000_000,
             AlignmentError::TimeWentBack,

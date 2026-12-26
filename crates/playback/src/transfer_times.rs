@@ -1,0 +1,145 @@
+//! The transfer times of a recording, made comparable between its cameras.
+
+use crate::{
+    alignment::{CameraFrames, Frame},
+    session_log,
+};
+use cam_recorder_recording::{Camera, Contents, ObservedFrame, Recording};
+use std::path::Path;
+
+/// A clock that stamps the transfers of all cameras.
+#[derive(Clone, Copy, PartialEq)]
+enum Clock {
+    /// Stamps the end of a transfer.
+    SdkTransfer,
+    /// It was never measured what part of a transfer this clock stamps.
+    GentlAcquisition,
+}
+
+impl Clock {
+    fn of(camera: &Camera) -> Option<Self> {
+        match camera.frame_id_source.as_deref()? {
+            "sdk-dma-number" => Some(Self::SdkTransfer),
+            "gentl-delivery-counter" => Some(Self::GentlAcquisition),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::SdkTransfer => "sdk-dma-transfer",
+            Self::GentlAcquisition => "gentl-buffer-acquisition",
+        }
+    }
+}
+
+/// The frames of all cameras with times that are equal for the same pulse.
+///
+/// A transfer ends when the sensor was exposed and read out. Cameras that
+/// received the same pulse therefore differ by the difference of these times.
+/// Without them the images could be paired one pulse off and look right, so they
+/// are never guessed.
+pub(crate) fn comparable(recording: &Recording, path: &Path) -> Result<Vec<CameraFrames>, String> {
+    let contents = recording.contents();
+    let clock = common_clock(contents)?;
+    let delays = delays_ns(contents, &session_log::readout_times_us(path, contents)?)?;
+    if clock == Clock::GentlAcquisition && delays.iter().any(|&delay| delay != delays[0]) {
+        return Err(
+            "the exposure and readout times of the cameras differ, and their effect on GenTL \
+             timestamps is unknown"
+                .into(),
+        );
+    }
+    let mut cameras = Vec::new();
+    for (index, (camera, delay)) in contents.cameras.iter().zip(delays).enumerate() {
+        let observed = recording.observed_frames(index, clock.name());
+        let frames = observed.and_then(|observed| {
+            let frames = frames(&observed, delay)?;
+            let trigger_id = trigger_id(contents, camera)?;
+            check_window(contents, &frames, trigger_id)?;
+            Ok(CameraFrames { frames, trigger_id })
+        });
+        cameras.push(frames.map_err(|problem| format!("{}: {problem}", camera.name))?);
+    }
+    Ok(cameras)
+}
+
+fn common_clock(contents: &Contents) -> Result<Clock, String> {
+    let mut clocks = contents.cameras.iter().map(Clock::of);
+    let first = clocks.next().flatten();
+    first
+        .filter(|_| clocks.all(|clock| clock == first))
+        .ok_or_else(|| "recording has no compatible frame grabber timestamp evidence".into())
+}
+
+/// From the pulse to the end of the transfer, except for what is the same for
+/// all cameras.
+fn delays_ns(contents: &Contents, readout_us: &[f64]) -> Result<Vec<i64>, String> {
+    let cameras = contents.cameras.iter().zip(readout_us);
+    cameras
+        .map(|(camera, readout_us)| {
+            let settings = camera.settings.as_ref();
+            let exposure_us = settings.and_then(|settings| settings.number("exposure_time_us"));
+            let delay_us = exposure_us
+                .filter(|time| *time > 0.0)
+                .map(|time| time + readout_us);
+            // No frame takes an hour.
+            let delay_us = delay_us.filter(|&delay| delay < 3.6e9);
+            delay_us
+                .map(|delay| (delay * 1000.0).round() as i64)
+                .ok_or_else(|| format!("{}: the exposure time is unknown", camera.name))
+        })
+        .collect()
+}
+
+fn frames(observed: &[ObservedFrame], delay_ns: i64) -> Result<Vec<Frame>, String> {
+    let mut frames = Vec::with_capacity(observed.len());
+    for frame in observed {
+        let time = frame.device_timestamp_ns.filter(|&time| time > 0);
+        let time = time.and_then(|time| i64::try_from(time).ok());
+        match (frame.frame_id, time) {
+            (Some(id), Some(time)) => frames.push(Frame {
+                id,
+                time_ns: time.saturating_sub(delay_ns),
+                image: frame.image,
+            }),
+            _ if frame.image.is_some() => {
+                return Err("stored images require comparable frame grabber timestamps".into());
+            }
+            // The number of a lost frame is missing between the others.
+            _ => {}
+        }
+    }
+    Ok(frames)
+}
+
+/// The boundary is the last frame before the trigger.
+fn trigger_id(contents: &Contents, camera: &Camera) -> Result<u64, String> {
+    let find = || {
+        let trigger = contents.trigger.as_ref()?;
+        let cameras = trigger.boundary_cameras.as_ref()?;
+        let index = cameras
+            .iter()
+            .position(|id| Some(id) == camera.hardware_id.as_ref())?;
+        trigger
+            .boundary_frame_ids
+            .as_ref()?
+            .get(index)?
+            .checked_add(1)
+    };
+    find().ok_or_else(|| "the first frame after the request is unknown".into())
+}
+
+/// Without a loss, the recording starts exactly as many frames before the
+/// trigger as it was meant to. Otherwise the numbers of the positions could be
+/// wrong although the images belong together.
+fn check_window(contents: &Contents, frames: &[Frame], trigger_id: u64) -> Result<(), String> {
+    let before = frames
+        .first()
+        .and_then(|first| trigger_id.checked_sub(first.id));
+    let expected = contents.configuration.window().map(|window| window.pre);
+    if contents.valid() == Some(true) && before != expected {
+        return Err("the first frame after the request contradicts the recording window".into());
+    }
+    Ok(())
+}

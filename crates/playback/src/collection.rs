@@ -1,0 +1,171 @@
+//! The recordings that can be chosen, and the ones that are open.
+
+mod entries;
+mod search;
+
+use crate::{
+    clip::{self, Clip},
+    listing::Directory,
+};
+use entries::{Entries, Found};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    thread,
+};
+
+pub use entries::{EntryState, Listed, Overview, RecordingId};
+
+/// Failures that are named if nothing can be shown at all.
+const MAX_REPORTED: usize = 8;
+
+/// Where the recordings come from.
+#[derive(Clone, Debug, Default)]
+pub struct Sources {
+    /// Listed first and in this order.
+    pub files: Vec<PathBuf>,
+    pub directory: Option<Directory>,
+    /// Look for changes in the directory again and again.
+    pub watch: bool,
+}
+
+/// The recordings of the command line and of a directory.
+///
+/// Looking for new files and checking them happens on a thread of its own, so
+/// that no request waits for it, and only while somebody asks for the
+/// [list](Self::overview).
+pub struct Collection {
+    /// Tells this collection from the one of an earlier program.
+    id: String,
+    watch: bool,
+    entries: Arc<Mutex<Entries>>,
+    /// Held while a recording is opened, because that can take much memory.
+    opening: Mutex<()>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl Collection {
+    /// Lists the recordings and selects the first one that can be shown. Fails if
+    /// there is none, unless new ones are awaited.
+    pub fn open(sources: Sources) -> Result<Self, String> {
+        let mut entries = Entries::default();
+        entries.add(sources.files.iter().map(Found::at), true);
+        if let Some(directory) = &sources.directory {
+            let listing = directory.list();
+            entries.directory_problem = listing.problem;
+            entries.add(listing.files.iter().map(Found::at), false);
+        }
+        let (wake, woken) = mpsc::sync_channel(1);
+        let collection = Self {
+            id: new_id(),
+            watch: sources.watch,
+            entries: Arc::new(Mutex::new(entries)),
+            opening: Mutex::new(()),
+            wake,
+        };
+        if let Err(problem) = collection.select_first()
+            && !sources.watch
+        {
+            return Err(problem);
+        }
+        let entries = Arc::clone(&collection.entries);
+        let watched = sources.directory.filter(|_| sources.watch);
+        thread::Builder::new()
+            .name("find recordings".into())
+            .spawn(move || search::run(&entries, watched.as_ref(), &woken))
+            .map_err(|error| format!("cannot start a thread: {error}"))?;
+        Ok(collection)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn watch(&self) -> bool {
+        self.watch
+    }
+
+    /// The list as far as it is known, and a reason to look for changes.
+    pub fn overview(&self) -> Overview {
+        // This fails only if the thread has a reason already.
+        let _ = self.wake.try_send(());
+        lock(&self.entries).overview()
+    }
+
+    /// The recording for a browser that does not ask for a certain one.
+    pub fn selected(&self) -> Option<RecordingId> {
+        lock(&self.entries).selected()
+    }
+
+    /// If this fails, the selection stays as it is.
+    pub fn select(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
+        let clip = self.clip(id)?;
+        lock(&self.entries).select(id, &clip)?;
+        Ok(clip)
+    }
+
+    /// The recording with this ID, and never another one that has its name now.
+    pub fn clip(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
+        let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = {
+            let mut entries = lock(&self.entries);
+            if let Some(clip) = entries.open_clip(id) {
+                return Ok(clip);
+            }
+            entries.path(id).ok_or("unknown recording selection")?
+        };
+        // From before the attempt, so that a change during it is noticed.
+        let found = Found::at(&path);
+        let opened = clip::check(&path).and_then(|checked| Clip::new(checked, &path));
+        let clip = opened.map(Arc::new);
+        let file = clip.as_ref().map(|clip| clip.file()).map_err(String::clone);
+        let mut entries = lock(&self.entries);
+        entries.settle(id, found, file)?;
+        let clip = clip?;
+        entries.keep_open(id, &clip);
+        Ok(clip)
+    }
+
+    /// The name under which the recording was found.
+    pub(crate) fn file_name(&self, id: RecordingId) -> Option<String> {
+        let path = lock(&self.entries).path(id)?;
+        Some(path.file_name()?.to_string_lossy().into_owned())
+    }
+
+    fn select_first(&self) -> Result<(), String> {
+        let candidates = lock(&self.entries).overview().recordings;
+        let (mut problems, mut second_choice) = (Vec::new(), None);
+        for Listed { id, path, .. } in candidates {
+            match self.clip(id) {
+                Ok(clip) if clip.usual_order().is_some() => {
+                    return self.select(id).map(|_| ());
+                }
+                Ok(_) => second_choice = second_choice.or(Some(id)),
+                Err(problem) => problems.push(format!("{}: {problem}", path.display())),
+            }
+        }
+        if let Some(id) = second_choice {
+            return self.select(id).map(|_| ());
+        }
+        problems.extend(lock(&self.entries).directory_problem.clone());
+        if problems.is_empty() {
+            return Err("no completed HDF5 recordings found".into());
+        }
+        let others = problems.len().saturating_sub(MAX_REPORTED);
+        problems.truncate(MAX_REPORTED);
+        if others > 0 {
+            problems.push(format!("and {others} more"));
+        }
+        Err(problems.join("; "))
+    }
+}
+
+/// Every change of the entries is complete before anything can panic.
+fn lock(entries: &Mutex<Entries>) -> MutexGuard<'_, Entries> {
+    entries.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn new_id() -> String {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    format!("{:x}-{:x}", now.as_nanos(), std::process::id())
+}
