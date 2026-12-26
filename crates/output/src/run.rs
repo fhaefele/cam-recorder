@@ -104,9 +104,11 @@ impl RunDirectory {
         // Probing here first keeps an unusable file system free of new
         // directories.
         probe(&nearest.directory)?;
+        nearest.sync_above().map_err(access)?;
         let Nearest {
             directory: mut parent,
             missing,
+            ..
         } = nearest;
         if !missing.is_empty() {
             for name in missing {

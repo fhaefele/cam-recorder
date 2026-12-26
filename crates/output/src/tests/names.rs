@@ -697,6 +697,68 @@ fn a_sync_reaches_the_system() {
     assert!(directory.sync_file("pipe", &pipe).is_err());
 }
 
+/// An earlier run may have created a directory and have been killed, or have
+/// failed, before the name of the directory was on the disk.
+#[test]
+fn nothing_is_recorded_below_a_directory_whose_name_is_not_synced() {
+    let scene = Scene::new();
+    let recordings = scene.root().join("new/recordings");
+    let root = scene.root().file_name().unwrap().to_owned();
+    let gate: Gate = Arc::new(move |step, name| match step {
+        Step::SyncDirectory if name == root => Err(Errno::IO.into()),
+        _ => Ok(()),
+    });
+    for _ in 0..2 {
+        let error = RunDirectory::create_with(&recordings, start(), &gate).err();
+        assert!(matches!(error, Some(OutputError::Access { .. })));
+        assert!(scene.root().join("new").is_dir());
+        assert!(!recordings.exists());
+    }
+    fs::create_dir(&recordings).unwrap();
+    let (gate, steps) = gate_that_records();
+    RunDirectory::create_with(&recordings, start(), &gate).unwrap();
+    let steps = steps.lock().unwrap();
+    let position = |wanted: (Step, &str)| {
+        let mut steps = steps.iter();
+        steps.position(|(step, name)| (*step, &**name) == wanted)
+    };
+    let created = position((Step::CreateDirectory, RUN)).unwrap();
+    let root = scene.root();
+    for directory in [root.file_name().unwrap().to_str().unwrap(), "new"] {
+        assert!(position((Step::SyncDirectory, directory)).unwrap() < created);
+    }
+}
+
+/// No recorder can have created anything in such a directory.
+#[test]
+fn a_directory_above_that_needs_no_sync_is_not_in_the_way() {
+    let scene = Scene::new();
+    let above = scene.root().join("above");
+    let recordings = above.join("recordings");
+    fs::create_dir_all(&recordings).unwrap();
+    // This is how a file system answers that cannot sync directories.
+    let gate: Gate = Arc::new(|step, name| match step {
+        Step::SyncDirectory if name == "above" => Err(Errno::INVAL.into()),
+        _ => Ok(()),
+    });
+    RunDirectory::create_with(&recordings, start(), &gate).unwrap();
+    if geteuid().is_root() {
+        return;
+    }
+    // One can only be read and one only be written.
+    for (second, mode) in [(1, 0o555), (2, 0o333)] {
+        let gate: Gate = Arc::new(|step, name| match step {
+            Step::SyncDirectory if name == "above" => Err(Errno::IO.into()),
+            _ => Ok(()),
+        });
+        fs::set_permissions(&above, Permissions::from_mode(mode)).unwrap();
+        let time = start() + Duration::from_secs(second);
+        let created = RunDirectory::create_with(&recordings, time, &gate);
+        fs::set_permissions(&above, Permissions::from_mode(0o755)).unwrap();
+        assert!(created.is_ok(), "{mode:o}");
+    }
+}
+
 #[test]
 fn every_new_name_is_synced_at_once() {
     let scene = Scene::new();

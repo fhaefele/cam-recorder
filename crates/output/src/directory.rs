@@ -222,6 +222,37 @@ pub(crate) struct Nearest {
     pub directory: Directory,
     /// The names below it that do not exist.
     pub missing: Vec<OsString>,
+    /// The directories that lead to it, from the root on.
+    above: Vec<(OwnedFd, PathBuf)>,
+}
+
+impl Nearest {
+    /// Makes the way to the directory survive a power failure.
+    ///
+    /// An earlier run may have created a part of it and have failed or been
+    /// killed before that was synced.
+    pub fn sync_above(&self) -> io::Result<()> {
+        for (handle, path) in &self.above {
+            // A recorder only creates something where it may write and list.
+            if check_access(handle).is_err() {
+                continue;
+            }
+            let opened = match open_at(handle, OsStr::new("."), READ_DIRECTORY) {
+                Ok(opened) => opened,
+                Err(Errno::ACCESS) => continue,
+                Err(error) => return Err(name_path(path, error.into())),
+            };
+            Directory::new(opened, path.clone(), &self.directory.gate)?
+                .sync()
+                .or_else(|error| match Errno::from_io_error(&error) {
+                    // The probe refuses such a file system, so no recorder has
+                    // created anything there.
+                    Some(Errno::INVAL | Errno::OPNOTSUPP) => Ok(()),
+                    _ => Err(name_path(path, error)),
+                })?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Directory {
@@ -248,9 +279,11 @@ impl Directory {
         // directories on the way.
         let mut directory = open_at(CWD, reached.as_os_str(), WALK)?;
         let mut missing = Vec::new();
+        let mut above = Vec::new();
         for name in names.by_ref() {
             match open_at(&directory, &name, WALK) {
                 Ok(next) => {
+                    above.push((directory, reached.clone()));
                     directory = next;
                     reached.push(name);
                 }
@@ -278,6 +311,7 @@ impl Directory {
         Ok(Nearest {
             directory: Self::new(handle, reached, gate)?,
             missing,
+            above,
         })
     }
 
