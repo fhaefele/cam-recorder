@@ -107,6 +107,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-camera-simulation"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-camera-process",
+ "cam-recorder-camera-protocol",
+ "cam-recorder-config",
+ "cam-recorder-images",
+ "cam-recorder-model",
+ "proptest",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-config"
 version = "1.0.0-dev"
 dependencies = [

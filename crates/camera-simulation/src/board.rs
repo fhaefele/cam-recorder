@@ -1,0 +1,81 @@
+use std::{
+    fs::{File, TryLockError},
+    io::{self, Write},
+    path::Path,
+};
+
+/// What the outputs of a simulated board do, from everything that processes did
+/// to it.
+///
+/// As on a real board, pulses and outputs continue when a process dies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Board {
+    pub pulses_running: bool,
+    pub acknowledgement_high: bool,
+    /// All changes and calls, oldest first. Of the frequent calls, which read
+    /// images and levels, it has only those with a fault.
+    pub log: Vec<String>,
+}
+
+pub(crate) const PULSES_ON: &str = "pulses on";
+pub(crate) const PULSES_OFF: &str = "pulses off";
+pub(crate) const ACKNOWLEDGEMENT_HIGH: &str = "acknowledgement high";
+pub(crate) const ACKNOWLEDGEMENT_LOW: &str = "acknowledgement low";
+
+impl Board {
+    /// Reads the file that a script names.
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let mut board = Self::default();
+        for line in std::fs::read_to_string(path)?.lines() {
+            match line {
+                PULSES_ON => board.pulses_running = true,
+                PULSES_OFF => board.pulses_running = false,
+                ACKNOWLEDGEMENT_HIGH => board.acknowledgement_high = true,
+                ACKNOWLEDGEMENT_LOW => board.acknowledgement_high = false,
+                _ => {}
+            }
+            board.log.push(line.to_owned());
+        }
+        Ok(board)
+    }
+
+    /// Whether this step was begun, by its name in [`Step`](crate::Step).
+    pub fn has_begun(&self, step: crate::Step) -> bool {
+        self.log.contains(&begun(step))
+    }
+}
+
+pub(crate) fn begun(step: crate::Step) -> String {
+    format!("begin {step:?}")
+}
+
+/// The board as one process sees it.
+#[derive(Debug)]
+pub(crate) struct Connection(Option<File>);
+
+impl Connection {
+    pub fn new(path: Option<&str>) -> io::Result<Self> {
+        let open = |path| File::options().create(true).append(true).open(path);
+        Ok(Self(path.map(open).transpose()?))
+    }
+
+    /// Only one process can use a board. The system ends the claim with the
+    /// process.
+    pub fn claim(&self) -> io::Result<()> {
+        match self.0.as_ref().map(File::try_lock) {
+            None | Some(Ok(())) => Ok(()),
+            Some(Err(TryLockError::WouldBlock)) => {
+                Err(io::Error::other("another process uses the simulated board"))
+            }
+            Some(Err(TryLockError::Error(error))) => Err(error),
+        }
+    }
+
+    pub fn note(&self, line: &str) {
+        if let Some(mut file) = self.0.as_ref() {
+            // One write for each line, so that lines of two threads do not mix. A
+            // test that misses a line fails.
+            let _ = file.write_all(format!("{line}\n").as_bytes());
+        }
+    }
+}
