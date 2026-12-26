@@ -176,13 +176,24 @@ impl Opened {
     /// The shortest [`StartCapture::quiet`]: exposure and readout, each of the
     /// camera that needs longest, and one period for the transfer.
     pub fn shortest_quiet(&self) -> Duration {
+        self.longest_way(1.0)
+    }
+
+    /// The shortest [`StartCapture::group_limit`]. The first pulse comes one period
+    /// after the start, and its images still have to be taken and transferred.
+    pub fn shortest_group_limit(&self) -> Duration {
+        self.longest_way(2.0)
+    }
+
+    /// Exposure, readout and this many periods.
+    fn longest_way(&self, periods: f64) -> Duration {
         let exposures = self.applied.cameras.values();
         let exposures = exposures.map(|camera| camera.settings.exposure_time_us);
         let readouts = self.cameras.values().map(|camera| camera.sensor_readout_us);
         let longest_us = exposures.fold(0.0, f64::max) + readouts.fold(0.0, f64::max);
-        let period_us = 1e6 / self.applied.frame_rate_hz;
+        let periods_us = periods * 1e6 / self.applied.frame_rate_hz;
         // Without a sensible frame rate no time is long enough.
-        Duration::try_from_secs_f64((longest_us + period_us) / 1e6).unwrap_or(Duration::MAX)
+        Duration::try_from_secs_f64((longest_us + periods_us) / 1e6).unwrap_or(Duration::MAX)
     }
 }
 
@@ -194,7 +205,7 @@ pub struct StartCapture {
     /// after that for the images of the other cameras. The capture fails then.
     ///
     /// The recorder has one rule for this, its capture deadline. Less than
-    /// [`Opened::shortest_quiet`] is refused.
+    /// [`Opened::shortest_group_limit`] is refused.
     pub group_limit: Duration,
     /// Time between the two readings of [`QuietBoundaries`], here and at the stop.
     /// An image on its way is in no reading, so less than
