@@ -10,8 +10,8 @@ use rustix::{fs::OFlags, io::Errno, process::geteuid};
 
 use super::*;
 use crate::{
-    Durability, NameState, PublishStep, Published,
-    directory::{Directory, NotRemoved, open_gate},
+    Durability, NameState, PublishStep, Published, Removal,
+    directory::{Directory, NotRemoved, handle_path, open_gate},
     staged::{Goal, Staged},
 };
 
@@ -669,20 +669,52 @@ fn a_recording_with_an_unknown_name_is_not_called_lost() {
     }
 }
 
-/// The system knows no path for the run directory if it is longer than a page.
+/// The system gives no path for the run directory if it is longer than a page.
+fn move_out_of_reach(scene: &Scene) {
+    let mut inner = scene.root().join("data");
+    for branch in ["a", "b", "c"] {
+        let top = scene.root().join(branch);
+        let bottom = (0..8).fold(top.clone(), |path, _| path.join(branch.repeat(250)));
+        fs::create_dir_all(&bottom).unwrap();
+        fs::rename(inner, bottom.join("inner")).unwrap();
+        inner = top;
+    }
+}
+
+#[test]
+fn stored_settings_without_a_known_path_stay() {
+    for revision in [0, 1] {
+        let scene = Scene::new();
+        let mut run = RunDirectory::create(&scene.recordings(), start()).unwrap();
+        let handle = fs::File::open(scene.run()).unwrap();
+        move_out_of_reach(&scene);
+        let error = run.save_settings(revision, SETTINGS[0]).unwrap_err();
+        assert_eq!(error.retained, [Retained::Unknown]);
+        let text = error.to_string();
+        assert!(
+            text.contains("it was stored, but the system gives no path"),
+            "{text}"
+        );
+        assert!(text.contains("whose path is not known"), "{text}");
+        let Ok(Removal::Kept(_)) = run.remove_unused(None) else {
+            panic!("the settings are worth keeping");
+        };
+        let directory = handle_path(&handle);
+        let name = ["effective-session.toml", "effective-session-0001.toml"][revision as usize];
+        assert_eq!(names(&directory), [name.to_owned()].into());
+        assert_eq!(
+            fs::read(directory.join(name)).unwrap(),
+            SETTINGS[0].as_bytes()
+        );
+    }
+}
+
 #[test]
 fn a_stored_recording_without_a_known_path_is_reported() {
     for (finish, published) in FINISHES.into_iter().zip([Published::Yes, Published::No]) {
         let scene = Scene::new();
         let segment = segment(&scene, &open_gate());
-        let mut inner = scene.root().join("data");
-        for branch in ["a", "b", "c"] {
-            let top = scene.root().join(branch);
-            let bottom = (0..8).fold(top.clone(), |path, _| path.join(branch.repeat(250)));
-            fs::create_dir_all(&bottom).unwrap();
-            fs::rename(inner, bottom.join("inner")).unwrap();
-            inner = top;
-        }
+        move_out_of_reach(&scene);
         let error = finish(segment).unwrap_err();
         assert_eq!(error.step, PublishStep::Confirm);
         assert_eq!(error.state.published, published);
@@ -713,7 +745,7 @@ fn a_file_whose_name_cannot_be_synced_is_removed_or_named() {
         let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
         let error = run.reserve("s").unwrap().create().unwrap_err();
         assert_eq!(error.source.raw_os_error(), Some(Errno::IO.raw_os_error()));
-        let remains = format!(". Could not remove {}", incomplete(&scene).display());
+        let remains = format!(". Still there: {}", incomplete(&scene).display());
         assert_eq!(error.retained.is_empty(), removable);
         assert_eq!(error.to_string().ends_with(&remains), !removable, "{error}");
         assert_eq!(incomplete(&scene).exists(), !removable);
@@ -757,7 +789,7 @@ fn a_file_of_a_failed_attempt_is_reported_wherever_it_is() {
             None => Retained::Unknown,
         };
         assert_eq!(error.retained, [expected]);
-        assert!(error.to_string().contains(". Could not remove "), "{error}");
+        assert!(error.to_string().contains(". Still there: "), "{error}");
         assert!(!incomplete(&scene).exists());
     }
 }

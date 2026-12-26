@@ -23,7 +23,8 @@ use crate::{
     },
     probe::{OutputError, probe},
     segment::{ReserveError, SegmentNames, SegmentReservation},
-    staged::Staged,
+    staged::{NotStored, PublishStep, Staged},
+    state::FileState,
 };
 
 const LOG_NAME: &str = "runtime.jsonl";
@@ -221,12 +222,29 @@ impl RunDirectory {
         let temporary_name = format!("{name}.incomplete");
         let mut staged = Staged::create(&self.directory, temporary_name, name.to_owned())
             .map_err(|NotCreated { source, leftovers }| fail(source, leftovers))?;
-        let result = staged
-            .write(content.as_bytes())
-            .and_then(|()| staged.publish().map_err(|error| error.source));
-        match result {
+        if let Err(source) = staged.write(content.as_bytes()) {
+            return Err(fail(source, staged.discard()));
+        }
+        match staged.publish() {
             Ok(path) => Ok((path, staged)),
-            Err(source) => Err(fail(source, staged.discard())),
+            // They are stored under the right name. Only the system does not
+            // say where the directory is, which is no reason to remove them.
+            Err(NotStored {
+                step: PublishStep::Confirm,
+                state:
+                    FileState {
+                        final_name: NameState::ThisFile,
+                        ..
+                    },
+                source,
+            }) => {
+                let source = io::Error::other(format!("it was stored, but {source}"));
+                Err(RunFileError {
+                    retained: vec![Retained::Unknown],
+                    ..fail(source, Vec::new())
+                })
+            }
+            Err(error) => Err(fail(error.source, staged.discard())),
         }
     }
 
@@ -400,7 +418,8 @@ fn sha256(file: &File) -> io::Result<[u8; 32]> {
 pub struct RunFileError {
     pub path: PathBuf,
     pub source: io::Error,
-    /// Files of the failed attempt that could not be removed again.
+    /// Files of the failed attempt that are still there: one that could not be
+    /// removed again, or complete settings whose path is not known.
     pub retained: Vec<Retained>,
 }
 

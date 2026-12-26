@@ -45,11 +45,12 @@ pub(crate) fn open_gate() -> Gate {
     Arc::new(|_, _| Ok(()))
 }
 
-/// Something that the recorder created and could not remove again.
+/// What a failed attempt left behind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Retained {
     At(PathBuf),
-    /// Another program moved it or gave it a second name.
+    /// Another program moved it or gave it a second name, or the system gives
+    /// no path for the directory that it is in.
     Unknown,
 }
 
@@ -57,9 +58,7 @@ impl fmt::Display for Retained {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::At(path) => path.display().fmt(f),
-            Self::Unknown => {
-                f.write_str("a file or directory that another program moved to an unknown path")
-            }
+            Self::Unknown => f.write_str("a file or directory whose path is not known"),
         }
     }
 }
@@ -68,7 +67,7 @@ impl fmt::Display for Retained {
 pub(crate) fn write_retained(f: &mut fmt::Formatter<'_>, retained: &[Retained]) -> fmt::Result {
     retained
         .iter()
-        .try_for_each(|retained| write!(f, ". Could not remove {retained}"))
+        .try_for_each(|retained| write!(f, ". Still there: {retained}"))
 }
 
 /// What remains of an attempt and why.
