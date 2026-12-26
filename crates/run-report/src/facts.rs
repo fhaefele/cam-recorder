@@ -1,0 +1,207 @@
+//! What a recording says about itself, shortened to what is compared.
+
+use crate::{Excerpt, problems::shortened};
+use cam_recorder_recording::{Attributes, CompletionState, OpenProblem, Recording, Value};
+use std::{io, path::Path};
+
+/// Whether a file with the name of a recording is one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Condition {
+    /// Everything but the images was read. It can still be damaged.
+    Read(Box<Facts>),
+    /// Damaged, or no recording at all.
+    Damaged(String),
+    /// From a recorder version that this program does not read. The text names
+    /// the version.
+    Unsupported(String),
+    /// The system did not let it be read, or it is no regular file.
+    Unreadable(String),
+    /// It was removed or renamed while the report was made.
+    Vanished,
+    /// The report had no room left for it.
+    NotInspected,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Facts {
+    /// The recorder verified the file and gave it its final name.
+    pub published: bool,
+    /// The words `complete`, `incomplete` or `verification_failed`.
+    pub completion_state: Option<Excerpt>,
+    pub capture_complete: Option<bool>,
+    /// What the file says. It can contradict the log.
+    pub valid: Option<bool>,
+    pub failure_cause: Option<Excerpt>,
+    /// The path that was reserved for the recording.
+    pub event_id: Option<Excerpt>,
+    pub configuration_revision: Option<i128>,
+    pub configuration_sha256: Option<Excerpt>,
+    pub requested_configuration_sha256: Option<Excerpt>,
+    pub frame_rate_hz: Option<f64>,
+    pub window: Option<(u64, u64)>,
+    pub cameras: Vec<StoredCamera>,
+    /// The file has all cameras of its configuration and no others.
+    pub camera_list_complete: bool,
+    /// The first one of [`error_count`](Self::error_count).
+    pub first_error: Option<String>,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub(crate) output_filename: Option<Excerpt>,
+    pub(crate) decision: Option<Excerpt>,
+    pub(crate) request_source: Option<Excerpt>,
+    pub(crate) configured_input: Option<Excerpt>,
+    pub(crate) detected_ns: Option<i128>,
+    pub(crate) decided_ns: Option<i128>,
+    pub(crate) committed_ns: Option<i128>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredCamera {
+    /// The serial number.
+    pub hardware_id: Option<String>,
+    pub images: Option<u64>,
+}
+
+impl Condition {
+    pub(crate) fn of(path: &Path) -> Self {
+        let error = match Recording::open(path) {
+            Ok(recording) => return Self::Read(Box::new(Facts::of(&recording))),
+            Err(error) => error,
+        };
+        match &error.problem {
+            OpenProblem::File(source) if source.kind() == io::ErrorKind::NotFound => Self::Vanished,
+            OpenProblem::File(_) => Self::Unreadable(shortened(error.to_string())),
+            OpenProblem::Unreadable(_) => Self::Damaged(shortened(error.to_string())),
+            OpenProblem::UnsupportedLayout(_) => Self::Unsupported(shortened(error.to_string())),
+        }
+    }
+
+    pub fn facts(&self) -> Option<&Facts> {
+        match self {
+            Self::Read(facts) => Some(facts),
+            _ => None,
+        }
+    }
+
+    /// Why nothing that the file says can be trusted.
+    pub(crate) fn problem(&self) -> Option<String> {
+        Some(match self {
+            Self::Read(facts) => return facts.problem(),
+            Self::Damaged(problem) | Self::Unsupported(problem) | Self::Unreadable(problem) => {
+                problem.clone()
+            }
+            Self::Vanished => "it was removed or renamed while the report was made".into(),
+            Self::NotInspected => "the report has no room for more recordings".into(),
+        })
+    }
+
+    pub(crate) fn held_bytes(&self) -> usize {
+        let texts = match self {
+            Self::Read(facts) => facts.held_bytes(),
+            Self::Damaged(text) | Self::Unsupported(text) | Self::Unreadable(text) => text.len(),
+            Self::Vanished | Self::NotInspected => 0,
+        };
+        size_of::<Self>() + texts
+    }
+}
+
+impl Facts {
+    fn of(recording: &Recording) -> Self {
+        let contents = recording.contents();
+        let about = &contents.recording;
+        let settings = &contents.configuration.attributes;
+        let nothing = Attributes::default();
+        let trigger = contents.trigger.as_ref();
+        let trigger = trigger.map_or(&nothing, |trigger| &trigger.attributes);
+        let text = |attributes: &Attributes, name| attributes.text(name).map(Excerpt::new);
+        // The recorder reports the first loss of an invalid recording.
+        let has_text = |cause: &&str| !cause.is_empty();
+        let first_loss = || contents.losses.as_ref()?.first().map(String::as_str);
+        let cause = about.text("failure_cause").filter(has_text);
+        let findings = recording.findings();
+        Self {
+            published: recording.is_published(),
+            completion_state: text(about, "completion_state"),
+            capture_complete: contents.capture_complete(),
+            valid: contents.valid(),
+            failure_cause: cause.or_else(first_loss).map(Excerpt::new),
+            event_id: text(trigger, "event_id").filter(|id| !id.as_str().is_empty()),
+            configuration_revision: settings.integer("configuration_revision"),
+            configuration_sha256: text(settings, "configuration_sha256"),
+            requested_configuration_sha256: text(settings, "requested_configuration_sha256"),
+            frame_rate_hz: contents.configuration.frame_rate(),
+            window: contents
+                .configuration
+                .window()
+                .map(|window| (window.pre, window.post)),
+            cameras: contents
+                .cameras
+                .iter()
+                .map(|camera| StoredCamera {
+                    hardware_id: camera.hardware_id.clone(),
+                    images: camera.stored_images.as_ref().map(|images| images.count),
+                })
+                .collect(),
+            camera_list_complete: contents.camera_list_complete,
+            first_error: findings.errors().next().map(ToString::to_string),
+            error_count: findings.errors().count() as u64 + findings.omitted_errors(),
+            warning_count: findings.notes().count() as u64 + findings.omitted_notes(),
+            output_filename: match settings.get("output_filename") {
+                Some(Value::Text(name)) if !name.is_empty() => Some(Excerpt::new(name)),
+                _ => None,
+            },
+            decision: text(trigger, "decision"),
+            request_source: text(trigger, "request_source"),
+            configured_input: text(trigger, "configured_input"),
+            detected_ns: trigger.integer("request_detected_ns"),
+            decided_ns: trigger.integer("decision_timestamp_ns"),
+            committed_ns: trigger.integer("boundary_committed_ns"),
+        }
+    }
+
+    pub(crate) fn is_state(&self, state: CompletionState) -> bool {
+        let word = match state {
+            CompletionState::Complete => "complete",
+            CompletionState::Incomplete => "incomplete",
+            CompletionState::VerificationFailed => "verification_failed",
+        };
+        let found = self.completion_state.as_ref();
+        found.is_some_and(|found| found.as_str() == word)
+    }
+
+    pub(crate) fn problem(&self) -> Option<String> {
+        let first = self.first_error.as_ref()?;
+        Some(match self.error_count {
+            1 => first.clone(),
+            count => format!("{first} (and {} more errors)", count - 1),
+        })
+    }
+
+    /// All images, or nothing if the number for one camera is unknown.
+    pub fn stored_frames(&self) -> Option<u64> {
+        let images = self.cameras.iter().map(|camera| camera.images);
+        images
+            .sum::<Option<u64>>()
+            .filter(|_| self.camera_list_complete)
+    }
+
+    fn held_bytes(&self) -> usize {
+        let texts = [
+            &self.completion_state,
+            &self.failure_cause,
+            &self.event_id,
+            &self.configuration_sha256,
+            &self.requested_configuration_sha256,
+            &self.output_filename,
+            &self.decision,
+            &self.request_source,
+            &self.configured_input,
+        ];
+        let texts = texts.into_iter().flatten().map(Excerpt::held_bytes);
+        let cameras = self.cameras.iter().map(|camera| {
+            size_of::<StoredCamera>() + camera.hardware_id.as_ref().map_or(0, String::len)
+        });
+        let error = self.first_error.as_ref().map_or(0, String::len);
+        size_of::<Self>() + texts.sum::<usize>() + cameras.sum::<usize>() + error
+    }
+}
