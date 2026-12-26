@@ -140,12 +140,14 @@ fn judge(recorded: &Recorded, alignment: &Alignment) -> Shown {
 }
 
 /// Deviations of the pulses of one camera. `jitter` is the largest spread in
-/// parts of the limit.
+/// parts of the limit, and `recovery` the slowest end of a delay in periods per
+/// frame.
 fn answers(
     pulses: usize,
     rate_hz: f64,
     jitter: f64,
     trouble: f64,
+    recovery: f64,
 ) -> impl Strategy<Value = Vec<Answer>> {
     let period_ns = 1e9 / rate_hz;
     let tolerance_ns = (period_ns / 6.0).min(500_000.0);
@@ -159,7 +161,7 @@ fn answers(
             (1.9..2.1_f64),
             (0.0..4.0_f64)
         ],
-        prop_oneof![Just(0.051), 0.05..1.0_f64],
+        prop_oneof![Just(recovery), recovery..0.1, recovery..1.0],
         0..4_usize,
         0.0..1.0_f64,
     );
@@ -215,9 +217,11 @@ fn model(jitter: impl Strategy<Value = f64>) -> impl Strategy<Value = Model> {
         -200.0..200.0_f64,
     )
         .prop_flat_map(|(rate_hz, trouble, jitter, cameras, frames, slow_ppm)| {
+            // The limits are different for a few frames.
+            let recovery = if frames < 12 { 0.051 } else { 0.0101 };
             let camera = (
                 0..4_usize,
-                answers(3 * frames + 20, rate_hz, jitter, trouble),
+                answers(3 * frames + 20, rate_hz, jitter, trouble, recovery),
             );
             let cameras = prop::collection::vec(camera, cameras);
             (cameras, 0..frames).prop_map(move |(cameras, trigger)| Model {
@@ -267,5 +271,42 @@ proptest! {
         let trigger = starts.iter().min().unwrap() + frames / 2;
         let first = starts.iter().min().unwrap();
         prop_assert_eq!(alignment.first_trigger_relative(), *first as i64 - trigger as i64);
+    }
+
+    /// As measured: the camera skips single pulses, and the next image is a little
+    /// late.
+    #[test]
+    fn images_around_skipped_pulses_are_certain(
+        starts in prop::collection::vec(0..3_usize, 2..5),
+        rate_hz in prop_oneof![Just(200.0), Just(210.0), 20.0..700.0_f64],
+        slow_ppm in -200.0..200.0_f64,
+        noise in prop::collection::vec(-1.0..1.0_f64, 4 * 200),
+        skips in prop::collection::vec(2..40_usize, 4 * 100),
+    ) {
+        let period_ns = 1e9 / rate_hz;
+        let noise_ns = (period_ns / 50.0).min(70_000.0);
+        let (frames, pulses) = (100, 200);
+        let cameras = starts.iter().enumerate().map(|(camera, &start)| {
+            let mut answers: Vec<_> = noise[camera * pulses..][..pulses]
+                .iter()
+                .map(|noise| Answer::Frame((noise * noise_ns) as i64))
+                .collect();
+            let mut pulse = 0;
+            for distance in &skips[camera * 100..][..100] {
+                pulse += distance;
+                // Enough frames follow to tell the skipped pulse from a delay.
+                if pulse >= frames - 15 {
+                    break;
+                }
+                answers[pulse] = Answer::Skipped;
+                answers[pulse + 1] = Answer::Frame((0.02 * period_ns).min(100_000.0) as i64);
+            }
+            (start, answers)
+        });
+        let model = Model { rate_hz, slow_ppm, cameras: cameras.collect(), frames, trigger: 50 };
+        let recorded = model.record();
+        let alignment = align(rate_hz, &recorded.cameras).unwrap();
+        let shown = judge(&recorded, &alignment);
+        prop_assert_eq!((shown.wrong, shown.certain), (0, shown.images), "{:?}", alignment);
     }
 }

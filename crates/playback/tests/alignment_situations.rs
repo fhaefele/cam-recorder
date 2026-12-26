@@ -4,7 +4,7 @@ use cam_recorder_playback::alignment::{
     Alignment, AlignmentError, CameraFrames, Cell, Frame, align,
 };
 
-/// Cameras at 200 Hz with one frame before the trigger and arrival times in ms.
+/// Cameras with one frame before the trigger and arrival times in ms.
 fn cameras<const N: usize>(times_ms: [&[f64]; N]) -> Vec<CameraFrames> {
     let cameras = times_ms.iter().zip((1000..).step_by(1000));
     let camera = |(times, first_id): (&&[f64], u64)| CameraFrames {
@@ -33,12 +33,25 @@ fn shown(alignment: &Alignment, camera: usize) -> String {
     texts.collect::<Vec<_>>().join(" ")
 }
 
+/// The cameras run at 200 Hz.
 #[track_caller]
 fn expect<const N: usize>(times_ms: [&[f64]; N], first: i64, expected: [&str; N]) {
     let alignment = align(200.0, &cameras(times_ms)).unwrap();
     let found: Vec<_> = (0..N).map(|camera| shown(&alignment, camera)).collect();
     assert_eq!(found, expected);
     assert_eq!(alignment.first_trigger_relative(), first);
+}
+
+/// Arrival times in ms of frames that answer these pulses, in periods.
+fn times(rate_hz: f64, pulses: impl IntoIterator<Item = f64>) -> Vec<f64> {
+    let times = pulses.into_iter().map(|pulse| pulse * 1000.0 / rate_hz);
+    times.collect()
+}
+
+/// The numbers from `from` up to but without `to`, as [`shown`] writes images.
+fn images(from: u64, to: u64) -> String {
+    let images: Vec<_> = (from..to).map(|image| image.to_string()).collect();
+    images.join(" ")
 }
 
 const STEADY: &[f64] = &[0.0, 5.0, 10.0, 15.0, 20.0, 25.0];
@@ -51,8 +64,10 @@ fn a_camera_that_started_one_pulse_later_is_moved() {
 
 #[test]
 fn a_skipped_pulse_leaves_a_hole() {
-    let skipped = &[0.0, 5.0, 15.0, 20.0, 25.0, 30.0];
-    expect([STEADY, skipped], -1, ["0 1 2 3 4 5 -", "0 1 - 2 3 4 5"]);
+    let every = times(200.0, (0..9).map(f64::from));
+    let skipped = [0.0, 5.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0];
+    let expected = ["0 1 2 3 4 5 6 7 8 -", "0 1 - 2 3 4 5 6 7 8"];
+    expect([&every, &skipped], -1, expected);
 }
 
 #[test]
@@ -86,8 +101,59 @@ fn a_recording_that_ends_too_early_to_tell_a_delay_from_a_skipped_pulse_stays_op
         -1,
         ["0 1 2 3 4 5 -", "0 1 2 3 ? ? ?"],
     );
-    let not_closer = &[0.0, 5.0, 10.0, 15.0, 25.0, 29.9];
-    expect([STEADY, not_closer], -1, ["0 1 2 3 4 5 -", "0 1 2 3 - 4 5"]);
+    let not_closer = &[0.0, 5.0, 10.0, 15.0, 25.0, 30.0];
+    expect([STEADY, not_closer], -1, ["0 1 2 3 4 5 -", "0 1 2 3 ? ? ?"]);
+}
+
+/// A camera that is late until the end, by about one period, looks as if it had
+/// skipped a pulse.
+#[test]
+fn a_delay_until_the_end_is_not_taken_for_a_skipped_pulse() {
+    let on_time = times(200.0, (0..12).map(f64::from));
+    for late_ms in [
+        [0.0, 5.0, 4.8],
+        // A second delay follows before the first one is over.
+        [5.0, 4.0, 5.2],
+    ] {
+        let mut late = on_time.clone();
+        for (time, late_ms) in late[9..].iter_mut().zip(late_ms) {
+            *time += late_ms;
+        }
+        let alignment = align(200.0, &cameras([&on_time, &late])).unwrap();
+        let doubted = if late_ms[0] == 0.0 {
+            "9 ? ? ?"
+        } else {
+            "? ? ? ?"
+        };
+        assert_eq!(shown(&alignment, 0), format!("{} -", images(0, 12)));
+        assert_eq!(shown(&alignment, 1), format!("{} {doubted}", images(0, 9)));
+    }
+
+    // Close to the highest rate of a camera, a delay ends slowly.
+    for recovery in [0.04, 0.02, 0.01] {
+        let on_time = times(210.0, (0..60).map(f64::from));
+        let late = (0..6).map(|frame| f64::from(54 + frame) + 1.05 - recovery * f64::from(frame));
+        let late = times(210.0, (0..54).map(f64::from).chain(late));
+        let alignment = align(210.0, &cameras([&on_time, &late])).unwrap();
+        assert_eq!(shown(&alignment, 0), format!("{} -", images(0, 60)));
+        let doubted = format!("{} ? ? ? ? ? ? ?", images(0, 54));
+        assert_eq!(shown(&alignment, 1), doubted, "{recovery}");
+    }
+}
+
+/// Measured on real cameras: the image after a skipped pulse comes 2.02 periods
+/// after the one before it, and the numbers of the frames have no gap.
+#[test]
+fn images_are_known_again_right_after_a_skipped_pulse() {
+    for rate_hz in [60.0, 200.0, 210.0, 700.0] {
+        let every = times(rate_hz, (0..40).map(f64::from));
+        let after = (21..40).map(f64::from);
+        let skipped = (0..19).map(f64::from).chain([20.02]).chain(after);
+        let alignment = align(rate_hz, &cameras([&every, &times(rate_hz, skipped)])).unwrap();
+        assert_eq!(shown(&alignment, 0), images(0, 40), "{rate_hz} Hz");
+        let expected = format!("{} - {}", images(0, 19), images(19, 39));
+        assert_eq!(shown(&alignment, 1), expected, "{rate_hz} Hz");
+    }
 }
 
 #[test]

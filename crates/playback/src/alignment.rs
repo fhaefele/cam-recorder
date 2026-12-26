@@ -18,12 +18,12 @@
 //! 1. An image is *late* if a later one of the same camera has a clearly lower
 //!    level. Skipped pulses cannot lower the level, so the first image was
 //!    delayed.
-//! 2. After the level has risen, an image is *undecided* if all remaining ones
-//!    come closer to their pulses with every frame, as during a delay, because
-//!    the recording ends before the delay would. That includes the last image.
+//! 2. After the level has risen, an image is *undecided* until enough images
+//!    have stayed on the new level. Without them, a delay that lasts until the
+//!    end of the recording looks the same. At 200 Hz seven images are enough.
 //! 3. The remaining images are *steady*. Together they show the phase of the
 //!    pulses, and a steady image that fits this phase is an *anchor*: its pulse
-//!    is known.
+//!    is known. A level that has not risen by whole periods does not fit.
 //! 4. If two anchors of a camera are as many pulses apart as they are frames
 //!    apart, nothing was skipped between them, and the pulse of every image in
 //!    between is known as well. Behind the last anchor, an image is known if the
@@ -42,15 +42,18 @@
 //! - the times of all frames that are not delayed deviate from their pulses by
 //!   less than half a period minus the tolerance, from the earliest to the
 //!   latest,
-//! - a delayed camera comes closer to its pulses by at least a twentieth of a
-//!   period with every frame until the delay is over,
+//! - a delayed camera comes closer to its pulses by at least a hundredth of a
+//!   period with every frame until the delay is over, or by a twentieth in a
+//!   recording of fewer than 12 frames,
 //! - it skips no pulse between the start of a delay of half a period or more and
 //!   the first frame that is on time again, and
 //! - the pulse rate is within 200 ppm of the configured one.
 //!
-//! The third limit is one of principle. If a frame is late by exactly one period
-//! and the next pulse is skipped, the times are those of a camera that skipped
-//! the first pulse.
+//! The second and the third limit are ones of principle. A camera that stays late
+//! by exactly one period, or that is late by one period and then skips a pulse,
+//! has the times of a camera that skipped a pulse earlier. For the same reason,
+//! two cameras that are always apart by almost one period, because their exposure
+//! or readout time is wrong, look as if one of them had started a pulse later.
 
 mod camera;
 mod grid;
