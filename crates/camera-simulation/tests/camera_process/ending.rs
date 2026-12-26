@@ -1,7 +1,7 @@
 //! Every way in which the process ends without being asked by its recorder.
 
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Command, Stdio},
     thread,
@@ -12,7 +12,8 @@ use cam_recorder_camera_process::{
     CLEAN_UP_LIMIT, ENDING_LIMIT, HELLO_LIMIT, OPENING_LIMIT, READING_LIMIT,
 };
 use cam_recorder_camera_protocol::{
-    ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, encode, send_all,
+    ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, VERSION, encode,
+    send_all,
 };
 use cam_recorder_camera_simulation::{Fault, PlannedFault, Script, Step};
 use cam_recorder_model::CameraName::Camera2;
@@ -403,6 +404,50 @@ fn a_process_that_was_not_started_by_its_recorder_ends() {
     other.kill().unwrap();
     other.wait().unwrap();
     assert_eq!(reason, Some(ExitReason::RecorderGone));
+}
+
+/// The versions tell the recorder what is wrong, before anything else can.
+#[test]
+fn a_program_that_does_not_know_the_request_still_says_its_version() {
+    for (version, reason) in [
+        (VERSION, None),
+        (VERSION + 1, Some(ExitReason::OtherVersion)),
+    ] {
+        let bench = Bench::new();
+        let mut recorder = Recorder::asking_for(bench.script(), "something-new");
+        let hello = Hello {
+            version,
+            ..Hello::of_this_process()
+        };
+        recorder.write(&hello.into_bytes());
+        let mut theirs = [0; Hello::BYTES];
+        recorder.socket.read_exact(&mut theirs).unwrap();
+        assert!(Hello::from_bytes(&theirs).is_ok());
+        assert_eq!(recorder.reason(), reason);
+        assert_eq!(bench.board().log, [""; 0]);
+    }
+}
+
+/// An output that stays on must not look like a board that is being opened, which
+/// gets more time.
+#[test]
+fn a_close_that_hangs_with_an_output_on_ends_soon() {
+    let bench = Bench::new();
+    let refuse = Fault::Fail("stays high".to_owned());
+    let mut recorder = Recorder::start(Script {
+        faults: vec![
+            PlannedFault::new(Step::LowerAcknowledgement, refuse).times(u32::MAX),
+            PlannedFault::new(Step::Close, Fault::Hang),
+        ],
+        ..bench.script()
+    });
+    recorder.open(&request(2));
+    recorder.raise_acknowledgement(FOREVER);
+    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
+    let begin = Instant::now();
+    recorder.send(ToCameras::Close);
+    assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
+    assert!(begin.elapsed() < OPENING_LIMIT / 2, "{:?}", begin.elapsed());
 }
 
 #[test]

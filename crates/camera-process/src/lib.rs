@@ -14,6 +14,7 @@
 //! | acknowledgement | the output | The recorder misses the answer. |
 //! | front input, counters, pulses | readings | The recorder misses samples. |
 //! | guards, one for each output | switching it off after the alarm | The process ends after its limit. |
+//! | copies | nothing | |
 //! | receiver, sender, watch | nothing | |
 //!
 //! No thread waits for another one that calls the cameras, except the main thread
@@ -34,6 +35,7 @@ mod acknowledgement;
 mod alarm;
 mod cameras;
 mod capture;
+mod copying;
 mod first_pulses;
 mod front_input;
 mod outbox;
@@ -88,7 +90,13 @@ pub fn run(driver: impl CameraDriver) -> ! {
         (Some(Role::Serve), Ok(socket), Ok(signals)) => serve(driver, socket, signals),
         // It takes only a short time, and nobody else would do its work.
         (Some(Role::CleanUp), Ok(socket), Ok(_)) => clean_up(driver, &socket),
-        (None, _, _) | (_, Err(_), _) => {
+        // A recorder of another release may ask for something new. It learns the reason
+        // from the versions.
+        (None, Ok(socket), Ok(_)) => match greet(&socket) {
+            Ok(_) => io::Error::new(io::ErrorKind::InvalidInput, "nobody knows this request"),
+            Err(error) => error,
+        },
+        (_, Err(_), _) => {
             let text = "this program is a part of cam-recorder and is started by it";
             io::Error::new(io::ErrorKind::InvalidInput, text)
         }

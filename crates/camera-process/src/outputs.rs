@@ -54,6 +54,7 @@ pub struct Outputs {
 struct State {
     /// Present while the cameras are open. A panic elsewhere cannot drop them.
     cameras: Option<Arc<dyn Switches>>,
+    opening: bool,
     pulses: Switch,
     acknowledgement: Switch,
 }
@@ -128,21 +129,27 @@ impl Outputs {
 
     /// The board is about to be opened, which changes its outputs.
     pub fn opening(&self) {
+        self.state().opening = true;
         self.set_both(Level::Unknown);
     }
 
+    /// Whether the driver has not said yet how opening the board ended.
     pub fn is_opening(&self) -> bool {
-        !self.are_off() && self.state().cameras.is_none()
+        self.state().opening
     }
 
     /// The cameras are open, and both outputs were read back as off.
     pub fn connect(&self, cameras: Arc<impl Cameras>) {
-        self.state().cameras = Some(cameras);
+        let mut state = self.state();
+        state.cameras = Some(cameras);
+        state.opening = false;
+        drop(state);
         self.set_both(Level::Off);
     }
 
     /// The cameras did not open.
     pub fn not_opened(&self, outputs_are_safe: bool) {
+        self.state().opening = false;
         if outputs_are_safe {
             self.set_both(Level::Off);
         } else {

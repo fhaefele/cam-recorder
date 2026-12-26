@@ -11,10 +11,10 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, CompletedGroup, CounterReport, ExitReason, Frame, FromCameras,
-    InputSample, MessageReader, MessageTooLong, MonotonicNanos, OpenRequest, Opened, PulseReading,
-    QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, Switched, ToCameras,
-    encode, send_all,
+    CameraError, CaptureEnd, CaptureFault, CompletedGroup, CounterReport, ExitReason, Frame,
+    FromCameras, InputSample, MessageReader, MessageTooLong, MonotonicNanos, OpenRequest, Opened,
+    PulseReading, QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, Switched,
+    ToCameras, encode, send_all,
 };
 use cam_recorder_images::{ImageLease, ImagePool};
 use cam_recorder_model::CameraName;
@@ -57,7 +57,7 @@ pub enum Event {
     /// The front input is not read any more.
     InputFailed(CameraError),
     /// No further group arrives until the next start.
-    Fault(CameraError),
+    Fault(CaptureFault),
 }
 
 /// One image of each camera in the order of their arrival.
@@ -227,6 +227,8 @@ pub struct CameraProcess<'a> {
     open_requested: bool,
     /// Two frame periods of the applied settings.
     two_periods: Duration,
+    /// Time between the readings of the counts, as requested with the last start.
+    quiet: Duration,
     /// How long the next group of the running capture may take, and of the one that
     /// was requested last.
     group_limit: Duration,
@@ -266,6 +268,7 @@ impl<'a> CameraProcess<'a> {
             failure: None,
             open_requested: false,
             two_periods: Duration::ZERO,
+            quiet: Duration::ZERO,
             group_limit: Duration::MAX,
             requested_group_limit: Duration::MAX,
             closed: None,
@@ -326,12 +329,14 @@ impl<'a> CameraProcess<'a> {
         let group = group.saturating_add(capture.group_limit);
         self.request(Operation::Start, limit, ToCameras::Start(capture))?;
         self.requested_group_limit = group.saturating_add(self.two_periods);
+        self.quiet = capture.quiet;
         Ok(())
     }
 
     /// Answered by [`Event::Stopped`].
     pub fn stop_capture(&mut self, stop: StopCapture) -> Result<(), RequestError> {
-        let own = stop.limit.saturating_add(stop.quiet);
+        // The last pair of readings can begin at the end of the limit.
+        let own = stop.limit.saturating_add(self.quiet);
         let limit = self.supervisor.limits.stop.saturating_add(own);
         self.request(Operation::Stop, limit, ToCameras::Stop(stop))?;
         self.expected.end(Operation::DeliverGroup);
@@ -591,9 +596,9 @@ impl<'a> CameraProcess<'a> {
             FromCameras::Input(samples) => Event::Input(samples),
             FromCameras::InputPaused { from, to } => Event::InputPaused { from, to },
             FromCameras::InputFailed(error) => Event::InputFailed(error),
-            FromCameras::Fault(error) => {
+            FromCameras::Fault(fault) => {
                 self.expected.end(Operation::DeliverGroup);
-                Event::Fault(error)
+                Event::Fault(fault)
             }
             FromCameras::CleanedUp(_) => {
                 return Err("a cleanup was reported that nobody asked for".to_owned());

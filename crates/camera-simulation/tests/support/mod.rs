@@ -26,7 +26,6 @@ pub const START: StartCapture = StartCapture {
     watch_front_input: false,
 };
 pub const STOP: StopCapture = StopCapture {
-    quiet: QUIET,
     limit: Duration::from_secs(5),
 };
 

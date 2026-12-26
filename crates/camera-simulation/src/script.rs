@@ -57,7 +57,8 @@ pub enum Setting {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Incident {
-    /// The camera makes no image for this pulse, and its numbers do not show it.
+    /// The packet for this pulse is lost. The camera makes no image, its numbers do
+    /// not show it, and the board counts a missing acknowledgement.
     SkippedPulse { camera: CameraName, pulse: u64 },
     /// The driver loses the image and counts it.
     LostImage { camera: CameraName, pulse: u64 },
@@ -82,6 +83,9 @@ pub enum Incident {
     LostAfterStop { camera: CameraName },
     /// The image of this pulse has one byte less than it should.
     ShortImage { camera: CameraName, pulse: u64 },
+    /// The driver delivers the image of this pulse with
+    /// [`TRANSFER_ERROR`](crate::TRANSFER_ERROR).
+    CorruptImage { camera: CameraName, pulse: u64 },
 }
 
 /// A call of the recorder's side to the cameras.
@@ -104,6 +108,10 @@ pub enum Step {
         camera: CameraName,
         pulse: u64,
     },
+    ReadLostImages {
+        camera: CameraName,
+    },
+    ReadPulseCount,
     StopTriggers,
     StopAcquisition,
     RaiseAcknowledgement,
@@ -211,6 +219,7 @@ wire_enum!(Incident {
     7 => ForeignPulses,
     8 => LostAfterStop { camera },
     9 => ShortImage { camera, pulse },
+    10 => CorruptImage { camera, pulse },
 });
 wire_enum!(Step {
     1 => Open,
@@ -227,6 +236,8 @@ wire_enum!(Step {
     12 => CleanUp,
     13 => WaitImage { camera },
     14 => ReleaseImage { camera, pulse },
+    15 => ReadLostImages { camera },
+    16 => ReadPulseCount,
 });
 wire_struct!(PlannedFault {
     step,

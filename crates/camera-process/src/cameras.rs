@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, FrameFacts, OpenRequest, Opened, ReleaseReport,
+    CameraCounters, CameraError, FailedImage, FrameFacts, OpenRequest, Opened, ReleaseReport,
 };
 use cam_recorder_model::CameraName;
 
@@ -88,11 +88,14 @@ pub trait Cameras: Send + Sync + Sized + 'static {
     /// Without an image it waits, and returns `None` at the deadline. This must be
     /// a deadline of the implementation's own polling. An image that is there at
     /// the deadline is still returned.
+    ///
+    /// An image that cannot be used is an error with its facts, and its buffer is
+    /// given back.
     fn wait_image(
         &self,
         camera: CameraName,
         deadline: Instant,
-    ) -> Result<Option<Self::Image<'_>>, CameraError>;
+    ) -> Result<Option<Self::Image<'_>>, FailedImage>;
 
     /// Images that wait to be taken.
     fn waiting_images(&self, camera: CameraName) -> Result<u64, CameraError>;
