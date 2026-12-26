@@ -128,10 +128,7 @@ fn segments_never_share_frames_and_can_be_adjacent_without_a_pre_trigger_window(
 fn a_group_that_cannot_follow_ends_the_session() {
     type Change = fn(&mut Group<Image>);
     let cases: [(Change, &str); 3] = [
-        (
-            |group| group.index += 1,
-            "expected camera group 6 but got 7",
-        ),
+        (|group| group.index = 0, "expected camera group 6 but got 0"),
         (
             |group| drop(group.frames.pop()),
             "expected frames of 2 cameras but got 1",
@@ -158,6 +155,10 @@ fn a_group_that_cannot_follow_ends_the_session() {
         assert_eq!(rig.selector.state(), State::Stopping);
         let (segment, outcome) = rig.publish();
         assert_eq!(outcome.failure_cause().as_deref(), Some(reason));
+        assert_eq!(
+            outcome.losses().next(),
+            Some(&Loss::Integrity(faults[0].clone()))
+        );
         assert_eq!(frame_ids(&segment), [[1], [1]]);
         assert_eq!(rig.ledger.groups(), 1);
     }

@@ -64,6 +64,23 @@ fn the_end_decides_about_groups_that_no_later_group_proves() {
     }
 }
 
+/// The readings while the pulses run belong to the same comparison as the end.
+#[test]
+fn a_pulse_count_that_was_lost_on_the_way_proves_nothing() {
+    for (elapsed, proven) in [(1, true), (3600, false)] {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        rig.groups(1);
+        rig.trigger();
+        rig.delay_next();
+        rig.groups(1);
+        let elapsed = Duration::from_secs(elapsed);
+        let count = rig.selector.sample_pulses(7, elapsed);
+        assert_eq!(count.is_ok(), proven);
+        assert!(!rig.end());
+        assert_eq!(rig.publish().1.is_valid(), proven);
+    }
+}
+
 /// The second camera skips a pulse. Its frame numbers stay consecutive, and the
 /// pairing check needs the next group to be sure.
 #[test]
@@ -180,6 +197,13 @@ fn a_gap_and_a_missing_camera_in_one_group_end_the_capture() {
     assert!(!rig.end());
     let (segment, outcome) = rig.publish();
     assert_eq!(incomplete_cause(&outcome), missing);
+    for fault in observed.faults {
+        assert!(
+            outcome
+                .losses()
+                .any(|loss| *loss == Loss::Integrity(fault.clone()))
+        );
+    }
     assert_eq!(frame_ids(&segment), [[1, 2], [1, 2]]);
 }
 
