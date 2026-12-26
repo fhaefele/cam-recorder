@@ -440,3 +440,66 @@ fn no_entry_can_disappear_from_the_header_of_an_object() {
     }
     assert!(found > 40, "{found}");
 }
+
+#[test]
+fn an_entry_cannot_hide_the_next_one() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let name = b"accepted_frames\0";
+        let name = bytes.windows(name.len()).position(|part| part == name);
+        let size = name.unwrap() - 14;
+        assert_eq!(bytes[size], 56);
+        bytes[size] = 120;
+    });
+    let problems = [
+        "/Video/Camera_1/accounting/@accepted_frames: unexplained bytes after the value",
+        "Camera_1: accounting/accepted_frames must be 5",
+    ];
+    assert_eq!(copy.problems(), problems);
+}
+
+#[test]
+fn no_member_can_disappear_from_the_index_of_a_group() {
+    let copy = Copy::of("valid.h5");
+    let valid = std::fs::read(&copy.path).unwrap();
+    let mut found = [0, 0];
+    for at in (0..valid.len() - 8).step_by(8) {
+        let kind = match &valid[at..at + 5] {
+            b"SNOD\x01" => 0,
+            b"TREE\0" => 1,
+            _ => continue,
+        };
+        // A group without members has an empty tree.
+        if valid[at + 6] == 0 {
+            continue;
+        }
+        found[kind] += 1;
+        let mut bytes = valid.clone();
+        bytes[at + 6] -= 1;
+        let problem = problem_when_opened(&copy.path, &bytes).unwrap();
+        let expected = "the index of an HDF5 group has more entries than it says";
+        assert!(problem.ends_with(expected), "{at} {problem}");
+    }
+    assert!(found.into_iter().min() >= Some(10), "{found:?}");
+}
+
+#[test]
+fn a_comment_is_only_refused_inside_the_recording() {
+    for (group, is_refused) in [("Audio", false), ("Video/recording/validation", true)] {
+        let copy = Copy::of("valid.h5")
+            .edit(|root| {
+                let group = root.create_group(group).unwrap();
+                group.number("synthetic comment", 1);
+            })
+            .patch(|bytes| {
+                let name = b"synthetic comment\0";
+                let name = bytes.windows(name.len()).position(|part| part == name);
+                let kind = name.unwrap() - 16;
+                assert_eq!(bytes[kind], 0x0c);
+                bytes[kind] = 0x0d;
+            });
+        let problem = Recording::open(&copy.path).err().map(|e| e.to_string());
+        let unusual = "an unusual entry in the header of an object";
+        let expected = is_refused.then(|| format!("/{group}: {unusual}"));
+        assert_eq!(problem, expected);
+    }
+}

@@ -150,6 +150,10 @@ impl Loader<'_> {
         if has_toml {
             let found = self.text_dataset(&toml).map(drop);
             self.note(Impact::Evidence, &toml, found);
+        } else if attributes.contains("configuration_sha256") {
+            // The recorder writes both or none.
+            let problem = "missing, but the file has configuration_sha256";
+            self.findings.add(Impact::Evidence, &toml, problem);
         }
         Configuration {
             attributes,

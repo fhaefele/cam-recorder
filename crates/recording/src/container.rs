@@ -28,7 +28,7 @@ use rust_hdf5::{
     },
 };
 use std::{collections::BTreeMap, fmt, sync::Arc};
-use structure::{Link, Object, Reader};
+use structure::{GroupBlocks, Link, Object, Origin, Reader};
 
 pub(crate) use chunks::{Chunk, Index, MAX_CHUNKS};
 
@@ -358,15 +358,20 @@ pub(crate) struct Container {
     file: Arc<PinnedFile>,
     /// The members of the root group.
     root: Vec<(String, Link)>,
+    group_blocks: Option<GroupBlocks>,
     nodes: BTreeMap<String, Node>,
 }
 
 impl Container {
     pub(crate) fn open(file: &Arc<PinnedFile>, used: &mut MetadataUse) -> Result<Self> {
-        let mut reader = Reader { file, used };
+        let mut reader = Reader {
+            file,
+            used,
+            group_blocks: None,
+        };
         let root = reader
             .root()
-            .and_then(|address| reader.object(address))
+            .and_then(|address| reader.object(address, Origin::Anybody))
             .map_err(|error| Unreadable(format!("cannot read this as an HDF5 file: {error}")))?;
         let structure::Content::Group(root) = root.content else {
             return Err("cannot read this as an HDF5 file: it has no root group".into());
@@ -374,8 +379,17 @@ impl Container {
         Ok(Self {
             file: file.clone(),
             root,
+            group_blocks: reader.group_blocks,
             nodes: BTreeMap::new(),
         })
+    }
+
+    fn reader<'a>(&'a self, used: &'a mut MetadataUse) -> Reader<'a> {
+        Reader {
+            file: &self.file,
+            used,
+            group_blocks: self.group_blocks,
+        }
     }
 
     /// Whether the root group has a member, without a look at it.
@@ -388,8 +402,7 @@ impl Container {
     pub(crate) fn enter(&mut self, name: &str, used: &mut MetadataUse) -> Result<()> {
         let link = self.root.iter().find(|(member, _)| member == name);
         let address = link.ok_or("there is no such object")?.1.address()?;
-        let file = &self.file;
-        let object = Reader { file, used }.object(address)?;
+        let object = self.reader(used).object(address, Origin::Recorder)?;
         let node = Node {
             attributes: object.attributes,
             content: Content::Group {
@@ -403,8 +416,8 @@ impl Container {
     /// Looks at the type, shape and place of every object. Fails for links that
     /// lead out of the file and for anything a recording cannot contain.
     pub(crate) fn index(&mut self, used: &mut MetadataUse) -> Result<()> {
-        let file = &self.file;
-        let mut reader = Reader { file, used };
+        let mut reader = self.reader(used);
+        let mut nodes = BTreeMap::new();
         let mut count = 0;
         let mut pending = Vec::new();
         let mut members_of = |path: &str, depth, links: Vec<(String, Link)>| {
@@ -424,10 +437,15 @@ impl Container {
         pending.extend(found);
         while let Some((path, address, depth)) = pending.pop() {
             let of_path = |error: Unreadable| Unreadable(format!("{path}: {error}"));
+            let origin = if path == "/Video" || path.starts_with("/Video/") {
+                Origin::Recorder
+            } else {
+                Origin::Anybody
+            };
             let Object {
                 attributes,
                 content,
-            } = reader.object(address).map_err(of_path)?;
+            } = reader.object(address, origin).map_err(of_path)?;
             let content = match content {
                 structure::Content::Group(links) => {
                     let (members, found) = members_of(&path, depth, links)?;
@@ -445,8 +463,9 @@ impl Container {
                 attributes,
                 content,
             };
-            self.nodes.insert(path, node);
+            nodes.insert(path, node);
         }
+        self.nodes = nodes;
         Ok(())
     }
 

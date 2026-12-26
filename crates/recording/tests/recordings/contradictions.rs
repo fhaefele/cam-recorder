@@ -532,7 +532,7 @@ fn a_column_must_have_the_size_that_it_declares() {
 #[test]
 fn every_pair_of_statements_is_compared() {
     type Case = (fn(&H5Group), &'static str);
-    let cases: [Case; 14] = [
+    let cases: [Case; 15] = [
         (
             |root| {
                 let settings = root.at(CAMERA_1).at("settings");
@@ -562,6 +562,14 @@ fn every_pair_of_statements_is_compared() {
         (
             |root| root.at(CONFIGURATION).number("post_trigger_frames", 4),
             "configuration/post_trigger_frames: contradicts the applied configuration",
+        ),
+        (
+            |root| {
+                let trigger = root.at(TRIGGER);
+                trigger.texts("boundary_camera_id", &["SYN-A", "SYN-A", "SYN-C"]);
+                trigger.column("boundary_frame_id", &[1001_u64, 1001, 2001]);
+            },
+            "/Video/recording/recording_trigger: inconsistent boundary camera coverage",
         ),
         (
             |root| {
@@ -789,9 +797,10 @@ fn settings_that_are_gone_are_not_taken_for_settings_that_were_never_stored() {
         let errors = recording.findings().errors();
         errors.map(ToString::to_string).collect::<Vec<_>>()
     };
-    let problem = "configuration/resolved_configuration_json: \
-                   missing, but the file has configuration_sha256";
-    assert_eq!(errors_with(&[digest]), [problem]);
+    let missing = "missing, but the file has configuration_sha256";
+    let of_settings = format!("configuration/resolved_configuration_json: {missing}");
+    let of_file = format!("/Video/recording/configuration/effective-session.toml: {missing}");
+    assert_eq!(errors_with(&[digest]), [of_settings, of_file]);
     // Older recorders stored neither or no digest.
     assert_eq!(errors_with(&[settings]), [""; 0]);
     assert_eq!(errors_with(&[]), [""; 0]);
