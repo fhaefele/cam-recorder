@@ -191,12 +191,18 @@ impl fmt::Display for Inconclusive {
 }
 
 /// Result of comparing generated pulses with received frames.
+///
+/// It contradicts a [`PairingFault`] of the same run, or the absence of one, if
+/// - a camera delivered more frames than there were pulses, or
+/// - the number of frames it misses is outside the range that the fault states for
+///   it in [`missing`](PairingFault::missing). For a camera without a range that is
+///   any missing frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum AuditDecision {
     /// Every camera delivered exactly one frame per pulse, so all groups since
     /// the baseline are paired correctly.
-    Agreed { pulses: u64, cameras: usize },
+    Agreed { pulses: u64 },
     /// Some cameras delivered fewer or more frames. Unless the monitor already
     /// found out why, nothing since the baseline can be trusted.
     Mismatch {
@@ -208,14 +214,8 @@ pub enum AuditDecision {
 }
 
 impl AuditDecision {
-    /// Whether this is a mismatch that contradicts what the monitor found.
-    /// `fault` is the fault of the same run.
-    ///
-    /// It is one if a camera delivered more frames than there were pulses, or if
-    /// the number it misses is outside the range that the fault states for it in
-    /// [`missing`](PairingFault::missing). For a camera without a range that is
-    /// any missing frame, and without a fault it is every mismatch.
-    pub fn is_integrity_fault(&self, fault: Option<&PairingFault>) -> bool {
+    /// `fault` must be the fault of the same run.
+    pub(crate) fn contradicts(&self, fault: Option<&PairingFault>) -> bool {
         let Self::Mismatch { pulses, cameras } = self else {
             return false;
         };
@@ -240,7 +240,7 @@ impl AuditDecision {
     /// The result in one sentence. `names` holds one name per camera.
     pub fn summary<S: AsRef<str>>(&self, names: &[S]) -> String {
         match self {
-            Self::Agreed { pulses, .. } => {
+            Self::Agreed { pulses } => {
                 format!("every camera delivered one frame for each of {pulses} Frame Triggers")
             }
             Self::Mismatch { pulses, cameras } => {
@@ -265,18 +265,8 @@ impl AuditDecision {
 /// The generator keeps its count when the driver is opened again, so only the
 /// difference to a baseline has a meaning. Take the baseline after opening and
 /// directly before the pulses start, and begin a new audit for every start.
-///
-/// ```compile_fail
-/// # use cam_recorder_timing::{FrameRate, PulseAudit, QuietBoundary};
-/// # use std::time::Duration;
-/// # fn reuse(rate: FrameRate, audit: PulseAudit, end: QuietBoundary) {
-/// let decision = audit.finish(Ok(end), Duration::from_secs(1));
-/// // The previous end does not know the pulses that were generated since.
-/// let next = PulseAudit::begin(rate, end);
-/// # }
-/// ```
 #[derive(Debug)]
-pub struct PulseAudit {
+pub(crate) struct PulseAudit {
     baseline: QuietBoundary,
     pulses: PulseCounter,
 }
@@ -298,11 +288,12 @@ impl PulseAudit {
     }
 
     /// Decides at the stop. `elapsed` counts from the last sample to the end
-    /// boundary.
+    /// boundary. `cameras` is the number of cameras of the run.
     pub fn finish(
-        mut self,
+        &mut self,
         end: Result<QuietBoundary, Unsettled>,
         elapsed: Duration,
+        cameras: usize,
     ) -> AuditDecision {
         let end = match end {
             Ok(QuietBoundary(end)) => end,
@@ -313,7 +304,7 @@ impl PulseAudit {
             Err(error) => return AuditDecision::Inconclusive(Inconclusive::PulseCount(error)),
         };
         let start = &self.baseline.0.cameras;
-        let received: Option<Vec<u64>> = (start.len() == end.cameras.len())
+        let received: Option<Vec<u64>> = (start.len() == cameras && end.cameras.len() == cameras)
             .then(|| {
                 let pairs = start.iter().zip(&end.cameras);
                 pairs
@@ -324,21 +315,21 @@ impl PulseAudit {
         let Some(received) = received else {
             return AuditDecision::Inconclusive(Inconclusive::FramesNotComparable);
         };
-        let cameras: Vec<FrameMismatch> = received
+        let mismatches: Vec<FrameMismatch> = received
             .into_iter()
             .enumerate()
             .filter(|&(_, received)| received != pulses)
             .map(|(camera, received)| FrameMismatch { camera, received })
             .collect();
-        if cameras.is_empty() && pulses == 0 {
+        if mismatches.is_empty() && pulses == 0 {
             AuditDecision::Inconclusive(Inconclusive::NothingToAudit)
-        } else if cameras.is_empty() {
-            AuditDecision::Agreed {
-                pulses,
-                cameras: start.len(),
-            }
+        } else if mismatches.is_empty() {
+            AuditDecision::Agreed { pulses }
         } else {
-            AuditDecision::Mismatch { pulses, cameras }
+            AuditDecision::Mismatch {
+                pulses,
+                cameras: mismatches,
+            }
         }
     }
 }
@@ -379,7 +370,7 @@ mod tests {
             );
         }
         assert_eq!(
-            audit.finish(Ok(quiet(31_749, &[1017, 1039, 1000])), SECOND),
+            audit.finish(Ok(quiet(31_749, &[1017, 1039, 1000])), SECOND, 3),
             AuditDecision::Mismatch {
                 pulses: 1000,
                 cameras: vec![FrameMismatch {
@@ -392,13 +383,14 @@ mod tests {
 
     #[test]
     fn pulses_are_counted_across_a_wrap() {
-        let audit = PulseAudit::begin(rate(700.0), quiet(37_475, &[0, 0]));
+        let mut audit = PulseAudit::begin(rate(700.0), quiet(37_475, &[0, 0]));
         assert_eq!(
-            audit.finish(Ok(quiet(1940, &[30_001, 30_001])), Duration::from_secs(43)),
-            AuditDecision::Agreed {
-                pulses: 30_001,
-                cameras: 2
-            }
+            audit.finish(
+                Ok(quiet(1940, &[30_001, 30_001])),
+                Duration::from_secs(43),
+                2
+            ),
+            AuditDecision::Agreed { pulses: 30_001 }
         );
     }
 
@@ -411,11 +403,8 @@ mod tests {
         }
         let end = (65_000 + 120_000) % 65_536;
         assert_eq!(
-            audit.finish(Ok(quiet(end, &[120_005])), SECOND),
-            AuditDecision::Agreed {
-                pulses: 120_000,
-                cameras: 1
-            }
+            audit.finish(Ok(quiet(end, &[120_005])), SECOND, 1),
+            AuditDecision::Agreed { pulses: 120_000 }
         );
     }
 
@@ -430,7 +419,7 @@ mod tests {
         assert_eq!(audit.sample(32_800, gap), Err(ambiguous));
         assert_eq!(audit.sample(33_000, SECOND), Err(ambiguous));
         assert_eq!(
-            audit.finish(Ok(quiet(33_000, &[33_000])), SECOND),
+            audit.finish(Ok(quiet(33_000, &[33_000])), SECOND, 1),
             AuditDecision::Inconclusive(Inconclusive::PulseCount(ambiguous))
         );
     }
@@ -472,12 +461,12 @@ mod tests {
     fn a_stop_without_comparable_counts_is_inconclusive() {
         let begin = || PulseAudit::begin(rate(200.0), quiet(100, &[50, 50]));
         assert_eq!(
-            begin().finish(Err(Unsettled::CountsChanged), SECOND),
+            begin().finish(Err(Unsettled::CountsChanged), SECOND, 2),
             AuditDecision::Inconclusive(Inconclusive::Unsettled(Unsettled::CountsChanged))
         );
         for received in [&[10, 250][..], &[250]] {
             assert_eq!(
-                begin().finish(Ok(quiet(300, received)), SECOND),
+                begin().finish(Ok(quiet(300, received)), SECOND, 2),
                 AuditDecision::Inconclusive(Inconclusive::FramesNotComparable)
             );
         }
@@ -486,27 +475,24 @@ mod tests {
     #[test]
     fn pulses_generated_by_opening_the_driver_are_not_expected_as_frames() {
         // The previous run ended at 14120. Opening added two pulses.
-        let audit = PulseAudit::begin(rate(200.0), quiet(14_122, &[0, 0]));
+        let mut audit = PulseAudit::begin(rate(200.0), quiet(14_122, &[0, 0]));
         assert_eq!(
-            audit.finish(Ok(quiet(15_953, &[1831, 1831])), Duration::from_secs(10)),
-            AuditDecision::Agreed {
-                pulses: 1831,
-                cameras: 2
-            }
+            audit.finish(Ok(quiet(15_953, &[1831, 1831])), Duration::from_secs(10), 2),
+            AuditDecision::Agreed { pulses: 1831 }
         );
     }
 
     #[test]
     fn an_audit_without_pulses_or_cameras_does_not_agree() {
-        let audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
+        let mut audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
         assert_eq!(
-            audit.finish(Ok(quiet(9, &[4])), SECOND),
+            audit.finish(Ok(quiet(9, &[4])), SECOND, 1),
             AuditDecision::Inconclusive(Inconclusive::NothingToAudit)
         );
         // Frames without a pulse are a contradiction, not an empty run.
-        let audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
-        let decision = audit.finish(Ok(quiet(9, &[5])), SECOND);
-        assert!(decision.is_integrity_fault(None));
+        let mut audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
+        let decision = audit.finish(Ok(quiet(9, &[5])), SECOND, 1);
+        assert!(decision.contradicts(None));
         assert_eq!(
             QuietBoundary::settled(&reading(9, &[]), reading(9, &[])),
             Err(Unsettled::NoCameras)
@@ -518,7 +504,7 @@ mod tests {
         let names = ["left", "right"];
         let run = |end| {
             PulseAudit::begin(rate(200.0), quiet(0, &[0, 0]))
-                .finish(end, SECOND)
+                .finish(end, SECOND, 2)
                 .summary(&names)
         };
         assert_eq!(

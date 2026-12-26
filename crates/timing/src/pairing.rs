@@ -307,7 +307,7 @@ impl PairingFault {
 ///
 /// Timestamps cannot show a pulse that all cameras skip while settling. The
 /// groups after it are paired correctly, but pulses and frames differ, which the
-/// [pulse audit](crate::PulseAudit) reports. A camera that is delayed for longer
+/// [comparison with the pulses](crate::AuditDecision) reports. A camera that is delayed for longer
 /// than `longest_delay` from the start on can hide a skip of another camera.
 /// The audit reports that as well, unless a later fault accounts for the missing
 /// frame of the same camera. A camera that stops delivering accounts for any
@@ -395,7 +395,7 @@ impl PairingMonitor {
     ///
     /// This is what the timestamps say. A fault can take the proof away again, see
     /// [`PairingFault::keeps_confirmed`]. Whether a recording may be published also
-    /// depends on the pulse audit, see [`judge_segment`](crate::judge_segment).
+    /// depends on the pulse audit, see [`PulseRun::judge`](crate::PulseRun::judge).
     pub const fn confirmed(&self) -> Range<u64> {
         self.settling_groups..self.confirmed_end
     }

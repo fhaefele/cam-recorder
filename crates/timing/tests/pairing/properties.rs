@@ -3,9 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use cam_recorder_timing::{
-    FrameRate, PairingFaultCause, PairingMonitor, SegmentProof, judge_segment,
-};
+use cam_recorder_timing::{FrameRate, PairingFaultCause, PairingMonitor, PulseRun, SegmentProof};
 use proptest::prelude::*;
 
 use crate::simulator::{Camera, Rig};
@@ -123,15 +121,15 @@ fn jittering_rig() -> impl Strategy<Value = Rig> {
 }
 
 /// Feeds a rig and checks after every group that nothing false is confirmed or
-/// called on time. Returns the monitor and the group at which it stopped.
-fn check_claims(rig: &Rig) -> Result<(PairingMonitor, Option<usize>), TestCaseError> {
-    let mut monitor = rig.monitor();
+/// called on time. Returns the run and the group at which it stopped.
+fn check_claims(rig: &Rig) -> Result<(PulseRun, Option<usize>), TestCaseError> {
+    let mut run = rig.begin();
     let start = settling_groups(rig.rate());
     let longest_delay = longest_delay(rig.rate());
     let mut resolved = start;
     for (index, group) in rig.groups().iter().enumerate() {
-        let result = monitor.observe(group);
-        let confirmed = monitor.confirmed();
+        let result = run.observe(group);
+        let confirmed = run.pairing().confirmed();
         prop_assert_eq!(confirmed.start as usize, start);
         let end = confirmed.end as usize;
         for group in resolved..end {
@@ -159,11 +157,11 @@ fn check_claims(rig: &Rig) -> Result<(PairingMonitor, Option<usize>), TestCaseEr
                         .collect();
                     prop_assert!(shown.len() <= 1, "group {} shows {:?}", group, shown);
                 }
-                return Ok((monitor, Some(index)));
+                return Ok((run, Some(index)));
             }
         }
     }
-    Ok((monitor, None))
+    Ok((run, None))
 }
 
 proptest! {
@@ -187,13 +185,13 @@ proptest! {
         let groups = rig.groups().len();
         let start = settling_groups(rig.rate());
         let longest_delay = longest_delay(rig.rate());
-        let (monitor, stopped) = check_claims(&rig)?;
-        prop_assert!(monitor.confirmed().end as usize <= pulse.max(start));
+        let (run, stopped) = check_claims(&rig)?;
+        prop_assert!(run.pairing().confirmed().end as usize <= pulse.max(start));
         let latest = pulse.max(start) + longest_delay;
         if latest < groups {
             prop_assert!(stopped.is_some_and(|group| group <= latest));
         }
-        if let Some(fault) = monitor.fault() {
+        if let Some(fault) = run.pairing().fault() {
             prop_assert!(fault.first_group() as usize <= pulse.max(start));
             prop_assert!(fault.first_group() as usize + longest_delay >= pulse);
             // If all others are late as well, they may have skipped the pulse too.
@@ -225,15 +223,15 @@ proptest! {
         let groups = rig.groups().len();
         let start = settling_groups(rig.rate());
         let longest_delay = longest_delay(rig.rate());
-        let (monitor, stopped) = check_claims(&rig)?;
+        let (mut run, stopped) = check_claims(&rig)?;
         let torn = (start..groups).find(|&group| rig.is_torn(group));
         if let Some(torn) = torn && torn + longest_delay < groups {
             prop_assert!(stopped.is_some_and(|group| group <= torn + longest_delay));
         }
         // With the audit nothing torn is ever published.
-        let audit = rig.audit();
-        for group in start..monitor.received_groups() as usize {
-            let proof = judge_segment(group as u64..group as u64 + 1, &monitor, Some(&audit));
+        rig.stop(&mut run);
+        for group in start..run.pairing().received_groups() as usize {
+            let proof = run.judge(group as u64..group as u64 + 1);
             prop_assert!(proof != Ok(SegmentProof::Proven) || !rig.is_torn(group));
         }
     }
@@ -309,8 +307,8 @@ proptest! {
             .collect();
         let camera = camera.index(cameras.len());
         cameras[camera].skipped.insert(pulse);
-        let (monitor, stopped) = check_claims(&Rig::at(rate_hz, cameras))?;
-        prop_assert!(monitor.confirmed().end as usize <= pulse.max(start));
+        let (run, stopped) = check_claims(&Rig::at(rate_hz, cameras))?;
+        prop_assert!(run.pairing().confirmed().end as usize <= pulse.max(start));
         prop_assert!(stopped.is_some());
     }
 
@@ -377,14 +375,12 @@ proptest! {
             Camera::steady(90).delayed(0, noise).skipping(skips)
         });
         let rig = Rig::at(rate_hz, cameras.collect());
-        let (monitor, stopped) = check_claims(&rig)?;
+        let (mut run, stopped) = check_claims(&rig)?;
         prop_assert!(stopped.is_some());
         let segment = start as u64..skip as u64;
-        let audit = rig.audit();
-        for audit in [None, Some(&audit)] {
-            let proof = judge_segment(segment.clone(), &monitor, audit);
-            prop_assert_eq!(proof, Ok(SegmentProof::Proven));
-        }
+        prop_assert_eq!(run.judge(segment.clone()), Ok(SegmentProof::Proven));
+        rig.stop(&mut run);
+        prop_assert_eq!(run.judge(segment), Ok(SegmentProof::Proven));
     }
 
     #[test]
@@ -406,9 +402,9 @@ proptest! {
             })
             .collect();
         cameras[1].skipped.insert(skip);
-        let (monitor, stopped) = check_claims(&Rig::at(rate_hz, cameras))?;
+        let (run, stopped) = check_claims(&Rig::at(rate_hz, cameras))?;
         prop_assert_eq!(stopped, Some(skip + 1));
-        prop_assert_eq!(monitor.fault().map(|fault| fault.first_group() as usize), Some(skip));
+        prop_assert_eq!(run.pairing().fault().map(|fault| fault.first_group() as usize), Some(skip));
     }
 }
 
@@ -425,10 +421,10 @@ fn a_generator_at_the_edge_of_the_tolerance_is_followed_for_ten_minutes() {
     for slow_ppm in [-200.0, 200.0] {
         let mut rig = Rig::at(200.0, vec![Camera::steady(120_000); 2]);
         rig.slow_ppm = slow_ppm;
-        let mut monitor = rig.monitor();
+        let mut run = rig.begin();
         for group in rig.groups() {
-            assert!(monitor.observe(&group).unwrap().late.is_empty());
+            assert!(run.observe(&group).unwrap().late.is_empty());
         }
-        assert_eq!(monitor.confirmed().end, 120_000);
+        assert_eq!(run.pairing().confirmed().end, 120_000);
     }
 }

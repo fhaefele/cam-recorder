@@ -4,9 +4,9 @@
 //! A camera can skip a pulse while the numbers of its delivered frames stay
 //! consecutive, so equal numbers prove nothing. This crate judges the transfer
 //! timestamps while capturing ([`PairingMonitor`]) and compares generated
-//! pulses with delivered frames once the pulses are stopped ([`PulseAudit`]).
-//! [`judge_segment`] combines both and is the only place that decides whether the
-//! pairing of a recording may be called valid.
+//! pulses with delivered frames once the pulses are stopped ([`AuditDecision`]).
+//! [`PulseRun`] combines both for one start of the pulses and is the only place
+//! that decides whether the pairing of a recording may be called valid.
 //!
 //! Cameras are identified by their position in the camera group. Nothing here
 //! performs I/O or reads a clock. All evidence concerns transfers and does not
@@ -16,7 +16,7 @@ mod applied;
 mod cadence;
 mod pairing;
 mod pulses;
-mod segment;
+mod run;
 mod transport;
 
 pub use applied::{CameraTiming, FrameRate, InvalidTiming, TransferOffsets, capture_deadline};
@@ -26,10 +26,10 @@ pub use pairing::{
     PairingFaultCause, PairingMonitor,
 };
 pub use pulses::{
-    AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, Inconclusive, PulseAudit,
-    PulseCountError, QuietBoundary, Unsettled,
+    AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, Inconclusive, PulseCountError,
+    QuietBoundary, Unsettled,
 };
-pub use segment::{InvalidSegment, SegmentProof, judge_segment};
+pub use run::{InvalidSegment, PulseRun, SegmentProof};
 pub use transport::{
     CounterIncrease, CounterReading, CounterSample, EventCount, PulseRole, TransportCounter,
     TransportFault, TransportMonitor, TransportReport, Unobservable, UnobservableReason,
