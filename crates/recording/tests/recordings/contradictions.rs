@@ -272,10 +272,11 @@ fn unexplained_losses_leave_the_positions_unknown() {
         recording.playback(),
         &Playback::PositionsUnknown(problem.into())
     );
-    let notes: Vec<_> = recording.findings().iter().collect();
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].impact, Impact::Note);
-    assert!(notes[0].problem.ends_with(problem));
+    let expected = [
+        "recording: losses do not describe the evidence".to_owned(),
+        format!("Frame positions are unknown: {problem}"),
+    ];
+    assert_eq!(copy.problems(), expected);
 }
 
 #[test]
@@ -728,4 +729,58 @@ fn a_wrong_boundary_is_an_error_also_in_a_recording_with_losses() {
         matches!(playback, Playback::PositionsUnknown(_)),
         "{playback:?}"
     );
+}
+
+#[test]
+fn evidence_and_boundaries_are_about_stored_cameras() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let entry = r#"{"camera_id": "SYN-X", "kind": "dropped_frame", "source": "other"}"#;
+        root.at(RECORDING).texts("evidence", &[entry]);
+        let trigger = root.at(TRIGGER);
+        trigger.texts("boundary_camera_id", &["SYN-A", "SYN-X"]);
+    });
+    let problems = copy.problems();
+    for problem in [
+        "recording: evidence is about a camera that is not stored",
+        "recording: losses do not describe the evidence",
+        "/Video/recording/recording_trigger: inconsistent boundary camera coverage",
+    ] {
+        assert!(problems.iter().any(|p| p == problem), "{problems:#?}");
+    }
+}
+
+#[test]
+fn settings_that_are_gone_are_not_taken_for_settings_that_were_never_stored() {
+    let settings = (
+        "resolved_configuration_json",
+        r#"{"schema_version": 2,
+            "camera1": {"hardware_id": "SYN-A", "orientation_degrees": 0},
+            "camera3": {"hardware_id": "SYN-C", "orientation_degrees": 90}}"#,
+    );
+    let digest = ("configuration_sha256", "an unimportant value");
+    let errors_with = |texts: &[(&str, &str)]| {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            root.at(RECORDING).delete_link("configuration").unwrap();
+            let configuration = root.at(RECORDING).create_group("configuration").unwrap();
+            for (name, number) in [
+                ("fps", 100),
+                ("pre_trigger_frames", 2),
+                ("post_trigger_frames", 3),
+            ] {
+                configuration.number(name, number);
+            }
+            for (name, value) in texts {
+                configuration.text(name, value);
+            }
+        });
+        let recording = copy.open();
+        let errors = recording.findings().errors();
+        errors.map(ToString::to_string).collect::<Vec<_>>()
+    };
+    let problem = "configuration/resolved_configuration_json: \
+                   missing, but the file has configuration_sha256";
+    assert_eq!(errors_with(&[digest]), [problem]);
+    // Older recorders stored neither or no digest.
+    assert_eq!(errors_with(&[settings]), [""; 0]);
+    assert_eq!(errors_with(&[]), [""; 0]);
 }

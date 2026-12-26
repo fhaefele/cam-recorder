@@ -72,6 +72,9 @@ impl Loader<'_> {
             self.findings.add(Impact::Images, "recording", problem);
         }
         let images = self.cameras(&mut contents);
+        for problem in consistency::evidence(&contents) {
+            self.findings.add(Impact::Evidence, "recording", problem);
+        }
         self.check_boundaries(&contents);
         self.check_order(&contents);
         (contents, images)
@@ -172,8 +175,8 @@ impl Loader<'_> {
             }
             None => {
                 if attributes.contains(digest_name) {
-                    let problem = format!("Cannot verify {digest_name} without {name}");
-                    self.findings.add(Impact::Note, "", problem);
+                    let problem = format!("missing, but the file has {digest_name}");
+                    self.findings.add(impact, &place, problem);
                 }
                 return StoredJson::Missing;
             }
@@ -690,7 +693,7 @@ impl Loader<'_> {
             Ok(None) => return,
             // The last frame before the trigger can be one that was lost, and
             // then its ID can be unknown.
-            Err(_) if !valid => return,
+            Err(_) if !valid && consistency::has_known_boundaries(contents) => return,
             Err(problem) => {
                 let place = "/Video/recording/recording_trigger";
                 self.findings.add(Impact::Evidence, place, problem);
