@@ -83,7 +83,8 @@ pub enum Incident {
     LostAfterStop { camera: CameraName },
     /// The image of this pulse has one byte less than it should.
     ShortImage { camera: CameraName, pulse: u64 },
-    /// The driver delivers the image of this pulse with [`TRANSFER_ERROR`].
+    /// The driver delivers the image of this pulse with
+    /// [`TRANSFER_ERROR`](crate::TRANSFER_ERROR).
     CorruptImage { camera: CameraName, pulse: u64 },
 }
 
