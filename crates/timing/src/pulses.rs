@@ -1,4 +1,4 @@
-use std::{fmt, time::Duration};
+use std::{fmt, ops::RangeInclusive, time::Duration};
 
 use crate::{CaptureId, FrameRate, OtherCapture, PairingFault};
 
@@ -362,6 +362,17 @@ struct End {
     pulses: Option<PulseTotals>,
 }
 
+/// What the counts at the stop say about the frames of the whole run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountVerdict {
+    /// They fit together, or the counts are not known.
+    Possible,
+    /// More frames are missing than the timestamps explain. That does not tell when.
+    MoreMissing,
+    /// There were more frames than pulses, or fewer than the run has observed.
+    Impossible,
+}
+
 impl PulseAudit {
     pub fn begin(rate: FrameRate, baseline: QuietBoundary) -> Self {
         Self {
@@ -424,32 +435,36 @@ impl PulseAudit {
         }
     }
 
-    /// Whether no number of pulses explains the frames, see
+    /// Compares the counts at the stop with the frames, see
     /// [`PulseRun::has_contradiction`](crate::PulseRun::has_contradiction). `observed`
     /// holds the frames that the run was given of each camera. If the confirmed groups
     /// have lost their proof, `must_agree` says that no frame may be missing at all.
-    pub fn contradicts(
+    pub fn compare_frames(
         &self,
         observed: &[u64],
         fault: Option<&PairingFault>,
         must_agree: bool,
-    ) -> bool {
-        let end = self.end.as_ref();
-        end.is_some_and(|end| {
-            let common = self.common_total(end, observed, fault, must_agree);
-            common.is_none()
-        })
+    ) -> CountVerdict {
+        let Some(end) = &self.end else {
+            return CountVerdict::Possible;
+        };
+        match self.possible_totals(end, observed, fault, must_agree) {
+            None => CountVerdict::Impossible,
+            Some(totals) if totals.is_empty() => CountVerdict::MoreMissing,
+            Some(_) => CountVerdict::Possible,
+        }
     }
 
-    /// The smallest number of pulses that the counter and the frames of every camera
-    /// allow. Numbers beyond 64 bits do not exist.
-    fn common_total(
+    /// From the smallest number of pulses that the counter allows for the frames received
+    /// and lost, to the largest that the frames allow. It is empty if more are missing.
+    /// Numbers beyond 64 bits do not exist.
+    fn possible_totals(
         &self,
         end: &End,
         observed: &[u64],
         fault: Option<&PairingFault>,
         must_agree: bool,
-    ) -> Option<u64> {
+    ) -> Option<RangeInclusive<u64>> {
         let explained = fault.map_or(&[][..], |fault| &fault.missing);
         let (mut least, mut most) = (0, u64::MAX);
         let cameras = self.baseline.0.cameras.iter().zip(&end.cameras);
@@ -466,7 +481,7 @@ impl PulseAudit {
             let allowed = at_most.and_then(|at_most| received.checked_add(at_most));
             most = most.min(allowed.unwrap_or(u64::MAX));
         }
-        end.pulses?.first_from(least).filter(|&first| first <= most)
+        Some(end.pulses?.first_from(least)?..=most)
     }
 }
 
@@ -624,7 +639,7 @@ mod tests {
     /// Whether the counts of two cameras contradict each other without a fault.
     fn contradict(audit: &mut PulseAudit, end: (u64, [u64; 2]), elapsed: Duration) -> bool {
         let _ = audit.finish(Ok(quiet(end.0, &end.1)), elapsed);
-        audit.contradicts(&[20, 20], None, false)
+        audit.compare_frames(&[20, 20], None, false) != CountVerdict::Possible
     }
 
     #[test]
@@ -696,11 +711,20 @@ mod tests {
         };
         let mut audit = PulseAudit::begin(rate(200.0), quiet(0, &[0, 0]));
         let _ = audit.finish(Ok(quiet(70_000, &[u64::MAX; 2])), SECOND);
-        assert!(!audit.contradicts(&[20, 20], None, false));
-        assert!(audit.contradicts(&[20, 20], Some(&fault), false));
+        assert_eq!(
+            audit.compare_frames(&[20, 20], None, false),
+            CountVerdict::Possible
+        );
+        assert_ne!(
+            audit.compare_frames(&[20, 20], Some(&fault), false),
+            CountVerdict::Possible
+        );
         // An upper end beyond the range is no limit.
         fault.missing[0].at_least = 0;
-        assert!(!audit.contradicts(&[20, 20], Some(&fault), false));
+        assert_eq!(
+            audit.compare_frames(&[20, 20], Some(&fault), false),
+            CountVerdict::Possible
+        );
         // The largest number of pulses is no number of the counter.
         let mut counter = PulseCounter::new(rate(200.0), 65_535);
         counter.pulses.least = u64::MAX;
@@ -718,7 +742,10 @@ mod tests {
         // Frames without a pulse are a contradiction, not an empty run.
         let mut audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
         let _ = audit.finish(Ok(quiet(9, &[5])), SECOND);
-        assert!(audit.contradicts(&[0], None, false));
+        assert_eq!(
+            audit.compare_frames(&[0], None, false),
+            CountVerdict::Impossible
+        );
         assert_eq!(
             QuietBoundary::settled(&reading(9, &[]), reading(9, &[])),
             unsettled(UnsettledReason::NoCameras)

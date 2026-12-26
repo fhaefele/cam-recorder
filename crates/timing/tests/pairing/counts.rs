@@ -1,11 +1,14 @@
 //! Whether the counts contradict each other, compared with a list of all numbers of pulses
 //! that are possible.
 
-use std::{ops::Range, time::Duration};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use cam_recorder_timing::{
-    AuditDecision, BoundaryReading, CameraDeliveries, CaptureId, MissingFrames, PulseRun,
-    QuietBoundary, WrongBoundary,
+    AuditDecision, BoundaryReading, CameraDeliveries, CaptureId, MissingFrames, PulseReading,
+    PulseRun, QuietBoundary, WrongBoundary,
 };
 use proptest::prelude::*;
 
@@ -126,7 +129,10 @@ proptest! {
         let timings: Vec<_> = rig.cameras.iter().map(Camera::timing).collect();
         let before: Vec<_> = cameras.iter().map(|&(before, _)| before).collect();
         let first = boundary(baseline, &before);
-        let mut run = PulseRun::begin(OWN, rig.rate(), &timings, first).unwrap();
+        let mut now = Instant::now();
+        let mut run = PulseRun::begin(OWN, rig.rate(), &timings, first, now).unwrap();
+        // Readings from long before the groups say nothing about them while pulses run.
+        let much_later = now + Duration::from_secs(1 << 20);
         let mut deliveries = rig.groups();
         let last = deliveries.last_mut().unwrap();
         match end {
@@ -140,7 +146,7 @@ proptest! {
             for (observed, frame) in observed.iter_mut().zip(group) {
                 *observed += u64::from(frame.is_some());
             }
-            if let Err(fault) = run.observe(OWN, group).unwrap().status {
+            if let Err(fault) = run.observe(OWN, group, much_later).unwrap().status {
                 missing = fault.missing;
             }
         }
@@ -160,10 +166,18 @@ proptest! {
         for reading in samples {
             let (_, value) = value(reading);
             let possible = model.read(value, reading.periods);
-            let counted = run.sample_pulses(OWN, value, elapsed(reading));
+            now += elapsed(reading);
+            let counted = run.read_pulses(PulseReading {
+                capture: OWN,
+                pulse_count: value,
+                began: now,
+                ended: now,
+            });
             prop_assert_eq!(counted.ok(), model.is_exact.then(|| possible[0]));
         }
         let (pulses, value) = value(stop);
+        let (mut run, ()) = run.stop_generator(now, || ());
+        now += elapsed(stop);
         let received: Vec<_> = cameras
             .iter()
             .map(|&(before, difference)| (before + pulses).saturating_add_signed(difference))
@@ -172,7 +186,7 @@ proptest! {
         if other_cameras {
             // A count of one more camera comes first and changes nothing.
             let more = [&received[..], &[0]].concat();
-            let refused = run.stop(Ok(boundary(value, &more)), elapsed(stop));
+            let refused = run.stop(Ok(boundary(value, &more)), now);
             prop_assert_eq!(refused, Err(WrongBoundary::OtherCameras {
                 counted_cameras: cameras.len() + 1,
                 cameras: cameras.len(),
@@ -191,7 +205,7 @@ proptest! {
                 total >= frames + least && most.is_none_or(|most| total <= frames + most)
             })
         };
-        let decision = run.stop(Ok(boundary(value, &received)), elapsed(stop)).unwrap();
+        let decision = run.stop(Ok(boundary(value, &received)), now).unwrap();
         let agreed = matches!(decision, AuditDecision::Agreed { .. });
         prop_assert!(!agreed || model.is_exact);
         let is_possible = possible.into_iter().any(explains);
