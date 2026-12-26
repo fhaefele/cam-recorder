@@ -275,7 +275,7 @@ fn two_recordings_cannot_have_the_same_file() {
     ] {
         check(other_spelling, Conflict::RunDirectory);
     }
-    for unusual in ["clip-000003.incomplete.h5", ".h5"] {
+    for unusual in ["clip-000003.incomplete.h5", "clip.incomplete", ".h5"] {
         check(format!("{run}/{unusual}"), Conflict::RecordingPath);
     }
 

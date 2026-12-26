@@ -370,7 +370,7 @@ impl Run {
             .get_or_insert_with(|| directory.to_owned());
         agree(first == directory, Conflict::RunDirectory)?;
         let (stem, _) = split_extension(name);
-        let is_usual = !stem.is_empty() && !stem.ends_with(INCOMPLETE);
+        let is_usual = !stem.is_empty() && !name.contains(INCOMPLETE);
         agree(is_usual, Conflict::RecordingPath)?;
         agree(
             segment.capture_acquisition_index == self.acquisition,
