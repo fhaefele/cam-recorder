@@ -680,7 +680,7 @@ fn whole_periods(ns: i128, period_ns: i128) -> u64 {
     u64::try_from((2 * ns + period_ns).div_euclid(2 * period_ns)).unwrap_or(0)
 }
 
-fn saturate(ns: i128) -> i64 {
+pub(crate) fn saturate(ns: i128) -> i64 {
     i64::try_from(ns).unwrap_or(if ns < 0 { i64::MIN } else { i64::MAX })
 }
 

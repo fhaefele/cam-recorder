@@ -112,17 +112,28 @@ pub struct TransferOffsets {
 
 impl TransferOffsets {
     pub fn new(cameras: &[CameraTiming]) -> Self {
-        Self::from_frame_ends_ns(cameras.iter().map(|c| c.frame_end_ns()).collect())
+        let ends = cameras.iter().map(|camera| camera.frame_end_ns());
+        let first = ends.clone().min().unwrap_or_default();
+        Self {
+            // A frame ends at most two hours after its pulse.
+            behind_first_ns: ends.map(|end| end - first).collect(),
+        }
     }
 
     /// Builds the offsets from the time between pulse and end of the frame per
     /// camera, for example from a session log. A constant that all cameras share
-    /// makes no difference.
-    pub fn from_frame_ends_ns(ends: Vec<i64>) -> Self {
+    /// makes no difference. Offsets that do not fit into 64 bits are refused.
+    pub fn from_frame_ends_ns(ends: &[i64]) -> Result<Self, InvalidTiming> {
         let first = ends.iter().min().copied().unwrap_or_default();
-        Self {
-            behind_first_ns: ends.into_iter().map(|end| end - first).collect(),
-        }
+        let behind_first = ends.iter().map(|&end| {
+            end.checked_sub(first).ok_or(InvalidTiming {
+                setting: "end of a frame in ns",
+                value: end as f64,
+            })
+        });
+        Ok(Self {
+            behind_first_ns: behind_first.collect::<Result<_, _>>()?,
+        })
     }
 
     pub fn camera_count(&self) -> usize {
@@ -208,11 +219,15 @@ mod tests {
 
     #[test]
     fn offsets_can_be_built_from_plain_numbers() {
-        let ends = vec![9_680_000, 5_611_000];
         assert_eq!(
-            TransferOffsets::from_frame_ends_ns(ends),
-            TransferOffsets::new(&[camera(5000.0, 4680.0), camera(3000.0, 2611.0)])
+            TransferOffsets::from_frame_ends_ns(&[9_680_000, 5_611_000]),
+            Ok(TransferOffsets::new(&[
+                camera(5000.0, 4680.0),
+                camera(3000.0, 2611.0)
+            ]))
         );
+        assert!(TransferOffsets::from_frame_ends_ns(&[i64::MAX, 0]).is_ok());
+        assert!(TransferOffsets::from_frame_ends_ns(&[-1, i64::MAX]).is_err());
     }
 
     #[test]
