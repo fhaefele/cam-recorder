@@ -22,7 +22,7 @@ mod record;
 mod session;
 
 pub use cameras::{Cameras, Controls, DiscoveryError, FinishedSession, RecordError, RecordProblem};
-pub use check::{Comparison, HardwareFindings};
+pub use check::{Comparison, HardwareFindings, required_comparisons};
 pub use inventory::{
     Board, Camera, Capabilities, FrameTriggerCapabilities, GpioRouting, Inventory, NumericRange,
 };

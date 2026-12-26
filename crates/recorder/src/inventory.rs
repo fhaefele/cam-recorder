@@ -83,9 +83,10 @@ impl Inventory {
     pub(crate) fn sort(&mut self) {
         let boards = &self.boards;
         self.cameras.sort_by_cached_key(|camera| {
-            let board = position(boards, camera).unwrap_or(boards.len());
+            let board = position(boards, camera);
             let port = camera.cxp_port;
-            (board, port.is_none(), port, camera.serial.clone())
+            let is_unknown = board.is_none() || port.is_none();
+            (is_unknown, board, port, camera.serial.clone())
         });
     }
 

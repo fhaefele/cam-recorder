@@ -223,10 +223,14 @@ impl Wish {
         let end = arguments.iter().position(|argument| argument == "--");
         let arguments = &arguments[..end.unwrap_or(arguments.len())];
         let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
-        let is_flag = |argument: &&OsString| argument.as_encoded_bytes().starts_with(b"-");
-        let streams = command.find_subcommand("record").is_some()
-            && arguments.iter().find(|argument| !is_flag(argument)) == Some(&"record".into());
-        let answer = if has("--effective-toml") {
+        let mut names = arguments.iter();
+        let command = names.find_map(|name| command.find_subcommand(name));
+        let streams = command.is_some_and(|command| command.get_name() == "record");
+        let has_toml = command.is_some_and(|command| {
+            let mut options = command.get_arguments();
+            options.any(|option| option.get_long() == Some("effective-toml"))
+        });
+        let answer = if has_toml && has("--effective-toml") {
             Answer::ErrorsOnly
         } else if !has("--json") {
             Answer::Text
@@ -325,6 +329,10 @@ mod tests {
 
     #[derive(Debug, Subcommand)]
     enum Commands {
+        Exact {
+            #[arg(long)]
+            effective_toml: bool,
+        },
         Record {
             #[arg(long, value_parser = path())]
             config: PathBuf,
@@ -362,10 +370,19 @@ mod tests {
             ("outer --json record", Color::Auto, Answer::Document),
             ("outer -- --json", Color::Auto, Answer::Text),
             (
-                "outer --json --effective-toml",
+                "exact --json --effective-toml",
                 Color::Auto,
                 Answer::ErrorsOnly,
             ),
+            // It belongs to another command.
+            ("record --json --effective-toml", Color::Auto, Answer::Event),
+            (
+                "outer --json --effective-toml",
+                Color::Auto,
+                Answer::Document,
+            ),
+            // The value of an option of the program is no command.
+            ("--port 7 record --json", Color::Auto, Answer::Event),
             (
                 "outer --color=always --color never",
                 Color::Never,

@@ -1,13 +1,13 @@
 //! What `check` prints.
 
-use super::{Comparison, Output};
+use super::{Comparison, Output, required::not_compared};
 use cam_recorder_budget::{Available, Budget, EstimateTooLarge, MeasureError, Shortage, System};
 use cam_recorder_config::{LoadedSession, Settings, TimingLimit};
 use cam_recorder_events::{Outcome, Role, Style, error_text, json_document, one_line};
 use cam_recorder_model::RunId;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 use serde_json::Value;
-use std::{collections::BTreeMap, num::NonZeroU64, path::Path, time::SystemTime};
+use std::{collections::BTreeMap, num::NonZeroU64, path::PathBuf, time::SystemTime};
 
 pub(super) struct Report<'a> {
     pub session: &'a LoadedSession,
@@ -91,17 +91,17 @@ impl From<TimingLimit> for TimingCheck {
 
 impl Resources {
     /// `directory` is where the recordings would go, or its nearest parent that
-    /// exists.
+    /// exists, or why that is not known.
     pub fn new(
         settings: &Settings,
         buffer_counts: &BTreeMap<String, u64>,
         system: &impl System,
-        directory: &Path,
+        directory: Result<PathBuf, MeasureError>,
     ) -> Self {
         Self {
             budget: Budget::new(settings, buffer_counts),
             memory_bytes: Available::measure_memory(system),
-            disk_bytes: Available::measure_disk(system, directory),
+            disk_bytes: directory.and_then(|path| Available::measure_disk(system, &path)),
         }
     }
 
@@ -116,7 +116,8 @@ impl Resources {
         Some(&budget.unknown_buffer_counts)
     }
 
-    /// What the machine has too little of, or what is not known about it.
+    /// What the machine has too little of, what is not known about it, and what
+    /// no machine can have. None of them hides another.
     fn shortages(&self) -> Vec<String> {
         let budget = self.budget.as_ref().ok();
         let shortage = |available: &Result<u64, MeasureError>, compare: Compare| match available {
@@ -126,19 +127,15 @@ impl Resources {
             Err(error) => Some(error_text(error)),
         };
         type Compare = fn(&Budget, u64) -> Option<Shortage>;
-        let shortages: Vec<_> = [
+        [
             self.budget.as_ref().err().map(|error| error_text(error)),
             shortage(&self.memory_bytes, Budget::memory_shortage),
             shortage(&self.disk_bytes, Budget::disk_shortage),
+            budget.and_then(|budget| Some(budget.pool_slots().err()?.to_string())),
         ]
         .into_iter()
         .flatten()
-        .collect();
-        match budget.map(Budget::pool_slots) {
-            // Too many slots need too much memory, which says it better.
-            Some(Err(error)) if shortages.is_empty() => vec![error.to_string()],
-            _ => shortages,
-        }
+        .collect()
     }
 
     /// The sizes by their keys in the JSON document, as far as they are known.
@@ -225,18 +222,34 @@ impl Report<'_> {
 
     fn hardware_fits(&self) -> bool {
         self.comparisons.iter().all(|comparison| comparison.passed)
+            && self.not_compared().is_empty()
+    }
+
+    fn not_compared(&self) -> Vec<String> {
+        not_compared(self.session.session.settings(), &self.comparisons)
     }
 
     /// Why the session cannot be recorded.
     fn reasons(&self) -> Vec<String> {
         let mut reasons = self.resources.shortages();
-        if !self.hardware_fits() {
+        if !self.comparisons.iter().all(|comparison| comparison.passed) {
             reasons.push(
                 "configured hardware or camera capabilities do not support this session".into(),
             );
-        } else if let Some([camera, ..]) = self.resources.unknown_buffer_counts() {
-            reasons.push(format!("acquisition buffer count unavailable for {camera}"));
         }
+        let unknown = self.not_compared();
+        if !unknown.is_empty() {
+            reasons.push(format!(
+                "not compared with the connected hardware: {}",
+                unknown.join(", ")
+            ));
+        }
+        let cameras = self.resources.unknown_buffer_counts().unwrap_or_default();
+        reasons.extend(
+            cameras
+                .iter()
+                .map(|camera| format!("acquisition buffer count unavailable for {camera}")),
+        );
         reasons.extend(self.output.problem.clone());
         reasons
     }
@@ -355,7 +368,7 @@ impl Report<'_> {
                 "  Hardware checks: {}",
                 passed(
                     self.comparisons.iter().filter(|item| item.passed).count(),
-                    self.comparisons.len()
+                    self.comparisons.len() + self.not_compared().len()
                 )
             ),
             format!(
