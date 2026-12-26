@@ -130,10 +130,10 @@ impl std::error::Error for WrongBaseline {}
 ///   frame per pulse, in the order of the pulses.
 /// - The time between two pulses differs from the applied period by at most 200 ppm of
 ///   the rate, until the generator stops.
-/// - No frame ends sooner after its pulse than exposure plus readout less 0.1 ms. The
-///   0.1 ms are a bound and no measured value.
-/// - The clock of the host is off by at most 0.1 % between receiving a group and a
-///   reading. `began` is not after the reading and `received` not before the program had
+/// - No frame ends sooner after its pulse than exposure plus readout less 0.2 ms. On the
+///   hardware the least was 0.07 ms less.
+/// - The clock of the host is off by at most an eighth between receiving a group and a
+///   reading, also while it is being set. `began` is not after the reading and `received` not before the program had
 ///   the last frame of the group. An earlier `began` or a later `received` only makes the
 ///   proof weaker.
 ///
@@ -144,7 +144,8 @@ impl std::error::Error for WrongBaseline {}
 /// - the time from exposure plus readout to the end of the transfer,
 /// - the time until the program had the frames of the group before the reading,
 /// - the time from the reading to the next pulse, and
-/// - 0.1 ms and the tolerances of both clocks.
+/// - 0.2 ms and the tolerances of both clocks, an eighth of the time between receiving the
+///   group and the reading for that of the host.
 ///
 /// Readings at [`reading_interval`](Self::reading_interval) move from pulse to pulse, so
 /// that some come just before one. One sharp reading also serves later groups. Each group
@@ -240,6 +241,10 @@ impl PulseRun {
 
     /// Judges the next group, see [`PairingMonitor::observe`]. `received` is a time
     /// after the last of its frames was taken from the driver.
+    ///
+    /// Pass every group on, also the last one if some cameras never delivered a frame
+    /// for it. Otherwise frames are missing at the stop that no fault explains, which
+    /// refutes all groups that the comparison while pulses run has not covered.
     ///
     /// # Panics
     ///
@@ -373,6 +378,8 @@ impl PulseRun {
     ///   segment that the comparison while pulses run covers, because no camera had
     ///   skipped a pulse until then.
     /// - A comparison at the stop that agrees about the whole run proves all other groups.
+    ///   Without a fault it must not count more frames than this run was given, because
+    ///   the program has then lost a group, and nobody knows which one.
     /// - Confirmed groups are proven if the [comparison while pulses
     ///   run](Self#comparison-while-pulses-run) covers them, unless a later fault
     ///   [takes their proof away](PairingFault::keeps_confirmed).

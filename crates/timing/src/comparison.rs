@@ -6,14 +6,16 @@ use crate::{CameraTiming, FrameRate};
 /// showed its pulse. This covers the read-back values, the way of the pulse to the
 /// camera and the width of the pulse, if the counter counts its end.
 ///
-/// It is a bound and no measured value. It is large enough if no frame ends sooner
-/// when many readings are taken on the hardware at different rates and exposures.
-const EARLIEST_END_NS: i128 = 100_000;
+/// It is a bound that measurements support. With two cameras on the hardware at 20, 60,
+/// 100, 200, 210, 400 and 700 Hz and three exposures each, no frame ended more than
+/// 0.069 ms sooner than this moment. That was at 700 Hz.
+const EARLIEST_END_NS: i128 = 200_000;
 
 /// The clock of the host may be off by one part in this many while it measures the
-/// time from a frame to a reading. Adjusting a clock changes its rate by at most
-/// 500 ppm.
-const HOST_CLOCK_TOLERANCE: i128 = 1000;
+/// time from a frame to a reading. The kernel lets a program that sets the clock change
+/// its rate by up to 10.05 %. So much tolerance costs little, because this time is short
+/// whenever the comparison is tight.
+const HOST_CLOCK_TOLERANCE: i128 = 8;
 
 /// Part of a period by which readings move from pulse to pulse. The golden ratio
 /// spreads any number of them evenly, so that some come just before a pulse.

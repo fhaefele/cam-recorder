@@ -943,8 +943,9 @@ fn without_readings_only_the_stop_proves_a_segment() {
 
 #[test]
 fn one_reading_serves_later_groups_until_the_rate_is_too_uncertain() {
-    // It comes 1 us before a pulse and the frames end with the readout, which leaves
-    // one period and 0.1 ms less 1 us. Every group takes 1001 ns of that.
+    // It comes 1 us before a pulse and the frames end with the readout. That leaves one
+    // period less 0.2 ms, 1 us and an eighth of the 1.3 ms since the last group. Every
+    // group takes 1001 ns of that.
     let pulse = 3;
     // The second reading shows that the pulse has come.
     let readings = [-1000, 1000].map(|ns| Reading::at(pulse as i64 * 5 * MS + ns));
@@ -953,7 +954,7 @@ fn one_reading_serves_later_groups_until_the_rate_is_too_uncertain() {
     rig.host.readings = Some(readings.to_vec());
     let (run, _, _) = play(&rig);
     let compared = run.compared_groups() as usize;
-    assert!((4850..4900).contains(&compared), "{compared}");
+    assert!((4600..4650).contains(&compared), "{compared}");
     assert_eq!(judge(START..compared, &run), SegmentProof::Proven);
     assert_eq!(judge(START..compared + 1, &run), SegmentProof::Open);
 }

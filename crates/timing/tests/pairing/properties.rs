@@ -218,12 +218,12 @@ fn counting_rig() -> impl Strategy<Value = Rig> {
                 }
             });
             rig.host = Host {
-                fast_ppm: within(-999..=999, fast),
+                fast_ppm: within(-111_000..=142_000, fast),
                 readings: Some(readings.collect()),
                 latencies_ns: latencies.into_iter().map(ns).collect(),
             };
             // Pulses and frames are rounded to 1 ns.
-            rig.early_ns = within(0..=99_998, early) as u64;
+            rig.early_ns = within(0..=199_998, early) as u64;
             rig
         })
 }
@@ -469,10 +469,10 @@ proptest! {
     }
 
     /// The latencies are those of images on real hardware. Transfer and jitter take up to
-    /// a quarter of a period.
+    /// a quarter of a period. At higher rates the first proof may come some groups later.
     #[test]
     fn undisturbed_cameras_are_compared_as_soon_as_they_are_received(
-        rate_hz in 1.0..=700.0_f64,
+        rate_hz in 1.0..=500.0_f64,
         slow_ppm in slow_ppm(),
         fast in part(),
         first in part(),
