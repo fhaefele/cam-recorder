@@ -128,6 +128,11 @@ fn a_run_directory_replaced_while_it_is_created_is_refused() {
             .contains("moved or replaced by another program"),
         "{error}"
     );
+    // The path of the new directory leads to the one of the other program now.
+    let OutputError::Run { retained, .. } = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(*retained, [Retained::Unknown]);
     assert_eq!(
         names(&scene.recordings()),
         ["moved".to_owned(), RUN.to_owned()].into(),

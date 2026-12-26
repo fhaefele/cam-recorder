@@ -280,6 +280,23 @@ fn a_refused_link_is_no_publication_although_the_name_leads_to_the_file() {
     assert!(error.into_unpublished().is_some());
 }
 
+#[test]
+fn a_name_that_leads_elsewhere_is_not_said_to_be_kept() {
+    let scene = Scene::new();
+    let (temporary, last) = (incomplete(&scene), scene.run().join("s.h5"));
+    let foreign = scene.root().join("foreign");
+    fs::write(&foreign, FOREIGN).unwrap();
+    let gate = gate_after(LINKED, Step::SyncDirectory, move || {
+        fs::remove_file(&last)?;
+        fs::rename(&foreign, &temporary)
+    });
+    let error = segment(&scene, &gate).publish().unwrap_err();
+    assert_eq!(error.step, PublishStep::CheckFinalName);
+    assert_eq!(error.state.data, DataLocation::Lost);
+    assert!(!error.to_string().contains("kept"), "{error}");
+    assert_eq!(fs::read(incomplete(&scene)).unwrap(), FOREIGN);
+}
+
 /// A name that changes after the last step of publishing or storing.
 #[test]
 fn the_last_look_decides() {
