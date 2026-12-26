@@ -238,10 +238,20 @@ pub struct RecordingSummary {
 impl RecordingSummary {
     /// Every accepted segment has exactly one of the four results.
     pub fn accepted(&self) -> u64 {
-        self.saved_valid
-            .saturating_add(self.saved_invalid)
-            .saturating_add(self.incomplete)
-            .saturating_add(self.publication_failures)
+        self.results().try_into().unwrap_or(u64::MAX)
+    }
+
+    /// The sum of the four results. Damaged counts can exceed 64 bits.
+    fn results(&self) -> u128 {
+        [
+            self.saved_valid,
+            self.saved_invalid,
+            self.incomplete,
+            self.publication_failures,
+        ]
+        .map(u128::from)
+        .iter()
+        .sum()
     }
 }
 
@@ -280,13 +290,13 @@ impl TryFrom<SummaryFields> for RecordingSummary {
             publication_failures: fields.publication_failures,
             rejected: fields.rejected,
         };
-        if summary.accepted() == fields.accepted {
+        if summary.results() == fields.accepted.into() {
             Ok(summary)
         } else {
             Err(format!(
                 "the summary counts {} accepted segments but {} results",
                 fields.accepted,
-                summary.accepted()
+                summary.results()
             ))
         }
     }

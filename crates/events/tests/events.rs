@@ -214,6 +214,12 @@ fn contradictions_are_not_taken_for_events() {
     invalid("shutdown-complete", &|line| {
         line["summary"]["accepted"] = json!(5);
     });
+    // The sum does not fit into 64 bits.
+    let reason = invalid("shutdown-complete", &|line| {
+        line["summary"]["accepted"] = json!(u64::MAX);
+        line["summary"]["saved_valid"] = json!(u64::MAX);
+    });
+    assert!(reason.contains("18446744073709551618 results"), "{reason}");
     invalid("shutdown-complete", &|line| {
         line["summary"]["retried"] = json!(0);
     });
