@@ -14,6 +14,7 @@
 
 mod applied;
 mod cadence;
+mod capture;
 mod pairing;
 mod pulses;
 mod run;
@@ -21,6 +22,7 @@ mod transport;
 
 pub use applied::{CameraTiming, FrameRate, InvalidTiming, TransferOffsets, capture_deadline};
 pub use cadence::{CadenceStatistics, CameraCadence};
+pub use capture::{CaptureId, OtherCapture, Refused};
 pub use pairing::{
     Delivery, FrameEvidence, GroupEvidence, GroupStatus, LateFrame, MissingFrames, PairingFault,
     PairingFaultCause, PairingMonitor,

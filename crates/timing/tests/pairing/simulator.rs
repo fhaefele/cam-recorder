@@ -1,9 +1,15 @@
 //! A camera group that answers pulses, for tests of the pairing monitor.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    ops::Deref,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use cam_recorder_timing::{
-    BoundaryReading, CameraDeliveries, CameraTiming, Delivery, FrameRate, PulseRun, QuietBoundary,
+    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
+    GroupStatus, OtherCapture, PairingFault, PulseRun, QuietBoundary, Refused, Unsettled,
 };
 
 /// Time of the first pulse on the clock of the frame grabber.
@@ -62,8 +68,70 @@ impl Camera {
     }
 }
 
+/// A run that is given groups and readings of its own capture.
+pub struct Run {
+    capture: CaptureId,
+    rate_hz: f64,
+    run: PulseRun,
+}
+
+impl Deref for Run {
+    type Target = PulseRun;
+
+    fn deref(&self) -> &PulseRun {
+        &self.run
+    }
+}
+
+impl Run {
+    pub fn observe(
+        &mut self,
+        deliveries: &[Option<Delivery>],
+    ) -> Result<GroupStatus, PairingFault> {
+        self.run
+            .observe(self.capture, deliveries)
+            .map_err(|refused| match refused {
+                Refused::Failed(fault) => fault,
+                Refused::OtherCapture(other) => panic!("{other}"),
+            })
+    }
+
+    /// The counts do not settle.
+    pub fn stop_unsettled(&mut self) {
+        let _ = self
+            .run
+            .stop(Err(Unsettled::CountsChanged), Duration::from_secs(1));
+    }
+
+    /// `unwatched` if so much time passed since the last reading that the counter may
+    /// have wrapped any number of times.
+    pub fn stop_counted(&mut self, pulses: usize, received: &[usize], unwatched: bool) {
+        self.stop_of(self.capture, pulses, received, unwatched)
+            .unwrap();
+    }
+
+    pub fn stop_of_another_capture(&mut self, pulses: usize, received: &[usize], unwatched: bool) {
+        let another = CaptureId(self.capture.0 ^ 1 << 40);
+        let _ = self.stop_of(another, pulses, received, unwatched);
+    }
+
+    fn stop_of(
+        &mut self,
+        capture: CaptureId,
+        pulses: usize,
+        received: &[usize],
+        unwatched: bool,
+    ) -> Result<&AuditDecision, OtherCapture> {
+        let periods = if unwatched { 40_000 } else { pulses };
+        let elapsed = Duration::from_secs_f64(periods as f64 / self.rate_hz);
+        self.run
+            .stop(Ok(boundary(capture, pulses, received)), elapsed)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Rig {
+    pub capture: CaptureId,
     pub rate_hz: f64,
     /// By how much the rate of the generator is lower than the applied one.
     pub slow_ppm: f64,
@@ -72,7 +140,9 @@ pub struct Rig {
 
 impl Rig {
     pub fn at(rate_hz: f64, cameras: Vec<Camera>) -> Self {
+        static CAPTURES: AtomicU64 = AtomicU64::new(0);
         Self {
+            capture: CaptureId(CAPTURES.fetch_add(1, Ordering::Relaxed)),
             rate_hz,
             slow_ppm: 0.0,
             cameras,
@@ -83,14 +153,19 @@ impl Rig {
         FrameRate::from_hz(self.rate_hz).unwrap()
     }
 
-    pub fn begin(&self) -> PulseRun {
+    pub fn begin(&self) -> Run {
         let timings: Vec<_> = self.cameras.iter().map(Camera::timing).collect();
         let nothing = vec![0; self.cameras.len()];
-        PulseRun::begin(self.rate(), &timings, boundary(0, &nothing)).unwrap()
+        let baseline = boundary(self.capture, 0, &nothing);
+        Run {
+            capture: self.capture,
+            rate_hz: self.rate_hz,
+            run: PulseRun::begin(self.capture, self.rate(), &timings, baseline).unwrap(),
+        }
     }
 
     /// Rounded down, so a frame comes up to 1 ns earlier than its deviation says.
-    fn transfer_ns(&self, camera: &Camera, pulse: usize) -> u64 {
+    pub fn transfer_ns(&self, camera: &Camera, pulse: usize) -> u64 {
         // The generator is off by a part of its rate, not of its period.
         let real_hz = self.rate_hz * (1.0 - self.slow_ppm / 1e6);
         let pulse_ns = pulse as i128 * (1e15 / real_hz) as i128 / 1_000_000;
@@ -132,26 +207,26 @@ impl Rig {
     }
 
     /// Compares pulses and frames of the whole run.
-    pub fn stop(&self, run: &mut PulseRun) {
+    pub fn stop(&self, run: &mut Run) {
         let received: Vec<_> = self.cameras.iter().map(|c| c.answered().len()).collect();
         self.stop_with(run, &received);
     }
 
-    /// The same if this many frames were received.
-    pub fn stop_with(&self, run: &mut PulseRun, received: &[usize]) {
+    /// The same if this many frames were received. A run of another rig refuses it.
+    pub fn stop_with(&self, run: &mut Run, received: &[usize]) {
         let pulses = self.cameras[0].deviations.len();
-        let duration = Duration::from_secs_f64(pulses as f64 / self.rate_hz);
-        run.stop(Ok(boundary(pulses, received)), duration);
+        let _ = run.stop_of(self.capture, pulses, received, false);
     }
 }
 
 /// Readings of a counter that wraps on the way.
-fn boundary(pulses: usize, received: &[usize]) -> QuietBoundary {
+fn boundary(capture: CaptureId, pulses: usize, received: &[usize]) -> QuietBoundary {
     let cameras = received.iter().map(|&received| CameraDeliveries {
         received: received as u64,
         queued: 0,
     });
     let reading = BoundaryReading {
+        capture,
         pulse_count: (65_530 + pulses as u64) % 65_536,
         cameras: cameras.collect(),
     };
