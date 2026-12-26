@@ -5,7 +5,9 @@
 
 use std::collections::BTreeSet;
 
-use cam_recorder_timing::{Delivery, MissingFrames, PairingFault, SegmentProof};
+use cam_recorder_timing::{
+    AuditDecision, Delivery, Inconclusive, MissingFrames, PairingFault, SegmentProof,
+};
 use proptest::{prelude::*, sample::Index};
 
 use crate::{
@@ -251,28 +253,36 @@ proptest! {
         };
         // Nothing explains a missing frame without a fault.
         let unexplained = any_missing
-            && (fault.is_none() || lost_proof && !confirmed.is_empty());
+            && (fault.is_none()
+                || lost_proof && !confirmed.is_empty() && run.compared_groups() < confirmed.end);
         run.stop_counted(truth.pulses, &received(&truth.missing), unwatched);
         prop_assert_eq!(run.has_contradiction(), unexplained, "{:?}", fault);
-        if !unexplained && !lost_proof {
-            for group in confirmed {
-                // The others wait for a sharper reading.
-                let proof = run.judge(group..group + 1);
+        for group in confirmed.clone().filter(|_| !lost_proof) {
+            let proof = run.judge(group..group + 1);
+            if group < run.compared_groups() {
+                // Whatever is missing was missed later.
+                prop_assert_eq!(proof, Ok(SegmentProof::Proven));
+            } else if !unexplained {
+                // It waited for a sharper reading.
                 prop_assert_ne!(proof, Ok(SegmentProof::Refuted));
-                if group < run.compared_groups() {
-                    prop_assert_eq!(proof, Ok(SegmentProof::Proven));
-                }
             }
         }
 
-        // One camera claims to have delivered a frame that the driver has lost. If no
-        // camera sets a limit, a wrap that nobody saw would explain that too.
+        // One camera claims to have delivered a frame that the driver has lost. A wrap
+        // that nobody saw would explain that too, if no camera sets a limit or if the
+        // pulses may have come after all proven groups.
         let cameras = truth.missing.len();
         let camera = wrong.index(cameras);
         let limited = fault.as_ref().is_some_and(|fault| {
             (0..cameras).any(|camera| range(fault, camera).at_most.is_some())
         });
-        if truth.lost[camera] > 0 && (limited || !unwatched) {
+        let limited = limited && run.compared_groups() < confirmed.end;
+        // At the highest rates it may wrap while the last frame is transferred, too.
+        let wraps_unknown = matches!(
+            run.audit(),
+            Some(AuditDecision::Inconclusive(Inconclusive::PulseCount(_)))
+        );
+        if truth.lost[camera] > 0 && (limited || !wraps_unknown) {
             let mut claimed = truth.missing.clone();
             claimed[camera] = truth.lost[camera] - 1;
             let (mut run, _) = trouble.play();

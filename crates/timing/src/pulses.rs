@@ -268,6 +268,17 @@ struct End {
     pulses: PulseTotal,
 }
 
+/// What the counts at the stop say about the frames of the whole run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountVerdict {
+    /// They fit together, or the counts are not known.
+    Possible,
+    /// More frames are missing than the timestamps explain. That does not tell when.
+    MoreMissing,
+    /// There were more frames than pulses or than were counted.
+    Impossible,
+}
+
 /// What is known about the pulses between both boundaries.
 #[derive(Clone, Copy, Debug)]
 enum PulseTotal {
@@ -280,16 +291,20 @@ enum PulseTotal {
 
 impl PulseTotal {
     /// Whether the number of pulses can lie in this range.
-    fn can_be_within(self, least: u64, most: Option<u64>) -> bool {
+    fn compare(self, least: u64, most: Option<u64>) -> CountVerdict {
         let first = match self {
             Self::Exactly(pulses) => (pulses >= least).then_some(pulses),
             Self::Wrapped(rest) => {
                 let missing = rest.wrapping_sub(least) % PULSE_COUNT_MODULUS;
                 least.checked_add(missing)
             }
-            Self::Unknown => return true,
+            Self::Unknown => return CountVerdict::Possible,
         };
-        first.is_some_and(|first| most.is_none_or(|most| first <= most))
+        match first {
+            None => CountVerdict::Impossible,
+            Some(first) if most.is_some_and(|most| first > most) => CountVerdict::MoreMissing,
+            Some(_) => CountVerdict::Possible,
+        }
     }
 }
 
@@ -368,23 +383,23 @@ impl PulseAudit {
         }
     }
 
-    /// Whether no number of pulses explains the frames, see
+    /// Compares the counts at the stop with the frames, see
     /// [`PulseRun::has_contradiction`](crate::PulseRun::has_contradiction). `observed`
     /// holds the frames that the run was given of each camera. If the confirmed groups
     /// have lost their proof, `must_agree` says that no frame may be missing at all.
-    pub fn contradicts(
+    pub fn compare_frames(
         &self,
         observed: &[u64],
         fault: Option<&PairingFault>,
         must_agree: bool,
-    ) -> bool {
+    ) -> CountVerdict {
         let start = &self.baseline.0.cameras;
         let Some(end) = self
             .end
             .as_ref()
             .filter(|end| end.cameras.len() == start.len())
         else {
-            return false;
+            return CountVerdict::Possible;
         };
         let explained = fault.map_or(&[][..], |fault| &fault.missing);
         // The pulses that every camera allows.
@@ -396,10 +411,10 @@ impl PulseAudit {
             // An observed frame was taken from the driver between the readings, so one of
             // them is wrong. Frames that the driver lost are in neither number.
             if received.unwrap_or(0) < observed {
-                return true;
+                return CountVerdict::Impossible;
             }
             let Some(received) = received else {
-                return false;
+                return CountVerdict::Possible;
             };
             let missing = explained.iter().find(|missing| missing.camera == camera);
             let (at_least, at_most) =
@@ -410,7 +425,7 @@ impl PulseAudit {
                 most = Some(most.map_or(allowed, |most: u64| most.min(allowed)));
             }
         }
-        !end.pulses.can_be_within(least, most)
+        end.pulses.compare(least, most)
     }
 }
 
@@ -569,7 +584,10 @@ mod tests {
         // Frames without a pulse are a contradiction, not an empty run.
         let mut audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
         let _ = audit.finish(Ok(quiet(9, &[5])), SECOND);
-        assert!(audit.contradicts(&[0], None, false));
+        assert_eq!(
+            audit.compare_frames(&[0], None, false),
+            CountVerdict::Impossible
+        );
         assert_eq!(
             QuietBoundary::settled(&reading(9, &[]), reading(9, &[])),
             Err(Unsettled::NoCameras)

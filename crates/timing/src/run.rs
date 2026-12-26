@@ -7,7 +7,8 @@ use std::{
 use crate::{
     AuditDecision, CameraTiming, CaptureId, Delivery, FrameRate, GroupStatus, Inconclusive,
     OtherCapture, PairingFault, PairingMonitor, PulseCountError, QuietBoundary, Refused, Unsettled,
-    comparison::RunningComparison, pulses::PulseAudit,
+    comparison::RunningComparison,
+    pulses::{CountVerdict, PulseAudit},
 };
 
 /// What is known now about the pairing of a recorded segment.
@@ -324,8 +325,8 @@ impl PulseRun {
     }
 
     /// Whether the counts at the stop contradict what the frames say. That is an
-    /// integrity fault of its own. It also casts doubt on segments of this run that are
-    /// already published.
+    /// integrity fault of its own. Then [`judge`](Self::judge) also the segments of this
+    /// run again that are already published.
     ///
     /// It is a contradiction if
     ///
@@ -338,11 +339,28 @@ impl PulseRun {
     /// If the counter may have [wrapped unnoticed](PulseCountError::AmbiguousGap), every
     /// number of wraps is tried. If a fault has taken the proof of confirmed groups away,
     /// no frame may be missing, because the skip may have come before them.
+    ///
+    /// Frames that are missing after a fault are no contradiction if the
+    /// [comparison while pulses run](Self#comparison-while-pulses-run) covers all groups
+    /// that are confirmed. They were missed later, where nothing is proven anyway.
     pub fn has_contradiction(&self) -> bool {
+        let confirmed_end = self.pairing.confirmed().end;
+        self.running.is_contradicted()
+            || match self.count_verdict() {
+                CountVerdict::Possible => false,
+                CountVerdict::MoreMissing => {
+                    self.pairing.fault().is_none() || self.running.groups() < confirmed_end
+                }
+                CountVerdict::Impossible => true,
+            }
+    }
+
+    fn count_verdict(&self) -> CountVerdict {
         let fault = self.pairing.fault();
         let lost_proof = fault.is_some_and(|fault| !fault.keeps_confirmed);
         let must_agree = lost_proof && !self.pairing.confirmed().is_empty();
-        self.running.is_contradicted() || self.pulses.contradicts(&self.observed, fault, must_agree)
+        self.pulses
+            .compare_frames(&self.observed, fault, must_agree)
     }
 
     /// Decides about the segment with these groups, counted from the start of the
@@ -350,7 +368,10 @@ impl PulseRun {
     ///
     /// - A fault inside the segment or before it refutes it.
     /// - A [contradiction](Self::has_contradiction) between counts and timestamps
-    ///   refutes it, even if its groups are confirmed.
+    ///   refutes it, even if its groups are confirmed. If the only contradiction is that
+    ///   more frames are missing than the timestamps explain, it does not concern a
+    ///   segment that the comparison while pulses run covers, because no camera had
+    ///   skipped a pulse until then.
     /// - A comparison at the stop that agrees about the whole run proves all other groups.
     /// - Confirmed groups are proven if the [comparison while pulses
     ///   run](Self#comparison-while-pulses-run) covers them, unless a later fault
@@ -370,7 +391,13 @@ impl PulseRun {
         if groups.end > pairing.received_groups() {
             return Err(InvalidSegment::NotReceived);
         }
-        if self.has_contradiction() {
+        let is_compared = groups.end <= self.running.groups();
+        let is_refuted = match self.count_verdict() {
+            CountVerdict::Possible => false,
+            CountVerdict::MoreMissing => !is_compared,
+            CountVerdict::Impossible => true,
+        };
+        if is_refuted || self.running.is_contradicted() {
             return Ok(SegmentProof::Refuted);
         }
         // The monitor stops counting at a fault, but pulses and frames go on.
@@ -379,7 +406,8 @@ impl PulseRun {
                 if pulses == pairing.received_groups()
                     || fault.is_some() && pulses > pairing.received_groups())
         });
-        let confirmed = groups.end <= pairing.confirmed().end.min(self.running.groups())
+        let confirmed = is_compared
+            && groups.end <= pairing.confirmed().end
             && fault.is_none_or(|fault| fault.keeps_confirmed);
         Ok(if agreed || confirmed {
             SegmentProof::Proven
