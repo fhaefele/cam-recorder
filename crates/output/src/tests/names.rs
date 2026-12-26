@@ -414,12 +414,27 @@ fn settings_that_never_stand_still_are_not_removed() {
     });
     let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
     let error = run.save_settings(0, SETTINGS[0]).unwrap_err();
-    assert_eq!(error.retained, [Retained::Unknown]);
     let kept = names(&scene.run())
         .into_iter()
         .find(|name| name.starts_with("effective-session.toml"));
     let kept = scene.run().join(kept.unwrap());
-    assert_eq!(fs::read_to_string(kept).unwrap(), SETTINGS[0]);
+    assert_eq!(fs::read_to_string(&kept).unwrap(), SETTINGS[0]);
+    assert_eq!(error.retained, [Retained::At(kept)]);
+}
+
+#[test]
+fn deleted_settings_are_not_said_to_remain() {
+    let scene = Scene::new();
+    let settings = scene.run().join("effective-session.toml");
+    let final_look = (Step::Examine, "effective-session.toml");
+    let gate = gate_after(final_look, Step::Examine, move || {
+        fs::remove_file(&settings)?;
+        Err(Errno::IO.into())
+    });
+    let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
+    let error = run.save_settings(0, SETTINGS[0]).unwrap_err();
+    assert!(names(&scene.run()).is_empty());
+    assert_eq!(error.retained, [], "{error}");
 }
 
 /// The final name leaves the run directory, which is then removed.

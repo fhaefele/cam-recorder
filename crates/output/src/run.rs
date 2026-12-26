@@ -24,7 +24,7 @@ use crate::{
     probe::{OutputError, open_usable, probe},
     segment::{ReserveError, SegmentNames, SegmentReservation},
     staged::{NotStored, PublishStep, Staged},
-    state::FileState,
+    state::{DataLocation, FileState},
 };
 
 const LOG_NAME: &str = "runtime.jsonl";
@@ -231,6 +231,7 @@ impl RunDirectory {
                 state:
                     FileState {
                         final_name: NameState::ThisFile | NameState::Unknown,
+                        data: data @ (DataLocation::At(_) | DataLocation::Unknown),
                         ..
                     },
                 source,
@@ -238,7 +239,10 @@ impl RunDirectory {
             }) => {
                 let source = io::Error::other(format!("the settings are complete, but {source}"));
                 Err(RunFileError {
-                    retained: vec![Retained::Unknown],
+                    retained: vec![match data {
+                        DataLocation::At(path) => Retained::At(path),
+                        DataLocation::Unknown | DataLocation::Lost => Retained::Unknown,
+                    }],
                     ..fail(source, Vec::new())
                 })
             }
