@@ -312,11 +312,15 @@ impl History {
     }
 
     fn position(&self, line: u64, record: &Record) -> Position {
-        let start = self.first_ns.unwrap_or(record.monotonic_ns);
         Position {
             line,
-            time: SinceStart::of(record.monotonic_ns, start),
+            time: self.since_start(record.monotonic_ns),
         }
+    }
+
+    /// Nothing if the time is before the first event.
+    pub(crate) fn since_start(&self, time: HostNanos) -> Option<SinceStart> {
+        SinceStart::of(time, self.first_ns?)
     }
 
     fn faults(&mut self, at: Position, record: &Record, body: &EventBody) {

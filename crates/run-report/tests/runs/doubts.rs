@@ -5,13 +5,13 @@ use cam_recorder_run_report::{Outcome, RequestState::*, RunReport};
 use serde_json::{Value, json};
 
 const NO_COUNTERS: &str = "camera group does not expose transport counters";
-const SECOND_NS: u64 = 1_000_000_000;
+pub const SECOND_NS: u64 = 1_000_000_000;
 
 fn reason(report: &RunReport, request: usize) -> &str {
     report.requests()[request].reason.as_deref().unwrap_or("")
 }
 
-fn skipped(run: &mut Run, camera: &str, missing: u64) {
+pub fn skipped(run: &mut Run, camera: &str, missing: u64) {
     run.event(
         "integrity-fault",
         json!({"kind": "skipped-frame-triggers", "reason": "fewer frames than Frame Triggers",
@@ -40,7 +40,7 @@ fn transport(overflows: u64) -> Value {
         "before": counters(0), "after": counters(overflows)})
 }
 
-fn timing(changes: &Value) -> Value {
+pub fn timing(changes: &Value) -> Value {
     let mut timing = json!({"configured_rate_hz": 100.0, "observed_rate_hz": 100.0,
         "receive_rate_hz": null, "clock_source": "sdk-dma-transfer", "observed_frames": 70,
         "frame_id_gaps": 0, "nonmonotonic_timestamps": 0, "longest_interval_ns": 10_100_000,
@@ -1157,8 +1157,9 @@ fn a_fault_without_a_consequence_still_counts() {
     let report = run.report();
     assert_eq!(states(&report), [("one", Valid)]);
     assert_eq!(report.outcome(), Outcome::Explained);
-    // Each line of its own is shown, also with the same facts.
-    assert_eq!(report.incidents().iter().count(), 2);
+    let shown: Vec<_> = report.incidents().iter().collect();
+    assert_eq!(shown.len(), 1);
+    assert_eq!((shown[0].count, shown[0].last_line), (2, shown[0].line + 1));
 }
 
 #[test]

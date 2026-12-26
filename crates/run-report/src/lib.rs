@@ -40,6 +40,7 @@ mod problems;
 mod settings;
 mod tally;
 mod text;
+mod timing;
 
 pub use accounting::{FileRole, RequestState};
 pub use clock::SinceStart;

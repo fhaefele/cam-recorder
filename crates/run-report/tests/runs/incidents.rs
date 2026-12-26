@@ -1,0 +1,185 @@
+//! What the report shows of the things that went wrong.
+
+use crate::{
+    doubts::{SECOND_NS, correspondence, timing},
+    run::*,
+};
+use cam_recorder_run_report::{Incident, RunReport};
+use serde_json::{Value, json};
+
+/// The recorder writes the counts of the whole acquisition once per second.
+fn stalls(run: &mut Run, stalls: u64) {
+    run.wait(SECOND_NS - 10);
+    let cameras = timing(&json!({"stall_count": stalls}));
+    run.event("camera-timing", json!({"cameras": cameras}));
+}
+
+fn cleanup_failure(run: &mut Run, message: &str) {
+    run.event(
+        "cleanup-failure",
+        json!({"stage": "runtime-log", "error_type": "io", "message": message}),
+    );
+}
+
+fn of<'a>(report: &'a RunReport, event: &str) -> Vec<&'a Incident> {
+    let incidents = report.incidents().iter();
+    incidents.filter(|one| one.event == event).collect()
+}
+
+fn descriptions<'a>(report: &'a RunReport, event: &str) -> Vec<&'a str> {
+    let found = of(report, event).into_iter();
+    found.map(|one| one.description.as_str()).collect()
+}
+
+#[test]
+fn an_early_stall_does_not_hide_a_later_failure() {
+    let mut run = Run::start();
+    for _ in 0..100 {
+        stalls(&mut run, 1);
+    }
+    run.event("integrity-fault", correspondence(41));
+    cleanup_failure(&mut run, "the output stays high");
+    run.stop();
+    let report = run.report();
+    let [stall] = of(&report, "camera-timing")[..] else {
+        panic!("{}", report.text());
+    };
+    assert_eq!((stall.line, stall.last_line, stall.count), (3, 102, 100));
+    assert_eq!(stall.last_time.0 - stall.time.0, 99 * SECOND_NS);
+    assert_eq!(stall.cameras, ["SYN-A"]);
+    assert_eq!(of(&report, "cleanup-failure").len(), 1);
+    assert_eq!(report.incidents().omitted().total(), 0);
+    let text = report.text();
+    let sentence = "From 1.000 s to 1 min 40.000 s (100 lines from 3 to 102, acquisition 1): \
+                    camera-timing: camera SYN-A has irregular frames: 1 stall\n";
+    assert!(text.contains(sentence), "{text}");
+    assert!(text.contains("the output stays high"), "{text}");
+}
+
+#[test]
+fn a_counter_that_rises_further_gets_another_entry_for_each_doubling() {
+    let mut run = Run::start();
+    for count in [1, 1, 2, 3, 3, 4, 7, 8] {
+        stalls(&mut run, count);
+    }
+    run.stop();
+    assert_eq!(
+        descriptions(&run.report(), "camera-timing"),
+        [
+            "camera SYN-A has irregular frames: 1 stall",
+            "camera SYN-A has irregular frames: 2 to 3 stalls",
+            "camera SYN-A has irregular frames: 4 to 7 stalls",
+            "camera SYN-A has irregular frames: 8 stalls",
+        ]
+    );
+}
+
+#[test]
+fn another_irregularity_camera_or_acquisition_is_news() {
+    let mut run = Run::start();
+    let write = |run: &mut Run, camera: &str, changes: Value| {
+        let cameras = json!({camera: timing(&changes)["SYN-A"]});
+        run.event("camera-timing", json!({"cameras": cameras}));
+    };
+    write(&mut run, "SYN-A", json!({"stall_count": 1}));
+    write(&mut run, "SYN-C", json!({"stall_count": 1}));
+    write(
+        &mut run,
+        "SYN-A",
+        json!({"stall_count": 1, "frame_id_gaps": 2}),
+    );
+    let all = json!({"stall_count": 1, "frame_id_gaps": 2, "sustained_drift": true});
+    write(&mut run, "SYN-A", all.clone());
+    // The drift comes and goes.
+    write(
+        &mut run,
+        "SYN-A",
+        json!({"stall_count": 1, "frame_id_gaps": 2}),
+    );
+    write(&mut run, "SYN-A", all);
+    run.recover();
+    write(&mut run, "SYN-A", json!({"stall_count": 1}));
+    run.stop();
+    let report = run.report();
+    let entries = of(&report, "camera-timing").into_iter();
+    let entries: Vec<_> = entries
+        .map(|one| (one.acquisition.get(), &*one.cameras[0], one.count))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (1, "SYN-A", 1),
+            (1, "SYN-C", 1),
+            (1, "SYN-A", 1),
+            (1, "SYN-A", 3),
+            (2, "SYN-A", 1)
+        ]
+    );
+    assert_eq!(
+        descriptions(&report, "camera-timing")[3],
+        "camera SYN-A has irregular frames: 2 gaps in the frame IDs, 1 stall, a lasting drift"
+    );
+}
+
+#[test]
+fn the_same_problem_in_other_lines_is_one_entry() {
+    let mut run = Run::start();
+    let failed = |error: &str| json!({"error": error, "unavailable": {}, "unavailable_reasons": {}, "raw_diagnostics": {}});
+    for error in ["no link", "no link", "no power", "no link"] {
+        run.event("integrity-counters", failed(error));
+    }
+    run.stop();
+    let report = run.report();
+    let entries = of(&report, "integrity-counters").into_iter();
+    let entries: Vec<_> = entries
+        .map(|one| (one.line, one.last_line, one.count))
+        .collect();
+    assert_eq!(entries, [(3, 6, 3), (5, 5, 1)]);
+}
+
+/// A session with many problems of one kind still shows the others, and tells
+/// how many it does not show.
+#[test]
+fn no_kind_of_problem_displaces_another() {
+    let mut run = Run::start();
+    for number in 0..40 {
+        run.event("lifecycle", json!({"state": format!("unknown-{number}")}));
+        run.event("integrity-fault", correspondence(number));
+        let facts = json!({"kind": "acquisition-error", "error_type": "timeout",
+            "reason": format!("reason {number}")});
+        run.event("integrity-fault", facts);
+        let facts = json!({"kind": format!("new-{number}"), "reason": "synthetic"});
+        run.event("integrity-fault", facts);
+    }
+    run.event("failure", json!({"error_type": "io", "message": "the end"}));
+    cleanup_failure(&mut run, "the output stays high");
+    run.shut_down();
+    let report = run.report();
+    for (event, count) in [
+        ("lifecycle", 32),
+        // The ones of the first kind say the same.
+        ("integrity-fault", 1 + 32 + 32),
+        ("failure", 1),
+        ("cleanup-failure", 1),
+    ] {
+        assert_eq!(of(&report, event).len(), count, "{event}");
+    }
+    assert_eq!(of(&report, "integrity-fault")[0].count, 40);
+    let text = report.text();
+    let sentence = "Not shown: integrity-fault acquisition-error=8, \
+                    integrity-fault of an unknown kind=8, lifecycle=8\n";
+    assert!(text.contains(sentence), "{text}");
+    let omitted = &document(&report)["runtime"]["failures_omitted"];
+    assert_eq!(omitted["lifecycle"], 8);
+}
+
+/// Everything that was left out is counted once, however often it is repeated.
+#[test]
+fn a_repeated_problem_that_is_not_shown_counts_once() {
+    let mut run = Run::start();
+    for number in (0..33).chain([32, 32]) {
+        run.event("lifecycle", json!({"state": format!("unknown-{number}")}));
+    }
+    run.stop();
+    assert_eq!(run.report().incidents().omitted().get("lifecycle"), 1);
+}

@@ -383,7 +383,8 @@ struct Runtime<'a> {
     /// Kinds of faults and lost frames by the serial number of the camera.
     camera_faults: BTreeMap<&'a str, &'a Tally>,
     failures: Vec<Failure<'a>>,
-    failures_omitted: u64,
+    /// How many are not in `failures`, by the event and the kind of fault.
+    failures_omitted: &'a Tally,
 }
 
 #[derive(Serialize)]

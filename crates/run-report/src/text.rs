@@ -1,8 +1,8 @@
 //! The report as text for people.
 
 use crate::{
-    Condition, FileRole, OtherRole, Outcome, RequestState, RunReport, SettingsState, Tally,
-    directory::LOG_NAME,
+    Condition, FileRole, Incident, OtherRole, Outcome, RequestState, RunReport, SettingsState,
+    Tally, directory::LOG_NAME, history::History,
 };
 use cam_recorder_events::SessionEnd;
 use cam_recorder_recording::report::safe;
@@ -122,19 +122,11 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
         line(2, format!("Faults of camera {camera}: {}", counted(kinds)));
     }
     for incident in history.incidents.iter() {
-        let kind = incident.kind.as_deref();
-        let kind = kind.map_or(String::new(), |kind| format!(" {kind}"));
-        line(
-            2,
-            format!(
-                "Line {}, acquisition {}: {}{kind}: {}",
-                incident.line, incident.acquisition, incident.event, incident.description
-            ),
-        );
+        line(2, happened(incident, history));
     }
-    if history.incidents.omitted() > 0 {
-        let omitted = history.incidents.omitted();
-        line(2, format!("{omitted} more incidents are not shown"));
+    let omitted = history.incidents.omitted();
+    if omitted.total() > 0 {
+        line(2, format!("Not shown: {}", counted(omitted)));
     }
 
     for (label, sentences) in [
@@ -157,6 +149,30 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
             .into(),
     );
     lines
+}
+
+fn happened(incident: &Incident, history: &History) -> String {
+    let shown = |time| shown(history.since_start(time));
+    let acquisition = incident.acquisition;
+    let place = if incident.count == 1 {
+        let (line, at) = (incident.line, shown(incident.time));
+        format!("At {at} (line {line}, acquisition {acquisition})")
+    } else {
+        format!(
+            "From {} to {} ({} lines from {} to {}, acquisition {acquisition})",
+            shown(incident.time),
+            shown(incident.last_time),
+            incident.count,
+            incident.line,
+            incident.last_line,
+        )
+    };
+    let kind = incident.kind.as_deref();
+    let kind = kind.map_or(String::new(), |kind| format!(" {kind}"));
+    format!(
+        "{place}: {}{kind}: {}",
+        incident.event, incident.description
+    )
 }
 
 fn explain(report: &RunReport) -> &'static str {

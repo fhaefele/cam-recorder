@@ -4,7 +4,7 @@
 //! lists, a word of a later version and a kind of event that is added here
 //! without a decision, for which this module does not even compile.
 
-use crate::counters;
+use crate::{counters, timing::Irregularity};
 use cam_recorder_events::{
     Acknowledgement, AcknowledgementOutput, AcknowledgementPhase, AcknowledgementRoute,
     AcquisitionStopped, CameraTimings, CounterErrors, Decision, DrainReason, EventBody, FrameLoss,
@@ -174,7 +174,7 @@ impl Meaning {
                 Self::Trouble(format!("the cameras did not open: {}", event.reason))
             }
             EventBody::RecoveryHistoryReady(_) => {
-                Self::Trouble("the frames before a request are there again".into())
+                Self::Trouble("the time before a request is covered by frames again".into())
             }
             EventBody::RecoveryComplete(event) => Self::Trouble(format!(
                 "the cameras run again after {} attempts",
@@ -338,24 +338,12 @@ fn changed_counters(event: &PublicationContinuity) -> impl Iterator<Item = (bool
     })
 }
 
-/// Each number counts something that does not happen with sound cameras.
-fn timing(cameras: &CameraTimings) -> Vec<(bool, String)> {
-    let cameras = cameras.iter().map(|(camera, timing)| {
-        let is_even = timing.frame_id_gaps == 0
-            && timing.nonmonotonic_timestamps == 0
-            && timing.stall_count == 0
-            && !timing.sustained_drift;
-        let text = format!(
-            "the frames of camera {camera} are uneven: {} gaps, {} times backward, {} stalls, \
-             lasting drift: {}",
-            timing.frame_id_gaps,
-            timing.nonmonotonic_timestamps,
-            timing.stall_count,
-            timing.sustained_drift
-        );
-        (is_even, text)
-    });
-    cameras.collect()
+fn timing(cameras: &CameraTimings) -> impl Iterator<Item = (bool, String)> {
+    let irregular = |(camera, timing): (&String, _)| {
+        let found = Irregularity::of(timing)?;
+        Some((false, found.describe(&found, camera)))
+    };
+    cameras.iter().filter_map(irregular)
 }
 
 fn counters(event: &IntegrityCounters) -> Vec<(bool, String)> {
