@@ -151,6 +151,31 @@ fn success_means_that_the_final_name_leads_to_the_recording() {
     }
 }
 
+/// The last name of the file can be the link that the server denies.
+#[test]
+fn a_recording_that_was_collected_after_a_denied_link_is_not_given_back() {
+    for errno in [Errno::ROFS, Errno::EXIST] {
+        let scene = Scene::new();
+        let (unfinished, collected) = (incomplete(&scene), moved(&scene));
+        let published = scene.run().join("s.h5");
+        let gate: Gate = Arc::new(move |step, name| {
+            if (step, name) != (LINKED.0, OsStr::new(LINKED.1)) {
+                return Ok(());
+            }
+            fs::hard_link(&unfinished, &collected)?;
+            fs::remove_file(&unfinished)?;
+            if errno == Errno::EXIST {
+                fs::write(&published, FOREIGN)?;
+            }
+            Err(errno.into())
+        });
+        let error = segment(&scene, &gate).publish().unwrap_err();
+        assert_eq!(error.state.published, Published::Unclear, "{errno}");
+        assert!(error.into_unpublished().is_none(), "{errno}");
+        assert_eq!(fs::read(moved(&scene)).unwrap(), FINISHED, "{errno}");
+    }
+}
+
 /// Marking it as failed would damage a finished recording.
 #[test]
 fn a_published_recording_that_was_moved_is_not_given_back() {
@@ -693,7 +718,7 @@ fn stored_settings_without_a_known_path_stay() {
         assert_eq!(error.retained, [Retained::Unknown]);
         let text = error.to_string();
         assert!(
-            text.contains("it was stored, but the system gives no path"),
+            text.contains("the settings are complete, but the system gives no path"),
             "{text}"
         );
         assert!(text.contains("whose path is not known"), "{text}");
@@ -722,7 +747,7 @@ fn settings_that_lose_their_name_at_the_end_are_not_said_to_be_stored() {
     let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
     let error = run.save_settings(0, SETTINGS[0]).unwrap_err();
     assert_eq!(error.retained, [Retained::At(moved)]);
-    assert!(!error.to_string().contains("it was stored"), "{error}");
+    assert!(!error.to_string().contains("are complete"), "{error}");
 }
 
 #[test]

@@ -253,10 +253,14 @@ impl Staged {
                 error.refused || error.source.kind() == io::ErrorKind::AlreadyExists
             }
         };
-        // The file had one name before this step. A second one can be the link,
-        // moved away since. A single one proves nothing on its own, because the
-        // temporary name can be gone as well.
-        if not_linked && matches!(directory::link_count(&self.file), Ok(0 | 1)) {
+        // The file had one name before this step. If it has another one now, that
+        // can be the link, moved away since.
+        let only_known_names = match directory::link_count(&self.file) {
+            Ok(0) => true,
+            Ok(1) => self.name_state(&self.temporary_name) == NameState::ThisFile,
+            _ => false,
+        };
+        if not_linked && only_known_names {
             Published::No
         } else {
             Published::Unclear

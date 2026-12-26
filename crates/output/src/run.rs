@@ -234,7 +234,7 @@ impl RunDirectory {
                     },
                 source,
             }) => {
-                let source = io::Error::other(format!("it was stored, but {source}"));
+                let source = io::Error::other(format!("the settings are complete, but {source}"));
                 Err(RunFileError {
                     retained: vec![Retained::Unknown],
                     ..fail(source, Vec::new())
