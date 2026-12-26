@@ -23,7 +23,9 @@ use rustix::{
         Pid, Resource, Rlimit, Signal, WaitOptions, getpid, kill_process_group, setpgid, setrlimit,
         waitpid,
     },
-    termios::{LocalModes, OptionalActions, OutputModes, tcgetattr, tcsetattr, tcsetpgrp},
+    termios::{
+        LocalModes, OptionalActions, OutputModes, SpecialCodeIndex, tcgetattr, tcsetattr, tcsetpgrp,
+    },
 };
 
 /// The variable that names the program to run.
@@ -350,6 +352,7 @@ fn shell(recorder: &str, in_foreground: bool) -> ! {
             // Like a program that changes only what it needs.
             let mut reading = tcgetattr(&terminal).unwrap();
             reading.output_modes -= OutputModes::OPOST;
+            reading.special_codes[SpecialCodeIndex::VINTR] = 0x18;
             tcsetattr(&terminal, OptionalActions::Now, &reading).unwrap();
         } else if line.trim() != "bg as it is" {
             // Shells set the terminal as a job expects it.

@@ -15,7 +15,8 @@ use rustix::{
     process::{Pid, Signal, ioctl_tiocsctty, kill_process, setsid},
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
     termios::{
-        InputModes, OptionalActions, OutputModes, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+        InputModes, LocalModes, OptionalActions, OutputModes, SpecialCodeIndex, Termios, tcgetattr,
+        tcsetattr,
     },
 };
 
@@ -189,8 +190,18 @@ impl Emulator {
         self.wait_until("change of features", |this| this.features == features);
     }
 
-    pub fn wait_for_processed_output(&mut self) {
-        self.wait_until("processed output", Self::processes_output);
+    /// Lines with echo and Ctrl+C, as a shell without an editor of its own needs them.
+    pub fn wait_for_line_mode(&mut self) {
+        self.wait_until("line mode", |this| {
+            let settings = tcgetattr(this.program_side.as_ref().unwrap()).unwrap();
+            let needed = LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG;
+            settings.local_modes.contains(needed)
+        });
+    }
+
+    pub fn interrupt_character(&self) -> u8 {
+        let settings = tcgetattr(self.program_side.as_ref().unwrap()).unwrap();
+        settings.special_codes[SpecialCodeIndex::VINTR]
     }
 
     pub fn wait_for_changed_settings(&mut self) {

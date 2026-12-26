@@ -177,6 +177,9 @@ struct Sequences {
     undo: Vec<u8>,
 }
 
+/// The special codes that the recorder sets.
+const OWN_CODES: [SpecialCodeIndex; 2] = [SpecialCodeIndex::VMIN, SpecialCodeIndex::VTIME];
+
 /// The mode that is not completely undone, reachable from a signal handler.
 static CHANGED: AtomicPtr<Mode> = AtomicPtr::new(ptr::null_mut());
 
@@ -227,7 +230,7 @@ impl KeyMode {
 
     /// Whether the kernel still has the settings of the recorder.
     pub fn is_in_force(&self) -> bool {
-        self.0.is_in_force()
+        tcgetattr(self.0.terminal.as_fd()).is_ok_and(|now| self.0.is_in_force(&now))
     }
 
     /// Changes the terminal, or changes it again after another program used it. Fails
@@ -310,29 +313,39 @@ fn this_thread() -> i32 {
 }
 
 impl Mode {
-    /// Whether nobody has changed the settings since the recorder did.
-    fn is_in_force(&self) -> bool {
-        tcgetattr(self.terminal.as_fd()).is_ok_and(|now| {
-            let same_code = |code| now.special_codes[code] == self.settings.special_codes[code];
-            now.input_modes == self.settings.input_modes
-                && now.output_modes == self.settings.output_modes
-                && now.control_modes == self.settings.control_modes
-                && now.local_modes == self.settings.local_modes
-                && same_code(SpecialCodeIndex::VMIN)
-                && same_code(SpecialCodeIndex::VTIME)
-        })
+    /// Whether everything that the recorder sets is as it set it.
+    fn is_in_force(&self, now: &Termios) -> bool {
+        now.input_modes == self.settings.input_modes
+            && now.local_modes == self.settings.local_modes
+            && OWN_CODES
+                .iter()
+                .all(|&code| now.special_codes[code] == self.settings.special_codes[code])
+    }
+
+    /// Takes back what the recorder has set, unless another job has set that since. Its
+    /// other settings stay.
+    fn leave_to_others(&self) -> Result<(), Errno> {
+        let mut settings = tcgetattr(self.terminal.as_fd())?;
+        if !self.is_in_force(&settings) {
+            return Ok(());
+        }
+        settings.input_modes = self.settings_before.input_modes;
+        settings.local_modes = self.settings_before.local_modes;
+        for code in OWN_CODES {
+            settings.special_codes[code] = self.settings_before.special_codes[code];
+        }
+        tcsetattr(self.terminal.as_fd(), OptionalActions::Now, &settings)
     }
 
     fn undo(&self, limit: Duration) -> Result<(), Errno> {
         let terminal = self.terminal.as_fd();
         without_job_control(|| {
             let is_ours = has_foreground(terminal) != Ok(false);
-            // First, because it never waits. Another job sets the terminal as it needs it,
-            // but nobody else needs what the recorder has set.
-            let settings = if is_ours || self.is_in_force() {
+            // First, because it never waits.
+            let settings = if is_ours {
                 tcsetattr(terminal, OptionalActions::Now, &self.settings_before)
             } else {
-                Ok(())
+                self.leave_to_others()
             };
             let sequences = match self.sequences.get() {
                 Some(sequences) => write(terminal, &sequences.undo, limit),

@@ -561,14 +561,21 @@ fn a_recorder_in_the_background_leaves_none_of_its_own_settings() {
 
 #[test]
 fn changed_output_settings_do_not_keep_the_key_mode_in_the_background() {
-    let mut terminal = open("shell ");
-    terminal.stop_processing_output();
-    terminal.wait_for_processed_output();
-    terminal.signal_job(Signal::STOP);
-    terminal.wait_for("job stopped");
-    terminal.press("bg as it is\n");
-    terminal.wait_for("job in background");
-    terminal.wait_for_normal_mode();
+    // The silent one is stopped while the recorder still waits for an answer.
+    for protocol in [Protocol::Complete, Protocol::Silent] {
+        let mut terminal = Emulator::start("shell ", protocol);
+        terminal.wait_for_changed_settings();
+        if protocol == Protocol::Complete {
+            terminal.wait_for("open");
+        }
+        terminal.stop_processing_output();
+        terminal.signal_job(Signal::STOP);
+        terminal.wait_for("job stopped");
+        terminal.press("bg as it is\n");
+        terminal.wait_for("job in background");
+        terminal.wait_for_line_mode();
+        assert!(!terminal.processes_output());
+    }
 }
 
 #[test]
@@ -579,7 +586,9 @@ fn settings_that_another_job_has_changed_stay() {
     terminal.press("bg and read\n");
     terminal.wait_for("job in background");
     terminal.wait_for_features(0);
+    terminal.wait_for_line_mode();
     assert!(!terminal.processes_output());
+    assert_eq!(terminal.interrupt_character(), 0x18);
 }
 
 #[test]
