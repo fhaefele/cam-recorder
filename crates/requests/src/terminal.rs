@@ -29,6 +29,8 @@ use crate::{
 
 /// How long a terminal that does not read its input may delay us.
 pub const PATIENT: Duration = Duration::from_millis(250);
+/// The same at the end of the process, when nothing else can try again.
+const LAST_CHANCE: Duration = Duration::from_secs(1);
 /// Tries once.
 pub const AT_ONCE: Duration = Duration::ZERO;
 
@@ -260,7 +262,7 @@ pub fn undo() -> Result<(), Errno> {
     let Some(mode) = (unsafe { changed.as_ref() }) else {
         return Ok(());
     };
-    mode.undo()?;
+    mode.undo(PATIENT)?;
     CHANGED.store(ptr::null_mut(), Ordering::SeqCst);
     // Whoever ends the process announces that before it looks at `CHANGED`. Then either
     // it finds nothing, or this sees the announcement and leaves the memory alone.
@@ -279,12 +281,12 @@ pub fn restore_in_crash() {
     if let Some(mode) = unsafe { CHANGED.load(Ordering::SeqCst).as_ref() }
         && mode.process == getpid()
     {
-        let _ = mode.undo();
+        let _ = mode.undo(LAST_CHANCE);
     }
 }
 
 impl Mode {
-    fn undo(&self) -> Result<(), Errno> {
+    fn undo(&self, limit: Duration) -> Result<(), Errno> {
         let terminal = self.terminal.as_fd();
         without_job_control(|| {
             // Another job sets the terminal as it needs it.
@@ -296,7 +298,7 @@ impl Mode {
                 Ok(())
             };
             let sequences = match self.sequences.get() {
-                Some(sequences) => write(terminal, &sequences.undo, PATIENT),
+                Some(sequences) => write(terminal, &sequences.undo, limit),
                 None => Ok(()),
             };
             if is_ours {
@@ -341,8 +343,8 @@ fn write(terminal: BorrowedFd<'_>, bytes: &[u8], limit: Duration) -> Result<(), 
         if start.elapsed() >= limit {
             return Err(Errno::TIMEDOUT);
         }
-        // Waiting for free space is not enough, because another writer that is stuck
-        // also keeps us out.
-        thread::sleep(Duration::from_millis(1));
+        // Waiting for free space is not enough, because only one can write at a time. A
+        // program that never stops writing leaves only short gaps.
+        thread::sleep(Duration::from_micros(20));
     }
 }

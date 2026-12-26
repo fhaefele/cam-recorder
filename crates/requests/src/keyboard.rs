@@ -62,6 +62,7 @@ const RETRY: Timespec = Timespec {
 ///
 /// Only the thread waits for the terminal. [`Self::open`] takes at most about 3 s and
 /// [`Self::close`] about half a second, even if the terminal has stalled.
+/// After that, the end of the process tries for one more second.
 #[derive(Debug)]
 pub struct Keyboard {
     thread: Option<JoinHandle<Result<(), Errno>>>,
