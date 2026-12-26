@@ -295,10 +295,14 @@ proptest! {
             let most = range.at_most.is_none_or(|most| most + u64::from(hidden) >= missing as u64);
             let clock_failed = Trouble::clock_failed(&fault, camera);
             prop_assert!(most || clock_failed, "{range:?}, not {missing}, {fault:?}");
-            // Where it could refute something, only silence excuses any number.
-            let is_silent = fault.groups.last().unwrap().frames[camera].delivery.is_none();
-            let refutes = fault.keeps_confirmed && !run.pairing().confirmed().is_empty();
-            prop_assert!(range.at_most.is_some() || is_silent || !refutes, "{range:?}, {fault:?}");
+            // Where the number can refute something, only silence excuses any number.
+            if fault.keeps_confirmed && !run.pairing().confirmed().is_empty() {
+                let last = &fault.groups.last().unwrap().frames[camera];
+                prop_assert_eq!(range.at_most.is_none(), last.delivery.is_none(), "{:?}", fault);
+                if clock_failed {
+                    prop_assert_eq!(range.at_most, Some(range.at_least), "{:?}", fault);
+                }
+            }
         }
     }
 
