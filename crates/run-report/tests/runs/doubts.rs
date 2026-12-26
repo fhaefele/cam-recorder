@@ -1019,3 +1019,16 @@ fn faults_of_more_cameras_than_can_be_compared_raise_doubt() {
         assert_eq!(states(&run.report()), [("one", state)]);
     }
 }
+
+/// Only a session without a request can end before it uses its settings.
+#[test]
+fn settings_are_not_called_unused_if_there_was_a_request() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.stop();
+    run.events.retain(|one| one["event"] != "startup");
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Unconfirmed)]);
+    let sentence = "The log does not say that the settings in effective-session.toml were applied";
+    assert_eq!(report.warnings(), [sentence]);
+}
