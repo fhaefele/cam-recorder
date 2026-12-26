@@ -206,15 +206,26 @@ impl PulseRun {
         self.audit.as_ref()
     }
 
-    /// Whether the counts contradict what the timestamps say. That is an integrity
-    /// fault of its own. It also casts doubt on segments of this run that are
-    /// already published. See [`AuditDecision`] for what contradicts. It is also a
-    /// contradiction if the readings at the baseline and at the stop count fewer
-    /// frames of a camera than the run has observed.
+    /// Whether the counts at the stop contradict what the frames say. That is an
+    /// integrity fault of its own. It also casts doubt on segments of this run that are
+    /// already published.
+    ///
+    /// It is a contradiction if
+    ///
+    /// - the readings at the baseline and at the stop count fewer frames of a camera than
+    ///   the run has observed, or
+    /// - no number of pulses fits the frames of all cameras. Each camera may miss as many
+    ///   frames as the fault states in [`missing`](PairingFault::missing), and without a
+    ///   range there or without a fault none.
+    ///
+    /// If the counter may have [wrapped unnoticed](PulseCountError::AmbiguousGap), every
+    /// number of wraps is tried. If a fault has taken the proof of confirmed groups away,
+    /// no frame may be missing, because the skip may have come before them.
     pub fn has_contradiction(&self) -> bool {
-        let audit = self.audit.as_ref();
-        audit.is_some_and(|audit| audit.contradicts(self.pairing.fault()))
-            || self.pulses.misses_observed_frames(&self.observed)
+        let fault = self.pairing.fault();
+        let lost_proof = fault.is_some_and(|fault| !fault.keeps_confirmed);
+        let must_agree = lost_proof && !self.pairing.confirmed().is_empty();
+        self.pulses.contradicts(&self.observed, fault, must_agree)
     }
 
     /// Decides about the segment with these groups, counted from the start of the

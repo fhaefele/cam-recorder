@@ -207,15 +207,8 @@ impl fmt::Display for Inconclusive {
 
 /// Result of comparing generated pulses with received frames.
 ///
-/// It contradicts a [`PairingFault`] of the same run, or the absence of one, if
-/// - a camera delivered more frames than there were pulses, or
-/// - the number of frames it misses is outside the range that the fault states for
-///   it in [`missing`](PairingFault::missing). For a camera without a range that is
-///   any missing frame. An agreement contradicts every fault that says that a frame
-///   is missing.
-/// - any frame is missing and the fault does not
-///   [keep the confirmed groups](PairingFault::keeps_confirmed), because the skip
-///   may have come before them.
+/// It does not know the timestamps. Whether both fit together is told by
+/// [`PulseRun::has_contradiction`](crate::PulseRun::has_contradiction).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum AuditDecision {
@@ -228,39 +221,12 @@ pub enum AuditDecision {
         pulses: u64,
         cameras: Vec<FrameMismatch>,
     },
-    /// Proves nothing in either direction.
+    /// The number of pulses or frames is not known. The counts may still contradict the
+    /// timestamps.
     Inconclusive(Inconclusive),
 }
 
 impl AuditDecision {
-    /// `fault` must be the fault of the same run.
-    pub(crate) fn contradicts(&self, fault: Option<&PairingFault>) -> bool {
-        let (pulses, cameras) = match self {
-            Self::Agreed { pulses } => (*pulses, &[][..]),
-            Self::Mismatch { pulses, cameras } => (*pulses, &cameras[..]),
-            Self::Inconclusive(_) => return false,
-        };
-        if fault.is_some_and(|fault| !fault.keeps_confirmed) && !cameras.is_empty() {
-            return true;
-        }
-        let explained = fault.map_or(&[][..], |fault| &fault.missing);
-        let received = |camera| {
-            let mismatch = cameras.iter().find(|mismatch| mismatch.camera == camera);
-            mismatch.map_or(pulses, |mismatch| mismatch.received)
-        };
-        let named = cameras.iter().map(|mismatch| mismatch.camera);
-        let mut concerned = named.chain(explained.iter().map(|missing| missing.camera));
-        concerned.any(|camera| {
-            let (least, most) = explained
-                .iter()
-                .find(|missing| missing.camera == camera)
-                .map_or((0, Some(0)), |missing| (missing.at_least, missing.at_most));
-            pulses
-                .checked_sub(received(camera))
-                .is_none_or(|missing| missing < least || most.is_some_and(|most| missing > most))
-        })
-    }
-
     /// The result in one sentence. `names` holds one name per camera.
     pub fn summary<S: AsRef<str>>(&self, names: &[S]) -> String {
         match self {
@@ -293,7 +259,38 @@ impl AuditDecision {
 pub(crate) struct PulseAudit {
     baseline: QuietBoundary,
     pulses: PulseCounter,
-    end: Option<QuietBoundary>,
+    end: Option<End>,
+}
+
+#[derive(Debug)]
+struct End {
+    cameras: Vec<CameraDeliveries>,
+    pulses: PulseTotal,
+}
+
+/// What is known about the pulses between both boundaries.
+#[derive(Clone, Copy, Debug)]
+enum PulseTotal {
+    Exactly(u64),
+    /// The counter was not followed, so any number of wraps may have to be added.
+    Wrapped(u64),
+    /// A reading was no value of the counter.
+    Unknown,
+}
+
+impl PulseTotal {
+    /// Whether the number of pulses can lie in this range.
+    fn can_be_within(self, least: u64, most: Option<u64>) -> bool {
+        let first = match self {
+            Self::Exactly(pulses) => (pulses >= least).then_some(pulses),
+            Self::Wrapped(rest) => {
+                let missing = rest.wrapping_sub(least) % PULSE_COUNT_MODULUS;
+                least.checked_add(missing)
+            }
+            Self::Unknown => return true,
+        };
+        first.is_some_and(|first| most.is_none_or(|most| first <= most))
+    }
 }
 
 impl PulseAudit {
@@ -321,10 +318,23 @@ impl PulseAudit {
         elapsed: Duration,
     ) -> AuditDecision {
         let QuietBoundary(end) = match end {
-            Ok(end) => self.end.insert(end),
+            Ok(end) => end,
             Err(reason) => return AuditDecision::Inconclusive(Inconclusive::Unsettled(reason)),
         };
-        let pulses = match self.pulses.advance(end.pulse_count, elapsed) {
+        let pulses = self.pulses.advance(end.pulse_count, elapsed);
+        let known = in_range(self.baseline.0.pulse_count).and(in_range(end.pulse_count));
+        let end = self.end.insert(End {
+            cameras: end.cameras,
+            pulses: match (pulses, known) {
+                (Ok(pulses), _) => PulseTotal::Exactly(pulses),
+                (_, Ok(count)) => PulseTotal::Wrapped(
+                    (count + PULSE_COUNT_MODULUS - self.baseline.0.pulse_count)
+                        % PULSE_COUNT_MODULUS,
+                ),
+                (_, Err(_)) => PulseTotal::Unknown,
+            },
+        });
+        let pulses = match pulses {
             Ok(pulses) => pulses,
             Err(error) => return AuditDecision::Inconclusive(Inconclusive::PulseCount(error)),
         };
@@ -358,16 +368,49 @@ impl PulseAudit {
         }
     }
 
-    /// Whether the readings count fewer frames of a camera than were `observed`. An
-    /// observed frame was taken from the driver between them, so a reading is wrong.
-    /// Frames that the driver lost are in neither number.
-    pub fn misses_observed_frames(&self, observed: &[u64]) -> bool {
-        self.end.as_ref().is_some_and(|QuietBoundary(end)| {
-            let counts = self.baseline.0.cameras.iter().zip(&end.cameras);
-            counts.zip(observed).any(|((start, end), &observed)| {
-                end.received.saturating_sub(start.received) < observed
-            })
-        })
+    /// Whether no number of pulses explains the frames, see
+    /// [`PulseRun::has_contradiction`](crate::PulseRun::has_contradiction). `observed`
+    /// holds the frames that the run was given of each camera. If the confirmed groups
+    /// have lost their proof, `must_agree` says that no frame may be missing at all.
+    pub fn contradicts(
+        &self,
+        observed: &[u64],
+        fault: Option<&PairingFault>,
+        must_agree: bool,
+    ) -> bool {
+        let start = &self.baseline.0.cameras;
+        let Some(end) = self
+            .end
+            .as_ref()
+            .filter(|end| end.cameras.len() == start.len())
+        else {
+            return false;
+        };
+        let explained = fault.map_or(&[][..], |fault| &fault.missing);
+        // The pulses that every camera allows.
+        let (mut least, mut most) = (0, None);
+        for (camera, ((start, end), &observed)) in
+            start.iter().zip(&end.cameras).zip(observed).enumerate()
+        {
+            let received = end.received.checked_sub(start.received);
+            // An observed frame was taken from the driver between the readings, so one of
+            // them is wrong. Frames that the driver lost are in neither number.
+            if received.unwrap_or(0) < observed {
+                return true;
+            }
+            let Some(received) = received else {
+                return false;
+            };
+            let missing = explained.iter().find(|missing| missing.camera == camera);
+            let (at_least, at_most) =
+                missing.map_or((0, Some(0)), |missing| (missing.at_least, missing.at_most));
+            least = least.max(received.saturating_add(at_least));
+            if let Some(at_most) = if must_agree { Some(0) } else { at_most } {
+                let allowed = received.saturating_add(at_most);
+                most = Some(most.map_or(allowed, |most: u64| most.min(allowed)));
+            }
+        }
+        !end.pulses.can_be_within(least, most)
     }
 }
 
@@ -525,8 +568,8 @@ mod tests {
         );
         // Frames without a pulse are a contradiction, not an empty run.
         let mut audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
-        let decision = audit.finish(Ok(quiet(9, &[5])), SECOND);
-        assert!(decision.contradicts(None));
+        let _ = audit.finish(Ok(quiet(9, &[5])), SECOND);
+        assert!(audit.contradicts(&[0], None, false));
         assert_eq!(
             QuietBoundary::settled(&reading(9, &[]), reading(9, &[])),
             Err(Unsettled::NoCameras)

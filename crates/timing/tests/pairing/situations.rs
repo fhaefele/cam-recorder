@@ -474,7 +474,8 @@ fn a_wrong_time_base_blames_no_camera_and_is_not_an_excuse() {
         let fault = fault.unwrap();
         assert_eq!(fault.cause, PairingFaultCause::WrongTimeBase);
         assert_eq!(fault.first_group() as usize, revealed);
-        assert_eq!(fault.missing, []);
+        // Without a right time every camera may have skipped any number of pulses.
+        assert_eq!(fault.missing, [at_least(0, 0), at_least(1, 0)]);
         assert!(
             on_time(&fault)
                 .iter()
@@ -533,8 +534,9 @@ fn a_skip_that_shows_up_too_late_is_not_an_excuse() {
     let fault = fault.unwrap();
     assert_eq!(fault.cause, different(&[1]));
     assert_eq!(fault.first_group() as usize, end);
-    // One frame is missing, but not from the group that the fault points to.
-    assert_eq!(fault.missing, [at_least(1, 1)]);
+    // One frame is missing, but not from the group that the fault points to. So the
+    // expected time was wrong and limits nothing for camera 0 either.
+    assert_eq!(fault.missing, [at_least(0, 0), at_least(1, 1)]);
     // That takes the proof away from the groups confirmed before.
     assert!(rig.is_torn(START));
     assert_eq!(judge(START..START + 1, &run), SegmentProof::Open);
@@ -569,7 +571,7 @@ fn a_lag_that_jumps_without_a_pause_of_the_camera_is_not_an_excuse() {
     assert_eq!(fault.cause, different(&[1]));
     assert_eq!(fault.first_group() as usize, revealed);
     assert!(fault.groups[0].frames[1].lag_ns > Some(3_750_000));
-    assert_eq!(fault.missing, [at_least(1, 1)]);
+    assert_eq!(fault.missing, [at_least(0, 0), at_least(1, 1)]);
     assert!(rig.is_torn(START));
     assert_eq!(
         judge_after_the_stop(START..START + 1, &mut run, &rig),
@@ -732,7 +734,8 @@ fn lost_and_repeated_deliveries_have_their_own_code() {
         fault.cause,
         PairingFaultCause::DeliveryNumber { cameras: vec![1] }
     );
-    assert_eq!(fault.missing, []);
+    // Its clock did not advance either, so nothing limits what was skipped.
+    assert_eq!(fault.missing, [at_least(1, 0)]);
 }
 
 #[test]
@@ -976,6 +979,65 @@ fn a_stop_decides_once_and_only_about_its_own_run() {
     previous.stop(&mut run);
     run.stop_unsettled();
     assert_eq!(judge(22..23, &run), SegmentProof::Refuted);
+}
+
+#[test]
+fn a_delay_while_settling_sets_no_limit_for_another_cameras_loss() {
+    // The first frames of camera 0 make the frames of camera 1 look one pulse late.
+    let delayed = Camera::steady(12).delayed(0, [18 * MS, 16 * MS]);
+    let rig = Rig::at(50.0, vec![delayed, Camera::steady(12).skipping(&[0, 1])]);
+    let (mut run, _, fault) = play(&rig);
+    assert_eq!(fault.unwrap().missing, [at_least(0, 0), at_least(1, 1)]);
+    rig.stop(&mut run);
+    assert!(!run.has_contradiction());
+}
+
+#[test]
+fn a_clock_that_fails_hides_no_loss_of_another_camera() {
+    let at = START + 3;
+    for clock in [None, Some(0), Some(12_345)] {
+        for (received, proof) in [
+            (at + 3, SegmentProof::Proven),
+            (at + 4, SegmentProof::Refuted),
+        ] {
+            let (mut run, [mut left, mut right]) = settled(at);
+            left.timestamp_ns = clock;
+            right.number += 1;
+            right.timestamp_ns = right.timestamp_ns.map(|ns| ns + 5_000_000);
+            let fault = run.observe(&[Some(left), Some(right)]).unwrap_err();
+            // Camera 0 may have skipped any number of pulses before this frame.
+            assert_eq!(fault.missing, [at_least(0, 0), missing(1, 1)]);
+            run.stop_counted(at + 4, &[at + 4, received], false);
+            assert_eq!(judge(START..at, &run), proof, "{clock:?}");
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_stands_still_sets_no_limit_for_a_loss() {
+    let at = START + 3;
+    let (mut run, [left, mut right]) = settled(at);
+    right.number += 1;
+    right.timestamp_ns = right.timestamp_ns.map(|ns| ns - 5_000_000);
+    let fault = run.observe(&[Some(left), Some(right)]).unwrap_err();
+    assert_eq!(fault.missing, [at_least(1, 1)]);
+}
+
+#[test]
+fn a_counter_that_may_have_wrapped_unnoticed_still_shows_an_impossible_agreement() {
+    // 164 s without a reading allow for one more wrap.
+    for skipped in [&[][..], &[0]] {
+        let camera = Camera::steady(32_800).skipping(skipped);
+        let rig = Rig::at(200.0, vec![camera; 2]);
+        let (mut run, _, fault) = play(&rig);
+        assert_eq!(fault, None);
+        rig.stop(&mut run);
+        assert!(matches!(
+            run.audit(),
+            Some(AuditDecision::Inconclusive(Inconclusive::PulseCount(_)))
+        ));
+        assert_eq!(run.has_contradiction(), !skipped.is_empty());
+    }
 }
 
 #[test]
