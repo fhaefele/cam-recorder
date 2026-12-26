@@ -283,6 +283,48 @@ fn losses_are_listed_with_their_position() {
     assert_eq!((accounting.corrupt, accounting.dropped), (1, 1));
 }
 
+/// The gap belongs to the newest group, although the fault begins with an older
+/// one that is not proven.
+#[test]
+fn a_gap_after_a_late_frame_is_reported_with_its_own_identifiers() {
+    let mut rig = Rig::without_recovery(2, 0, 4, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.delays[0].extend([60, 52]);
+    rig.groups(1);
+    rig.lost_ids[1] = 1;
+    let gap = observation(1, 102, 104, FrameStatus::Accepted);
+    assert_eq!(rig.observe().faults, [gap]);
+}
+
+/// The first damaged frame is listed with its position. The second one also shows
+/// another pulse and is taken away, so only the fault tells about it.
+#[test]
+fn a_damaged_frame_that_is_not_kept_is_listed_as_a_fault() {
+    let mut rig = Rig::without_recovery(2, 0, 4, 1);
+    rig.groups(1);
+    rig.trigger();
+    for skipped in [0, 1] {
+        rig.skipped[1] = skipped;
+        let mut group = rig.next();
+        group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
+        assert_eq!(rig.selector.observe(group).unwrap().faults.len(), 1);
+    }
+    assert_eq!(rig.observe().faults.len(), 1);
+    let (_, outcome) = rig.publish();
+    let losses: Vec<_> = outcome.losses().collect();
+    let [
+        Loss::Reported { frame_id: 102, .. },
+        Loss::Integrity(second),
+        Loss::Integrity(_),
+        Loss::CaptureEnded { .. },
+    ] = losses[..]
+    else {
+        panic!("{losses:?}");
+    };
+    assert_eq!(*second, observation(1, 102, 103, FrameStatus::Corrupt));
+}
+
 /// With recovery the faulty group is not kept.
 #[test]
 fn a_loss_ends_the_segment_before_a_recovery() {
@@ -294,13 +336,24 @@ fn a_loss_ends_the_segment_before_a_recovery() {
         rig.lost_ids[1] = u64::from(!damaged);
         let mut group = rig.next();
         if damaged {
-            group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::FailedBuffer));
+            group.frames[1].as_mut().unwrap().image = Err(Damage {
+                kind: DamageKind::FailedBuffer,
+                error_code: Some(-2070),
+                error_description: Some("no transfer".into()),
+            });
         }
         let observed = rig.selector.observe(group).unwrap();
         assert!(observed.window_complete);
         let [fault] = &observed.faults[..] else {
             panic!("{observed:?}");
         };
+        if damaged {
+            let FaultEvidence::FailedObservation(failed) = &fault.evidence else {
+                panic!("{fault:?}");
+            };
+            assert_eq!(failed.error_code, Some(-2070));
+            assert_eq!(failed.error_description.as_deref(), Some("no transfer"));
+        }
         let (segment, outcome) = rig.publish();
         assert_eq!(incomplete_cause(&outcome), fault.reason);
         // A gap says nothing against the frame of the other camera.
@@ -378,6 +431,20 @@ fn a_failed_acknowledgement_makes_the_segment_invalid() {
             [format!("Recording Trigger Acknowledgement failed: {text}")]
         );
     }
+}
+
+/// Without any group there is nothing to prove.
+#[test]
+fn a_segment_without_frames_is_only_incomplete() {
+    let mut rig = Rig::new(2, 0, 1, 1);
+    rig.groups(1);
+    rig.trigger();
+    assert!(!rig.selector.end_acquisition(Err("no pulse count".into())));
+    let (segment, outcome) = rig.publish();
+    assert_eq!(frame_ids(&segment), [[0; 0]; 2]);
+    let cause = "acquisition stopped before the segment was complete";
+    let losses = [format!("capture incomplete: {cause}")];
+    assert_eq!(loss_texts(&outcome), losses);
 }
 
 /// A capture that ends early keeps what it has.

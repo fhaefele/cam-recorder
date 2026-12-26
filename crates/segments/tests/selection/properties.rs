@@ -4,7 +4,7 @@
 //! frames, and the real pairing check and pulse audit judge them.
 
 use crate::rig::*;
-use cam_recorder_events::{Decision, HostNanos};
+use cam_recorder_events::{Decision, Fault, FaultEvidence, HostNanos};
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 use proptest::prelude::*;
@@ -300,15 +300,18 @@ impl Session {
         assert!(!is_loss || is_known || !observed.faults.is_empty());
         if !observed.faults.is_empty() {
             assert!(is_loss || !calm || what != Incident::Nothing);
-            let ends = self.auto_recovery || !matches!(what, Incident::Damage | Incident::Gap);
-            // A gap can also end the wait for an explanation of a delay.
-            self.close(match (self.auto_recovery, ends) {
-                (true, _) => AfterFault::Recover,
-                (false, true) => AfterFault::Stop,
-                (false, false) if self.rig.selector.is_capturing() == self.capturing => {
-                    AfterFault::FinishThenStop
-                }
-                (false, false) => AfterFault::Stop,
+            let is_local = |fault: &Fault| {
+                matches!(
+                    fault.evidence,
+                    FaultEvidence::FailedObservation(_) | FaultEvidence::DeliveryIdDiscontinuity(_)
+                )
+            };
+            self.close(if self.auto_recovery {
+                AfterFault::Recover
+            } else if observed.faults.iter().all(is_local) {
+                AfterFault::FinishThenStop
+            } else {
+                AfterFault::Stop
             });
         }
     }
