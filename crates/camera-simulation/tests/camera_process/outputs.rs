@@ -72,13 +72,16 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
         group_limit: Duration::from_millis(40),
         ..START
     };
-    for (incident, expected) in [
-        (Incident::StrayImage { camera: Camera2 }, missing),
-        (Incident::ForeignPulses, not_quiet),
+    let stray = |camera| Incident::StrayImage { camera };
+    for (incidents, expected) in [
+        (vec![stray(Camera2)], missing),
+        // Together they look like the first group.
+        (vec![stray(Camera1), stray(Camera2)], not_quiet),
+        (vec![Incident::ForeignPulses], not_quiet),
     ] {
         let bench = Bench::new();
         let mut recorder = Recorder::start(Script {
-            incidents: vec![incident],
+            incidents,
             ..bench.script()
         });
         let pool = recorder.capture(&request(2), 4, start);
