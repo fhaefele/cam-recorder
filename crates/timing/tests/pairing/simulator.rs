@@ -290,14 +290,19 @@ impl Run {
             .readings
             .pop_front_if(|(reading, _)| reading.passed <= self.now)
         {
-            let reading = PulseReading {
-                capture: self.capture,
-                pulse_count: raw(pulses),
-                began: self.host_time(reading.began),
-                ended: self.host_time(reading.ended),
-            };
-            self.read_pulses(reading).unwrap();
+            self.read(&reading, pulses);
         }
+    }
+
+    /// Passes on a reading that finds this number of pulses.
+    pub fn read(&mut self, reading: &Reading, pulses: usize) {
+        let reading = PulseReading {
+            capture: self.capture,
+            pulse_count: raw(pulses),
+            began: self.host_time(reading.began),
+            ended: self.host_time(reading.ended),
+        };
+        self.read_pulses(reading).unwrap();
     }
 
     fn host_time(&self, ns: i64) -> Instant {
