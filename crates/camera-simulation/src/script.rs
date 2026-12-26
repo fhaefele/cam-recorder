@@ -82,6 +82,8 @@ pub enum Incident {
     LostAfterStop { camera: CameraName },
     /// The image of this pulse has one byte less than it should.
     ShortImage { camera: CameraName, pulse: u64 },
+    /// The driver delivers the image of this pulse with [`TRANSFER_ERROR`].
+    CorruptImage { camera: CameraName, pulse: u64 },
 }
 
 /// A call of the recorder's side to the cameras.
@@ -215,6 +217,7 @@ wire_enum!(Incident {
     7 => ForeignPulses,
     8 => LostAfterStop { camera },
     9 => ShortImage { camera, pulse },
+    10 => CorruptImage { camera, pulse },
 });
 wire_enum!(Step {
     1 => Open,

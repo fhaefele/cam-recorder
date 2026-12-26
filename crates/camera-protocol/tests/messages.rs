@@ -3,11 +3,12 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CompletedGroup,
-    CounterReading, CounterReport, Deliveries, ExitReason, Frame, FrameFacts, FromCameras, Hello,
-    Input, InputSample, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened,
-    QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema, StartCapture,
-    StopCapture, Switched, ToCameras, VERSION, Wire, WrongHello, encode,
+    BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CaptureFault,
+    CompletedGroup, CounterReading, CounterReport, Deliveries, ExitReason, FailedImage, Frame,
+    FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample, MAX_MESSAGE_BYTES,
+    MessageReader, MonotonicNanos, OpenRequest, Opened, QuietBoundaries, ReadError, ReleaseReport,
+    RequestedCamera, Role, Schema, StartCapture, StopCapture, Switched, ToCameras, VERSION, Wire,
+    WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
@@ -97,6 +98,12 @@ fn from_cameras() -> Vec<FromCameras> {
         earlier: Some(reading(3)),
         later: reading(4),
     };
+    let failed = || FailedImage {
+        number: Some(17),
+        status: ImageStatus::Corrupt,
+        error_code: Some(-2005),
+        error: error(),
+    };
     let switched = Switched {
         started: MonotonicNanos(70),
         completed: MonotonicNanos(80),
@@ -132,7 +139,9 @@ fn from_cameras() -> Vec<FromCameras> {
                     model: "synthetic".to_owned(),
                     connector: 3,
                     sensor_readout_us: 1100.0,
-                    highest_frame_rate_hz: 213.5,
+                    driver_buffers: 12,
+                    highest_acquisition_rate_hz: 220.5,
+                    highest_transfer_rate_hz: 213.5,
                 },
             )]),
             generator: CameraName::Camera2,
@@ -162,7 +171,7 @@ fn from_cameras() -> Vec<FromCameras> {
             frames: [
                 (CameraName::Camera1, Frame::Delivered(facts)),
                 (CameraName::Camera2, Frame::Missing),
-                (CameraName::Camera3, Frame::Failed(error())),
+                (CameraName::Camera3, Frame::Failed(failed())),
             ]
             .into(),
             pulse_count: Some(65_535),
@@ -195,7 +204,11 @@ fn from_cameras() -> Vec<FromCameras> {
             to: MonotonicNanos(15),
         },
         FromCameras::InputFailed(error()),
-        FromCameras::Fault(error()),
+        FromCameras::Fault(CaptureFault::Image {
+            camera: CameraName::Camera4,
+            image: failed(),
+        }),
+        FromCameras::Fault(CaptureFault::Other(error())),
         FromCameras::CleanedUp(report()),
     ]
 }
@@ -277,7 +290,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (1, 16_811_960_657_821_155_700, 11_727_754_771_225_695_628),
+        (1, 1_691_744_399_305_742_369, 17_802_494_299_483_603_557),
         "{structure}"
     );
 }

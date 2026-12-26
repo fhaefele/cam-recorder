@@ -71,7 +71,7 @@ pub enum FromCameras {
     InputFailed(CameraError),
     /// No further group arrives until the next start. The pulses still run. A
     /// capture that fails before they do is an error of the start instead.
-    Fault(CameraError),
+    Fault(CaptureFault),
 
     /// The only message of a cleanup process.
     CleanedUp(ReleaseReport),
@@ -141,10 +141,15 @@ pub struct CameraFacts {
     pub model: String,
     /// The connector on the board, from 1.
     pub connector: u8,
+    /// Images that the driver keeps until this process takes them. With each other
+    /// one it loses an image.
+    pub driver_buffers: u32,
     /// Needed to compare the transfer times of different cameras.
     pub sensor_readout_us: f64,
-    /// The highest rate that sensor and link allow with the applied settings.
-    pub highest_frame_rate_hz: f64,
+    /// The highest rate that exposure and readout allow with the applied settings.
+    pub highest_acquisition_rate_hz: f64,
+    /// The highest rate that the connection to the board allows with them.
+    pub highest_transfer_rate_hz: f64,
 }
 
 /// No time in this message limits a wait of the driver, which has no limit. The
@@ -246,7 +251,65 @@ pub enum Frame {
     /// No image arrived within [`StartCapture::group_limit`].
     Missing,
     /// The driver delivered something unusable.
-    Failed(CameraError),
+    Failed(FailedImage),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedImage {
+    /// See [`FrameFacts::number`]. `None` if the driver did not tell.
+    pub number: Option<u64>,
+    pub status: ImageStatus,
+    /// Of the vendor's library.
+    pub error_code: Option<i32>,
+    pub error: CameraError,
+}
+
+/// Why an image cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageStatus {
+    /// The transfer damaged it.
+    Corrupt,
+    /// A part is missing.
+    Incomplete,
+    /// The driver could not deliver it, or what it delivered contradicts itself.
+    FailedBuffer,
+}
+
+impl From<CameraError> for FailedImage {
+    fn from(error: CameraError) -> Self {
+        Self {
+            number: None,
+            status: ImageStatus::FailedBuffer,
+            error_code: None,
+            error,
+        }
+    }
+}
+
+/// Why a capture delivers no more groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureFault {
+    /// Also in the last group, if other cameras have an image for it.
+    Image {
+        camera: CameraName,
+        image: FailedImage,
+    },
+    Other(CameraError),
+}
+
+impl CaptureFault {
+    pub fn error(&self) -> &CameraError {
+        match self {
+            Self::Image { image, .. } => &image.error,
+            Self::Other(error) => error,
+        }
+    }
+}
+
+impl From<CameraError> for CaptureFault {
+    fn from(error: CameraError) -> Self {
+        Self::Other(error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,7 +484,7 @@ wire_enum!(FromCameras {
     11 => Input(samples),
     12 => InputPaused { from, to },
     13 => InputFailed(error),
-    14 => Fault(error),
+    14 => Fault(fault),
     15 => CleanedUp(report),
 });
 wire_struct!(OpenRequest {
@@ -442,8 +505,10 @@ wire_struct!(Opened {
 wire_struct!(CameraFacts {
     model,
     connector,
+    driver_buffers,
     sensor_readout_us,
-    highest_frame_rate_hz,
+    highest_acquisition_rate_hz,
+    highest_transfer_rate_hz,
 });
 wire_struct!(StartCapture {
     group_limit,
@@ -472,7 +537,22 @@ wire_struct!(CompletedGroup {
 wire_enum!(Frame {
     1 => Delivered(facts),
     2 => Missing,
-    3 => Failed(error),
+    3 => Failed(image),
+});
+wire_struct!(FailedImage {
+    number,
+    status,
+    error_code,
+    error,
+});
+wire_enum!(ImageStatus {
+    1 => Corrupt,
+    2 => Incomplete,
+    3 => FailedBuffer,
+});
+wire_enum!(CaptureFault {
+    1 => Image { camera, image },
+    2 => Other(error),
 });
 wire_struct!(FrameFacts {
     number,

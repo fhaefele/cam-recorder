@@ -18,9 +18,11 @@ unused_must_use = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
+cam-recorder-budget = { path = "crates/budget" }
 cam-recorder-camera-process = { path = "crates/camera-process" }
 cam-recorder-camera-protocol = { path = "crates/camera-protocol" }
 cam-recorder-config = { path = "crates/config" }
+cam-recorder-events = { path = "crates/events" }
 cam-recorder-images = { path = "crates/images" }
 cam-recorder-model = { path = "crates/model" }
 clap = { version = "4.5", features = ["derive"] }

@@ -4,6 +4,7 @@ mod counts;
 mod ending;
 mod outputs;
 mod recorder;
+mod session_facts;
 #[path = "../support/mod.rs"]
 mod support;
 
@@ -225,11 +226,11 @@ fn a_silent_camera_ends_the_groups_with_the_images_of_the_others() {
     let (group, images) = recorder.group(&pool);
     assert_eq!(group.frames[&Camera1], Frame::Missing);
     assert_images(&images, &[(Camera2, 4), (Camera3, 4)].into());
-    let FromCameras::Fault(error) = recorder.next() else {
+    let FromCameras::Fault(fault) = recorder.next() else {
         panic!("no fault");
     };
     assert_eq!(
-        error.to_string(),
+        fault.error().to_string(),
         "camera1 delivered no image within 40 ms after the others"
     );
     let (groups, end) = stop(&mut recorder, &pool);
@@ -533,7 +534,7 @@ fn lost_images_are_counted_when_nobody_takes_them() {
     });
     let pool = recorder.capture(&request(2), 1, START);
     let (_, held) = recorder.group(&pool);
-    std::thread::sleep(Duration::from_millis(5 * (BUFFERS as u64 + 10)));
+    std::thread::sleep(Duration::from_millis(5 * (u64::from(BUFFERS) + 10)));
     drop(held);
     let lost = loop {
         let (group, _) = recorder.group(&pool);
@@ -543,7 +544,7 @@ fn lost_images_are_counted_when_nobody_takes_them() {
         }
     };
     assert!(lost.lost >= lost.missing_before);
-    assert!(lost.number > BUFFERS as u64);
+    assert!(lost.number > u64::from(BUFFERS));
 }
 
 /// Messages of a recorder in any order, with a part of them destroyed.

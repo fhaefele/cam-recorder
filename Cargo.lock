@@ -110,9 +110,11 @@ dependencies = [
 name = "cam-recorder-camera-simulation"
 version = "1.0.0-dev"
 dependencies = [
+ "cam-recorder-budget",
  "cam-recorder-camera-process",
  "cam-recorder-camera-protocol",
  "cam-recorder-config",
+ "cam-recorder-events",
  "cam-recorder-images",
  "cam-recorder-model",
  "proptest",

@@ -11,8 +11,8 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    BoundaryReading, CameraError, CompletedGroup, CounterReport, Deliveries, Frame, FromCameras,
-    MonotonicNanos, QuietBoundaries, StartCapture,
+    BoundaryReading, CameraError, CaptureFault, CompletedGroup, CounterReport, Deliveries,
+    FailedImage, Frame, FromCameras, ImageStatus, MonotonicNanos, QuietBoundaries, StartCapture,
 };
 use cam_recorder_images::{CameraPool, SlotWriter};
 use cam_recorder_model::CameraName;
@@ -253,7 +253,7 @@ impl<C: Cameras> Context<C> {
         if let Err(error) = result {
             let mut phase = self.phase();
             match *phase {
-                Phase::Starting => *phase = Phase::Failed(error),
+                Phase::Starting => *phase = Phase::Failed(error.error().clone()),
                 Phase::Started | Phase::Failed(_) => {
                     self.shared.out.send(FromCameras::Fault(error));
                 }
@@ -263,7 +263,7 @@ impl<C: Cameras> Context<C> {
 
     /// Sends the next group. Returns false if the capture ended before that. After
     /// an error nothing says any more which images belong together.
-    fn deliver_group(&self, limit: Duration) -> Result<bool, CameraError> {
+    fn deliver_group(&self, limit: Duration) -> Result<bool, CaptureFault> {
         // All cameras come before the first copy. A copy in between would delay
         // the later cameras and make their driver buffers run out.
         let Some(Received {
@@ -286,12 +286,19 @@ impl<C: Cameras> Context<C> {
             return Ok(false);
         };
         for (camera, error) in copy(&mut slot, &images) {
-            result = result.and(Err(error.clone()));
-            frames.insert(camera, Frame::Failed(error));
+            let failed = FailedImage {
+                number: images.get(&camera).map(|image| image.facts().number),
+                status: ImageStatus::Incomplete,
+                error_code: None,
+                error,
+            };
+            let image = failed.clone();
+            result = result.and(Err(CaptureFault::Image { camera, image }));
+            frames.insert(camera, Frame::Failed(failed));
         }
         let slot = slot.finish();
         for (_, image) in images {
-            result = result.and(image.release());
+            result = result.and(image.release().map_err(CaptureFault::from));
         }
         let delivered: Vec<_> = frames
             .iter()
@@ -316,7 +323,7 @@ impl<C: Cameras> Context<C> {
     fn receive_group(
         &self,
         limit: Duration,
-    ) -> Result<Option<Received<C::Image<'_>>>, CameraError> {
+    ) -> Result<Option<Received<C::Image<'_>>>, CaptureFault> {
         let mut group = Received {
             images: BTreeMap::new(),
             frames: BTreeMap::new(),
@@ -356,18 +363,22 @@ impl<C: Cameras> Context<C> {
                 }
                 Ok(None) => {
                     let limit = limit.as_secs_f64() * 1e3;
-                    group.fail(CameraError::failed(format_args!(
+                    let error = CameraError::failed(format_args!(
                         "{camera} delivered no image within {limit:.0} ms after the others"
-                    )));
+                    ));
+                    group.fail(error.into());
                     Frame::Missing
                 }
                 // Without another image there is no group to wait for.
-                Err(error) if group.images.is_empty() && !self.other_image_waits(camera)? => {
-                    return Err(error);
+                Err(image) if group.images.is_empty() && !self.other_image_waits(camera)? => {
+                    return Err(CaptureFault::Image { camera, image });
                 }
-                Err(error) => {
-                    group.fail(error.clone());
-                    Frame::Failed(error)
+                Err(image) => {
+                    group.fail(CaptureFault::Image {
+                        camera,
+                        image: image.clone(),
+                    });
+                    Frame::Failed(image)
                 }
             };
             group.frames.insert(camera, frame);
@@ -407,11 +418,11 @@ struct Received<I> {
     images: BTreeMap<CameraName, I>,
     frames: BTreeMap<CameraName, Frame>,
     /// The first failure.
-    result: Result<(), CameraError>,
+    result: Result<(), CaptureFault>,
 }
 
 impl<I> Received<I> {
-    fn fail(&mut self, error: CameraError) {
+    fn fail(&mut self, error: CaptureFault) {
         if self.result.is_ok() {
             self.result = Err(error);
         }

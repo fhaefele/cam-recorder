@@ -189,7 +189,7 @@ macro_rules! wire_numbers {
         }
     )+ };
 }
-wire_numbers!(u8, u32, u64, f64);
+wire_numbers!(u8, u32, u64, i32, f64);
 
 impl Wire for () {
     fn put(self, _: &mut Vec<u8>) {}
