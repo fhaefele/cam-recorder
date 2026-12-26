@@ -183,11 +183,20 @@ const FINISHES: [Finish; 2] = [SegmentFile::publish, SegmentFile::keep_incomplet
 #[test]
 fn a_final_name_given_by_another_program_is_no_publication() {
     type Change = fn(PathBuf, PathBuf) -> io::Result<()>;
-    let changes: [(Change, &str); 2] = [
-        (|from, to| fs::rename(from, to), "s.h5"),
-        (|from, to| fs::hard_link(from, to), "s.incomplete.h5"),
+    // Only the recorder syncs a final name after giving it.
+    let changes: [(Change, &str, Durability); 2] = [
+        (
+            |from, to| fs::rename(from, to),
+            "s.h5",
+            Durability::NotSynced,
+        ),
+        (
+            |from, to| fs::hard_link(from, to),
+            "s.incomplete.h5",
+            Durability::Synced,
+        ),
     ];
-    for (change, name) in changes {
+    for (change, name, durability) in changes {
         for finish in FINISHES {
             let scene = Scene::new();
             let segment = segment(&scene, &open_gate());
@@ -207,6 +216,7 @@ fn a_final_name_given_by_another_program_is_no_publication() {
                     .starts_with("recording artifact replaced or linked: "),
                 "{error}"
             );
+            assert_eq!(error.state.durability, durability);
             assert_names_data(&error, &scene.run().join(name));
             assert!(error.into_unpublished().is_some());
         }
@@ -252,6 +262,28 @@ fn the_data_is_synced_before_a_problem_with_its_name_is_reported() {
             };
             assert_names_data(&error, &path);
         }
+    }
+}
+
+/// What the disk did store is worth nothing without a name.
+#[test]
+fn the_name_is_synced_even_if_the_data_is_not() {
+    for finish in FINISHES {
+        let scene = Scene::new();
+        let (record, steps) = gate_that_records();
+        let gate: Gate = Arc::new(move |step, name| {
+            record(step, name)?;
+            match step {
+                Step::SyncFile if name == "s.incomplete.h5" => Err(Errno::IO.into()),
+                _ => Ok(()),
+            }
+        });
+        let error = finish(segment(&scene, &gate)).unwrap_err();
+        assert_eq!(error.step, PublishStep::SyncFile);
+        assert_eq!(
+            steps.lock().unwrap().last(),
+            Some(&(Step::SyncDirectory, RUN.to_owned()))
+        );
     }
 }
 
@@ -349,6 +381,9 @@ fn a_recording_with_an_unknown_name_is_not_called_lost() {
             let kept = scene.run().join("kept.h5");
             fs::hard_link(segment.incomplete_path(), &kept).unwrap();
             fs::remove_file(segment.incomplete_path()).unwrap();
+            // Linux gives this path for the file whose name was removed.
+            let foreign = scene.run().join("s.incomplete.h5 (deleted)");
+            fs::write(foreign, FOREIGN).unwrap();
             let error = if unreachable {
                 finish_unreachable(&scene, segment, finish)
             } else {

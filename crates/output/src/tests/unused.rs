@@ -9,7 +9,10 @@ use rustix::{io::Errno, process::geteuid};
 use sha2::{Digest as _, Sha256};
 
 use super::*;
-use crate::{KeptReason, Removal, RemovalError, directory::open_gate};
+use crate::{
+    KeptReason, Removal, RemovalError,
+    directory::{Directory, open_gate},
+};
 
 /// A run with an empty log and settings.
 fn unused_run(scene: &Scene, gate: &Gate) -> RunDirectory {
@@ -80,6 +83,23 @@ fn nothing_is_removed_if_a_directory_is_read_only() {
         );
         assert_complete(&scene);
     }
+}
+
+/// Its rights are a reason to keep it, also when there is nothing in it.
+#[test]
+fn an_empty_run_that_became_read_only_is_kept() {
+    if geteuid().is_root() {
+        return;
+    }
+    let scene = Scene::new();
+    let run = RunDirectory::create(&scene.recordings(), start()).unwrap();
+    fs::set_permissions(scene.run(), Permissions::from_mode(0o555)).unwrap();
+    let removal = run.remove_unused(None);
+    assert!(
+        matches!(removal, Ok(Removal::Kept(KeptReason::Failed(_)))),
+        "{removal:?}"
+    );
+    assert!(scene.run().is_dir());
 }
 
 /// A program that collects finished recordings leaves nothing of them behind.
@@ -170,6 +190,38 @@ fn a_file_that_changes_during_the_removal_is_kept() {
     assert!(error.to_string().contains(scene.run().to_str().unwrap()));
     let log = scene.run().join("runtime.jsonl");
     assert_eq!(fs::read(log).unwrap(), b"written late");
+}
+
+/// The size is the same, so only the time tells.
+#[test]
+fn settings_that_are_edited_during_the_removal_keep_the_whole_run() {
+    let scene = Scene::new();
+    let settings = scene.run().join("effective-session.toml");
+    let edited = SETTINGS[0].replace("first", "other");
+    let (path, content) = (settings.clone(), edited.clone());
+    let gate: Gate = Arc::new(move |step, name| {
+        if step == Step::RemoveFile && name == "effective-session.toml" {
+            // Some systems only count the time in steps of up to 10 ms.
+            std::thread::sleep(Duration::from_millis(30));
+            fs::write(&path, &content)?;
+        }
+        Ok(())
+    });
+    let removal = remove(unused_run(&scene, &gate)).unwrap();
+    assert!(matches!(removal, Removal::Kept(KeptReason::Failed(_))));
+    assert_complete(&scene);
+    assert_eq!(fs::read_to_string(settings).unwrap(), edited);
+}
+
+#[test]
+fn a_file_is_only_reopened_by_a_name_that_leads_to_it() {
+    let scene = Scene::new();
+    let (directory, _) = Directory::open_nearest(&scene.elsewhere(), &open_gate()).unwrap();
+    let file = fs::File::open(scene.precious()).unwrap();
+    assert!(directory.reopen_file("precious", &file).is_ok());
+    fs::rename(scene.precious(), scene.root().join("aside")).unwrap();
+    fs::write(scene.precious(), "another file").unwrap();
+    assert!(directory.reopen_file("precious", &file).is_err());
 }
 
 #[test]
