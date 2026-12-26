@@ -1,5 +1,7 @@
 use crate::edit::{CONFIGURATION, Copy, Edit, fixture};
-use cam_recorder_recording::{FoundLayout, OpenError, OpenProblem, Recording, report::Report};
+use cam_recorder_recording::{
+    FoundLayout, OpenError, OpenProblem, Recording, StoredJson, report::Report,
+};
 use rust_hdf5::{DatatypeMessage, H5File, H5Group, H5Type};
 use std::path::Path;
 
@@ -319,4 +321,122 @@ fn pipes_and_devices_are_refused_without_waiting() {
         let problem = receive.recv_timeout(std::time::Duration::from_secs(20));
         assert_eq!(problem.unwrap(), "a recording must be a regular file");
     }
+}
+
+/// A dataset has its size twice, as its shape and type and as stored bytes.
+#[test]
+fn settings_are_never_cut_short() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        // The width of the text.
+        assert_eq!(bytes[6372], 61);
+        bytes[6372] ^= 32;
+    });
+    let problem = "the stored value does not have its declared size";
+    let error = copy.open().effective_toml().unwrap_err();
+    assert!(error.ends_with(problem), "{error}");
+    let place = "/Video/recording/configuration/effective-session.toml";
+    assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
+}
+
+/// The new name keeps the order of the members.
+#[test]
+fn a_part_with_a_damaged_name_is_not_taken_for_a_missing_one() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        assert_eq!(&bytes[27288..27298], b"accounting");
+        bytes[27297] ^= 1;
+    });
+    let problem = "/Video/Camera_1: unexpected member accountinf";
+    assert_eq!(copy.problems(), [problem]);
+    assert!(Report::new(&copy.path).has_errors());
+}
+
+#[test]
+fn a_later_validation_and_data_beside_the_recording_are_allowed() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let validation = root.group("Video/recording").unwrap();
+        let validation = validation.create_group("validation").unwrap();
+        validation.create_group("led_alignment").unwrap();
+        root.create_group("Audio").unwrap();
+    });
+    assert_eq!(copy.problems(), [""; 0]);
+}
+
+/// Another kind of header entry would hide the settings that the cameras
+/// confirmed, and with them how the images are turned.
+#[test]
+fn no_flipped_bit_makes_the_settings_disappear() {
+    let copy = Copy::of("valid.h5");
+    let valid = std::fs::read(&copy.path).unwrap();
+    let name = b"resolved_configuration_json\0";
+    let name = valid.windows(name.len()).position(|part| part == name);
+    // Before the name are the kind and the size of the entry, its flags and the
+    // sizes of the parts of the attribute.
+    let start = name.unwrap() - 16;
+    assert_eq!(valid[start], 0x0c);
+    let mut opened = 0;
+    for bit in start * 8..(start + 16) * 8 {
+        let mut bytes = valid.clone();
+        bytes[bit / 8] ^= 1 << (bit % 8);
+        std::fs::write(&copy.path, bytes).unwrap();
+        if let Ok(recording) = Recording::open(&copy.path) {
+            opened += 1;
+            let is_known = matches!(
+                recording.contents().configuration.applied,
+                StoredJson::Object(_)
+            );
+            let has_errors = recording.findings().errors().next().is_some();
+            assert!(is_known || has_errors, "bit {bit}");
+        }
+    }
+    assert!(opened > 0);
+}
+
+fn problem_when_opened(path: &Path, bytes: &[u8]) -> Option<String> {
+    std::fs::write(path, bytes).unwrap();
+    Recording::open(path).err().map(|error| error.to_string())
+}
+
+/// The recorder's counters are optional, so nothing else would miss them.
+#[test]
+fn no_entry_can_disappear_from_the_header_of_an_object() {
+    let copy = Copy::of("valid.h5");
+    let valid = std::fs::read(&copy.path).unwrap();
+    let u16_at = |at: usize| u16::from_le_bytes([valid[at], valid[at + 1]]);
+
+    let name = b"accepted_frames\0";
+    let name = valid.windows(name.len()).position(|part| part == name);
+    let entry = name.unwrap() - 16;
+    assert_eq!(u16_at(entry), 0x0c);
+    let mut of_another_kind = valid.clone();
+    of_another_kind[entry] = 0x0d;
+    let problem = problem_when_opened(&copy.path, &of_another_kind).unwrap();
+    let unusual = "an unusual entry in the header of an object";
+    assert!(problem.ends_with(unusual), "{problem}");
+
+    // Version 1, one entry or more, one link to the object, and a gap.
+    let is_header = |at: &usize| {
+        let bytes = &valid[*at..at + 16];
+        bytes[..2] == [1, 0]
+            && u16_at(at + 2) > 0
+            && bytes[4..8] == [1, 0, 0, 0]
+            && bytes[8..12] != [0; 4]
+            && bytes[12..] == [0; 4]
+    };
+    let headers: Vec<_> = (0..valid.len() - 16).step_by(8).filter(is_header).collect();
+    let mut found = 0;
+    for header in headers {
+        for count in [u16_at(header + 2) - 1, u16_at(header + 2) + 1] {
+            let mut bytes = valid.clone();
+            bytes[header + 2..header + 4].copy_from_slice(&count.to_le_bytes());
+            let problem = problem_when_opened(&copy.path, &bytes);
+            let expected = "the header of an object has another number of messages";
+            let is_expected = |problem: &String| problem.ends_with(expected);
+            assert!(
+                problem.as_ref().is_some_and(is_expected),
+                "{header} {problem:?}"
+            );
+            found += 1;
+        }
+    }
+    assert!(found > 40, "{found}");
 }

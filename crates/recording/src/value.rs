@@ -15,6 +15,24 @@ pub enum Value {
     List(Vec<Value>),
 }
 
+impl Value {
+    /// Whether a value in stored JSON is the same.
+    pub(crate) fn is(&self, json: &serde_json::Value) -> bool {
+        match self {
+            Self::Boolean(value) => json.as_bool() == Some(*value),
+            Self::Integer(value) => match json.as_i64() {
+                Some(json) => i128::from(json) == *value,
+                None => json.as_f64() == Some(*value as f64),
+            },
+            Self::Float(value) => json.as_f64() == Some(*value),
+            Self::Text(value) => json.as_str() == Some(value),
+            Self::List(values) => json.as_array().is_some_and(|json| {
+                json.len() == values.len() && values.iter().zip(json).all(|(v, json)| v.is(json))
+            }),
+        }
+    }
+}
+
 /// The attributes of one group, by name.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Attributes(BTreeMap<String, Option<Value>>);

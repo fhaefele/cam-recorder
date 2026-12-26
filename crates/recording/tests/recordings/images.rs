@@ -75,6 +75,24 @@ fn a_flipped_bit_in_the_index_never_shows_another_image() {
     );
 }
 
+/// Its checksum is right, but it is not the image that was asked for.
+#[test]
+fn an_image_that_is_in_the_file_twice_is_never_returned() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let entries = first_camera_entries(bytes);
+        bytes.copy_within(entries[0] + 40..entries[0] + 48, entries[2] + 40);
+    });
+    let recording = copy.open();
+    assert!(matches!(recording.playback(), Playback::Refused(_)));
+    for camera in 0..2 {
+        for image in 0..5 {
+            let error = recording.read_image(camera, image).unwrap_err();
+            let problem = "/Video: two images share a part of the file";
+            assert_eq!(error.to_string(), problem);
+        }
+    }
+}
+
 /// Every single bit of two neighbours in both indexes. Either all images are
 /// right, or no image is shown.
 #[test]
@@ -92,10 +110,7 @@ fn no_flipped_bit_in_an_index_changes_an_image_unnoticed() {
         bytes[bit / 8] ^= 1 << (bit % 8);
         std::fs::write(&copy.path, bytes).unwrap();
         let recording = copy.open();
-        if !matches!(recording.playback(), Playback::Ready(_)) {
-            continue;
-        }
-        unchanged += 1;
+        unchanged += usize::from(matches!(recording.playback(), Playback::Ready(_)));
         for frame in 0..5 {
             for (camera, expected) in [first_camera(frame), second_camera(frame)]
                 .into_iter()
@@ -111,7 +126,7 @@ fn no_flipped_bit_in_an_index_changes_an_image_unnoticed() {
     assert!(unchanged > 0);
 }
 
-const NEVER_WRITTEN: &str = "or a part of it was never written";
+const NEVER_WRITTEN: &str = "counted from 0, or a part of it was never written";
 
 /// Takes the entry of one chunk out of the index.
 fn without_chunk(bytes: &mut [u8], entries: &[usize], removed: usize) {
@@ -131,7 +146,7 @@ fn an_image_that_was_never_written_fails_alone() {
                 let entries = first_camera_entries(bytes);
                 without_chunk(bytes, &entries, missing);
             });
-            let problem = format!("image {missing} {NEVER_WRITTEN}");
+            let problem = format!("stored image {missing}, {NEVER_WRITTEN}");
             assert_eq!(
                 copy.problems(),
                 [format!("/Video/Camera_1/images: {problem}")]
@@ -166,7 +181,7 @@ fn an_image_that_was_partly_written_is_missing() {
             let entries = second_camera_entries(bytes);
             without_chunk(bytes, &entries, part);
         });
-        let problem = format!("image 3 {NEVER_WRITTEN}");
+        let problem = format!("stored image 3, {NEVER_WRITTEN}");
         assert_eq!(
             copy.problems(),
             [format!("/Video/Camera_3/images: {problem}")]
@@ -192,7 +207,9 @@ fn images_of_which_nothing_was_written_all_fail() {
     });
     assert_eq!(
         never_written.problems(),
-        ["/Video/Camera_1/images: images 0-4 or parts of them were never written"]
+        [
+            "/Video/Camera_1/images: stored images 0-4, counted from 0, or parts of them were never written"
+        ]
     );
     let recording = never_written.open();
     for frame in 0..5 {
@@ -223,7 +240,9 @@ fn a_missing_chunk_can_belong_to_several_images() {
     });
     assert_eq!(
         copy.problems(),
-        ["/Video/Camera_1/images: images 0-1, 4 or parts of them were never written"]
+        [
+            "/Video/Camera_1/images: stored images 0-1, 4, counted from 0, or parts of them were never written"
+        ]
     );
     let recording = copy.open();
     for frame in 0..5 {
@@ -254,7 +273,7 @@ fn chunks_of_all_cameras_are_counted() {
         bytes[entry.unwrap() - 4] = 1;
     });
     let of_first = [
-        "images 0-1023 or parts of them were never written",
+        "stored images 0-1023, counted from 0, or parts of them were never written",
         "a chunk was stored without all of its filters",
     ];
     for (copy, of_first) in [never_written, damaged].into_iter().zip(of_first) {
@@ -370,6 +389,6 @@ fn an_image_needs_the_pixel_format_that_was_stored() {
     let error = copy.open().read_image(1, 0).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "the pixel format does not match the stored samples"
+        "Camera_3: image shape/pixel format contradict camera settings"
     );
 }

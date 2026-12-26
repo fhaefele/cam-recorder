@@ -1,10 +1,43 @@
 //! The rules that connect the parts of a recording.
+//!
+//! A file says many things twice, and a damaged one contradicts itself there.
+//! Each pair is compared in one place:
+//!
+//! | One place | The other | Compared by |
+//! |---|---|---|
+//! | `valid`, `capture_complete`, `completion_state`, `failure_cause` | each other, losses, evidence | [`recording`] |
+//! | `fps` and the window | applied configuration | [`applied_window`] |
+//! | window | rows of observations and images, `timing/observed_frames` | [`camera`] |
+//! | observations: status, frame ID | images | [`observations`] |
+//! | observations: time | images | [`times`] |
+//! | observations without an image | evidence | [`reported`] |
+//! | counters | images, window, evidence | [`accounting`] |
+//! | boundary | frame IDs before the trigger | [`boundary`], and the timeline for the positions |
+//! | boundary cameras, configured cameras, groups | each other | [`boundaries`], [`has_known_boundaries`], [`membership`] |
+//! | settings | shape and type of the images | [`settings`] |
+//! | settings, rate, source of the frames | applied configuration, `fps`, `frame_id/@source` | [`repeated`] |
+//! | `losses`, stored cameras | evidence | [`evidence`], and the timeline if there are other losses |
+//! | names of groups, columns and attributes | [`layout`] | the loader |
+//! | number of rows of the columns of a group | each other | the loader |
+//! | size of a value | its shape and type | the container |
+//! | digest of the settings | settings | the loader |
+//! | entries in the header of an object | their number, and the kind of the object | the container |
+//! | index of the chunks | shape and storage of the images | the container and `images` |
+//!
+//! Not compared, because no image or position depends on it: the statistics in
+//! `timing` with the times that they summarize, the values of a column with its
+//! `*_available` column except for the frame IDs, and the session file with the
+//! applied configuration, which it only repeats in part. The trigger time and
+//! the clocks in `timing` and `observations` are different things.
 
 use crate::{
-    contents::{Camera, Contents, StoredImages, Window},
-    evidence::is_frame_loss,
+    contents::{Camera, Configuration, Contents, Counts, Window},
+    evidence::{describe, loss_of_status, reported_losses},
+    images::Images,
     json::Object,
+    layout,
     loader::{DictionaryColumn, MAX_ROWS},
+    timeline::evidence_source,
     value::Attributes,
 };
 use serde_json::Value;
@@ -16,6 +49,10 @@ const MAX_CAMERAS: usize = 16;
 pub(crate) const CXP_SOURCE_TAG: &str = "cxp-source-tag";
 /// CXP source tags have 16 bits and start again at zero.
 pub(crate) const CXP_TAGS: i128 = 1 << 16;
+
+pub(crate) const WRONG_BOUNDARY: &str = "last pre-trigger boundary contradicts ordinal positions";
+/// The status of an observation with an image.
+const ACCEPTED: &str = "accepted";
 
 /// The declarations about the recording as a whole.
 pub(crate) fn recording(contents: &Contents) -> Vec<String> {
@@ -90,10 +127,12 @@ pub(crate) fn recording(contents: &Contents) -> Vec<String> {
             &format!("recording window exceeds {MAX_ROWS} observations"),
         );
     }
-    require(
-        !contents.recording.contains("trigger_frame_index"),
-        "unexpected stored trigger_frame_index, derived from pre_trigger_frames",
-    );
+    for derived in layout::RECORDING.derived {
+        require(
+            !contents.recording.contains(derived),
+            &format!("unexpected stored {derived}, derived from pre_trigger_frames"),
+        );
+    }
     problems
 }
 
@@ -139,12 +178,7 @@ pub(crate) fn camera(
     if timed.and_then(|timing| timing.integer("observed_frames")) != Some(observed.into()) {
         problems.push(format!("timing/observed_frames must be {observed}"));
     }
-    for derived in [
-        "expected_observations",
-        "pre_trigger_observations",
-        "post_trigger_observations",
-        "available_frames",
-    ] {
+    for derived in layout::CAMERA.derived {
         if camera.attributes.contains(derived) {
             problems.push(format!(
                 "unexpected stored {derived}, derived from window and row counts"
@@ -154,14 +188,30 @@ pub(crate) fn camera(
     problems
 }
 
+/// The rows of the observations of a camera that also stand somewhere else.
+#[derive(Clone, Copy)]
+pub(crate) struct Rows<'a> {
+    pub(crate) statuses: &'a DictionaryColumn,
+    pub(crate) frame_ids: &'a [u64],
+    pub(crate) available: &'a [bool],
+}
+
+impl Rows<'_> {
+    /// The ID of the last frame that was counted before the trigger.
+    pub(crate) fn last_before_trigger(&self, window: Window) -> Option<u64> {
+        let row = window.pre.checked_sub(1)? as usize;
+        let id = self.frame_ids.get(row)?;
+        self.available.get(row)?.then_some(*id)
+    }
+}
+
 /// Every accepted observation has an image with the same frame ID.
-pub(crate) fn observations(
-    statuses: &DictionaryColumn,
-    frame_ids: &[u64],
-    available: &[bool],
-    image_ids: &[u64],
-    valid: bool,
-) -> Result<(), &'static str> {
+pub(crate) fn observations(rows: Rows, image_ids: &[u64], valid: bool) -> Result<(), &'static str> {
+    let Rows {
+        statuses,
+        frame_ids,
+        available,
+    } = rows;
     if frame_ids.len() != statuses.len() || available.len() != statuses.len() {
         return Err("observations/frame_id row count does not match status");
     }
@@ -171,11 +221,10 @@ pub(crate) fn observations(
     let mut images = image_ids.iter();
     let mut failed = false;
     for ((status, &id), &available) in statuses.iter().zip(frame_ids).zip(available) {
-        let accepted = match status {
-            "accepted" => true,
-            "dropped" | "corrupt" | "incomplete" | "failed_buffer" => false,
-            _ => return Err("observations/status has an unknown value"),
-        };
+        let accepted = status == ACCEPTED;
+        if !accepted && loss_of_status(status).is_none() {
+            return Err("observations/status has an unknown value");
+        }
         failed |= !accepted;
         if accepted && !available {
             return Err("accepted observations require an available frame_id");
@@ -192,6 +241,47 @@ pub(crate) fn observations(
     }
     if valid && failed {
         return Err("valid cannot be true with failed observations");
+    }
+    Ok(())
+}
+
+/// Every accepted observation has the time of its image. Their number is a
+/// matter of [`observations`].
+pub(crate) fn times(
+    statuses: &DictionaryColumn,
+    observed: &[i64],
+    images: &[i64],
+) -> Result<(), &'static str> {
+    let rows = statuses.iter().zip(observed);
+    let accepted = rows.filter(|(status, _)| *status == ACCEPTED);
+    if accepted.zip(images).all(|((_, time), image)| time == image) {
+        Ok(())
+    } else {
+        Err("accepted observations do not have the times of their images")
+    }
+}
+
+/// The evidence lists the observations without an image in their order. It can
+/// end early if there are too many for the file. Then [`Timeline`] misses them.
+///
+/// [`Timeline`]: crate::Timeline
+pub(crate) fn reported(
+    rows: Rows,
+    evidence: &[Object],
+    hardware_id: &str,
+) -> Result<(), &'static str> {
+    let ids = rows.frame_ids.iter().zip(rows.available);
+    let mut failed = (0_u64..).zip(rows.statuses.iter()).zip(ids).filter_map(
+        |((row, status), (&id, &available))| {
+            Some((row, loss_of_status(status)?, available.then_some(id)))
+        },
+    );
+    for (kind, entry) in reported_losses(evidence, hardware_id) {
+        let number = |name| entry.get(name).and_then(Value::as_u64);
+        let reported = number("expected_position").map(|row| (row, kind, number("frame_id")));
+        if reported.is_none() || reported != failed.next() {
+            return Err("evidence contradicts the observations without an image");
+        }
     }
     Ok(())
 }
@@ -253,18 +343,6 @@ pub(crate) fn accounting(
     problems
 }
 
-/// The losses of one camera that its transport reported, not those that only
-/// follow from a gap in the frame IDs.
-pub(crate) fn reported_losses<'a>(evidence: &'a [Object], hardware_id: &str) -> Vec<&'a str> {
-    evidence
-        .iter()
-        .filter(|entry| entry.get("camera_id").and_then(Value::as_str) == Some(hardware_id))
-        .filter(|entry| entry.get("reported_by_transport") != Some(&Value::Bool(false)))
-        .filter_map(|entry| entry.get("kind")?.as_str())
-        .filter(|kind| is_frame_loss(kind))
-        .collect()
-}
-
 /// The last frame before the trigger of each camera, or `None` if the file has
 /// none and `may_be_empty`.
 pub(crate) fn boundaries(
@@ -297,26 +375,68 @@ pub(crate) fn boundaries(
     Ok(Some(by_name))
 }
 
-/// Without frames before the trigger, the boundary is the ID before the first.
+/// Whether every boundary is about another stored camera.
+pub(crate) fn has_known_boundaries(contents: &Contents) -> bool {
+    let trigger = contents.trigger.as_ref();
+    let names = trigger.and_then(|trigger| trigger.boundary_cameras.as_deref());
+    let names = names.unwrap_or_default();
+    names.iter().all(|name| is_stored(contents, name))
+        && names.iter().collect::<BTreeSet<_>>().len() == names.len()
+}
+
+fn is_stored(contents: &Contents, hardware_id: &str) -> bool {
+    let mut cameras = contents.cameras.iter();
+    cameras.any(|camera| camera.hardware_id.as_deref() == Some(hardware_id))
+}
+
+/// Every entry of the evidence is about a stored camera, and `losses` has its
+/// description in the same order. Other losses can stand between them.
+pub(crate) fn evidence(contents: &Contents) -> Vec<&'static str> {
+    let evidence = contents.evidence.as_deref().unwrap_or_default();
+    let mut problems = Vec::new();
+    let is_known = |entry: &Object| {
+        let hardware_id = entry.get("camera_id").and_then(Value::as_str);
+        hardware_id.is_some_and(|id| is_stored(contents, id))
+    };
+    if !evidence.iter().all(is_known) {
+        problems.push("evidence is about a camera that is not stored");
+    }
+    if let Some(losses) = &contents.losses {
+        let mut losses = losses.iter();
+        let mut is_described = |entry| {
+            let description = describe(entry);
+            description.is_some_and(|description| losses.any(|loss| *loss == description))
+        };
+        if !evidence.iter().all(&mut is_described) {
+            problems.push("losses do not describe the evidence");
+        }
+    }
+    problems
+}
+
+/// The frame ID that the boundary must have if nothing was lost. Without frames
+/// before the trigger, it is the one before the first.
+pub(crate) fn last_before_trigger(frame_ids: &[u64], pre: u64) -> Result<i128, &'static str> {
+    let last = match pre.checked_sub(1) {
+        Some(index) => frame_ids.get(index as usize).map(|&id| id.into()),
+        None => frame_ids.first().map(|&id| i128::from(id) - 1),
+    };
+    last.ok_or("boundary lies outside the recorded frames")
+}
+
 pub(crate) fn boundary(
     boundary: u64,
-    frame_ids: &[u64],
-    pre: u64,
+    last_before_trigger: i128,
     source: Option<&str>,
 ) -> Result<(), &'static str> {
-    let first = frame_ids.first();
-    let last_before = match pre.checked_sub(1) {
-        Some(index) => frame_ids.get(index as usize).map(|&id| i128::from(id)),
-        None => first.map(|&id| i128::from(id) - 1),
-    };
-    let mut expected = last_before.ok_or("boundary lies outside the recorded frames")?;
+    let mut expected = last_before_trigger;
     if source == Some(CXP_SOURCE_TAG) {
         expected = expected.rem_euclid(CXP_TAGS);
     }
     if expected == boundary.into() {
         Ok(())
     } else {
-        Err("last pre-trigger boundary contradicts ordinal positions")
+        Err(WRONG_BOUNDARY)
     }
 }
 
@@ -365,20 +485,16 @@ pub(crate) fn slot(name: &str, prefix: &str) -> Option<Option<usize>> {
 }
 
 /// The settings must describe the images that are really there.
-pub(crate) fn settings(camera: &Camera, images: &StoredImages) -> Result<(), &'static str> {
+pub(crate) fn settings(camera: &Camera, images: &Images) -> Result<(), &'static str> {
     let problem = "image shape/pixel format contradict camera settings";
     let settings = camera.settings.as_ref().ok_or(problem)?;
     let format = camera
         .pixel_format()
         .ok_or("missing or unknown camera pixel format")?;
     let (height, width) = (i128::from(images.height), i128::from(images.width));
-    let sample_bytes = camera
-        .images
-        .as_ref()
-        .map(|images| images.sample_bytes.into());
     let region = settings.integers::<4>("roi");
     if settings.integer("bit_depth") == Some(format.significant_bits().into())
-        && sample_bytes == Some(format.bytes_per_sample())
+        && usize::from(images.sample_bytes) == format.bytes_per_sample()
         && settings.integers("image_shape") == Some([height, width])
         && region.is_some_and(|[_, _, w, h]| [w, h] == [width, height])
     {
@@ -386,4 +502,95 @@ pub(crate) fn settings(camera: &Camera, images: &StoredImages) -> Result<(), &'s
     } else {
         Err(problem)
     }
+}
+
+/// The settings that can have a fraction.
+pub(crate) fn numbers(settings: &Attributes) -> impl Iterator<Item = String> {
+    ["exposure_time_us", "gain_db", "black_level", "gamma"]
+        .into_iter()
+        .filter(|name| settings.get(name).is_some())
+        .filter(|name| !settings.number(name).is_some_and(f64::is_finite))
+        .map(|name| format!("settings/{name} must be a finite number"))
+}
+
+/// The attributes of the configuration that are also in its JSON. Yields the
+/// names of those that differ.
+pub(crate) fn applied_window(configuration: &Configuration) -> impl Iterator<Item = &'static str> {
+    [
+        ("fps", "hardware", "frame_rate_hz"),
+        ("pre_trigger_frames", "recording", "pre_trigger_frames"),
+        ("post_trigger_frames", "recording", "post_trigger_frames"),
+    ]
+    .into_iter()
+    .filter(|(name, section, key)| {
+        let applied = configuration.applied.object();
+        let applied = applied.and_then(|applied| applied.get(*section)?.get(*key));
+        differs(&configuration.attributes, name, applied)
+    })
+    .map(|(name, ..)| name)
+}
+
+/// What the file says twice about a camera, apart from its images.
+pub(crate) fn repeated(camera: &Camera, configuration: &Configuration) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let (Some(settings), Some(applied)) = (&camera.settings, configuration.applied.object()) {
+        let of_camera = applied_camera(applied, camera).map(|(_, details)| details);
+        for (name, _) in settings.iter() {
+            // All cameras have the same pixel format.
+            let section = if name == "pixel_format" {
+                applied.get("camera")
+            } else {
+                of_camera
+            };
+            if differs(
+                settings,
+                name,
+                section.and_then(|section| section.get(name)),
+            ) {
+                problems.push(format!(
+                    "settings/{name} contradicts the applied configuration"
+                ));
+            }
+        }
+    }
+    if let (Some(timing), Some(rate)) = (&camera.timing, configuration.frame_rate())
+        && timing.get("configured_rate_hz").is_some()
+        && timing.number("configured_rate_hz") != Some(rate)
+    {
+        problems.push("timing/configured_rate_hz contradicts configuration/fps".into());
+    }
+    let Some(source) = evidence_source(camera.frame_id_source.as_deref()) else {
+        return problems;
+    };
+    let contradicts = "contradicts the source of frame_id";
+    if let Some(counters) = &camera.accounting
+        && counters.get("source").is_some()
+        && counters.text("source") != Some(source)
+    {
+        problems.push(format!("accounting/source {contradicts}"));
+    }
+    let mut sources = camera.observations.sources.iter().flat_map(Counts::keys);
+    if sources.any(|stored| stored != source) {
+        problems.push(format!("observations/source {contradicts}"));
+    }
+    problems
+}
+
+/// Whether both exist and are not the same.
+fn differs(attributes: &Attributes, name: &str, applied: Option<&Value>) -> bool {
+    let stored = attributes.get(name);
+    stored
+        .zip(applied)
+        .is_some_and(|(stored, applied)| !stored.is(applied))
+}
+
+/// The name and the settings of a camera in the applied configuration.
+pub(crate) fn applied_camera<'a>(
+    applied: &'a Object,
+    camera: &Camera,
+) -> Option<(&'a String, &'a Value)> {
+    applied.iter().find(|(_, details)| {
+        let configured = details.get("hardware_id").and_then(Value::as_str);
+        configured.is_some() && configured == camera.hardware_id.as_deref()
+    })
 }
