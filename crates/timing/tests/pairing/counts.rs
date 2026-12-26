@@ -67,17 +67,15 @@ struct Model {
     baseline: u64,
     /// The value that was last believed and the least number of pulses for it.
     last: (u64, u64),
-    periods: u64,
     is_exact: bool,
 }
 
 impl Model {
     /// Follows a reading and returns the possible numbers of pulses at that time.
     fn read(&mut self, value: u64, periods: u64) -> Vec<u64> {
-        self.periods += periods;
         let (last, least) = self.last;
         // Twice the rate and two pulses more.
-        let possible = 2 * self.periods + 2;
+        let possible = 2 * periods + 2;
         let fits = |total: &u64| (self.baseline + total) % WRAP == value;
         if value >= WRAP {
             self.is_exact = false;
@@ -91,7 +89,6 @@ impl Model {
             return (least..LIMIT).filter(fits).collect();
         }
         self.last = (value, next);
-        self.periods = 0;
         if self.is_exact {
             vec![next]
         } else {
@@ -151,7 +148,6 @@ proptest! {
         let mut model = Model {
             baseline,
             last: (baseline, 0),
-            periods: 0,
             is_exact: true,
         };
         let mut pulses = 0;

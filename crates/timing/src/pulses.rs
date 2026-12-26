@@ -1,4 +1,4 @@
-use std::{fmt, mem, time::Duration};
+use std::{fmt, time::Duration};
 
 use crate::{CaptureId, FrameRate, OtherCapture, PairingFault};
 
@@ -42,10 +42,8 @@ impl std::error::Error for PulseCountError {}
 #[derive(Debug)]
 struct PulseCounter {
     rate: FrameRate,
-    /// The last value that counted. None before the first value that fits the counter.
+    /// The last value that could be true.
     last: Option<u64>,
-    /// Time since then.
-    since: Duration,
     /// Pulses since the baseline that `last` allows.
     pulses: PulseTotals,
     /// The first error. From there on the number of pulses is not known exactly.
@@ -78,7 +76,6 @@ impl PulseCounter {
         Self {
             rate,
             last: baseline.ok(),
-            since: Duration::ZERO,
             pulses: PulseTotals {
                 least: 0,
                 // Without a baseline no number can be excluded.
@@ -90,8 +87,7 @@ impl PulseCounter {
 
     /// Returns the pulses since the baseline.
     fn advance(&mut self, value: u64, elapsed: Duration) -> Result<u64, PulseCountError> {
-        self.since = self.since.saturating_add(elapsed);
-        if let Err(error) = self.count(value) {
+        if let Err(error) = self.count(value, elapsed) {
             self.error.get_or_insert(error);
             // The counter may have wrapped.
             self.pulses.step = match self.pulses.step {
@@ -103,10 +99,10 @@ impl PulseCounter {
     }
 
     /// A reading that cannot be true changes nothing.
-    fn count(&mut self, value: u64) -> Result<(), PulseCountError> {
+    fn count(&mut self, value: u64, elapsed: Duration) -> Result<(), PulseCountError> {
         let pulses = self.since_last(in_range(value)?);
         // Twice the applied rate leaves room for the time a read itself takes.
-        let possible = (self.since.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
+        let possible = (elapsed.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
         let possible = possible.saturating_add(2);
         let may_have_wrapped = possible >= PULSE_COUNT_MODULUS;
         let possible = if may_have_wrapped { u64::MAX } else { possible };
@@ -116,7 +112,6 @@ impl PulseCounter {
         }
         self.pulses.least += pulses;
         self.last = Some(value);
-        let elapsed = mem::take(&mut self.since);
         if may_have_wrapped {
             return Err(PulseCountError::AmbiguousGap { elapsed });
         }
@@ -657,7 +652,6 @@ mod tests {
             let mut audit = PulseAudit::begin(rate(200.0), quiet(0, &[0, 0]));
             assert_eq!(audit.sample(200, SECOND), Ok(200));
             assert!(audit.sample(wrong, SECOND).is_err());
-            // Two seconds after the last true reading.
             assert!(!contradict(&mut audit, (600, [600, 600]), SECOND));
             assert!(contradict(&mut audit, (600, [600, 599]), SECOND));
             assert!(contradict(&mut audit, (600, [599, 599]), SECOND));
