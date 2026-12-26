@@ -7,8 +7,7 @@ use rustix::io::Errno;
 
 use super::*;
 use crate::{
-    KeptReason, NameState, PublishStep, Removal, SegmentFile, check_output, probe::check_with,
-    segment::PublishError,
+    Durability, KeptReason, NameState, PublishStep, Removal, check_output, probe::check_with,
 };
 
 fn no_space() -> io::Error {
@@ -17,19 +16,24 @@ fn no_space() -> io::Error {
 
 /// Checks what a failed or successful publication says against the disk, and
 /// adds the files it accounts for.
-fn check_publication(
-    result: &Result<PathBuf, PublishError>,
-    stem: &str,
-    run: &Path,
-    accounted: &mut BTreeSet<String>,
-) {
+fn check_publication(result: &Stored, stem: &str, run: &Path, accounted: &mut BTreeSet<String>) {
     let (published, incomplete) = (format!("{stem}.h5"), format!("{stem}.incomplete.h5"));
     match result {
-        Ok(path) => {
+        Err(error) => {
+            let retained = error.retained.iter();
+            accounted.extend(retained.map(|path| {
+                assert!(error.to_string().contains(path.to_str().unwrap()));
+                path.file_name().unwrap().to_str().unwrap().to_owned()
+            }));
+        }
+        Ok(Ok(path)) => {
             accounted.insert(path.file_name().unwrap().to_str().unwrap().to_owned());
         }
-        Err(error) => {
-            for (name, state) in [(published, error.published), (incomplete, error.incomplete)] {
+        Ok(Err(error)) => {
+            for (name, state) in [
+                (published, error.state.final_name),
+                (incomplete, error.state.temporary_name),
+            ] {
                 let expected = if run.join(&name).exists() {
                     accounted.insert(name);
                     NameState::ThisFile
@@ -38,7 +42,7 @@ fn check_publication(
                 };
                 assert_eq!(state, expected, "{error}");
             }
-            let data = error.data.as_ref().unwrap();
+            let data = data(error);
             assert!(
                 error
                     .to_string()
@@ -143,13 +147,6 @@ fn stop_publication(scene: &Scene, stop: Step, error: fn() -> io::Error) -> Publ
     segment(scene, &gate).publish().unwrap_err()
 }
 
-fn segment(scene: &Scene, gate: &Gate) -> SegmentFile {
-    let mut run = RunDirectory::create_with(&scene.recordings(), start(), gate).unwrap();
-    let segment = run.reserve("s").unwrap().create().unwrap();
-    segment.file().write_all(FINISHED).unwrap();
-    segment
-}
-
 /// The system reports lost writes once, so a second attempt would succeed.
 #[test]
 fn a_recording_that_failed_to_sync_is_never_published() {
@@ -166,6 +163,8 @@ fn a_recording_that_failed_to_sync_is_never_published() {
     });
     let error = segment(&scene, &gate).publish().unwrap_err();
     assert_eq!(error.step, PublishStep::SyncFile);
+    assert_eq!(error.state.durability, Durability::Damaged);
+    assert!(error.to_string().contains("Parts of it may be missing"));
     let error = error.into_unpublished().unwrap().publish().unwrap_err();
     assert_eq!(error.step, PublishStep::SyncFile);
     let error = error
@@ -182,7 +181,7 @@ fn a_recording_that_was_not_linked_can_be_marked_and_stored() {
     let scene = Scene::new();
     let error = stop_publication(&scene, Step::Link, no_space);
     let incomplete = scene.run().join("s.incomplete.h5");
-    assert_eq!(error.data.as_deref(), Some(&*incomplete));
+    assert_eq!(data(&error), incomplete);
     let segment = error.into_unpublished().unwrap();
     segment.file().write_all(b", failed").unwrap();
     assert_eq!(segment.keep_incomplete().unwrap(), incomplete);

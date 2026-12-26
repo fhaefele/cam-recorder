@@ -211,14 +211,16 @@ fn create_private(directory: &Directory) -> Result<Directory, NotCreated> {
 
 /// Publishes a small file and removes it. Returns the results of both.
 fn publish(private: &Arc<Directory>) -> (io::Result<()>, io::Result<()>) {
-    let mut staged = match Staged::create(private, TEMPORARY_NAME.to_owned()) {
-        Ok(staged) => staged,
-        Err(error) => return (Err(error), Ok(())),
+    let created = Staged::create(private, TEMPORARY_NAME.to_owned(), FINAL_NAME.to_owned());
+    let (published, leftover) = match created {
+        Ok(mut staged) => {
+            let published = staged
+                .write(CONTENT)
+                .and_then(|()| staged.publish().map_err(|(_, error)| error));
+            (published, staged.discard().pop())
+        }
+        Err(NotCreated { source, leftover }) => (Err(source), leftover),
     };
-    let published = staged
-        .write(CONTENT)
-        .and_then(|()| staged.publish(FINAL_NAME).map_err(|(_, error)| error));
-    let final_name = staged.remove(FINAL_NAME);
-    let temporary_name = staged.remove(TEMPORARY_NAME);
-    (published, final_name.and(temporary_name))
+    let emptied = leftover.map_or(Ok(()), |leftover| Err(leftover.source));
+    (published, emptied)
 }

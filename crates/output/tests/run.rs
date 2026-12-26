@@ -10,7 +10,8 @@ use std::{
 };
 
 use cam_recorder_output::{
-    KeptReason, NameState, PublishStep, Removal, ReserveError, RunDirectory, SegmentFile,
+    DataLocation, KeptReason, NameState, PublishError, PublishStep, Removal, ReserveError,
+    RunDirectory, SegmentFile,
 };
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -39,6 +40,14 @@ fn write_segment(run: &mut RunDirectory, stem: &str, content: &[u8]) -> SegmentF
     let segment = run.reserve(stem).unwrap().create().unwrap();
     segment.file().write_all(content).unwrap();
     segment
+}
+
+/// The path that the error gives for the data.
+fn data(error: &PublishError) -> &Path {
+    match &error.state.data {
+        DataLocation::At(path) => path,
+        _ => panic!("no path to the data: {error}"),
+    }
 }
 
 /// The name that a segment called `stem` gets.
@@ -169,11 +178,11 @@ fn a_target_that_appears_while_writing_is_never_replaced() {
     let error = segment.publish().unwrap_err();
     assert_eq!(error.step, PublishStep::Link);
     assert_eq!(
-        (error.published, error.incomplete),
+        (error.state.final_name, error.state.temporary_name),
         (NameState::OtherFile, NameState::ThisFile)
     );
     assert_eq!(fs::read(run.path().join("s.h5")).unwrap(), b"foreign");
-    assert_eq!(fs::read(error.data.unwrap()).unwrap(), b"recording");
+    assert_eq!(fs::read(data(&error)).unwrap(), b"recording");
 }
 
 #[test]
@@ -185,29 +194,29 @@ fn a_replaced_or_linked_temporary_file_is_not_published() {
     fs::rename(segment.incomplete_path(), path.join("aside")).unwrap();
     fs::write(segment.incomplete_path(), "foreign").unwrap();
     let error = segment.publish().unwrap_err();
-    assert_eq!(error.step, PublishStep::Check);
+    assert_eq!(error.step, PublishStep::CheckTemporaryName);
     assert_eq!(
-        (error.published, error.incomplete),
+        (error.state.final_name, error.state.temporary_name),
         (NameState::Missing, NameState::OtherFile)
     );
-    assert_eq!(error.data, Some(path.join("aside")));
+    assert_eq!(data(&error), path.join("aside"));
     let foreign = path.join("moved.incomplete.h5");
     assert_eq!(fs::read(foreign).unwrap(), b"foreign");
 
     let segment = write_segment(&mut run, "linked", b"recording");
     fs::hard_link(segment.incomplete_path(), path.join("second")).unwrap();
     let error = segment.publish().unwrap_err();
-    assert_eq!(error.step, PublishStep::Check);
-    assert_eq!(error.incomplete, NameState::ThisFile);
+    assert_eq!(error.step, PublishStep::CheckTemporaryName);
+    assert_eq!(error.state.temporary_name, NameState::ThisFile);
 
     let segment = write_segment(&mut run, "deleted", b"recording");
     fs::remove_file(segment.incomplete_path()).unwrap();
     let error = segment.publish().unwrap_err();
     assert_eq!(
-        (error.published, error.incomplete),
+        (error.state.final_name, error.state.temporary_name),
         (NameState::Missing, NameState::Missing)
     );
-    assert_eq!(error.data, None);
+    assert_eq!(error.state.data, DataLocation::Lost);
     let mut content = Vec::new();
     let segment = error.into_unpublished().unwrap();
     File::open(segment.library_path())

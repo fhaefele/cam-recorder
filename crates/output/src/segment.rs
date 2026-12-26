@@ -13,8 +13,9 @@ use std::{
 use cam_recorder_config::FilenameTemplate;
 
 use crate::{
-    directory::{self, Directory, NameState},
+    directory::{self, Directory, NotCreated},
     staged::{PublishStep, Staged},
+    state::{DataLocation, FileState, Published},
 };
 
 const MAX_SUFFIX: u32 = 999;
@@ -152,25 +153,30 @@ impl SegmentReservation {
         self.directory.path().join(&self.names.incomplete)
     }
 
-    /// Creates the empty file under its temporary name.
+    /// Creates the empty file under its temporary name and syncs the directory,
+    /// so that the name survives a power failure.
     ///
     /// Fails without changing anything if a file appeared under one of the
     /// names since they were reserved.
     pub fn create(self) -> Result<SegmentFile, CreateError> {
-        let created = match self.directory.is_taken(&self.names.published) {
-            Ok(false) => Staged::create(&self.directory, self.names.incomplete.clone()),
-            Ok(true) => Err(io::ErrorKind::AlreadyExists.into()),
-            Err(error) => Err(error),
+        let Names {
+            published,
+            incomplete,
+        } = &self.names;
+        let created = match self.directory.is_taken(published) {
+            Ok(false) => Staged::create(&self.directory, incomplete.clone(), published.clone()),
+            Ok(true) => Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),
+            Err(error) => Err(error.into()),
         };
         match created {
             Ok(staged) => Ok(SegmentFile {
                 library_path: directory::handle_path(staged.file()),
                 staged,
-                name: self.names.published,
             }),
-            Err(source) => Err(CreateError {
+            Err(NotCreated { source, leftover }) => Err(CreateError {
                 path: self.path(),
                 source,
+                retained: leftover.map(|leftover| leftover.path),
             }),
         }
     }
@@ -180,21 +186,27 @@ impl SegmentReservation {
     }
 }
 
-/// The file of an accepted segment could not be created. Nothing was changed.
+/// The file of an accepted segment could not be created.
 #[derive(Debug)]
 pub struct CreateError {
     /// The path that the finished recording would have.
     pub path: PathBuf,
     pub source: io::Error,
+    /// The empty file of the attempt, if it could not be removed again.
+    pub retained: Option<PathBuf>,
 }
 
 impl fmt::Display for CreateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let path = self.path.display();
         if self.source.kind() == io::ErrorKind::AlreadyExists {
-            write!(f, "recording artifact already exists for {path}")
+            write!(f, "recording artifact already exists for {path}")?;
         } else {
-            write!(f, "cannot create the recording {path}: {}", self.source)
+            write!(f, "cannot create the recording {path}: {}", self.source)?;
+        }
+        match &self.retained {
+            Some(retained) => write!(f, ". The empty file {} remains", retained.display()),
+            None => Ok(()),
         }
     }
 }
@@ -206,22 +218,18 @@ impl Error for CreateError {}
 /// Dropping it closes the file and leaves it under its temporary name.
 pub struct SegmentFile {
     staged: Staged,
-    name: String,
     library_path: PathBuf,
 }
 
 impl SegmentFile {
     /// The path of the finished recording, which also identifies the segment.
     pub fn path(&self) -> PathBuf {
-        self.staged.directory().path().join(&self.name)
+        self.staged.final_path()
     }
 
     /// The path of the temporary name, for messages.
     pub fn incomplete_path(&self) -> PathBuf {
-        self.staged
-            .directory()
-            .path()
-            .join(self.staged.temporary_name())
+        self.staged.temporary_path()
     }
 
     pub fn file(&self) -> &File {
@@ -249,35 +257,39 @@ impl SegmentFile {
     /// name is taken, and loses its temporary name. The directory is synced
     /// after both changes. This can take seconds for a large recording.
     ///
-    /// The returned path differs from [`path`](Self::path) if the run directory
-    /// was moved.
+    /// The temporary name stays if the final one does not lead to the file any
+    /// more, and success means that it still did at the end. The returned path
+    /// differs from [`path`](Self::path) if the run directory was moved.
     pub fn publish(mut self) -> Result<PathBuf, PublishError> {
-        let result = self.staged.publish(&self.name);
+        let result = self.staged.publish();
         self.finish(result)
     }
 
     /// Stores a recording that stays unfinished under its temporary name and
     /// returns where it is.
+    ///
+    /// The data is synced even if this fails because of the name.
     pub fn keep_incomplete(mut self) -> Result<PathBuf, PublishError> {
-        let result = self.staged.keep();
+        let result = self.staged.store();
         self.finish(result)
     }
 
     fn finish(self, result: Result<(), (PublishStep, io::Error)>) -> Result<PathBuf, PublishError> {
-        match result {
-            Ok(()) => Ok(self
-                .staged
-                .location(&self.name)
-                .unwrap_or_else(|| self.path())),
-            Err((step, source)) => Err(PublishError {
-                step,
-                source,
-                published: self.staged.state_of(&self.name),
-                incomplete: self.staged.state_of(self.staged.temporary_name()),
-                data: self.staged.location(&self.name),
-                segment: Box::new(self),
-            }),
-        }
+        let state = self.staged.state();
+        let (step, source) = match (result, &state.data) {
+            (Ok(()), DataLocation::At(path)) => return Ok(path.clone()),
+            (Ok(()), DataLocation::Unknown | DataLocation::Lost) => (
+                PublishStep::Locate,
+                io::Error::other("no path leads to it any more"),
+            ),
+            (Err(failure), _) => failure,
+        };
+        Err(PublishError {
+            step,
+            source,
+            state,
+            segment: Box::new(self),
+        })
     }
 }
 
@@ -289,70 +301,83 @@ impl fmt::Debug for SegmentFile {
     }
 }
 
-/// A recording whose publication or storage failed, and what its names lead to
-/// after the failure.
+/// A recording that could not be published or stored, or not completely.
 #[derive(Debug)]
 pub struct PublishError {
+    /// The step that failed.
     pub step: PublishStep,
     pub source: io::Error,
-    /// The final name. If it leads to [`NameState::ThisFile`], the recording is
-    /// complete and must not be changed any more, although a later step failed.
-    pub published: NameState,
-    /// The temporary name.
-    pub incomplete: NameState,
-    /// A path that leads to the data. `None` if no known name does, so that the
-    /// data is lost once the file is closed.
-    ///
-    /// After a failure to sync the file, parts of it may be missing after a
-    /// power failure.
-    pub data: Option<PathBuf>,
+    /// What is true of the file after the failure.
+    pub state: FileState,
     segment: Box<SegmentFile>,
 }
 
 impl PublishError {
     /// Gives back the open file, for example to mark the recording as failed.
-    /// `None` if the final name leads to it or might do so.
+    /// `None` if the recording was published or may have been.
+    ///
+    /// Call [`keep_incomplete`](SegmentFile::keep_incomplete) after writing to
+    /// it, because the changes are not synced otherwise.
     pub fn into_unpublished(self) -> Option<SegmentFile> {
-        match self.published {
-            NameState::Missing | NameState::OtherFile => Some(*self.segment),
-            NameState::ThisFile | NameState::Unknown => None,
+        match self.state.published {
+            Published::No => Some(*self.segment),
+            Published::Unclear | Published::Yes => None,
         }
     }
 }
 
 impl fmt::Display for PublishError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { step, source, .. } = self;
-        let published = self.segment.path();
-        let (published, incomplete) = (published.display(), self.segment.incomplete_path());
-        let incomplete = incomplete.display();
-        if self.published == NameState::ThisFile {
-            write!(f, "recording published to {published}, but ")?;
-            return match step {
-                PublishStep::RemoveTemporaryName => {
-                    write!(f, "could not remove incomplete link {incomplete}: {source}")
+        let Self {
+            step,
+            source,
+            state,
+            segment,
+        } = self;
+        let (path, incomplete_path) = (segment.path(), segment.incomplete_path());
+        let (published, incomplete) = (path.display(), incomplete_path.display());
+        match state.published {
+            Published::Yes => {
+                write!(f, "recording published to {published}, but ")?;
+                match step {
+                    PublishStep::SyncFinalName => {
+                        write!(f, "this name may not survive a power failure: {source}")
+                    }
+                    PublishStep::RemoveTemporaryName => {
+                        write!(f, "could not remove incomplete link {incomplete}: {source}")
+                    }
+                    PublishStep::SyncRemoval => write!(
+                        f,
+                        "incomplete link {incomplete} may return after a power failure: {source}"
+                    ),
+                    _ => source.fmt(f),
+                }?;
+                if state.data == DataLocation::At(path) {
+                    return state.durability.fmt(f);
                 }
-                PublishStep::SyncRemoval => write!(
-                    f,
-                    "incomplete link {incomplete} may return after a power failure: {source}"
-                ),
-                _ => write!(f, "it may be lost in a power failure: {source}"),
-            };
-        }
-        match step {
-            PublishStep::Check => write!(
-                f,
-                "recording artifact replaced or linked: {incomplete}: {source}"
-            )?,
-            PublishStep::Link if source.kind() == io::ErrorKind::AlreadyExists => {
-                write!(f, "recording artifact already exists for {published}")?;
             }
-            _ => write!(f, "cannot store the recording {published}: {source}")?,
+            Published::Unclear => write!(
+                f,
+                "it is not known whether the recording was published to {published}: {source}"
+            )?,
+            Published::No => match step {
+                PublishStep::CheckTemporaryName => write!(
+                    f,
+                    "recording artifact replaced or linked: {incomplete}: {source}"
+                )?,
+                PublishStep::Link if source.kind() == io::ErrorKind::AlreadyExists => {
+                    write!(f, "recording artifact already exists for {published}")?;
+                }
+                PublishStep::Locate => {
+                    write!(
+                        f,
+                        "unfinished recording {incomplete} was stored, but {source}"
+                    )?;
+                }
+                _ => write!(f, "cannot store the recording {published}: {source}")?,
+            },
         }
-        match &self.data {
-            Some(path) => write!(f, ". Its data is in {}", path.display()),
-            None => f.write_str(". No file name leads to its data any more"),
-        }
+        state.fmt(f)
     }
 }
 

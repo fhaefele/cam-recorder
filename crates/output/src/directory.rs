@@ -49,7 +49,8 @@ pub(crate) struct Leftover {
     pub source: io::Error,
 }
 
-/// A directory that could not be created and what remains of the attempt.
+/// A file or directory that could not be created and what remains of the
+/// attempt.
 #[derive(Debug)]
 pub(crate) struct NotCreated {
     pub source: io::Error,
@@ -245,12 +246,33 @@ impl Directory {
         Ok(fs::unlinkat(&self.handle, name, AtFlags::REMOVEDIR)?)
     }
 
-    /// Creates the file `name`, which must not exist, not even as a link.
-    pub fn create_file(&self, name: &str, access: OFlags) -> io::Result<File> {
+    /// Creates the file `name`, which must not exist, not even as a link, and
+    /// makes its name survive a power failure.
+    pub fn create_file(&self, name: &str, access: OFlags) -> Result<File, NotCreated> {
         self.pass(Step::CreateFile, OsStr::new(name))?;
         let flags = access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let file = retry_on_intr(|| fs::openat(&self.handle, name, flags, FILE_MODE))?;
-        Ok(file.into())
+        let file = retry_on_intr(|| fs::openat(&self.handle, name, flags, FILE_MODE))
+            .map_err(io::Error::from)?
+            .into();
+        match self.sync() {
+            Ok(()) => Ok(file),
+            Err(source) => Err(NotCreated {
+                source,
+                leftover: self.discard_file(name, &file),
+            }),
+        }
+    }
+
+    /// Opens `file` once more, by its name `name` in here.
+    pub fn reopen_file(&self, name: &str, file: &File) -> io::Result<File> {
+        // Something else can have the name by now, and opening a pipe waits.
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let opened = open_at(&self.handle, OsStr::new(name), flags)?;
+        if identity(&opened)? == identity(file)? {
+            Ok(opened.into())
+        } else {
+            Err(replaced(name))
+        }
     }
 
     /// Writes to a file that this process created in here.
@@ -306,14 +328,50 @@ impl Directory {
     /// Removes `name` if it still leads to `file`. Succeeds also if the name is
     /// gone.
     pub fn remove_file(&self, name: &str, file: &File) -> io::Result<()> {
-        match self.lookup(OsStr::new(name))? {
+        self.remove_checked(name, |found| Ok(Identity::from(found) == identity(file)?))
+    }
+
+    /// Like [`remove_file`](Self::remove_file), but only while the name `kept`
+    /// leads to the file as well.
+    pub fn remove_second_name(&self, name: &str, kept: &str, file: &File) -> io::Result<()> {
+        self.remove_checked(name, |found| {
+            if self.state_of(kept, file) != NameState::ThisFile {
+                return Err(replaced(kept));
+            }
+            Ok(Identity::from(found) == identity(file)?)
+        })
+    }
+
+    fn remove_checked(
+        &self,
+        name: &str,
+        is_expected: impl FnOnce(Stat) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        if self.stat(OsStr::new(name))?.is_none() {
+            return Ok(());
+        }
+        self.pass(Step::RemoveFile, OsStr::new(name))?;
+        // The check comes last, because nothing protects the name after it.
+        match self.stat(OsStr::new(name))? {
             None => Ok(()),
-            Some(found) if found == identity(file)? => {
-                self.pass(Step::RemoveFile, OsStr::new(name))?;
+            Some(found) if is_expected(found)? => {
                 Ok(fs::unlinkat(&self.handle, name, AtFlags::empty())?)
             }
             Some(_) => Err(replaced(name)),
         }
+    }
+
+    /// Removes a file of a failed attempt. Returns it if it may still be there.
+    pub fn discard_file(&self, name: &str, file: &File) -> Option<Leftover> {
+        let source = self.remove_file(name, file).err()?;
+        matches!(
+            self.state_of(name, file),
+            NameState::ThisFile | NameState::Unknown
+        )
+        .then(|| Leftover {
+            path: self.current_path().join(name),
+            source,
+        })
     }
 
     /// Whether the name is taken, also by a link that leads nowhere.
@@ -331,8 +389,12 @@ impl Directory {
     }
 
     fn lookup(&self, name: &OsStr) -> io::Result<Option<Identity>> {
+        Ok(self.stat(name)?.map(Identity::from))
+    }
+
+    fn stat(&self, name: &OsStr) -> io::Result<Option<Stat>> {
         match fs::statat(&self.handle, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => Ok(Some(stat.into())),
+            Ok(stat) => Ok(Some(stat)),
             Err(Errno::NOENT) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -360,9 +422,15 @@ impl Directory {
         location(&self.handle)
     }
 
+    /// Where the directory is now or, if the system does not know, where it
+    /// was opened.
+    pub fn current_path(&self) -> PathBuf {
+        self.location().unwrap_or_else(|| self.path.clone())
+    }
+
     fn is_deleted(&self) -> bool {
         fs::readlink(handle_path(&self.handle), Vec::new())
-            .is_ok_and(|path| path.to_bytes().ends_with(b" (deleted)"))
+            .is_ok_and(|path| path.to_bytes().ends_with(DELETED))
     }
 }
 
@@ -381,13 +449,23 @@ pub(crate) fn handle_path(handle: &File) -> PathBuf {
     format!("/proc/self/fd/{}", handle.as_raw_fd()).into()
 }
 
-/// The path of an open file or directory now. `None` if it has no name any more
-/// or the path cannot be reached.
+/// What the system appends to the path of an open file after the name that it
+/// was opened by is gone.
+const DELETED: &[u8] = b" (deleted)";
+
+/// The path of an open file or directory now. `None` if the system knows none,
+/// which does not mean that it has no name.
+///
+/// A path through a directory that this process may no longer enter counts,
+/// because the system follows every move of an open file.
 pub(crate) fn location(handle: &File) -> Option<PathBuf> {
-    let path: CString = fs::readlink(handle_path(handle), Vec::new()).ok()?;
-    let path = PathBuf::from(OsStr::from_bytes(path.as_bytes()));
-    let found = fs::lstat(&path).ok()?;
-    (Identity::from(found) == identity(handle).ok()?).then_some(path)
+    let text: CString = fs::readlink(handle_path(handle), Vec::new()).ok()?;
+    let path = PathBuf::from(OsStr::from_bytes(text.as_bytes()));
+    let leads_here = match fs::lstat(&path) {
+        Ok(found) => Identity::from(found) == identity(handle).ok()?,
+        Err(error) => error == Errno::ACCESS && !text.as_bytes().ends_with(DELETED),
+    };
+    leads_here.then_some(path)
 }
 
 /// How many names the file has.

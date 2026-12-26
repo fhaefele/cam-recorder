@@ -17,7 +17,9 @@ use rustix::fs::OFlags;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    directory::{self, DIRECTORY_MODE, Directory, Gate, NameState, NotCreated, open_gate},
+    directory::{
+        self, DIRECTORY_MODE, Directory, Gate, Leftover, NameState, NotCreated, open_gate,
+    },
     probe::{OutputError, probe},
     segment::{ReserveError, SegmentNames, SegmentReservation},
     staged::Staged,
@@ -131,25 +133,22 @@ impl RunDirectory {
 
     /// Creates the empty `runtime.jsonl` and opens it for appending.
     pub fn create_log(&mut self) -> Result<File, RunFileError> {
-        let fail = |source, retained| RunFileError {
+        let fail = |source, leftover: Option<Leftover>| RunFileError {
             path: self.directory.path().join(LOG_NAME),
             source,
-            retained,
+            retained: leftover.into_iter().map(|leftover| leftover.path).collect(),
         };
         // Reading is only needed to compare the content before removal.
         let file = self
             .directory
             .create_file(LOG_NAME, OFlags::RDWR | OFlags::APPEND)
-            .map_err(|source| fail(source, Vec::new()))?;
-        match self.directory.sync().and_then(|()| file.try_clone()) {
+            .map_err(|NotCreated { source, leftover }| fail(source, leftover))?;
+        match file.try_clone() {
             Ok(log) => {
                 self.log = Some(file);
                 Ok(log)
             }
-            Err(source) => {
-                let retained = remove_names(&self.directory, &file, &[LOG_NAME]);
-                Err(fail(source, retained))
-            }
+            Err(source) => Err(fail(source, self.directory.discard_file(LOG_NAME, &file))),
         }
     }
 
@@ -165,14 +164,17 @@ impl RunDirectory {
         effective_toml: &str,
     ) -> Result<SavedSettings, RunFileError> {
         if revision == 0 {
-            let file = self.save(SETTINGS_NAME, effective_toml)?;
-            self.settings = Some(OwnFile {
+            let staged = self.save(SETTINGS_NAME, effective_toml)?;
+            // A handle that was opened by the temporary name would keep that
+            // name alive on a network file system. Without a handle the
+            // settings count as a foreign file, which keeps the directory.
+            self.settings = staged.reopen().ok().map(|file| OwnFile {
                 file,
                 sha256: Some(Sha256::digest(effective_toml).into()),
             });
             return Ok(SavedSettings {
                 revision,
-                path: self.directory.path().join(SETTINGS_NAME),
+                path: self.directory.current_path().join(SETTINGS_NAME),
             });
         }
         let last = revision.saturating_add(MAX_REVISION_ATTEMPTS - 1);
@@ -182,7 +184,7 @@ impl RunDirectory {
                 Ok(_) => {
                     return Ok(SavedSettings {
                         revision,
-                        path: self.directory.path().join(name),
+                        path: self.directory.current_path().join(name),
                     });
                 }
                 Err(error)
@@ -198,7 +200,7 @@ impl RunDirectory {
         })
     }
 
-    fn save(&self, name: &str, content: &str) -> Result<File, RunFileError> {
+    fn save(&self, name: &str, content: &str) -> Result<Staged, RunFileError> {
         let fail = |source, retained| RunFileError {
             path: self.directory.path().join(name),
             source,
@@ -210,18 +212,16 @@ impl RunDirectory {
             Err(source) => return Err(fail(source, Vec::new())),
         }
         let temporary_name = format!("{name}.incomplete");
-        let mut staged = Staged::create(&self.directory, temporary_name.clone())
-            .map_err(|source| fail(source, Vec::new()))?;
+        let paths = |left: Vec<Leftover>| left.into_iter().map(|leftover| leftover.path).collect();
+        let mut staged = Staged::create(&self.directory, temporary_name, name.to_owned()).map_err(
+            |NotCreated { source, leftover }| fail(source, paths(Vec::from_iter(leftover))),
+        )?;
         let result = staged
             .write(content.as_bytes())
-            .and_then(|()| staged.publish(name).map_err(|(_, error)| error));
+            .and_then(|()| staged.publish().map_err(|(_, error)| error));
         match result {
-            Ok(()) => Ok(staged.into_file()),
-            Err(source) => {
-                let names = [name, &temporary_name];
-                let retained = remove_names(&self.directory, staged.file(), &names);
-                Err(fail(source, retained))
-            }
+            Ok(()) => Ok(staged),
+            Err(source) => Err(fail(source, paths(staged.discard()))),
         }
     }
 
@@ -318,18 +318,6 @@ fn run_name(start: UtcTime) -> String {
 
 fn revision_name(revision: u32) -> String {
     format!("effective-session-{revision:04}.toml")
-}
-
-/// Removes the names that lead to `file` and returns the paths that remain.
-fn remove_names(directory: &Directory, file: &File, names: &[&str]) -> Vec<PathBuf> {
-    names
-        .iter()
-        .filter(|name| {
-            directory.remove_file(name, file).is_err()
-                && directory.state_of(name, file) != NameState::OtherFile
-        })
-        .map(|name| directory.path().join(name))
-        .collect()
 }
 
 fn check_unused(

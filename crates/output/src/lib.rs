@@ -52,6 +52,7 @@ mod probe;
 mod run;
 mod segment;
 mod staged;
+mod state;
 
 #[cfg(test)]
 mod tests;
@@ -63,3 +64,4 @@ pub use run::{
 };
 pub use segment::{CreateError, PublishError, ReserveError, SegmentFile, SegmentReservation};
 pub use staged::PublishStep;
+pub use state::{DataLocation, Durability, FileState, Published};

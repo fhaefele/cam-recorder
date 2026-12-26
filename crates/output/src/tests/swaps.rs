@@ -101,7 +101,7 @@ fn a_name_that_appears_in_the_last_moment_is_kept() {
             let failed = [
                 session.log.unwrap().is_err(),
                 session.settings[0].is_err(),
-                !matches!(session.finished, Some(Ok(_))),
+                !matches!(session.finished, Some(Ok(Ok(_)))),
             ];
             assert_eq!(failed.iter().filter(|failed| **failed).count(), 1, "{name}");
         }
