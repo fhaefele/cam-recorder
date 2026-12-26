@@ -493,6 +493,8 @@ fn a_session_that_never_opened_a_camera_is_only_complete_without_a_failure() {
         report.warnings(),
         ["The session ended before it used the settings in effective-session.toml"]
     );
+    run.events.last_mut().unwrap()["outstanding_segments"] = json!(1);
+    assert_eq!(run.report().outcome(), Outcome::Explained);
 }
 
 #[test]
@@ -549,10 +551,13 @@ fn a_fault_that_only_a_summary_tells_of_makes_recordings_doubtful() {
     let facts = json!({"kind": "acquisition-error", "reason": "synthetic",
         "error_type": "timeout"});
     let episode = json!({"fault": facts, "episode_attempts": 1, "elapsed_ns": 5,
-        "message": "synthetic", "reason": "synthetic"});
+        "message": "synthetic", "reason": "synthetic", "pre_trigger_frames": 2,
+        "outstanding_segments": 0, "trigger_gate_open": true, "trigger_eligible": true});
     for (event, summary) in [
         ("recovery-started", json!({"fault": facts})),
         ("recovery-retry", episode.clone()),
+        ("recovery-complete", episode.clone()),
+        ("recovery-cancelled", episode.clone()),
         ("recovery-failed", episode),
     ] {
         let mut run = Run::start();
@@ -567,6 +572,10 @@ fn a_fault_that_only_a_summary_tells_of_makes_recordings_doubtful() {
         let mut run = Run::start();
         run.record("one", End::Valid);
         run.event("integrity-fault", facts.clone());
+        if event != "recovery-started" {
+            // The cameras can run again by then.
+            run.recover();
+        }
         run.event(event, summary);
         run.stop();
         let report = run.report();
@@ -577,6 +586,29 @@ fn a_fault_that_only_a_summary_tells_of_makes_recordings_doubtful() {
     assert_eq!(states(&report), [("one", Doubtful)]);
     let shown = report.incidents().iter().next().unwrap();
     assert_eq!(shown.kind.as_deref(), Some("acquisition-error"));
+
+    // The line of its own is about another acquisition.
+    let mut run = Run::start();
+    run.event("integrity-fault", facts.clone());
+    run.recover();
+    run.record("one", End::Valid);
+    run.stop_acquisition()["integrity_faults"] = json!([facts]);
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+}
+
+#[test]
+fn a_new_start_names_what_went_wrong_when_the_cameras_stopped() {
+    let mut run = Run::start();
+    let facts = json!({"acknowledgement_output": "unknown", "frame_triggers_stopped": false,
+        "outstanding_segments": 1});
+    run.event("recovery-acquisition-stopped", facts);
+    run.stop();
+    let report = run.report();
+    assert_eq!(
+        report.incidents().iter().next().unwrap().description,
+        "the acknowledgement output is unknown, the Frame Triggers did not stop for certain"
+    );
 }
 
 /// The frame numbers in the file continue, so the file itself looks valid.
