@@ -83,7 +83,7 @@ fn the_installer_prints_its_version() {
 #[test]
 fn installing_is_refused_with_a_way_out() {
     for arguments in [
-        &["install", "release.tar.gz", "--replace-python"][..],
+        &["install", "release.tar.gz", "--without-camera-program"][..],
         &["status"],
         &[],
     ] {
@@ -116,46 +116,35 @@ mod installed {
     }
 
     #[test]
-    fn an_operator_installs_updates_goes_back_and_removes() {
+    fn an_operator_installs_updates_and_uninstalls() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");
-        let (old, new) = (
-            archive(directory.path(), "a"),
-            archive(directory.path(), "b"),
-        );
-        let install = |archive: &Path| {
-            installer(INSTALLER, &home)
+        let archives = ["a", "b"].map(|commit| archive(directory.path(), commit));
+        let command = home.join(".local/bin/cam-recorder-install");
+        // At first the program from the archive, then the one that it installed.
+        for (program, commit, archive) in [
+            (Path::new(INSTALLER), "a", &archives[0]),
+            (&command, "b", &archives[1]),
+            (&command, "a", &archives[0]),
+        ] {
+            let done = installer(program, &home)
                 .arg("install")
                 .arg(archive)
                 .output()
-                .unwrap()
-        };
-        let commits = |output: &Output| {
-            text(output)
-                .lines()
-                .take(2)
-                .map(|line| line.split('-').nth(2).unwrap_or("none").to_owned())
-                .collect::<Vec<_>>()
-        };
-        let [a, b] = ["a", "b"].map(|commit| commit.repeat(12));
-        let none = "none".to_owned();
-        assert_eq!(commits(&install(&old)), [a.clone(), none]);
-        assert_eq!(commits(&install(&new)), [b.clone(), a.clone()]);
-
-        // From here on with the command that was installed.
-        let command = home.join(".local/bin/cam-recorder-install");
-        let run = |argument: &str| installer(&command, &home).arg(argument).output().unwrap();
-        assert_eq!(commits(&run("rollback")), [a.clone(), b.clone()]);
-        let status = text(&run("status"));
-        assert!(
-            status.contains(&format!("commit {}", "a".repeat(40))),
-            "{status}"
-        );
-        assert!(status.contains("belongs to this installation"), "{status}");
-        assert_eq!(commits(&run("rollback")), [b, a]);
-        text(&run("remove"));
+                .unwrap();
+            assert!(text(&done).contains(&commit.repeat(12)), "{done:?}");
+            let status = installer(&command, &home).arg("status").output().unwrap();
+            let status = text(&status);
+            assert!(status.contains(&commit.repeat(40)), "{status}");
+            assert!(status.contains("belongs to this installation"), "{status}");
+        }
+        let done = installer(&command, &home)
+            .arg("uninstall")
+            .output()
+            .unwrap();
+        assert_eq!(text(&done), "active: none\n");
         assert!(!command.exists());
-        assert!(!home.join(".local/share/cam-recorder").exists());
+        assert!(!home.join(".local/share/cam-recorder-install").exists());
     }
 
     #[test]

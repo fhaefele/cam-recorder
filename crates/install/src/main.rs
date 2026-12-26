@@ -1,4 +1,4 @@
-//! Installs, updates and rolls back the programs of cam-recorder.
+//! Installs and updates the programs of cam-recorder.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::process::ExitCode;
@@ -13,7 +13,7 @@ fn main() -> ExitCode {
     use clap::Parser;
     use std::io::Write;
 
-    /// Install, update and roll back the programs of cam-recorder, on Linux
+    /// Install and update the programs of cam-recorder, on Linux
     ///
     /// On this system only cam-recorder-viewer is available. Replace its file with
     /// the one of the new release.
@@ -44,13 +44,14 @@ mod linux {
     };
 
     use cam_recorder_install::{Change, Error, Installation, Options, Owner, Status, Version};
-    use clap::{Parser, Subcommand, ValueEnum};
+    use clap::{Parser, Subcommand};
 
-    /// Install, update and roll back the programs of cam-recorder
+    /// Install and update the programs of cam-recorder
     ///
-    /// The programs are installed for this user in ~/.local/share/cam-recorder, or
-    /// in XDG_DATA_HOME if that is set, with links in ~/.local/bin. No command
-    /// here opens a camera or changes a recording or a session file.
+    /// The programs are installed for this user in
+    /// ~/.local/share/cam-recorder-install, or in XDG_DATA_HOME if that is set,
+    /// with links in ~/.local/bin. No command here opens a camera or changes a
+    /// recording or a session file.
     #[derive(Parser)]
     #[command(name = "cam-recorder-install", version)]
     struct Program {
@@ -77,56 +78,37 @@ mod linux {
             /// Update although the new version will not be able to use cameras
             #[arg(long, conflicts_with = "camera_program")]
             without_camera_program: bool,
-            /// Use the commands of the Python recorder that uv installed
+            /// Where to create the commands, instead of ~/.local/bin
             ///
-            /// It stays installed. `cam-recorder-install use python` gives its
-            /// commands back.
-            #[arg(long)]
-            replace_python: bool,
+            /// For the first installation. An update keeps the directory.
+            #[arg(long, value_name = "DIRECTORY")]
+            command_directory: Option<PathBuf>,
         },
-        /// Go back to the previous version
-        ///
-        /// A second rollback returns to the version before the first one.
-        Rollback,
-        /// Choose which recorder the commands start, without installing anything
-        Use { recorder: Recorder },
         /// Show and check what is installed
         Status,
-        /// Remove all versions and give the commands of the Python recorder back
+        /// Remove the programs and their commands
         ///
         /// Recordings and session files stay, wherever they are.
-        Remove,
-    }
-
-    #[derive(Clone, Copy, ValueEnum)]
-    enum Recorder {
-        /// The Python recorder whose commands were replaced
-        Python,
-        /// The active version of this installation
-        Native,
+        Uninstall,
     }
 
     pub fn run() -> ExitCode {
+        cam_recorder_install::keep_version_in_use();
         let result = match Program::parse().command {
             Command::Install {
                 release,
                 camera_program,
                 without_camera_program,
-                replace_python,
+                command_directory,
             } => {
                 let options = Options {
                     camera_program,
                     without_camera_program,
-                    replace_python,
+                    commands: command_directory,
                 };
                 change(|installation| installation.install(&release, &options))
             }
-            Command::Rollback => change(Installation::roll_back),
-            Command::Use { recorder } => match recorder {
-                Recorder::Python => change(Installation::use_python),
-                Recorder::Native => change(Installation::use_native),
-            },
-            Command::Remove => change(Installation::remove),
+            Command::Uninstall => change(Installation::uninstall),
             Command::Status => status(),
         };
         let (text, is_good) = result.unwrap_or_else(|error| {
@@ -158,8 +140,7 @@ mod linux {
     fn change(change: impl FnOnce(&Installation) -> Result<Change, Error>) -> Report {
         let installation = Installation::of_this_user()?;
         let change = change(&installation)?;
-        let mut text = version_line("active", change.active.as_deref());
-        text += &version_line("previous", change.previous.as_deref());
+        let mut text = active_line(change.active.as_deref());
         for note in change.notes {
             let _ = writeln!(text, "note: {note}");
         }
@@ -169,17 +150,12 @@ mod linux {
     fn status() -> Report {
         let Status {
             active,
-            previous,
             commands,
             running,
         } = Installation::of_this_user()?.status()?;
         let mut is_good = active.is_some();
-        let mut text = String::new();
-        for (label, version) in [("active", active), ("previous", previous)] {
-            text += &version_line(label, version.as_ref().map(|version| &*version.name));
-            let Some(Version { manifest, .. }) = version else {
-                continue;
-            };
+        let mut text = active_line(active.as_ref().map(|version| &*version.name));
+        if let Some(Version { manifest, .. }) = active {
             let detail = match manifest {
                 Ok(manifest) => {
                     let camera = manifest.camera_program.map_or_else(
@@ -196,8 +172,7 @@ mod linux {
             let _ = writeln!(text, "  {detail}");
         }
         for (path, owner) in commands {
-            // The operator may have chosen the Python recorder.
-            is_good &= matches!(owner, Owner::ThisInstallation | Owner::Python(_));
+            is_good &= owner == Owner::ThisInstallation;
             let _ = writeln!(text, "command: {} belongs to {owner}", path.display());
         }
         for running in running {
@@ -210,7 +185,7 @@ mod linux {
         Ok((text, is_good))
     }
 
-    fn version_line(label: &str, name: Option<&str>) -> String {
-        format!("{label}: {}\n", name.unwrap_or("none"))
+    fn active_line(name: Option<&str>) -> String {
+        format!("active: {}\n", name.unwrap_or("none"))
     }
 }

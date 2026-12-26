@@ -183,10 +183,8 @@ pub fn version_name(manifest: &Manifest, bytes: &[u8]) -> String {
     )
 }
 
-/// Whether a file of this name can belong to a release.
-///
-/// Only such files are ever deleted. No recording, session file or log has a
-/// name like this, because those have extensions.
+/// Whether a file of this name can belong to a release. No recording, session
+/// file or log has a name like this, because those have extensions.
 pub fn is_release_name(name: &str) -> bool {
     let words = |rest: &str| {
         rest.is_empty()
@@ -207,7 +205,7 @@ pub fn is_program(name: &str) -> bool {
     })
 }
 
-fn is_lower_hex(text: &str) -> bool {
+pub(crate) fn is_lower_hex(text: &str) -> bool {
     text.bytes()
         .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }

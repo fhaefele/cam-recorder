@@ -2,7 +2,8 @@
 
 use std::{
     env::consts::{ARCH, OS},
-    io::Read,
+    io::{Read, Write},
+    time::Duration,
 };
 
 use flate2::read::GzDecoder;
@@ -16,12 +17,12 @@ fn assert_refused(scene: &Scene, release: &Path, options: &Options, problem: &st
         .install(release, options)
         .expect_err(problem);
     assert!(error.to_string().contains(problem), "{error}");
-    assert!(!scene.root().join("staging").exists(), "{problem}");
     if scene.root().join("current").exists() {
         scene.assert_runs(OLD);
         assert_eq!(scene.versions().len(), 1, "{problem}");
     } else {
         assert!(!scene.path("bin/cam-recorder").exists());
+        assert!(!scene.root().exists(), "{problem}");
     }
     error
 }
@@ -141,6 +142,42 @@ fn an_archive_cannot_write_outside_or_add_files() {
     assert_refused(&scene, &late, &Options::default(), "does not begin with");
 }
 
+/// The library that reads archives would first fetch the whole name, and that
+/// can need more memory than the computer has.
+#[test]
+fn a_long_name_is_refused_without_reading_it() {
+    let scene = Scene::with_old();
+    let [manifest, ..] = parts(&scene);
+    for kind in [
+        tar::EntryType::GNULongName,
+        tar::EntryType::GNULongLink,
+        tar::EntryType::XHeader,
+        tar::EntryType::XGlobalHeader,
+    ] {
+        let path = scene.path("release.tar.gz");
+        let mut output = GzEncoder::new(fs::File::create(&path).unwrap(), Compression::fast());
+        let header = |name: &str, kind, size| {
+            let mut header = tar::Header::new_gnu();
+            header.set_path(name).unwrap();
+            header.set_entry_type(kind);
+            header.set_size(size);
+            header.set_cksum();
+            header
+        };
+        let first = header("top/manifest.json", FILE, manifest.len() as u64);
+        output.write_all(first.as_bytes()).unwrap();
+        output.write_all(&manifest).unwrap();
+        let rest = manifest.len().next_multiple_of(512) - manifest.len();
+        output.write_all(&vec![0; rest]).unwrap();
+        let long = header("top/long", kind, 3 << 30);
+        output.write_all(long.as_bytes()).unwrap();
+        // The archive ends here, so reading the name would fail differently.
+        output.finish().unwrap();
+        let problem = "not a file of a release";
+        assert_refused(&scene, &path, &Options::default(), problem);
+    }
+}
+
 /// Also finds damage in the manifest, which has no checksum in itself.
 #[test]
 fn a_damaged_or_incomplete_archive_is_refused_at_any_place() {
@@ -233,6 +270,50 @@ fn a_program_that_fails_or_has_another_version_is_refused() {
         write_program(&release.join("cam-recorder"), script);
         write_manifest(&release, NEW, &["cam-recorder", "cam-recorder-viewer"]);
         assert_refused(&scene, &release, &options, problem);
+    }
+}
+
+#[test]
+fn a_warning_does_not_make_a_program_unusable() {
+    let scene = Scene::new();
+    let release = scene.release(NEW);
+    let script = version_script("cam-recorder", NEW);
+    let script = script.replace("\necho", "\necho 'a warning' >&2\necho");
+    write_program(&release.join("cam-recorder"), &script);
+    write_manifest(&release, NEW, &["cam-recorder", "cam-recorder-viewer"]);
+    let options = Options::default();
+    scene.installation().install(&release, &options).unwrap();
+    scene.assert_runs(NEW);
+}
+
+#[test]
+fn a_program_that_does_not_end_is_ended_with_all_that_it_started() {
+    let scene = Scene::with_old();
+    let started = scene.path("started");
+    for end in ["exit", "wait"] {
+        let release = scene.release(NEW);
+        let script = format!(
+            "#!/bin/sh\nsleep 600 &\necho $! >{}\necho 'cam-recorder {NEW}'\n{end}\n",
+            started.display()
+        );
+        write_program(&release.join("cam-recorder"), &script);
+        write_manifest(&release, NEW, &["cam-recorder", "cam-recorder-viewer"]);
+        let options = Options::default();
+        assert_refused(
+            &scene,
+            &release,
+            &options,
+            "did not print its version and end",
+        );
+        let process = fs::read_to_string(&started).unwrap();
+        let running = Path::new("/proc").join(process.trim()).join("exe");
+        for _ in 0..200 {
+            if fs::read_link(&running).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fs::read_link(&running).is_err(), "{end}: it still runs");
     }
 }
 

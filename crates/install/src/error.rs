@@ -1,6 +1,6 @@
 use std::{error, fmt, io, path::PathBuf};
 
-use crate::{Owner, manifest::ManifestError};
+use crate::Owner;
 
 /// Why the installation was not changed as wanted.
 ///
@@ -46,11 +46,14 @@ pub enum Error {
     /// A path of the installation leads to something that no installer creates.
     Unexpected(PathBuf),
     NotInstalled,
-    NoPreviousVersion,
-    NoPythonRecorder,
-    /// The Python recorder is not where it was when its commands were replaced.
-    PythonRecorderGone(PathBuf),
-    /// Programs that are running need the files.
+    /// The commands were created in another directory than the one asked for.
+    OtherCommandDirectory(PathBuf),
+    /// The file with the settings of the installation cannot be used.
+    Settings {
+        path: PathBuf,
+        problem: String,
+    },
+    /// Programs that are running need the files. The processes that are known.
     Running(Vec<u32>),
     NoHome,
     Disk {
@@ -83,13 +86,6 @@ impl Error {
         Self::Incomplete {
             done: done.into(),
             source: Box::new(self),
-        }
-    }
-
-    pub(crate) fn manifest(path: impl Into<PathBuf>, error: &ManifestError) -> Self {
-        Self::Release {
-            path: path.into(),
-            problem: error.to_string(),
         }
     }
 }
@@ -125,17 +121,12 @@ impl fmt::Display for Error {
                  new one. Build it from the source of the release and pass it with \
                  --camera-program, or pass --without-camera-program",
             ),
-            Self::ForeignCommand { path, owner } => {
-                write!(f, "{} belongs to {owner}", path.display())?;
-                match owner {
-                    Owner::Python(_) => f.write_str(
-                        ". Pass --replace-python to use the new commands instead. The Python \
-                         recorder stays installed, and `cam-recorder-install use python` brings \
-                         its commands back",
-                    ),
-                    _ => f.write_str(". Move it away first if you no longer need it"),
-                }
-            }
+            Self::ForeignCommand { path, owner } => write!(
+                f,
+                "{} belongs to {owner}. Choose another directory for the commands with \
+                 --command-directory, or move it away if you no longer need it",
+                path.display()
+            ),
             Self::Damaged { version, problem } => {
                 write!(f, "the installed version {version} is damaged: {problem}")
             }
@@ -145,21 +136,21 @@ impl fmt::Display for Error {
                 path.display()
             ),
             Self::NotInstalled => f.write_str("no version is installed"),
-            Self::NoPreviousVersion => f.write_str("there is no previous version to go back to"),
-            Self::NoPythonRecorder => {
-                f.write_str("the commands of a Python recorder were never replaced here")
-            }
-            Self::PythonRecorderGone(path) => write!(
+            Self::OtherCommandDirectory(directory) => write!(
                 f,
-                "the Python recorder is no longer installed, {} is missing",
-                path.display()
+                "the commands are in {}. Uninstall first to choose another directory",
+                directory.display()
             ),
+            Self::Settings { path, problem } => {
+                write!(f, "{} cannot be used: {problem}", path.display())
+            }
             Self::Running(processes) => {
-                f.write_str("programs of this installation are still running (process")?;
-                for process in processes {
-                    write!(f, " {process}")?;
+                f.write_str("programs of this installation are still running")?;
+                for (index, process) in processes.iter().enumerate() {
+                    let before = if index == 0 { ", process" } else { "" };
+                    write!(f, "{before} {process}")?;
                 }
-                f.write_str("), end them first")
+                f.write_str(". End them first")
             }
             Self::NoHome => f.write_str("HOME does not name the home directory"),
             Self::Disk {

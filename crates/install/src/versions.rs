@@ -1,44 +1,56 @@
-//! The installed versions and the one link that says which of them is active.
+//! The installed versions and the link that says which of them is active.
 //!
 //! ```text
-//! versions/NAME/                 the files of one version, never changed
-//! generations/7/programs      -> ../../versions/NAME
-//! generations/7/previous      -> ../../versions/OTHER
-//! current                     -> generations/7
+//! versions/NAME/        the files of one version, never changed
+//! versions/NAME.new/    a version that is being copied
+//! current            -> versions/NAME
 //! ```
 //!
-//! A change creates the next generation and then replaces `current`, so the
-//! active and the previous version always change together.
+//! The name of a version contains the checksum of its manifest. Only directories
+//! whose name and manifest belong together are deleted, and in there only the
+//! files that the manifest names.
 
 use std::{
-    fs,
+    fs::{self, File, TryLockError},
     io::ErrorKind,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
 use crate::{
     Error,
-    disk::{CopyError, Disk, PREVIOUS, PROGRAMS},
-    manifest::{FileRecord, MANIFEST, Manifest, version_name},
+    disk::{CopyError, Disk},
+    manifest::{FileRecord, MANIFEST, Manifest, is_lower_hex, is_program, version_name},
 };
 
-#[derive(Clone)]
-pub(crate) struct Versions {
+pub(crate) const VERSIONS: &str = "versions";
+const UNFINISHED: &str = ".new";
+
+pub(crate) struct Versions<'a> {
     pub root: PathBuf,
-    pub disk: Disk,
+    pub disk: &'a Disk,
 }
 
-/// What `current` leads to.
+/// What became of a version that nobody needs.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Done,
+    /// With the processes that are known.
+    InUse(Vec<u32>),
+    /// Something in there is not from this installer.
+    Left,
+}
+
+/// A process that runs a program of this installation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Generation {
-    number: u64,
-    pub active: String,
-    pub previous: Option<String>,
+pub struct Running {
+    pub process: u32,
+    pub version: String,
 }
 
-impl Versions {
+impl Versions<'_> {
     pub fn directory(&self) -> PathBuf {
-        self.root.join("versions")
+        self.root.join(VERSIONS)
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -49,63 +61,67 @@ impl Versions {
         self.root.join("current")
     }
 
-    fn generations(&self) -> PathBuf {
-        self.root.join("generations")
+    fn unfinished_link(&self) -> PathBuf {
+        self.root.join("current.new")
     }
 
-    fn generation(&self, number: u64) -> PathBuf {
-        self.generations().join(number.to_string())
+    /// Refuses a directory that was replaced by a link, because then everything
+    /// in there belongs to somebody else.
+    pub fn check_directory(&self) -> Result<(), Error> {
+        let directory = self.directory();
+        match directory.symlink_metadata() {
+            Ok(found) if !found.is_dir() => Err(Error::Unexpected(directory)),
+            _ => Ok(()),
+        }
     }
 
-    /// `None` if nothing is installed.
-    pub fn current(&self) -> Result<Option<Generation>, Error> {
+    /// The name of the active version, or `None` if nothing is installed.
+    pub fn current(&self) -> Result<Option<String>, Error> {
         let link = self.current_link();
-        let Some(target) = read_link(&link)? else {
-            return Ok(None);
+        let target = match fs::read_link(&link) {
+            Ok(target) => target,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                return Err(Error::Unexpected(link));
+            }
+            Err(error) => return Err(Error::disk("read", link, error)),
         };
-        let number = target
-            .strip_prefix("generations")
+        target
+            .strip_prefix(VERSIONS)
             .ok()
-            .and_then(|number| number.to_str()?.parse().ok())
-            .ok_or(Error::Unexpected(link))?;
-        let version = |name: &str| {
-            let link = self.generation(number).join(name);
-            read_link(&link)?
-                .map(|target| {
-                    target
-                        .strip_prefix("../../versions")
-                        .ok()
-                        .and_then(Path::to_str)
-                        .filter(|name| !name.contains('/'))
-                        .map(str::to_owned)
-                        .ok_or(Error::Unexpected(link))
-                })
-                .transpose()
-        };
-        Ok(Some(Generation {
-            number,
-            active: version(PROGRAMS)?.ok_or_else(|| Error::Unexpected(self.generation(number)))?,
-            previous: version(PREVIOUS)?,
-        }))
+            .and_then(Path::to_str)
+            .filter(|name| is_version_name(name, is_count))
+            .map(|name| Some(name.to_owned()))
+            .ok_or(Error::Unexpected(link))
+    }
+
+    /// Creates the directory for the files of a version, with its manifest.
+    pub fn stage(&self, manifest: &Manifest) -> Result<PathBuf, Error> {
+        let bytes = manifest.to_bytes();
+        let name = format!("{}{UNFINISHED}", version_name(manifest, &bytes));
+        self.disk.create_directories(&self.directory())?;
+        let path = self.path(&name);
+        self.disk.create_directory(&path)?;
+        // First, so that an interrupted installation can be told from files of
+        // somebody else.
+        self.disk
+            .write_new(&path.join(MANIFEST), &mut bytes.as_slice(), false)
+            .map_err(|error| match error {
+                CopyError::Disk(error) => error,
+                CopyError::Source(error) => Error::disk("write", &path, error),
+            })?;
+        Ok(path)
     }
 
     /// Puts a complete version in its place and returns its name. An intact one
     /// with the same content is used instead.
-    pub fn add(&self, staged: &Path, manifest: &Manifest) -> Result<String, Error> {
-        let bytes = manifest.to_bytes();
-        let written = self
-            .disk
-            .write_new(&staged.join(MANIFEST), &mut bytes.as_slice(), false);
-        written.map_err(|error| match error {
-            CopyError::Disk(error) => error,
-            CopyError::Source(error) => Error::disk("write", staged, error),
-        })?;
+    pub fn add(&self, staged: &Path) -> Result<String, Error> {
         self.disk.sync_directory(staged)?;
-        self.disk.create_directories(&self.directory())?;
-        let name = version_name(manifest, &bytes);
+        let name = staged.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.strip_suffix(UNFINISHED).unwrap_or(&name);
         // A damaged version may be the active one, so it stays where it is.
         let names = (2..).map(|count| format!("{name}.{count}"));
-        for name in [name.clone()].into_iter().chain(names) {
+        for name in [name.to_owned()].into_iter().chain(names) {
             let path = self.path(&name);
             if path.symlink_metadata().is_err() {
                 self.disk.rename(staged, &path)?;
@@ -120,16 +136,20 @@ impl Versions {
 
     /// Reads the manifest of a version and compares all files with it.
     pub fn verify(&self, name: &str) -> Result<Manifest, Error> {
-        let manifest = self.manifest(name)?;
+        let directory = self.path(name);
+        let manifest = read_manifest(&directory)?;
         let damaged = |problem: String| Error::Damaged {
             version: name.to_owned(),
             problem,
         };
         for (file, record) in &manifest.files {
-            let path = self.path(name).join(file);
-            let is_file = path.symlink_metadata().is_ok_and(|found| found.is_file());
-            if !is_file {
-                return Err(damaged(format!("{file} is missing")));
+            let path = directory.join(file);
+            let mode = match path.symlink_metadata() {
+                Ok(found) if found.is_file() => found.permissions().mode(),
+                _ => return Err(damaged(format!("{file} is missing"))),
+            };
+            if is_program(file) && mode & 0o500 != 0o500 {
+                return Err(damaged(format!("{file} is not executable")));
             }
             let found = FileRecord::of(&path).map_err(|error| Error::disk("read", &path, error))?;
             if found != *record {
@@ -139,77 +159,127 @@ impl Versions {
         Ok(manifest)
     }
 
-    /// Reads the manifest of a version, whose name proves that it is unchanged.
-    pub fn manifest(&self, name: &str) -> Result<Manifest, Error> {
-        read_manifest(&self.path(name), name)
-    }
-
-    /// Lets `current` lead to another pair of versions.
-    pub fn activate(
-        &self,
-        before: Option<&Generation>,
-        active: &str,
-        previous: Option<&str>,
-    ) -> Result<(), Error> {
-        self.disk.create_directories(&self.generations())?;
-        // One that was never activated has a higher number than the current one.
-        let highest = self.numbers()?.into_iter().max();
-        let number = highest.max(before.map(|before| before.number)).unwrap_or(0) + 1;
-        let new = self.generation(number);
-        let version = |name: &str| Path::new("../../versions").join(name);
-        self.disk.create_directory(&new)?;
+    /// Makes a version the active one.
+    pub fn activate(&self, name: &str) -> Result<(), Error> {
+        let target = Path::new(VERSIONS).join(name);
         self.disk
-            .create_link(&version(active), &new.join(PROGRAMS))?;
-        if let Some(previous) = previous {
-            self.disk
-                .create_link(&version(previous), &new.join(PREVIOUS))?;
-        }
-        self.disk.sync_directory(&new)?;
-        self.disk.sync_directory(&self.generations())?;
-        let target = Path::new("generations").join(number.to_string());
-        self.disk.replace_link(&target, &self.current_link())?;
+            .replace_link(&target, &self.current_link(), &self.unfinished_link())?;
         self.disk.sync_directory(&self.root).map_err(|error| {
             error.after(format!(
-                "{active} is active, which may be undone by a power failure"
+                "{name} is active, which may be undone by a power failure"
             ))
         })
     }
 
-    fn numbers(&self) -> Result<Vec<u64>, Error> {
-        let names = names(&self.generations())?;
-        Ok(names.iter().filter_map(|name| name.parse().ok()).collect())
-    }
-
-    /// Removes everything that is neither active nor previous nor used by a
-    /// running program. Returns what could not be removed.
-    ///
-    /// The generation `before` stays, because a program may be starting through
-    /// it right now.
-    pub fn prune(&self, before: Option<&Generation>) -> Result<Vec<PathBuf>, Error> {
+    /// Removes every version that is neither active nor used by a running
+    /// program. Returns what is still there.
+    pub fn prune(&self) -> Result<Vec<(String, Removal)>, Error> {
+        // Otherwise a power failure could bring back a link to a version that
+        // is deleted here.
+        self.disk.sync_directory(&self.root)?;
         let current = self.current()?;
-        let kept: Vec<_> = current.iter().chain(before).collect();
-        let running = self.running()?;
         let mut left = Vec::new();
-        for number in self.numbers()? {
-            if kept.iter().all(|kept| kept.number != number) {
-                left.extend(self.disk.remove_own(&self.generation(number))?);
-            }
-        }
-        for name in names(&self.directory())? {
-            let is_needed = current
-                .iter()
-                .any(|kept| kept.active == name || kept.previous.as_ref() == Some(&name))
-                || running.iter().any(|running| running.version == name);
-            if !is_needed {
-                left.extend(self.disk.remove_own(&self.path(&name))?);
+        for name in self.names()? {
+            if current.as_ref() != Some(&name) {
+                match self.remove(&name)? {
+                    Removal::Done => {}
+                    removal => left.push((name, removal)),
+                }
             }
         }
         Ok(left)
     }
 
-    /// The programs of all versions that are running, without this one.
+    /// Lets no version be active, and removes those that no program uses.
+    pub fn remove_all(&self) -> Result<Vec<(String, Removal)>, Error> {
+        self.disk.remove_file(&self.unfinished_link())?;
+        self.disk.remove_file(&self.current_link())?;
+        // Now no program can be started any more, so whoever is not found by
+        // this does not exist.
+        self.prune()
+    }
+
+    /// The names in the directory that this installer can have given.
+    fn names(&self) -> Result<Vec<String>, Error> {
+        let directory = self.directory();
+        let read = |source| Error::disk("read", &directory, source);
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(read(error)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let name = entry.map_err(read)?.file_name().into_string();
+            let is_own =
+                |name: &String| is_version_name(name, |rest| is_count(rest) || rest == UNFINISHED);
+            names.extend(name.ok().filter(is_own));
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Removes the files of a version and then its directory.
+    fn remove(&self, name: &str) -> Result<Removal, Error> {
+        let directory = self.path(name);
+        if !directory
+            .symlink_metadata()
+            .is_ok_and(|found| found.is_dir())
+        {
+            return Ok(Removal::Left);
+        }
+        let manifest_path = directory.join(MANIFEST);
+        match read_manifest(&directory) {
+            Ok(manifest) => {
+                let failed = |source| Error::disk("lock", &manifest_path, source);
+                // Held until the end, so that a program that starts now knows.
+                let lock = File::options()
+                    .write(true)
+                    .open(&manifest_path)
+                    .map_err(failed)?;
+                let is_locked = match lock.try_lock() {
+                    Ok(()) => false,
+                    Err(TryLockError::WouldBlock) => true,
+                    Err(TryLockError::Error(error)) => return Err(failed(error)),
+                };
+                let processes: Vec<_> = self
+                    .running()?
+                    .into_iter()
+                    .filter(|running| running.version == name)
+                    .map(|running| running.process)
+                    .collect();
+                if is_locked || !processes.is_empty() {
+                    return Ok(Removal::InUse(processes));
+                }
+                for file in manifest.files.keys() {
+                    let path = directory.join(file);
+                    if path.symlink_metadata().is_ok_and(|found| found.is_file()) {
+                        self.disk.remove_file(&path)?;
+                    }
+                }
+                // The manifest comes last, because it proves whose files these
+                // are if this is interrupted.
+                self.disk.sync_directory(&directory)?;
+                self.disk.remove_file(&manifest_path)?;
+            }
+            // An installer that was killed while it wrote the manifest leaves
+            // nothing else.
+            Err(_) if name.ends_with(UNFINISHED) && contains_only(&directory, MANIFEST) => {
+                self.disk.remove_file(&manifest_path)?;
+            }
+            Err(_) => {}
+        }
+        Ok(match self.disk.remove_empty(&directory)? {
+            None => Removal::Done,
+            Some(_) => Removal::Left,
+        })
+    }
+
+    /// The processes of this user that run a program of any version, without
+    /// this one.
     ///
-    /// Linux only tells this about the processes of the same user.
+    /// Linux does not tell this about a program with special rights. Such a
+    /// program is found through [`crate::keep_version_in_use`].
     pub fn running(&self) -> Result<Vec<Running>, Error> {
         let Ok(directory) = self.directory().canonicalize() else {
             return Ok(Vec::new());
@@ -236,49 +306,33 @@ impl Versions {
         Ok(running)
     }
 
-    /// Removes all versions. Returns what could not be removed.
-    pub fn remove_all(&self) -> Result<Vec<PathBuf>, Error> {
-        self.disk.remove_file(&self.current_link())?;
-        self.disk.sync_directory(&self.root)?;
-        let mut left = Vec::new();
-        for number in self.numbers()? {
-            left.extend(self.disk.remove_own(&self.generation(number))?);
-        }
-        for name in names(&self.directory())? {
-            left.extend(self.disk.remove_own(&self.path(&name))?);
-        }
-        for directory in [self.generations(), self.directory()] {
-            if self.disk.remove_empty(&directory)?.is_some() && left.is_empty() {
-                left.push(directory);
-            }
-        }
-        Ok(left)
+    /// The versions that a program has locked.
+    pub fn locked(&self) -> Result<Vec<String>, Error> {
+        let mut names = self.names()?;
+        names.retain(|name| {
+            File::open(self.path(name).join(MANIFEST)).is_ok_and(|file| {
+                // Shared locks do not exclude each other, so this one is not.
+                matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+            })
+        });
+        Ok(names)
     }
 }
 
-/// A process that runs a program of this installation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Running {
-    pub process: u32,
-    pub version: String,
-}
-
-/// Reads the manifest in the directory of the version `name`.
-pub(crate) fn read_manifest(directory: &Path, name: &str) -> Result<Manifest, Error> {
+/// Reads the manifest in the directory of a version, whose name proves that it
+/// is unchanged.
+pub(crate) fn read_manifest(directory: &Path) -> Result<Manifest, Error> {
+    let name = directory.file_name().unwrap_or_default().to_string_lossy();
     let damaged = |problem: String| Error::Damaged {
-        version: name.to_owned(),
+        version: name.clone().into_owned(),
         problem,
     };
     let bytes = fs::read(directory.join(MANIFEST))
         .map_err(|error| damaged(format!("{MANIFEST} cannot be read: {error}")))?;
     let manifest = Manifest::from_bytes(&bytes).map_err(|error| damaged(error.to_string()))?;
-    let expected = version_name(&manifest, &bytes);
-    let is_its_name = name.strip_prefix(&expected).is_some_and(|count| {
-        count.is_empty()
-            || count
-                .strip_prefix('.')
-                .is_some_and(|count| count.parse::<u32>().is_ok())
-    });
+    let is_its_name = name
+        .strip_prefix(&version_name(&manifest, &bytes))
+        .is_some_and(|rest| is_count(rest) || rest == UNFINISHED);
     if is_its_name {
         Ok(manifest)
     } else {
@@ -286,30 +340,34 @@ pub(crate) fn read_manifest(directory: &Path, name: &str) -> Result<Manifest, Er
     }
 }
 
-fn read_link(link: &Path) -> Result<Option<PathBuf>, Error> {
-    match fs::read_link(link) {
-        Ok(target) => Ok(Some(target)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) if error.kind() == ErrorKind::InvalidInput => {
-            Err(Error::Unexpected(link.to_owned()))
-        }
-        Err(error) => Err(Error::disk("read", link, error)),
-    }
+/// Whether a directory with this name was given it by [`version_name`]. `rest`
+/// says what may follow.
+pub(crate) fn is_version_name(name: &str, rest: impl Fn(&str) -> bool) -> bool {
+    let digits = |text: &str| text.len() == 12 && is_lower_hex(text);
+    let mut parts = name.rsplitn(3, '-');
+    let (Some(end), Some(commit), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (checksum, end) = end.split_at_checked(12).unwrap_or((end, ""));
+    digits(checksum)
+        && digits(commit)
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && rest(end)
 }
 
-/// The names in a directory that may be missing. Names that are not UTF-8 are
-/// not from this installer.
-fn names(directory: &Path) -> Result<Vec<String>, Error> {
-    let read = |source| Error::disk("read", directory, source);
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(read(error)),
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        names.extend(entry.map_err(read)?.file_name().into_string().ok());
-    }
-    names.sort();
-    Ok(names)
+/// Whether this follows the name of a version that has the content of another.
+pub(crate) fn is_count(rest: &str) -> bool {
+    rest.is_empty()
+        || rest
+            .strip_prefix('.')
+            .is_some_and(|count| count.parse::<u32>().is_ok())
+}
+
+fn contains_only(directory: &Path, name: &str) -> bool {
+    fs::read_dir(directory).is_ok_and(|entries| {
+        entries
+            .into_iter()
+            .all(|entry| entry.is_ok_and(|entry| entry.file_name() == name))
+    })
 }

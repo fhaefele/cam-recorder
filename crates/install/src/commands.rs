@@ -9,10 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    Error,
-    disk::{Disk, PROGRAMS, is_unfinished},
-};
+use crate::{Error, disk::Disk};
 
 /// Whom a command belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,9 +17,7 @@ pub enum Owner {
     /// The name is free.
     Nobody,
     ThisInstallation,
-    /// The Python recorder that uv installed in this directory.
-    Python(PathBuf),
-    /// Something that the installer never replaces.
+    /// Something that the installer never replaces, described for people.
     Other(String),
 }
 
@@ -31,34 +26,22 @@ impl fmt::Display for Owner {
         match self {
             Self::Nobody => f.write_str("nobody"),
             Self::ThisInstallation => f.write_str("this installation"),
-            Self::Python(directory) => write!(
-                f,
-                "the Python recorder that uv installed in {}",
-                directory.display()
-            ),
             Self::Other(description) => f.write_str(description),
         }
     }
 }
 
 /// The directory with the commands, which other programs use as well.
-#[derive(Clone)]
-pub(crate) struct Commands {
+pub(crate) struct Commands<'a> {
     pub directory: PathBuf,
     /// The link that always leads to the active version.
     pub current: PathBuf,
-    /// Keeps the links of the Python recorder while its names are used here.
-    pub python: PathBuf,
-    pub disk: Disk,
+    pub disk: &'a Disk,
 }
 
-impl Commands {
+impl Commands<'_> {
     pub fn path(&self, name: impl AsRef<Path>) -> PathBuf {
         self.directory.join(name)
-    }
-
-    fn target(&self, name: impl AsRef<Path>) -> PathBuf {
-        self.current.join(PROGRAMS).join(name)
     }
 
     pub fn owner(&self, name: &OsStr) -> Result<Owner, Error> {
@@ -73,19 +56,23 @@ impl Commands {
             return Ok(Owner::Other(format!("another program, it is a {kind}")));
         }
         let target = fs::read_link(&path).map_err(|error| Error::disk("examine", &path, error))?;
-        if target == self.target(name) {
+        if target == self.current.join(name) {
             return Ok(Owner::ThisInstallation);
         }
-        let own_end = Path::new("current").join(PROGRAMS).join(name);
-        if let Some(root) = target
-            .ends_with(&own_end)
-            .then(|| target.ancestors().nth(own_end.iter().count()))
-            .flatten()
-        {
-            return Ok(Owner::Other(format!(
-                "another installation of cam-recorder in {}",
-                root.display()
-            )));
+        if let Some(root) = root_of(&target, name) {
+            // The home directory can have more than one path.
+            let own = self
+                .current
+                .parent()
+                .and_then(|own| own.canonicalize().ok());
+            return Ok(if own.is_some() && root.canonicalize().ok() == own {
+                Owner::ThisInstallation
+            } else {
+                Owner::Other(format!(
+                    "another installation of cam-recorder in {}",
+                    root.display()
+                ))
+            });
         }
         let description = format!("another program, it is a link to {}", target.display());
         let Ok(program) = path.canonicalize() else {
@@ -94,143 +81,67 @@ impl Commands {
         let tool = program
             .ancestors()
             .find(|directory| directory.join("uv-receipt.toml").is_file());
-        Ok(match tool {
-            Some(tool) if is_recorder(tool) => Owner::Python(tool.to_owned()),
-            Some(tool) => Owner::Other(format!("the uv tool in {}", tool.display())),
-            None => Owner::Other(description),
-        })
+        Ok(Owner::Other(match tool {
+            Some(tool) => format!("the tool that uv installed in {}", tool.display()),
+            None => description,
+        }))
+    }
+
+    /// Whether this installation has the name. Refuses the name of somebody else.
+    fn is_own(&self, name: &str) -> Result<bool, Error> {
+        match self.owner(OsStr::new(name))? {
+            Owner::Nobody => Ok(false),
+            Owner::ThisInstallation => Ok(true),
+            owner @ Owner::Other(_) => Err(Error::ForeignCommand {
+                path: self.path(name),
+                owner,
+            }),
+        }
     }
 
     /// Refuses names that belong to somebody else.
-    pub fn check<'a>(
-        &self,
-        names: impl IntoIterator<Item = &'a str>,
-        replace_python: bool,
-    ) -> Result<(), Error> {
-        for name in names {
-            match self.owner(OsStr::new(name))? {
-                Owner::Nobody | Owner::ThisInstallation => {}
-                Owner::Python(_) if replace_python => {}
-                owner => {
-                    return Err(Error::ForeignCommand {
-                        path: self.path(name),
-                        owner,
-                    });
-                }
-            }
-        }
-        Ok(())
+    pub fn check<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> Result<(), Error> {
+        names
+            .into_iter()
+            .try_for_each(|name| self.is_own(name).map(drop))
     }
 
-    /// Creates the commands whose names are free. If one fails, none is created.
-    pub fn create_missing<'a>(
+    /// Creates the commands whose names are free, and returns their paths. If one
+    /// fails or belongs to somebody else by now, none is created.
+    pub fn create_missing<'n>(
         &self,
-        names: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(), Error> {
+        names: impl IntoIterator<Item = &'n str>,
+    ) -> Result<Vec<PathBuf>, Error> {
         self.disk.create_directories(&self.directory)?;
         let mut created = Vec::new();
-        let result = names.into_iter().try_for_each(|name| {
-            if self.owner(OsStr::new(name))? == Owner::Nobody {
-                let path = self.path(name);
-                self.disk.create_link(&self.target(name), &path)?;
-                created.push(path);
-            }
-            Ok(())
-        });
-        let result = result.and_then(|()| self.disk.sync_directory(&self.directory));
-        if result.is_err() {
-            for path in created {
-                let _ = self.disk.remove_file(&path);
-            }
-        }
-        result
-    }
-
-    /// Takes the names over that the Python recorder has.
-    pub fn replace_python<'a>(
-        &self,
-        names: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(), Error> {
-        for name in names {
-            if !matches!(self.owner(OsStr::new(name))?, Owner::Python(_)) {
-                continue;
-            }
-            let path = self.path(name);
-            let target =
-                fs::read_link(&path).map_err(|error| Error::disk("examine", &path, error))?;
-            self.disk.create_directories(&self.python)?;
-            // A relative link would lead elsewhere from there.
-            let target = self.directory.join(target);
-            self.disk.replace_link(&target, &self.python.join(name))?;
-            self.disk.sync_directory(&self.python)?;
-            self.disk.replace_link(&self.target(name), &path)?;
-        }
-        self.disk.sync_directory(&self.directory)
-    }
-
-    /// The commands of the Python recorder that were replaced, with the
-    /// programs that they led to.
-    fn replaced(&self) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
-        let read = |source| Error::disk("read", &self.python, source);
-        let entries = match fs::read_dir(&self.python) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(read(error)),
-        };
-        let mut replaced = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(read)?;
-            if entry.file_name().to_str().is_some_and(is_unfinished) {
-                continue;
-            }
-            let target =
-                fs::read_link(entry.path()).map_err(|_| Error::Unexpected(entry.path()))?;
-            replaced.push((entry.file_name().into(), target));
-        }
-        replaced.sort();
-        Ok(replaced)
-    }
-
-    /// Gives the commands of the Python recorder back.
-    pub fn restore_python(&self) -> Result<(), Error> {
-        let replaced = self.replaced()?;
-        if replaced.is_empty() {
-            return Err(Error::NoPythonRecorder);
-        }
-        for (name, program) in &replaced {
-            if !program.is_file() {
-                return Err(Error::PythonRecorderGone(program.clone()));
-            }
-            if let owner @ Owner::Other(_) = self.owner(name.as_os_str())? {
-                return Err(Error::ForeignCommand {
-                    path: self.path(name),
-                    owner,
-                });
-            }
-        }
-        self.disk.create_directories(&self.directory)?;
-        let mut is_changed = false;
-        let result = replaced
-            .iter()
-            .try_for_each(|(name, program)| {
-                if !matches!(self.owner(name.as_os_str())?, Owner::Python(_)) {
-                    self.disk.replace_link(program, &self.path(name))?;
-                    is_changed = true;
+        let result = names
+            .into_iter()
+            .try_for_each(|name| {
+                if !self.is_own(name)? {
+                    let path = self.path(name);
+                    self.disk.create_link(&self.current.join(name), &path)?;
+                    created.push(path);
                 }
                 Ok(())
             })
             .and_then(|()| self.disk.sync_directory(&self.directory));
-        result.map_err(|error: Error| {
-            if is_changed {
-                error.after("some commands start the Python recorder again")
-            } else {
-                error
+        match result {
+            Ok(()) => Ok(created),
+            Err(error) => {
+                self.take_back(&created);
+                Err(error)
             }
-        })
+        }
     }
 
-    /// Removes the commands of this installation except those in `kept`. A
-    /// command that the Python recorder had before is given back to it.
+    /// Removes commands that were created for a change that failed.
+    pub fn take_back(&self, created: &[PathBuf]) {
+        for path in created {
+            let _ = self.disk.remove_file(path);
+        }
+    }
+
+    /// Removes the commands of this installation except those in `kept`.
     pub fn remove_except(&self, kept: &BTreeSet<&str>) -> Result<(), Error> {
         let read = |source| Error::disk("read", &self.directory, source);
         let entries = match fs::read_dir(&self.directory) {
@@ -238,37 +149,16 @@ impl Commands {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(read(error)),
         };
-        let replaced = self.replaced()?;
         for entry in entries {
             let entry = entry.map_err(read)?;
             let name = entry.file_name();
-            let target = fs::read_link(entry.path()).ok();
-            if name.to_str().is_some_and(is_unfinished) && target.is_some() {
+            let is_kept = name.to_str().is_some_and(|name| kept.contains(name));
+            let is_link = entry.file_type().map_err(read)?.is_symlink();
+            if is_link && !is_kept && self.owner(&name)? == Owner::ThisInstallation {
                 self.disk.remove_file(&entry.path())?;
-                continue;
-            }
-            if name.to_str().is_some_and(|name| kept.contains(name))
-                || target != Some(self.target(&name))
-            {
-                continue;
-            }
-            let python = replaced
-                .iter()
-                .find(|(replaced, program)| replaced.as_os_str() == name && program.is_file());
-            match python {
-                Some((_, program)) => self.disk.replace_link(program, &entry.path())?,
-                None => self.disk.remove_file(&entry.path())?,
             }
         }
         self.disk.sync_directory(&self.directory)
-    }
-
-    /// Forgets the commands of the Python recorder.
-    pub fn forget_python(&self) -> Result<Option<PathBuf>, Error> {
-        for (name, _) in self.replaced()? {
-            self.disk.remove_file(&self.python.join(name))?;
-        }
-        self.disk.remove_empty(&self.python)
     }
 
     /// Says why the shell would not find a command of this installation.
@@ -295,8 +185,10 @@ impl Commands {
     }
 }
 
-/// Whether a directory of uv holds the recorder or its viewer.
-fn is_recorder(tool: &Path) -> bool {
-    tool.file_name()
-        .is_some_and(|name| name == "cam-recorder" || name == "cam-recorder-viewer")
+/// The installation that a link with this target leads to, if it is one.
+fn root_of<'t>(target: &'t Path, name: &OsStr) -> Option<&'t Path> {
+    let current = target.parent()?;
+    let is_command = target.file_name() == Some(name) && current.file_name()? == "current";
+    let root = current.parent()?;
+    (is_command && root.file_name()? == crate::installation::DIRECTORY).then_some(root)
 }

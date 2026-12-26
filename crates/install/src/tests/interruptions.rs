@@ -10,41 +10,14 @@ const HOME: &str = "CAM_RECORDER_CRASH_HOME";
 const NUMBER: &str = "CAM_RECORDER_CRASH_NUMBER";
 const CHANGE: &str = "CAM_RECORDER_CRASH_CHANGE";
 
-const REPLACE_PYTHON: Options = Options {
-    camera_program: None,
-    without_camera_program: false,
-    replace_python: true,
-};
-
 /// Each change with the scene before it.
-const CHANGES: [&str; 6] = [
-    "first", "update", "rollback", "takeover", "python", "remove",
-];
+const CHANGES: [&str; 3] = ["first", "update", "uninstall"];
 
 fn scene_before(change: &str) -> Scene {
-    let scene = Scene::new();
-    let install = |version| {
-        let release = scene.release(version);
-        scene
-            .installation()
-            .install(&release, &REPLACE_PYTHON)
-            .unwrap();
+    let scene = match change {
+        "first" => Scene::new(),
+        _ => Scene::with_old(),
     };
-    match change {
-        "first" => {}
-        "update" => install(OLD),
-        "rollback" => {
-            install(NEW);
-            install(OLD);
-        }
-        "takeover" => {
-            scene.python();
-        }
-        _ => {
-            scene.python();
-            install(OLD);
-        }
-    }
     scene.release(NEW);
     scene
 }
@@ -52,62 +25,84 @@ fn scene_before(change: &str) -> Scene {
 fn make(change: &str, installation: &Installation, home: &Path) -> Result<Change, Error> {
     let release = home.join("releases").join(NEW);
     match change {
-        "rollback" => installation.roll_back(),
-        "python" => installation.use_python(),
-        "remove" => installation.remove(),
-        _ => installation.install(&release, &REPLACE_PYTHON),
+        "uninstall" => installation.uninstall(),
+        _ => installation.install(&release, &Options::default()),
     }
 }
 
-/// What a command may print after an interrupted change, and what it must print
-/// after a complete one. An empty text means that there is no command.
-fn expected(change: &str, name: &str) -> (Vec<String>, String) {
-    let (before, after) = match change {
-        "first" => ("", NEW),
-        "update" | "rollback" => (OLD, NEW),
-        "takeover" => ("Python", NEW),
-        _ => (OLD, "Python"),
-    };
-    let text = |version: &str| match version {
-        "" | "Python" => version.to_owned(),
-        version => format!("{name} {version}"),
-    };
-    (vec![text(before), text(after)], text(after))
-}
-
-fn printed(scene: &Scene, name: &str) -> String {
-    let exists = scene.path("bin").join(name).exists();
-    if exists {
-        scene.runs(name)
-    } else {
-        String::new()
+/// The version before and after a complete change, or an empty text for none.
+fn expected(change: &str) -> [&'static str; 2] {
+    match change {
+        "first" => ["", NEW],
+        "update" => [OLD, NEW],
+        _ => [OLD, ""],
     }
 }
 
-/// Looks at the commands after the change ended early, then repeats it.
-fn check_and_repeat(scene: &Scene, change: &str, context: &str) {
-    for name in ["cam-recorder", "cam-recorder-viewer"] {
-        let found = printed(scene, name);
-        let (allowed, _) = expected(change, name);
-        assert!(allowed.contains(&found), "{context}: {name} is {found:?}");
-    }
-    // A rollback that was complete would go back again.
-    if change != "rollback" || !printed(scene, "cam-recorder").contains(NEW) {
-        match make(change, &scene.installation(), scene.home.path()) {
-            Ok(_) => {}
-            Err(Error::NotInstalled) if change == "remove" => {}
-            Err(error) => panic!("{context}: the next attempt failed: {error}"),
+/// What the commands print, or an empty text if they are missing or lead
+/// nowhere.
+fn printed(scene: &Scene) -> [String; 2] {
+    ["cam-recorder", "cam-recorder-viewer"].map(|name| {
+        if scene.path("bin").join(name).exists() {
+            let printed = scene.runs(name);
+            printed
+                .strip_prefix(&format!("{name} "))
+                .unwrap()
+                .to_owned()
+        } else {
+            String::new()
+        }
+    })
+}
+
+/// Everything in the installation and the names of the commands, also those
+/// that lead nowhere.
+fn everything(scene: &Scene) -> Vec<String> {
+    let mut found = Vec::new();
+    for directory in [
+        "bin",
+        "data/cam-recorder-install",
+        "data/cam-recorder-install/versions",
+    ] {
+        let directory = scene.path(directory);
+        if directory.exists() {
+            let names = names(&directory).into_iter();
+            found.extend(names.map(|name| format!("{}/{name}", directory.display())));
         }
     }
-    for name in ["cam-recorder", "cam-recorder-viewer"] {
-        assert_eq!(printed(scene, name), expected(change, name).1, "{context}");
+    found
+}
+
+/// Looks at the commands after the change ended early.
+fn check(scene: &Scene, change: &str, context: &str) {
+    let allowed = expected(change);
+    for found in printed(scene) {
+        assert!(allowed.contains(&&*found), "{context}: {found:?}");
     }
-    if change == "remove" {
-        assert!(!scene.root().join("versions").exists(), "{context}");
-    } else {
-        let status = scene.installation().status().unwrap();
-        assert!(status.active.unwrap().manifest.is_ok(), "{context}");
+}
+
+fn check_and_repeat(scene: &Scene, change: &str, context: &str) {
+    check(scene, change, context);
+    match make(change, &scene.installation(), scene.home.path()) {
+        Ok(_) => {}
+        Err(Error::NotInstalled) if change == "uninstall" => {}
+        Err(error) => panic!("{context}: the next attempt failed: {error}"),
     }
+    assert_eq!(printed(scene), [expected(change)[1]; 2], "{context}");
+    if change != "uninstall" {
+        assert_eq!(scene.versions().len(), 1, "{context}");
+    }
+}
+
+fn check_and_uninstall(scene: &Scene, change: &str, context: &str) {
+    check(scene, change, context);
+    match scene.installation().uninstall() {
+        Ok(change) => assert_eq!(change.notes, [""; 0], "{context}"),
+        Err(Error::NotInstalled) => {}
+        Err(error) => panic!("{context}: {error}"),
+    }
+    assert_eq!(everything(scene), [""; 0], "{context}");
+    assert!(!scene.root().exists(), "{context}");
 }
 
 /// Kills the installer before each change of the disk.
@@ -126,34 +121,47 @@ fn a_killed_installer_leaves_a_working_version() {
     }
     for change in CHANGES {
         for number in 0.. {
-            let scene = scene_before(change);
-            let output = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tests::interruptions::a_killed_installer_leaves_a_working_version",
-                ])
-                .env(HOME, scene.home.path())
-                .env(NUMBER, number.to_string())
-                .env(CHANGE, change)
-                .output()
-                .unwrap();
-            if output.status.success() {
-                assert!(number > 2, "{change} has more steps than {number}");
+            // The operator either tries it again or removes everything.
+            let is_complete = [check_and_repeat, check_and_uninstall].map(|check| {
+                let scene = scene_before(change);
+                let is_complete = kill_at(&scene, change, number);
+                check(&scene, change, &format!("{change} killed at {number}"));
+                is_complete
+            });
+            if is_complete[0] {
+                assert!(number > 10, "{change} has more steps than {number}");
                 break;
             }
-            let signal = output.status.signal();
-            assert_eq!(signal, Some(Signal::KILL.as_raw()), "{output:?}");
-            check_and_repeat(&scene, change, &format!("{change} killed at {number}"));
         }
     }
 }
 
+/// Returns whether the change was complete before the step with this number.
+fn kill_at(scene: &Scene, change: &str, number: usize) -> bool {
+    let output = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::interruptions::a_killed_installer_leaves_a_working_version",
+        ])
+        .env(HOME, scene.home.path())
+        .env(NUMBER, number.to_string())
+        .env(CHANGE, change)
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        let signal = output.status.signal();
+        assert_eq!(signal, Some(Signal::KILL.as_raw()), "{output:?}");
+    }
+    output.status.success()
+}
+
 /// Fails each change of the disk once, as a full disk does.
 #[test]
-fn a_failed_step_leaves_a_working_version_and_is_reported() {
+fn a_failed_step_is_reported_and_leaves_everything_or_a_working_version() {
     for change in CHANGES {
         for number in 0.. {
             let scene = scene_before(change);
+            let before = everything(&scene);
             let hit = Arc::new(Mutex::new(false));
             let gate = gate_at(number, {
                 let hit = hit.clone();
@@ -167,6 +175,7 @@ fn a_failed_step_leaves_a_working_version_and_is_reported() {
             let result = make(change, &installation, scene.home.path());
             if !*hit.lock().unwrap() {
                 result.unwrap();
+                assert!(number > 10, "{change} has more steps than {number}");
                 break;
             }
             match result {
@@ -176,24 +185,18 @@ fn a_failed_step_leaves_a_working_version_and_is_reported() {
                     "{context}: {done:?}"
                 ),
                 Err(Error::Incomplete { .. }) => {}
-                Err(error) => {
-                    for name in ["cam-recorder", "cam-recorder-viewer"] {
-                        let before = &expected(change, name).0[0];
-                        assert_eq!(&printed(&scene, name), before, "{context}: {error}");
-                    }
-                }
+                Err(error) => assert_eq!(everything(&scene), before, "{context}: {error}"),
             }
             check_and_repeat(&scene, change, &context);
         }
     }
 }
 
-/// A power failure can lose everything that was not synced, so all of it has to
-/// be synced before anything leads there.
-#[test]
-fn everything_is_synced_before_it_is_used() {
-    let scene = scene_before("update");
-    let steps = Arc::new(Mutex::new(Vec::new()));
+type Steps = Vec<(Step, PathBuf)>;
+
+/// The steps of a change that nothing interrupts.
+fn steps_of(scene: &Scene, change: &str) -> Steps {
+    let steps = Arc::new(Mutex::new(Steps::new()));
     let gate: Gate = Arc::new({
         let steps = steps.clone();
         move |step, path: &Path| {
@@ -201,38 +204,117 @@ fn everything_is_synced_before_it_is_used() {
             Ok(())
         }
     });
-    make(
-        "update",
-        &Scene::with_gate(scene.home.path(), gate),
-        scene.home.path(),
-    )
-    .unwrap();
+    let home = scene.home.path();
+    make(change, &Scene::with_gate(home, gate), home).unwrap();
     let steps = steps.lock().unwrap();
-    let switch = steps
-        .iter()
-        .position(|(step, path)| *step == Step::Rename && path.ends_with("current"))
-        .unwrap();
-    let mut created = 0;
-    for (at, (step, path)) in steps[..switch].iter().enumerate() {
-        let later = &steps[at + 1..switch];
-        let synced = |step, path: &Path| later.contains(&(step, path.to_owned()));
-        let parent = path.parent().unwrap();
-        match step {
-            Step::CreateFile => {
-                created += 1;
-                assert!(synced(Step::SyncFile, path), "{}", path.display());
-                assert!(synced(Step::SyncDirectory, parent), "{}", path.display());
+    steps.clone()
+}
+
+/// A power failure can lose everything that was not synced, so all of it has to
+/// be synced before anything leads there.
+#[test]
+fn everything_is_synced_before_it_is_used() {
+    for change in ["first", "update"] {
+        let scene = scene_before(change);
+        let steps = steps_of(&scene, change);
+        let switch = steps
+            .iter()
+            .position(|(step, path)| *step == Step::Rename && path.ends_with("current"))
+            .unwrap();
+        let mut created = 0;
+        for (at, (step, path)) in steps[..switch].iter().enumerate() {
+            let later = &steps[at + 1..switch];
+            let synced = |step, path: &Path| later.contains(&(step, path.to_owned()));
+            let parent = path.parent().unwrap();
+            let shown = format!("{change}: {}", path.display());
+            match step {
+                // Has no content, and the switch syncs its directory.
+                Step::CreateFile if path.ends_with("lock") => {}
+                Step::CreateFile => {
+                    created += 1;
+                    assert!(synced(Step::SyncFile, path), "{shown}");
+                    assert!(synced(Step::SyncDirectory, parent), "{shown}");
+                }
+                // The link that the switch renames is synced with it.
+                Step::CreateLink if parent == scene.root() => {}
+                Step::CreateLink | Step::Rename | Step::CreateDirectory => {
+                    assert!(synced(Step::SyncDirectory, parent), "{shown}");
+                }
+                _ => {}
             }
-            // The link that the switch renames is synced with it.
-            Step::CreateLink if parent == scene.root() => {}
-            Step::CreateLink | Step::Rename => {
-                assert!(synced(Step::SyncDirectory, parent), "{}", path.display());
-            }
-            _ => {}
+        }
+        // Two programs, the manifest and at first the settings.
+        assert_eq!(created, if change == "first" { 4 } else { 3 });
+        assert_eq!(steps[switch + 1], (Step::SyncDirectory, scene.root()));
+        // Also for directories that exist, because an installer that was killed
+        // may have created them.
+        for directory in [scene.path("data"), scene.home.path().to_owned()] {
+            assert!(steps[..switch].contains(&(Step::SyncDirectory, directory)));
         }
     }
-    assert_eq!(created, 3, "two programs and the manifest");
-    assert_eq!(steps[switch + 1], (Step::SyncDirectory, scene.root()));
+}
+
+/// Otherwise a power failure could bring back a link to deleted files.
+#[test]
+fn a_version_is_deleted_after_the_links_to_it_are_gone_for_good() {
+    for change in ["update", "uninstall"] {
+        let scene = scene_before(change);
+        let steps = steps_of(&scene, change);
+        let versions = scene.root().join("versions");
+        let first_deleted = steps
+            .iter()
+            .position(|(step, path)| *step == Step::Remove && path.starts_with(&versions))
+            .unwrap();
+        let (before, after) = steps.split_at(first_deleted);
+        for directory in [scene.root(), scene.path("bin")] {
+            let is_change = |(step, path): &(Step, PathBuf)| {
+                matches!(step, Step::Rename | Step::Remove | Step::CreateLink)
+                    && path.parent() == Some(&directory)
+            };
+            let sync = (Step::SyncDirectory, directory.clone());
+            let last = before.iter().rposition(is_change);
+            let synced = before.iter().rposition(|step| *step == sync);
+            assert!(last < synced, "{change}: {}", directory.display());
+        }
+        let manifest = after
+            .iter()
+            .position(|(step, path)| *step == Step::Remove && path.ends_with(MANIFEST));
+        let program = after
+            .iter()
+            .rposition(|(step, path)| *step == Step::Remove && path.ends_with("cam-recorder"));
+        assert!(program < manifest, "{change}: the manifest comes last");
+    }
+}
+
+/// The link is new, but a power failure may bring the old one back.
+#[test]
+fn the_old_version_stays_if_the_switch_was_not_synced() {
+    let scene = Scene::with_old();
+    let old = scene.active();
+    let (root, home) = (scene.root(), scene.home.path());
+    let is_switched = {
+        let (root, old) = (root.clone(), old.clone());
+        move |step, path: &Path| {
+            let active = root.join("current").canonicalize().unwrap();
+            step == Step::SyncDirectory && path == root && active != old
+        }
+    };
+    let gate = gate_when(is_switched, || Err(io::ErrorKind::StorageFull.into()));
+    let release = scene.release(NEW);
+    let error = Scene::with_gate(home, gate)
+        .install(&release, &Options::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("power failure"), "{error}");
+    scene.assert_runs(NEW);
+
+    fs::remove_file(root.join("current")).unwrap();
+    symlink(old.strip_prefix(&root).unwrap(), root.join("current")).unwrap();
+    scene.assert_runs(OLD);
+    let installation = scene.installation();
+    let status = installation.status().unwrap();
+    assert!(status.active.unwrap().manifest.is_ok());
+    installation.install(&release, &Options::default()).unwrap();
+    scene.assert_runs(NEW);
 }
 
 #[test]
@@ -268,8 +350,7 @@ fn a_second_installation_at_the_same_time_is_refused() {
                 let other = Scene::at(&home);
                 for result in [
                     other.install(&release, &Options::default()),
-                    other.roll_back(),
-                    other.remove(),
+                    other.uninstall(),
                 ] {
                     assert!(matches!(result, Err(Error::Busy(_))), "{result:?}");
                     *refused.lock().unwrap() += 1;
@@ -281,6 +362,6 @@ fn a_second_installation_at_the_same_time_is_refused() {
     Scene::with_gate(scene.home.path(), gate)
         .install(&release, &Options::default())
         .unwrap();
-    assert_eq!(*refused.lock().unwrap(), 6);
+    assert_eq!(*refused.lock().unwrap(), 4);
     scene.assert_runs(NEW);
 }

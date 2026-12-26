@@ -1,7 +1,6 @@
 //! Every change of the disk, one step at a time.
 
 use std::{
-    ffi::OsStr,
     fmt,
     fs::{self, File, OpenOptions, Permissions},
     io::{self, ErrorKind, Read, Write},
@@ -10,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Error, manifest::is_release_name};
+use crate::Error;
 
 /// A change of the disk that is about to happen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,18 +36,6 @@ impl fmt::Display for Step {
             Self::Remove => "remove",
         })
     }
-}
-
-/// The links in the directories that the installer creates.
-pub(crate) const PROGRAMS: &str = "programs";
-pub(crate) const PREVIOUS: &str = "previous";
-const OWN_LINKS: [&str; 2] = [PROGRAMS, PREVIOUS];
-
-const UNFINISHED: &str = ".cam-recorder-new";
-
-/// Whether [`Disk::replace_link`] uses this name until the link is in place.
-pub(crate) fn is_unfinished(name: &str) -> bool {
-    name.starts_with(".cam-recorder") && name.ends_with(UNFINISHED)
 }
 
 /// Runs before each [`Step`] with the path that it changes. An error takes the
@@ -102,10 +89,17 @@ impl Disk {
     /// Creates a directory and those above it, so that they survive a power
     /// failure.
     pub fn create_directories(&self, path: &Path) -> Result<(), Error> {
-        if path.is_dir() {
-            return Ok(());
-        }
         let parent = path.parent().filter(|parent| *parent != Path::new(""));
+        if path.is_dir() {
+            // An installer that was killed may have created it without syncing.
+            return match parent.map_or(Ok(()), |parent| self.sync_directory(parent)) {
+                // Then it is older than the first installation.
+                Err(Error::Disk { source, .. }) if source.kind() == ErrorKind::PermissionDenied => {
+                    Ok(())
+                }
+                result => result,
+            };
+        }
         if let Some(parent) = parent {
             self.create_directories(parent)?;
         }
@@ -115,6 +109,20 @@ impl Disk {
             result => result?,
         }
         parent.map_or(Ok(()), |parent| self.sync_directory(parent))
+    }
+
+    /// Opens the file that is locked while the installation changes.
+    pub fn open_lock(&self, path: &Path) -> Result<File, Error> {
+        let mut options = OpenOptions::new();
+        options.write(true);
+        if path.symlink_metadata().is_ok() {
+            return options
+                .open(path)
+                .map_err(|source| Error::disk("open", path, source));
+        }
+        self.step(Step::CreateFile, path, || {
+            options.create(true).truncate(false).open(path)
+        })
     }
 
     /// Writes a new file and syncs it.
@@ -158,16 +166,13 @@ impl Disk {
         self.step(Step::CreateLink, link, || symlink(target, link))
     }
 
-    /// Lets `link` lead to `target` in one step, whatever it was before.
-    pub fn replace_link(&self, target: &Path, link: &Path) -> Result<(), Error> {
-        let mut name = OsStr::new(".").to_owned();
-        name.push(link.file_name().unwrap_or_default());
-        name.push(UNFINISHED);
-        let new = link.with_file_name(name);
-        self.remove_file(&new)?;
-        self.create_link(target, &new)?;
-        self.rename(&new, link).inspect_err(|_| {
-            let _ = self.remove_file(&new);
+    /// Lets `link` lead to `target` in one step, whatever it was before. Until
+    /// then the new link has the name `unfinished`.
+    pub fn replace_link(&self, target: &Path, link: &Path, unfinished: &Path) -> Result<(), Error> {
+        self.remove_file(unfinished)?;
+        self.create_link(target, unfinished)?;
+        self.rename(unfinished, link).inspect_err(|_| {
+            let _ = self.remove_file(unfinished);
         })
     }
 
@@ -181,34 +186,6 @@ impl Disk {
             return Ok(());
         }
         self.step(Step::Remove, path, || fs::remove_file(path))
-    }
-
-    /// Removes a directory with the files and links that the installer creates.
-    ///
-    /// Everything else stays, for example a recording that somebody put there.
-    /// Returns the path if the directory is therefore still there.
-    pub fn remove_own(&self, directory: &Path) -> Result<Option<PathBuf>, Error> {
-        let read = |source| Error::disk("read", directory, source);
-        let entries = match directory.symlink_metadata() {
-            Ok(found) if found.is_dir() => fs::read_dir(directory).map_err(read)?,
-            Ok(_) => return Ok(Some(directory.to_owned())),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(read(error)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(read)?;
-            let kind = entry.file_type().map_err(read)?;
-            let name = entry.file_name();
-            let is_own = if kind.is_symlink() {
-                OWN_LINKS.iter().any(|own| name == *own)
-            } else {
-                kind.is_file() && name.to_str().is_some_and(is_release_name)
-            };
-            if is_own {
-                self.remove_file(&entry.path())?;
-            }
-        }
-        self.remove_empty(directory)
     }
 
     /// Removes a directory unless it still contains something. Then its path is

@@ -20,6 +20,7 @@ mod changes;
 mod interruptions;
 mod owners;
 mod releases;
+mod running;
 
 const OLD: &str = "1.0.0";
 const NEW: &str = "1.1.0";
@@ -47,7 +48,7 @@ impl Scene {
     }
 
     fn at(home: &Path) -> Installation {
-        Installation::at(&home.join("data/cam-recorder"), &home.join("bin"))
+        Installation::at(&home.join("data"), &home.join("bin"))
     }
 
     fn installation(&self) -> Installation {
@@ -55,11 +56,7 @@ impl Scene {
     }
 
     fn with_gate(home: &Path, gate: Gate) -> Installation {
-        Installation::with_disk(
-            &home.join("data/cam-recorder"),
-            &home.join("bin"),
-            Disk::new(gate),
-        )
+        Installation::with_disk(&home.join("data"), &home.join("bin"), Disk::new(gate))
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -67,7 +64,7 @@ impl Scene {
     }
 
     fn root(&self) -> PathBuf {
-        self.path("data/cam-recorder")
+        self.path("data/cam-recorder-install")
     }
 
     /// A release with the recorder and the viewer.
@@ -98,20 +95,6 @@ impl Scene {
         path
     }
 
-    /// The Python recorder as uv installs it.
-    fn python(&self) -> PathBuf {
-        let tool = self.path("uv/tools/cam-recorder");
-        fs::create_dir_all(tool.join("bin")).unwrap();
-        fs::create_dir_all(self.path("bin")).unwrap();
-        fs::write(tool.join("uv-receipt.toml"), "[tool]\n").unwrap();
-        for name in ["cam-recorder", "cam-recorder-viewer"] {
-            let program = tool.join("bin").join(name);
-            write_program(&program, "#!/bin/sh\necho Python\n");
-            symlink(&program, self.path("bin").join(name)).unwrap();
-        }
-        tool
-    }
-
     /// What the operator gets from a command.
     fn runs(&self, name: &str) -> String {
         let output = Command::new(self.path("bin").join(name))
@@ -125,6 +108,11 @@ impl Scene {
         for name in ["cam-recorder", "cam-recorder-viewer"] {
             assert_eq!(self.runs(name), format!("{name} {version}"));
         }
+    }
+
+    /// The directory of the active version.
+    fn active(&self) -> PathBuf {
+        self.root().join("current").canonicalize().unwrap()
     }
 
     fn versions(&self) -> Vec<String> {
@@ -166,6 +154,22 @@ fn names(directory: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Lets a gate also do something at the first step that `is_it` accepts.
+fn gate_when(
+    is_it: impl Fn(Step, &Path) -> bool + Send + Sync + 'static,
+    event: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+) -> Gate {
+    let is_done = Mutex::new(false);
+    Arc::new(move |step, path| {
+        let mut is_done = is_done.lock().unwrap();
+        if *is_done || !is_it(step, path) {
+            return Ok(());
+        }
+        *is_done = true;
+        event()
+    })
 }
 
 /// Runs `event` instead of the change with this number, counted from zero.

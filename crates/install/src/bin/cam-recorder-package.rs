@@ -185,7 +185,10 @@ fn write_archive(
         header.set_mode(if is_program(name) { 0o755 } else { 0o644 });
         header.set_size(content.len() as u64);
         header.set_mtime(0);
-        archive.append_data(&mut header, format!("{directory}/{name}"), content)
+        // Fails for a long name. The installer refuses what tar does with those.
+        header.set_path(format!("{directory}/{name}"))?;
+        header.set_cksum();
+        archive.append(&header, content)
     };
     add(MANIFEST, &manifest.to_bytes())?;
     for (name, content) in contents {

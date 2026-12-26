@@ -21,37 +21,97 @@ use crate::{
 
 const LONGEST_MANIFEST: u64 = 1 << 20;
 
-/// Copies the files of the release at `path` into an empty directory and checks
-/// them. The manifest is only returned.
-pub(crate) fn copy(disk: &Disk, path: &Path, directory: &Path) -> Result<Manifest, Error> {
-    let release = Release {
-        disk,
-        path,
-        directory,
-    };
-    let kind = path
-        .metadata()
-        .map_err(|error| release.unreadable(&error))?
-        .file_type();
-    if kind.is_dir() {
-        release.copy_directory()
-    } else if kind.is_file() {
-        release.copy_archive()
-    } else {
-        Err(release.refuse("neither an archive nor a directory"))
+/// A release whose manifest was read and is for this computer.
+pub(crate) struct Release<'a> {
+    path: &'a Path,
+    is_archive: bool,
+    manifest: Manifest,
+}
+
+impl<'a> Release<'a> {
+    pub fn open(path: &'a Path) -> Result<Self, Error> {
+        let source = Source(path);
+        let kind = path
+            .metadata()
+            .map_err(|error| source.unreadable(&error))?
+            .file_type();
+        let is_archive = kind.is_file();
+        let manifest = if is_archive {
+            let mut unpacked = source.unpack()?;
+            let mut archive = tar::Archive::new(&mut unpacked);
+            let mut entries = source.entries(&mut archive)?;
+            source.first_file(&mut entries)?
+        } else if kind.is_dir() {
+            source.manifest(source.open(MANIFEST)?)?
+        } else {
+            return Err(source.refuse("neither an archive nor a directory"));
+        };
+        Ok(Self {
+            path,
+            is_archive,
+            manifest,
+        })
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// Copies the files of the manifest into a new directory and checks them.
+    pub fn copy(&self, disk: &Disk, directory: &Path) -> Result<(), Error> {
+        let source = Source(self.path);
+        if self.is_archive {
+            return self.unpack(&source, disk, directory);
+        }
+        self.manifest.files.iter().try_for_each(|(name, record)| {
+            source.copy(disk, name, record, source.open(name)?, directory)
+        })
+    }
+
+    fn unpack(&self, source: &Source<'_>, disk: &Disk, directory: &Path) -> Result<(), Error> {
+        let mut unpacked = source.unpack()?;
+        let mut archive = tar::Archive::new(&mut unpacked);
+        let mut entries = source.entries(&mut archive)?;
+        if source.first_file(&mut entries)? != self.manifest {
+            return Err(source.refuse("changed while it was read"));
+        }
+        let mut copied = BTreeSet::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| source.unreadable(&error))?;
+            let Some(name) = source.file_name(&entry)? else {
+                continue;
+            };
+            let record = self.manifest.files.get(&name).ok_or_else(|| {
+                source.refuse(format!("contains {name:?}, which has no checksum"))
+            })?;
+            source.copy(disk, &name, record, entry, directory)?;
+            copied.insert(name);
+        }
+        // The checksum of the archive itself comes after its last file.
+        let rest = io::copy(&mut unpacked.take(LONGEST_MANIFEST), &mut io::sink());
+        if rest.map_err(|error| source.unreadable(&error))? == LONGEST_MANIFEST {
+            return Err(source.refuse("goes on after its last file"));
+        }
+        match self
+            .manifest
+            .files
+            .keys()
+            .find(|name| !copied.contains(*name))
+        {
+            Some(missing) => Err(source.refuse(format!("{missing} is missing"))),
+            None => Ok(()),
+        }
     }
 }
 
-struct Release<'a> {
-    disk: &'a Disk,
-    path: &'a Path,
-    directory: &'a Path,
-}
+type Unpacked = GzDecoder<BufReader<File>>;
 
-impl Release<'_> {
+struct Source<'a>(&'a Path);
+
+impl Source<'_> {
     fn refuse(&self, problem: impl Into<String>) -> Error {
         Error::Release {
-            path: self.path.to_owned(),
+            path: self.0.to_owned(),
             problem: problem.into(),
         }
     }
@@ -60,72 +120,65 @@ impl Release<'_> {
         self.refuse(format!("cannot be read: {error}"))
     }
 
-    fn copy_directory(&self) -> Result<Manifest, Error> {
-        let open = |name: &str| {
-            let path = self.path.join(name);
-            // Looks first, because opening a named pipe would wait for a writer.
-            match path.symlink_metadata() {
-                Ok(found) if found.is_file() => {
-                    File::open(&path).map_err(|error| self.unreadable(&error))
-                }
-                Ok(_) => Err(self.refuse(format!("{name} is not a regular file"))),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    Err(self.refuse(format!("{name} is missing")))
-                }
-                Err(error) => Err(self.unreadable(&error)),
+    /// Opens a file of a release that is a directory.
+    fn open(&self, name: &str) -> Result<File, Error> {
+        let path = self.0.join(name);
+        // Looks first, because opening a named pipe would wait for a writer.
+        match path.symlink_metadata() {
+            Ok(found) if found.is_file() => {
+                File::open(&path).map_err(|error| self.unreadable(&error))
             }
-        };
-        let manifest = self.manifest(open(MANIFEST)?)?;
-        for (name, record) in &manifest.files {
-            self.copy_file(name, record, open(name)?)?;
+            Ok(_) => Err(self.refuse(format!("{name} is not a regular file"))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(self.refuse(format!("{name} is missing")))
+            }
+            Err(error) => Err(self.unreadable(&error)),
         }
-        Ok(manifest)
     }
 
-    fn copy_archive(&self) -> Result<Manifest, Error> {
-        let unreadable = |error: io::Error| self.unreadable(&error);
-        let file = File::open(self.path).map_err(unreadable)?;
-        let mut unpacked = GzDecoder::new(BufReader::new(file));
-        let mut archive = tar::Archive::new(&mut unpacked);
-        let mut manifest: Option<Manifest> = None;
-        let mut copied = BTreeSet::new();
-        for entry in archive.entries().map_err(unreadable)? {
-            let entry = entry.map_err(unreadable)?;
-            let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-            let kind = entry.header().entry_type();
-            let mut parts = path.split('/');
-            let name = match (parts.next(), parts.next(), parts.next()) {
-                (Some(top), None | Some(""), None) if kind.is_dir() && is_plain(top) => continue,
-                (Some(top), Some(name), None) if kind.is_file() && is_plain(top) => name,
-                _ => {
-                    return Err(self.refuse(format!(
-                        "contains {path:?}, which is not a file of a release"
-                    )));
-                }
-            };
-            match &manifest {
-                None if name == MANIFEST => manifest = Some(self.manifest(entry)?),
-                None => return Err(self.refuse(format!("does not begin with {MANIFEST}"))),
-                Some(manifest) => {
-                    let record = manifest.files.get(name).ok_or_else(|| {
-                        self.refuse(format!("contains {path:?}, which has no checksum"))
-                    })?;
-                    if !copied.insert(name.to_owned()) {
-                        return Err(self.refuse(format!("contains {name} twice")));
-                    }
-                    self.copy_file(name, record, entry)?;
-                }
+    fn unpack(&self) -> Result<Unpacked, Error> {
+        let file = File::open(self.0).map_err(|error| self.unreadable(&error))?;
+        Ok(GzDecoder::new(BufReader::new(file)))
+    }
+
+    fn entries<'r, R: Read>(
+        &self,
+        archive: &'r mut tar::Archive<R>,
+    ) -> Result<tar::Entries<'r, R>, Error> {
+        // Otherwise the library reads a long name into memory before it is seen
+        // here, whatever its size. A release has none.
+        let entries = archive.entries().map_err(|error| self.unreadable(&error))?;
+        Ok(entries.raw(true))
+    }
+
+    /// Reads the manifest, which has to come before the other files.
+    fn first_file<R: Read>(&self, entries: &mut tar::Entries<'_, R>) -> Result<Manifest, Error> {
+        for entry in entries {
+            let entry = entry.map_err(|error| self.unreadable(&error))?;
+            match self.file_name(&entry)?.as_deref() {
+                None => {}
+                Some(MANIFEST) => return self.manifest(entry),
+                Some(_) => return Err(self.refuse(format!("does not begin with {MANIFEST}"))),
             }
         }
-        // The checksum of the archive itself comes after its last file.
-        let rest = io::copy(&mut unpacked.take(LONGEST_MANIFEST), &mut io::sink());
-        if rest.map_err(unreadable)? == LONGEST_MANIFEST {
-            return Err(self.refuse("goes on after its last file"));
-        }
-        let manifest = manifest.ok_or_else(|| self.refuse(format!("{MANIFEST} is missing")))?;
-        match manifest.files.keys().find(|name| !copied.contains(*name)) {
-            Some(missing) => Err(self.refuse(format!("{missing} is missing"))),
-            None => Ok(manifest),
+        Err(self.refuse(format!("{MANIFEST} is missing")))
+    }
+
+    /// The name of a file in the one directory of an archive, or `None` for the
+    /// directory itself. Refuses everything else.
+    fn file_name<R: Read>(&self, entry: &tar::Entry<'_, R>) -> Result<Option<String>, Error> {
+        let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let kind = entry.header().entry_type();
+        let is_plain = |name: &str| !matches!(name, "" | "." | "..");
+        let mut parts = path.split('/');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(top), None | Some(""), None) if kind.is_dir() && is_plain(top) => Ok(None),
+            (Some(top), Some(name), None) if kind.is_file() && is_plain(top) => {
+                Ok(Some(name.to_owned()))
+            }
+            _ => Err(self.refuse(format!(
+                "contains {path:?}, which is not a file of a release"
+            ))),
         }
     }
 
@@ -136,7 +189,7 @@ impl Release<'_> {
             .read_to_end(&mut bytes)
             .map_err(|error| self.unreadable(&error))?;
         let manifest =
-            Manifest::from_bytes(&bytes).map_err(|error| Error::manifest(self.path, &error))?;
+            Manifest::from_bytes(&bytes).map_err(|error| self.refuse(error.to_string()))?;
         if !manifest.fits_this_computer() {
             return Err(Error::OtherComputer {
                 release: format!("{} on {}", manifest.system, manifest.architecture),
@@ -151,12 +204,21 @@ impl Release<'_> {
         Ok(manifest)
     }
 
-    fn copy_file(&self, name: &str, record: &FileRecord, source: impl Read) -> Result<(), Error> {
+    fn copy(
+        &self,
+        disk: &Disk,
+        name: &str,
+        record: &FileRecord,
+        source: impl Read,
+        directory: &Path,
+    ) -> Result<(), Error> {
+        let path = directory.join(name);
+        if path.symlink_metadata().is_ok() {
+            return Err(self.refuse(format!("contains {name} twice")));
+        }
         // One byte more shows that a file is too long.
         let mut source = Measured::new(source.take(record.size.saturating_add(1)));
-        let path = self.directory.join(name);
-        self.disk
-            .write_new(&path, &mut source, is_program(name))
+        disk.write_new(&path, &mut source, is_program(name))
             .map_err(|error| match error {
                 CopyError::Source(error) => self.unreadable(&error),
                 CopyError::Disk(error) => error,
@@ -167,8 +229,4 @@ impl Release<'_> {
             Err(self.refuse(format!("{name} does not have the checksum in {MANIFEST}")))
         }
     }
-}
-
-fn is_plain(name: &str) -> bool {
-    !matches!(name, "" | "." | "..")
 }
