@@ -57,7 +57,7 @@ use directory::{Entry, EntryKind, FileState, LOG_NAME, Listing, Purpose};
 use history::History;
 use problems::Problems;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     io::{self, BufReader},
     path::{Path, PathBuf},
 };
@@ -180,6 +180,17 @@ pub enum OtherRole {
 }
 
 impl RunReport {
+    /// The serial numbers of the cameras that the recordings name.
+    fn stored_cameras(&self) -> BTreeSet<&str> {
+        let facts = self
+            .recordings
+            .iter()
+            .filter_map(|file| file.condition.facts());
+        let cameras = facts.flat_map(|facts| &facts.cameras);
+        let ids = cameras.filter_map(|camera| camera.hardware_id.as_deref());
+        ids.collect()
+    }
+
     /// Reads the directory of a run, but not the directories in it.
     pub fn new(path: &Path) -> Self {
         Self::with(path, LIMITS, |_| ())
@@ -450,8 +461,8 @@ impl Log {
             if is_open {
                 problems.warning(
                     "The log has no end. Either the recorder is still running, or it was ended \
-                     without a clean stop. Then the acknowledgement output and the pulses may \
-                     still be on",
+                     without a clean stop. Then the acknowledgement output and the Frame \
+                     Triggers may still be on",
                 );
             }
         }

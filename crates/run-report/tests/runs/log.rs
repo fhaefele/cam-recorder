@@ -105,8 +105,8 @@ fn a_log_without_an_end_tells_what_can_still_be_on() {
         "Outcome: unknown - the recorder is still running or was ended without a clean stop\n";
     assert!(text.contains(outcome), "{text}");
     let warning = "Warning: The log has no end. Either the recorder is still running, or it was \
-                   ended without a clean stop. Then the acknowledgement output and the pulses may \
-                   still be on\n";
+                   ended without a clean stop. Then the acknowledgement output and the Frame Triggers \
+                   may still be on\n";
     assert!(text.contains(warning), "{text}");
     let mut run = run();
     run.stop();

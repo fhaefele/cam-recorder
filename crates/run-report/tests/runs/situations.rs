@@ -148,6 +148,16 @@ fn the_text_starts_with_the_facts_of_the_session() {
     assert!(text.contains(facts), "{text}");
 }
 
+#[test]
+fn the_cameras_come_from_the_files_if_the_log_does_not_name_them() {
+    let mut run = Run::start();
+    run.events[1]["resolved_configuration"] = json!({});
+    run.record("one", End::Valid);
+    run.stop();
+    let text = run.report().text();
+    assert!(text.contains("\n  Cameras: SYN-A, SYN-C\n"), "{text}");
+}
+
 /// The time of the button, not of a line that was written later.
 #[test]
 fn the_text_tells_when_a_recording_was_requested() {

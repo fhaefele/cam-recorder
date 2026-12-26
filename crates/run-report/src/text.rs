@@ -22,7 +22,13 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
         let duration = shown(history.since_start(last));
         let duration = format!("Duration: {duration}, from the first to the last event of the log");
         line(1, duration);
-        line(1, format!("Cameras: {}", list(history.cameras.clone())));
+        let cameras = if history.cameras.is_empty() {
+            let stored = report.stored_cameras().into_iter();
+            stored.map(str::to_owned).collect()
+        } else {
+            history.cameras.clone()
+        };
+        line(1, format!("Cameras: {}", list(cameras)));
     }
     for sentence in captures(history) {
         line(1, sentence);

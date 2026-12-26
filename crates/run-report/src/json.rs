@@ -141,7 +141,6 @@ impl<'a> Summary<'a> {
         }
         let frames = |file: &&RecordingReport| file.condition.facts()?.stored_frames();
         let (stored_frame_count, is_sum_right) = total(files.iter().filter_map(frames));
-        let cameras = facts().flat_map(|facts| &facts.cameras);
         Self {
             accepted_count: report.log.history.accepted(),
             rejected_count: report.rejected().total(),
@@ -165,9 +164,7 @@ impl<'a> Summary<'a> {
             stored_frame_count_complete: is_sum_right
                 && files.iter().all(|file| frames(file).is_some()),
             total_size_bytes: total(files.iter().filter_map(|file| file.bytes)).0,
-            hardware_ids: cameras
-                .filter_map(|camera| camera.hardware_id.as_deref())
-                .collect(),
+            hardware_ids: report.stored_cameras(),
         }
     }
 }
