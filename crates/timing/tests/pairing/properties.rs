@@ -4,7 +4,7 @@
 use std::{collections::BTreeSet, ops::RangeInclusive, time::Duration};
 
 use cam_recorder_timing::{
-    FrameRate, PairingFaultCause, PairingMonitor, SegmentProof, capture_deadline,
+    FrameRate, PairingFaultCause, PairingMonitor, PulseRun, SegmentProof, capture_deadline,
 };
 use proptest::prelude::*;
 
@@ -463,6 +463,46 @@ proptest! {
             if observed.is_err() {
                 break;
             }
+        }
+    }
+
+    /// The latencies are those of images on real hardware. Transfer and jitter take up to
+    /// a quarter of a period.
+    #[test]
+    fn undisturbed_cameras_are_compared_as_soon_as_they_are_received(
+        rate_hz in 1.0..=700.0_f64,
+        slow_ppm in slow_ppm(),
+        fast in part(),
+        first in part(),
+        cameras in prop::collection::vec(prop::collection::vec(part(), 60), 1..=4),
+        late in prop::collection::vec(part(), 200),
+        latencies in prop::collection::vec(part(), 60),
+    ) {
+        let start = limits(rate_hz).start;
+        let quarter = limits(rate_hz).period / 4;
+        let cameras = cameras.into_iter().map(|deviations| {
+            Camera::steady(60).delayed(0, deviations.iter().map(|&part| within(0..=quarter, part)))
+        });
+        let mut rig = Rig::at(rate_hz, cameras.collect());
+        rig.slow_ppm = slow_ppm;
+        let interval = PulseRun::reading_interval(rig.rate()).as_nanos() as i64;
+        let end = rig.pulses_ns().last().unwrap();
+        // The loop is a little late every time.
+        let readings = late.iter().scan(within(0..=interval, first), |began, &late| {
+            let reading = Reading::at(*began);
+            *began += interval + within(10_000..=50_000, late);
+            Some(reading)
+        });
+        rig.host = Host {
+            fast_ppm: within(-500..=500, fast),
+            readings: Some(readings.take_while(|reading| reading.began < end).collect()),
+            latencies_ns: latencies.iter().map(|&part| within(160_000..=680_000, part)).collect(),
+        };
+        let mut run = rig.begin();
+        for (index, group) in rig.groups().iter().enumerate() {
+            prop_assert!(run.observe(group).is_ok());
+            prop_assert!(!run.has_contradiction());
+            prop_assert!(index < start || run.compared_groups() as usize == index + 1);
         }
     }
 
