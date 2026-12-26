@@ -144,6 +144,10 @@ impl ImagePool {
         &self.slots.memory
     }
 
+    pub(crate) fn next_number(&self) -> u64 {
+        self.ledger.lock().next_number()
+    }
+
     /// Lets the camera process fill one more slot, if one is free.
     ///
     /// The caller has to send the grant. `None` means that leases and earlier

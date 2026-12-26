@@ -261,6 +261,43 @@ fn grants_are_accepted_in_any_order_but_only_once() {
 }
 
 #[test]
+fn a_new_camera_process_refuses_the_grants_of_the_previous_one() {
+    let pool = small_pool(3);
+    let first = connect(&pool);
+    let [used, unused] = [(); 2].map(|()| pool.grant().unwrap());
+    first.add_grant(used).unwrap();
+    let kept = pool.accept(fill(&first, 7, &[Camera1, Camera3])).unwrap();
+    drop(first);
+    pool.reclaim_granted();
+
+    let second = connect(&pool);
+    for old in [used, unused] {
+        assert_eq!(second.add_grant(old), Err(InvalidMessage::NotGranted(old)));
+    }
+    assert!(matches!(second.begin(), Err(BeginError::NoGrantedSlot)));
+    for group in [8, 9] {
+        second.add_grant(pool.grant().unwrap()).unwrap();
+        let next = pool
+            .accept(fill(&second, group, &[Camera1, Camera3]))
+            .unwrap();
+        assert_holds(&next, group);
+    }
+    assert_holds(&kept, 7);
+}
+
+#[test]
+fn a_grant_issued_while_the_pool_is_on_its_way_is_valid() {
+    let pool = small_pool(1);
+    let (recorder, camera) = UnixStream::pair().unwrap();
+    pool.send_to(&recorder).unwrap();
+    let grant = pool.grant().unwrap();
+    let camera_side = CameraPool::receive_from(&camera).unwrap();
+    camera_side.add_grant(grant).unwrap();
+    let lease = pool.accept(fill(&camera_side, 4, &[Camera1])).unwrap();
+    assert_holds(&lease, 4);
+}
+
+#[test]
 fn an_image_that_was_not_written_completely_is_not_offered() {
     let pool = small_pool(1);
     let camera_side = connect(&pool);

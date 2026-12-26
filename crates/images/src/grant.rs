@@ -7,6 +7,9 @@ use cam_recorder_model::CameraName;
 /// The recorder issues it with [`ImagePool::grant`](crate::ImagePool::grant).
 /// It is plain data for the messages between the processes. Both sides check
 /// every value they receive, so any numbers may be sent.
+///
+/// A grant is meant for the camera process that had the pool when it was
+/// issued. Every later process refuses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Grant {
     /// Which pool the slot belongs to. A changed layout gives a new pool.
@@ -40,7 +43,8 @@ pub enum InvalidMessage {
         slots: u32,
         grant: Grant,
     },
-    /// The slot is not granted, or this grant was used before.
+    /// The slot is not granted, or this grant was used before or issued for an
+    /// earlier camera process.
     NotGranted(Grant),
     /// The slot was granted before and not returned since.
     AlreadyGranted(Grant),

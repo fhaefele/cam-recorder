@@ -12,6 +12,7 @@ use cam_recorder_model::CameraName;
 
 use crate::{
     grant::{FilledSlot, Grant, InvalidMessage},
+    handover::PoolDescription,
     layout::{ImageShape, SlotLayout},
     mapping::Mapping,
     samples,
@@ -27,6 +28,8 @@ use crate::{
 pub struct CameraPool {
     generation: u64,
     slots: u32,
+    /// Lower numbers belong to grants from before this process got the pool.
+    first_number: u64,
     layout: SlotLayout,
     mapping: Mapping,
     grants: Mutex<Grants>,
@@ -48,10 +51,17 @@ struct SlotGrants {
 }
 
 impl CameraPool {
-    pub(crate) fn new(generation: u64, slots: u32, layout: SlotLayout, mapping: Mapping) -> Self {
+    pub(crate) fn new(description: PoolDescription, mapping: Mapping) -> Self {
+        let PoolDescription {
+            generation,
+            slots,
+            next_number,
+            layout,
+        } = description;
         Self {
             generation,
             slots,
+            first_number: next_number,
             layout,
             mapping,
             grants: Mutex::new(Grants {
@@ -75,7 +85,8 @@ impl CameraPool {
 
     /// Adds a slot that the recorder allows this process to fill.
     ///
-    /// Grants may arrive in another order than they were issued.
+    /// Grants may arrive in another order than they were issued. A grant from
+    /// before this process got the pool is refused, and so is a repeated one.
     pub fn add_grant(&self, grant: Grant) -> Result<(), InvalidMessage> {
         if grant.generation != self.generation {
             return Err(InvalidMessage::OtherGeneration {
@@ -94,7 +105,7 @@ impl CameraPool {
         if slot.held {
             return Err(InvalidMessage::AlreadyGranted(grant));
         }
-        if grant.number <= slot.last_number {
+        if grant.number < self.first_number || grant.number <= slot.last_number {
             return Err(InvalidMessage::NotGranted(grant));
         }
         *slot = SlotGrants {

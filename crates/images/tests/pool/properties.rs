@@ -1,4 +1,4 @@
-use cam_recorder_images::{CameraPool, FilledSlot, ImageLease, ImagePool};
+use cam_recorder_images::{CameraPool, FilledSlot, Grant, ImageLease, ImagePool};
 use cam_recorder_model::{
     CameraName::{self, Camera1, Camera2, Camera4},
     PixelFormat::{Mono8, Mono10, Mono12},
@@ -10,6 +10,8 @@ use crate::synthetic::{allocate, assert_holds, connect, fill, layout};
 #[derive(Clone, Debug)]
 enum Step {
     Grant,
+    /// Sends one of all grants so far to the camera process again.
+    RepeatGrant(usize),
     /// Fills a slot for some cameras and keeps the message.
     Fill(Vec<CameraName>),
     AbandonSlot,
@@ -25,6 +27,7 @@ fn step() -> impl Strategy<Value = Step> {
     let cameras = proptest::sample::subsequence(vec![Camera1, Camera2, Camera4], 0..=3);
     prop_oneof![
         8 => Just(Step::Grant),
+        3 => any::<usize>().prop_map(Step::RepeatGrant),
         8 => cameras.prop_map(Step::Fill),
         1 => Just(Step::AbandonSlot),
         9 => any::<usize>().prop_map(Step::Deliver),
@@ -53,6 +56,8 @@ fn new_pool(choice: usize) -> ImagePool {
 struct World {
     pool: ImagePool,
     camera_side: CameraPool,
+    /// Every grant ever issued. Each was sent once to its camera process.
+    grants: Vec<Grant>,
     /// Every message ever made, and whether it may still be accepted.
     messages: Vec<(u64, FilledSlot, bool)>,
     /// Leases of all generations with the group they belong to.
@@ -81,10 +86,16 @@ impl World {
             Step::Grant => match self.pool.grant() {
                 Some(grant) => {
                     self.camera_side.add_grant(grant).unwrap();
+                    self.grants.push(grant);
                     self.waiting += 1;
                 }
                 None => prop_assert_eq!(self.pool.usage().free, 0),
             },
+            Step::RepeatGrant(_) if self.grants.is_empty() => {}
+            Step::RepeatGrant(pick) => {
+                let grant = self.grants[pick % self.grants.len()];
+                prop_assert!(self.camera_side.add_grant(grant).is_err(), "{:?}", grant);
+            }
             Step::Fill(_) | Step::AbandonSlot if self.waiting == 0 => {
                 prop_assert!(self.camera_side.begin().is_err());
             }
@@ -146,6 +157,7 @@ proptest! {
         let mut world = World {
             camera_side: connect(&pool),
             pool,
+            grants: Vec::new(),
             messages: Vec::new(),
             leases: Vec::new(),
             waiting: 0,

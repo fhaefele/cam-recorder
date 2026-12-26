@@ -47,6 +47,11 @@ impl Ledger {
         }
     }
 
+    /// The number that the next grant will have.
+    pub fn next_number(&self) -> u64 {
+        self.next_number
+    }
+
     pub fn grant(&mut self) -> Option<Grant> {
         let slot = self.free.pop()?;
         let number = self.next_number;

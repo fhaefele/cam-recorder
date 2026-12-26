@@ -29,10 +29,21 @@ use crate::{
 };
 
 /// Marks the message and the version of its layout.
-const MARKER: u64 = u64::from_le_bytes(*b"CRSLOTS1");
-/// Marker, generation and slots, then format, width and height per camera.
-const FIELDS: usize = 3 + 3 * CameraName::ALL.len();
+const MARKER: u64 = u64::from_le_bytes(*b"CRSLOTS2");
+/// Marker, generation, slots and next grant number.
+const POOL_FIELDS: usize = 4;
+/// Format, width and height of every camera follow.
+const FIELDS: usize = POOL_FIELDS + 3 * CameraName::ALL.len();
 const MESSAGE_BYTES: usize = FIELDS * size_of::<u64>();
+
+/// What a camera process has to know about a pool.
+pub struct PoolDescription {
+    pub generation: u64,
+    pub slots: u32,
+    /// The number of the first grant that is issued after the pool was sent.
+    pub next_number: u64,
+    pub layout: SlotLayout,
+}
 
 impl ImagePool {
     /// Gives the camera process access to the slots.
@@ -40,8 +51,18 @@ impl ImagePool {
     /// The other end has to call [`CameraPool::receive_from`] at this point of
     /// the conversation. A new camera process can get the same pool again after
     /// the previous one ended. This grants no slot yet.
+    ///
+    /// Grants issued before this call are void for the new camera process. It
+    /// refuses them, because their slots may hold images by now. Grants issued
+    /// from here on are valid, even if the pool has not arrived yet. Send them
+    /// after the pool.
     pub fn send_to(&self, socket: &UnixStream) -> io::Result<()> {
-        let message = encode(self.generation(), self.slots(), self.layout());
+        let message = encode(&PoolDescription {
+            generation: self.generation(),
+            slots: self.slots(),
+            next_number: self.next_number(),
+            layout: self.layout().clone(),
+        });
         send(socket, &message, self.memory())
     }
 }
@@ -101,20 +122,26 @@ impl CameraPool {
         let mut socket = socket;
         socket.read_exact(&mut message[received..])?;
 
-        let (generation, slots, layout) = decode(&message).ok_or(ReceiveError::NotAPool)?;
-        let bytes = layout
-            .total_bytes(slots)
+        let description = decode(&message).ok_or(ReceiveError::NotAPool)?;
+        let bytes = description
+            .layout
+            .total_bytes(description.slots)
             .map_err(|_| ReceiveError::NotAPool)?;
         let mapping = Mapping::new(memory.ok_or(ReceiveError::NotAPool)?, bytes)?;
-        Ok(Self::new(generation, slots, layout, mapping))
+        Ok(Self::new(description, mapping))
     }
 }
 
-fn encode(generation: u64, slots: u32, layout: &SlotLayout) -> [u8; MESSAGE_BYTES] {
+fn encode(pool: &PoolDescription) -> [u8; MESSAGE_BYTES] {
     let mut fields = [0; FIELDS];
-    fields[..3].copy_from_slice(&[MARKER, generation, u64::from(slots)]);
-    for (camera, shape) in layout.shapes() {
-        let at = 3 + 3 * camera as usize;
+    fields[..POOL_FIELDS].copy_from_slice(&[
+        MARKER,
+        pool.generation,
+        u64::from(pool.slots),
+        pool.next_number,
+    ]);
+    for (camera, shape) in pool.layout.shapes() {
+        let at = POOL_FIELDS + 3 * camera as usize;
         fields[at..at + 3].copy_from_slice(&[
             u64::from(shape.format().significant_bits()),
             shape.width() as u64,
@@ -130,13 +157,13 @@ fn encode(generation: u64, slots: u32, layout: &SlotLayout) -> [u8; MESSAGE_BYTE
 }
 
 /// Returns nothing for a message that no recorder of this version sends.
-fn decode(message: &[u8; MESSAGE_BYTES]) -> Option<(u64, u32, SlotLayout)> {
+fn decode(message: &[u8; MESSAGE_BYTES]) -> Option<PoolDescription> {
     let mut fields = [0; FIELDS];
     let (chunks, _) = message.as_chunks();
     for (field, chunk) in fields.iter_mut().zip(chunks) {
         *field = u64::from_le_bytes(*chunk);
     }
-    let [marker, generation, slots, cameras @ ..] = fields;
+    let [marker, generation, slots, next_number, cameras @ ..] = fields;
     if marker != MARKER {
         return None;
     }
@@ -151,8 +178,12 @@ fn decode(message: &[u8; MESSAGE_BYTES]) -> Option<(u64, u32, SlotLayout)> {
         let region = ReadoutRegion::new(0, 0, width, height).ok()?;
         shapes.insert(camera, ImageShape::new(region, format).ok()?);
     }
-    let slots = u32::try_from(slots).ok().filter(|&slots| slots > 0)?;
-    Some((generation, slots, SlotLayout::new(&shapes).ok()?))
+    Some(PoolDescription {
+        generation,
+        slots: u32::try_from(slots).ok().filter(|&slots| slots > 0)?,
+        next_number,
+        layout: SlotLayout::new(&shapes).ok()?,
+    })
 }
 
 /// The recorder's pool did not arrive or cannot be used.
@@ -208,7 +239,13 @@ mod tests {
         fcntl_add_seals(&memory, seals).unwrap();
 
         let (recorder, camera) = UnixStream::pair().unwrap();
-        send(&recorder, &encode(5, 4, &layout), &memory).unwrap();
+        let description = PoolDescription {
+            generation: 5,
+            slots: 4,
+            next_number: 1,
+            layout,
+        };
+        send(&recorder, &encode(&description), &memory).unwrap();
         let pool = CameraPool::receive_from(&camera).unwrap();
 
         // Only the start of a group asks for write access.
