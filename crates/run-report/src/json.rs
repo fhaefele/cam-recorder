@@ -1,6 +1,7 @@
 //! The JSON report. Its keys are read by scripts, so they only change together
 //! with `report_format_version`. Version 1 of a report about a session is the one
 //! of the earlier recorder. The report about a single file has its own versions.
+//! Every key is always there, with nothing or zero if it has no value.
 
 use crate::{
     Condition, Excerpt, Facts, Incident, OtherRole, Outcome, RecordingReport, RequestReport,
@@ -34,17 +35,11 @@ struct Document<'a, C> {
     runtime: Runtime<'a>,
     errors: &'a [String],
     warnings: &'a [String],
-    #[serde(skip_serializing_if = "is_zero")]
     errors_omitted: u64,
-    #[serde(skip_serializing_if = "is_zero")]
     warnings_omitted: u64,
     metadata_only: bool,
     #[serde(flatten)]
     command: &'a C,
-}
-
-fn is_zero(count: &u64) -> bool {
-    *count == 0
 }
 
 fn path_of(report: &RunReport, name: &str) -> Option<String> {
@@ -349,11 +344,8 @@ struct Other<'a> {
     size_bytes: Option<u64>,
     role: &'static str,
     /// Of a settings file: whether it holds what the session applied.
-    #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     configuration_revision: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     problem: Option<&'a str>,
 }
 
@@ -398,7 +390,6 @@ struct Runtime<'a> {
     available: bool,
     size_bytes: Option<u64>,
     /// The version of a log that was not read because of it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     unsupported_event_version: Option<&'a str>,
     /// The log has one whole session and nothing in it contradicts the rest.
     session_end_known: bool,

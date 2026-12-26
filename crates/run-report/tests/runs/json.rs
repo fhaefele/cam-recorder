@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// Objects whose keys are words of the session.
-const WITH_FREE_KEYS: [&str; 9] = [
+const WITH_FREE_KEYS: [&str; 8] = [
     "summary.request_states",
     "summary.publication_counts",
     "runtime.event_counts",
@@ -18,7 +18,6 @@ const WITH_FREE_KEYS: [&str; 9] = [
     "runtime.request_sources",
     "runtime.camera_faults",
     "runtime.failures_omitted",
-    "runtime.shutdown",
 ];
 
 /// Adds the keys of an object, and those of the objects in it, as one path each.
@@ -44,6 +43,39 @@ fn keys(value: &Value, path: &str, found: &mut BTreeSet<String>) {
     }
 }
 
+/// Each object with its keys. Indented lines continue the one before.
+const KEYS: &str = "
+report: artifacts changed_during_inspection errors errors_omitted kind metadata_only
+    other_files outcome path report_format_version requests runtime summary warnings
+    warnings_omitted
+summary: accepted_count aliases_count artifact_count artifact_list_complete
+    capture_complete_count discovered_artifact_count hardware_ids inspection_error_count
+    invalid_count publication_counts rejected_count request_states stored_frame_count
+    stored_frame_count_complete total_size_bytes uninspected_artifact_count valid_count
+    validity_unavailable_count
+requests: accepted capture_acquisition_index configuration_revision configured_input
+    detected_ns event_id file line logged_cause logged_result path reason source state
+artifacts: camera_list_complete cameras condition configuration error_count event_id
+    name path problem published recording role second_name_of size_bytes warning_count
+artifacts.cameras: frame_count hardware_id
+artifacts.configuration: configuration_revision configuration_sha256 fps
+    post_trigger_frames pre_trigger_frames requested_configuration_sha256
+artifacts.recording: capture_complete completion_state event_id failure_cause valid
+other_files: configuration_revision name path problem role size_bytes state
+runtime: available camera_faults configuration_revisions event_count event_counts
+    failures failures_omitted first_monotonic_ns invalid_lines last_monotonic_ns path
+    request_decisions request_sources session_end_known session_end_unknown_reason
+    shutdown shutdown_observed size_bytes unknown_events unsupported_event_version
+runtime.shutdown: acknowledgement_output frame_triggers_stopped outstanding_segments
+    summary
+runtime.shutdown.summary: accepted incomplete publication_failures rejected
+    saved_invalid saved_valid
+runtime.configuration_revisions: configuration_revision configuration_sha256 fps
+    post_trigger_frames pre_trigger_frames requested_configuration_sha256
+runtime.failures: acquisition_index camera_ids count event event_id kind last_line
+    last_monotonic_ns line message monotonic_ns
+";
+
 /// Scripts depend on the keys. Who changes this list also has to change the
 /// version, unless a key is only added.
 #[test]
@@ -51,85 +83,26 @@ fn version_2_has_these_keys() {
     let mut run = Run::start();
     run.record("one", End::Valid);
     run.event("integrity-fault", correspondence(41));
-    run.accept("two");
     run.write("broken.h5", b"synthetic");
     run.write("note.txt", b"synthetic");
     run.tune();
     run.remove("effective-session-0001.toml");
     fs::create_dir(run.file("effective-session-0001.toml")).unwrap();
+    run.stop();
     let report = document(&run.report());
     assert_eq!(report["report_format_version"], 2);
     let mut found = BTreeSet::new();
     keys(&report, "", &mut found);
-    let expected = [
-        (
-            "",
-            "artifacts changed_during_inspection errors kind metadata_only other_files outcome \
-              path report_format_version requests runtime summary warnings",
-        ),
-        (
-            "summary",
-            "accepted_count aliases_count artifact_count artifact_list_complete \
-                     capture_complete_count discovered_artifact_count hardware_ids \
-                     inspection_error_count invalid_count publication_counts rejected_count \
-                     request_states stored_frame_count stored_frame_count_complete \
-                     total_size_bytes uninspected_artifact_count valid_count \
-                     validity_unavailable_count",
-        ),
-        (
-            "requests",
-            "accepted capture_acquisition_index configuration_revision configured_input \
-                      detected_ns event_id file line logged_cause logged_result path reason \
-                      source state",
-        ),
-        (
-            "artifacts",
-            "camera_list_complete cameras condition configuration error_count event_id \
-                       name path problem published recording role second_name_of size_bytes \
-                       warning_count",
-        ),
-        ("artifacts.cameras", "frame_count hardware_id"),
-        (
-            "artifacts.configuration",
-            "configuration_revision configuration_sha256 fps \
-                                     post_trigger_frames pre_trigger_frames \
-                                     requested_configuration_sha256",
-        ),
-        (
-            "artifacts.recording",
-            "capture_complete completion_state event_id failure_cause valid",
-        ),
-        (
-            "other_files",
-            "configuration_revision name path problem role size_bytes state",
-        ),
-        (
-            "runtime",
-            "available camera_faults configuration_revisions event_count event_counts \
-                     failures failures_omitted first_monotonic_ns invalid_lines \
-                     last_monotonic_ns path request_decisions request_sources session_end_known \
-                     session_end_unknown_reason shutdown shutdown_observed size_bytes \
-                     unknown_events",
-        ),
-        (
-            "runtime.configuration_revisions",
-            "configuration_revision configuration_sha256 fps \
-                                             post_trigger_frames pre_trigger_frames \
-                                             requested_configuration_sha256",
-        ),
-        (
-            "runtime.failures",
-            "acquisition_index camera_ids count event event_id kind \
-                              last_line last_monotonic_ns line message monotonic_ns",
-        ),
-    ];
-    let expected = expected.iter().flat_map(|(object, keys)| {
-        keys.split_whitespace().map(move |key| match *object {
-            "" => key.to_owned(),
-            object => format!("{object}.{key}"),
-        })
-    });
-    let expected: BTreeSet<_> = expected.collect();
+    let mut object = "";
+    let mut expected = BTreeSet::new();
+    for word in KEYS.split_whitespace() {
+        match word.strip_suffix(':') {
+            Some("report") => object = "",
+            Some(name) => object = name,
+            None if object.is_empty() => _ = expected.insert(word.to_owned()),
+            None => _ = expected.insert(format!("{object}.{word}")),
+        }
+    }
     let new: Vec<_> = found.difference(&expected).collect();
     let gone: Vec<_> = expected.difference(&found).collect();
     assert!(
