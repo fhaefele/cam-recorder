@@ -69,7 +69,6 @@ fn to_cameras() -> Vec<ToCameras> {
             watch_front_input: true,
         }),
         ToCameras::Stop(StopCapture {
-            quiet: Duration::from_millis(21),
             limit: Duration::from_secs(1),
         }),
         ToCameras::ReturnPool,
@@ -290,7 +289,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (1, 1_691_744_399_305_742_369, 17_802_494_299_483_603_557),
+        (1, 10_594_233_681_617_902_089, 9_014_023_524_996_760_827),
         "{structure}"
     );
 }

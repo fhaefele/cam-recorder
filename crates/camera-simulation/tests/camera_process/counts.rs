@@ -7,7 +7,7 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CounterReading, Frame, FromCameras, ImageStatus,
-    MonotonicNanos, StopCapture, ToCameras,
+    MonotonicNanos, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_camera_simulation::{
     FIRST_PULSE_COUNT, Fault, Incident, Pace, PlannedFault, Script, Step, TRANSFER_ERROR,
@@ -18,7 +18,7 @@ use crate::{
     facts, numbers,
     recorder::Recorder,
     stop,
-    support::{START, STOP, request},
+    support::{START, STOP, pool, request},
 };
 
 /// The pulses between the start and the end of a capture. The counter starts at
@@ -106,7 +106,6 @@ fn images_without_a_slot_are_counted_as_queued() {
         std::thread::sleep(Duration::from_millis(60));
         recorder.send(ToCameras::Stop(StopCapture {
             limit: Duration::from_millis(100),
-            ..STOP
         }));
         let end = loop {
             match recorder.next() {
@@ -201,12 +200,12 @@ fn the_readings_at_a_start_and_a_stop_are_the_quiet_time_apart() {
     let quiet = Duration::from_millis(120);
     let mut recorder = Recorder::start(Script::default());
     let begin = Instant::now();
-    let start = cam_recorder_camera_protocol::StartCapture { quiet, ..START };
+    let start = StartCapture { quiet, ..START };
     let _pool = recorder.capture(&request(2), 4, start);
     while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
     assert!(begin.elapsed() >= quiet);
     let begin = Instant::now();
-    recorder.send(ToCameras::Stop(StopCapture { quiet, ..STOP }));
+    recorder.send(ToCameras::Stop(STOP));
     while !matches!(recorder.next(), FromCameras::Stopped(Ok(_))) {}
     assert!(begin.elapsed() >= quiet);
 }
@@ -256,6 +255,31 @@ fn an_image_that_cannot_be_used_ends_the_groups_with_its_facts() {
         assert_eq!(groups, 0);
         assert_eq!(end.boundaries.later.cameras[&camera].received, 2);
     }
+}
+
+/// The last image can still be exposed at both readings, and nothing would show it.
+#[test]
+fn a_quiet_time_in_which_an_image_can_be_on_its_way_is_refused() {
+    let mut recorder = Recorder::start(Script::default());
+    let mut request = request(2);
+    let camera = request.cameras.get_mut(&Camera2).unwrap();
+    camera.settings.exposure_time_us = 3_000.0;
+    let opened = recorder.open(&request);
+    let shortest = opened.shortest_quiet();
+    // 5 ms are one period.
+    assert!(shortest > Duration::from_millis(8) && shortest < Duration::from_millis(9));
+    let pool = pool(request.slot_layout(&opened.applied).unwrap(), 6);
+    recorder.hand_over(&pool);
+    let start = |quiet| ToCameras::Start(StartCapture { quiet, ..START });
+    recorder.send(start(shortest - Duration::from_micros(1)));
+    let FromCameras::Started(Err(error)) = recorder.next() else {
+        panic!("it was accepted");
+    };
+    let error = error.to_string();
+    assert!(error.contains("is too short"), "{error}");
+    recorder.send(start(shortest));
+    recorder.group(&pool);
+    assert!(stop(&mut recorder, &pool).1.boundaries.settled());
 }
 
 #[test]

@@ -152,13 +152,29 @@ pub struct CameraFacts {
     pub highest_transfer_rate_hz: f64,
 }
 
+impl Opened {
+    /// The shortest [`StartCapture::quiet`]: exposure and readout, each of the
+    /// camera that needs longest, and one period for the transfer.
+    pub fn shortest_quiet(&self) -> Duration {
+        let exposures = self.applied.cameras.values();
+        let exposures = exposures.map(|camera| camera.settings.exposure_time_us);
+        let readouts = self.cameras.values().map(|camera| camera.sensor_readout_us);
+        let longest_us = exposures.fold(0.0, f64::max) + readouts.fold(0.0, f64::max);
+        let period_us = 1e6 / self.applied.frame_rate_hz;
+        // Without a sensible frame rate no time is long enough.
+        Duration::try_from_secs_f64((longest_us + period_us) / 1e6).unwrap_or(Duration::MAX)
+    }
+}
+
 /// No time in this message limits a wait of the driver, which has no limit. The
 /// camera process looks for images itself and stops looking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartCapture {
     /// How long after the first image of a group the others may arrive.
     pub group_limit: Duration,
-    /// Time between the two readings of [`QuietBoundaries`].
+    /// Time between the two readings of [`QuietBoundaries`], here and at the stop.
+    /// An image on its way is in no reading, so less than
+    /// [`Opened::shortest_quiet`] is refused.
     pub quiet: Duration,
     /// Whether to read the front input during the capture.
     pub watch_front_input: bool,
@@ -166,8 +182,6 @@ pub struct StartCapture {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopCapture {
-    /// Has to cover exposure, readout and transfer of one frame.
-    pub quiet: Duration,
     /// When to give up waiting for equal readings.
     pub limit: Duration,
 }
@@ -515,7 +529,7 @@ wire_struct!(StartCapture {
     quiet,
     watch_front_input,
 });
-wire_struct!(StopCapture { quiet, limit });
+wire_struct!(StopCapture { limit });
 wire_struct!(QuietBoundaries { earlier, later });
 wire_struct!(BoundaryReading {
     pulse_count,

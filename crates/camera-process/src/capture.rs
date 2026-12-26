@@ -39,6 +39,8 @@ struct Context<C: Cameras> {
     cameras: Arc<C>,
     shared: Arc<Shared>,
     pool: Arc<CameraPool>,
+    /// Time between two readings of the counts.
+    quiet: Duration,
     ending: AtomicBool,
     phase: Mutex<Phase>,
     deliveries: Mutex<BTreeMap<CameraName, Delivered>>,
@@ -80,6 +82,7 @@ impl<C: Cameras> Capture<C> {
             shared: Arc::clone(shared),
             deliveries: Mutex::new(deliveries.collect()),
             pool,
+            quiet: request.quiet,
             ending: AtomicBool::new(false),
             waits: AtomicU64::new(0),
         });
@@ -127,7 +130,7 @@ impl<C: Cameras> Capture<C> {
 
     /// Reads the counts until two readings agree, and at most until `limit` has
     /// passed or the process has to end. The pulses must be stopped.
-    pub fn boundaries(&self, quiet: Duration, limit: Duration) -> QuietBoundaries {
+    pub fn boundaries(&self, limit: Duration) -> QuietBoundaries {
         let give_up = Instant::now() + limit;
         let capture_ended = || self.threads.first().is_none_or(JoinHandle::is_finished);
         let mut earlier = self.context.boundary();
@@ -136,7 +139,7 @@ impl<C: Cameras> Capture<C> {
             // capture thread begins to wait between the readings, it was not
             // stuck in this moment during both.
             let waits = self.context.waits.load(SeqCst);
-            if !self.context.sleep(quiet) {
+            if !self.context.sleep(self.context.quiet) {
                 return QuietBoundaries {
                     earlier: None,
                     later: earlier,
