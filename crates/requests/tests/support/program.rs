@@ -1,0 +1,265 @@
+//! The programs that the emulator runs: a recorder that only takes requests, and a
+//! shell that can suspend it.
+
+use std::{
+    error::Error,
+    io::{self, Write},
+    os::{fd::AsFd, unix::process::CommandExt},
+    process::{Command, exit},
+    ptr,
+    sync::mpsc::Receiver,
+    thread,
+    time::{Duration, Instant},
+};
+
+use cam_recorder_config::{DeclaredSession, KeyboardBinding};
+use cam_recorder_requests::{Input, Keyboard, StopSignals};
+use rustix::{
+    fs::{Mode, OFlags, open},
+    process::{
+        Pid, Resource, Rlimit, Signal, WaitOptions, getpid, kill_process_group, setpgid, setrlimit,
+        waitpid,
+    },
+    termios::{OptionalActions, tcgetattr, tcsetattr, tcsetpgrp},
+};
+
+/// The variable that names the program to run.
+pub const PROGRAM: &str = "CAM_RECORDER_TEST_PROGRAM";
+
+/// Marks the lines that are for the test.
+pub const REPORT: &str = "@@ ";
+
+fn report(text: impl std::fmt::Display) {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "\n{REPORT}{text}").unwrap();
+    stdout.flush().unwrap();
+}
+
+/// Does nothing unless the emulator started this process.
+pub fn run() {
+    let Ok(program) = std::env::var(PROGRAM) else {
+        return;
+    };
+    // 1 also keeps the kernel from starting a crash reporter, which 0 does not.
+    let no_core_file = Rlimit {
+        current: Some(1),
+        maximum: Some(1),
+    };
+    setrlimit(Resource::Core, no_core_file).unwrap();
+    match program.split_once(' ') {
+        Some(("shell", recorder)) => shell(recorder, true),
+        Some(("shell-in-background", recorder)) => shell(recorder, false),
+        _ => match record(&program) {
+            Ok(()) => exit(0),
+            Err(error) => {
+                report(error);
+                exit(2);
+            }
+        },
+    }
+}
+
+fn binding(text: &str) -> KeyboardBinding {
+    let session = format!(
+        r#"
+        schema_version = 2
+        [hardware]
+        board_serial = "board-7"
+        frame_rate_hz = 100
+        pulse_width_us = 10
+        [camera]
+        roi = [0, 0, 640, 480]
+        [camera1]
+        hardware_id = "cam-left"
+        [camera2]
+        hardware_id = "cam-right"
+        [recording]
+        directory = "/srv/recordings"
+        pre_trigger_frames = 1
+        post_trigger_frames = 1
+        keyboard_binding = "{text}"
+        "#
+    );
+    let session = DeclaredSession::parse(session.as_bytes()).unwrap();
+    session.settings().recording.keyboard_binding.clone()
+}
+
+/// Takes inputs until it is asked to stop. `reaction` is what the first request does.
+fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
+    if reaction == "nohup" {
+        // SAFETY: Ignoring a signal has no requirements.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    }
+    let (signals, inputs) = StopSignals::install()?;
+    let chord = if reaction == "bound-to-z" {
+        "Ctrl+Z"
+    } else {
+        "Ctrl+R"
+    };
+    let keyboard = Keyboard::open(io::stdin(), &binding(chord), &signals)?;
+    report("open");
+    let mut react = Some(reaction);
+    take(&inputs, || {
+        match react.take() {
+            Some("error") => return Err("the session failed".into()),
+            Some("panic") => panic!("the session panicked"),
+            Some("panic twice") => {
+                let _second = PanicOnDrop;
+                panic!("the session panicked");
+            }
+            Some("exit") => exit(7),
+            Some("abort") => std::process::abort(),
+            Some("fault") => fault(),
+            Some("overflow") => println!("{}", overflow(1)),
+            Some("other thread") => {
+                thread::spawn(|| panic!("a writer panicked"))
+                    .join()
+                    .unwrap_err();
+                report("other thread panicked");
+            }
+            Some("stall") => stall(),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    match keyboard.close() {
+        Ok(()) => report("closed"),
+        Err(error) => report(format!("not closed: {error}")),
+    }
+    if reaction == "slow end" {
+        // Until the test has sent more signals.
+        while !matches!(inputs.recv()?, Input::Stop(stop) if format!("{:?}", stop.cause) == "Sigterm")
+        {
+        }
+        report("finished");
+    }
+    Ok(())
+}
+
+fn take(
+    inputs: &Receiver<Input>,
+    mut requested: impl FnMut() -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    loop {
+        match inputs.recv()? {
+            Input::Request(request) => {
+                report(format!("request from {:?}", request.source));
+                requested()?;
+            }
+            Input::Stop(stop) => {
+                report(format!("stop by {:?}", stop.cause));
+                return Ok(());
+            }
+            Input::KeyboardFailed(error) => return Err(error.into()),
+        }
+    }
+}
+
+struct PanicOnDrop;
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        panic!("a destructor panicked");
+    }
+}
+
+fn fault() {
+    // SAFETY: The page is not accessible, and the write ends the process. That is what
+    // a fault in a C library looks like.
+    unsafe {
+        let page = libc::mmap(
+            ptr::null_mut(),
+            4096,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        page.cast::<u8>().write_volatile(1);
+    }
+}
+
+#[allow(unconditional_recursion)]
+fn overflow(depth: u64) -> u64 {
+    let used = std::hint::black_box([depth; 64]);
+    overflow(depth + 1) + used[7]
+}
+
+/// Writes to the terminal until it takes nothing more.
+fn stall() {
+    let terminal = open(
+        "/dev/tty",
+        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let mut accepted = Instant::now();
+    while accepted.elapsed() < Duration::from_millis(300) {
+        match rustix::io::write(&terminal, &[b'.'; 512]) {
+            Ok(_) => accepted = Instant::now(),
+            Err(_) => thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    report("stalled");
+}
+
+/// Runs one job and obeys `fg` and `bg`, which it reads from the terminal.
+fn shell(recorder: &str, in_foreground: bool) -> ! {
+    let terminal = io::stdin();
+    let normal = tcgetattr(&terminal).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["program", "--exact", "--nocapture"])
+        .env(PROGRAM, recorder);
+    // SAFETY: The calls go directly to the kernel or may run in a signal handler, as a
+    // new process requires.
+    unsafe {
+        command.pre_exec(move || {
+            setpgid(None, None)?;
+            if in_foreground {
+                take_terminal(getpid(), libc::SIG_UNBLOCK);
+            }
+            Ok(())
+        });
+    }
+    let job = Pid::from_child(&command.spawn().unwrap());
+    report(format!("job {}", job.as_raw_nonzero()));
+
+    loop {
+        let (_, status) = waitpid(Some(job), WaitOptions::UNTRACED).unwrap().unwrap();
+        take_terminal(getpid(), libc::SIG_BLOCK);
+        if !status.stopped() {
+            report(format!("job ended with {:?}", status.exit_status()));
+            exit(0);
+        }
+        report("job stopped");
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).unwrap();
+        // Shells set the terminal as a job expects it.
+        tcsetattr(&terminal, OptionalActions::Now, &normal).unwrap();
+        if line.trim() == "bg" {
+            kill_process_group(job, Signal::CONT).unwrap();
+            report("job in background");
+            line.clear();
+            io::stdin().read_line(&mut line).unwrap();
+            // Like bash, which does not tell a job that is running already.
+            take_terminal(job, libc::SIG_BLOCK);
+        } else {
+            take_terminal(job, libc::SIG_BLOCK);
+            kill_process_group(job, Signal::CONT).unwrap();
+        }
+    }
+}
+
+/// Makes `job` the foreground job, which may be asked from the background.
+fn take_terminal(job: Pid, afterwards: libc::c_int) {
+    // SAFETY: A zeroed set is made valid by `sigemptyset`.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTTOU);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut());
+        tcsetpgrp(io::stdin().as_fd(), job).unwrap();
+        libc::pthread_sigmask(afterwards, &set, ptr::null_mut());
+    }
+}
