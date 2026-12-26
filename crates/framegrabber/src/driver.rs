@@ -16,7 +16,7 @@ use cam_recorder_config::Readback;
 use cam_recorder_model::CameraName;
 
 use crate::{
-    cameras::RealCameras,
+    cameras::{BUFFERS, RealCameras},
     configuration::{self, Connected},
     error::Channels,
     gpio_bank::GpioBank,
@@ -283,8 +283,10 @@ fn inspect(
     Ok(CameraFacts {
         model: CAMERA_MODEL.to_owned(),
         connector: port as u8 + 1,
+        driver_buffers: BUFFERS,
         sensor_readout_us: limits.readout_us,
-        highest_frame_rate_hz: limits.highest_rate_hz(),
+        highest_acquisition_rate_hz: limits.sensor_hz,
+        highest_transfer_rate_hz: limits.link_hz,
     })
 }
 

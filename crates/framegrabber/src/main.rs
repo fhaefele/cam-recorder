@@ -12,6 +12,8 @@ mod error;
 mod fake;
 mod gpio_bank;
 mod grabber;
+#[cfg(test)]
+mod tests;
 
 fn main() {
     cam_recorder_camera_process::run(driver::Driver::new(grabber::InstalledBoard))

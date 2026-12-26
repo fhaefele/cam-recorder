@@ -51,6 +51,8 @@ pub struct State {
     pub trouble: Option<(usize, Trouble)>,
     values: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
     pub images: BTreeMap<u32, VecDeque<Frame>>,
+    /// For the next image, once.
+    pub image_error: Option<Error>,
     pub acquiring: BTreeSet<u32>,
     pub counts: BTreeMap<(u32, &'static str), Count>,
     pub closed: bool,
@@ -130,6 +132,7 @@ impl Fake {
             trouble: None,
             values: BTreeMap::new(),
             images: BTreeMap::new(),
+            image_error: None,
             acquiring: BTreeSet::new(),
             counts: BTreeMap::new(),
             closed: false,
@@ -161,7 +164,7 @@ impl Fake {
         channel: u32,
         parameter: Parameter<T, A>,
     ) -> Option<T::Reading> {
-        self.state().get(channel, parameter.name())
+        self.state().get::<T>(channel, parameter.name())
     }
 
     /// Whether no output is on and the board was given back.
@@ -207,8 +210,8 @@ impl State {
         value.downcast_ref::<T::Reading>().cloned()
     }
 
-    /// The library stops the generators and puts the outputs to ground.
-    fn values_after_opening(&mut self) {
+    /// What the library does when it opens the board and when it closes it.
+    fn stop_and_ground(&mut self) {
         for channel in 0..4 {
             let stopped = Box::new(Reading::Known(TriggerState::SyncStop));
             self.values
@@ -234,7 +237,7 @@ impl Installation for Fake {
         if let Some((error, outputs)) = state.open_error.clone() {
             return Err(OpenFailure { error, outputs });
         }
-        state.values_after_opening();
+        state.stop_and_ground();
         Ok(self.clone())
     }
 
@@ -378,6 +381,9 @@ impl FrameGrabber for Fake {
         if !state.acquiring.contains(&channel) {
             return Err(Error::NotAcquiring { channel });
         }
+        if let Some(error) = state.image_error.take() {
+            return Err(error);
+        }
         let frame = state.images.get_mut(&channel).and_then(VecDeque::pop_front);
         Ok(frame.map(|frame| FakeImage {
             frame,
@@ -397,8 +403,10 @@ impl FrameGrabber for Fake {
 
     fn close(self) -> Result<()> {
         let closed = self.try_call(0, "close");
-        // The outputs stay as they are, so that nobody relies on this call for them.
-        self.state().closed = true;
+        let mut state = self.state();
+        state.stop_and_ground();
+        state.closed = true;
+        drop(state);
         closed
     }
 }

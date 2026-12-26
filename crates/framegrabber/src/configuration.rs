@@ -187,7 +187,7 @@ pub fn read_back(
     .map(|pixels| u64::try_from(pixels).unwrap_or(0));
     let format = grabber.read(channel, p::PIXEL_FORMAT)?;
     let settings = |readout_region| {
-        Ok(CameraSettings {
+        Ok::<_, Error>(CameraSettings {
             readout_region,
             exposure_time_us: grabber.read(channel, p::EXPOSURE_TIME)?,
             gain_db: grabber.read(channel, p::GAIN)?,

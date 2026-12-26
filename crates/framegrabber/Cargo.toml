@@ -20,5 +20,9 @@ cam-recorder-config.workspace = true
 cam-recorder-model.workspace = true
 rustix.workspace = true
 
+[dev-dependencies]
+cam-recorder-camera-supervisor.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

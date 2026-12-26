@@ -212,9 +212,11 @@ dependencies = [
  "basler-framegrabber",
  "cam-recorder-camera-process",
  "cam-recorder-camera-protocol",
+ "cam-recorder-camera-supervisor",
  "cam-recorder-config",
  "cam-recorder-model",
  "rustix",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,0 +1,595 @@
+//! The program against a frame grabber without hardware.
+
+use std::{collections::BTreeMap, time::Instant};
+
+use basler_framegrabber::{
+    Count, Counter, Error, Frame, OutputState, Value,
+    parameter::{self as p, FrontOutput, Reading, TriggerState},
+};
+use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, OpenFailure};
+use cam_recorder_camera_protocol::{
+    BoardConnection, CameraCounters, CameraError, CounterReading, ImageStatus, OpenRequest, Opened,
+    PciLink, RequestedCamera,
+};
+use cam_recorder_config::{CameraSettings, Hardware};
+use cam_recorder_model::{
+    CameraName::{self, *},
+    PixelFormat, ReadoutRegion,
+};
+
+use crate::{
+    cameras::RealCameras,
+    driver::Driver,
+    fake::{Fake, PCIE_3_X8, State, Trouble, fault},
+    gpio_bank::GpioBank,
+};
+
+/// On channels 0 and 1. The serial number that comes first as a text triggers all.
+const SERIALS: [&str; 2] = ["9002", "10001"];
+
+fn request() -> OpenRequest {
+    let camera = |serial: &str, region: [u64; 4], step: f64| RequestedCamera {
+        hardware_id: serial.to_owned(),
+        settings: CameraSettings {
+            readout_region: ReadoutRegion::new(region[0], region[1], region[2], region[3]).unwrap(),
+            exposure_time_us: 1500.0 + step,
+            gain_db: 1.5 + step,
+            black_level: 2.0 + step,
+            gamma: 1.0 + step,
+            reverse_horizontal: step == 0.0,
+            reverse_vertical: step != 0.0,
+        },
+    };
+    OpenRequest {
+        hardware: Hardware {
+            board_serial: "imaWorx SN_00AB12".to_owned(),
+            frame_rate_hz: 210.0,
+            pulse_width_us: 100.0,
+            frame_trigger_output_enabled: true,
+        },
+        pixel_format: PixelFormat::Mono12,
+        cameras: [
+            (Camera1, camera(SERIALS[0], [16, 32, 1024, 768], 0.0)),
+            (Camera2, camera(SERIALS[1], [48, 64, 1280, 512], 0.25)),
+        ]
+        .into(),
+        front_gpio_board_index: 0,
+    }
+}
+
+type Opening = Result<(RealCameras<Fake>, Opened), OpenFailure>;
+
+fn open(fake: &Fake) -> Opening {
+    Driver::new(fake.clone()).open(&request())
+}
+
+fn cameras(fake: &Fake) -> RealCameras<Fake> {
+    open(fake)
+        .unwrap_or_else(|failure| panic!("{}", failure.error))
+        .0
+}
+
+fn error(opening: Opening) -> OpenFailure {
+    match opening {
+        Ok(_) => panic!("it was opened"),
+        Err(failure) => failure,
+    }
+}
+
+#[test]
+fn every_setting_is_written_in_the_order_that_the_camera_needs() {
+    let fake = Fake::new(&SERIALS);
+    fake.put(1, p::TRIGGER_ACTIVATION, "AnyEdge".to_owned());
+    let (_cameras, opened) = open(&fake).unwrap_or_else(|failure| panic!("{}", failure.error));
+    let calls = fake.state().calls.clone();
+    assert_eq!(calls[0], r#"open Some("00ab12") ["9002", "10001"]"#);
+    let writes = |channel: u32| {
+        let start = format!("write {channel} ");
+        let writes = calls.iter().filter_map(|call| call.strip_prefix(&start));
+        writes.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        writes(1),
+        [
+            "TriggerState SyncStop",
+            "TriggerSelector FrameStart",
+            "TriggerMode Off",
+            "ExposureMode Timed",
+            "ReverseX false",
+            "ReverseY true",
+            "OffsetX 0",
+            "OffsetY 0",
+            "Width 1280",
+            "Height 512",
+            "OffsetX 48",
+            "OffsetY 64",
+            "PixelFormat Mono12",
+            "ExposureAuto Off",
+            "GainAuto Off",
+            "ExposureTime 1500.25",
+            "Gain 1.75",
+            "BlackLevel 2.25",
+            "Gamma 1.25",
+            "TestPattern Off",
+            "TriggerSource CxpTrigger0",
+            "AcquisitionFrameRateEnable false",
+            "TriggerActivation RisingEdge",
+            "TriggerMode On",
+            "TriggerState SyncStop",
+            "AreaTriggerMode Generator",
+            "TriggerOutputFrequency 210",
+            "TriggerPulseFormGenerator0Width 100",
+            // Both listen to the generator of the camera whose serial number is the
+            // first one as a text.
+            "CxpLinkTrigger0Source CamBPulseGenerator0RisingEdge",
+            "TriggerOutStatisticsSource PulseGenerator0",
+            "OverflowEventSelect IncompleteLost",
+        ]
+    );
+    let of_first = writes(0);
+    // This camera has no such setting at the moment.
+    assert!(!of_first.iter().any(|write| write.contains("Activation")));
+    assert!(of_first.contains(&"CxpLinkTrigger0Source CamBPulseGenerator0RisingEdge".to_owned()));
+    let output = "TriggerOutSelectFrontGPO0 CamBPulseGenerator0";
+    assert_eq!(of_first.last().unwrap(), output);
+
+    assert_eq!(opened.generator, Camera2);
+    assert_eq!(opened.warnings, [""; 0]);
+    let wanted = request();
+    assert_eq!(opened.applied.frame_rate_hz, 210.0);
+    for (name, serial, connector) in [(Camera1, "9002", 4), (Camera2, "10001", 3)] {
+        let applied = &opened.applied.cameras[serial];
+        assert_eq!(applied.settings, wanted.cameras[&name].settings);
+        assert_eq!(applied.pixel_format, PixelFormat::Mono12);
+        let facts = &opened.cameras[&name];
+        assert_eq!(facts.connector, connector);
+        assert_eq!(facts.sensor_readout_us, 4_700.0);
+        assert_eq!(facts.highest_acquisition_rate_hz, 260.0);
+        assert_eq!(facts.highest_transfer_rate_hz, 240.0);
+    }
+}
+
+#[test]
+fn the_frame_trigger_leaves_the_board_only_if_it_is_wanted() {
+    let fake = Fake::new(&SERIALS);
+    let mut request = request();
+    request.hardware.frame_trigger_output_enabled = false;
+    let opened = Driver::new(fake.clone()).open(&request);
+    assert!(opened.is_ok());
+    let output = fake.get(0, p::FRONT_OUTPUT_0);
+    assert_eq!(output, Some(Reading::Known(FrontOutput::Ground)));
+}
+
+/// Whichever call fails or shows another value: nothing stays on, and the error says
+/// what it was.
+#[test]
+fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
+    let fresh = || {
+        let fake = Fake::new(&SERIALS);
+        for channel in 0..2 {
+            fake.put(channel, p::TRIGGER_ACTIVATION, "AnyEdge".to_owned());
+        }
+        fake
+    };
+    let fake = fresh();
+    assert!(open(&fake).is_ok());
+    let calls = fake.state().calls.clone();
+    let mut accepted = BTreeMap::<_, Vec<String>>::new();
+    for (number, call) in calls.iter().enumerate().skip(1) {
+        for trouble in [Trouble::Error, Trouble::OtherValue] {
+            let fake = fresh();
+            fake.state().trouble = Some((number, trouble));
+            let failure = match open(&fake) {
+                Ok(_) => {
+                    accepted
+                        .entry(format!("{trouble:?}"))
+                        .or_default()
+                        .push(call.clone());
+                    continue;
+                }
+                Err(failure) => failure,
+            };
+            assert!(fake.is_given_back(), "{trouble:?} at {number}, {call}");
+            let released = failure.released.unwrap();
+            assert!(released.outputs_are_safe() && released.released.is_ok());
+            let words: Vec<_> = call.split(' ').collect();
+            let ["read" | "write", channel, parameter, ..] = words[..] else {
+                continue;
+            };
+            let text = failure.error.to_string();
+            let front = parameter.contains("Front");
+            let owner = match channel {
+                "0" if !front => "camera1",
+                "1" => "camera2",
+                _ => "",
+            };
+            // The reference input is explained instead of named.
+            let words = text.to_lowercase().replace(' ', "");
+            let named = words.contains(&parameter.to_lowercase()) || parameter == "FrontGPI";
+            assert!(named && text.contains(owner), "{call}: {text}");
+        }
+    }
+    // A camera without this setting does not need it.
+    let probe = ["read 0 TriggerActivation", "read 1 TriggerActivation"];
+    assert_eq!(accepted["Error"], probe);
+    // The rest is read after the last check, only to report it.
+    let reported = &accepted["OtherValue"];
+    let last_check = calls.iter().rposition(|call| call.contains("FrontGPO0"));
+    let after: Vec<_> = calls[last_check.unwrap() + 1..]
+        .iter()
+        .filter(|call| call.starts_with("read"))
+        .collect();
+    let (probes, reports): (Vec<_>, Vec<_>) = reported
+        .iter()
+        .partition(|call| call.contains("TriggerActivation"));
+    // Before writing and before checking, whatever it reads.
+    assert_eq!(probes, [probe, probe].concat().iter().collect::<Vec<_>>());
+    assert!(
+        reports.iter().all(|call| after.contains(call)),
+        "{reports:?}"
+    );
+}
+
+#[test]
+fn hardware_that_cannot_do_the_recording_is_refused() {
+    let check = |change: &dyn Fn(&Fake), expected: &str| {
+        let fake = Fake::new(&SERIALS);
+        change(&fake);
+        let text = error(open(&fake)).error.to_string();
+        assert!(text.contains(expected), "{text}");
+        assert!(fake.is_given_back());
+    };
+    check(
+        &|fake| fake.state().clock_hz = 125_000_000,
+        "camera1 counts 125000000 ticks per second, expected 1000000000",
+    );
+    check(
+        &|fake| {
+            fake.state().bank = GpioBank {
+                outputs: "in",
+                ..GpioBank::REQUIRED
+            }
+        },
+        "must be configured se,pu,ni; persistent gpioTool settings are se,pu,in",
+    );
+    check(
+        &|fake| fake.put(0, p::FRONT_INPUTS, 0b1101),
+        "Front GPI1 known-high reference is low",
+    );
+    check(
+        &|fake| fake.state().cameras[1].model = "Another".to_owned(),
+        "unsupported camera model Another of camera2, expected a2A2448-210cm",
+    );
+    check(
+        &|fake| {
+            fake.state().cameras.pop();
+        },
+        "missing required cameras 10001",
+    );
+    check(
+        &|fake| fake.put(1, p::RESULTING_ACQUISITION_FRAME_RATE, 209.99),
+        "camera2 cannot deliver 210 Hz with the applied settings: its sensor reaches 209.99 Hz",
+    );
+    check(
+        &|fake| fake.put(0, p::RESULTING_TRANSFER_FRAME_RATE, 105.0),
+        "camera1 cannot deliver 210 Hz with the applied settings: its connection to the frame \
+         grabber carries 105.00 Hz",
+    );
+    check(
+        &|fake| fake.put(1, p::RESULTING_TRANSFER_FRAME_RATE, f64::NAN),
+        "camera2 reports the unusable BslResultingTransferFrameRate NaN",
+    );
+    let single = PciLink {
+        lanes: 1,
+        ..PCIE_3_X8
+    };
+    check(
+        &|fake| {
+            fake.state().connection = Some(BoardConnection {
+                current: PciLink {
+                    gigatransfers_per_s: 2.5,
+                    ..single
+                },
+                highest: PCIE_3_X8,
+            });
+        },
+        "over PCIe 2.5 GT/s x1",
+    );
+}
+
+#[test]
+fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
+    for (connection, expected) in [
+        (
+            Some(BoardConnection {
+                current: PciLink {
+                    lanes: 4,
+                    ..PCIE_3_X8
+                },
+                highest: PCIE_3_X8,
+            }),
+            "connected with PCIe 8 GT/s x4, but supports 8 GT/s x8",
+        ),
+        (None, "a synthetic reason"),
+    ] {
+        let fake = Fake::new(&SERIALS);
+        fake.state().connection = connection;
+        let (_, opened) = open(&fake).unwrap_or_else(|failure| panic!("{}", failure.error));
+        assert_eq!(opened.warnings.len(), 1);
+        assert!(
+            opened.warnings[0].contains(expected),
+            "{:?}",
+            opened.warnings
+        );
+    }
+}
+
+#[test]
+fn a_board_that_was_not_opened_reports_what_is_known_of_its_outputs() {
+    let cause = Error::MissingCameras {
+        missing: vec!["10001".to_owned()],
+        found: vec!["9002".to_owned()],
+    };
+    let missing = CameraError::CamerasMissing {
+        missing: vec!["10001".to_owned()],
+    };
+    let with_cleanup = Error::Cleanup {
+        cause: Some(Box::new(cause.clone())),
+        failures: vec![Error::Driver {
+            channel: None,
+            fault: fault("still open"),
+        }],
+    };
+    for (library, outputs, safe, given_back) in [
+        (cause.clone(), OutputState::Untouched, None, true),
+        (cause.clone(), OutputState::Grounded, Some(true), true),
+        (cause, OutputState::Unknown, Some(false), true),
+        (with_cleanup, OutputState::Grounded, Some(true), false),
+    ] {
+        let fake = Fake::new(&SERIALS);
+        fake.state().open_error = Some((library, outputs));
+        let failure = error(open(&fake));
+        assert_eq!(failure.error, missing);
+        let released = failure.released;
+        assert_eq!(
+            released.as_ref().map(|report| report.outputs_are_safe()),
+            safe
+        );
+        if let Some(report) = released {
+            let text = report.released.err().map(|error| error.to_string());
+            assert_eq!(text.is_none(), given_back);
+            assert!(text.is_none_or(|text| text.contains("still open")));
+        }
+    }
+}
+
+#[test]
+fn a_cleanup_tries_every_step_and_reports_each() {
+    let fake = Fake::new(&SERIALS);
+    let report = Driver::new(fake.clone()).clean_up();
+    assert!(report.outputs_are_safe() && report.released.is_ok());
+    let calls = fake.state().calls.clone();
+    assert_eq!(
+        calls,
+        [
+            "open None []",
+            "write 0 TriggerState SyncStop",
+            "write 1 TriggerState SyncStop",
+            "write 0 TriggerOutSelectFrontGPO1 GND",
+            "close 0",
+        ]
+    );
+    for number in 1..calls.len() {
+        let fake = Fake::new(&SERIALS);
+        fake.state().trouble = Some((number, Trouble::Error));
+        let report = Driver::new(fake.clone()).clean_up();
+        assert_eq!(fake.state().calls, calls);
+        let failed = [
+            report.triggers_stopped.is_err(),
+            report.acknowledgement_low.is_err(),
+            report.released.is_err(),
+        ];
+        assert_eq!(failed, [number < 3, number == 3, number == 4]);
+    }
+}
+
+#[test]
+fn a_stop_reaches_every_camera_although_one_fails() {
+    let fake = Fake::new(&SERIALS);
+    let cameras = cameras(&fake);
+    cameras.start_acquisition().unwrap();
+    cameras.start_triggers().unwrap();
+    let state = |channel| fake.get(channel, p::TRIGGER_STATE);
+    // Only the generator that both listen to.
+    assert_eq!(state(1), Some(Reading::Known(TriggerState::Active)));
+    assert_eq!(state(0), Some(Reading::Known(TriggerState::SyncStop)));
+
+    let fail_next = || {
+        let mut state = fake.state();
+        state.trouble = Some((state.calls.len(), Trouble::Error));
+    };
+    fail_next();
+    assert!(cameras.stop_triggers().is_err());
+    assert_eq!(state(1), Some(Reading::Known(TriggerState::SyncStop)));
+    fail_next();
+    assert!(cameras.stop_acquisition().is_err());
+    assert_eq!(fake.state().acquiring, [0].into());
+    cameras.stop_acquisition().unwrap();
+    cameras.close().unwrap();
+    assert!(fake.state().closed);
+}
+
+#[test]
+fn images_arrive_with_their_facts_or_with_what_was_wrong() {
+    let fake = Fake::new(&SERIALS);
+    let cameras = cameras(&fake);
+    cameras.start_acquisition().unwrap();
+    let frame = Frame {
+        number: 7,
+        missing_before: 2,
+        lost_since_start: 5,
+        ticks: 123_456,
+        bytes: 6,
+    };
+    fake.state().images.insert(1, [frame].into());
+    let wait = |camera: CameraName| cameras.wait_image(camera, Instant::now());
+    assert_eq!(cameras.waiting_images(Camera2), Ok(1));
+    assert_eq!(cameras.lost_images(Camera2), Ok(31));
+    assert!(wait(Camera1).unwrap().is_none());
+    let image = wait(Camera2).unwrap().unwrap();
+    let facts = image.facts();
+    assert_eq!((facts.number, facts.transferred_ns), (7, 123_456));
+    assert_eq!((facts.missing_before, facts.lost), (2, 5));
+    assert_eq!(image.pixels(), [1; 6]);
+    image.release().unwrap();
+    assert!(wait(Camera2).unwrap().is_none());
+
+    let failed_buffer = ImageStatus::FailedBuffer;
+    let short = Error::TransferSize {
+        channel: 1,
+        number: 8,
+        expected: 6,
+        actual: 4,
+    };
+    let not_returned = Error::Cleanup {
+        cause: Some(Box::new(short.clone())),
+        failures: vec![Error::BufferNotReturned {
+            channel: 1,
+            fault: fault("occupied"),
+        }],
+    };
+    let driver = Error::Driver {
+        channel: Some(1),
+        fault: fault("no transfer"),
+    };
+    for (error, number, status, code, text) in [
+        (short, Some(8), ImageStatus::Incomplete, None, "camera2"),
+        (
+            not_returned,
+            Some(8),
+            ImageStatus::Incomplete,
+            None,
+            "occupied",
+        ),
+        (
+            Error::MissingTimestamp {
+                channel: 1,
+                number: 9,
+            },
+            Some(9),
+            failed_buffer,
+            None,
+            "camera2",
+        ),
+        (
+            Error::Discontinuity {
+                channel: 1,
+                previous: 9,
+                actual: 3,
+            },
+            Some(3),
+            failed_buffer,
+            None,
+            "camera2",
+        ),
+        (driver, None, failed_buffer, Some(-7), "no transfer"),
+    ] {
+        fake.state().image_error = Some(error);
+        let Err(image) = wait(Camera2) else {
+            panic!("it was delivered");
+        };
+        assert_eq!(
+            (image.number, image.status, image.error_code),
+            (number, status, code)
+        );
+        assert!(image.error.to_string().contains(text), "{}", image.error);
+    }
+}
+
+#[test]
+fn counters_come_from_the_channel_that_counts() {
+    let fake = Fake::new(&SERIALS);
+    let cameras = cameras(&fake);
+    let count = |channel, counter: Counter, count| {
+        let mut state: std::sync::MutexGuard<'_, State> = fake.state();
+        state.counts.insert((channel, counter.name()), count);
+    };
+    for channel in 0..2 {
+        let base = 10 * (channel + 1);
+        count(channel, Counter::PacketBufferOverflows, Count::Valid(base));
+        count(channel, Counter::FramesLost, Count::Overflowed);
+        count(channel, Counter::TriggerAcksMissing, Count::Valid(base + 3));
+        count(channel, Counter::PulsesIn, Count::Valid(base + 4));
+        count(channel, Counter::PulsesOut, Count::Valid(base + 5));
+    }
+    fake.put(1, p::TRIGGER_EXCEEDED_PERIOD_LIMITS, true);
+    let value = CounterReading::Value;
+    let of_listener = CameraCounters {
+        packet_buffer_overflows: value(10),
+        frames_lost: CounterReading::Overflowed,
+        // It cannot be read, which is no error.
+        frames_corrupt: CounterReading::Unavailable,
+        trigger_acks_missing: value(13),
+        period_limit_exceeded: value(0),
+        pulses_in: value(14),
+        ..CameraCounters::default()
+    };
+    assert_eq!(cameras.counters(Camera1), of_listener);
+    let of_generator = CameraCounters {
+        packet_buffer_overflows: value(20),
+        trigger_acks_missing: value(23),
+        period_limit_exceeded: value(1),
+        pulses_in: value(24),
+        pulses_out: value(25),
+        missed_triggers: value(71),
+        missing_response: value(1),
+        ..of_listener
+    };
+    assert_eq!(cameras.counters(Camera2), of_generator);
+    assert_eq!(cameras.pulse_count(), Ok(25));
+}
+
+#[test]
+fn front_input_and_acknowledgement_use_the_wires_of_the_rig() {
+    let fake = Fake::new(&SERIALS);
+    let cameras = cameras(&fake);
+    for (inputs, level) in [(0b0011, true), (0b1110, false)] {
+        fake.put(0, p::FRONT_INPUTS, inputs);
+        assert_eq!(cameras.front_input(), Ok(level));
+    }
+    let output = || fake.get(0, p::FRONT_OUTPUT_1);
+    cameras.set_acknowledgement(true).unwrap();
+    assert_eq!(output(), Some(Reading::Known(FrontOutput::FrontInput1)));
+    cameras.set_acknowledgement(false).unwrap();
+    assert_eq!(output(), Some(Reading::Known(FrontOutput::Ground)));
+    // Without the reference the output would stay low and nobody would notice.
+    fake.put(0, p::FRONT_INPUTS, 0b0001);
+    let error = cameras.set_acknowledgement(true).unwrap_err();
+    assert!(error.to_string().contains("reference is low"));
+    cameras.set_acknowledgement(false).unwrap();
+}
+
+#[test]
+fn errors_name_the_camera_and_both_values() {
+    let fake = Fake::new(&SERIALS);
+    let differs = Error::Readback {
+        channel: 1,
+        parameter: p::GAIN.name(),
+        requested: Value::Float(1.75),
+        actual: Value::Float(2.5),
+        tolerance: None,
+    };
+    fake.state().open_error = Some((differs, OutputState::Untouched));
+    // Nothing is connected to a name before the board is open.
+    let CameraError::SettingDiffers {
+        camera,
+        setting,
+        requested,
+        actual,
+    } = error(open(&fake)).error
+    else {
+        panic!("another error");
+    };
+    assert_eq!((camera, setting.as_str()), (None, "Gain"));
+    assert_eq!((requested.as_str(), actual.as_str()), ("1.75", "2.5"));
+}

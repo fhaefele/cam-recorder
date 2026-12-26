@@ -1,0 +1,51 @@
+//! The program as the recorder starts it. With the SDK it would open a board.
+#![cfg(not(feature = "sdk"))]
+
+use std::time::{Duration, Instant};
+
+use cam_recorder_camera_protocol::{OpenRequest, RequestedCamera};
+use cam_recorder_camera_supervisor::{CameraProgram, Event, Exit, Limits, Supervisor};
+use cam_recorder_config::{CameraSettings, Hardware};
+use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
+
+#[test]
+fn it_refuses_to_open_cameras_and_ends_in_order() {
+    let camera = RequestedCamera {
+        hardware_id: "synthetic-camera".to_owned(),
+        settings: CameraSettings {
+            readout_region: ReadoutRegion::new(0, 0, 64, 32).unwrap(),
+            exposure_time_us: 500.0,
+            gain_db: 0.0,
+            black_level: 0.0,
+            gamma: 1.0,
+            reverse_horizontal: false,
+            reverse_vertical: false,
+        },
+    };
+    let request = OpenRequest {
+        hardware: Hardware {
+            board_serial: "synthetic-board".to_owned(),
+            frame_rate_hz: 60.0,
+            pulse_width_us: 100.0,
+            frame_trigger_output_enabled: false,
+        },
+        pixel_format: PixelFormat::Mono8,
+        cameras: [(CameraName::Camera1, camera)].into(),
+        front_gpio_board_index: 0,
+    };
+    let program = CameraProgram {
+        path: env!("CARGO_BIN_EXE_cam-recorder-framegrabber").into(),
+        ..CameraProgram::default()
+    };
+    let device = tempfile::NamedTempFile::new().unwrap();
+    let mut supervisor = Supervisor::new(program, device.path(), Limits::default()).unwrap();
+    let mut process = supervisor.start().unwrap();
+    process.open(request).unwrap();
+    let event = process.next(Instant::now() + Duration::from_secs(30));
+    let Ok(Some(Event::Opened(Err(error)))) = event else {
+        panic!("unexpected {event:?}");
+    };
+    assert_eq!(error.to_string(), "built without the Framegrabber SDK");
+    let end = process.finish();
+    assert!(matches!(end.exit, Exit::Reason(_)), "{:?}", end.exit);
+}

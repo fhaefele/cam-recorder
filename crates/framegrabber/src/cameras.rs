@@ -10,7 +10,7 @@ use basler_framegrabber::{
     },
 };
 use cam_recorder_camera_process::{Cameras, CapturedImage, ImageFacts};
-use cam_recorder_camera_protocol::{CameraCounters, CameraError, CounterReading};
+use cam_recorder_camera_protocol::{CameraCounters, CameraError, CounterReading, FailedImage};
 use cam_recorder_model::CameraName;
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Images of each camera that the board can write before one has to be taken.
-const BUFFERS: u32 = 10;
+pub const BUFFERS: u32 = 10;
 /// Front input 0 receives the recording requests.
 const RECORDING_REQUEST: u32 = 1 << 0;
 
@@ -61,7 +61,7 @@ impl<G: FrameGrabber> RealCameras<G> {
 }
 
 /// A counter that cannot be read is not an error of the capture.
-fn reading<T>(result: Result<T>, known: impl FnOnce(T) -> CounterReading) -> CounterReading {
+fn reading<T>(result: Result<T, Error>, known: impl FnOnce(T) -> CounterReading) -> CounterReading {
     result.map_or(CounterReading::Unavailable, known)
 }
 
@@ -94,9 +94,10 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
         &self,
         camera: CameraName,
         deadline: Instant,
-    ) -> Result<Option<Self::Image<'_>>, CameraError> {
+    ) -> Result<Option<Self::Image<'_>>, FailedImage> {
         let image = self.grabber.wait_image(self.channel(camera)?, deadline);
-        Ok(self.named(image)?.map(|image| RealImage {
+        let image = image.map_err(|error| self.channels.failed_image(error))?;
+        Ok(image.map(|image| RealImage {
             image,
             channels: &self.channels,
         }))

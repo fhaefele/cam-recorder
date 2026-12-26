@@ -6,7 +6,7 @@ use basler_framegrabber::{
     Error,
     parameter::{FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1},
 };
-use cam_recorder_camera_protocol::CameraError;
+use cam_recorder_camera_protocol::{CameraError, FailedImage, ImageStatus};
 use cam_recorder_model::CameraName;
 
 /// These belong to the whole board, whichever channel an error names.
@@ -72,6 +72,17 @@ impl Channels {
         }
     }
 
+    /// The facts of an image that the library could not deliver.
+    pub fn failed_image(&self, error: Error) -> FailedImage {
+        let (number, status, error_code) = image_facts(&error);
+        FailedImage {
+            number,
+            status,
+            error_code,
+            error: self.error(error),
+        }
+    }
+
     /// The other texts name a camera only by its channel.
     fn name_channels(&self, mut text: String) -> String {
         for (channel, camera) in &self.0 {
@@ -81,5 +92,21 @@ impl Channels {
             );
         }
         text
+    }
+}
+
+fn image_facts(error: &Error) -> (Option<u64>, ImageStatus, Option<i32>) {
+    match error {
+        Error::TransferSize { number, .. } => (Some(*number), ImageStatus::Incomplete, None),
+        Error::MissingTimestamp { number, .. } => (Some(*number), ImageStatus::FailedBuffer, None),
+        Error::Discontinuity { actual, .. } => (Some(*actual), ImageStatus::FailedBuffer, None),
+        Error::Driver { fault, .. } | Error::BufferNotReturned { fault, .. } => {
+            (None, ImageStatus::FailedBuffer, Some(fault.code))
+        }
+        Error::BoardUnusable { cause }
+        | Error::Cleanup {
+            cause: Some(cause), ..
+        } => image_facts(cause),
+        _ => (None, ImageStatus::FailedBuffer, None),
     }
 }
