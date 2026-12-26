@@ -10,7 +10,8 @@ use std::{
 };
 
 /// Answers with images that exist at the same time, from reading the samples
-/// until the browser has taken the files. Each can hold about 150 MB.
+/// until the browser has taken the files. Each can hold about 9 bytes per pixel:
+/// 180 MB for four cameras with 2448 x 2048 pixels, and never more than 400 MB.
 const MAX_ANSWERS: usize = 4;
 /// How long a request waits for its turn.
 const LONGEST_WAIT: Duration = Duration::from_secs(1);

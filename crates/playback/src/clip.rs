@@ -11,8 +11,12 @@ use std::{fmt, path::Path, sync::Arc};
 
 /// An answer has one image of each camera.
 pub(crate) const MAX_CAMERAS: usize = 8;
-/// Samples of all cameras at one position.
-const MAX_GROUP_BYTES: u64 = 96 << 20;
+/// The images of all cameras at one position, as they are shown. A packet has
+/// room for them even if they cannot be compressed. Four cameras with
+/// 2448 x 2048 pixels need less than half of it.
+const MAX_GROUP_BYTES: u64 = 128 << 20;
+/// Coloured marks need this many. Stored samples have one or two.
+const SHOWN_BYTES_PER_PIXEL: u64 = 3;
 
 /// By what the images of several cameras are put side by side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,11 +242,8 @@ fn cameras(contents: &Contents) -> Result<Vec<ClipCamera>, String> {
     }
     let mut bytes = contents.cameras.iter().map(|camera| {
         let images = camera.stored_images.as_ref()?;
-        let sample_bytes = camera.pixel_format()?.bytes_per_sample() as u64;
-        images
-            .width
-            .checked_mul(images.height)?
-            .checked_mul(sample_bytes)
+        let pixels = images.width.checked_mul(images.height)?;
+        pixels.checked_mul(SHOWN_BYTES_PER_PIXEL)
     });
     let total = bytes.try_fold(0_u64, |total, bytes| total.checked_add(bytes?));
     if total.is_none_or(|total| total > MAX_GROUP_BYTES) {

@@ -92,6 +92,38 @@ proptest! {
     }
 }
 
+/// Whoever sends the files relies on this limit.
+#[test]
+fn files_of_pure_noise_are_hardly_larger_than_their_samples() {
+    let (width, height) = (612, 512);
+    // A generator with a period of 2^32.
+    let mut state = 1_u32;
+    let mut noise = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) as u16
+    };
+    let deep: Vec<_> = (0..width * height).map(|_| noise() >> 4).collect();
+    let low: Vec<_> = deep.iter().map(|sample| (sample >> 4) as u8).collect();
+    let twelve = Image {
+        width,
+        height,
+        samples: Samples::Sixteen {
+            samples: &deep,
+            bits: 12,
+        },
+    };
+    let marks = Settings::from_json(r#"{"clipping": true, "edges": true}"#).unwrap();
+    for (image, settings, bytes_per_pixel) in [
+        (eight(&low, width), Settings::default(), 1),
+        (twelve, Settings::default(), 2),
+        (eight(&low, width), marks, 3),
+    ] {
+        let bytes = png(&image, &settings, Reduction::None).len();
+        let samples = bytes_per_pixel * width * height;
+        assert!(bytes < samples + samples / 100, "{bytes} for {samples}");
+    }
+}
+
 #[test]
 fn higher_levels_brighten_dark_samples_more() {
     let samples = [0, 10, 100, 255];
