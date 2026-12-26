@@ -104,9 +104,9 @@ pub struct PulseRun {
 }
 
 impl PulseRun {
-    /// Call it for the start that `capture` names, directly before the pulses start. `baseline` is read after the
-    /// driver was opened, because opening it generates pulses that no camera
-    /// answers.
+    /// Call it for the start that `capture` names, directly before the pulses start.
+    /// `baseline` is read after the driver was opened, because opening it generates pulses
+    /// that no camera answers.
     ///
     /// # Panics
     ///
