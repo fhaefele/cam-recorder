@@ -35,11 +35,16 @@ fn is_started_as_a_camera_process() {
     send_all(&socket, &hello).unwrap();
     socket.read_exact(&mut [0; Hello::BYTES]).unwrap();
     let mut reader = MessageReader::new();
-    let message = reader.read(&socket).unwrap();
-    assert_eq!(message, Some(ToCameras::TakePool));
+    let mut next = || loop {
+        let message = reader.read(&socket).unwrap().unwrap();
+        if !matches!(message, ToCameras::Alive { .. }) {
+            return message;
+        }
+    };
+    assert_eq!(next(), ToCameras::TakePool);
     let pool = CameraPool::receive_from(&socket).unwrap();
     send_all(&socket, &encode(FromCameras::PoolTaken).unwrap()).unwrap();
-    let Some(ToCameras::Grants(grants)) = reader.read(&socket).unwrap() else {
+    let ToCameras::Grants(grants) = next() else {
         panic!("no grants");
     };
     for grant in grants {
@@ -72,7 +77,7 @@ fn is_started_as_a_camera_process() {
     });
     send_all(&socket, &encode(group).unwrap()).unwrap();
     // Until the recorder closes the connection.
-    let _ = socket.read(&mut [0]);
+    while matches!(socket.read(&mut [0; 64]), Ok(1..)) {}
 }
 
 #[test]

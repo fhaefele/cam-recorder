@@ -4,10 +4,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How old the first message may get before no more are read.
+/// How old the first message may get during a capture before no more are read.
 ///
 /// The camera process ends itself if nobody reads for some seconds. It could not
-/// know that the recorder hangs if a thread read on for it.
+/// know that nobody takes its images if a thread read on for the recorder. Without a
+/// capture the recorder may be busy for as long as it likes.
 const OLDEST: Duration = Duration::from_secs(1);
 /// Bounds the memory if the camera process sends without end. Far more than what
 /// arrives within [`OLDEST`].
@@ -22,6 +23,7 @@ pub fn inbox<T>() -> (Sender<T>, Receiver<T>) {
         state: Mutex::new(State {
             messages: VecDeque::new(),
             is_closed: false,
+            is_capturing: false,
         }),
         changed: Condvar::new(),
     });
@@ -46,6 +48,8 @@ struct Shared<T> {
 struct State<T> {
     messages: VecDeque<(Instant, T)>,
     is_closed: bool,
+    /// Whether [`OLDEST`] applies.
+    is_capturing: bool,
 }
 
 /// Why there is no message.
@@ -63,6 +67,11 @@ impl<T> Shared<T> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn set_capturing(&self, is_capturing: bool) {
+        self.lock().is_capturing = is_capturing;
+        self.changed.notify_one();
+    }
+
     fn close(&self) {
         self.lock().is_closed = true;
         self.changed.notify_one();
@@ -77,12 +86,19 @@ impl<T> Sender<T> {
         self.0.changed.notify_one();
         while !state.is_closed
             && let Some((added, _)) = state.messages.front()
-            && (added.elapsed() > OLDEST || state.messages.len() >= MOST)
+            && ((state.is_capturing && added.elapsed() > OLDEST) || state.messages.len() >= MOST)
         {
             let woken = self.0.changed.wait(state);
             state = woken.unwrap_or_else(PoisonError::into_inner);
         }
         !state.is_closed
+    }
+}
+
+impl<T> Sender<T> {
+    /// No more images come from the capture.
+    pub fn capture_has_ended(&self) {
+        self.0.set_capturing(false);
     }
 }
 
@@ -93,6 +109,11 @@ impl<T> Drop for Sender<T> {
 }
 
 impl<T> Receiver<T> {
+    /// Says whether the recorder has to take the messages promptly from now on.
+    pub fn set_capturing(&self, is_capturing: bool) {
+        self.0.set_capturing(is_capturing);
+    }
+
     /// The next message. Returns one that is there also if the time is over.
     pub fn receive(&self, until: Instant) -> Result<T, Nothing> {
         let mut state = self.0.lock();

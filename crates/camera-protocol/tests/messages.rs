@@ -78,6 +78,7 @@ fn to_cameras() -> Vec<ToCameras> {
         },
         ToCameras::LowerAcknowledgement,
         ToCameras::Close,
+        ToCameras::Alive { read: 1 << 40 },
     ]
 }
 
@@ -97,6 +98,7 @@ fn from_cameras() -> Vec<FromCameras> {
     let boundaries = || QuietBoundaries {
         earlier: Some(reading(3)),
         later: reading(4),
+        is_complete: true,
     };
     let failed = || FailedImage {
         number: Some(17),
@@ -222,8 +224,9 @@ fn from_cameras() -> Vec<FromCameras> {
         },
         FromCameras::InputFailed(error()),
         FromCameras::Fault(CaptureFault::Image {
-            camera: CameraName::Camera4,
+            camera: CameraName::Camera3,
             image: failed(),
+            others: BTreeMap::from([(CameraName::Camera4, failed())]),
         }),
         FromCameras::Fault(CaptureFault::Other(error())),
         FromCameras::CleanedUp(report()),
@@ -307,7 +310,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (3, 3_740_452_144_710_215_510, 6_217_005_817_955_985_691),
+        (7, 1_951_461_345_455_404_512, 4_054_339_808_993_154_513),
         "{structure}"
     );
 }
@@ -405,13 +408,19 @@ fn only_two_equal_readings_without_waiting_images_are_settled() {
             (CameraName::Camera2, Deliveries { received, queued }),
         ]),
     };
-    let settled = |earlier, later| QuietBoundaries { earlier, later }.settled();
+    let boundaries = |earlier, later, is_complete| QuietBoundaries {
+        earlier,
+        later,
+        is_complete,
+    };
+    let settled = |earlier, later| boundaries(earlier, later, true).settled();
     let twice = |reading: BoundaryReading| settled(Some(reading.clone()), reading);
     let error = || CameraError::Failed("unreadable".to_owned());
 
     let quiet = reading(Ok(40), 9, Ok(0));
     assert!(twice(quiet.clone()));
     assert!(!settled(None, quiet.clone()));
+    assert!(!boundaries(Some(quiet.clone()), quiet.clone(), false).settled());
     for later in [reading(Ok(41), 9, Ok(0)), reading(Ok(40), 10, Ok(0))] {
         assert!(!settled(Some(quiet.clone()), later));
     }

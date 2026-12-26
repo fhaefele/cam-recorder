@@ -15,11 +15,7 @@ use rustix::{
     io::retry_on_intr,
 };
 
-use crate::{
-    outbox::{Outbox, Reading},
-    outputs::Outputs,
-    session::Work,
-};
+use crate::{outbox::Outbox, outputs::Outputs, session::Work};
 
 /// How long the process may take to stop the hardware and end once it has to.
 ///
@@ -113,7 +109,6 @@ pub fn watch(
         tv_sec: 0,
         tv_nsec: CHECK_INTERVAL.subsec_nanos().into(),
     };
-    let mut reading = Reading::default();
     while alarm.raised().is_none() {
         let mut polled = [
             PollFd::new(&sources.socket, PollFlags::RDHUP),
@@ -127,7 +122,7 @@ pub fn watch(
             alarm.raise(ExitReason::RecorderGone);
         } else if signal {
             alarm.raise(ExitReason::Terminated);
-        } else if reading.has_stopped(&sources.socket, out) {
+        } else if out.has_stopped() {
             alarm.raise(ExitReason::RecorderNotReading);
         }
     }
