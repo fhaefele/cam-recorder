@@ -540,6 +540,38 @@ fn a_gap_does_not_move_the_view_of_native_pixels() {
     assert_eq!(browser.run(place), before);
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_adjustment_during_a_change_of_the_order_is_applied() {
+    let recording = Recording::simple(5);
+    let directory = tempfile::tempdir().unwrap();
+    let url = serve(write(directory.path(), std::slice::from_ref(&recording)));
+    let mut browser = Chromium::start();
+    browser.prepare(
+        "const load = window.fetch;
+         window.fetch = async (url, options) => {
+           const answer = await load(url, options);
+           if (url.includes('alignment=recorded')) await new Promise(go => { window.go = go; });
+           return answer;
+         };",
+    );
+    browser.open(&url);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let samples = format!("JSON.stringify(({SHOWN})[0].samples)");
+    let plain = browser.run(&samples);
+    browser.click("#about");
+    browser.click("#align");
+    browser.wait_for("Boolean(window.go)");
+    browser.click("#adjust");
+    browser.click("#hdr");
+    browser.run("(() => { const go = window.go; window.go = null; go(); return 0; })()");
+    browser.wait_for("document.querySelector('#alignment').textContent.endsWith('diagnostic')");
+    browser.wait_for("Boolean(window.go)");
+    browser.run("(() => { window.go(); return 0; })()");
+    browser.wait_for(&format!("{samples} !== {:?}", plain.as_str().unwrap()));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+}
+
 /// The page works without a network, and at any size.
 #[test]
 #[ignore = "needs a Chromium"]

@@ -22,9 +22,11 @@ let recording = null;
 let change = null;
 /** The reductions of the images that were asked for last. */
 let reductions = [];
+/** Counts how often the same images had to look different. */
+let looks = 0;
 
 const stage = new Stage($('stage'), () => {
-  if (stage.reductions().some((needed, camera) => needed < reductions[camera])) playhead.refresh();
+  if (stage.reductions().some((needed, camera) => needed < reductions[camera])) refresh();
 });
 const playhead = new Playhead({
   draw: frame => stage.draw(frame, playhead.source.order),
@@ -57,6 +59,13 @@ function openRecording(opened) {
   showRecording();
 }
 
+/** Shows the same position with other adjustments or in another size. */
+function refresh() {
+  looks += 1;
+  // It would only disturb a change of the order, which looks after this itself.
+  if (change === null) playhead.refresh();
+}
+
 /** The positions of the recording in one order, for the playhead. */
 function source(order) {
   const {collection_id, recording_id, [order]: positions} = recording;
@@ -83,6 +92,7 @@ async function changeOrder(order) {
   playhead.pause();
   const next = source(order);
   const position = old.first + playhead.wanted - next.first;
+  const looksBefore = looks;
   const {signal} = change = new AbortController();
   showRecording();
   say('Changing playback alignment…');
@@ -97,6 +107,7 @@ async function changeOrder(order) {
   if (signal.aborted) return;
   change = null;
   showRecording();
+  if (looks !== looksBefore) playhead.refresh();
   if (problem) complain(`Cannot change playback alignment: ${problem.message}`);
 }
 
@@ -202,7 +213,7 @@ $('fps').addEventListener('input', event => {
 $('show-recorded').addEventListener('click', () => changeOrder('recorded'));
 $('align').addEventListener('change', event => changeOrder(event.target.checked ? 'timestamps' : 'recorded'));
 $('hdr-level').addEventListener('input', () => { $('hdr').checked = true; });
-$('adjustments').addEventListener('input', () => playhead.refresh());
+$('adjustments').addEventListener('input', refresh);
 
 addEventListener('keydown', event => {
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
