@@ -57,7 +57,34 @@ impl ImageShape {
     pub const fn bytes(self) -> usize {
         self.bytes
     }
+
+    /// How many parts of the image can be copied independently of each other.
+    pub const fn parts(self) -> usize {
+        self.bytes.div_ceil(self.part_bytes())
+    }
+
+    /// The bytes of one part, which begins with a whole word. It is empty from the
+    /// number [`Self::parts`] on.
+    pub(crate) fn part(self, number: usize) -> Range<usize> {
+        let position = |number: usize| number.saturating_mul(self.part_bytes()).min(self.bytes);
+        position(number)..position(number.saturating_add(1))
+    }
+
+    const fn part_bytes(self) -> usize {
+        let least = self.bytes.div_ceil(MAX_PARTS).next_multiple_of(PAGE_BYTES);
+        if least > PART_BYTES {
+            least
+        } else {
+            PART_BYTES
+        }
+    }
 }
+
+/// A thread that is held up delays only its part. Smaller ones make the copy of a
+/// group no faster.
+const PART_BYTES: usize = 1 << 20;
+/// The finished parts of an image are the bits of one number.
+pub(crate) const MAX_PARTS: usize = u64::BITS as usize;
 
 /// Where the images of one group lie within a slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,12 +131,6 @@ impl SlotLayout {
 
     pub(crate) fn placement(&self, camera: CameraName) -> Option<Placement> {
         self.images.get(&camera).copied()
-    }
-
-    pub(crate) fn placements(&self) -> impl Iterator<Item = (CameraName, Placement)> + '_ {
-        self.images
-            .iter()
-            .map(|(&camera, &placement)| (camera, placement))
     }
 
     /// The bytes of a whole slot within the pool.
@@ -173,8 +194,9 @@ mod tests {
         .unwrap();
 
         let ranges: Vec<_> = layout
-            .placements()
-            .map(|(camera, image)| (camera, image.offset, image.offset + image.shape.bytes()))
+            .images
+            .iter()
+            .map(|(&camera, image)| (camera, image.offset, image.offset + image.shape.bytes()))
             .collect();
         assert_eq!(
             ranges,

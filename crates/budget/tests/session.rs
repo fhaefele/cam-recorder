@@ -256,7 +256,7 @@ impl BusySession {
 
     /// Takes the next group from the SDK, but only if there is a slot for it.
     fn capture(&mut self) -> Result<(), BeginError> {
-        let mut slot = self.camera_side.begin()?;
+        let slot = self.camera_side.begin()?;
         for image in slot.images() {
             let samples = vec![self.next_group; image.shape().bytes()];
             image.fill(&samples).unwrap();

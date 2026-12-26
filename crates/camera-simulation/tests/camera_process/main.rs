@@ -4,6 +4,7 @@ mod counts;
 mod ending;
 mod outputs;
 mod recorder;
+mod session_facts;
 #[path = "../support/mod.rs"]
 mod support;
 
@@ -19,8 +20,12 @@ use cam_recorder_camera_simulation::{
     Script, Setting, Step,
 };
 use cam_recorder_images::ImagePool;
-use cam_recorder_model::CameraName::{self, Camera1, Camera2, Camera3};
+use cam_recorder_model::{
+    CameraName::{self, Camera1, Camera2, Camera3},
+    ReadoutRegion,
+};
 use proptest::prelude::*;
+use rustix::process::{Pid, Resource, Rlimit, prlimit};
 
 use crate::{
     recorder::{Recorder, accept},
@@ -109,15 +114,18 @@ fn two_captures_deliver_every_image_and_count_every_pulse() {
         let (rest, end) = stop(&mut recorder, &pool);
         (pulse, received) = (pulse + rest, received + rest);
         assert!(end.boundaries.settled());
-        assert!(end.lost.values().all(|&lost| lost == 0));
+        assert!(end.lost.values().all(|lost| *lost == Ok(0)));
         let count = Deliveries {
             received,
-            queued: 0,
+            queued: Ok(0),
         };
         let later = end.boundaries.later;
-        assert!(later.cameras.values().all(|&camera| camera == count));
+        assert!(later.cameras.values().all(|camera| *camera == count));
         // The counter has wrapped.
-        assert_eq!(later.pulse_count, (FIRST_PULSE_COUNT + pulse) % (1 << 16));
+        assert_eq!(
+            later.pulse_count,
+            Ok((FIRST_PULSE_COUNT + pulse) % (1 << 16))
+        );
         pool.reclaim_granted();
         recorder.send(ToCameras::ReturnPool);
         assert_eq!(recorder.next(), FromCameras::PoolReturned(Ok(())));
@@ -222,17 +230,44 @@ fn a_silent_camera_ends_the_groups_with_the_images_of_the_others() {
     let (group, images) = recorder.group(&pool);
     assert_eq!(group.frames[&Camera1], Frame::Missing);
     assert_images(&images, &[(Camera2, 4), (Camera3, 4)].into());
-    let FromCameras::Fault(error) = recorder.next() else {
+    let FromCameras::Fault(fault) = recorder.next() else {
         panic!("no fault");
     };
     assert_eq!(
-        error.to_string(),
+        fault.error().to_string(),
         "camera1 delivered no image within 40 ms after the others"
     );
     let (groups, end) = stop(&mut recorder, &pool);
     assert_eq!(groups, 0);
     let received = |camera| end.boundaries.later.cameras[&camera].received;
     assert_eq!([Camera1, Camera2, Camera3].map(received), [3, 4, 4]);
+    close(recorder);
+}
+
+/// All threads exist from the start on. Nothing can refuse one in the middle of a
+/// recording, and images of several parts still arrive whole.
+#[test]
+fn a_capture_needs_no_new_threads() {
+    let mut request = request(2);
+    for camera in request.cameras.values_mut() {
+        camera.settings.readout_region = ReadoutRegion::new(0, 0, 1100, 500).unwrap();
+    }
+    let mut recorder = Recorder::start(Script::default());
+    let pool = recorder.default_capture(&request);
+    assert!(pool.layout().shapes().all(|(_, shape)| shape.parts() > 1));
+    recorder.group(&pool);
+    // Counts all threads of the user, so this process gets no other one.
+    let none = Rlimit {
+        current: Some(1),
+        maximum: Some(1),
+    };
+    let process = Pid::from_child(&recorder.process);
+    prlimit(Some(process), Resource::Nproc, none).unwrap();
+    for pulse in 2..=6 {
+        let (_, images) = recorder.group(&pool);
+        assert_images(&images, &[(Camera1, pulse), (Camera2, pulse)].into());
+    }
+    assert!(stop(&mut recorder, &pool).1.boundaries.settled());
     close(recorder);
 }
 
@@ -530,7 +565,7 @@ fn lost_images_are_counted_when_nobody_takes_them() {
     });
     let pool = recorder.capture(&request(2), 1, START);
     let (_, held) = recorder.group(&pool);
-    std::thread::sleep(Duration::from_millis(5 * (BUFFERS as u64 + 10)));
+    std::thread::sleep(Duration::from_millis(5 * (u64::from(BUFFERS) + 10)));
     drop(held);
     let lost = loop {
         let (group, _) = recorder.group(&pool);
@@ -540,7 +575,7 @@ fn lost_images_are_counted_when_nobody_takes_them() {
         }
     };
     assert!(lost.lost >= lost.missing_before);
-    assert!(lost.number > BUFFERS as u64);
+    assert!(lost.number > u64::from(BUFFERS));
 }
 
 /// Messages of a recorder in any order, with a part of them destroyed.

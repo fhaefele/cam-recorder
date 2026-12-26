@@ -19,7 +19,7 @@ use std::env;
 pub use board::Board;
 pub use cameras::{
     BUFFERS, FIRST_PULSE_COUNT, JITTER_NS, SimulatedCameras, SimulatedDriver, SimulatedImage,
-    TOLERANCE, readout_us,
+    TOLERANCE, TRANSFER_ERROR, readout_us,
 };
 pub use picture::{sample, stored};
 pub use script::{

@@ -929,7 +929,7 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
                 from: time,
                 to: time,
             },
-            8 => FromCameras::Fault(failed()),
+            8 => FromCameras::Fault(failed().into()),
             _ => FromCameras::CleanedUp(report.clone()),
         };
         encode(message).unwrap()

@@ -90,7 +90,7 @@ pub fn stored(group: u64, camera: CameraName, shape: ImageShape) -> Vec<u8> {
 
 /// Fills the images of `cameras` with those of `group`.
 pub fn fill(pool: &CameraPool, group: u64, cameras: &[CameraName]) -> FilledSlot {
-    let mut slot = pool.begin().unwrap();
+    let slot = pool.begin().unwrap();
     for image in slot.images() {
         let (camera, shape) = (image.camera(), image.shape());
         if cameras.contains(&camera) {

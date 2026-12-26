@@ -129,6 +129,7 @@ struct Open<C: Cameras> {
     layout: Option<SlotLayout>,
     /// As applied.
     frame_rate_hz: f64,
+    shortest_quiet: Duration,
     capture: Option<Capture<C>>,
 }
 
@@ -186,6 +187,7 @@ impl<D: CameraDriver> Session<D> {
                     cameras,
                     layout: request.slot_layout(&opened.applied),
                     frame_rate_hz: opened.applied.frame_rate_hz,
+                    shortest_quiet: opened.shortest_quiet(),
                     capture: None,
                 });
                 Ok(opened)
@@ -222,6 +224,12 @@ impl<D: CameraDriver> Session<D> {
                 "the image slots do not fit the applied settings",
             ));
         }
+        if request.quiet < open.shortest_quiet {
+            return Err(CameraError::failed(format_args!(
+                "a quiet time of {:?} is too short, exposure, readout and one period take {:?}",
+                request.quiet, open.shortest_quiet
+            )));
+        }
         let started = open.start_capture(&shared, pool, request);
         started.map_err(|error| match open.end_capture() {
             Ok(()) => error,
@@ -235,19 +243,18 @@ impl<D: CameraDriver> Session<D> {
         let Some(capture) = &open.capture else {
             return Err(not_now("no capture is running"));
         };
-        let stopped = outputs.turn_off(Output::Pulses);
-        let boundaries = capture.boundaries(request.quiet, request.limit);
+        let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
+        let boundaries = capture.boundaries(request.limit);
         // Last, because the driver can still lose an image of the last pulses.
         let layout = open.layout.iter().flat_map(SlotLayout::shapes);
         let lost = layout
-            .map(|(camera, _)| Ok((camera, open.cameras.lost_images(camera)?)))
-            .collect::<Result<_, CameraError>>();
-        let ended = open.end_capture();
-        stopped?;
-        ended?;
+            .map(|(camera, _)| (camera, open.cameras.lost_images(camera)))
+            .collect();
         Ok(CaptureEnd {
-            boundaries: boundaries?,
-            lost: lost?,
+            triggers_stopped,
+            boundaries,
+            lost,
+            acquisition_stopped: open.end_capture(),
         })
     }
 
@@ -313,13 +320,13 @@ impl<C: Cameras> Open<C> {
         let capture = Capture::start(&self.cameras, shared, pool, self.frame_rate_hz, request);
         let capture = self.capture.insert(capture.map_err(CameraError::failed)?);
         let limit = BASELINE_LIMIT.max(2 * request.quiet);
-        let boundaries = capture.boundaries(request.quiet, limit)?;
+        let boundaries = capture.boundaries(limit);
         // It must not go on without somebody who takes the images.
         capture.check()?;
         if !boundaries.settled() {
-            return Err(CameraError::failed(
-                "images or pulses arrive although the generator is stopped",
-            ));
+            let arriving = "images or pulses arrive although the generator is stopped";
+            let error = boundaries.failure().cloned();
+            return Err(error.unwrap_or_else(|| CameraError::failed(arriving)));
         }
         let still_on = |error: CameraError, off: Result<_, CameraError>| match off {
             Ok(_) => error,
