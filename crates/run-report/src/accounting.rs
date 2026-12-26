@@ -2,7 +2,7 @@
 
 use crate::{
     Condition, Excerpt, Facts,
-    history::{History, LoggedRequest},
+    history::{History, LoggedConflict, LoggedRequest},
     problems::{Problems, Severity, shortened},
 };
 use cam_recorder_events::{HostNanos, LoggedRecording, PerCamera, RecordingResult};
@@ -29,8 +29,8 @@ pub enum RequestState {
     /// The log says that the recording was stored, but its file still has the
     /// name of an unfinished one.
     Unpublished,
-    /// There is a published recording, but the log does not say that it was
-    /// stored.
+    /// There is a recording, but the log has no result for it, says that storing
+    /// it failed, or is damaged where it should prove the rest.
     Unconfirmed,
     /// The recording is there under a name that it was not stored with.
     Renamed,
@@ -352,15 +352,15 @@ impl Judge<'_> {
                 self.with_file(file, is_unfinished, renamed.is_some())
             }
         };
-        // No state that proves something survives a log that contradicts itself.
         let (state, reason) = match &self.request.conflict {
-            Some(found) if !is_worse_than_a_conflict(state) => {
-                let reason = format!("line {} of the log {}", found.line, found.conflict);
-                if found.can_be_damage {
-                    (RequestState::Unconfirmed, Some(reason))
+            Some(found) if hides(found, state) => {
+                let state = if found.can_be_damage {
+                    RequestState::Unconfirmed
                 } else {
-                    (RequestState::Contradictory, Some(reason))
-                }
+                    RequestState::Contradictory
+                };
+                let reason = format!("line {} of the log {}", found.line, found.conflict);
+                (state, Some(reason))
             }
             _ => (state, reason),
         };
@@ -625,16 +625,25 @@ impl Judge<'_> {
     }
 }
 
-/// These say more about the recording than that the log contradicts itself.
-fn is_worse_than_a_conflict(state: RequestState) -> bool {
-    matches!(
+/// Whether a contradiction in the log says more about a recording than its
+/// state. A state that calls it stored as the log says proves nothing then.
+fn hides(found: &LoggedConflict, state: RequestState) -> bool {
+    let is_proven = matches!(
+        state,
+        RequestState::Valid
+            | RequestState::Invalid
+            | RequestState::Incomplete
+            | RequestState::Doubtful
+    );
+    let is_about_file = matches!(
         state,
         RequestState::Missing
             | RequestState::Replaced
             | RequestState::Damaged
             | RequestState::Unreadable
             | RequestState::Unsupported
-    )
+    );
+    is_proven || !found.can_be_damage && !is_about_file
 }
 
 struct Differences(Vec<String>);

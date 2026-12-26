@@ -471,3 +471,42 @@ fn full(path: &Path) -> PathBuf {
     };
     full.unwrap_or_else(|_| path.to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// The recorder can write while the report is made.
+    #[test]
+    fn a_change_during_the_report_makes_the_outcome_unknown() {
+        let session = concat!(
+            r#"{"event":"session-start","event_version":2,"monotonic_ns":5,"#,
+            r#""acquisition_index":1,"configuration_revision":0,"#,
+            r#""configuration_path":"/etc/syn.toml","run_directory":"/data/syn"}"#,
+            "\n",
+            r#"{"event":"shutdown-complete","event_version":2,"monotonic_ns":9,"#,
+            r#""acquisition_index":1,"configuration_revision":0,"summary":{"accepted":0,"#,
+            r#""saved_valid":0,"saved_invalid":0,"incomplete":0,"publication_failures":0,"#,
+            r#""rejected":0},"acknowledgement_output":"low","frame_triggers_stopped":true,"#,
+            r#""outstanding_segments":0}"#,
+            "\n"
+        );
+        let changes: [fn(&Path); 4] = [
+            |run| fs::write(run.join("clip.incomplete.h5"), "").unwrap(),
+            |run| fs::write(run.join("notes"), "longer than before").unwrap(),
+            |run| fs::remove_file(run.join("notes")).unwrap(),
+            |run| fs::rename(run.join("notes"), run.join("other")).unwrap(),
+        ];
+        for change in changes {
+            let run = tempfile::tempdir().unwrap();
+            fs::write(run.path().join(LOG_NAME), session).unwrap();
+            fs::write(run.path().join("notes"), "short").unwrap();
+            let report = RunReport::new(run.path());
+            assert_eq!(report.outcome(), Outcome::Complete, "{:?}", report.errors());
+            let report = RunReport::with_pause(run.path(), || change(run.path()));
+            assert_eq!(report.outcome(), Outcome::Unknown);
+            assert!(report.warnings()[0].starts_with("Files changed"));
+        }
+    }
+}
