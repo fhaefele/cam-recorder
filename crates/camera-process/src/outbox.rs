@@ -18,8 +18,9 @@ use crate::{alarm::Alarm, spawn};
 ///
 /// It has to be longer than an honest pause. A disk can stall for some seconds
 /// when it frees space or wakes up, and so can a computer that runs out of
-/// memory. The groups of that time fit into the image pool. A recorder that is
-/// silent for longer has lost its images anyway, and the hardware runs for nobody.
+/// memory. Images are lost long before this limit, when all slots of the pool and
+/// the buffers of the driver are full. But the recorder can still end the session
+/// itself then. After the limit the hardware runs for nobody.
 pub const READING_LIMIT: Duration = Duration::from_secs(10);
 /// Bounds the memory if the recorder sends requests and does not read the
 /// answers. The cameras cannot send so many within the time limit.

@@ -36,7 +36,8 @@ impl Role {
 pub enum ExitReason {
     /// As the recorder asked, and after a report.
     Finished,
-    /// Image memory could not be protected or freed.
+    /// Image memory could not be protected or freed. The process ends at once then,
+    /// so the outputs may still be on, as after [`Self::OutputsUnknown`].
     ImageMemory,
     /// The recorder ended or closed the connection.
     RecorderGone,
