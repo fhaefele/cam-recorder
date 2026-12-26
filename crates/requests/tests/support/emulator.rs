@@ -84,6 +84,7 @@ impl Emulator {
             .stdin(program_side.try_clone().unwrap())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        let has_terminal = program != "other session";
         let blocks_signals = program == "blocked signals";
         // SAFETY: The calls may run in a signal handler, as a new process requires.
         unsafe {
@@ -97,7 +98,9 @@ impl Emulator {
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                 setsid()?;
-                ioctl_tiocsctty(std::io::stdin().as_fd())?;
+                if has_terminal {
+                    ioctl_tiocsctty(std::io::stdin().as_fd())?;
+                }
                 Ok(())
             });
         }

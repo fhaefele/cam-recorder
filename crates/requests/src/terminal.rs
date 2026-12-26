@@ -79,8 +79,14 @@ impl Terminal {
         self.0.as_fd()
     }
 
+    /// Whether keys go to this process and not to another job. Fails if the terminal
+    /// belongs to another session, or to none.
+    pub fn has_foreground(&self) -> Result<bool, Errno> {
+        has_foreground(self.as_fd())
+    }
+
     pub fn is_in_foreground(&self) -> bool {
-        is_in_foreground(self.as_fd())
+        self.has_foreground() == Ok(true)
     }
 
     /// Whether the window or connection behind the terminal was closed.
@@ -308,7 +314,7 @@ impl Mode {
         let terminal = self.terminal.as_fd();
         without_job_control(|| {
             // Another job sets the terminal as it needs it.
-            let is_ours = is_in_foreground(terminal);
+            let is_ours = has_foreground(terminal) != Ok(false);
             // First, because it never waits.
             let settings = if is_ours {
                 tcsetattr(terminal, OptionalActions::Now, &self.settings_before)
@@ -332,9 +338,8 @@ impl Mode {
     }
 }
 
-fn is_in_foreground(terminal: BorrowedFd<'_>) -> bool {
-    // A terminal that does not control this process has no jobs to tell apart.
-    tcgetpgrp(terminal).map_or(true, |group| group == getpgrp())
+fn has_foreground(terminal: BorrowedFd<'_>) -> Result<bool, Errno> {
+    Ok(tcgetpgrp(terminal)? == getpgrp())
 }
 
 pub fn is_closed(terminal: BorrowedFd<'_>) -> bool {

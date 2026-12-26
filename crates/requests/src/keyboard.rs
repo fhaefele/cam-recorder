@@ -83,10 +83,10 @@ impl Keyboard {
         if !isatty(terminal) {
             return Err(KeyboardError::NoTerminal);
         }
-        if open_terminal(terminal)?.is_in_foreground() {
-            Ok(())
-        } else {
-            Err(KeyboardError::Background)
+        match open_terminal(terminal)?.has_foreground() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(KeyboardError::Background),
+            Err(_) => Err(KeyboardError::OtherSession),
         }
     }
 
@@ -376,6 +376,9 @@ pub enum KeyboardError {
     NoTerminal,
     /// The recorder runs in the background, so keys go to the shell.
     Background,
+    /// The terminal does not control the recorder, for example under `setsid` or in some
+    /// containers. Nothing then tells whether another program is using it.
+    OtherSession,
     NoAnswer,
     NoProtocol,
     /// The terminal knows the protocol but does not tell when a key is released.
@@ -396,6 +399,10 @@ impl fmt::Display for KeyboardError {
             Self::Background => (
                 "keyboard requests require the recorder to run in the foreground of its terminal",
                 "Start it without &",
+            ),
+            Self::OtherSession => (
+                "keyboard requests require the terminal that controls the recorder",
+                "Start it from the shell of that terminal, without setsid",
             ),
             Self::NoAnswer => (
                 "keyboard requests require a terminal supporting the Kitty keyboard protocol, \

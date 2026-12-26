@@ -478,6 +478,20 @@ fn a_recorder_started_in_the_background_is_refused() {
 }
 
 #[test]
+fn a_terminal_of_another_session_is_refused() {
+    let mut terminal = Emulator::start("other session", Protocol::Complete);
+    assert_eq!(terminal.wait_for_end().code(), Some(2));
+    assert_eq!(
+        terminal.reported,
+        [
+            "keyboard requests require the terminal that controls the recorder. Start it from \
+             the shell of that terminal, without setsid, or set recording.keyboard_enabled = false"
+        ]
+    );
+    terminal.wait_for_normal_mode();
+}
+
+#[test]
 fn a_stalled_terminal_delays_neither_requests_nor_the_end() {
     let mut terminal = open("stall");
     terminal.press(&[REQUEST, RELEASE].concat());
