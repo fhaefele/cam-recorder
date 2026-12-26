@@ -1,5 +1,6 @@
 //! The camera process, seen from the other end of its socket.
 
+mod accounting;
 mod counts;
 mod ending;
 mod outputs;
@@ -230,9 +231,7 @@ fn a_silent_camera_ends_the_groups_with_the_images_of_the_others() {
     let (group, images) = recorder.group(&pool);
     assert_eq!(group.frames[&Camera1], Frame::Missing);
     assert_images(&images, &[(Camera2, 4), (Camera3, 4)].into());
-    let FromCameras::Fault(fault) = recorder.next() else {
-        panic!("no fault");
-    };
+    let fault = recorder.fault();
     assert_eq!(
         fault.error().to_string(),
         "camera1 delivered no image within 40 ms after the others"

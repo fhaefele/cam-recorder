@@ -11,8 +11,8 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CompletedGroup, ExitReason, FromCameras, Hello, MessageReader, OpenRequest, Opened, Role,
-    StartCapture, ToCameras, encode,
+    CaptureFault, CompletedGroup, ExitReason, FromCameras, Hello, MessageReader, OpenRequest,
+    Opened, Role, StartCapture, ToCameras, encode,
 };
 use cam_recorder_camera_simulation::Script;
 use cam_recorder_images::{ImageLease, ImagePool};
@@ -135,6 +135,18 @@ impl Recorder {
         loop {
             match self.next() {
                 FromCameras::Group(group) => return accept(pool, group),
+                FromCameras::Started(Ok(_)) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// The next message, which has to be a fault. The answer to the start may still come
+    /// before it.
+    pub fn fault(&mut self) -> CaptureFault {
+        loop {
+            match self.next() {
+                FromCameras::Fault(fault) => return fault,
                 FromCameras::Started(Ok(_)) => {}
                 other => panic!("unexpected {other:?}"),
             }

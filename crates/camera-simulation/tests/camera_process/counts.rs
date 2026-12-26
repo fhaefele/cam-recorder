@@ -289,9 +289,7 @@ fn silence_of_all_cameras_is_a_fault_with_all_counts() {
         assert_eq!(numbers(&recorder.group(&pool).0.frames), [number; 2]);
     }
     let begin = Instant::now();
-    let FromCameras::Fault(fault) = recorder.next() else {
-        panic!("no fault");
-    };
+    let fault = recorder.fault();
     assert!(begin.elapsed() < Duration::from_secs(1));
     assert_eq!(
         fault,
@@ -474,7 +472,7 @@ fn an_image_that_cannot_be_used_ends_the_groups_with_its_facts() {
             image,
             others: BTreeMap::new(),
         };
-        assert_eq!(recorder.next(), FromCameras::Fault(fault));
+        assert_eq!(recorder.fault(), fault);
         let (groups, end) = stop(&mut recorder, &pool);
         assert_eq!(groups, 0);
         assert_eq!(end.boundaries.later.cameras[&camera].received, 2);
@@ -493,11 +491,11 @@ fn a_fault_names_every_image_of_the_group_that_failed() {
     for _ in 0..2 {
         recorder.group(&pool);
     }
-    let FromCameras::Fault(CaptureFault::Image {
+    let CaptureFault::Image {
         camera,
         image,
         others,
-    }) = recorder.next()
+    } = recorder.fault()
     else {
         panic!("no fault of an image");
     };
@@ -531,9 +529,7 @@ fn a_missing_camera_is_reported_without_a_free_slot() {
         let _held = recorder.group(&pool);
         std::thread::sleep(limit + wait);
         recorder.send(ToCameras::Stop(SHORT_STOP));
-        let FromCameras::Fault(fault) = recorder.next() else {
-            panic!("no fault after {wait:?}");
-        };
+        let fault = recorder.fault();
         let missing = "camera2 delivered no image within 40 ms after the others";
         assert_eq!(fault.error().to_string(), missing);
         let FromCameras::Stopped(Ok(end)) = recorder.next() else {
@@ -655,7 +651,7 @@ fn an_image_that_cannot_be_given_back_ends_the_groups() {
         assert!(images.image(Camera2).is_some());
     }
     let fault = CaptureFault::Other(CameraError::Failed(text));
-    assert_eq!(recorder.next(), FromCameras::Fault(fault));
+    assert_eq!(recorder.fault(), fault);
     let (groups, end) = stop(&mut recorder, &pool);
     assert_eq!(groups, 0);
     assert_eq!(end.boundaries.later.cameras[&Camera2].received, 2);
