@@ -10,7 +10,7 @@ use crate::{
     timeline::Timeline,
     value::Value,
 };
-use std::{fmt, io, path::Path, sync::Arc, thread};
+use std::{fmt, fs::File, io, path::Path, sync::Arc, thread};
 use toml::de::{DeTable, DeValue};
 
 /// The layout version that this program reads and writes.
@@ -126,7 +126,17 @@ struct Loaded {
 impl Recording {
     /// Reads and checks everything but the images.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
-        let file = PinnedFile::open(path).map_err(|error| OpenError {
+        Self::of_pinned(path, PinnedFile::open(path))
+    }
+
+    /// Like [`open`](Self::open) for a file that the caller opened and checked.
+    /// Of the path only the name counts.
+    pub fn of_open_file(path: &Path, file: File) -> Result<Self, OpenError> {
+        Self::of_pinned(path, PinnedFile::of(file))
+    }
+
+    fn of_pinned(path: &Path, file: io::Result<PinnedFile>) -> Result<Self, OpenError> {
+        let file = file.map_err(|error| OpenError {
             file_bytes: None,
             problem: OpenProblem::File(error),
         })?;
