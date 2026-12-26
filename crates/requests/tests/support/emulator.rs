@@ -14,7 +14,9 @@ use rustix::{
     fs::{Mode, OFlags, fcntl_setfl, open},
     process::{Pid, Signal, ioctl_tiocsctty, kill_process, setsid},
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
-    termios::{InputModes, OptionalActions, Termios, tcgetattr, tcsetattr},
+    termios::{
+        InputModes, OptionalActions, OutputModes, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+    },
 };
 
 use super::program::{PROGRAM, REPORT};
@@ -244,6 +246,19 @@ impl Emulator {
     pub fn reset_settings(&self) {
         let terminal = self.program_side.as_ref().unwrap();
         tcsetattr(terminal, OptionalActions::Now, &self.before).unwrap();
+    }
+
+    /// Lets programs read only if `count` bytes have arrived.
+    pub fn read_in_blocks(&self, count: u8) {
+        let terminal = self.program_side.as_ref().unwrap();
+        let mut settings = tcgetattr(terminal).unwrap();
+        settings.special_codes[SpecialCodeIndex::VMIN] = count;
+        tcsetattr(terminal, OptionalActions::Now, &settings).unwrap();
+    }
+
+    pub fn processes_output(&self) -> bool {
+        let settings = tcgetattr(self.program_side.as_ref().unwrap()).unwrap();
+        settings.output_modes.contains(OutputModes::OPOST)
     }
 
     /// Whether the settings of the kernel for this terminal differ from the start.

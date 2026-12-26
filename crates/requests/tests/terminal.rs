@@ -160,6 +160,7 @@ fn the_terminal_is_restored_however_the_program_ends() {
         ("panic twice", None, Some(Signal::ABORT)),
         ("exit", Some(7), None),
         ("abort", None, Some(Signal::ABORT)),
+        ("abort with blocked signals", None, Some(Signal::ABORT)),
         ("fault", None, Some(Signal::SEGV)),
         ("fault with blocked signals", None, Some(Signal::SEGV)),
         ("overflow", None, Some(Signal::ABORT)),
@@ -357,6 +358,15 @@ fn settings_that_another_program_leaves_do_not_cost_a_request() {
 }
 
 #[test]
+fn single_keys_arrive_after_another_program_read_in_blocks() {
+    let mut terminal = open("");
+    terminal.read_in_blocks(64);
+    request(&mut terminal);
+    terminal.press(CTRL_C);
+    assert!(terminal.wait_for_end().success());
+}
+
+#[test]
 fn a_child_process_leaves_the_terminal_to_the_recorder() {
     let mut terminal = open("fork");
     request(&mut terminal);
@@ -533,6 +543,17 @@ fn a_recorder_in_the_background_leaves_none_of_its_own_settings() {
     terminal.press("bg as it is\n");
     terminal.wait_for("job in background");
     terminal.wait_for_normal_mode();
+}
+
+#[test]
+fn settings_that_another_job_has_changed_stay() {
+    let mut terminal = open("shell ");
+    terminal.signal_job(Signal::STOP);
+    terminal.wait_for("job stopped");
+    terminal.press("bg and read\n");
+    terminal.wait_for("job in background");
+    terminal.wait_for_features(0);
+    assert!(!terminal.processes_output());
 }
 
 #[test]

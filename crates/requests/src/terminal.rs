@@ -310,10 +310,25 @@ fn this_thread() -> i32 {
 }
 
 impl Mode {
+    /// Whether keys arrive as the recorder needs them.
     fn is_in_force(&self) -> bool {
+        tcgetattr(self.terminal.as_fd()).is_ok_and(|now| self.reads_keys(&now))
+    }
+
+    fn reads_keys(&self, now: &Termios) -> bool {
+        let same_code = |code| now.special_codes[code] == self.settings.special_codes[code];
+        now.input_modes == self.settings.input_modes
+            && now.local_modes == self.settings.local_modes
+            && same_code(SpecialCodeIndex::VMIN)
+            && same_code(SpecialCodeIndex::VTIME)
+    }
+
+    /// Whether nobody has changed the settings since the recorder did.
+    fn is_untouched(&self) -> bool {
         tcgetattr(self.terminal.as_fd()).is_ok_and(|now| {
-            now.input_modes == self.settings.input_modes
-                && now.local_modes == self.settings.local_modes
+            self.reads_keys(&now)
+                && now.output_modes == self.settings.output_modes
+                && now.control_modes == self.settings.control_modes
         })
     }
 
@@ -323,7 +338,7 @@ impl Mode {
             let is_ours = has_foreground(terminal) != Ok(false);
             // First, because it never waits. Another job sets the terminal as it needs it,
             // but nobody else needs what the recorder has set.
-            let settings = if is_ours || self.is_in_force() {
+            let settings = if is_ours || self.is_untouched() {
                 tcsetattr(terminal, OptionalActions::Now, &self.settings_before)
             } else {
                 Ok(())

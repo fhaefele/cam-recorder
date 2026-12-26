@@ -23,7 +23,7 @@ use rustix::{
         Pid, Resource, Rlimit, Signal, WaitOptions, getpid, kill_process_group, setpgid, setrlimit,
         waitpid,
     },
-    termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr, tcsetpgrp},
+    termios::{LocalModes, OptionalActions, OutputModes, tcgetattr, tcsetattr, tcsetpgrp},
 };
 
 /// The variable that names the program to run.
@@ -131,7 +131,7 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
                 panic!("the session panicked");
             }
             Some("exit") => exit(7),
-            Some("abort") => std::process::abort(),
+            Some("abort" | "abort with blocked signals") => std::process::abort(),
             Some("fault" | "fault with blocked signals") => fault(),
             Some("overflow") => println!("{}", overflow(1)),
             Some("other thread") => {
@@ -189,6 +189,16 @@ fn sessions() {
         drop(signals);
         assert_eq!(inputs.iter().count(), 0);
     }
+    // SAFETY: The child ends without running anything that was registered for that.
+    let child = unsafe {
+        match libc::fork() {
+            0 => libc::_exit(StopSignals::install().is_err().into()),
+            child => Pid::from_raw(child).unwrap(),
+        }
+    };
+    let (_, status) = waitpid(Some(child), WaitOptions::empty()).unwrap().unwrap();
+    // It would never notice a signal.
+    assert_eq!(status.exit_status(), Some(1));
     report("all sessions ended");
 }
 
@@ -336,7 +346,12 @@ fn shell(recorder: &str, in_foreground: bool) -> ! {
         report("job stopped");
         let mut line = String::new();
         io::stdin().read_line(&mut line).unwrap();
-        if line.trim() != "bg as it is" {
+        if line.trim() == "bg and read" {
+            // Like a program that changes only what it needs.
+            let mut reading = tcgetattr(&terminal).unwrap();
+            reading.output_modes -= OutputModes::OPOST;
+            tcsetattr(&terminal, OptionalActions::Now, &reading).unwrap();
+        } else if line.trim() != "bg as it is" {
             // Shells set the terminal as a job expects it.
             tcsetattr(&terminal, OptionalActions::Now, &normal).unwrap();
         }
