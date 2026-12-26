@@ -106,13 +106,12 @@ pub struct GroupEvidence {
 pub struct MissingFrames {
     pub camera: usize,
     pub at_least: u64,
-    /// `None` if nothing sets a limit: the last group has no frame of the camera with a
-    /// usable timestamp, or the expected time is not established, was wrong or may have
-    /// been wrong.
+    /// `None` if nothing sets a limit: the last group has no frame of the camera, or the
+    /// expected time is not established, was wrong or may have been wrong.
     ///
-    /// The number can be too low if all cameras were late from the start on, or if one
-    /// frame is very late and the next one early. The verdict is then stricter than
-    /// necessary.
+    /// The number can be too low if the timestamp of the last frame is unusable, if all
+    /// cameras were late from the start on, or if one frame is very late and the next one
+    /// early. The verdict is then stricter than necessary.
     pub at_most: Option<u64>,
 }
 
@@ -326,10 +325,14 @@ impl PairingFault {
 ///   pause since the frame before the late ones, each rounded. A frame never comes
 ///   before its pulse, and that frame was on time. A part of both may be a delay.
 ///
-/// A source that fails only removes the limit that it would have set. Without a
-/// timestamp, or with one that did not advance, one camera has no upper limit. While
-/// settling, or if the confirmed groups lose their proof, no camera has one, because the
-/// expected time may still be too late. The least number always stays.
+/// A source that fails concerns only its own camera, and the least number always stays:
+///
+/// - If the last frame has no timestamp, or one that did not advance, nothing shows that
+///   more frames are missing than the least number. So no more are excused. The camera may
+///   have skipped a pulse just then, but also long before, hidden by a delay.
+/// - If the last group has no frame of the camera, there is no upper limit.
+/// - While settling, or if the confirmed groups lose their proof, no camera has an upper
+///   limit, because the expected time may still be too late.
 ///
 /// As long as all deviations lie within 0.14 periods, a skip costs none of the
 /// groups before it. Within 0.045 periods it is reported one group later.
@@ -696,11 +699,15 @@ impl PairingMonitor {
             .map(|(camera, (run, frame))| {
                 let skipped = u64::from(run.is_skip && !too_early);
                 let at_least = frame.lost_deliveries().saturating_add(skipped);
-                let limit = frame.time_ns.filter(|_| has_time);
+                let at_most = match (frame.delivery, frame.time_ns) {
+                    (None, _) => None,
+                    (Some(_), None) => Some(at_least),
+                    (Some(_), Some(_)) => Some(run.pulses_behind.max(at_least)),
+                };
                 MissingFrames {
                     camera,
                     at_least,
-                    at_most: limit.map(|_| run.pulses_behind.max(at_least)),
+                    at_most: at_most.filter(|_| has_time),
                 }
             })
             .filter(|missing| missing.at_most != Some(0))

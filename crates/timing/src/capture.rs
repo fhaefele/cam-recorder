@@ -2,9 +2,15 @@ use std::fmt;
 
 /// Tells one start of the pulses from every other.
 ///
-/// The program that asks for the start chooses the number and never uses it twice. The
-/// process that owns the cameras returns it with every group and every reading of a
-/// counter, so that evidence which arrives late cannot count for a later capture.
+/// The program that asks for the start chooses the number. The process that owns the
+/// cameras returns it with every group and every reading of a counter, so that evidence
+/// which arrives late cannot count for a later capture.
+///
+/// This protects only a program that
+///
+/// - passes on the number that came with the data, and not the one that it expects, and
+/// - never uses a number twice, also not after a restart of either process. Data from
+///   before the restart may still arrive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CaptureId(pub u64);
 

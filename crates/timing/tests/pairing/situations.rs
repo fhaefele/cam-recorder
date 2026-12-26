@@ -745,8 +745,8 @@ fn lost_and_repeated_deliveries_have_their_own_code() {
         fault.cause,
         PairingFaultCause::DeliveryNumber { cameras: vec![1] }
     );
-    // Its clock did not advance either, so nothing limits what was skipped.
-    assert_eq!(fault.missing, [at_least(1, 0)]);
+    // Its clock did not advance either, so nothing shows that a frame is missing.
+    assert_eq!(fault.missing, []);
 }
 
 #[test]
@@ -1178,22 +1178,63 @@ fn a_clock_that_fails_hides_no_loss_of_another_camera() {
             right.number += 1;
             right.timestamp_ns = right.timestamp_ns.map(|ns| ns + 5_000_000);
             let fault = run.observe(&[Some(left), Some(right)]).unwrap_err();
-            // Camera 0 may have skipped any number of pulses before this frame.
-            assert_eq!(fault.missing, [at_least(0, 0), missing(1, 1)]);
+            assert_eq!(fault.missing, [missing(1, 1)]);
             run.stop_counted(at + 4, &[at + 4, received], false);
             assert_eq!(judge(START..at, &run), proof, "{clock:?}");
         }
     }
 }
 
+/// Timestamps that say nothing, from the one of the frame before.
+fn unusable_clocks() -> [fn(Option<u64>) -> Option<u64>; 4] {
+    [
+        |_| None,
+        |_| Some(0),
+        |before| before,
+        |before| before.map(|ns| ns - 1),
+    ]
+}
+
 #[test]
-fn a_clock_that_stands_still_sets_no_limit_for_a_loss() {
+fn a_loss_without_a_usable_clock_excuses_no_more_than_itself() {
+    // A skip in the same place stays unnoticed. But so does one that was hidden long
+    // before, and then the groups in between are wrong.
     let at = START + 3;
-    let (mut run, [left, mut right]) = settled(at);
-    right.number += 1;
-    right.timestamp_ns = right.timestamp_ns.map(|ns| ns - 5_000_000);
-    let fault = run.observe(&[Some(left), Some(right)]).unwrap_err();
-    assert_eq!(fault.missing, [at_least(1, 1)]);
+    for clock in unusable_clocks() {
+        let (mut run, [left, mut right]) = settled(at);
+        let (_, [_, before]) = settled(at - 1);
+        right.number += 1;
+        right.timestamp_ns = clock(before.timestamp_ns);
+        let fault = run.observe(&[Some(left), Some(right)]).unwrap_err();
+        assert_eq!(fault.missing, [missing(1, 1)]);
+    }
+}
+
+#[test]
+fn an_unusable_clock_does_not_excuse_a_skip_that_was_hidden_before() {
+    // Camera 0 is one period late from the start on, which hides that camera 1 skipped
+    // pulse 0. Then the clock of camera 1 fails.
+    let failing = START + 13;
+    let late = Camera::steady(failing + 2).delayed(0, vec![5 * MS; failing + 2]);
+    let skipping = Camera::steady(failing + 2).skipping(&[0]);
+    let rig = Rig::at(200.0, vec![late, skipping]);
+    let mut groups = rig.groups();
+    let before = groups[failing - 1][1].unwrap().timestamp_ns;
+    for clock in unusable_clocks() {
+        groups[failing][1].as_mut().unwrap().timestamp_ns = clock(before);
+        let mut run = rig.begin();
+        for group in &groups[..failing] {
+            run.observe(group).unwrap();
+        }
+        let fault = run.observe(&groups[failing]).unwrap_err();
+        assert!(fault.keeps_confirmed);
+        assert_eq!(fault.missing, []);
+        assert!(rig.is_torn(START) && confirmed(&run).contains(&START));
+        assert_eq!(
+            judge_after_the_stop(START..failing, &mut run, &rig),
+            SegmentProof::Refuted
+        );
+    }
 }
 
 #[test]
@@ -1398,9 +1439,9 @@ fn the_time_since_the_last_frame_limits_what_is_missing_after_a_lost_delivery() 
     let all = START + 13;
     let skipping = Camera::steady(all).skipping(&[skip, skip + 1]);
     let rig = without_readings(Rig::at(200.0, vec![Camera::steady(all), skipping]));
-    let with_timestamp = (true, between(1, 1, 2), SegmentProof::Refuted);
-    let without = (false, at_least(1, 1), SegmentProof::Open);
-    for (timestamp, expected, three_missing) in [with_timestamp, without] {
+    let with_timestamp = (true, between(1, 1, 2), SegmentProof::Open);
+    let without = (false, missing(1, 1), SegmentProof::Refuted);
+    for (timestamp, expected, two_missing) in [with_timestamp, without] {
         let mut groups = rig.groups();
         let frame = groups[skip][1].as_mut().unwrap();
         frame.number += 1;
@@ -1408,8 +1449,8 @@ fn the_time_since_the_last_frame_limits_what_is_missing_after_a_lost_delivery() 
         for (received, proof) in [
             (all, SegmentProof::Refuted),
             (all - 1, SegmentProof::Open),
-            (all - 2, SegmentProof::Open),
-            (all - 3, three_missing),
+            (all - 2, two_missing),
+            (all - 3, SegmentProof::Refuted),
         ] {
             let mut run = rig.begin();
             for group in &groups[..skip] {
