@@ -417,6 +417,9 @@ fn nothing_from_another_acquisition_counts() {
     rig.groups(1);
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
     assert!(!rig.end());
+    let mut late_group = rig.next();
+    late_group.capture = old;
+    assert_eq!(rig.selector.observe(late_group), Err(other));
 }
 
 /// Counts of other cameras decide nothing, so the right ones can still follow.

@@ -595,18 +595,28 @@ fn a_failed_acknowledgement_makes_the_segment_invalid() {
     }
 }
 
-/// Without any group there is nothing to prove.
+/// Without any group there is nothing to prove, but wrong counts are still listed.
 #[test]
 fn a_segment_without_frames_is_only_incomplete() {
-    let mut rig = Rig::new(2, 0, 1, 1);
-    rig.groups(1);
-    rig.trigger();
-    assert!(!rig.end_unread());
-    let (segment, outcome) = rig.publish();
-    assert_eq!(frame_ids(&segment), [[0; 0]; 2]);
-    let cause = "acquisition stopped before the segment was complete";
-    let losses = [format!("capture incomplete: {cause}")];
-    assert_eq!(loss_texts(&outcome), losses);
+    for counts_are_wrong in [false, true] {
+        let mut rig = Rig::new(2, 0, 1, 1);
+        rig.groups(1);
+        rig.trigger();
+        if counts_are_wrong {
+            rig.skipped[1] = 1;
+            assert!(rig.end());
+        } else {
+            assert!(!rig.end_unread());
+        }
+        let (segment, outcome) = rig.publish();
+        assert_eq!(frame_ids(&segment), [[0; 0]; 2]);
+        let cause = "acquisition stopped before the segment was complete";
+        assert_eq!(incomplete_cause(&outcome), cause);
+        let mut losses = loss_texts(&outcome);
+        assert_eq!(losses.pop(), Some(format!("capture incomplete: {cause}")));
+        assert_eq!(losses.len(), usize::from(counts_are_wrong));
+        assert!(losses.iter().all(|loss| loss.contains("is refuted")));
+    }
 }
 
 /// A capture that ends early keeps what it has.
