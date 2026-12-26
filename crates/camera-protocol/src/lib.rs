@@ -9,7 +9,8 @@
 //! Each camera process has one pair of connected Unix sockets. Both sides first
 //! send a [`Hello`] with their version. Then the recorder sends [`ToCameras`] and
 //! the camera process [`FromCameras`], each as its length and its bytes. A
-//! cleanup process only sends [`FromCameras::CleanedUp`].
+//! cleanup process only sends [`FromCameras::CleanedUp`], and a process that looks
+//! for cameras only [`FromCameras::Found`].
 //!
 //! | Exchange | Kind | Reason |
 //! | --- | --- | --- |
@@ -36,6 +37,7 @@ mod buffers;
 mod capacity;
 mod framing;
 mod hello;
+mod inventory;
 mod messages;
 mod program;
 mod time;
@@ -47,6 +49,9 @@ pub use capacity::{
 };
 pub use framing::{MAX_MESSAGE_BYTES, MessageReader, MessageTooLong, ReadError, encode, send_all};
 pub use hello::{Hello, VERSION, WrongHello};
+pub use inventory::{
+    CameraState, Discovery, FoundCamera, Inventory, SettingRange, SettingRanges, TriggerRouting,
+};
 pub use messages::{
     BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,
     CaptureFault, CompletedGroup, CounterReading, CounterReport, Deliveries, FailedImage, Frame,

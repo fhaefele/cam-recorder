@@ -3,7 +3,7 @@ use std::{array, error::Error, fmt, process};
 /// The version of all messages. It changes with every change of their bytes or
 /// meaning. Recorder and camera program are installed together, so only equal
 /// versions work with each other.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 const MARKER: [u8; 8] = *b"CRCAMERA";
 

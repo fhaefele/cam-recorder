@@ -1,17 +1,17 @@
 //! Opening the board, setting everything up, and giving it back.
 
 use basler_framegrabber::{
-    Camera, Error, OpenFailure as NotOpened, OutputState, Parameter,
+    Camera, Error, OpenFailure as NotOpened, OutputState,
     parameter::{
         EXPOSURE_TIME, FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, Generator, PULSE_GENERATOR_WIDTH,
-        RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE, ReadOnly,
-        SENSOR_READOUT_TIME, TRIGGER_OUTPUT_FREQUENCY, TRIGGER_STATE, TriggerState,
+        RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE, SENSOR_READOUT_TIME,
+        TRIGGER_OUTPUT_FREQUENCY, TRIGGER_STATE, TriggerState,
     },
 };
 use cam_recorder_camera_process::{CameraDriver, OpenFailure};
 use cam_recorder_camera_protocol::{
-    CameraError, CameraFacts, CameraLimits, OpenRequest, Opened, ReleaseReport, RequestedCamera,
-    driver_buffers,
+    CameraError, CameraFacts, CameraLimits, Discovery, OpenRequest, Opened, ReleaseReport,
+    RequestedCamera, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::ImageShape;
@@ -20,6 +20,7 @@ use cam_recorder_model::CameraName;
 use crate::{
     cameras::RealCameras,
     configuration::{self, Connected},
+    discovery,
     error::Channels,
     gpio_bank::GpioBank,
     grabber::{FRONT_CONNECTOR, FrameGrabber, Installation},
@@ -62,6 +63,24 @@ impl<I: Installation> CameraDriver for Driver<I> {
                 error,
                 released: Some(Box::new(give_back(grabber, &channels))),
             }),
+        }
+    }
+
+    fn discover(self) -> Discovery {
+        // Not knowing it is no reason to hide the cameras.
+        let connection = self.installation.connection().ok();
+        match self.installation.open(None, &[]) {
+            Ok(grabber) => Discovery {
+                found: Ok(discovery::inventory(&grabber, connection)),
+                released: Some(give_back(grabber, &Channels::default())),
+            },
+            Err(failure) => {
+                let failure = not_opened(failure);
+                Discovery {
+                    found: Err(failure.error),
+                    released: failure.released.map(|report| *report),
+                }
+            }
         }
     }
 
@@ -264,24 +283,18 @@ fn inspect(
     applied: &CameraReadback,
     frame_rate_hz: f64,
 ) -> Result<CameraFacts, CameraError> {
-    let read = |parameter: Parameter<f64, ReadOnly>| {
-        let value = grabber.read(channel, parameter);
-        let value = value.map_err(|error| channels.error(error))?;
-        if value.is_finite() && value > 0.0 {
-            return Ok(value);
+    let limits = limits(grabber, channel).map_err(|error| channels.error(error))?;
+    for (value, setting) in [
+        (limits.sensor_hz, RESULTING_ACQUISITION_FRAME_RATE.name()),
+        (limits.link_hz, RESULTING_TRANSFER_FRAME_RATE.name()),
+        (limits.readout_us, SENSOR_READOUT_TIME.name()),
+    ] {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(CameraError::failed(format_args!(
+                "{name} reports the unusable {setting} {value}"
+            )));
         }
-        let setting = parameter.name();
-        Err(CameraError::failed(format_args!(
-            "{name} reports the unusable {setting} {value}"
-        )))
-    };
-    let exposure_us = grabber.read(channel, EXPOSURE_TIME);
-    let limits = CameraLimits {
-        sensor_hz: read(RESULTING_ACQUISITION_FRAME_RATE)?,
-        link_hz: read(RESULTING_TRANSFER_FRAME_RATE)?,
-        exposure_us: exposure_us.map_err(|error| channels.error(error))?,
-        readout_us: read(SENSOR_READOUT_TIME)?,
-    };
+    }
     limits
         .check(name, frame_rate_hz)
         .map_err(CameraError::failed)?;
@@ -292,13 +305,28 @@ fn inspect(
     let port = found.map_or(0, |found| found.port);
     Ok(CameraFacts {
         model: CAMERA_MODEL.to_owned(),
-        connector: port as u8 + 1,
+        connector: connector(port),
         channel: channel as u8,
         driver_buffers: driver_buffers(shape, frame_rate_hz),
         sensor_readout_us: limits.readout_us,
         highest_acquisition_rate_hz: limits.sensor_hz,
         highest_transfer_rate_hz: limits.link_hz,
     })
+}
+
+/// What the camera reports for its current settings.
+pub fn limits(grabber: &impl FrameGrabber, channel: u32) -> Result<CameraLimits, Error> {
+    Ok(CameraLimits {
+        sensor_hz: grabber.read(channel, RESULTING_ACQUISITION_FRAME_RATE)?,
+        link_hz: grabber.read(channel, RESULTING_TRANSFER_FRAME_RATE)?,
+        exposure_us: grabber.read(channel, EXPOSURE_TIME)?,
+        readout_us: grabber.read(channel, SENSOR_READOUT_TIME)?,
+    })
+}
+
+/// The number that is printed at the connector.
+pub fn connector(port: u32) -> u8 {
+    port as u8 + 1
 }
 
 /// Makes the outputs safe and gives the board back. Tries every step.

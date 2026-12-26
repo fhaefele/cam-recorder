@@ -630,6 +630,9 @@ impl<'a> CameraProcess<'a> {
             FromCameras::CleanedUp(_) => {
                 return Err("a cleanup was reported that nobody asked for".to_owned());
             }
+            FromCameras::Found(_) => {
+                return Err("cameras were reported that nobody asked for".to_owned());
+            }
         }))
     }
 

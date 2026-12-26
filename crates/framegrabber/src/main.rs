@@ -6,6 +6,7 @@
 
 mod cameras;
 mod configuration;
+mod discovery;
 mod driver;
 mod error;
 #[cfg(test)]

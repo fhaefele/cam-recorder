@@ -525,7 +525,7 @@ fn a_front_input_that_cannot_be_read_is_reported() {
 #[test]
 fn another_version_ends_the_process_before_a_camera_is_opened() {
     let bench = Bench::new();
-    for role in [Role::Serve, Role::CleanUp] {
+    for role in Role::ALL {
         let mut recorder = Recorder::silent(bench.script(), role);
         let hello = Hello {
             version: VERSION + 1,

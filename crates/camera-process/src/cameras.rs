@@ -1,13 +1,14 @@
 use std::time::Instant;
 
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, FailedImage, FrameFacts, OpenRequest, Opened, ReleaseReport,
+    CameraCounters, CameraError, Discovery, FailedImage, FrameFacts, OpenRequest, Opened,
+    ReleaseReport,
 };
 use cam_recorder_model::CameraName;
 
 /// Access to a frame grabber that was not opened yet.
 ///
-/// Both methods use it up, because a process can open the board only once.
+/// Each method uses it up, because a process can open the board only once.
 pub trait CameraDriver: Send + 'static {
     type Cameras: Cameras;
 
@@ -27,6 +28,11 @@ pub trait CameraDriver: Send + 'static {
     /// Opens the board without cameras, stops the generator, lowers all outputs
     /// and gives the board back. Each step is tried even if another one fails.
     fn clean_up(self) -> ReleaseReport;
+
+    /// Opens the board with all cameras that answer, reads how they are set and
+    /// gives the board back. Opening stops the pulses and lowers the outputs, and
+    /// nothing else is changed. A board without cameras is no error.
+    fn discover(self) -> Discovery;
 }
 
 /// The cameras could not be set up, and the board was given back.

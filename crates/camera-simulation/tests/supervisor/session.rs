@@ -48,6 +48,7 @@ pub fn long_limits() -> Limits {
         kill: PATIENCE,
         send: PATIENCE,
         clean_up: PATIENCE,
+        discover: PATIENCE,
     }
 }
 

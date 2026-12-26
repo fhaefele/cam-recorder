@@ -4,7 +4,8 @@ use std::{io, time::Instant};
 
 use basler_framegrabber::{
     APPLET, Board, Camera, Count, Counter, Error, Frame, Image, OpenFailure, Parameter, Result,
-    Wait, parameter::Setting,
+    Wait,
+    parameter::{Limits, Number, Setting},
 };
 use cam_recorder_camera_protocol::{BoardConnection, BoardFacts, CameraError};
 
@@ -47,6 +48,11 @@ pub trait FrameGrabber: Send + Sync + Sized + 'static {
     fn cameras(&self) -> Vec<Camera>;
     fn read<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>) -> Result<T::Reading>;
     fn write<T: Readable>(&self, channel: u32, parameter: Parameter<T>, value: T) -> Result<()>;
+    fn limits<T: Number + 'static>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T>,
+    ) -> Result<Limits<T>>;
     fn clock_hz(&self, channel: u32) -> Result<u64>;
     fn counter(&self, channel: u32, counter: Counter) -> Result<Count>;
     fn count_missed_events(&self, channel: u32) -> Result<()>;
@@ -112,6 +118,14 @@ impl FrameGrabber for Board {
 
     fn write<T: Readable>(&self, channel: u32, parameter: Parameter<T>, value: T) -> Result<()> {
         self.write(channel, parameter, value).map(drop)
+    }
+
+    fn limits<T: Number + 'static>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T>,
+    ) -> Result<Limits<T>> {
+        self.limits(channel, parameter)
     }
 
     fn clock_hz(&self, channel: u32) -> Result<u64> {

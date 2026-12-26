@@ -11,6 +11,7 @@
 
 mod board;
 mod cameras;
+mod inventory;
 mod picture;
 mod script;
 
@@ -21,6 +22,7 @@ pub use cameras::{
     FIRST_PULSE_COUNT, JITTER_NS, SimulatedCameras, SimulatedDriver, SimulatedImage, TOLERANCE,
     TRANSFER_ERROR, readout_us,
 };
+pub use inventory::inventory;
 pub use picture::{sample, stored};
 pub use script::{
     DifferentSetting, Fault, Incident, Moment, Pace, PlannedFault, Script, Setting, Step,

@@ -9,7 +9,7 @@ use basler_framegrabber::{
 use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, OpenFailure};
 use cam_recorder_camera_protocol::{
     BoardConnection, CameraCounters, CameraError, CounterReading, ImageStatus, OpenRequest, Opened,
-    PciLink, RequestedCamera,
+    PciLink, RequestedCamera, SettingRange,
 };
 use cam_recorder_config::{CameraSettings, Hardware};
 use cam_recorder_model::{
@@ -362,6 +362,140 @@ fn a_board_that_was_not_opened_reports_what_is_known_of_its_outputs() {
             assert!(text.is_none_or(|text| text.contains("still open")));
         }
     }
+}
+
+/// Two cameras whose channels and connectors are not in the same order.
+fn installed() -> Fake {
+    let fake = Fake::new(&["31", "32"]);
+    for (camera, (port, dma)) in fake.state().cameras.iter_mut().zip([(3, 0), (1, 2)]) {
+        (camera.port, camera.dma) = (port, dma);
+    }
+    for (channel, first) in [(0, 0), (2, 500)] {
+        let base = f64::from(first);
+        fake.put(channel, p::SENSOR_WIDTH, 2448);
+        fake.put(channel, p::SENSOR_HEIGHT, 2048);
+        // The limits that a region of 1024 x 768 leaves.
+        fake.put(channel, p::OFFSET_X, 16);
+        fake.put(channel, p::OFFSET_Y, 32);
+        fake.put(channel, p::WIDTH, 1024);
+        fake.put(channel, p::HEIGHT, 768);
+        fake.put(channel, p::REVERSE_X, false);
+        fake.put(channel, p::REVERSE_Y, true);
+        fake.put(channel, p::PIXEL_FORMAT, p::PixelFormat::Mono10);
+        fake.put_range(channel, p::OFFSET_X, (0, 1424, Some(4)));
+        fake.put_range(channel, p::OFFSET_Y, (0, 1280, Some(2)));
+        fake.put_range(channel, p::WIDTH, (8, 2432, Some(4)));
+        fake.put_range(channel, p::HEIGHT, (6, 2016, Some(2)));
+        for (index, parameter) in [
+            p::EXPOSURE_TIME,
+            p::GAIN,
+            p::BLACK_LEVEL,
+            p::GAMMA,
+            p::TRIGGER_OUTPUT_FREQUENCY,
+            p::PULSE_GENERATOR_WIDTH,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lowest = base + 10.0 * index as f64;
+            fake.put(channel, parameter, lowest + 1.0);
+            fake.put_range(channel, parameter, (lowest, lowest + 5.0, None));
+        }
+        fake.put(channel, p::AREA_TRIGGER_MODE, p::AreaTriggerMode::Generator);
+        let source = p::LinkTriggerSource(p::Generator::of_channel(channel).unwrap());
+        fake.put(channel, p::LINK_TRIGGER_SOURCE, source);
+    }
+    fake
+}
+
+#[test]
+fn a_search_reads_all_cameras_and_changes_none() {
+    let fake = installed();
+    let discovery = Driver::new(fake.clone()).discover();
+    assert!(discovery.released.unwrap().outputs_are_safe());
+    assert!(fake.is_given_back());
+    let calls = fake.state().calls.clone();
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("write"))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            "write 0 TriggerState SyncStop",
+            "write 2 TriggerState SyncStop",
+            "write 0 TriggerOutSelectFrontGPO1 GND",
+        ]
+    );
+    let inventory = discovery.found.unwrap();
+    assert_eq!(inventory.board.serial, "00ab12");
+    assert_eq!(inventory.connection.unwrap().current, PCIE_3_X8);
+    let places = inventory.cameras.iter();
+    let places: Vec<_> = places
+        .map(|camera| (camera.serial.as_str(), camera.connector, camera.channel))
+        .collect();
+    assert_eq!(places, [("32", 2, 2), ("31", 4, 0)]);
+
+    let state = inventory.cameras[0].state.as_ref().unwrap();
+    let settings = state.settings.as_ref().unwrap();
+    assert_eq!(settings.pixel_format, PixelFormat::Mono10);
+    let settings = &settings.settings;
+    assert_eq!(settings.readout_region.to_array(), [16, 32, 1024, 768]);
+    assert_eq!((settings.exposure_time_us, settings.gamma), (501.0, 531.0));
+    assert_eq!(
+        (state.limits.sensor_hz, state.limits.link_hz),
+        (260.0, 240.0)
+    );
+    let shown = |range: SettingRange| (range.lowest, range.highest, range.step);
+    let ranges = &state.ranges;
+    // The whole sensor, and not what the current region leaves.
+    assert_eq!(shown(ranges.offset_x), (0.0, 2447.0, Some(4.0)));
+    assert_eq!(shown(ranges.offset_y), (0.0, 2047.0, Some(2.0)));
+    assert_eq!(shown(ranges.width), (8.0, 2448.0, Some(4.0)));
+    assert_eq!(shown(ranges.height), (6.0, 2048.0, Some(2.0)));
+    for (range, lowest) in [
+        (ranges.exposure_time_us, 500.0),
+        (ranges.gain_db, 510.0),
+        (ranges.black_level, 520.0),
+        (ranges.gamma, 530.0),
+        (ranges.frame_rate_hz, 540.0),
+        (ranges.pulse_width_us, 550.0),
+    ] {
+        assert_eq!(shown(range), (lowest, lowest + 5.0, None));
+    }
+    assert_eq!(state.trigger.area_trigger_mode, "Generator");
+    assert_eq!(state.trigger.trigger_state, "SyncStop");
+    assert_eq!(state.trigger.pulse_width_us, 551.0);
+}
+
+#[test]
+fn a_search_shows_what_it_can() {
+    // One camera cannot be read, and the kernel says nothing about the board.
+    let fake = installed();
+    fake.state().connection = None;
+    let first = "read 2 SensorWidth";
+    let _ = Driver::new(fake.clone()).discover();
+    let calls = fake.state().calls.clone();
+    let number = calls.iter().position(|call| call == first).unwrap();
+    let fake = installed();
+    fake.state().connection = None;
+    fake.state().trouble = Some((number, Trouble::Error));
+    let discovery = Driver::new(fake.clone()).discover();
+    assert!(discovery.released.unwrap().outputs_are_safe());
+    let inventory = discovery.found.unwrap();
+    assert_eq!(inventory.connection, None);
+    let error = inventory.cameras[0].state.as_ref().unwrap_err();
+    assert!(error.to_string().contains("SensorWidth"), "{error}");
+    assert!(inventory.cameras[1].state.is_ok());
+
+    // No camera at all is no error, a board that does not open is.
+    let fake = Fake::new(&[]);
+    let discovery = Driver::new(fake).discover();
+    assert_eq!(discovery.found.unwrap().cameras, []);
+    let fake = installed();
+    fake.state().open_error = Some((Error::BoardInUse, OutputState::Untouched));
+    let discovery = Driver::new(fake).discover();
+    assert!(discovery.found.is_err() && discovery.released.is_none());
 }
 
 #[test]

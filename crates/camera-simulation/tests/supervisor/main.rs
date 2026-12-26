@@ -1,5 +1,6 @@
 //! The supervisor with simulated cameras and with programs that break the rules.
 
+mod discovery;
 mod limits;
 mod recorder;
 mod rule_breaker;

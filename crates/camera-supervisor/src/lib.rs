@@ -46,6 +46,11 @@
 //! The next process starts only after the cleanup has ended. It gets a new pair of
 //! sockets, so it cannot read anything that was meant for the previous one.
 //!
+//! # Looking for cameras
+//!
+//! [`Supervisor::discover`] uses a process of its own that ends by itself. It needs no
+//! session and changes no setting.
+//!
 //! # The device file
 //!
 //! If the last process that has the device file of a frame grabber open dies during
@@ -65,12 +70,13 @@ use std::{
     fmt,
     fs::File,
     io,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_protocol::{Role, WrongHello};
+use cam_recorder_camera_protocol::{CameraError, FromCameras, Inventory, Role, WrongHello};
 
 use crate::{
     child::{Child, GreetError, LAST_ATTEMPT},
@@ -115,6 +121,8 @@ pub struct Limits {
     /// How long one message may wait for a process that does not read.
     pub send: Duration,
     pub clean_up: Duration,
+    /// For the whole search, without the exchange of the versions.
+    pub discover: Duration,
 }
 
 impl Default for Limits {
@@ -134,6 +142,7 @@ impl Default for Limits {
             kill: Duration::from_secs(5),
             send: Duration::from_millis(500),
             clean_up: Duration::from_secs(15),
+            discover: Duration::from_secs(15),
         }
     }
 }
@@ -180,19 +189,63 @@ impl Supervisor {
     ///
     /// Waits for the cleanup after the previous process first.
     pub fn start(&mut self) -> Result<CameraProcess<'_>, StartError> {
+        let (child, socket) = self.launch(Role::Serve)?;
+        CameraProcess::new(self, child, socket).map_err(StartError::Program)
+    }
+
+    /// Looks for the board and its cameras with a process of its own, and waits for
+    /// it. No pulse is sent and no setting is changed, but opening the board stops
+    /// pulses and lowers the outputs.
+    ///
+    /// If the board was not given back, [`Self::settle`] says what a cleanup reached.
+    pub fn discover(&mut self) -> Result<Inventory, DiscoverError> {
+        let launched = self.launch(Role::Discover);
+        let (mut child, socket) = launched.map_err(DiscoverError::Start)?;
+        let deadline = Instant::now() + self.limits.discover;
+        let mut report = child.report(&socket, deadline, self.limits.kill);
+        let output = child.output();
+        let discovery = match report.message.take() {
+            Some(FromCameras::Found(discovery)) => Some(discovery),
+            _ => None,
+        };
+        let given_back = discovery.as_ref().is_some_and(|discovery| {
+            let released = discovery.released.as_ref();
+            released.is_none_or(|report| report.outputs_are_safe() && report.released.is_ok())
+        });
+        if discovery
+            .as_ref()
+            .is_none_or(|discovery| discovery.released.is_some())
+        {
+            // The outputs are no longer as an earlier cleanup left them.
+            self.last_clean_up = None;
+        }
+        if report.exit == Exit::StillRunning {
+            self.stuck = Some(child);
+        } else if !given_back {
+            self.keep_device();
+            self.begin_clean_up();
+        }
+        match discovery {
+            Some(discovery) => discovery.found.map_err(DiscoverError::Cameras),
+            None => Err(DiscoverError::NoAnswer {
+                reason: report.failure("the search for cameras"),
+                output,
+            }),
+        }
+    }
+
+    /// Starts a process for `role` and exchanges the versions with it.
+    fn launch(&mut self, role: Role) -> Result<(Child, UnixStream), StartError> {
         self.settle();
         if let Some(child) = &self.stuck {
             return Err(StartError::PreviousStillRuns { id: child.id() });
         }
 
-        let started = Child::start(&self.program, Role::Serve);
+        let started = Child::start(&self.program, role);
         let (mut child, socket) = started.map_err(StartError::Program)?;
         let deadline = Instant::now() + self.limits.hello;
         let error = match child.greet(&socket, deadline) {
-            Ok(()) => match CameraProcess::new(self, child, socket) {
-                Ok(process) => return Ok(process),
-                Err(error) => return Err(StartError::Program(error)),
-            },
+            Ok(()) => return Ok((child, socket)),
             Err(GreetError::Wrong(wrong)) => {
                 child.kill(self.limits.kill);
                 StartError::Version(wrong)
@@ -347,3 +400,34 @@ impl fmt::Display for StartError {
 }
 
 impl Error for StartError {}
+
+/// Why [`Supervisor::discover`] found nothing.
+#[derive(Debug)]
+pub enum DiscoverError {
+    Start(StartError),
+    /// The board or the cameras could not be read.
+    Cameras(CameraError),
+    /// The process ended without an answer.
+    NoAnswer {
+        reason: String,
+        output: Output,
+    },
+}
+
+impl fmt::Display for DiscoverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start(error) => error.fmt(f),
+            Self::Cameras(error) => error.fmt(f),
+            Self::NoAnswer { reason, output } => {
+                f.write_str(reason)?;
+                match output.text.trim() {
+                    "" => Ok(()),
+                    text => write!(f, "\n{text}"),
+                }
+            }
+        }
+    }
+}
+
+impl Error for DiscoverError {}
