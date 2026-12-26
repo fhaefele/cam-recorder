@@ -1,6 +1,7 @@
 //! Lines for people on stderr that nothing depends on.
 
 use crate::one_line;
+use std::borrow::Cow;
 
 /// One text must not fill a terminal.
 const SHOWN_LINES: usize = 100;
@@ -44,15 +45,16 @@ impl CameraLines {
     }
 }
 
-/// Escapes a text and cuts it, without looking at the rest of a very long one.
+/// Escapes a text and cuts it.
 pub(crate) fn bounded_line(text: &str) -> String {
-    match text.char_indices().nth(SHOWN_CHARS) {
-        None => one_line(text).into_owned(),
-        Some((end, _)) => format!(
-            "{}... ({} more bytes)",
-            one_line(&text[..end]),
-            text.len() - end
-        ),
+    one_line(&cut(text, SHOWN_CHARS)).into_owned()
+}
+
+/// Cuts a text without looking at the rest of a very long one.
+pub(crate) fn cut(text: &str, chars: usize) -> Cow<'_, str> {
+    match text.char_indices().nth(chars) {
+        None => text.into(),
+        Some((end, _)) => format!("{}... ({} more bytes)", &text[..end], text.len() - end).into(),
     }
 }
 

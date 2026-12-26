@@ -177,7 +177,8 @@ fn a_client_gets_the_documented_events_and_one_final_verdict() {
         let outcome = status.finished(Some("/data/run"), &paths);
         assert_eq!(outcome, Outcome::CaptureInvalid);
     });
-    assert_eq!(errors, "");
+    let verdict = "Not every recording is valid: 1 invalid, 0 incomplete\n";
+    assert_eq!(errors, verdict);
     let lines = json_lines(&output);
     let names: Vec<_> = lines
         .iter()
@@ -652,6 +653,45 @@ fn a_line_of_any_length_neither_delays_the_recording_nor_hides_the_failure() {
     });
     assert!(errors.len() < 10_000);
     assert!(errors.ends_with("(39999000 more bytes)\nRecording failed: no cameras\n"));
+
+    let failure = Failure::new(Outcome::RecordingFailed, "Recording failed", long);
+    let (output, errors) = show(RecordStatus::json, |status| {
+        status.failed(&failure);
+    });
+    assert!(errors.starts_with("Recording failed: \\u{1b}"));
+    assert!(errors.ends_with("(39990000 more bytes)\n"));
+    let message = &json_lines(&output)[0]["message"];
+    assert!(message.as_str().unwrap().ends_with("(39990000 more bytes)"));
+}
+
+#[test]
+fn stderr_names_what_is_wrong_with_a_session_that_stopped() {
+    let summary = |saved_invalid, incomplete, publication_failures| RecordingSummary {
+        saved_valid: 5,
+        saved_invalid,
+        incomplete,
+        publication_failures,
+        ..Default::default()
+    };
+    for (summary, expected) in [
+        (summary(0, 0, 0), ""),
+        (
+            summary(0, 2, 0),
+            "Not every recording is valid: 0 invalid, 2 incomplete\n",
+        ),
+        (
+            summary(1, 0, 3),
+            "Not every recording is valid: 3 not stored, 1 invalid, 0 incomplete\n",
+        ),
+    ] {
+        for status in [RecordStatus::json, text_status] {
+            let (_, errors) = show(status, |status| {
+                status.event(&stopped_with(summary));
+                status.finished(Some("/data/run"), &[]);
+            });
+            assert_eq!(errors, expected);
+        }
+    }
 }
 
 /// Another process that shares the output can make it non-blocking.

@@ -11,9 +11,14 @@ pub use stream::StatusStream;
 
 use crate::{
     Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style,
-    camera_output::CameraLines, json, report,
+    camera_output::{CameraLines, cut},
+    json, report,
 };
 use serde::Serialize;
+
+/// Much more than a reason needs. A longer one would not fit into the queue, and
+/// the reader would get none.
+const FAILURE_CHARS: usize = 10_000;
 
 /// Shows the events of `cam-recorder record`, either as text for people or as
 /// JSON Lines for a client.
@@ -154,6 +159,9 @@ impl RecordStatus {
     /// `artifact_paths` are the valid and invalid recordings in the order of
     /// their acceptance. `run_directory` is `None` if the directory was removed
     /// because nothing was requested.
+    ///
+    /// If a recording is not valid, stderr says so too, because the reader of
+    /// stdout may be gone.
     pub fn finished(&mut self, run_directory: Option<&str>, artifact_paths: &[String]) -> Outcome {
         let Some(summary) = self.summary else {
             let reason = "the session ended without its totals";
@@ -183,11 +191,24 @@ impl RecordStatus {
                 "",
             ),
         }
+        if let Some(failure) = incomplete_success(outcome, &summary) {
+            self.send_failure(&failure);
+        }
         outcome
     }
 
-    /// Reports a session that ended with an error, and returns its outcome.
+    /// Reports a session that ended with an error, and returns its outcome. A
+    /// label or reason of more than 10000 characters is cut.
     pub fn failed(&mut self, failure: &Failure) -> Outcome {
+        let failure = &Failure {
+            outcome: failure.outcome,
+            label: cut(&failure.label, FAILURE_CHARS).into_owned(),
+            reason: failure
+                .reason
+                .as_ref()
+                .map(|reason| cut(reason, FAILURE_CHARS).into_owned()),
+            diagnostic: failure.diagnostic.clone(),
+        };
         let summary = self
             .summary
             .filter(|summary| summary.accepted() > 0 || summary.rejected > 0);
@@ -208,9 +229,13 @@ impl RecordStatus {
                 &failure.label,
             ),
         }
+        self.send_failure(failure);
+        failure.outcome
+    }
+
+    fn send_failure(&self, failure: &Failure) {
         self.errors
             .send_text(report::failure_line(failure, self.error_style));
-        failure.outcome
     }
 
     /// Shows on stderr what the camera program printed. The camera library
@@ -255,6 +280,28 @@ impl RecordStatus {
         };
         self.output.send_json(&event, label);
     }
+}
+
+/// What is wrong with a session that stopped without an error.
+fn incomplete_success(outcome: Outcome, summary: &RecordingSummary) -> Option<Failure> {
+    let RecordingSummary {
+        saved_invalid,
+        incomplete,
+        publication_failures,
+        ..
+    } = summary;
+    let reason = match outcome {
+        Outcome::Ok => return None,
+        Outcome::PublicationFailed => format!(
+            "{publication_failures} not stored, {saved_invalid} invalid, {incomplete} incomplete"
+        ),
+        _ => format!("{saved_invalid} invalid, {incomplete} incomplete"),
+    };
+    Some(Failure::new(
+        outcome,
+        "Not every recording is valid",
+        reason,
+    ))
 }
 
 /// Whether a client gets the event. The session log has every event.
