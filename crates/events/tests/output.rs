@@ -1,8 +1,9 @@
 mod common;
 
 use cam_recorder_events::{
-    ColorChoice, Diagnostic, Event, EventBody, EventRenderer, Failure, Outcome, RecordStatus,
-    RecordingSummary, StatusStream, Style, deliver_failure, deliver_report, usage_error_event,
+    ColorChoice, Diagnostic, Event, EventBody, EventRenderer, Failure, LogReader, Outcome,
+    RecordStatus, RecordingSummary, SessionEnd, StatusStream, Style, Validity, deliver_failure,
+    deliver_report, usage_error_event,
 };
 use common::{SESSION, event, events};
 use serde_json::{Value, json};
@@ -478,6 +479,94 @@ fn a_session_that_its_events_do_not_confirm_has_failed() {
         let paths = [first.clone(), second.clone()];
         assert_eq!(status.finished(run, &paths), Outcome::CaptureInvalid);
     });
+}
+
+/// The settings of an event about a recording are those of its acceptance, also
+/// if the event itself has others.
+#[test]
+fn a_running_session_is_judged_like_its_log() {
+    let mut session = events(&log_with(&["valid"]));
+    let newer = events(&log_with(&["valid"]).replace(
+        "\"configuration_revision\":0",
+        "\"configuration_revision\":1",
+    ));
+    for (event, newer) in session.iter_mut().zip(newer) {
+        if event.body.segment().is_some() {
+            event.body = newer.body;
+        }
+    }
+    let log: String = session.iter().map(|event| event.to_json() + "\n").collect();
+    let mut reader = LogReader::new(log.as_bytes());
+    reader.by_ref().for_each(drop);
+    let SessionEnd::Unknown(reason) = reader.session_end() else {
+        panic!("the end has older settings than the recording");
+    };
+    let (_, errors) = show(RecordStatus::json, |status| {
+        show_all(status, &session);
+        assert_eq!(
+            status.finished(Some(RUN), &[clip(1)]),
+            Outcome::RecordingFailed
+        );
+    });
+    assert!(errors.contains(&reason.to_string()), "{errors}");
+}
+
+#[test]
+fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
+    let totals = |events: &[Event]| {
+        let (output, errors) = show(RecordStatus::json, |status| {
+            show_all(status, events);
+            assert_eq!(status.finished(Some(RUN), &[]), Outcome::RecordingFailed);
+        });
+        let last = json_lines(&output).pop().unwrap();
+        (last["summary"].clone(), errors)
+    };
+    // Nothing more is known about the first one than that it was accepted.
+    let session = session_with(&["?", "valid", "invalid", "incomplete", "not stored"]);
+    let counts = |accepted, failures| {
+        json!({"accepted": accepted, "saved_valid": 1, "saved_invalid": 1, "incomplete": 1,
+            "publication_failures": failures, "rejected": 0})
+    };
+    let expected = counts(5, 2);
+    let without = |name: &str| {
+        let mut events = session.clone();
+        events.retain(|event| event.body.name() != name);
+        events
+    };
+    for (events, expected) in [
+        (without("session-start"), &expected),
+        (without("startup"), &expected),
+        (without("frame-loss"), &expected),
+        (without("request"), &counts(4, 1)),
+        // Everything before the first request is missing.
+        (session[12..].to_vec(), &expected),
+    ] {
+        let (summary, errors) = totals(&events);
+        assert_eq!(summary, *expected, "{errors}");
+        assert!(errors.contains("clip-000005.h5: not stored"), "{errors}");
+        assert!(
+            !errors.contains("clip-000002.h5: ") && !errors.contains(" in \n"),
+            "{errors}"
+        );
+    }
+    // The files are not where they should be.
+    let mut events = session.clone();
+    for event in &mut events {
+        match &mut event.body {
+            EventBody::WriterComplete(facts) => facts.path.push('x'),
+            EventBody::SegmentIncomplete(facts) => facts.path.push('x'),
+            _ => {}
+        }
+    }
+    assert_eq!(totals(&events).0, expected);
+    // The capture was not valid, whatever the writer says.
+    let mut events = session;
+    for event in &mut events {
+        if let EventBody::WriterComplete(facts) = &mut event.body {
+            facts.validity = Validity::Valid;
+        }
+    }
+    assert_eq!(totals(&events).0, expected);
 }
 
 /// "Interrupted" says that nothing was recorded.

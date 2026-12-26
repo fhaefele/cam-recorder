@@ -349,12 +349,13 @@ impl RecordStatus {
             return;
         }
         let all = self.session.counts().accepted();
-        let directory = self.session.run_directory().unwrap_or_default();
+        let directory = self.session.run_directory();
+        let place = directory.map_or_else(String::new, |directory| format!(" in {directory}"));
         let head = Failure::new(
             Outcome::CaptureInvalid,
             "Not every recording is valid",
             cut(
-                &format!("{} of {all} in {directory}", imperfect.len()),
+                &format!("{} of {all}{place}", imperfect.len()),
                 FAILURE_CHARS,
             ),
         );

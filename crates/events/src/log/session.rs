@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, hash_map::Entry as Slot},
-    fmt,
+    fmt, mem,
     num::NonZeroU64,
     path::Path,
 };
@@ -196,7 +196,7 @@ impl<'a> From<&'a Event> for Facts<'a> {
         Self {
             monotonic_ns: event.monotonic_ns,
             acquisition_index: event.acquisition_index,
-            configuration_revision: event.configuration_revision,
+            configuration_revision: event.written_revision(),
             body: Some(&event.body),
         }
     }
@@ -246,7 +246,12 @@ impl Session {
                 let run = self.run.insert(Box::new(Run::new(facts, start)));
                 run.follow(facts).map_err(contradiction)
             }
-            (None, _) => Err(UnknownEnd::NoStart),
+            (None, _) => {
+                // Its recordings count all the same.
+                let run = self.run.insert(Box::new(Run::without_start(facts)));
+                let _ = run.observe(facts);
+                Err(UnknownEnd::NoStart)
+            }
             (Some(_), Some(EventBody::SessionStart(_))) => Err(UnknownEnd::SeveralStarts),
             (Some(run), _) => {
                 let summary = run.observe(facts).map_err(contradiction)?;
@@ -265,9 +270,10 @@ impl Session {
         }
     }
 
-    /// Nothing before the session has started.
+    /// Nothing if no `session-start` told it.
     pub(crate) fn run_directory(&self) -> Option<&str> {
-        self.run.as_ref().map(|run| &*run.run_directory)
+        let run = self.run.as_ref()?;
+        (!run.run_directory.is_empty()).then_some(&*run.run_directory)
     }
 
     /// What the events say about every accepted recording, in the order of the
@@ -335,9 +341,18 @@ fn agree(same: bool, conflict: Conflict) -> Result<(), Conflict> {
 impl Run {
     fn new(facts: Facts, start: &SessionStart) -> Self {
         Self {
-            started_ns: facts.monotonic_ns,
             configuration_path: start.configuration_path.clone(),
             run_directory: start.run_directory.clone(),
+            ..Self::without_start(facts)
+        }
+    }
+
+    /// For events whose `session-start` is missing.
+    fn without_start(facts: Facts) -> Self {
+        Self {
+            started_ns: facts.monotonic_ns,
+            configuration_path: String::new(),
+            run_directory: String::new(),
             run_id: None,
             acquisition: NonZeroU64::MIN,
             acquisition_started: false,
@@ -350,6 +365,9 @@ impl Run {
 
     /// Takes the facts of an intact line, or tells what they contradict.
     /// Returns the confirmed summary of the last event.
+    ///
+    /// Every fact is noted before it is compared. The recordings are then still
+    /// known after a contradiction.
     fn observe(&mut self, facts: Facts) -> Result<Option<RecordingSummary>, Conflict> {
         let followed = self.follow(facts);
         let summary = facts.body.map_or(Ok(None), |body| self.take(facts, body));
@@ -371,19 +389,20 @@ impl Run {
             }
             EventBody::RecoveryRestarting(restart) => {
                 let next = self.acquisition.checked_add(1);
-                agree(
-                    next == Some(restart.next_acquisition_index),
-                    Conflict::Acquisition,
-                )?;
                 self.acquisition = restart.next_acquisition_index;
                 self.acquisition_started = false;
+                agree(next == Some(self.acquisition), Conflict::Acquisition)?;
             }
             EventBody::Request(request) => {
+                let taken = match &request.decision {
+                    Decision::Accepted { segment, .. } => self.accept(segment),
+                    Decision::Rejected { .. } => {
+                        self.rejected += 1;
+                        Ok(())
+                    }
+                };
                 agree(self.acquisition_started, Conflict::RequestBeforeStartup)?;
-                match &request.decision {
-                    Decision::Accepted { segment, .. } => self.accept(segment)?,
-                    Decision::Rejected { .. } => self.rejected += 1,
-                }
+                taken?;
             }
             EventBody::ShutdownComplete(shutdown) => {
                 agree(
@@ -395,7 +414,8 @@ impl Run {
             }
             _ => {
                 if let Some(segment) = body.segment() {
-                    self.recording(segment)?.observe(body)?;
+                    let (recording, known) = self.recording(segment);
+                    known.and(recording.observe(body))?;
                 }
             }
         }
@@ -404,6 +424,7 @@ impl Run {
 
     /// The facts that every event has, also one of a later version.
     fn follow(&mut self, facts: Facts) -> Result<(), Conflict> {
+        self.newest_revision = self.newest_revision.max(facts.configuration_revision);
         agree(
             facts.monotonic_ns >= self.started_ns,
             Conflict::OlderThanStart,
@@ -411,12 +432,11 @@ impl Run {
         agree(
             facts.acquisition_index == self.acquisition,
             Conflict::Acquisition,
-        )?;
-        self.newest_revision = self.newest_revision.max(facts.configuration_revision);
-        Ok(())
+        )
     }
 
     fn start_acquisition(&mut self, startup: &Startup) -> Result<(), Conflict> {
+        let is_running = mem::replace(&mut self.acquisition_started, true);
         self.has_directory(&startup.run_directory)?;
         self.contains(&startup.effective_configuration_path)?;
         agree(
@@ -425,9 +445,7 @@ impl Run {
         )?;
         let run_id = self.run_id.get_or_insert_with(|| startup.run_id.clone());
         agree(*run_id == startup.run_id, Conflict::RunId)?;
-        agree(!self.acquisition_started, Conflict::RepeatedStartup)?;
-        self.acquisition_started = true;
-        Ok(())
+        agree(!is_running, Conflict::RepeatedStartup)
     }
 
     fn has_directory(&self, run_directory: &str) -> Result<(), Conflict> {
@@ -449,13 +467,7 @@ impl Run {
         match self.accepted.entry(segment.event_id.clone()) {
             Slot::Occupied(_) => possible.and(Err(Conflict::RepeatedAcceptance)),
             Slot::Vacant(slot) => {
-                slot.insert(Recording {
-                    number,
-                    segment: segment.clone(),
-                    acknowledgement_failed: false,
-                    capture_valid: None,
-                    result: None,
-                });
+                slot.insert(Recording::new(number, segment));
                 possible
             }
         }
@@ -480,14 +492,21 @@ impl Run {
         )
     }
 
-    /// The accepted recording that another event is about.
-    fn recording(&mut self, segment: &SegmentRef) -> Result<&mut Recording, Conflict> {
-        let recording = self
-            .accepted
-            .get_mut(&segment.event_id)
-            .ok_or(Conflict::NeverAccepted)?;
-        agree(recording.segment == *segment, Conflict::Acceptance)?;
-        Ok(recording)
+    /// The recording that another event is about, and whether it was accepted
+    /// like that. An event about any other proves that its request is missing.
+    fn recording(&mut self, segment: &SegmentRef) -> (&mut Recording, Result<(), Conflict>) {
+        let number = self.accepted.len();
+        match self.accepted.entry(segment.event_id.clone()) {
+            Slot::Occupied(slot) => {
+                let recording = slot.into_mut();
+                let known = agree(recording.segment == *segment, Conflict::Acceptance);
+                (recording, known)
+            }
+            Slot::Vacant(slot) => (
+                slot.insert(Recording::new(number, segment)),
+                Err(Conflict::NeverAccepted),
+            ),
+        }
     }
 
     fn confirm(&self, summary: &RecordingSummary) -> Result<(), Conflict> {
@@ -541,6 +560,16 @@ impl Run {
 }
 
 impl Recording {
+    fn new(number: usize, segment: &SegmentRef) -> Self {
+        Self {
+            number,
+            segment: segment.clone(),
+            acknowledgement_failed: false,
+            capture_valid: None,
+            result: None,
+        }
+    }
+
     fn observe(&mut self, body: &EventBody) -> Result<(), Conflict> {
         let reserved = self.segment.event_id.as_str();
         let is_incomplete = |path: &str| {
@@ -555,33 +584,39 @@ impl Recording {
                 self.verdict_is_possible()?;
             }
             EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) => {
+                self.acknowledgement_failed |= summary.repeated_failure;
                 let verdict = self.capture_valid.get_or_insert(summary.valid);
                 agree(*verdict == summary.valid, Conflict::Verdict)?;
                 let without_loss = summary.losses.is_empty() && summary.losses_omitted == 0;
                 agree(without_loss || !summary.valid, Conflict::Verdict)?;
-                self.acknowledgement_failed |= summary.repeated_failure;
                 self.verdict_is_possible()?;
             }
             EventBody::WriterStart(start) => {
                 agree(start.path == reserved, Conflict::RecordingPath)?;
             }
             EventBody::WriterComplete(complete) => {
-                agree(complete.path == reserved, Conflict::RecordingPath)?;
+                let has_path = complete.path == reserved;
                 let valid = complete.validity == Validity::Valid;
-                agree(self.capture_valid == Some(valid), Conflict::Verdict)?;
-                self.settle(if valid {
+                // If anything speaks against it, the recording is not called valid.
+                let is_doubtful = self.capture_valid == Some(false) || self.acknowledgement_failed;
+                let settled = self.settle(if valid && !is_doubtful {
                     RecordingResult::Valid
                 } else {
                     RecordingResult::Invalid
-                })?;
+                });
+                agree(has_path, Conflict::RecordingPath)?;
+                agree(self.capture_valid == Some(valid), Conflict::Verdict)?;
+                settled?;
             }
             EventBody::WriterFailure(_) => self.settle(RecordingResult::Failed)?,
             EventBody::SegmentIncompleteQueued(queued) => {
                 agree(is_incomplete(&queued.path), Conflict::RecordingPath)?;
             }
             EventBody::SegmentIncomplete(incomplete) => {
-                agree(is_incomplete(&incomplete.path), Conflict::RecordingPath)?;
-                self.settle(RecordingResult::Incomplete)?;
+                let has_path = is_incomplete(&incomplete.path);
+                let settled = self.settle(RecordingResult::Incomplete);
+                agree(has_path, Conflict::RecordingPath)?;
+                settled?;
             }
             _ => {}
         }
