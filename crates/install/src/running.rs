@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Error,
-    manifest::{CAMERA_PROGRAM, CameraProgram, MANIFEST, Manifest, Measured},
+    manifest::{CAMERA_PROGRAM, CameraProgram, FileRecord, MANIFEST, Manifest},
     versions::read_manifest,
 };
 
@@ -51,12 +51,7 @@ impl InstalledVersion {
             return Ok(None);
         };
         let path = self.directory.join(CAMERA_PROGRAM);
-        let read = || {
-            let mut content = Measured::new(fs::File::open(&path)?);
-            std::io::copy(&mut content, &mut std::io::sink())?;
-            Ok(content.finish())
-        };
-        let found = read().map_err(|error| Error::disk("read", &path, error))?;
+        let found = FileRecord::of(&path).map_err(|error| Error::disk("read", &path, error))?;
         if self.manifest.files.get(CAMERA_PROGRAM) == Some(&found) {
             Ok(Some((path, built)))
         } else {

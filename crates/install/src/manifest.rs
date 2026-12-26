@@ -5,7 +5,9 @@ use std::{
     env::consts::{ARCH, EXE_SUFFIX, OS},
     error::Error,
     fmt,
+    fs::File,
     io::{self, Read},
+    path::Path,
 };
 
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,14 @@ pub struct FileRecord {
     pub size: u64,
     /// 64 lower-case hexadecimal digits.
     pub sha256: String,
+}
+
+impl FileRecord {
+    pub fn of(path: &Path) -> io::Result<Self> {
+        let mut content = Measured::new(File::open(path)?);
+        io::copy(&mut content, &mut io::sink())?;
+        Ok(content.finish())
+    }
 }
 
 /// Why a manifest cannot be used.

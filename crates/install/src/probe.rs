@@ -67,9 +67,7 @@ pub(crate) fn check_camera_program(
             "it was built from commit {}, but the recorder from {commit}",
             found.unwrap_or("unknown")
         )),
-        (_, _, None | Some("")) => {
-            refuse("it was built without the Framegrabber SDK".to_owned())
-        }
+        (_, _, None | Some("")) => refuse("it was built without the Framegrabber SDK".to_owned()),
         (_, _, Some(sdk)) => Ok(CameraProgram {
             sdk: sdk.to_owned(),
         }),

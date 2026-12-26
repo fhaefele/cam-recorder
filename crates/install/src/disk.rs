@@ -216,13 +216,15 @@ impl Disk {
     /// returned.
     pub fn remove_empty(&self, directory: &Path) -> Result<Option<PathBuf>, Error> {
         let mut is_kept = false;
-        self.step(Step::Remove, directory, || match fs::remove_dir(directory) {
-            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {
-                is_kept = true;
-                Ok(())
+        self.step(Step::Remove, directory, || {
+            match fs::remove_dir(directory) {
+                Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {
+                    is_kept = true;
+                    Ok(())
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                result => result,
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            result => result,
         })?;
         Ok(is_kept.then(|| directory.to_owned()))
     }

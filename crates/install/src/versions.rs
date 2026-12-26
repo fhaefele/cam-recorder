@@ -18,8 +18,8 @@ use std::{
 
 use crate::{
     Error,
-    disk::{Disk, PREVIOUS, PROGRAMS},
-    manifest::{MANIFEST, Manifest, Measured, version_name},
+    disk::{CopyError, Disk, PREVIOUS, PROGRAMS},
+    manifest::{FileRecord, MANIFEST, Manifest, version_name},
 };
 
 #[derive(Clone)]
@@ -84,8 +84,7 @@ impl Versions {
         };
         Ok(Some(Generation {
             number,
-            active: version(PROGRAMS)?
-                .ok_or_else(|| Error::Unexpected(self.generation(number)))?,
+            active: version(PROGRAMS)?.ok_or_else(|| Error::Unexpected(self.generation(number)))?,
             previous: version(PREVIOUS)?,
         }))
     }
@@ -98,8 +97,8 @@ impl Versions {
             .disk
             .write_new(&staged.join(MANIFEST), &mut bytes.as_slice(), false);
         written.map_err(|error| match error {
-            crate::disk::CopyError::Disk(error) => error,
-            crate::disk::CopyError::Source(error) => Error::disk("write", staged, error),
+            CopyError::Disk(error) => error,
+            CopyError::Source(error) => Error::disk("write", staged, error),
         })?;
         self.disk.sync_directory(staged)?;
         self.disk.create_directories(&self.directory())?;
@@ -132,12 +131,8 @@ impl Versions {
             if !is_file {
                 return Err(damaged(format!("{file} is missing")));
             }
-            let read = || {
-                let mut content = Measured::new(fs::File::open(&path)?);
-                std::io::copy(&mut content, &mut std::io::sink())?;
-                Ok(content.finish())
-            };
-            if read().map_err(|error| Error::disk("read", &path, error))? != *record {
+            let found = FileRecord::of(&path).map_err(|error| Error::disk("read", &path, error))?;
+            if found != *record {
                 return Err(damaged(format!("{file} was changed")));
             }
         }
@@ -163,7 +158,8 @@ impl Versions {
         let new = self.generation(number);
         let version = |name: &str| Path::new("../../versions").join(name);
         self.disk.create_directory(&new)?;
-        self.disk.create_link(&version(active), &new.join(PROGRAMS))?;
+        self.disk
+            .create_link(&version(active), &new.join(PROGRAMS))?;
         if let Some(previous) = previous {
             self.disk
                 .create_link(&version(previous), &new.join(PREVIOUS))?;
@@ -222,7 +218,10 @@ impl Versions {
         let mut running = Vec::new();
         for entry in fs::read_dir("/proc").map_err(read)? {
             let entry = entry.map_err(read)?;
-            let process = entry.file_name().to_str().and_then(|name| name.parse().ok());
+            let process = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok());
             let Some(process) = process.filter(|process| *process != std::process::id()) else {
                 continue;
             };
@@ -272,8 +271,7 @@ pub(crate) fn read_manifest(directory: &Path, name: &str) -> Result<Manifest, Er
     };
     let bytes = fs::read(directory.join(MANIFEST))
         .map_err(|error| damaged(format!("{MANIFEST} cannot be read: {error}")))?;
-    let manifest =
-        Manifest::from_bytes(&bytes).map_err(|error| damaged(error.to_string()))?;
+    let manifest = Manifest::from_bytes(&bytes).map_err(|error| damaged(error.to_string()))?;
     let expected = version_name(&manifest, &bytes);
     let is_its_name = name.strip_prefix(&expected).is_some_and(|count| {
         count.is_empty()

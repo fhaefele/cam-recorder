@@ -73,7 +73,10 @@ impl Installation {
         };
         let home = absolute("HOME").ok_or(Error::NoHome)?;
         let data = absolute("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
-        Ok(Self::at(&data.join("cam-recorder"), &home.join(".local/bin")))
+        Ok(Self::at(
+            &data.join("cam-recorder"),
+            &home.join(".local/bin"),
+        ))
     }
 
     /// An installation that keeps its files in `root` and creates its commands in
@@ -146,7 +149,9 @@ impl Installation {
         }
         let mut change = self.finish(&name, &manifest, before.as_ref())?;
         if !is_new {
-            change.notes.push("this version was already active".to_owned());
+            change
+                .notes
+                .push("this version was already active".to_owned());
         }
         if manifest.commands().any(|name| name == RECORDER) && manifest.camera_program.is_none() {
             change.notes.push(
@@ -201,10 +206,7 @@ impl Installation {
         let Ok(old) = self.versions.manifest(active) else {
             return Ok(());
         };
-        if let Some(lost) = old
-            .commands()
-            .find(|name| !new.files.contains_key(*name))
-        {
+        if let Some(lost) = old.commands().find(|name| !new.files.contains_key(*name)) {
             return Err(Error::MissingProgram(lost.to_owned()));
         }
         if old.camera_program.is_some()
@@ -262,16 +264,23 @@ impl Installation {
             .map_err(partly)?;
         let mut left = self.versions.remove_all().map_err(partly)?;
         let root = &self.versions.root;
-        left.extend(self.disk.remove_own(&root.join("staging")).map_err(partly)?);
+        left.extend(
+            self.disk
+                .remove_own(&root.join("staging"))
+                .map_err(partly)?,
+        );
         left.extend(self.commands.forget_python().map_err(partly)?);
         // Whoever waits for this file notices that it is gone, see `lock`.
         self.disk.remove_file(&root.join(LOCK)).map_err(partly)?;
         if self.disk.remove_empty(root).map_err(partly)?.is_some() && left.is_empty() {
             left.push(root.clone());
         }
-        let notes = left
-            .iter()
-            .map(|path| format!("{} contains other files, so it is still there", path.display()));
+        let notes = left.iter().map(|path| {
+            format!(
+                "{} contains other files, so it is still there",
+                path.display()
+            )
+        });
         Ok(Change {
             active: None,
             previous: None,
@@ -286,7 +295,9 @@ impl Installation {
         };
         let current = self.versions.current()?;
         let active = current.as_ref().map(|current| version(&current.active));
-        let previous = current.as_ref().and_then(|current| current.previous.as_deref());
+        let previous = current
+            .as_ref()
+            .and_then(|current| current.previous.as_deref());
         let mut commands = Vec::new();
         if let Some(Ok(manifest)) = active.as_ref().map(|active| &active.manifest) {
             for name in manifest.commands() {
@@ -331,14 +342,19 @@ impl Installation {
             .replace_python(manifest.commands())
             .and_then(|()| self.commands.remove_except(&names))
             .map_err(|error| {
-                error.after(format!("{active} is active, but not all commands use it yet"))
+                error.after(format!(
+                    "{active} is active, but not all commands use it yet"
+                ))
             })?;
         // The change is complete, so nothing below makes it fail.
         let mut notes: Vec<_> = match self.versions.prune(before) {
             Ok(left) => left
                 .iter()
                 .map(|path| {
-                    format!("{} contains other files, so it was not removed", path.display())
+                    format!(
+                        "{} contains other files, so it was not removed",
+                        path.display()
+                    )
                 })
                 .collect(),
             Err(error) => vec![format!("old versions were not removed: {error}")],
@@ -350,7 +366,10 @@ impl Installation {
     fn change(&self, mut notes: Vec<String>) -> Result<Change, Error> {
         let current = self.versions.current()?;
         for Running { process, version } in self.versions.running().unwrap_or_default() {
-            if current.as_ref().is_none_or(|current| current.active != version) {
+            if current
+                .as_ref()
+                .is_none_or(|current| current.active != version)
+            {
                 notes.push(format!(
                     "process {process} still runs {version} and keeps it until it ends"
                 ));

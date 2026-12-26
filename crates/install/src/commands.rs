@@ -183,8 +183,8 @@ impl Commands {
             if entry.file_name().to_str().is_some_and(is_unfinished) {
                 continue;
             }
-            let target = fs::read_link(entry.path())
-                .map_err(|_| Error::Unexpected(entry.path()))?;
+            let target =
+                fs::read_link(entry.path()).map_err(|_| Error::Unexpected(entry.path()))?;
             replaced.push((entry.file_name().into(), target));
         }
         replaced.sort();
