@@ -16,8 +16,8 @@ use cam_recorder_camera_protocol::{
     InputSample, Role, StartCapture, ToCameras, VERSION, encode,
 };
 use cam_recorder_camera_simulation::{
-    BUFFERS, DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, JITTER_NS, Pace, PlannedFault,
-    Script, Setting, Step,
+    DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, JITTER_NS, Pace, PlannedFault, Script,
+    Setting, Step,
 };
 use cam_recorder_images::ImagePool;
 use cam_recorder_model::{
@@ -565,7 +565,8 @@ fn lost_images_are_counted_when_nobody_takes_them() {
     });
     let pool = recorder.capture(&request(2), 1, START);
     let (_, held) = recorder.group(&pool);
-    std::thread::sleep(Duration::from_millis(5 * (u64::from(BUFFERS) + 10)));
+    // The driver keeps the images of 150 ms.
+    std::thread::sleep(Duration::from_millis(220));
     drop(held);
     let lost = loop {
         let (group, _) = recorder.group(&pool);
@@ -575,7 +576,7 @@ fn lost_images_are_counted_when_nobody_takes_them() {
         }
     };
     assert!(lost.lost >= lost.missing_before);
-    assert!(lost.number > u64::from(BUFFERS));
+    assert!(lost.number > 30);
 }
 
 /// Messages of a recorder in any order, with a part of them destroyed.

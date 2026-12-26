@@ -224,11 +224,16 @@ impl<D: CameraDriver> Session<D> {
                 "the image slots do not fit the applied settings",
             ));
         }
-        if request.quiet < open.shortest_quiet {
-            return Err(CameraError::failed(format_args!(
-                "a quiet time of {:?} is too short, exposure, readout and one period take {:?}",
-                request.quiet, open.shortest_quiet
-            )));
+        for (name, time) in [
+            ("a quiet time", request.quiet),
+            ("a limit for a group", request.group_limit),
+        ] {
+            if time < open.shortest_quiet {
+                return Err(CameraError::failed(format_args!(
+                    "{name} of {time:?} is too short, exposure, readout and one period take {:?}",
+                    open.shortest_quiet
+                )));
+            }
         }
         let started = open.start_capture(&shared, pool, request);
         started.map_err(|error| match open.end_capture() {
@@ -243,6 +248,7 @@ impl<D: CameraDriver> Session<D> {
         let Some(capture) = &open.capture else {
             return Err(not_now("no capture is running"));
         };
+        capture.expect_images(false);
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
         let boundaries = capture.boundaries(request.limit);
         // Last, because the driver can still lose an image of the last pulses.
@@ -339,6 +345,7 @@ impl<C: Cameras> Open<C> {
             Err(NotOn::Refused(error)) => return Err(error),
             Err(NotOn::Failed { error, off }) => return Err(still_on(error, *off)),
         }
+        capture.expect_images(true);
         capture
             .await_first_pulses()
             .and_then(|()| capture.announce(boundaries))
