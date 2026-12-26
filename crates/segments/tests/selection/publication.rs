@@ -117,3 +117,26 @@ fn what_a_wrong_time_base_leaves_of_a_segment_waits_for_the_audit() {
     let doubt = "Frame Trigger correspondence could not be confirmed: no pulse count";
     assert!(loss_texts(&outcome).contains(&doubt.to_owned()));
 }
+
+/// The program gave up reading the counters, but they settle after all.
+#[test]
+fn counts_that_come_late_still_decide() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.delay_next();
+    rig.groups(1);
+    assert!(!rig.end_unread());
+    let handoff = rig.selector.hand_over().unwrap();
+    let written = handoff.provisional_outcome;
+    assert_eq!(
+        loss_texts(&written),
+        ["Frame Trigger correspondence could not be confirmed: no pulse count"]
+    );
+    assert!(!rig.end());
+    let refusal = rig.selector.clear_for_publication(handoff.slot, &written);
+    let NotCleared::Changed { outcome, .. } = refusal.unwrap_err() else {
+        panic!("the outcome is known");
+    };
+    assert_eq!(outcome, SegmentOutcome::Valid);
+}

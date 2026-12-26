@@ -124,11 +124,25 @@ fn segments_never_share_frames_and_can_be_adjacent_without_a_pre_trigger_window(
     assert_eq!(frame_ids(&rig.publish().0)[0], [4, 5, 6]);
 }
 
+/// The numbers of the groups say nothing about one that the program has lost, but
+/// those of the frames do.
+#[test]
+fn a_group_that_never_arrives_is_a_gap_of_every_camera() {
+    let mut rig = Rig::without_recovery(2, 1, 2, 1);
+    rig.groups(1);
+    rig.trigger();
+    drop(rig.next());
+    assert_eq!(rig.observe().faults.len(), 2);
+    let _ = rig.observe();
+    let (segment, outcome) = rig.publish();
+    assert_eq!(frame_ids(&segment), [[1, 3, 4], [1, 3, 4]]);
+    assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+}
+
 #[test]
 fn a_group_that_cannot_follow_ends_the_session() {
     type Change = fn(&mut Group<Image>);
-    let cases: [(Change, &str); 3] = [
-        (|group| group.index = 0, "expected camera group 6 but got 0"),
+    let cases: [(Change, &str); 2] = [
         (
             |group| drop(group.frames.pop()),
             "expected frames of 2 cameras but got 1",
@@ -144,7 +158,7 @@ fn a_group_that_cannot_follow_ends_the_session() {
         rig.trigger();
         let mut group = rig.next();
         change(&mut group);
-        let faults = rig.selector.observe(group).faults;
+        let faults = rig.observe_group(group).faults;
         assert_eq!(
             faults,
             [Fault {
@@ -196,7 +210,7 @@ fn closing_admission_releases_the_history() {
         |rig| rig.selector.stop(),
         |rig| rig.selector.begin_tuning().unwrap(),
         |rig| assert!(!rig.end()),
-        |rig| assert!(rig.selector.fault(fault("cable"), 0, AfterFault::Recover)),
+        |rig| assert!(rig.fault("cable", 0, AfterFault::Recover)),
     ];
     for close in closes {
         let mut rig = Rig::new(2, 3, 1, 2);

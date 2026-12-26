@@ -8,8 +8,12 @@ use crate::rig::*;
 use cam_recorder_events::{Decision, Fault, FaultEvidence, HostNanos};
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
+use cam_recorder_timing::{CaptureId, Refused};
 use proptest::prelude::*;
-use std::collections::{BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    time::Duration,
+};
 
 #[derive(Clone, Debug)]
 enum Step {
@@ -34,6 +38,8 @@ enum Step {
         groups_ago: u64,
         after: AfterFault,
     },
+    /// Data of the last acquisition that was still on its way.
+    Late,
     Unlock,
     Stop,
     /// Ends the acquisition and starts the next one, if the state allows it.
@@ -216,11 +222,12 @@ impl Session {
             Step::Publish(_) => {}
             Step::CounterFault { groups_ago, after } => {
                 let first_group = self.rig.next_group.saturating_sub(groups_ago);
-                let error = fault(&format!("counter at {}", self.rig.now().0));
-                assert!(self.rig.selector.fault(error, first_group, after));
+                let reason = format!("counter at {}", self.rig.now().0);
+                assert!(self.rig.fault(&reason, first_group, after));
                 self.incidents().outside.push(first_group);
                 self.close(after);
             }
+            Step::Late => self.late(),
             Step::Unlock => self.unlock(),
             Step::Stop => self.stop(),
             Step::Restart {
@@ -351,6 +358,28 @@ impl Session {
         }
     }
 
+    /// Nothing of this may count now. The later steps would show it.
+    fn late(&mut self) {
+        let old = CaptureId(self.rig.acquisition - 1);
+        let mut group = self.rig.next();
+        // It is not a group of this acquisition.
+        self.rig.next_group -= 1;
+        self.rig.delays.iter_mut().for_each(VecDeque::clear);
+        group.capture = old;
+        let selector = &mut self.rig.selector;
+        assert!(selector.observe(group).is_err());
+        assert!(
+            selector
+                .sample_pulses(old, 70_000, Duration::ZERO)
+                .is_err_and(|error| matches!(error, Refused::OtherCapture(_)))
+        );
+        let error = fault("late");
+        assert!(selector.fault(old, error, 0, AfterFault::Stop).is_err());
+        let counts = boundary(old, 1, std::iter::repeat_n(1, self.rig.cameras));
+        let ended = selector.end_acquisition(Ok(counts), Duration::from_secs(1));
+        assert!(ended.is_err());
+    }
+
     fn close(&mut self, after: AfterFault) {
         self.closed = true;
         self.stopped |= after != AfterFault::Recover;
@@ -421,7 +450,8 @@ impl Session {
         let decision = match end {
             DecisionEnd::Commit => self.rig.selector.commit(ticket, commitment.clone()),
             DecisionEnd::CommitForOldBoundary => {
-                commitment.boundary_group = commitment.boundary_group.wrapping_sub(1);
+                let boundaries = &self.rig.boundaries;
+                commitment.boundary_group = boundaries[boundaries.len() - 2].clone();
                 self.rig.selector.commit(ticket, commitment.clone())
             }
             DecisionEnd::Timeout => {
@@ -739,6 +769,7 @@ fn step() -> impl Strategy<Value = Step> {
         40 => any::<prop::sample::Index>().prop_map(Step::Publish),
         2 => (0_u64..8, after_fault())
             .prop_map(|(groups_ago, after)| Step::CounterFault { groups_ago, after }),
+        4 => Just(Step::Late),
         4 => Just(Step::Unlock),
         1 => Just(Step::Stop),
         30 => (any::<bool>(), (0_u32..4, 1_u32..4), prop::bool::weighted(0.8))

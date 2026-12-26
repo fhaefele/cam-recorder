@@ -1,18 +1,27 @@
 //! The only place that asks `cam-recorder-timing` about the pairing of frames.
 
-use crate::{AcquisitionStart, Group};
+use crate::{AcquisitionStart, Group, NoFinalCounts};
 use cam_recorder_events::{CorrespondenceFault, DeviceNanos, Fault, FaultEvidence};
 use cam_recorder_timing::{
-    Delivery, GroupEvidence, PairingFault, PairingFaultCause, PulseCountError, PulseRun,
-    QuietBoundary, SegmentProof, WrongBaseline,
+    CaptureGroups, CaptureId, Delivery, GroupEvidence, OtherCapture, PairingFault,
+    PairingFaultCause, PulseCountError, PulseRun, QuietBoundary, Refused, SegmentProof,
+    WrongBoundary,
 };
-use std::{ops::Range, time::Duration};
+use std::time::Duration;
 
 /// What is known about the pairing of one acquisition.
 pub(crate) struct Pairing {
+    capture: CaptureId,
     run: PulseRun,
-    /// Whether pulses and frames were compared at the end, or why not.
-    ended: Option<Result<(), String>>,
+    /// Why there are no counts of the end.
+    counts_failed: Option<String>,
+}
+
+/// A group that was counted and judged.
+pub(crate) struct JudgedGroup {
+    /// Names it in every later question about its pairing.
+    pub name: CaptureGroups,
+    pub end: Option<PairingEnd>,
 }
 
 /// The end of trustworthy pairing.
@@ -28,10 +37,33 @@ pub(crate) struct PairingEnd {
 }
 
 impl Pairing {
-    pub fn begin(start: AcquisitionStart) -> Result<Self, WrongBaseline> {
+    pub fn begin(start: AcquisitionStart) -> Result<Self, WrongBoundary> {
+        let AcquisitionStart {
+            capture,
+            frame_rate,
+            cameras,
+            baseline,
+            ..
+        } = start;
         Ok(Self {
-            run: PulseRun::begin(start.frame_rate, &start.cameras, start.baseline)?,
-            ended: None,
+            capture,
+            run: PulseRun::begin(capture, frame_rate, &cameras, baseline)?,
+            counts_failed: None,
+        })
+    }
+
+    pub const fn capture(&self) -> CaptureId {
+        self.capture
+    }
+
+    /// Refuses what belongs to another acquisition.
+    pub fn accept(&self, received: CaptureId) -> Result<(), OtherCapture> {
+        if received == self.capture {
+            return Ok(());
+        }
+        Err(OtherCapture {
+            expected: self.capture,
+            received,
         })
     }
 
@@ -42,7 +74,11 @@ impl Pairing {
 
     /// Judges the next group. The run counts every frame, also after its first
     /// fault. That fault is returned once.
-    pub fn observe<H>(&mut self, group: &Group<H>, camera_ids: &[String]) -> Option<PairingEnd> {
+    pub fn observe<H>(
+        &mut self,
+        group: &Group<H>,
+        camera_ids: &[String],
+    ) -> Result<JudgedGroup, OtherCapture> {
         let had_fault = self.run.pairing().fault().is_some();
         let deliveries = group.frames.iter().map(|frame| {
             frame.as_ref().map(|frame| Delivery {
@@ -50,29 +86,49 @@ impl Pairing {
                 timestamp_ns: frame.timestamp_ns.map(|DeviceNanos(ns)| ns),
             })
         });
-        let deliveries: Vec<_> = deliveries.collect();
-        let fault = self.run.observe(&deliveries).err()?;
-        (!had_fault).then(|| PairingEnd::of(&fault, group, camera_ids))
+        let mut deliveries: Vec<_> = deliveries.collect();
+        // A group with another number of cameras ends the session anyway.
+        deliveries.resize(camera_ids.len(), None);
+        let received = self.run.observe(group.capture, &deliveries)?;
+        let fault = received.status.err().filter(|_| !had_fault);
+        Ok(JudgedGroup {
+            name: received.group,
+            end: fault.map(|fault| PairingEnd::of(&fault, group, camera_ids)),
+        })
     }
 
-    pub fn sample_pulses(&mut self, count: u64, elapsed: Duration) -> Result<u64, PulseCountError> {
-        self.run.sample_pulses(count, elapsed)
+    pub fn sample_pulses(
+        &mut self,
+        capture: CaptureId,
+        count: u64,
+        elapsed: Duration,
+    ) -> Result<u64, Refused<PulseCountError>> {
+        self.run.sample_pulses(capture, count, elapsed)
     }
 
-    /// The first call counts.
-    pub fn end(&mut self, end: Result<QuietBoundary, String>, elapsed: Duration) {
-        if self.ended.is_none() {
-            self.ended = Some(end.map(|end| {
-                self.run.stop(Ok(end), elapsed);
-            }));
-        }
+    /// The first counts decide. Until then they can follow after a failure.
+    pub fn end(
+        &mut self,
+        end: Result<QuietBoundary, NoFinalCounts>,
+        elapsed: Duration,
+    ) -> Result<(), WrongBoundary> {
+        let end = match end {
+            Ok(end) => Ok(end),
+            Err(NoFinalCounts::Unsettled(unsettled)) => Err(unsettled),
+            Err(NoFinalCounts::Failed { capture, error }) => {
+                self.accept(capture)?;
+                self.counts_failed.get_or_insert(error);
+                return Ok(());
+            }
+        };
+        self.run.stop(end, elapsed).map(|_| ())
     }
 
     pub const fn has_ended(&self) -> bool {
-        self.ended.is_some()
+        self.counts_failed.is_some() || self.run.audit().is_some()
     }
 
-    /// How the counts of pulses and frames contradict the timestamps.
+    /// How the counts of pulses and frames contradict the received frames.
     pub fn contradiction(&self, camera_ids: &[String]) -> Option<String> {
         self.run
             .has_contradiction()
@@ -80,59 +136,69 @@ impl Pairing {
     }
 
     fn comparison(&self, camera_ids: &[String]) -> String {
-        match (&self.ended, self.run.audit()) {
-            (Some(Err(reason)), _) => reason.clone(),
-            (_, Some(audit)) => audit.summary(camera_ids),
-            (_, None) => "Frame Triggers and frames were not compared".into(),
+        match (self.run.audit(), &self.counts_failed) {
+            (Some(audit), _) => audit.summary(camera_ids),
+            (None, Some(error)) => error.clone(),
+            (None, None) => "Frame Triggers and frames were not compared".into(),
         }
     }
 
     /// Everything that speaks against the pairing of these groups, or nothing
     /// while something that is still to come will tell.
-    pub fn objections(&self, groups: Range<u64>, camera_ids: &[String]) -> Option<Vec<String>> {
-        let contradiction = self.contradiction(camera_ids).map(|counts| {
-            format!(
-                "Frame Trigger correspondence is refuted, because the counts contradict \
-                 the timestamps: {counts}"
-            )
-        });
-        let mut objections = Vec::from_iter(contradiction);
-        if groups.is_empty() {
-            return Some(objections);
-        }
-        let fault = self.run.pairing().fault();
-        let doubtful = fault
-            .map(PairingFault::first_group)
-            .filter(|&n| n < groups.end);
-        match self.run.judge(groups.clone()) {
-            Ok(SegmentProof::Proven) => {}
-            Ok(SegmentProof::Open) if self.ended.is_none() => return None,
-            Ok(SegmentProof::Open) => objections.push(format!(
+    pub fn objections(
+        &self,
+        groups: Option<&CaptureGroups>,
+        camera_ids: &[String],
+    ) -> Option<Vec<String>> {
+        let Some(groups) = groups.filter(|groups| !groups.numbers().is_empty()) else {
+            return Some(self.refutation(camera_ids).into_iter().collect());
+        };
+        Some(match self.run.judge(groups) {
+            Ok(SegmentProof::Proven) => Vec::new(),
+            Ok(SegmentProof::Open) if !self.has_ended() => return None,
+            Ok(SegmentProof::Open) => vec![format!(
                 "Frame Trigger correspondence could not be confirmed: {}",
                 self.comparison(camera_ids)
-            )),
+            )],
             Ok(SegmentProof::Refuted) => {
-                if let Some(first) = doubtful {
-                    objections.push(format!(
+                let numbers = groups.numbers();
+                let doubt = self.run.pairing().fault().map(PairingFault::first_group);
+                let doubt = doubt.filter(|&first| first < numbers.end).map(|first| {
+                    format!(
                         "Frame Trigger correspondence is not proven from position {} on",
-                        first.saturating_sub(groups.start)
-                    ));
-                } else if objections.is_empty() {
+                        first.saturating_sub(numbers.start)
+                    )
+                });
+                let mut objections: Vec<_> = self
+                    .refutation(camera_ids)
+                    .into_iter()
+                    .chain(doubt)
+                    .collect();
+                if objections.is_empty() {
                     objections.push("Frame Trigger correspondence is refuted".into());
                 }
+                objections
             }
-            Err(error) => objections.push(format!(
+            Err(error) => vec![format!(
                 "Frame Trigger correspondence could not be judged: {error}"
-            )),
-        }
-        Some(objections)
+            )],
+        })
+    }
+
+    fn refutation(&self, camera_ids: &[String]) -> Option<String> {
+        self.contradiction(camera_ids).map(|counts| {
+            format!(
+                "Frame Trigger correspondence is refuted, because the counts contradict \
+                 the received frames: {counts}"
+            )
+        })
     }
 }
 
 impl PairingEnd {
     fn of<H>(fault: &PairingFault, group: &Group<H>, camera_ids: &[String]) -> Self {
         let is_damaged = |&camera: &usize| {
-            let frame = group.frames[camera].as_ref();
+            let frame = group.frames.get(camera).and_then(Option::as_ref);
             frame.is_some_and(|frame| frame.image.is_err())
         };
         let is_explained = match &fault.cause {

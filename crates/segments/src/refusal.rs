@@ -30,7 +30,9 @@ refusals! {
         NotEnded = "the running acquisition was not ended yet",
         RequestPending = "a Recording Trigger Request is still being decided",
         SegmentPending = "an accepted segment was not handed over yet",
-        WrongBaseline = "the frame counts before the start are not for every camera",
+        /// Late data of the running acquisition would count for the next one.
+        SameCapture = "the next acquisition has the number of the running one",
+        WrongBoundary = "the counts before the start are not those of this start and its cameras",
     }
 
     /// Why requests are not accepted again yet.

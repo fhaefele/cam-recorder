@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use cam_recorder_timing::{
-    BoundaryReading, CameraCadence, CameraDeliveries, CameraTiming, Delivery, FrameRate, PulseRun,
-    QuietBoundary, SegmentProof, capture_deadline,
+    BoundaryReading, CameraCadence, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
+    InvalidSegment, PulseRun, QuietBoundary, capture_deadline,
 };
 use proptest::prelude::*;
 
@@ -20,12 +20,15 @@ fn number() -> impl Strategy<Value = u64> {
     ]
 }
 
+const CAPTURE: CaptureId = CaptureId(3);
+
 fn boundary(pulse_count: u64, received: [u64; 2]) -> QuietBoundary {
     let cameras = received.map(|received| CameraDeliveries {
         received,
         queued: 0,
     });
     let reading = BoundaryReading {
+        capture: CAPTURE,
         pulse_count,
         cameras: cameras.to_vec(),
     };
@@ -49,22 +52,24 @@ proptest! {
             CameraTiming::new(3.6e9, 3.6e9).unwrap(),
         ];
         let deadline = capture_deadline(rate, &cameras);
-        let mut run = PulseRun::begin(rate, &cameras, boundary(baseline.0, baseline.1)).unwrap();
+        let mut run = PulseRun::begin(CAPTURE, rate, &cameras, boundary(baseline.0, baseline.1)).unwrap();
         let mut cadence = CameraCadence::new(rate, deadline);
+        let mut groups = Vec::new();
         for group in frames {
-            let _ = run.observe(&group.map(|(number, ns)| Some(Delivery {
+            let received = run.observe(CAPTURE, &group.map(|(number, ns)| Some(Delivery {
                 number,
                 timestamp_ns: Some(ns),
             })));
+            groups.push(received.unwrap().group);
             cadence.observe(group[0].0, Some(group[0].1), group[1].1);
             let _ = cadence.statistics();
         }
         for (count, seconds) in counts {
-            let _ = run.sample_pulses(count, Duration::from_secs(seconds));
+            let _ = run.sample_pulses(CAPTURE, count, Duration::from_secs(seconds));
         }
-        run.stop(Ok(boundary(end.0, end.1)), Duration::from_secs(1));
-        for group in 0..run.pairing().received_groups() {
-            let _ = run.judge(group..group + 1);
+        run.stop(Ok(boundary(end.0, end.1)), Duration::from_secs(1)).unwrap();
+        for group in &groups {
+            let _ = run.judge(group);
         }
     }
 }
@@ -89,5 +94,5 @@ fn a_loss_beyond_the_range_of_a_counter_stays_a_loss() {
     assert!(missing.at_most.is_none_or(|most| most >= missing.at_least));
     rig.stop(&mut run);
     assert!(run.has_contradiction());
-    assert_ne!(run.judge(5..6), Ok(SegmentProof::Proven));
+    assert_eq!(run.judge(0..3), Err(InvalidSegment::Settling));
 }

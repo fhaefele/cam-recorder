@@ -4,7 +4,8 @@ use crate::rig::*;
 use cam_recorder_events::HostNanos;
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
-use cam_recorder_timing::FrameRate;
+use cam_recorder_timing::{CaptureId, FrameRate, OtherCapture, Refused, WrongBoundary};
+use std::time::Duration;
 
 /// Runs a script on two cameras and returns the answers to all requests and
 /// the outcomes of all segments.
@@ -112,7 +113,7 @@ impl Script {
                     _ => AfterFault::FinishThenStop,
                 };
                 let group = rig.next_group;
-                rig.selector.fault(fault("camera error"), group, after);
+                rig.fault("camera error", group, after);
                 return;
             }
             "pulses-off" => return assert!(!rig.end()),
@@ -330,10 +331,8 @@ fn an_acquisition_cannot_be_replaced_too_early() {
     // The new window is used.
     rig.trigger();
     let group = rig.next_group;
-    let error = fault("cable");
-    let selector = &mut rig.selector;
-    assert!(selector.fault(error.clone(), group, AfterFault::Recover));
-    assert!(!selector.fault(error, group, AfterFault::Recover));
+    assert!(rig.fault("cable", group, AfterFault::Recover));
+    assert!(!rig.fault("cable", group, AfterFault::Recover));
     assert!(!rig.end());
     refused(&mut rig, RestartRefused::SegmentPending);
     assert_eq!(frame_ids(&rig.publish().0), [[1, 2], [1, 2]]);
@@ -347,7 +346,7 @@ fn a_recovery_ends_only_with_a_free_slot() {
     rig.trigger();
     rig.groups(1);
     let slot = rig.selector.hand_over().unwrap().slot;
-    rig.selector.fault(fault("cable"), 0, AfterFault::Recover);
+    rig.fault("cable", 0, AfterFault::Recover);
     assert!(!rig.end());
     rig.restart(window(1, 1)).unwrap();
     rig.settle();
@@ -359,17 +358,82 @@ fn a_recovery_ends_only_with_a_free_slot() {
     assert!(rig.selector.is_eligible());
 }
 
-/// Counts of other cameras could never prove a recording.
+/// Late data of the running acquisition would count for the next one, and counts of
+/// other cameras could never prove a recording.
 #[test]
-fn an_acquisition_does_not_start_with_counts_of_other_cameras() {
+fn an_acquisition_starts_only_with_its_own_number_and_counts() {
     let mut rig = Rig::new(2, 1, 1, 1);
     rig.selector.begin_tuning().unwrap();
     assert!(!rig.end());
-    let mut start = start(2, window(1, 1), FrameRate::from_hz(50.0).unwrap());
-    start.baseline = boundary(0, [0; 3].into_iter());
-    let refused = rig.selector.restart(start);
-    assert_eq!(refused, Err(RestartRefused::WrongBaseline));
+    let rate = FrameRate::from_hz(50.0).unwrap();
+    let start = |number| start(CaptureId(number), 2, window(1, 1), rate);
+    let refused = rig.selector.restart(start(1));
+    assert_eq!(refused, Err(RestartRefused::SameCapture));
+    for (counted, cameras) in [(1, 2), (2, 3)] {
+        let mut start = start(2);
+        start.baseline = boundary(CaptureId(counted), 0, std::iter::repeat_n(0, cameras));
+        let refused = rig.selector.restart(start);
+        assert_eq!(refused, Err(RestartRefused::WrongBoundary));
+    }
     rig.restart(window(1, 1)).unwrap();
+}
+
+/// Data that was still on its way when the pulses started again.
+#[test]
+fn nothing_from_another_acquisition_counts() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    let late_group = rig.next();
+    rig.fault("cable", 0, AfterFault::Recover);
+    assert!(!rig.end_after(6).is_some());
+    rig.restart(window(1, 1)).unwrap();
+    rig.settle();
+    rig.groups(1);
+    let now = rig.now();
+    rig.selector.reopen(now).unwrap();
+    rig.trigger();
+
+    let old = CaptureId(1);
+    let other = OtherCapture {
+        expected: CaptureId(2),
+        received: old,
+    };
+    let (time, selector) = (Duration::from_secs(1), &mut rig.selector);
+    assert_eq!(selector.observe(late_group), Err(other));
+    let sample = selector.sample_pulses(old, 70_000, time);
+    assert_eq!(sample, Err(Refused::OtherCapture(other)));
+    let fault = selector.fault(old, fault("cable"), 0, AfterFault::Stop);
+    assert_eq!(fault, Err(other));
+    let unread = NoFinalCounts::Failed {
+        capture: old,
+        error: "no pulse count".into(),
+    };
+    let refused = Err(WrongBoundary::OtherCapture(other));
+    assert_eq!(selector.end_acquisition(Err(unread), time), refused);
+    let counts = boundary(old, 6, [6, 6].into_iter());
+    assert_eq!(selector.end_acquisition(Ok(counts), time), refused);
+
+    assert!(rig.selector.is_capturing());
+    rig.groups(1);
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+    assert!(!rig.end());
+}
+
+/// Counts of other cameras decide nothing, so the right ones can still follow.
+#[test]
+fn an_acquisition_does_not_end_with_counts_of_other_cameras() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    rig.trigger();
+    let capture = rig.capture();
+    let counts = boundary(capture, 6, [6; 3].into_iter());
+    let ended = rig
+        .selector
+        .end_acquisition(Ok(counts), Duration::from_secs(1));
+    assert!(matches!(ended, Err(WrongBoundary::OtherCameras { .. })));
+    rig.groups(1);
+    assert!(!rig.end());
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
 }
 
 /// Tuning does not prove the output again, a recovery during tuning does.
@@ -387,8 +451,7 @@ fn nothing_opens_again_while_the_output_is_stuck() {
     rig.selector.begin_tuning().unwrap();
     for (recovery, answer) in [(false, Err(NotReady::OutputNotLow)), (true, Ok(()))] {
         if recovery {
-            let error = fault("output");
-            assert!(rig.selector.fault(error, 0, AfterFault::Recover));
+            assert!(rig.fault("output", 0, AfterFault::Recover));
         }
         assert!(!rig.end());
         rig.restart(window(1, 1)).unwrap();

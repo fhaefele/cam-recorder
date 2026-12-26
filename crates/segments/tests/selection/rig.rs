@@ -11,7 +11,8 @@ use cam_recorder_events::{
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 use cam_recorder_timing::{
-    BoundaryReading, CameraDeliveries, CameraTiming, FrameRate, PairingMonitor, QuietBoundary,
+    BoundaryReading, CameraDeliveries, CameraTiming, CaptureGroups, CaptureId, FrameRate,
+    PairingMonitor, QuietBoundary,
 };
 use std::{
     cell::RefCell,
@@ -135,6 +136,8 @@ pub struct Rig {
     pub next_group: u64,
     rate: FrameRate,
     clock: u64,
+    /// Every complete group, in any acquisition.
+    pub boundaries: Vec<CaptureGroups>,
     published: Vec<Clearance>,
 }
 
@@ -164,7 +167,7 @@ impl Rig {
         let rate = FrameRate::from_hz(hz).unwrap();
         let ids = (0..cameras).map(camera_id).collect();
         let capacity = NonZeroU64::new(capacity).unwrap();
-        let start = start(cameras, window, rate);
+        let start = start(CaptureId(1), cameras, window, rate);
         let clock = 1000;
         Self {
             selector: Selector::new(ids, capacity, auto_recovery, HostNanos(clock), start).unwrap(),
@@ -178,8 +181,21 @@ impl Rig {
             next_group: 0,
             rate,
             clock,
+            boundaries: Vec::new(),
             published: Vec::new(),
         }
+    }
+
+    pub fn capture(&self) -> CaptureId {
+        CaptureId(self.acquisition)
+    }
+
+    /// Reports a fault that no group shows. Returns whether it is new.
+    pub fn fault(&mut self, reason: &str, first_group: u64, after: AfterFault) -> bool {
+        let capture = self.capture();
+        let fault = fault(reason);
+        let reported = self.selector.fault(capture, fault, first_group, after);
+        reported.unwrap()
     }
 
     pub fn settling_groups(&self) -> u64 {
@@ -214,7 +230,7 @@ impl Rig {
             })
         };
         Group {
-            index,
+            capture: CaptureId(self.acquisition),
             frames: (0..self.cameras).map(frame).collect(),
         }
     }
@@ -228,7 +244,10 @@ impl Rig {
         for (silent, frame) in self.silent.iter_mut().zip(&group.frames) {
             *silent += u64::from(frame.is_none());
         }
-        self.selector.observe(group)
+        let observed = self.selector.observe(group).unwrap();
+        let boundary = self.selector.boundary().map(|b| b.group.clone());
+        self.boundaries.extend(boundary);
+        observed
     }
 
     /// The driver loses frames of a camera before the next group.
@@ -259,17 +278,19 @@ impl Rig {
     pub fn end_after(&mut self, pulses: u64) -> Option<String> {
         let missing = self.skipped.iter().zip(&self.silent);
         let received = missing.map(|(skipped, silent)| pulses.saturating_sub(skipped + silent));
-        let end = boundary(pulses, received);
+        let end = boundary(self.capture(), pulses, received);
         let elapsed = Duration::from_secs_f64((pulses + 1) as f64 / self.rate.hz());
-        self.selector.end_acquisition(Ok(end), elapsed)
+        self.selector.end_acquisition(Ok(end), elapsed).unwrap()
     }
 
     /// Stops the pulses, but the counts cannot be read.
     pub fn end_unread(&mut self) -> bool {
-        let end = self
-            .selector
-            .end_acquisition(Err("no pulse count".into()), Duration::ZERO);
-        end.is_some()
+        let end = Err(NoFinalCounts::Failed {
+            capture: self.capture(),
+            error: "no pulse count".into(),
+        });
+        let ended = self.selector.end_acquisition(end, Duration::ZERO);
+        ended.unwrap().is_some()
     }
 
     pub fn key_press(&mut self) -> TriggerRequest {
@@ -285,7 +306,7 @@ impl Rig {
     pub fn commitment(&mut self) -> Commitment {
         let number = self.selector.next_recording_number();
         Commitment {
-            boundary_group: self.selector.boundary().map_or(0, |b| b.group),
+            boundary_group: self.boundaries.last().unwrap().clone(),
             segment: SegmentRef {
                 event_id: EventId::new(format!("/data/clip-{number}.h5")).unwrap(),
                 capture_acquisition_index: NonZeroU64::new(self.acquisition).unwrap(),
@@ -362,7 +383,8 @@ impl Rig {
     }
 
     pub fn restart(&mut self, window: SegmentWindow) -> Result<(), RestartRefused> {
-        let start = start(self.cameras, window, self.rate);
+        let capture = CaptureId(self.acquisition + 1);
+        let start = start(capture, self.cameras, window, self.rate);
         self.selector.restart(start)?;
         self.acquisition += 1;
         self.next_group = 0;
@@ -374,18 +396,29 @@ impl Rig {
     }
 }
 
-pub fn start(cameras: usize, window: SegmentWindow, frame_rate: FrameRate) -> AcquisitionStart {
+pub fn start(
+    capture: CaptureId,
+    cameras: usize,
+    window: SegmentWindow,
+    frame_rate: FrameRate,
+) -> AcquisitionStart {
     let timing = CameraTiming::new(4000.0, 4680.0).unwrap();
     AcquisitionStart {
+        capture,
         window,
         frame_rate,
         cameras: vec![timing; cameras],
-        baseline: boundary(0, std::iter::repeat_n(0, cameras)),
+        baseline: boundary(capture, 0, std::iter::repeat_n(0, cameras)),
     }
 }
 
-pub fn boundary(pulse_count: u64, received: impl Iterator<Item = u64>) -> QuietBoundary {
+pub fn boundary(
+    capture: CaptureId,
+    pulse_count: u64,
+    received: impl Iterator<Item = u64>,
+) -> QuietBoundary {
     let reading = BoundaryReading {
+        capture,
         pulse_count,
         cameras: received
             .map(|received| CameraDeliveries {

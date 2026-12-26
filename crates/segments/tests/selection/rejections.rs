@@ -55,7 +55,7 @@ fn a_new_acquisition_starts_without_rejections() {
     let mut rig = Rig::new(2, 1, 1, 1);
     let request = rig.key_press();
     reject(&mut rig, request);
-    rig.selector.fault(fault("cable"), 0, AfterFault::Recover);
+    rig.fault("cable", 0, AfterFault::Recover);
     assert!(!rig.end());
     rig.restart(window(1, 1)).unwrap();
     rig.settle();

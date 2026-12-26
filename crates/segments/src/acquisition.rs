@@ -2,17 +2,23 @@ use crate::{
     Boundary, Frame, Group,
     fault::{FrameFault, ReportedFault, missing_cameras},
     group::InvalidGroup,
-    pairing::Pairing,
+    pairing::{JudgedGroup, Pairing},
 };
 use cam_recorder_events::{Fault, FaultEvidence, HostNanos};
 use cam_recorder_model::SegmentWindow;
-use cam_recorder_timing::{CameraTiming, FrameRate, QuietBoundary, WrongBaseline};
+use cam_recorder_timing::{
+    CameraTiming, CaptureGroups, CaptureId, FrameRate, OtherCapture, QuietBoundary, Unsettled,
+    WrongBoundary,
+};
 use std::collections::VecDeque;
 
 /// What one start of the pulses depends on. The rate and the timings are those
 /// read back from the hardware.
 #[derive(Debug)]
 pub struct AcquisitionStart {
+    /// Names this start. Every group and every reading has to name it too, and
+    /// it must never be used again.
+    pub capture: CaptureId,
     pub window: SegmentWindow,
     pub frame_rate: FrameRate,
     /// One entry per camera, in the order given to the selector.
@@ -21,22 +27,42 @@ pub struct AcquisitionStart {
     pub baseline: QuietBoundary,
 }
 
+/// Why there are no counts at the end of an acquisition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoFinalCounts {
+    Unsettled(Unsettled),
+    /// The counters could not be read.
+    Failed {
+        capture: CaptureId,
+        error: String,
+    },
+}
+
+impl From<Unsettled> for NoFinalCounts {
+    fn from(unsettled: Unsettled) -> Self {
+        Self::Unsettled(unsettled)
+    }
+}
+
 /// The acquisition between a start and a stop of the pulses.
 pub(crate) struct Acquisition<H> {
     pub window: SegmentWindow,
     /// A fault ended the use of its frames. They are still counted and judged,
     /// because that can prove the groups before the fault.
     pub failed: bool,
-    next_group: u64,
+    received_groups: u64,
     /// Identifier and receive time of the last frame of each camera.
     last_frames: Vec<Option<(u64, HostNanos)>>,
     /// The newest group, if it is complete.
     pub boundary: Option<Boundary>,
     /// The pre-trigger window, never more than it needs. Its groups are complete,
     /// because a damaged one closes admission.
-    history: VecDeque<Vec<Frame<H>>>,
+    history: VecDeque<WholeGroup<H>>,
     pub evidence: Evidence,
 }
+
+/// A group with a frame of every camera.
+pub(crate) type WholeGroup<H> = (CaptureGroups, Vec<Frame<H>>);
 
 /// Everything that speaks for or against the segments of an acquisition.
 pub(crate) struct Evidence {
@@ -71,7 +97,7 @@ impl<H> Acquisition<H> {
     /// # Panics
     ///
     /// If there is no camera, or not one timing per camera.
-    pub fn new(cameras: usize, start: AcquisitionStart) -> Result<Self, WrongBaseline> {
+    pub fn new(cameras: usize, start: AcquisitionStart) -> Result<Self, WrongBoundary> {
         assert_eq!(
             start.cameras.len(),
             cameras,
@@ -80,7 +106,7 @@ impl<H> Acquisition<H> {
         Ok(Self {
             window: start.window,
             failed: false,
-            next_group: 0,
+            received_groups: 0,
             last_frames: vec![None; cameras],
             boundary: None,
             history: VecDeque::new(),
@@ -92,8 +118,8 @@ impl<H> Acquisition<H> {
         })
     }
 
-    pub const fn next_group(&self) -> u64 {
-        self.next_group
+    pub const fn received_groups(&self) -> u64 {
+        self.received_groups
     }
 
     /// Whether its frames can become part of a segment.
@@ -101,25 +127,25 @@ impl<H> Acquisition<H> {
         !self.failed && !self.evidence.pairing.has_ended()
     }
 
-    /// Counts and judges the next group. Returns what speaks against it.
+    /// Counts, names and judges the next group. Returns what speaks against it.
     ///
     /// Every frame counts in the pairing, whatever happened before. Its faults are
     /// only of interest while frames are used.
-    pub fn assess(&mut self, group: &Group<H>, camera_ids: &[String]) -> Option<Findings> {
-        let index = self.next_group;
+    pub fn assess(
+        &mut self,
+        group: &Group<H>,
+        camera_ids: &[String],
+    ) -> Result<(CaptureGroups, Option<Findings>), OtherCapture> {
         let is_usable = self.is_usable();
+        let JudgedGroup { name, end } = self.evidence.pairing.observe(group, camera_ids)?;
+        let index = name.numbers().start;
         let invalid = is_usable.then(|| self.check(group).err()).flatten();
-        // Frames of an unknown camera cannot be counted.
-        let has_all = group.frames.len() == self.last_frames.len();
-        let pairing_end = has_all
-            .then(|| self.evidence.pairing.observe(group, camera_ids))
-            .flatten();
         let mut findings = Findings {
             faults: Vec::new(),
             cuts: Vec::new(),
             rest: Rest::Fits,
         };
-        if let Some(end) = pairing_end {
+        if let Some(end) = end {
             findings.cuts.push((end.first_group, end.on_time));
             if let Some(fault) = end.fault {
                 findings.rest = Rest::Useless;
@@ -156,18 +182,12 @@ impl<H> Acquisition<H> {
                 self.evidence.frame_faults.extend(lost);
             }
         }
-        self.advance(group);
-        (!findings.faults.is_empty()).then_some(findings)
+        self.advance(group, &name);
+        Ok((name, (!findings.faults.is_empty()).then_some(findings)))
     }
 
     /// Whether a group follows the ones before it.
     fn check(&self, group: &Group<H>) -> Result<(), InvalidGroup> {
-        if group.index != self.next_group {
-            return Err(InvalidGroup::Index {
-                expected: self.next_group,
-                actual: group.index,
-            });
-        }
         if group.frames.len() != self.last_frames.len() {
             return Err(InvalidGroup::CameraCount {
                 expected: self.last_frames.len(),
@@ -185,20 +205,20 @@ impl<H> Acquisition<H> {
         Ok(())
     }
 
-    fn advance(&mut self, group: &Group<H>) {
+    fn advance(&mut self, group: &Group<H>, name: &CaptureGroups) {
         for (last, frame) in self.last_frames.iter_mut().zip(&group.frames) {
             if let Some(frame) = frame {
                 *last = Some((frame.frame_id, frame.received_ns));
             }
         }
-        self.next_group += 1;
-        self.boundary = Boundary::of(group);
+        self.received_groups = name.numbers().end;
+        self.boundary = Boundary::of(group, name);
     }
 
     /// Keeps a group for the pre-trigger window of the next segment.
-    pub fn remember(&mut self, group: Group<H>) {
+    pub fn remember(&mut self, name: CaptureGroups, group: Group<H>) {
         let limit = self.window.pre_trigger_frames() as usize;
-        if limit == 0 || group.index < self.evidence.pairing.first_recordable_group() {
+        if limit == 0 || name.numbers().start < self.evidence.pairing.first_recordable_group() {
             return;
         }
         // An image is released before the next one is kept.
@@ -206,17 +226,17 @@ impl<H> Acquisition<H> {
             self.history.pop_front();
         }
         self.history
-            .push_back(group.frames.into_iter().flatten().collect());
+            .push_back((name, group.frames.into_iter().flatten().collect()));
     }
 
-    pub fn take_history(&mut self) -> VecDeque<Vec<Frame<H>>> {
+    pub fn take_history(&mut self) -> VecDeque<WholeGroup<H>> {
         std::mem::take(&mut self.history)
     }
 
     /// Whether the next group can hold Trigger Frames.
     pub fn is_ready(&self) -> bool {
         self.is_usable()
-            && self.next_group >= self.evidence.pairing.first_recordable_group()
+            && self.received_groups >= self.evidence.pairing.first_recordable_group()
             && self.history.len() == self.window.pre_trigger_frames() as usize
     }
 }

@@ -1,11 +1,13 @@
 use cam_recorder_events::{DeviceNanos, FrameStatus, HostNanos};
+use cam_recorder_timing::{CaptureGroups, CaptureId};
 use std::fmt;
 
 /// The next frame of every camera.
 #[derive(Debug)]
 pub struct Group<H> {
-    /// Position since the pulses started, from 0.
-    pub index: u64,
+    /// The start that the frames belong to. It comes from where they were
+    /// received, see [`CaptureId`].
+    pub capture: CaptureId,
     /// One entry per camera, in the order given to the selector. `None` if the
     /// camera delivered nothing before the capture deadline.
     pub frames: Vec<Option<Frame<H>>>,
@@ -52,7 +54,7 @@ impl From<DamageKind> for FrameStatus {
 /// The last complete group before a possible Trigger Frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Boundary {
-    pub group: u64,
+    pub group: CaptureGroups,
     /// The newest receive time within the group.
     pub timestamp_ns: HostNanos,
     /// One per camera.
@@ -61,7 +63,7 @@ pub struct Boundary {
 
 impl Boundary {
     /// Nothing if a camera has no usable image in this group.
-    pub(crate) fn of<H>(group: &Group<H>) -> Option<Self> {
+    pub(crate) fn of<H>(group: &Group<H>, name: &CaptureGroups) -> Option<Self> {
         let frames = group.frames.iter().map(|frame| {
             let frame = frame.as_ref()?;
             frame.image.as_ref().ok()?;
@@ -70,7 +72,7 @@ impl Boundary {
         let (frame_ids, times): (Vec<_>, Vec<_>) =
             frames.collect::<Option<Vec<_>>>()?.into_iter().unzip();
         Some(Self {
-            group: group.index,
+            group: name.clone(),
             timestamp_ns: times.into_iter().max()?,
             frame_ids,
         })
@@ -80,11 +82,6 @@ impl Boundary {
 /// Why a group cannot follow the ones before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InvalidGroup {
-    /// Groups were skipped, repeated or counted from another start.
-    Index {
-        expected: u64,
-        actual: u64,
-    },
     CameraCount {
         expected: usize,
         actual: usize,
@@ -96,9 +93,6 @@ pub(crate) enum InvalidGroup {
 impl fmt::Display for InvalidGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Index { expected, actual } => {
-                write!(f, "expected camera group {expected} but got {actual}")
-            }
             Self::CameraCount { expected, actual } => {
                 write!(f, "expected frames of {expected} cameras but got {actual}")
             }

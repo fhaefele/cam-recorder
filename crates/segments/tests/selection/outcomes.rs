@@ -21,7 +21,7 @@ fn incomplete_cause(outcome: &SegmentOutcome) -> &str {
 #[test]
 fn the_end_decides_about_groups_that_no_later_group_proves() {
     let refuted = "Frame Trigger correspondence is refuted, because the counts contradict the \
-                   timestamps: 8 Frame Triggers were generated, but cam-green delivered 7 frames";
+                   received frames: 8 Frame Triggers were generated, but cam-green delivered 7 frames";
     let unknown = "Frame Trigger correspondence could not be confirmed: no pulse count";
     let short = "Frame Trigger correspondence could not be confirmed: \
                  every camera delivered one frame for each of 8 Frame Triggers";
@@ -55,8 +55,10 @@ fn the_end_decides_about_groups_that_no_later_group_proves() {
         rig.selector.stop();
         let contradicts = end(&mut rig);
         assert_eq!(contradicts, cause == Some(refuted));
-        // The first one counts.
-        assert_eq!(rig.end(), contradicts);
+        // The first counts decide.
+        if cause != Some(unknown) {
+            assert_eq!(rig.end(), contradicts);
+        }
         let (segment, outcome) = rig.publish();
         assert_eq!(outcome.failure_cause().as_deref(), cause);
         assert_eq!(outcome.is_valid(), cause.is_none());
@@ -92,7 +94,7 @@ fn a_pulse_count_that_was_lost_on_the_way_proves_nothing() {
         rig.delay_next();
         rig.groups(1);
         let elapsed = Duration::from_secs(elapsed);
-        let count = rig.selector.sample_pulses(7, elapsed);
+        let count = rig.selector.sample_pulses(rig.capture(), 7, elapsed);
         assert_eq!(count.is_ok(), proven);
         assert!(!rig.end());
         assert_eq!(rig.publish().1.is_valid(), proven);
@@ -245,7 +247,7 @@ fn a_recording_with_a_gap_says_that_later_pairing_is_not_proven() {
         losses[1..],
         [
             "Frame Trigger correspondence is refuted, because the counts contradict the \
-             timestamps: 14 Frame Triggers were generated, but cam-red delivered 11 and \
+             received frames: 14 Frame Triggers were generated, but cam-red delivered 11 and \
              cam-green delivered 13 frames"
                 .to_owned(),
             "Frame Trigger correspondence is not proven from position 2 on".to_owned(),
@@ -330,12 +332,12 @@ fn a_fault_from_outside_concerns_unpublished_segments_from_its_group_on() {
     let second = rig.selector.hand_over().unwrap();
     assert_eq!(second.provisional_outcome, SegmentOutcome::Valid);
     // The segments are the groups 5, 6 and 7.
-    let error = fault("transport fault evidence increased");
-    rig.selector.fault(error.clone(), 7, AfterFault::Recover);
+    let error = "transport fault evidence increased";
+    rig.fault(error, 7, AfterFault::Recover);
     let clear = |rig: &Rig, slot, outcome| rig.selector.clear_for_publication(slot, outcome);
     let clearance = clear(&rig, second.slot, &second.provisional_outcome).unwrap();
     // The same fault was noticed earlier than it seemed.
-    rig.selector.fault(error, 6, AfterFault::Recover);
+    rig.fault(error, 6, AfterFault::Recover);
     let slot = clearance.into_slot();
     let NotCleared::Changed { slot, outcome } =
         clear(&rig, slot, &second.provisional_outcome).unwrap_err()
@@ -620,7 +622,7 @@ fn an_unfinished_window_is_incomplete() {
         rig.delay_next();
         rig.groups(1);
         if let Some(reason) = reason {
-            rig.selector.fault(fault(reason), 7, AfterFault::Stop);
+            rig.fault(reason, 7, AfterFault::Stop);
             assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
             rig.groups(1);
         } else {

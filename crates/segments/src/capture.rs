@@ -1,10 +1,12 @@
 use crate::{
     Acknowledgement, Boundary, CameraAccounting, CameraFrames, Frame, Group, Loss, OutputSwitch,
-    Rejections, Segment, TriggerEvidence, TriggerRequest, accounting::frame_losses, claim::Claim,
+    Rejections, Segment, TriggerEvidence, TriggerRequest, accounting::frame_losses,
+    acquisition::WholeGroup, claim::Claim,
 };
 use cam_recorder_events::{HostNanos, SegmentRef};
 use cam_recorder_model::SegmentWindow;
-use std::{collections::VecDeque, ops::Range, sync::Arc};
+use cam_recorder_timing::{CaptureGroups, OtherCapture};
+use std::{collections::VecDeque, sync::Arc};
 
 /// An accepted segment that still belongs to the selector.
 pub(crate) struct Capture<H> {
@@ -13,10 +15,12 @@ pub(crate) struct Capture<H> {
     window: SegmentWindow,
     trigger: Commit,
     pub acknowledgement: Progress,
-    /// The groups that were observed for this segment.
-    groups: Range<u64>,
-    /// The end of the groups whose frames were not cut.
-    whole_end: u64,
+    /// The first group and the last one that was observed for this segment. The
+    /// last one is the boundary until then.
+    first: Option<CaptureGroups>,
+    last: CaptureGroups,
+    /// The first group whose frames were cut.
+    cut_from: u64,
     /// By camera, then by position.
     frames: Vec<Vec<Frame<H>>>,
     /// Why the window is not full.
@@ -45,9 +49,9 @@ impl<H> Capture<H> {
         identity: SegmentRef,
         window: SegmentWindow,
         trigger: Commit,
-        history: VecDeque<Vec<Frame<H>>>,
+        history: VecDeque<WholeGroup<H>>,
     ) -> Self {
-        let end = trigger.boundary.group + 1;
+        let last = trigger.boundary.group.clone();
         let cameras = trigger.boundary.frame_ids.len();
         let total = window.total_frames() as usize;
         let mut capture = Self {
@@ -56,12 +60,13 @@ impl<H> Capture<H> {
             window,
             trigger,
             acknowledgement: Progress::Committed,
-            groups: end - history.len() as u64..end,
-            whole_end: end,
+            first: history.front().map(|(name, _)| name.clone()),
+            last,
+            cut_from: u64::MAX,
             frames: (0..cameras).map(|_| Vec::with_capacity(total)).collect(),
             ended: None,
         };
-        for frames in history {
+        for (_, frames) in history {
             capture.append(frames.into_iter().map(Some));
         }
         capture
@@ -74,9 +79,9 @@ impl<H> Capture<H> {
     }
 
     /// A group without a camera has to be [`cut`](Self::cut) afterwards.
-    pub fn push(&mut self, group: Group<H>) {
-        self.groups.end = group.index + 1;
-        self.whole_end = self.groups.end;
+    pub fn push(&mut self, name: CaptureGroups, group: Group<H>) {
+        self.first.get_or_insert_with(|| name.clone());
+        self.last = name;
         self.append(group.frames);
     }
 
@@ -85,9 +90,18 @@ impl<H> Capture<H> {
         self.frames.iter().all(|frames| frames.len() == total)
     }
 
-    /// The groups whose pairing has to be proven.
-    pub const fn whole_groups(&self) -> Range<u64> {
-        self.groups.start..self.whole_end
+    /// The groups whose pairing has to be proven, if there are any.
+    pub fn whole_groups(&self) -> Result<Option<CaptureGroups>, OtherCapture> {
+        let groups = self.first.clone().map(|first| first.through(&self.last));
+        Ok(groups
+            .transpose()?
+            .map(|groups| groups.before(self.cut_from)))
+    }
+
+    /// The number of the first group, or of the one that would be it.
+    fn start(&self) -> u64 {
+        let first = self.first.as_ref().map(|first| first.numbers().start);
+        first.unwrap_or(self.last.numbers().end)
     }
 
     /// Takes away the frames of `first_group` and all later ones, except for
@@ -101,14 +115,15 @@ impl<H> Capture<H> {
             let cameras = usize::try_from(offset).ok().and_then(|n| on_time.get(n));
             cameras.is_some_and(|cameras| cameras[camera])
         };
+        let start = self.start();
         for (camera, frames) in self.frames.iter_mut().enumerate() {
-            let usable = (self.groups.start..)
+            let usable = (start..)
                 .take(frames.len())
                 .take_while(|&group| is_usable(group, camera));
             let usable = usable.count();
             frames.truncate(usable);
         }
-        self.whole_end = self.whole_end.min(first_group.max(self.groups.start));
+        self.cut_from = self.cut_from.min(first_group);
         self.end(cause);
     }
 
@@ -134,14 +149,15 @@ impl<H> Capture<H> {
         }
         let failure = acknowledgement.failure();
         losses.extend(failure.map(|failure| Loss::Acknowledgement { failure }));
+        let start = self.start();
         let claim = Claim {
             whole_groups: self.whole_groups(),
             kept: self
                 .frames
                 .iter()
-                .map(|frames| self.groups.start..self.groups.start + frames.len() as u64)
+                .map(|frames| start..start + frames.len() as u64)
                 .collect(),
-            end_group: self.groups.end,
+            end_group: self.last.numbers().end,
             losses,
             ended: self.ended,
         };

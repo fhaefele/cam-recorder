@@ -33,6 +33,10 @@
 //! Every frame that was received is counted, also after a fault, because the
 //! numbers of pulses and frames can refute or prove what the timestamps say.
 //!
+//! Every group and every reading of a counter names the start of the pulses that it
+//! belongs to. Those of another start are refused and change nothing. A group keeps
+//! the name that it gets on arrival until its segment is judged.
+//!
 //! # Outcome
 //!
 //! Even a proven segment can be refuted later, while it is being written. A
@@ -76,7 +80,7 @@ mod segment;
 mod selector;
 
 pub use accounting::{CameraAccounting, Loss};
-pub use acquisition::AcquisitionStart;
+pub use acquisition::{AcquisitionStart, NoFinalCounts};
 pub use fault::AfterFault;
 pub use group::{Boundary, Damage, DamageKind, Frame, Group};
 pub use publication::{Clearance, Handoff, NotCleared, Slot, StillHeld};

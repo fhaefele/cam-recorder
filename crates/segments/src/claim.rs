@@ -1,12 +1,13 @@
 use crate::{Loss, SegmentOutcome, acquisition::Evidence};
+use cam_recorder_timing::{CaptureGroups, OtherCapture};
 use std::ops::Range;
 
 /// What a segment itself says about its outcome. The rest is the evidence of its
 /// acquisition, which can still grow.
 #[derive(Debug)]
 pub(crate) struct Claim {
-    /// The groups whose pairing has to be proven.
-    pub whole_groups: Range<u64>,
+    /// The groups whose pairing has to be proven, if there are any.
+    pub whole_groups: Result<Option<CaptureGroups>, OtherCapture>,
     /// The groups of the frames that each camera kept.
     pub kept: Vec<Range<u64>>,
     /// The group after the last one that was observed for the segment.
@@ -20,10 +21,22 @@ pub(crate) struct Claim {
 impl Evidence {
     /// Judges a segment as it stands now, or returns nothing while that is open.
     pub fn judge(&self, claim: &Claim, camera_ids: &[String]) -> Option<SegmentOutcome> {
-        let objections = self
-            .pairing
-            .objections(claim.whole_groups.clone(), camera_ids)?;
+        let objections = self.objections(&claim.whole_groups, camera_ids)?;
         Some(self.outcome(claim, objections, camera_ids))
+    }
+
+    /// What speaks against the pairing, or nothing while that is open.
+    pub fn objections(
+        &self,
+        groups: &Result<Option<CaptureGroups>, OtherCapture>,
+        camera_ids: &[String],
+    ) -> Option<Vec<String>> {
+        match groups {
+            Ok(groups) => self.pairing.objections(groups.as_ref(), camera_ids),
+            Err(other) => Some(vec![format!(
+                "Frame Trigger correspondence could not be judged: {other}"
+            )]),
+        }
     }
 
     /// `objections` speak against the pairing.
