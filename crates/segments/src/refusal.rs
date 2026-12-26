@@ -35,6 +35,9 @@ refusals! {
     /// Why requests are not accepted again yet.
     NotReady {
         NotClosed = "there is no camera tuning or recovery to end",
+        /// An older request must not be accepted after the reopening.
+        RequestPending = "a Recording Trigger Request is still being decided",
+        OutputNotLow = "the acknowledgement output was not switched back to low",
         HistoryNotFull = "the pre-trigger window is not full",
         NoFreeSlot = "all recording slots are in use",
     }

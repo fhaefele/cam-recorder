@@ -643,6 +643,9 @@ impl<H> Selector<H> {
     /// Ends a recovery or camera tuning. Requests that were detected before
     /// `now` are still refused. If tuning was interrupted by the recovery, it
     /// goes on instead.
+    ///
+    /// If the acknowledgement output could not be switched back, only a recovery
+    /// helps, because it proves again that the output is low.
     pub fn reopen(&mut self, now: HostNanos) -> Result<(), NotReady> {
         let (phase, reason) = match self.phase {
             Phase::Recovering { tuning: true } => (Phase::Draining, None),
@@ -650,6 +653,12 @@ impl<H> Selector<H> {
             Phase::Tuning => (Phase::Open, Some(RejectionReason::Tuning)),
             Phase::Open | Phase::Draining | Phase::Stopping => return Err(NotReady::NotClosed),
         };
+        if self.deciding {
+            return Err(NotReady::RequestPending);
+        }
+        if self.output != Output::Ready {
+            return Err(NotReady::OutputNotLow);
+        }
         if !self.acquisition.is_ready() {
             return Err(NotReady::HistoryNotFull);
         }

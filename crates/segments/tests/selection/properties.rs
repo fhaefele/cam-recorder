@@ -73,6 +73,7 @@ enum Meanwhile {
     Group(Arrival),
     OtherRequest,
     Unlock,
+    Reopen,
     Stop,
 }
 
@@ -234,7 +235,7 @@ impl Session {
                     self.reopened = now;
                     let state = self.rig.selector.state();
                     self.closed = matches!(state, State::Draining | State::Tuning);
-                    assert!(self.closed || state == State::Armed);
+                    assert!(self.closed || self.rig.selector.is_eligible());
                 }
             }
         }
@@ -406,6 +407,11 @@ impl Session {
                     self.count_rejection(detected, now, &decision);
                 }
                 Meanwhile::Unlock => self.unlock(),
+                // The request would come from before the reopening.
+                Meanwhile::Reopen => {
+                    let now = self.rig.now();
+                    assert!(self.rig.selector.reopen(now).is_err());
+                }
                 Meanwhile::Stop => self.stop(),
             }
         }
@@ -698,6 +704,7 @@ fn request() -> impl Strategy<Value = Step> {
         20 => arrival().prop_map(Meanwhile::Group),
         3 => Just(Meanwhile::OtherRequest),
         1 => Just(Meanwhile::Unlock),
+        1 => Just(Meanwhile::Reopen),
         1 => Just(Meanwhile::Stop),
     ];
     let end = prop_oneof![

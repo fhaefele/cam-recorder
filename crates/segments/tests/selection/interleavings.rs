@@ -358,6 +358,53 @@ fn a_recovery_ends_only_with_a_free_slot() {
     assert!(rig.selector.is_eligible());
 }
 
+/// Tuning does not prove the output again, a recovery during tuning does.
+#[test]
+fn nothing_opens_again_while_the_output_is_stuck() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    let request = rig.key_press();
+    assert_eq!(answer(&rig.decide(request)), "accepted");
+    let stuck = rig.switch(Some("stuck"));
+    rig.selector.acknowledged_low(stuck).unwrap();
+    rig.groups(1);
+    let slot = rig.selector.hand_over().unwrap().slot;
+    rig.selector.release(slot);
+    rig.selector.begin_tuning().unwrap();
+    for (recovery, answer) in [(false, Err(NotReady::OutputNotLow)), (true, Ok(()))] {
+        if recovery {
+            let error = fault("output");
+            assert!(rig.selector.fault(error, 0, AfterFault::Recover));
+        }
+        assert!(!rig.end());
+        rig.restart(window(1, 1)).unwrap();
+        rig.settle();
+        rig.groups(1);
+        let now = rig.now();
+        assert_eq!(rig.selector.reopen(now), answer);
+    }
+    // The recovery only leads back to tuning.
+    assert_eq!(rig.selector.state(), State::Tuning);
+    rig.groups(1);
+    let now = rig.now();
+    rig.selector.reopen(now).unwrap();
+    assert!(rig.selector.is_eligible());
+}
+
+/// The ticket is from before the reopening, so its request would be refused now.
+#[test]
+fn nothing_opens_again_during_a_decision() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    let ticket = rig.admit();
+    rig.selector.begin_tuning().unwrap();
+    let now = rig.now();
+    assert_eq!(rig.selector.reopen(now), Err(NotReady::RequestPending));
+    assert_eq!(answer(&rig.commit(ticket)), "tuning");
+    rig.groups(1);
+    rig.selector.reopen(now).unwrap();
+}
+
 #[test]
 fn only_an_accepted_request_is_acknowledged_and_only_once() {
     let mut rig = Rig::new(2, 1, 1, 1);
