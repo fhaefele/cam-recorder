@@ -50,6 +50,8 @@ pub(crate) struct FileState {
 pub(crate) enum Purpose {
     Log,
     Settings,
+    /// Being written, or left by a killed recorder.
+    UnfinishedSettings,
     Recording,
     Other,
 }
@@ -122,7 +124,11 @@ fn identity(_: &Metadata) -> Option<(u64, u64)> {
 impl Purpose {
     pub(crate) fn of(name: &str) -> Self {
         let lower = name.to_ascii_lowercase();
-        let is_settings = lower
+        let (finished, is_finished) = match lower.strip_suffix(".incomplete") {
+            Some(finished) => (finished, false),
+            None => (&*lower, true),
+        };
+        let is_settings = finished
             .strip_prefix("effective-session")
             .and_then(|rest| rest.strip_suffix(".toml"))
             .is_some_and(|rest| {
@@ -131,8 +137,10 @@ impl Purpose {
             });
         if name == LOG_NAME {
             Self::Log
-        } else if is_settings {
+        } else if is_settings && is_finished {
             Self::Settings
+        } else if is_settings {
+            Self::UnfinishedSettings
         } else if lower.ends_with(".h5") || lower.ends_with(".hdf5") {
             Self::Recording
         } else {

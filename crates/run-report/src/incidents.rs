@@ -45,13 +45,15 @@ pub struct Incidents {
     too_many_acquisitions: bool,
 }
 
-/// The Frame Triggers that cameras skipped in one acquisition.
+/// What is known about skipped Frame Triggers in one acquisition.
 #[derive(Clone, Debug, Default)]
 struct Skips {
     /// By counting, with the line of the event.
     counted: BTreeMap<String, (u64, u64)>,
     /// By transfer times, so that the affected recordings are known.
     located: BTreeMap<String, u64>,
+    /// The first line that tells of a fault but not of which.
+    unreadable: Option<u64>,
 }
 
 impl Incidents {
@@ -87,6 +89,11 @@ impl Incidents {
             return Some("the log has more faults than can be compared".into());
         }
         let skips = self.acquisitions.get(&acquisition)?;
+        if let Some(line) = skips.unreadable {
+            return Some(format!(
+                "line {line} tells of a fault in acquisition {acquisition} that cannot be read"
+            ));
+        }
         let (camera, (missing, line)) = skips
             .counted
             .iter()
@@ -95,6 +102,24 @@ impl Incidents {
             "camera {camera} skipped {missing} Frame Triggers in acquisition {acquisition} \
              (line {line}), and nothing tells for each of them which recordings it affects"
         ))
+    }
+
+    /// Notes an event with this name that has damaged facts.
+    pub(crate) fn unreadable(&mut self, line: u64, record: &Record) {
+        if !matches!(&*record.name, "integrity-fault" | "acquisition-stopped") {
+            return;
+        }
+        if let Some(skips) = self.acquisition(record.acquisition_index) {
+            skips.unreadable.get_or_insert(line);
+        }
+    }
+
+    fn acquisition(&mut self, index: NonZeroU64) -> Option<&mut Skips> {
+        if !self.acquisitions.contains_key(&index) && self.acquisitions.len() == MAX_ACQUISITIONS {
+            self.too_many_acquisitions = true;
+            return None;
+        }
+        Some(self.acquisitions.entry(index).or_default())
     }
 
     pub(crate) fn observe(&mut self, line: u64, record: &Record, body: &EventBody) {
@@ -193,7 +218,6 @@ impl Incidents {
     }
 
     fn remember_skips(&mut self, line: u64, acquisition: NonZeroU64, evidence: &FaultEvidence) {
-        let is_known = self.acquisitions.contains_key(&acquisition);
         let skipped: Vec<_> = match evidence {
             FaultEvidence::SkippedFrameTriggers(counts) => {
                 vec![(counts.camera_id.clone(), missing(counts))]
@@ -203,14 +227,13 @@ impl Incidents {
             }
             _ => return,
         };
-        if !is_known && self.acquisitions.len() == MAX_ACQUISITIONS || skipped.len() > 16 {
-            self.too_many_acquisitions = true;
+        let Some(skips) = self.acquisition(acquisition) else {
             return;
-        }
-        let skips = self.acquisitions.entry(acquisition).or_default();
+        };
+        let mut has_room = true;
         for (camera, missing) in skipped {
             if skips.counted.len() + skips.located.len() >= 64 || camera.len() > 512 {
-                self.too_many_acquisitions = true;
+                has_room = false;
             } else if matches!(evidence, FaultEvidence::SkippedFrameTriggers(_)) {
                 // A later count includes the earlier ones.
                 let most = skips.counted.entry(camera).or_insert((missing, line));
@@ -222,6 +245,7 @@ impl Incidents {
                 *located = located.saturating_add(missing);
             }
         }
+        self.too_many_acquisitions |= !has_room;
     }
 
     fn count(&mut self, camera: &str, kind: &str) {

@@ -207,6 +207,7 @@ impl History {
             Decoded::Unknown => return self.unknown_events.add(&record.name),
             Decoded::Invalid(reason) => {
                 self.unreadable_lines += 1;
+                self.incidents.unreadable(line, record);
                 return problems.error(damaged(line, &format!("{}: {reason}", record.name)));
             }
         };

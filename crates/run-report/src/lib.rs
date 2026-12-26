@@ -131,7 +131,9 @@ pub struct OtherFile {
 pub enum OtherRole {
     Log,
     Settings(SettingsState),
-    /// No recorder writes such a file. The text says what it is.
+    /// A settings file that was not finished. The recorder does not use it.
+    UnfinishedSettings,
+    /// No recorder writes it into a run. The text says what it is.
     Foreign(&'static str),
 }
 
@@ -419,6 +421,10 @@ fn inspect(
                 };
                 state.report(&shown_name, problems);
                 OtherRole::Settings(state)
+            }
+            Purpose::UnfinishedSettings => {
+                problems.warning(format!("{shown_name} was not finished"));
+                OtherRole::UnfinishedSettings
             }
             Purpose::Other => OtherRole::Foreign(match kind {
                 EntryKind::File(_) => "a file",

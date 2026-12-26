@@ -328,6 +328,7 @@ impl<'a> Other<'a> {
             role: match &file.role {
                 OtherRole::Log => "log",
                 OtherRole::Settings(_) => "settings",
+                OtherRole::UnfinishedSettings => "unfinished-settings",
                 OtherRole::Foreign(_) => "foreign",
             },
             state: settings.map(SettingsState::as_str),

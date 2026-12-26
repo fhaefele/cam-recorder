@@ -23,7 +23,7 @@ const DROPPED: &str = "kind=dropped_frame; source=framegrabber_sdk; camera=SYN-C
 /// The settings with some revision, which differ in the exposure time.
 pub struct Settings {
     pub toml: String,
-    json: String,
+    pub json: String,
     pub sha256: String,
 }
 

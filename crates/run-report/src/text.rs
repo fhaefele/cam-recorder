@@ -83,6 +83,7 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
                 format!("settings of revision {revision}, as in the log")
             }
             OtherRole::Settings(state) => format!("settings, {}", state.as_str()),
+            OtherRole::UnfinishedSettings => "settings that were not finished".into(),
             OtherRole::Foreign(what) => format!("{what} that the recorder did not write"),
         };
         line(2, format!("{}: {what}", file.name));

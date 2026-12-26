@@ -12,7 +12,9 @@ use std::collections::HashMap;
 /// What became of an accepted request, as far as log and files prove it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RequestState {
-    /// The log and a published recording agree that nothing was lost.
+    /// The log and a published recording agree that nothing was lost. Lines that
+    /// are missing or damaged can still say something else, so it only holds for
+    /// certain if the [outcome](crate::Outcome) of the run is known.
     Valid,
     /// The log and a published recording agree that something was lost.
     Invalid,
@@ -397,28 +399,42 @@ impl Judge<'_> {
     ) -> (RequestState, Option<String>) {
         use RecordingResult::{Failed, Incomplete, Invalid, Valid};
         let result = self.request.recording.result();
-        if is_unfinished {
-            match result {
-                Some(Valid | Invalid) => {
-                    let reason = "the log says that it was stored, but its file still has the name \
-                                  of an unfinished one";
-                    return (RequestState::Unpublished, Some(reason.into()));
-                }
-                None => {
-                    let reason = match file.condition.problem() {
-                        Some(problem) => format!("the unfinished file cannot be used: {problem}"),
-                        None => "the log ends or is damaged before its result, and the file was \
-                                 not published"
-                            .into(),
-                    };
-                    return (RequestState::Unfinished, Some(reason));
-                }
-                Some(Failed) => {
-                    let cause = self.request.cause.as_ref();
-                    return (RequestState::Failed, cause.map(ToString::to_string));
-                }
-                Some(Incomplete) => {}
+        // An identity can be read from a file with other damage.
+        let id = Excerpt::new(self.request.id().as_str());
+        let stored_id = file
+            .condition
+            .facts()
+            .and_then(|facts| facts.event_id.as_ref());
+        if let Some(other) = stored_id.filter(|found| **found != id) {
+            let reason = format!("the file belongs to {other}");
+            return (RequestState::Replaced, Some(reason));
+        }
+        if is_unfinished && result != Some(Incomplete) {
+            let (state, mut reason) = match result {
+                None => (
+                    RequestState::Unfinished,
+                    "the log ends or is damaged before its result, and the file was not published"
+                        .into(),
+                ),
+                Some(Failed) => (
+                    RequestState::Failed,
+                    self.request
+                        .cause
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                ),
+                Some(_) => (
+                    RequestState::Unpublished,
+                    "the log says that it was stored, but its file still has the name of an \
+                     unfinished one"
+                        .into(),
+                ),
+            };
+            if let Some(problem) = file.condition.problem() {
+                reason += &format!("; the unfinished file cannot be used: {problem}");
             }
+            return (state, Some(reason));
         }
         let facts = match &file.condition {
             Condition::Read(facts) => facts,
@@ -428,12 +444,6 @@ impl Judge<'_> {
             Condition::Damaged(problem) => return (RequestState::Damaged, Some(problem.clone())),
             other => return (RequestState::Unreadable, other.problem()),
         };
-        // An identity can be read from a file with other damage.
-        let id = Excerpt::new(self.request.id().as_str());
-        if let Some(other) = facts.event_id.as_ref().filter(|found| **found != id) {
-            let reason = format!("the file belongs to {other}");
-            return (RequestState::Replaced, Some(reason));
-        }
         if let Some(problem) = facts.problem() {
             return (RequestState::Damaged, Some(problem));
         }
