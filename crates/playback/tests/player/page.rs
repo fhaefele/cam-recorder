@@ -572,6 +572,38 @@ fn an_adjustment_during_a_change_of_the_order_is_applied() {
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
 }
 
+/// Both cameras skipped a pulse next to the trigger while they were late.
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_unknown_trigger_is_not_given_a_number() {
+    let camera = |slot| {
+        let mut camera = Camera::new(slot, (0..2).chain(3..16));
+        for (frame, late_ns) in [(2, 1_600_000), (3, 1_200_000)] {
+            camera.frames[frame].late_ns = late_ns;
+        }
+        camera
+    };
+    let (_directory, mut browser) = open(&[Recording::new(vec![camera(1), camera(2)])]);
+    status(
+        &mut browser,
+        "Paused · position 1 · trigger-relative unknown",
+    );
+    let is_marked = "!document.querySelector('#trigger').hidden";
+    assert_eq!(browser.run(is_marked), false);
+    browser.press("ArrowRight");
+    status(
+        &mut browser,
+        "Paused · position 2 · trigger-relative unknown",
+    );
+    browser.click("#about");
+    let explanation = text(&mut browser, "alignment-text");
+    assert!(explanation.contains("exactly one period"), "{explanation}");
+    // There is nothing better than the same position.
+    browser.click("#align");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    assert_eq!(browser.run(is_marked), true);
+}
+
 /// The page works without a network, and at any size.
 #[test]
 #[ignore = "needs a Chromium"]

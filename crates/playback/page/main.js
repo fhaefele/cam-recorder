@@ -9,7 +9,8 @@ const $ = id => document.getElementById(id);
 
 const EXPLANATIONS = {
   timestamps: 'The Player estimates which frames belong together from their transfer timestamps. '
-    + 'Exposure alignment was not measured.',
+    + 'Exposure alignment was not measured. A camera that stays late by exactly one period looks as if it '
+    + 'had skipped a trigger pulse. A wrong exposure or readout time can also move a camera by one frame.',
   recorded: 'Recorded positions relative to the trigger. Exposure alignment was not measured.',
 };
 const DIFFERENT_PULSES = ' The same position can show different pulses.';
@@ -81,7 +82,10 @@ function source(order) {
   };
 }
 
-/** Goes to the same distance from the trigger. If that fails, nothing changes. */
+/**
+ * Goes to the same distance from the trigger, or to the same position if one of
+ * the orders does not know the trigger. If that fails, nothing changes.
+ */
 async function changeOrder(order) {
   const old = playhead.source;
   if (!old) {
@@ -91,7 +95,8 @@ async function changeOrder(order) {
   }
   playhead.pause();
   const next = source(order);
-  const position = old.first + playhead.wanted - next.first;
+  const isTriggerKnown = old.first !== null && next.first !== null;
+  const position = playhead.wanted + (isTriggerKnown ? old.first - next.first : 0);
   const looksBefore = looks;
   const {signal} = change = new AbortController();
   showRecording();
@@ -145,9 +150,9 @@ function showRecording() {
   const isUsable = order !== null && change === null;
   for (const control of document.querySelectorAll('.transport button, #timeline')) control.disabled = !isUsable;
   $('timeline').max = Math.max(0, (playhead.source?.count ?? 0) - 1);
-  $('trigger').hidden = order === null;
-  if (order !== null) {
-    const {first, count} = playhead.source;
+  const {first = null, count} = playhead.source ?? {};
+  $('trigger').hidden = first === null;
+  if (first !== null) {
     $('trigger').style.setProperty('--place', count > 1 ? -first / (count - 1) : 0);
     $('trigger').title = `Trigger frame: position ${1 - first}`;
   }
@@ -173,7 +178,7 @@ function showPosition() {
   const validity = {true: '', false: ' · Invalid recording'}[recording.valid] ?? ' · Validity unknown';
   say((source === null ? 'Nothing is shown'
     : shown === null ? 'Opening recording…'
-    : `${isPlaying ? 'Playing' : 'Paused'} · position ${shown + 1} · trigger-relative ${source.first + shown}`)
+    : `${isPlaying ? 'Playing' : 'Paused'} · position ${shown + 1} · trigger-relative ${source.first === null ? 'unknown' : source.first + shown}`)
     + validity);
 }
 
