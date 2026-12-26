@@ -133,6 +133,7 @@ impl OpenRequest {
 /// and all of this was read back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Opened {
+    pub board: BoardFacts,
     pub applied: Readback,
     pub cameras: BTreeMap<CameraName, CameraFacts>,
     /// The camera whose channel generates the Frame Triggers for all.
@@ -141,11 +142,23 @@ pub struct Opened {
     pub warnings: Vec<String>,
 }
 
+/// The board and what runs on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardFacts {
+    /// Without a prefix, in small letters.
+    pub serial: String,
+    pub model: String,
+    pub applet: String,
+    pub sdk_version: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraFacts {
     pub model: String,
     /// The connector on the board, from 1.
     pub connector: u8,
+    /// The DMA channel, from 0. It does not depend on the connector.
+    pub channel: u8,
     /// Images that the driver keeps until this process takes them. With each other
     /// one it loses an image.
     pub driver_buffers: u32,
@@ -591,7 +604,14 @@ wire_struct!(RequestedCamera {
     hardware_id,
     settings,
 });
+wire_struct!(BoardFacts {
+    serial,
+    model,
+    applet,
+    sdk_version,
+});
 wire_struct!(Opened {
+    board,
     applied,
     cameras,
     generator,
@@ -600,6 +620,7 @@ wire_struct!(Opened {
 wire_struct!(CameraFacts {
     model,
     connector,
+    channel,
     driver_buffers,
     sensor_readout_us,
     highest_acquisition_rate_hz,

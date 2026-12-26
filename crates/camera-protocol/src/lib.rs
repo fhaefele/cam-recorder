@@ -48,10 +48,11 @@ pub use capacity::{
 pub use framing::{MAX_MESSAGE_BYTES, MessageReader, MessageTooLong, ReadError, encode, send_all};
 pub use hello::{Hello, VERSION, WrongHello};
 pub use messages::{
-    BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CaptureFault,
-    CompletedGroup, CounterReading, CounterReport, Deliveries, FailedImage, Frame, FrameFacts,
-    FromCameras, ImageStatus, InputSample, OpenRequest, Opened, PulseReading, QuietBoundaries,
-    ReleaseReport, RequestedCamera, StartCapture, StopCapture, Switched, ToCameras,
+    BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,
+    CaptureFault, CompletedGroup, CounterReading, CounterReport, Deliveries, FailedImage, Frame,
+    FrameFacts, FromCameras, ImageStatus, InputSample, OpenRequest, Opened, PulseReading,
+    QuietBoundaries, ReleaseReport, RequestedCamera, StartCapture, StopCapture, Switched,
+    ToCameras,
 };
 pub use program::{ExitReason, Role};
 pub use time::MonotonicNanos;

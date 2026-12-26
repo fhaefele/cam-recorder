@@ -13,7 +13,7 @@ use basler_framegrabber::{
     Parameter, Result, Value,
     parameter::{self as p, FrontOutput, Reading, TriggerState},
 };
-use cam_recorder_camera_protocol::{BoardConnection, CameraError, PciLink};
+use cam_recorder_camera_protocol::{BoardConnection, BoardFacts, CameraError, PciLink};
 
 use crate::{
     gpio_bank::GpioBank,
@@ -278,6 +278,15 @@ impl GrabbedImage for FakeImage<'_> {
 
 impl FrameGrabber for Fake {
     type Image<'a> = FakeImage<'a>;
+
+    fn board(&self) -> BoardFacts {
+        BoardFacts {
+            serial: "00ab12".to_owned(),
+            model: "imaWorx CXP-12 Quad".to_owned(),
+            applet: "Acq_QuadCXP12Area".to_owned(),
+            sdk_version: "5.11.5".to_owned(),
+        }
+    }
 
     fn cameras(&self) -> Vec<Camera> {
         self.state().cameras.clone()

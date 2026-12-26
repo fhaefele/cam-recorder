@@ -129,6 +129,7 @@ impl<I: Installation> Driver<I> {
 
         let read = |channel, parameter| grabber.read(channel, parameter).map_err(library);
         let mut opened = Opened {
+            board: grabber.board(),
             applied: Readback {
                 frame_rate_hz: read(triggering.channel, TRIGGER_OUTPUT_FREQUENCY)?,
                 pulse_width_us: read(triggering.channel, PULSE_GENERATOR_WIDTH)?,
@@ -292,6 +293,7 @@ fn inspect(
     Ok(CameraFacts {
         model: CAMERA_MODEL.to_owned(),
         connector: port as u8 + 1,
+        channel: channel as u8,
         driver_buffers: driver_buffers(shape, frame_rate_hz),
         sensor_readout_us: limits.readout_us,
         highest_acquisition_rate_hz: limits.sensor_hz,

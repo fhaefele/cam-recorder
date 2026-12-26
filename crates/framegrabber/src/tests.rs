@@ -134,6 +134,7 @@ fn every_setting_is_written_in_the_order_that_the_camera_needs() {
     assert_eq!(of_first.last().unwrap(), output);
 
     assert_eq!(opened.generator, Camera2);
+    assert_eq!(opened.board.serial, "00ab12");
     assert_eq!(opened.warnings, [""; 0]);
     let wanted = request();
     assert_eq!(opened.applied.frame_rate_hz, 210.0);
@@ -143,6 +144,7 @@ fn every_setting_is_written_in_the_order_that_the_camera_needs() {
         assert_eq!(applied.pixel_format, PixelFormat::Mono12);
         let facts = &opened.cameras[&name];
         assert_eq!(facts.connector, connector);
+        assert_eq!(facts.channel, 4 - connector);
         assert_eq!(facts.sensor_readout_us, 4_700.0);
         assert_eq!(facts.highest_acquisition_rate_hz, 260.0);
         assert_eq!(facts.highest_transfer_rate_hz, 240.0);

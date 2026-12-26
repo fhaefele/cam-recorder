@@ -3,10 +3,10 @@
 use std::{io, time::Instant};
 
 use basler_framegrabber::{
-    Board, Camera, Count, Counter, Error, Frame, Image, OpenFailure, Parameter, Result, Wait,
-    parameter::Setting,
+    APPLET, Board, Camera, Count, Counter, Error, Frame, Image, OpenFailure, Parameter, Result,
+    Wait, parameter::Setting,
 };
-use cam_recorder_camera_protocol::{BoardConnection, CameraError};
+use cam_recorder_camera_protocol::{BoardConnection, BoardFacts, CameraError};
 
 use crate::gpio_bank::{self, GpioBank};
 
@@ -43,6 +43,7 @@ pub trait FrameGrabber: Send + Sync + Sized + 'static {
     where
         Self: 'a;
 
+    fn board(&self) -> BoardFacts;
     fn cameras(&self) -> Vec<Camera>;
     fn read<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>) -> Result<T::Reading>;
     fn write<T: Readable>(&self, channel: u32, parameter: Parameter<T>, value: T) -> Result<()>;
@@ -91,6 +92,15 @@ impl Installation for InstalledBoard {
 
 impl FrameGrabber for Board {
     type Image<'a> = Image<'a>;
+
+    fn board(&self) -> BoardFacts {
+        BoardFacts {
+            serial: self.serial.clone(),
+            model: self.model.clone(),
+            applet: APPLET.to_owned(),
+            sdk_version: self.version.clone(),
+        }
+    }
 
     fn cameras(&self) -> Vec<Camera> {
         self.cameras().cloned().collect()

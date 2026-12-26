@@ -11,7 +11,7 @@ use std::{
 
 use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, CameraFacts, CounterReading, FailedImage, ImageStatus,
+    BoardFacts, CameraCounters, CameraError, CameraFacts, CounterReading, FailedImage, ImageStatus,
     MonotonicNanos, OpenRequest, Opened, ReleaseReport, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
@@ -328,6 +328,7 @@ fn set_up(
         let camera_facts = CameraFacts {
             model: "simulated".to_owned(),
             connector,
+            channel: connector - 1,
             sensor_readout_us,
             driver_buffers: driver_buffers(shape, request.hardware.frame_rate_hz),
             highest_acquisition_rate_hz: 1e6 / sensor_readout_us,
@@ -342,6 +343,12 @@ fn set_up(
     }
     let generator = cameras.keys().next().copied();
     let opened = Opened {
+        board: BoardFacts {
+            serial: "simulated".to_owned(),
+            model: "simulated".to_owned(),
+            applet: "simulated".to_owned(),
+            sdk_version: "0".to_owned(),
+        },
         applied: Readback {
             frame_rate_hz: request.hardware.frame_rate_hz,
             pulse_width_us: request.hardware.pulse_width_us,
