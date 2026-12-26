@@ -1,14 +1,24 @@
 //! The view of a running recording on stdout and stderr.
 
+mod panics;
 mod render;
 mod shorten;
 mod stream;
 
+pub use panics::PanicReports;
 pub use render::EventRenderer;
 pub use stream::StatusStream;
 
-use crate::{Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style, report};
+use crate::{
+    Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style,
+    camera_output::{CameraLines, cut},
+    json, report,
+};
 use serde::Serialize;
+
+/// Much more than a reason needs. A longer one would not fit into the queue, and
+/// the reader would get none.
+const FAILURE_CHARS: usize = 10_000;
 
 /// Shows the events of `cam-recorder record`, either as text for people or as
 /// JSON Lines for a client.
@@ -59,7 +69,37 @@ enum FinalDetails<'a> {
         diagnostic: Option<&'a crate::Diagnostic>,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<RecordingSummary>,
+        /// Only for wrong arguments, which every other command reports here.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<Message>,
     },
+}
+
+#[derive(Serialize)]
+struct Message {
+    message: String,
+}
+
+/// The only line that `record --json` prints if its arguments are wrong.
+///
+/// It has the message twice: where a reader of the stream looks for it, and
+/// where the other commands have it. Nothing is recorded yet, so it may wait
+/// for its reader and is not shortened.
+pub fn usage_error_event(failure: &Failure) -> String {
+    let message = failure.to_string();
+    let mut line = json::line(&FinalEvent {
+        event: "error",
+        event_version: Event::VERSION,
+        outcome: failure.outcome,
+        details: FinalDetails::Error {
+            message: message.clone(),
+            diagnostic: failure.diagnostic.as_ref(),
+            summary: None,
+            error: Some(Message { message }),
+        },
+    });
+    line.push('\n');
+    line
 }
 
 impl RecordStatus {
@@ -113,16 +153,24 @@ impl RecordStatus {
     }
 
     /// Reports a session that stopped without an error, and returns its outcome.
+    /// Its totals are those of the event `shutdown-complete`. Without that event
+    /// the session has not stopped properly, which is a failure.
     ///
     /// `artifact_paths` are the valid and invalid recordings in the order of
     /// their acceptance. `run_directory` is `None` if the directory was removed
     /// because nothing was requested.
-    pub fn finished(
-        &mut self,
-        summary: RecordingSummary,
-        run_directory: Option<&str>,
-        artifact_paths: &[String],
-    ) -> Outcome {
+    ///
+    /// If a recording is not valid, stderr says so too, because the reader of
+    /// stdout may be gone.
+    pub fn finished(&mut self, run_directory: Option<&str>, artifact_paths: &[String]) -> Outcome {
+        let Some(summary) = self.summary else {
+            let reason = "the session ended without its totals";
+            return self.failed(&Failure::new(
+                Outcome::RecordingFailed,
+                "Recording failed",
+                reason,
+            ));
+        };
         let outcome = Outcome::of_session(&summary);
         match &self.form {
             Form::Text(renderer) => {
@@ -143,11 +191,24 @@ impl RecordStatus {
                 "",
             ),
         }
+        if let Some(failure) = incomplete_success(outcome, &summary) {
+            self.send_failure(&failure);
+        }
         outcome
     }
 
-    /// Reports a session that ended with an error, and returns its outcome.
+    /// Reports a session that ended with an error, and returns its outcome. A
+    /// label or reason of more than 10000 characters is cut.
     pub fn failed(&mut self, failure: &Failure) -> Outcome {
+        let failure = &Failure {
+            outcome: failure.outcome,
+            label: cut(&failure.label, FAILURE_CHARS).into_owned(),
+            reason: failure
+                .reason
+                .as_ref()
+                .map(|reason| cut(reason, FAILURE_CHARS).into_owned()),
+            diagnostic: failure.diagnostic.clone(),
+        };
         let summary = self
             .summary
             .filter(|summary| summary.accepted() > 0 || summary.rejected > 0);
@@ -163,13 +224,40 @@ impl RecordStatus {
                     message: failure.to_string(),
                     diagnostic: failure.diagnostic.as_ref(),
                     summary,
+                    error: None,
                 },
                 &failure.label,
             ),
         }
+        self.send_failure(failure);
+        failure.outcome
+    }
+
+    fn send_failure(&self, failure: &Failure) {
         self.errors
             .send_text(report::failure_line(failure, self.error_style));
-        failure.outcome
+    }
+
+    /// Shows on stderr what the camera program printed. The camera library
+    /// writes there whatever it likes, so this never reaches stdout. It is not
+    /// in the session log either, whose readers know every kind of line.
+    ///
+    /// If stderr is not read in time, these lines are left out first.
+    pub fn camera_output(&mut self, text: &str) {
+        let CameraLines { omitted, shown } = CameraLines::of(text);
+        if omitted > 0 {
+            self.errors.leave_out(omitted);
+        }
+        for line in shown {
+            self.errors.send_extra(line);
+        }
+    }
+
+    /// Sends the panics of all threads to stderr like every other line, as long
+    /// as the result exists. No thread then waits long for a reader to fail. See
+    /// [`PanicReports`] for what this cannot do.
+    pub fn report_panics(&self) -> PanicReports {
+        PanicReports::start(self.errors.share())
     }
 
     /// Gives the readers at most 0.25 seconds each to take the rest.
@@ -193,6 +281,28 @@ impl RecordStatus {
         };
         self.output.send_json(&event, label);
     }
+}
+
+/// What is wrong with a session that stopped without an error.
+fn incomplete_success(outcome: Outcome, summary: &RecordingSummary) -> Option<Failure> {
+    let RecordingSummary {
+        saved_invalid,
+        incomplete,
+        publication_failures,
+        ..
+    } = summary;
+    let reason = match outcome {
+        Outcome::Ok => return None,
+        Outcome::PublicationFailed => format!(
+            "{publication_failures} not stored, {saved_invalid} invalid, {incomplete} incomplete"
+        ),
+        _ => format!("{saved_invalid} invalid, {incomplete} incomplete"),
+    };
+    Some(Failure::new(
+        outcome,
+        "Not every recording is valid",
+        reason,
+    ))
 }
 
 /// Whether a client gets the event. The session log has every event.

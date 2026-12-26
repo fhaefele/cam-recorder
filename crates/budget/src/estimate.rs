@@ -164,18 +164,25 @@ impl Budget {
     ///
     /// If [`Self::unknown_buffer_counts`] is not empty, more may be missing.
     pub fn shortages(&self, available: &Available) -> Vec<Shortage> {
-        let memory = Shortage::Memory {
+        let memory = self.memory_shortage(available.memory_bytes);
+        let disk = self.disk_shortage(available.disk_bytes);
+        memory.into_iter().chain(disk).collect()
+    }
+
+    pub fn memory_shortage(&self, available_bytes: u64) -> Option<Shortage> {
+        let shortage = Shortage::Memory {
             required_bytes: self.peak_memory_bytes,
-            available_bytes: available.memory_bytes,
+            available_bytes,
         };
-        let disk = Shortage::Disk {
+        Some(shortage).filter(Shortage::is_real)
+    }
+
+    pub fn disk_shortage(&self, available_bytes: u64) -> Option<Shortage> {
+        let shortage = Shortage::Disk {
             required_bytes: self.disk_total_bytes,
-            available_bytes: available.disk_bytes,
+            available_bytes,
         };
-        [memory, disk]
-            .into_iter()
-            .filter(Shortage::is_real)
-            .collect()
+        Some(shortage).filter(Shortage::is_real)
     }
 
     /// Refuses a session that does not fit or whose size is not fully known.

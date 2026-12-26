@@ -1,0 +1,17 @@
+[package]
+name = "cam-recorder-cli"
+description = "Arguments, help and the commands that cam-recorder and cam-recorder-viewer share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-events.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+
+[lints]
+workspace = true

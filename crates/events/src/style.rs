@@ -16,8 +16,9 @@ pub struct Style {
     color: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Role {
+/// What a part of a text means, which decides its colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
     Section,
     Info,
     Success,
@@ -53,7 +54,11 @@ impl Style {
         Self { color }
     }
 
-    pub(crate) fn paint(self, role: Role, text: &str) -> String {
+    pub fn has_color(self) -> bool {
+        self.color
+    }
+
+    pub fn paint(self, role: Role, text: &str) -> String {
         if !self.color || text.is_empty() {
             return text.into();
         }
@@ -69,7 +74,7 @@ impl Style {
 
 /// Escapes control characters. A path or a message of the camera software must
 /// neither start a new line nor change the state of the terminal.
-pub(crate) fn one_line(text: &str) -> Cow<'_, str> {
+pub fn one_line(text: &str) -> Cow<'_, str> {
     if !text.contains(char::is_control) {
         return text.into();
     }

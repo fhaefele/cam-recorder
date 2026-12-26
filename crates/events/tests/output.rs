@@ -1,8 +1,8 @@
 mod common;
 
 use cam_recorder_events::{
-    ColorChoice, Diagnostic, EventBody, EventRenderer, Failure, Outcome, RecordStatus,
-    RecordingSummary, StatusStream, Style, deliver_failure, deliver_report,
+    ColorChoice, Diagnostic, Event, EventBody, EventRenderer, Failure, Outcome, RecordStatus,
+    RecordingSummary, StatusStream, Style, deliver_failure, deliver_report, usage_error_event,
 };
 use common::{SESSION, event, events};
 use serde_json::{Value, json};
@@ -140,6 +140,15 @@ fn show(
     (output, errors)
 }
 
+fn stopped_with(summary: RecordingSummary) -> Event {
+    let mut stopped = event("shutdown-complete");
+    let EventBody::ShutdownComplete(facts) = &mut stopped.body else {
+        unreachable!()
+    };
+    facts.summary = summary;
+    stopped
+}
+
 fn text_status(output: StatusStream, errors: StatusStream) -> RecordStatus {
     let renderer = EventRenderer::new(Style::PLAIN, false);
     RecordStatus::text(output, errors, renderer, Style::PLAIN)
@@ -164,10 +173,12 @@ fn a_client_gets_the_documented_events_and_one_final_verdict() {
         for event in events(SESSION) {
             status.event(&event);
         }
-        let outcome = status.finished(summary, Some("/data/run"), &paths);
+        status.event(&stopped_with(summary));
+        let outcome = status.finished(Some("/data/run"), &paths);
         assert_eq!(outcome, Outcome::CaptureInvalid);
     });
-    assert_eq!(errors, "");
+    let verdict = "Not every recording is valid: 1 invalid, 0 incomplete\n";
+    assert_eq!(errors, verdict);
     let lines = json_lines(&output);
     let names: Vec<_> = lines
         .iter()
@@ -257,7 +268,8 @@ fn an_operator_can_follow_a_session() {
         for event in events(SESSION) {
             status.event(&event);
         }
-        status.finished(RecordingSummary::default(), None, &[]);
+        status.event(&stopped_with(RecordingSummary::default()));
+        status.finished(None, &[]);
     });
     let expected = "\
 Recording session
@@ -301,6 +313,37 @@ Saved invalid Recording Segment  /data/record-20300102T030405.000006Z/clip-00000
     assert!(output.ends_with("0 rejected\nNo run directory retained.\n"));
 }
 
+/// The totals of the outcome are those that the session log has.
+#[test]
+fn a_session_without_its_totals_has_failed() {
+    for status in [RecordStatus::json, text_status] {
+        let (output, errors) = show(status, |status| {
+            status.event(&event("startup"));
+            let outcome = status.finished(Some("/data/run"), &["/data/run/a.h5".into()]);
+            assert_eq!(outcome, Outcome::RecordingFailed);
+        });
+        assert_eq!(
+            errors,
+            "Recording failed: the session ended without its totals\n"
+        );
+        assert!(!output.contains("finished"));
+    }
+}
+
+/// Fails if `work` waits for a reader that never comes, instead of waiting too.
+#[cfg(unix)]
+fn in_time(work: impl FnOnce() + Send + 'static) {
+    let work = std::thread::spawn(work);
+    let started = Instant::now();
+    while !work.is_finished() {
+        assert!(started.elapsed() < Duration::from_secs(60), "it hangs");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if let Err(panic) = work.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Shows many events, and returns how long the end took.
 #[cfg(unix)]
 fn stop_with(output: StatusStream) -> Duration {
@@ -311,8 +354,8 @@ fn stop_with(output: StatusStream) -> Duration {
             status.event(event);
         }
     }
-    let outcome = status.finished(RecordingSummary::default(), None, &[]);
-    assert_eq!(outcome, Outcome::Ok);
+    let outcome = status.finished(None, &[]);
+    assert_eq!(outcome, Outcome::PublicationFailed);
     let started = Instant::now();
     status.close();
     started.elapsed()
@@ -330,40 +373,44 @@ fn pipe() -> (io::PipeReader, StatusStream) {
 #[cfg(unix)]
 #[test]
 fn a_closed_or_full_stdout_does_not_reach_the_recording() {
-    let (reader, output) = pipe();
-    drop(reader);
-    stop_with(output);
-    if cfg!(target_os = "linux") {
-        let full = File::options().write(true).open("/dev/full").unwrap();
-        stop_with(StatusStream::new(full));
-    }
-    stop_with(StatusStream::disabled());
+    in_time(|| {
+        let (reader, output) = pipe();
+        drop(reader);
+        stop_with(output);
+        if cfg!(target_os = "linux") {
+            let full = File::options().write(true).open("/dev/full").unwrap();
+            stop_with(StatusStream::new(full));
+        }
+        stop_with(StatusStream::disabled());
+    });
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stalled_client_gets_an_unbroken_beginning_and_delays_the_end_by_a_quarter_second() {
-    let (mut reader, output) = pipe();
-    // The waiting lines alone must not fit, however fast they are sent.
-    rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
-    let elapsed = stop_with(output);
-    assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    in_time(|| {
+        let (mut reader, output) = pipe();
+        // The waiting lines alone must not fit, however fast they are sent.
+        rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
+        let elapsed = stop_with(output);
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 
-    // The abandoned writer goes on once somebody reads, and then ends the pipe.
-    let mut received = String::new();
-    reader.read_to_string(&mut received).unwrap();
-    let (complete, _) = show(RecordStatus::json, |status| {
-        for event in events(SESSION) {
-            status.event(&event);
+        // The abandoned writer goes on once somebody reads, and then ends the pipe.
+        let mut received = String::new();
+        reader.read_to_string(&mut received).unwrap();
+        let (complete, _) = show(RecordStatus::json, |status| {
+            for event in events(SESSION) {
+                status.event(&event);
+            }
+        });
+        let complete = json_lines(&complete);
+        let received = json_lines(&received);
+        assert!(received.len() >= 64);
+        for (line, expected) in received.iter().zip(complete.iter().cycle()) {
+            assert_eq!(line["monotonic_ns"], expected["monotonic_ns"]);
         }
     });
-    let complete = json_lines(&complete);
-    let received = json_lines(&received);
-    assert!(received.len() >= 64);
-    for (line, expected) in received.iter().zip(complete.iter().cycle()) {
-        assert_eq!(line["monotonic_ns"], expected["monotonic_ns"]);
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -428,4 +475,243 @@ fn a_long_failure_label_keeps_the_reason() {
     let message = line["message"].as_str().unwrap();
     assert!(message.starts_with("Cannot open /é/"), "{message}");
     assert!(message.ends_with(": disk full"), "{message}");
+}
+
+#[test]
+fn what_the_camera_program_prints_stays_out_of_the_event_stream() {
+    let printed = "NOTICE\tboard 0\n{\"event\":\"finished\"}\n";
+    for status in [RecordStatus::json, text_status] {
+        let (output, errors) = show(status, |status| {
+            status.camera_output(printed);
+            status.event(&stopped_with(RecordingSummary::default()));
+            status.finished(Some("/data/run"), &[]);
+        });
+        assert!(output.lines().count() <= 2);
+        assert!(!output.contains("NOTICE"));
+        assert_eq!(
+            errors,
+            "Camera program: NOTICE\\tboard 0\nCamera program: {\"event\":\"finished\"}\n"
+        );
+    }
+}
+
+#[test]
+fn wrong_arguments_of_a_recording_are_a_final_event() {
+    let failure = Failure {
+        outcome: Outcome::UsageError,
+        label: "--config is missing".into(),
+        reason: None,
+        diagnostic: None,
+    };
+    let line = usage_error_event(&failure);
+    assert!(line.ends_with("}\n") && line.lines().count() == 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({
+            "event": "error", "event_version": 2, "command_version": 1, "code": "usage_error",
+            "severity": "error", "exit_code": 2, "message": "--config is missing",
+            "error": {"message": "--config is missing"},
+        })
+    );
+}
+
+/// Calls the camera library's output as often as `lines` says, and then fails.
+#[cfg(target_os = "linux")]
+fn fail_after(status: &mut RecordStatus, lines: usize) {
+    for number in 1..=lines {
+        // Together they do not fit into a pipe.
+        status.camera_output(&format!("line {number} {}", "x".repeat(100)));
+    }
+    let failure = Failure::new(Outcome::AcquisitionFailed, "Recording failed", "no cameras");
+    status.failed(&failure);
+}
+
+/// Checks that every line is there or counted, and that the failure is last.
+#[cfg(target_os = "linux")]
+fn account_for(errors: &str, lines: usize) -> usize {
+    let mut next = 1;
+    let mut left_out = 0;
+    let (last, earlier) = errors
+        .lines()
+        .rev()
+        .collect::<Vec<_>>()
+        .split_first()
+        .map_or(("", Vec::new()), |(last, earlier)| {
+            (*last, earlier.iter().rev().copied().collect())
+        });
+    assert_eq!(last, "Recording failed: no cameras", "{errors}");
+    for line in earlier {
+        if let Some(number) = line.strip_prefix("Camera program: line ") {
+            let (number, _) = number.split_once(' ').unwrap();
+            assert_eq!(number.parse(), Ok(next));
+            next += 1;
+        } else {
+            let count = line.strip_prefix('(').unwrap().split(' ').next().unwrap();
+            let count: usize = count.parse().unwrap();
+            left_out += count;
+            next += count;
+        }
+    }
+    assert_eq!(next, lines + 1);
+    left_out
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn camera_lines_never_push_out_the_failure() {
+    in_time(|| {
+        const LINES: usize = 5000;
+        // Every reader is fast enough for a file.
+        let (_, errors) = show(text_status, |status| fail_after(status, LINES));
+        account_for(&errors, LINES);
+        let (_, errors) = show(text_status, |status| fail_after(status, 100));
+        assert_eq!(account_for(&errors, 100), 0);
+
+        // This one begins late.
+        let (mut reader, errors) = pipe();
+        let mut status = text_status(StatusStream::disabled(), errors);
+        fail_after(&mut status, LINES);
+        let started = Instant::now();
+        status.close();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let mut received = String::new();
+        reader.read_to_string(&mut received).unwrap();
+        assert!(account_for(&received, LINES) > 0);
+    });
+}
+
+/// The time for the end is not used up by lines that nothing depends on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_slow_reader_gets_the_failure_instead_of_every_camera_line() {
+    in_time(|| {
+        const LINES: usize = 900;
+        let (mut reader, errors) = pipe();
+        rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
+        let received = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            let mut buffer = [0; 64];
+            while let Ok(read @ 1..) = reader.read(&mut buffer) {
+                received.extend(&buffer[..read]);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            String::from_utf8(received).unwrap()
+        });
+        let mut status = text_status(StatusStream::disabled(), errors);
+        fail_after(&mut status, LINES);
+        status.close();
+        // The process would end now, so nothing that comes later counts.
+        let written = Instant::now();
+        let left_out = account_for(&received.join().unwrap(), LINES);
+        assert!(left_out > 0 && left_out < LINES);
+        assert!(written.elapsed() < Duration::from_millis(500));
+    });
+}
+
+/// `2>&1` with a reader that begins late.
+#[cfg(target_os = "linux")]
+#[test]
+fn camera_lines_leave_room_for_the_events_in_a_common_pipe() {
+    in_time(|| {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let [output, errors] = [writer.try_clone().unwrap(), writer]
+            .map(|end| StatusStream::new(File::from(std::os::fd::OwnedFd::from(end))));
+        let mut status = RecordStatus::json(output, errors);
+        for number in 0..5000 {
+            status.camera_output(&format!("line {number} {}", "x".repeat(100)));
+        }
+        // Longer than the first line without room waits.
+        std::thread::sleep(Duration::from_millis(300));
+        let shown = ["startup", "writer-complete", "shutdown-complete"];
+        for name in shown {
+            status.event(&event(name));
+        }
+        fail_after(&mut status, 0);
+        status.close();
+        let mut received = String::new();
+        reader.read_to_string(&mut received).unwrap();
+        for name in shown.iter().chain(&["error"]) {
+            let start = format!("{{\"event\":\"{name}\"");
+            assert!(
+                received.lines().any(|line| line.starts_with(&start)),
+                "{name}"
+            );
+        }
+        assert!(received.contains("\nRecording failed: no cameras\n"));
+    });
+}
+
+#[test]
+fn a_line_of_any_length_neither_delays_the_recording_nor_hides_the_failure() {
+    let long = "\u{1b}".repeat(40_000_000);
+    let (_, errors) = show(text_status, |status| {
+        let started = std::time::Instant::now();
+        status.camera_output(&long);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let failure = Failure::new(Outcome::AcquisitionFailed, "Recording failed", "no cameras");
+        status.failed(&failure);
+    });
+    assert!(errors.len() < 10_000);
+    assert!(errors.ends_with("(39999000 more bytes)\nRecording failed: no cameras\n"));
+
+    let failure = Failure::new(Outcome::RecordingFailed, "Recording failed", long);
+    let (output, errors) = show(RecordStatus::json, |status| {
+        status.failed(&failure);
+    });
+    assert!(errors.starts_with("Recording failed: \\u{1b}"));
+    assert!(errors.ends_with("(39990000 more bytes)\n"));
+    let message = &json_lines(&output)[0]["message"];
+    assert!(message.as_str().unwrap().ends_with("(39990000 more bytes)"));
+}
+
+#[test]
+fn stderr_names_what_is_wrong_with_a_session_that_stopped() {
+    let summary = |saved_invalid, incomplete, publication_failures| RecordingSummary {
+        saved_valid: 5,
+        saved_invalid,
+        incomplete,
+        publication_failures,
+        ..Default::default()
+    };
+    for (summary, expected) in [
+        (summary(0, 0, 0), ""),
+        (
+            summary(0, 2, 0),
+            "Not every recording is valid: 0 invalid, 2 incomplete\n",
+        ),
+        (
+            summary(1, 0, 3),
+            "Not every recording is valid: 3 not stored, 1 invalid, 0 incomplete\n",
+        ),
+    ] {
+        for status in [RecordStatus::json, text_status] {
+            let (_, errors) = show(status, |status| {
+                status.event(&stopped_with(summary));
+                status.finished(Some("/data/run"), &[]);
+            });
+            assert_eq!(errors, expected);
+        }
+    }
+}
+
+/// Another process that shares the output can make it non-blocking.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_report_waits_for_a_reader_of_a_non_blocking_pipe() {
+    let (mut reader, writer) = io::pipe().unwrap();
+    rustix::pipe::fcntl_setpipe_size(&writer, 4096).unwrap();
+    rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::NONBLOCK).unwrap();
+    let report = "0123456789abcde\n".repeat(2000);
+    let received = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        let mut received = String::new();
+        reader.read_to_string(&mut received).map(|_| received)
+    });
+    let mut errors = Vec::new();
+    // Buffered by lines, like stdout.
+    let mut output = io::LineWriter::new(writer);
+    let code = deliver_report(Outcome::Ok, report.as_bytes(), &mut output, &mut errors);
+    drop(output);
+    assert_eq!((code, errors), (0, Vec::new()));
+    assert!(received.join().unwrap().unwrap() == report);
 }

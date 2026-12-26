@@ -18,6 +18,7 @@
 //! keep them from being compared.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod camera_output;
 mod clock;
 mod diagnostic;
 mod event;
@@ -29,14 +30,16 @@ mod report;
 mod status;
 mod style;
 
+pub use camera_output::camera_output;
 pub use clock::{DeviceNanos, HostNanos};
 pub use diagnostic::{Diagnostic, Scalar};
 pub use event::*;
+pub use json::document as json_document;
 pub use log::{
     Conflict, Decoded, Entry, LineProblem, LogFailure, LogReader, LogReport, LogStorage,
     ReadLimits, Record, SessionEnd, SessionLog, UnknownEnd,
 };
-pub use outcome::{Failure, Outcome, Severity};
-pub use report::{deliver_failure, deliver_report};
-pub use status::{EventRenderer, RecordStatus, StatusStream};
-pub use style::{ColorChoice, Style};
+pub use outcome::{Failure, Outcome, Severity, error_text};
+pub use report::{deliver_failure, deliver_report, write as write_text};
+pub use status::{EventRenderer, PanicReports, RecordStatus, StatusStream, usage_error_event};
+pub use style::{ColorChoice, Role, Style, one_line};

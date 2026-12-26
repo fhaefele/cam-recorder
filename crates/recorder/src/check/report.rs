@@ -1,0 +1,659 @@
+//! What `check` prints.
+
+use super::{Comparison, Output};
+use cam_recorder_budget::{Available, Budget, EstimateTooLarge, MeasureError, Shortage, System};
+use cam_recorder_config::{LoadedSession, Settings, TimingLimit};
+use cam_recorder_events::{Outcome, Role, Style, error_text, json_document, one_line};
+use cam_recorder_model::RunId;
+use serde::{Serialize, Serializer, ser::SerializeStruct};
+use serde_json::Value;
+use std::{collections::BTreeMap, num::NonZeroU64, path::Path, time::SystemTime};
+
+pub(super) struct Report<'a> {
+    pub session: &'a LoadedSession,
+    pub comparisons: Vec<Comparison>,
+    pub output: Output,
+    pub resources: Resources,
+}
+
+/// What a session needs and what the machine has.
+///
+/// Something that cannot be found out is one reason among others why the session
+/// cannot be recorded. The rest of the report still helps.
+pub(super) struct Resources {
+    budget: Result<Budget, EstimateTooLarge>,
+    memory_bytes: Result<u64, MeasureError>,
+    disk_bytes: Result<u64, MeasureError>,
+}
+
+#[derive(Serialize)]
+struct Document<'a> {
+    #[serde(flatten)]
+    outcome: Outcome,
+    operations: Operations,
+    hardware_comparisons: &'a [Comparison],
+    timing_checks: Vec<TimingCheck>,
+    recording_resources: &'a Resources,
+    output_access: Readiness,
+    output_directory: String,
+    will_create_directory: bool,
+    retained_probe_path: Option<&'a str>,
+    configuration_path: String,
+    configuration_sha256: &'a str,
+    resolved_configuration: Value,
+}
+
+#[derive(Serialize)]
+struct Operations {
+    record: Readiness,
+}
+
+#[derive(Serialize)]
+struct Readiness {
+    status: &'static str,
+    reasons: Vec<String>,
+}
+
+impl Readiness {
+    fn new(reasons: Vec<String>) -> Self {
+        let status = if reasons.is_empty() {
+            "ready"
+        } else {
+            "failed"
+        };
+        Self { status, reasons }
+    }
+}
+
+/// A limit that is met, because a session that breaks one is refused before.
+#[derive(Serialize)]
+struct TimingCheck {
+    name: String,
+    expected: String,
+    actual: f64,
+    passed: bool,
+    exclusive_maximum: f64,
+    unit: &'static str,
+}
+
+impl From<TimingLimit> for TimingCheck {
+    fn from(limit: TimingLimit) -> Self {
+        Self {
+            passed: limit.is_met(),
+            expected: format!("< {:?}", limit.frame_period_us),
+            actual: limit.actual_us,
+            exclusive_maximum: limit.frame_period_us,
+            name: limit.field,
+            unit: "us",
+        }
+    }
+}
+
+impl Resources {
+    /// `directory` is where the recordings would go, or its nearest parent that
+    /// exists.
+    pub fn new(
+        settings: &Settings,
+        buffer_counts: &BTreeMap<String, u64>,
+        system: &impl System,
+        directory: &Path,
+    ) -> Self {
+        Self {
+            budget: Budget::new(settings, buffer_counts),
+            memory_bytes: Available::measure_memory(system),
+            disk_bytes: Available::measure_disk(system, directory),
+        }
+    }
+
+    /// Whether the memory for the buffers of every camera is known. If not, the
+    /// peak is too low.
+    fn is_complete(&self) -> bool {
+        self.unknown_buffer_counts().is_some_and(<[_]>::is_empty)
+    }
+
+    fn unknown_buffer_counts(&self) -> Option<&[String]> {
+        let budget = self.budget.as_ref().ok()?;
+        Some(&budget.unknown_buffer_counts)
+    }
+
+    /// What the machine has too little of, or what is not known about it.
+    fn shortages(&self) -> Vec<String> {
+        let budget = self.budget.as_ref().ok();
+        let shortage = |available: &Result<u64, MeasureError>, compare: Compare| match available {
+            Ok(bytes) => budget
+                .and_then(|budget| compare(budget, *bytes))
+                .map(|shortage| shortage.to_string()),
+            Err(error) => Some(error_text(error)),
+        };
+        type Compare = fn(&Budget, u64) -> Option<Shortage>;
+        let shortages: Vec<_> = [
+            self.budget.as_ref().err().map(|error| error_text(error)),
+            shortage(&self.memory_bytes, Budget::memory_shortage),
+            shortage(&self.disk_bytes, Budget::disk_shortage),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        match budget.map(Budget::pool_slots) {
+            // Too many slots need too much memory, which says it better.
+            Some(Err(error)) if shortages.is_empty() => vec![error.to_string()],
+            _ => shortages,
+        }
+    }
+
+    /// The sizes by their keys in the JSON document, as far as they are known.
+    fn bytes(&self) -> [(&'static str, Option<u128>); 12] {
+        let needed = |bytes: fn(&Budget) -> u128| self.budget.as_ref().ok().map(bytes);
+        let present = |bytes: &Result<u64, _>| bytes.as_ref().ok().map(|&bytes| bytes.into());
+        [
+            (
+                "completed_segment_bytes",
+                needed(|budget| budget.completed_segment_bytes),
+            ),
+            (
+                "live_pre_trigger_bytes",
+                needed(|budget| budget.live_pre_trigger_bytes),
+            ),
+            (
+                "acquisition_buffer_bytes",
+                needed(|budget| budget.acquisition_buffer_bytes),
+            ),
+            (
+                "writer_overhead_bytes",
+                needed(|budget| budget.writer_overhead_bytes),
+            ),
+            (
+                "safety_margin_bytes",
+                needed(|budget| budget.safety_margin_bytes),
+            ),
+            (
+                "peak_memory_bytes",
+                needed(|budget| budget.peak_memory_bytes),
+            ),
+            ("available_memory_bytes", present(&self.memory_bytes)),
+            (
+                "disk_artifact_bytes",
+                needed(|budget| budget.disk_artifact_bytes),
+            ),
+            ("free_disk_bytes", present(&self.disk_bytes)),
+            ("disk_total_bytes", needed(|budget| budget.disk_total_bytes)),
+            (
+                "process_overhead_bytes",
+                needed(|budget| budget.process_overhead_bytes),
+            ),
+            (
+                "capture_working_bytes",
+                needed(|budget| budget.capture_working_bytes),
+            ),
+        ]
+    }
+
+    /// The same sizes for people.
+    fn size(&self, key: &str) -> String {
+        let bytes = self.bytes().into_iter().find(|(own, _)| *own == key);
+        match bytes.and_then(|(_, bytes)| bytes) {
+            Some(bytes) => size(bytes),
+            None => "unknown".into(),
+        }
+    }
+}
+
+impl Serialize for Resources {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes = self.bytes();
+        let mut fields = serializer.serialize_struct("Resources", bytes.len() + 1)?;
+        for (key, count) in bytes {
+            fields.serialize_field(key, &count)?;
+        }
+        fields.serialize_field("acquisition_buffer_bytes_complete", &self.is_complete())?;
+        fields.end()
+    }
+}
+
+impl Report<'_> {
+    /// Hardware that does not fit matters more than a shortage, which may be gone
+    /// with other hardware.
+    pub fn outcome(&self) -> Outcome {
+        if !self.hardware_fits() {
+            Outcome::HardwareUnavailable
+        } else if !self.reasons().is_empty() {
+            Outcome::ResourcesUnavailable
+        } else {
+            Outcome::Ok
+        }
+    }
+
+    fn hardware_fits(&self) -> bool {
+        self.comparisons.iter().all(|comparison| comparison.passed)
+    }
+
+    /// Why the session cannot be recorded.
+    fn reasons(&self) -> Vec<String> {
+        let mut reasons = self.resources.shortages();
+        if !self.hardware_fits() {
+            reasons.push(
+                "configured hardware or camera capabilities do not support this session".into(),
+            );
+        } else if let Some([camera, ..]) = self.resources.unknown_buffer_counts() {
+            reasons.push(format!("acquisition buffer count unavailable for {camera}"));
+        }
+        reasons.extend(self.output.problem.clone());
+        reasons
+    }
+
+    fn timing_checks(&self) -> Vec<TimingCheck> {
+        let limits = self.session.session.settings().timing_limits();
+        limits.into_iter().map(TimingCheck::from).collect()
+    }
+
+    pub fn json(&self) -> String {
+        let session = &self.session.session;
+        json_document(&Document {
+            outcome: self.outcome(),
+            operations: Operations {
+                record: Readiness::new(self.reasons()),
+            },
+            hardware_comparisons: &self.comparisons,
+            timing_checks: self.timing_checks(),
+            recording_resources: &self.resources,
+            output_access: Readiness::new(self.output.problem.iter().cloned().collect()),
+            output_directory: session.directory().display().to_string(),
+            will_create_directory: self.output.will_create,
+            retained_probe_path: self.output.retained.as_deref(),
+            configuration_path: self.session.path.display().to_string(),
+            configuration_sha256: session.sha256(),
+            resolved_configuration: serde_json::from_str(session.canonical_json())
+                .expect("the canonical form of a session is JSON"),
+        })
+    }
+
+    pub fn text(&self, verbose: bool, style: Style) -> String {
+        let mut lines = self.summary(style);
+        let mut paragraph = |heading: &str, content: Vec<String>| {
+            if !content.is_empty() {
+                lines.push(String::new());
+                lines.push(style.paint(Role::Section, heading));
+                lines.extend(content);
+            }
+        };
+        let comparisons = self.comparisons.iter();
+        let shown = comparisons.filter(|comparison| verbose || !comparison.passed);
+        paragraph(
+            "Hardware comparisons",
+            shown
+                .map(|item| {
+                    let (expected, actual) = (describe(&item.expected), describe(&item.actual));
+                    comparison_line(style, item.passed, &item.name, &expected, &actual)
+                })
+                .collect(),
+        );
+        if verbose {
+            paragraph(
+                "Timing constraints",
+                self.timing_checks()
+                    .iter()
+                    .map(|item| {
+                        let actual = format!("{:?}", item.actual);
+                        comparison_line(style, item.passed, &item.name, &item.expected, &actual)
+                    })
+                    .collect(),
+            );
+            paragraph(
+                "Resource estimates in bytes",
+                self.resources
+                    .bytes()
+                    .iter()
+                    .map(|(name, bytes)| {
+                        let bytes = bytes.map_or_else(|| "unknown".into(), grouped);
+                        format!("  {name}: {bytes}")
+                    })
+                    .collect(),
+            );
+            lines.push(String::new());
+            lines.extend(self.settings());
+        }
+        lines.join("\n") + "\n"
+    }
+
+    fn summary(&self, style: Style) -> Vec<String> {
+        let settings = self.session.session.settings();
+        let recording = &settings.recording;
+        let resources = &self.resources;
+        let reasons = self.reasons();
+        let verdict = |good: bool, text: &str| {
+            let role = if good { Role::Success } else { Role::Error };
+            style.paint(role, text)
+        };
+        let passed =
+            |passed: usize, all: usize| verdict(passed == all, &format!("{passed}/{all} passed"));
+        let timing = self.timing_checks();
+        let output = &self.output;
+        let directory = self.session.session.directory().display().to_string();
+        let mut lines = vec![
+            format!(
+                "{}  {}",
+                style.paint(Role::Section, "Recording readiness"),
+                if reasons.is_empty() {
+                    verdict(true, "READY")
+                } else {
+                    verdict(false, "NOT READY")
+                }
+            ),
+            format!(
+                "  Configuration: {}",
+                one_line(&self.session.path.display().to_string())
+            ),
+            format!(
+                "  Session: {} cameras at {:?} Hz  /  {} pre + {} post frames",
+                settings.cameras.len(),
+                settings.hardware.frame_rate_hz,
+                recording.window.pre_trigger_frames(),
+                recording.window.post_trigger_frames(),
+            ),
+            String::new(),
+            format!(
+                "  Hardware checks: {}",
+                passed(
+                    self.comparisons.iter().filter(|item| item.passed).count(),
+                    self.comparisons.len()
+                )
+            ),
+            format!(
+                "  Timing checks: {}",
+                passed(
+                    timing.iter().filter(|item| item.passed).count(),
+                    timing.len()
+                )
+            ),
+            format!(
+                "  Output access: {}  ({}){}",
+                match output.problem {
+                    None => verdict(true, "ready"),
+                    Some(_) => verdict(false, "failed"),
+                },
+                one_line(&directory),
+                if output.will_create {
+                    "  record will create this directory"
+                } else {
+                    ""
+                }
+            ),
+            String::new(),
+            format!(
+                "  Peak recording RAM: {}{} estimated / {} available",
+                // Without the buffers of every camera this is not all.
+                if resources
+                    .unknown_buffer_counts()
+                    .is_some_and(|unknown| !unknown.is_empty())
+                {
+                    "more than "
+                } else {
+                    ""
+                },
+                resources.size("peak_memory_bytes"),
+                resources.size("available_memory_bytes")
+            ),
+            format!(
+                "  Disk per recording: {} estimated / {} available",
+                resources.size("disk_artifact_bytes"),
+                resources.size("free_disk_bytes")
+            ),
+            format!(
+                "  Minimum free disk: {} (up to {} {} in flight, including overhead)",
+                resources.size("disk_total_bytes"),
+                recording.recording_capacity,
+                if recording.recording_capacity == 1 {
+                    "recording"
+                } else {
+                    "recordings"
+                }
+            ),
+        ];
+        let mark = verdict(false, "!");
+        let reasons = reasons.iter();
+        lines.extend(reasons.map(|reason| format!("  {mark} {}", one_line(reason))));
+        if let Some(path) = &output.retained {
+            lines.push(format!("  Retained probe: {}", one_line(path)));
+        }
+        lines
+    }
+
+    fn settings(&self) -> Vec<String> {
+        let session = &self.session.session;
+        let mut lines = vec![
+            format!("Canonical SHA-256: {}", session.sha256()),
+            format!("Resolved configuration: {}", session.canonical_json()),
+        ];
+        let run = RunId::from_bytes([0; 16]);
+        if let Ok(stem) = session.recording_stem(SystemTime::now(), NonZeroU64::MIN, run) {
+            lines.push(format!(
+                "Example recording filename (illustrative): {stem}.h5"
+            ));
+        }
+        lines
+    }
+}
+
+fn comparison_line(style: Style, passed: bool, name: &str, expected: &str, actual: &str) -> String {
+    let result = if passed {
+        style.paint(Role::Success, "PASS")
+    } else {
+        style.paint(Role::Error, "FAIL")
+    };
+    let line = format!("{name}  (expected {expected}, found {actual})");
+    format!("  {result}  {}", one_line(&line))
+}
+
+/// A value as people write it. An object with limits is a range.
+fn describe(value: &Value) -> String {
+    match value {
+        Value::Null => "nothing".into(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) if items.is_empty() => "none".into(),
+        Value::Array(items) => {
+            let items: Vec<_> = items.iter().map(describe).collect();
+            items.join(", ")
+        }
+        Value::Object(fields) => {
+            let limit = |key| fields.get(key).filter(|limit| !limit.is_null());
+            match (limit("minimum"), limit("maximum"), limit("increment")) {
+                (Some(minimum), Some(maximum), None) => format!("{minimum} to {maximum}"),
+                (Some(minimum), Some(maximum), Some(step)) => {
+                    format!("{minimum} to {maximum}, step {step}")
+                }
+                _ => value.to_string(),
+            }
+        }
+        Value::Bool(_) | Value::Number(_) => value.to_string(),
+    }
+}
+
+/// A size with one decimal, such as `4.6 GiB`.
+fn size(bytes: u128) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut unit = 0;
+    let mut scale = 1024_u128;
+    while unit + 1 < UNITS.len() && bytes / scale >= 1024 {
+        unit += 1;
+        scale *= 1024;
+    }
+    // Rounded to the nearest tenth. A session can ask for absurd sizes.
+    let tenths = bytes.saturating_mul(10).saturating_add(scale / 2) / scale;
+    format!("{}.{} {}", grouped(tenths / 10), tenths % 10, UNITS[unit])
+}
+
+/// Digits in groups of three, such as `4,924,112,896`.
+fn grouped(number: u128) -> String {
+    let digits = number.to_string();
+    let mut text = String::with_capacity(digits.len() * 4 / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_recorder_events::ColorChoice;
+    use serde_json::json;
+    use std::{fs, io};
+
+    struct Machine {
+        memory: Option<u64>,
+        disk: Option<u64>,
+    }
+
+    impl System for Machine {
+        fn available_memory_bytes(&self) -> io::Result<u64> {
+            self.memory.ok_or_else(|| io::Error::other("no such file"))
+        }
+
+        fn free_disk_bytes(&self, _: &Path) -> io::Result<u64> {
+            self.disk
+                .ok_or_else(|| io::Error::other("it is mounted read-only"))
+        }
+    }
+
+    fn session(region: &str) -> LoadedSession {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.toml");
+        let content = format!(
+            "schema_version = 2\n\
+             [hardware]\nboard_serial = \"board-7\"\nframe_rate_hz = 125\npulse_width_us = 12\n\
+             [camera]\nroi = {region}\n[camera1]\nhardware_id = \"cam-left\"\n\
+             [camera2]\nhardware_id = \"cam-right\"\n\
+             [recording]\ndirectory = \"recordings\"\nkeyboard_enabled = false\n\
+             pre_trigger_frames = 40\npost_trigger_frames = 85\n"
+        );
+        fs::write(&path, content).unwrap();
+        cam_recorder_config::load(&path).unwrap()
+    }
+
+    fn report<'a>(session: &'a LoadedSession, machine: &Machine, connected: bool) -> Report<'a> {
+        let counts = ["cam-left", "cam-right"].map(|id| (id.to_owned(), 10));
+        let settings = session.session.settings();
+        Report {
+            session,
+            comparisons: vec![Comparison {
+                name: "camera1.hardware_id".into(),
+                expected: "cam-left".into(),
+                actual: json!([]),
+                passed: connected,
+                exclusive_minimum: None,
+                unit: None,
+            }],
+            output: Output {
+                will_create: false,
+                problem: Some("Cannot prepare /syn/recordings".into()),
+                retained: None,
+            },
+            resources: Resources::new(settings, &counts.into(), machine, Path::new("/syn")),
+        }
+    }
+
+    fn plain() -> Style {
+        Style::for_stream(ColorChoice::Never, &io::stdout())
+    }
+
+    #[test]
+    fn a_measurement_that_fails_is_a_reason_in_a_complete_report() {
+        let session = session("[16, 32, 800, 600]");
+        let read_only = Machine {
+            memory: Some(1 << 40),
+            disk: None,
+        };
+        let missing = report(&session, &read_only, false);
+        assert_eq!(missing.outcome(), Outcome::HardwareUnavailable);
+        let reasons = [
+            "Cannot measure free disk space at /syn: it is mounted read-only",
+            "configured hardware or camera capabilities do not support this session",
+            "Cannot prepare /syn/recordings",
+        ];
+        assert_eq!(missing.reasons(), reasons);
+        let document: Value = serde_json::from_str(&missing.json()).unwrap();
+        assert_eq!(document["operations"]["record"]["reasons"], json!(reasons));
+        assert_eq!(document["hardware_comparisons"][0]["passed"], false);
+        let resources = &document["recording_resources"];
+        assert_eq!(resources["free_disk_bytes"], Value::Null);
+        assert_eq!(resources["available_memory_bytes"], 1_u64 << 40);
+        assert_eq!(resources["completed_segment_bytes"], 120_000_000);
+        let text = missing.text(true, plain());
+        assert!(text.contains("  Disk per recording: 114.4 MiB estimated / unknown available\n"));
+        assert!(text.contains("  free_disk_bytes: unknown\n"));
+
+        let blind = Machine {
+            memory: None,
+            disk: None,
+        };
+        let connected = report(&session, &blind, true);
+        assert_eq!(connected.outcome(), Outcome::ResourcesUnavailable);
+        assert_eq!(connected.reasons().len(), 3);
+        assert_eq!(
+            connected.reasons()[0],
+            "Cannot measure available memory: no such file"
+        );
+    }
+
+    #[test]
+    fn a_session_too_large_to_count_still_gets_a_report() {
+        let session = session("[0, 0, 4611686018427387904, 4611686018427387904]");
+        let machine = Machine {
+            memory: Some(5),
+            disk: Some(6),
+        };
+        let report = report(&session, &machine, false);
+        assert_eq!(report.outcome(), Outcome::HardwareUnavailable);
+        assert!(report.reasons()[0].contains("more memory than any system can address"));
+        let document: Value = serde_json::from_str(&report.json()).unwrap();
+        let resources = &document["recording_resources"];
+        assert_eq!(resources["peak_memory_bytes"], Value::Null);
+        assert_eq!(resources["free_disk_bytes"], 6);
+        assert_eq!(resources["acquisition_buffer_bytes_complete"], false);
+        let text = report.text(false, plain());
+        assert!(text.contains("  Peak recording RAM: unknown estimated / 5 B available\n"));
+    }
+
+    #[test]
+    fn sizes_are_short_and_never_overflow() {
+        for (bytes, text) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KiB"),
+            (1536 * 1024, "1.5 MiB"),
+            (4_924_112_896, "4.6 GiB"),
+            (1 << 53, "8,192.0 TiB"),
+        ] {
+            assert_eq!(size(bytes), text);
+        }
+        assert!(size(u128::MAX).ends_with(" TiB"));
+        assert_eq!(grouped(4_924_112_896), "4,924,112,896");
+        assert_eq!(grouped(100), "100");
+    }
+
+    #[test]
+    fn values_read_like_text() {
+        for (value, text) in [
+            (json!([]), "none"),
+            (json!(["Mono8", "Mono12"]), "Mono8, Mono12"),
+            (
+                json!({"minimum": 1.0, "maximum": 50.0, "increment": null}),
+                "1.0 to 50.0",
+            ),
+            (
+                json!({"minimum": 4, "maximum": 64, "increment": 4}),
+                "4 to 64, step 4",
+            ),
+            (json!({"maximum": 64}), "{\"maximum\":64}"),
+            (json!(null), "nothing"),
+        ] {
+            assert_eq!(describe(&value), text);
+        }
+    }
+}

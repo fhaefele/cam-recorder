@@ -1,0 +1,74 @@
+//! The commands of `cam-recorder`.
+//!
+//! [`run`] reads the arguments, does everything that needs no camera, and prints
+//! the results. The work with cameras is behind the trait [`Cameras`], so that
+//! the commands, their output and their exit codes work the same for real and
+//! for simulated cameras.
+//!
+//! | Command | Without cameras | With [`Cameras`] |
+//! | --- | --- | --- |
+//! | `list` | prints the inventory | [`Cameras::inventory`] |
+//! | `check` | session TOML, timing, memory, disk and output directory | [`Cameras::compare`] |
+//! | `record` | session TOML, timing, terminal, delivery of the events | [`Cameras::record`] |
+//!
+//! `inspect`, `self` and `help` are those of `cam-recorder-viewer`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+mod cameras;
+mod check;
+mod inventory;
+mod list;
+mod record;
+mod session;
+
+pub use cameras::{Cameras, Controls, DiscoveryError, FinishedSession, RecordError, RecordProblem};
+pub use check::{Comparison, HardwareFindings};
+pub use inventory::{
+    Board, Camera, Capabilities, FrameTriggerCapabilities, GpioRouting, Inventory, NumericRange,
+};
+
+use cam_recorder_cli::{SharedCommand, parse, update};
+use clap::{Parser, Subcommand};
+use std::{ffi::OsString, process::ExitCode};
+
+/// Find, check and record synchronised cameras, and inspect their recordings
+#[derive(Parser)]
+#[command(name = "cam-recorder", version, after_long_help = EXAMPLES)]
+struct Program {
+    #[command(subcommand)]
+    command: Command,
+}
+
+const EXAMPLES: &str = "\
+Examples:
+  cam-recorder list
+  cam-recorder check --config session.toml
+  cam-recorder record --config session.toml
+  cam-recorder inspect recording.h5 --json";
+
+#[derive(Subcommand)]
+enum Command {
+    List(list::Arguments),
+    Check(check::Arguments),
+    Record(record::Arguments),
+    #[command(flatten)]
+    Shared(SharedCommand),
+    /// Short for `self update`
+    #[command(hide = true)]
+    Update,
+}
+
+/// Runs the command that the arguments ask for, without the name of the program
+/// among them, and returns its exit code.
+pub fn run(arguments: &[OsString], cameras: &mut impl Cameras) -> ExitCode {
+    match parse::<Program>(arguments) {
+        Ok(Program { command }) => match command {
+            Command::List(arguments) => list::run(&arguments, cameras),
+            Command::Check(arguments) => check::run(&arguments, cameras),
+            Command::Record(arguments) => record::run(&arguments, cameras),
+            Command::Shared(command) => command.run::<Program>(),
+            Command::Update => update::<Program>(),
+        },
+        Err(exit_code) => exit_code,
+    }
+}
