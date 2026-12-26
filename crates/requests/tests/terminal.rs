@@ -110,6 +110,14 @@ fn keys_that_are_typed_before_the_terminal_answers_count() {
     terminal.typed_before_answers = vec!["", REQUEST];
     terminal.wait_for("request from Keyboard");
     terminal.wait_for("typed early: true");
+
+    // Before the first answer the keys belong to whatever ran earlier.
+    let mut terminal = Emulator::start("", Protocol::Complete);
+    terminal.typed_before_answers = vec![REQUEST];
+    terminal.wait_for("open");
+    terminal.press(CTRL_C);
+    assert!(terminal.wait_for_end().success());
+    assert_eq!(terminal.reported, ["open", "stop by CtrlC", "closed"]);
 }
 
 #[test]

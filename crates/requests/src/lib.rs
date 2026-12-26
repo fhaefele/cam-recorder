@@ -11,8 +11,12 @@
 //!
 //! ```no_run
 //! # fn session(recording: &cam_recorder_config::Recording) -> Result<(), Box<dyn std::error::Error>> {
+//! use std::sync::mpsc::TryRecvError;
+//!
 //! use cam_recorder_requests::{Input, Keyboard, StopSignals};
 //!
+//! // Keep `signals` until all recordings are written. Without it, the next signal
+//! // ends the process.
 //! let (signals, inputs) = StopSignals::install()?;
 //! let keyboard = Keyboard::open(std::io::stdin(), &recording.keyboard_binding, &signals)?;
 //! loop {
@@ -20,7 +24,8 @@
 //!     match inputs.try_recv() {
 //!         Ok(Input::Request(request)) => println!("requested at {:?}", request.detected),
 //!         Ok(Input::Stop(_) | Input::Failed(_)) => break,
-//!         Err(_) => {}
+//!         Err(TryRecvError::Empty) => {}
+//!         Err(error @ TryRecvError::Disconnected) => return Err(error.into()),
 //!     }
 //! }
 //! // Stop the cameras first, then:
