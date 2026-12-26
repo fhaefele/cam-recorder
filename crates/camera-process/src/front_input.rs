@@ -1,0 +1,181 @@
+use std::{thread, time::Duration};
+
+use cam_recorder_camera_protocol::{FromCameras, InputSample, MonotonicNanos};
+
+use crate::{Cameras, outbox::Outbox};
+
+const READ_INTERVAL: Duration = Duration::from_micros(100);
+/// While the level stays the same.
+const REPORT_INTERVAL: Duration = Duration::from_millis(1);
+/// A pause that is longer is reported, because a pulse can have been missed.
+const LONGEST_PAUSE: Duration = Duration::from_millis(2);
+
+/// Reads the front input until `stopped`, and reports the first and the last
+/// sample of every level.
+pub fn watch(cameras: &impl Cameras, stopped: impl Fn() -> bool, out: &Outbox) {
+    let mut thinning = Thinning::default();
+    while !stopped() {
+        let at = MonotonicNanos::now();
+        match cameras.front_input() {
+            Ok(high) => thinning.add(InputSample { at, high }, |message| out.send(message)),
+            Err(error) => {
+                thinning.finish(|message| out.send(message));
+                return out.send(FromCameras::InputFailed(error));
+            }
+        }
+        thread::sleep(READ_INTERVAL);
+    }
+    thinning.finish(|message| out.send(message));
+}
+
+/// Leaves out what says nothing new, and sends the rest at most once in each
+/// interval. An input that changes with every reading fills the messages, but it
+/// does not add any.
+#[derive(Debug, Default)]
+struct Thinning {
+    last: Option<InputSample>,
+    /// The latest sample that was not left out.
+    kept: Option<InputSample>,
+    /// Kept, but not sent yet.
+    batch: Vec<InputSample>,
+    sent_at: Option<MonotonicNanos>,
+}
+
+impl Thinning {
+    fn add(&mut self, sample: InputSample, mut report: impl FnMut(FromCameras)) {
+        if let Some(last) = self.last {
+            if last.high != sample.high {
+                self.keep_last();
+            }
+            if sample.at.since(last.at) > LONGEST_PAUSE {
+                self.finish(&mut report);
+                report(FromCameras::InputPaused {
+                    from: last.at,
+                    to: sample.at,
+                });
+            }
+        }
+        self.last = Some(sample);
+        let is_over = |at: MonotonicNanos| sample.at.since(at) >= REPORT_INTERVAL;
+        if self
+            .kept
+            .is_none_or(|kept| kept.high != sample.high || is_over(kept.at))
+        {
+            self.keep_last();
+        }
+        if self.sent_at.is_none_or(is_over) {
+            self.send(sample.at, report);
+        }
+    }
+
+    fn keep_last(&mut self) {
+        if self.kept != self.last {
+            self.batch.extend(self.last);
+            self.kept = self.last;
+        }
+    }
+
+    fn send(&mut self, now: MonotonicNanos, mut report: impl FnMut(FromCameras)) {
+        if !self.batch.is_empty() {
+            report(FromCameras::Input(std::mem::take(&mut self.batch)));
+            self.sent_at = Some(now);
+        }
+    }
+
+    /// Reports everything up to the last sample.
+    fn finish(&mut self, report: impl FnMut(FromCameras)) {
+        self.keep_last();
+        if let Some(last) = self.last {
+            self.send(last.at, report);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Times in microseconds with levels, and pauses as start and end.
+    #[derive(Debug, PartialEq)]
+    enum Report {
+        Samples(Vec<(u64, u8)>),
+        Pause(u64, u64),
+    }
+    use Report::{Pause, Samples};
+
+    fn reports(samples: &[(u64, u8)]) -> Vec<Report> {
+        let mut reports = Vec::new();
+        let mut report = |message| {
+            reports.push(match message {
+                FromCameras::Input(samples) => {
+                    let samples = samples.iter();
+                    let samples = samples.map(|sample| (sample.at.0 / 1000, sample.high.into()));
+                    Samples(samples.collect())
+                }
+                FromCameras::InputPaused { from, to } => Pause(from.0 / 1000, to.0 / 1000),
+                other => panic!("unexpected {other:?}"),
+            });
+        };
+        let mut thinning = Thinning::default();
+        for &(at, level) in samples {
+            let sample = InputSample {
+                at: MonotonicNanos(at * 1000),
+                high: level == 1,
+            };
+            thinning.add(sample, &mut report);
+        }
+        thinning.finish(&mut report);
+        reports
+    }
+
+    #[test]
+    fn the_first_and_last_sample_of_every_level_are_reported() {
+        let samples = [(0, 0), (150, 0), (300, 0), (450, 1), (600, 1), (750, 0)];
+        assert_eq!(
+            reports(&samples),
+            [
+                Samples(vec![(0, 0)]),
+                Samples(vec![(300, 0), (450, 1), (600, 1), (750, 0)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_steady_level_is_reported_about_every_millisecond() {
+        let samples: Vec<_> = (0..20).map(|index| (index * 150, 1)).collect();
+        assert_eq!(
+            reports(&samples),
+            [0, 1050, 2100, 2850].map(|at| Samples(vec![(at, 1)]))
+        );
+    }
+
+    #[test]
+    fn an_input_that_always_changes_keeps_every_edge_in_few_messages() {
+        let samples: Vec<_> = (0..500)
+            .map(|index| (index * 200, (index % 2) as u8))
+            .collect();
+        let reports = reports(&samples);
+        assert!(reports.len() <= 101, "{}", reports.len());
+        let reported = reports.into_iter().flat_map(|report| match report {
+            Samples(samples) => samples,
+            Pause(..) => panic!("there was no pause"),
+        });
+        assert_eq!(reported.collect::<Vec<_>>(), samples);
+    }
+
+    #[test]
+    fn a_long_pause_is_reported_between_its_samples() {
+        let samples = [(0, 0), (150, 0), (5150, 0), (9000, 1)];
+        assert_eq!(
+            reports(&samples),
+            [
+                Samples(vec![(0, 0)]),
+                Samples(vec![(150, 0)]),
+                Pause(150, 5150),
+                Samples(vec![(5150, 0)]),
+                Pause(5150, 9000),
+                Samples(vec![(9000, 1)])
+            ]
+        );
+    }
+}

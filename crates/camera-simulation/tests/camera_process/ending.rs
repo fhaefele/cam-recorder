@@ -1,0 +1,491 @@
+//! Every way in which the process ends without being asked by its recorder.
+
+use std::{
+    io::{BufRead, BufReader, Read},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use cam_recorder_camera_process::{
+    CLEAN_UP_LIMIT, ENDING_LIMIT, HELLO_LIMIT, OPENING_LIMIT, READING_LIMIT,
+};
+use cam_recorder_camera_protocol::{
+    ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, VERSION, encode,
+    send_all,
+};
+use cam_recorder_camera_simulation::{Fault, PlannedFault, Script, Step};
+use cam_recorder_model::CameraName::Camera2;
+use rustix::process::{Pid, Resource, Rlimit, Signal, prlimit};
+
+use crate::{
+    numbers,
+    recorder::Recorder,
+    support::{Bench, PATIENCE, PROGRAM, START, request},
+};
+
+const FOREVER: Duration = Duration::from_secs(1000);
+const TAKE_IMAGE: Step = Step::TakeImage {
+    camera: Camera2,
+    pulse: 3,
+};
+
+/// Runs a test for each case at the same time, because most of them wait.
+fn at_once<T: Send + 'static>(cases: impl IntoIterator<Item = T>, test: fn(T)) {
+    let cases = cases.into_iter();
+    let tests: Vec<_> = cases
+        .map(|case| thread::spawn(move || test(case)))
+        .collect();
+    for test in tests {
+        test.join().unwrap();
+    }
+}
+
+/// Starts a capture in which everything is on, as far as the script lets it.
+fn all_on(bench: &Bench, script: Script) -> Recorder {
+    let mut recorder = Recorder::start(script);
+    let _pool = recorder.default_capture(&request(2));
+    recorder.raise_acknowledgement(FOREVER);
+    bench.wait_for_board("a high acknowledgement", |board| board.acknowledgement_high);
+    recorder
+}
+
+#[test]
+fn a_signal_leads_to_an_orderly_end() {
+    at_once(
+        [Signal::TERM, Signal::INT, Signal::HUP, Signal::QUIT],
+        |signal| {
+            let bench = Bench::new();
+            let mut recorder = all_on(&bench, bench.script());
+            bench.wait_for_board("pulses", |board| board.pulses_running);
+            recorder.signal(signal);
+            let last = recorder.until_end().pop();
+            let Some(FromCameras::Closed(Some(report))) = last else {
+                panic!("unexpected {last:?}");
+            };
+            assert!(report.outputs_are_safe() && report.released.is_ok());
+            assert_eq!(recorder.reason(), Some(ExitReason::Terminated));
+            assert!(bench.board().is_safe() && bench.board().closed);
+        },
+    );
+}
+
+#[test]
+fn a_dead_recorder_leads_to_an_orderly_end() {
+    let bench = Bench::new();
+    let mut recorder = all_on(&bench, bench.script());
+    bench.wait_for_board("pulses", |board| board.pulses_running);
+    recorder.die();
+    assert_eq!(recorder.reason(), Some(ExitReason::RecorderGone));
+    assert!(bench.board().is_safe() && bench.board().closed);
+}
+
+/// Only counters are sent, which would take minutes to fill any buffer.
+#[test]
+fn a_frozen_recorder_ends_the_process() {
+    let bench = Bench::new();
+    let mut recorder = all_on(&bench, bench.script());
+    let begin = Instant::now();
+    assert_eq!(recorder.reason(), Some(ExitReason::RecorderNotReading));
+    assert!(begin.elapsed() + Duration::from_secs(1) >= READING_LIMIT);
+    assert!(bench.board().is_safe() && bench.board().closed);
+}
+
+/// The socket always has room for the next message soon, but the messages get older
+/// and older.
+#[test]
+fn a_recorder_that_reads_too_slowly_ends_the_process() {
+    let bench = Bench::new();
+    let mut recorder = Recorder::start(Script {
+        front_input_flutter: Some(Duration::from_micros(200)),
+        ..bench.script()
+    });
+    let start = StartCapture {
+        watch_front_input: true,
+        ..START
+    };
+    let _pool = recorder.capture(&request(2), 1, start);
+    let begin = Instant::now();
+    // About a fifth of what arrives.
+    while recorder.receive_if_any().is_some() {
+        assert!(begin.elapsed() < READING_LIMIT + PATIENCE);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(recorder.reason(), Some(ExitReason::RecorderNotReading));
+    assert!(bench.board().is_safe());
+}
+
+/// The input changes as fast as it is read, which gives the most messages.
+#[test]
+fn a_recorder_that_pauses_for_seconds_loses_nothing() {
+    let mut recorder = Recorder::start(Script {
+        front_input_flutter: Some(Duration::from_micros(200)),
+        ..Script::default()
+    });
+    let start = StartCapture {
+        watch_front_input: true,
+        ..START
+    };
+    let pool = recorder.capture(&request(2), 40, start);
+    thread::sleep(READING_LIMIT / 2);
+    let mut groups = 0;
+    let mut inputs = 0;
+    let mut samples = Vec::new();
+    for message in recorder.until_now() {
+        match message {
+            FromCameras::Group(group) => {
+                groups += 1;
+                assert_eq!(numbers(&group.frames), [groups; 2]);
+                drop(pool.accept(group.slot).unwrap());
+            }
+            FromCameras::Input(next) => {
+                inputs += 1;
+                samples.extend(next);
+            }
+            FromCameras::Started(Ok(_)) | FromCameras::InputPaused { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(groups, 40);
+    let time = samples[samples.len() - 1].at.since(samples[0].at);
+    assert!(time > READING_LIMIT / 4);
+    assert!(inputs <= time.as_millis() + 2, "{inputs} in {time:?}");
+    let changes = samples
+        .windows(2)
+        .filter(|pair| pair[0].high != pair[1].high);
+    // Far more than there are messages, so no message hides one.
+    assert!(changes.count() as u128 > inputs);
+}
+
+/// A library may allow other calls while one hangs, or none.
+#[test]
+fn a_hanging_call_does_not_keep_the_process_alive() {
+    let before = |step| PlannedFault::new(step, Fault::Hang);
+    let with_lock = |step| PlannedFault::new(step, Fault::HangWithLock);
+    at_once(
+        [
+            (before(Step::StartAcquisition), ExitReason::Hung),
+            // It may still switch the pulses on, whatever the others do.
+            (before(Step::StartTriggers), ExitReason::OutputsUnknown),
+            (
+                before(Step::StartTriggers).after_effect(),
+                ExitReason::OutputsUnknown,
+            ),
+            (before(TAKE_IMAGE), ExitReason::Hung),
+            (before(Step::StopAcquisition), ExitReason::Hung),
+            (before(Step::Close), ExitReason::Hung),
+            (with_lock(TAKE_IMAGE), ExitReason::OutputsUnknown),
+        ],
+        |(fault, reason)| {
+            let bench = Bench::new();
+            let (step, only_this) = (fault.step, fault.fault == Fault::Hang);
+            let script = Script {
+                faults: vec![fault],
+                ..bench.script()
+            };
+            let mut recorder = if only_this {
+                all_on(&bench, script)
+            } else {
+                let mut recorder = Recorder::start(script);
+                let _pool = recorder.default_capture(&request(2));
+                recorder
+            };
+            if matches!(step, Step::StopAcquisition | Step::Close) {
+                recorder.send(ToCameras::Close);
+            }
+            bench.wait_for_board("the call that hangs", |board| board.has_begun(step));
+
+            let begin = Instant::now();
+            recorder.die();
+            assert_eq!(recorder.reason(), Some(reason), "{step:?}");
+            assert!(begin.elapsed() >= ENDING_LIMIT, "{step:?}");
+            assert_eq!(bench.board().is_safe(), only_this, "{step:?}");
+        },
+    );
+}
+
+/// The threads that make the outputs safe exist from the beginning.
+#[test]
+fn a_system_without_threads_does_not_keep_the_outputs_on() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::StartAcquisition, Fault::Hang)],
+        ..bench.script()
+    };
+    let mut recorder = all_on(&bench, script);
+    let none = Rlimit {
+        current: Some(1),
+        maximum: Some(1),
+    };
+    let id = Pid::from_raw(recorder.process.id().try_into().unwrap());
+    prlimit(id, Resource::Nproc, none).unwrap();
+    recorder.die();
+    assert_eq!(recorder.reason(), Some(ExitReason::Hung));
+    assert!(bench.board().is_safe());
+}
+
+/// The board is as an earlier process left it, so its outputs are on until it has
+/// been opened.
+#[test]
+fn a_recorder_that_dies_during_the_opening_leaves_the_board_safe() {
+    at_once(
+        [
+            (
+                Fault::Slow(ENDING_LIMIT + Duration::from_secs(1)),
+                ExitReason::RecorderGone,
+            ),
+            (Fault::Hang, ExitReason::OutputsUnknown),
+        ],
+        |(fault, reason)| {
+            let bench = Bench::new();
+            bench.leave_outputs_on();
+            let mut recorder = Recorder::start(Script {
+                faults: vec![PlannedFault::new(Step::Open, fault)],
+                ..bench.script()
+            });
+            recorder.send(ToCameras::Open(request(2)));
+            bench.wait_for_board("the opening", |board| board.has_begun(Step::Open));
+            let begin = Instant::now();
+            recorder.die();
+            assert_eq!(recorder.reason(), Some(reason));
+            assert!(begin.elapsed() < OPENING_LIMIT + ENDING_LIMIT + PATIENCE);
+            let is_open = reason == ExitReason::RecorderGone;
+            assert_eq!(bench.board().is_safe(), is_open);
+            assert_eq!(bench.board().closed, is_open);
+        },
+    );
+}
+
+#[test]
+fn no_output_is_switched_on_after_the_recorder_has_died() {
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(300));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::StopAcquisition, slow)],
+        ..bench.script()
+    });
+    recorder.open(&request(2));
+    // The process ends slowly, and gets more requests in the meantime.
+    recorder.send(ToCameras::Close);
+    bench.wait_for_board("the end", |board| board.has_begun(Step::StopAcquisition));
+    recorder.signal(Signal::TERM);
+    thread::sleep(Duration::from_millis(50));
+    recorder.raise_acknowledgement(FOREVER);
+    recorder.wait();
+    let log = bench.board().log;
+    assert!(!log.contains(&"acknowledgement high".to_owned()), "{log:?}");
+
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(300));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::StartTriggers, slow)],
+        ..bench.script()
+    });
+    let _pool = recorder.default_capture(&request(2));
+    bench.wait_for_board("the start", |board| board.has_begun(Step::StartTriggers));
+    // The pulses start after the first attempt to stop them.
+    recorder.die();
+    assert_eq!(recorder.reason(), Some(ExitReason::RecorderGone));
+    let board = bench.board();
+    assert!(board.log.contains(&"pulses on".to_owned()));
+    assert!(board.is_safe());
+}
+
+#[test]
+fn a_panic_on_any_thread_makes_the_outputs_safe_and_ends_the_process() {
+    at_once(
+        [
+            Step::StartAcquisition,
+            TAKE_IMAGE,
+            Step::ReadFrontInput,
+            Step::ReadCounters,
+            Step::StopAcquisition,
+            Step::Close,
+        ],
+        |step| {
+            let bench = Bench::new();
+            let ending = matches!(step, Step::StopAcquisition | Step::Close);
+            // The others wait until everything is on.
+            let slow = Fault::Slow(Duration::from_millis(if ending { 0 } else { 200 }));
+            let mut recorder = Recorder::start(Script {
+                faults: vec![
+                    PlannedFault::new(step, slow),
+                    PlannedFault::new(step, Fault::Panic),
+                ],
+                ..bench.script()
+            });
+            let start = StartCapture {
+                watch_front_input: true,
+                ..START
+            };
+            let _pool = recorder.capture(&request(2), 6, start);
+            recorder.raise_acknowledgement(FOREVER);
+            bench.wait_for_board("a high acknowledgement", |board| board.acknowledgement_high);
+            if ending {
+                recorder.send(ToCameras::Close);
+            }
+            assert_eq!(recorder.reason(), Some(ExitReason::Panicked), "{step:?}");
+            assert!(bench.board().is_safe(), "{step:?}");
+        },
+    );
+}
+
+/// Nothing is left to wait for, and only a cleanup can stop the pulses.
+#[test]
+fn a_panic_while_the_board_is_opened_ends_the_process_at_once() {
+    let bench = Bench::new();
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Panic)],
+        ..bench.script()
+    });
+    let begin = Instant::now();
+    recorder.send(ToCameras::Open(request(2)));
+    assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
+    assert!(begin.elapsed() < OPENING_LIMIT);
+}
+
+/// The recorder's end of the socket stays open, as in a child that it started.
+#[test]
+fn a_dead_recorder_is_noticed_although_its_socket_is_open() {
+    let bench = Bench::new();
+    let (socket, theirs) = UnixStream::pair().unwrap();
+    socket.set_read_timeout(Some(PATIENCE)).unwrap();
+    // The shell is the recorder. This test only writes in its name.
+    let mut shell = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"exec 3<&0; "$0" "$@" <&3 3<&- >/dev/null 2>&1 & echo; wait"#,
+        ])
+        .args([PROGRAM, &bench.script().into_argument()])
+        .arg(Role::Serve.argument())
+        .stdin(OwnedFd::from(theirs))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let output = shell.stdout.take().unwrap();
+    BufReader::new(output).read_line(&mut line).unwrap();
+    let hello = Hello {
+        process_id: shell.id(),
+        ..Hello::of_this_process()
+    };
+    send_all(&socket, &hello.into_bytes()).unwrap();
+    send_all(&socket, &encode(ToCameras::Open(request(2))).unwrap()).unwrap();
+    let raise = ToCameras::PulseAcknowledgement { length: FOREVER };
+    bench.wait_for_board("the opening", |board| board.has_begun(Step::Open));
+    let mut hello = [0; Hello::BYTES];
+    std::io::Read::read_exact(&mut &socket, &mut hello).unwrap();
+    let mut reader = MessageReader::new();
+    let opened = reader.read(&socket).unwrap();
+    assert!(matches!(opened, Some(FromCameras::Opened(Ok(_)))));
+    send_all(&socket, &encode(raise).unwrap()).unwrap();
+    bench.wait_for_board("a high acknowledgement", |board| board.acknowledgement_high);
+
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    // The messages end only with the process, because it has the other end.
+    let messages = std::iter::from_fn(|| reader.read::<FromCameras>(&socket).unwrap());
+    messages.for_each(drop);
+    assert!(bench.board().is_safe() && bench.board().closed);
+}
+
+#[test]
+fn a_process_that_was_not_started_by_its_recorder_ends() {
+    let bench = Bench::new();
+    let mut other = Command::new("sleep").arg("1000").spawn().unwrap();
+    let mut recorder = Recorder::silent(bench.script(), Role::Serve);
+    let hello = Hello {
+        process_id: other.id(),
+        ..Hello::of_this_process()
+    };
+    recorder.write(&hello.into_bytes());
+    let reason = recorder.reason();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(reason, Some(ExitReason::RecorderGone));
+}
+
+/// The versions tell the recorder what is wrong, before anything else can.
+#[test]
+fn a_program_that_does_not_know_the_request_still_says_its_version() {
+    for (version, reason) in [
+        (VERSION, None),
+        (VERSION + 1, Some(ExitReason::OtherVersion)),
+    ] {
+        let bench = Bench::new();
+        let mut recorder = Recorder::asking_for(bench.script(), "something-new");
+        let hello = Hello {
+            version,
+            ..Hello::of_this_process()
+        };
+        recorder.write(&hello.into_bytes());
+        let mut theirs = [0; Hello::BYTES];
+        recorder.socket.read_exact(&mut theirs).unwrap();
+        assert!(Hello::from_bytes(&theirs).is_ok());
+        assert_eq!(recorder.reason(), reason);
+        assert_eq!(bench.board().log, [""; 0]);
+    }
+}
+
+/// An output that stays on must not look like a board that is being opened, which
+/// gets more time.
+#[test]
+fn a_close_that_hangs_with_an_output_on_ends_soon() {
+    let bench = Bench::new();
+    let refuse = Fault::Fail("stays high".to_owned());
+    let mut recorder = Recorder::start(Script {
+        faults: vec![
+            PlannedFault::new(Step::LowerAcknowledgement, refuse).times(u32::MAX),
+            PlannedFault::new(Step::Close, Fault::Hang),
+        ],
+        ..bench.script()
+    });
+    recorder.open(&request(2));
+    recorder.raise_acknowledgement(FOREVER);
+    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
+    let begin = Instant::now();
+    recorder.send(ToCameras::Close);
+    assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
+    assert!(begin.elapsed() < OPENING_LIMIT / 2, "{:?}", begin.elapsed());
+}
+
+#[test]
+fn a_recorder_that_says_nothing_ends_the_process() {
+    let bench = Bench::new();
+    let begin = Instant::now();
+    let mut recorder = Recorder::silent(bench.script(), Role::Serve);
+    assert_eq!(recorder.reason(), Some(ExitReason::RecorderGone));
+    assert!(begin.elapsed() >= HELLO_LIMIT);
+    assert_eq!(bench.board().log, [""; 0]);
+}
+
+#[test]
+fn a_cleanup_says_whether_it_has_succeeded() {
+    let fault = |fault| vec![PlannedFault::new(Step::CleanUp, fault)];
+    at_once(
+        [
+            (vec![], ExitReason::Finished),
+            (
+                fault(Fault::Fail("no board".to_owned())),
+                ExitReason::OutputsUnknown,
+            ),
+            (fault(Fault::Hang), ExitReason::OutputsUnknown),
+        ],
+        |(faults, reason)| {
+            let bench = Bench::new();
+            bench.leave_outputs_on();
+            let begin = Instant::now();
+            let hangs = faults.iter().any(|fault| fault.fault == Fault::Hang);
+            let script = Script {
+                faults,
+                ..bench.script()
+            };
+            let mut recorder = Recorder::silent(script, Role::CleanUp);
+            recorder.write(&Hello::of_this_process().into_bytes());
+            assert_eq!(recorder.reason(), Some(reason));
+            assert_eq!(bench.board().is_safe(), reason == ExitReason::Finished);
+            assert_eq!(begin.elapsed() >= CLEAN_UP_LIMIT, hangs);
+        },
+    );
+}

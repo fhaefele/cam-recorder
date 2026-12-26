@@ -1,0 +1,795 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::Write,
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
+use cam_recorder_camera_protocol::{
+    CameraCounters, CameraError, CameraFacts, CounterReading, FailedImage, ImageStatus,
+    MonotonicNanos, OpenRequest, Opened, ReleaseReport, driver_buffers,
+};
+use cam_recorder_config::{CameraReadback, Readback};
+use cam_recorder_images::ImageShape;
+use cam_recorder_model::{CameraName, ReadoutRegion};
+
+use crate::{
+    DifferentSetting, Fault, Incident, Moment, Pace, Script, Setting, Step,
+    board::{
+        ACKNOWLEDGEMENT_HIGH, ACKNOWLEDGEMENT_LOW, CLOSED, Connection, PULSES_OFF, PULSES_ON, begun,
+    },
+    picture,
+};
+
+/// With [`Pace::WhenTaken`], images of a camera that may wait before the next pulse.
+const AHEAD: usize = 5;
+/// The code of the driver for an image that the transfer damaged.
+pub const TRANSFER_ERROR: i32 = -7001;
+/// Largest accepted difference between a requested setting and its readback.
+pub const TOLERANCE: f64 = 0.001;
+/// The pulse counter before the first pulse. It has 16 bits, so it wraps soon.
+pub const FIRST_PULSE_COUNT: u64 = 65_500;
+
+/// How far a transfer time is from its middle at most, as measured at 100 Hz.
+pub const JITTER_NS: u64 = 70_000;
+/// See [`Incident::LostAfterStop`].
+const LOST_AFTER_STOP: Duration = Duration::from_millis(5);
+
+const POLL_INTERVAL: Duration = Duration::from_micros(250);
+
+/// Sensor readout time of an image with this many rows.
+pub fn readout_us(height: u64) -> f64 {
+    height as f64 * 4680.0 / 2048.0
+}
+
+#[derive(Debug)]
+pub struct SimulatedDriver {
+    script: Script,
+}
+
+impl SimulatedDriver {
+    pub fn new(script: Script) -> Self {
+        Self { script }
+    }
+}
+
+impl CameraDriver for SimulatedDriver {
+    type Cameras = SimulatedCameras;
+
+    fn open(self, request: &OpenRequest) -> Result<(SimulatedCameras, Opened), OpenFailure> {
+        let untouched = |error| OpenFailure {
+            error,
+            released: None,
+        };
+        let hardware = Hardware::connect(self.script).map_err(untouched)?;
+        let mut is_open = false;
+        let opened = hardware.call(Step::Open, || {
+            is_open = true;
+            Ok(())
+        });
+        opened.map_err(|error| OpenFailure {
+            // A failure after the effect leaves the board as it was found.
+            released: is_open.then(|| Box::new(unknown(&error))),
+            error,
+        })?;
+        let absent = |id: &String| hardware.script.absent.contains(id);
+        let ids = request.cameras.values().map(|camera| &camera.hardware_id);
+        let missing: Vec<_> = ids.filter(|id| absent(id)).cloned().collect();
+        if !missing.is_empty() {
+            return Err(untouched(CameraError::CamerasMissing { missing }));
+        }
+
+        match set_up(&hardware.script, request) {
+            Ok((opened, cameras)) => {
+                hardware.make_safe();
+                let cameras = SimulatedCameras::new(hardware, &opened, cameras);
+                Ok((cameras, opened))
+            }
+            Err(error) => Err(OpenFailure {
+                error,
+                released: Some(Box::new(hardware.make_safe())),
+            }),
+        }
+    }
+
+    fn clean_up(self) -> ReleaseReport {
+        let connected = Hardware::connect(self.script).and_then(|hardware| {
+            hardware.call(Step::CleanUp, || Ok(()))?;
+            Ok(hardware)
+        });
+        match connected {
+            Ok(hardware) => hardware.make_safe(),
+            Err(error) => unknown(&error),
+        }
+    }
+}
+
+/// The report if every step failed.
+fn unknown(error: &CameraError) -> ReleaseReport {
+    ReleaseReport {
+        triggers_stopped: Err(error.clone()),
+        acknowledgement_low: Err(error.clone()),
+        released: Err(error.clone()),
+    }
+}
+
+/// The board and the script, which decides about every call.
+#[derive(Debug)]
+struct Hardware {
+    script: Script,
+    board: Connection,
+    /// How often each fault of the script has happened.
+    happened: Vec<AtomicU32>,
+    /// Held for ever by a call that hangs with it.
+    library: Mutex<()>,
+}
+
+impl Hardware {
+    fn connect(script: Script) -> Result<Self, CameraError> {
+        let board = Connection::new(script.board.as_deref()).map_err(CameraError::failed)?;
+        board.claim().map_err(CameraError::failed)?;
+        Ok(Self {
+            happened: script.faults.iter().map(|_| AtomicU32::new(0)).collect(),
+            script,
+            board,
+            library: Mutex::default(),
+        })
+    }
+
+    /// Makes one call, in which the script decides what goes wrong.
+    fn call<T>(
+        &self,
+        step: Step,
+        effect: impl FnOnce() -> Result<T, CameraError>,
+    ) -> Result<T, CameraError> {
+        // Whoever sees that a call has begun can rely on the lock of one that hangs
+        // with it.
+        let library = self.library();
+        let frequent = matches!(
+            step,
+            Step::WaitImage { .. }
+                | Step::TakeImage { .. }
+                | Step::ReleaseImage { .. }
+                | Step::ReadFrontInput
+                | Step::ReadCounters
+                | Step::ReadLostImages { .. }
+                | Step::ReadPulseCount
+        );
+        // Thousands of lines would hide the others.
+        if !frequent || self.script.faults.iter().any(|fault| fault.step == step) {
+            self.board.note(&begun(step));
+        }
+        self.fault(step, Moment::BeforeEffect, library)?;
+        let result = effect()?;
+        self.fault(step, Moment::AfterEffect, self.library())?;
+        Ok(result)
+    }
+
+    fn library(&self) -> MutexGuard<'_, ()> {
+        self.library.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn fault(
+        &self,
+        step: Step,
+        moment: Moment,
+        library: MutexGuard<'_, ()>,
+    ) -> Result<(), CameraError> {
+        let mut library = Some(library);
+        for (planned, happened) in self.script.faults.iter().zip(&self.happened) {
+            if (planned.step, planned.moment) != (step, moment)
+                || planned
+                    .times
+                    .is_some_and(|times| happened.fetch_add(1, Relaxed) >= times)
+            {
+                continue;
+            }
+            if planned.fault != Fault::HangWithLock {
+                library = None;
+            }
+            match &planned.fault {
+                Fault::Hang | Fault::HangWithLock => hang(),
+                Fault::Panic => panic!("the script asked for this"),
+                Fault::Crash => crash(),
+                Fault::Fail(text) => return Err(CameraError::failed(text)),
+                Fault::Slow(time) => thread::sleep(*time),
+                Fault::Print(bytes) => print(*bytes),
+            }
+        }
+        drop(library);
+        Ok(())
+    }
+
+    fn make_safe(&self) -> ReleaseReport {
+        // Opening a board that the previous process left behind stops its pulses.
+        self.board.note(PULSES_OFF);
+        self.board.note(ACKNOWLEDGEMENT_LOW);
+        ReleaseReport {
+            triggers_stopped: Ok(()),
+            acknowledgement_low: Ok(()),
+            released: Ok(()),
+        }
+    }
+}
+
+fn hang() -> ! {
+    loop {
+        thread::park();
+    }
+}
+
+fn crash() -> ! {
+    use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+    // The system would otherwise spend seconds on a crash report.
+    let _ = set_dumpable_behavior(DumpableBehavior::NotDumpable);
+    std::process::abort()
+}
+
+fn print(bytes: u64) {
+    let line = [b'v'; 99];
+    let text = [&line[..], b"\n"].concat();
+    for _ in 0..bytes.div_ceil(100) {
+        // A library that logs does not care either whether anybody reads it.
+        let _ = std::io::stdout().write_all(&text);
+        let _ = std::io::stderr().write_all(&text);
+    }
+}
+
+#[derive(Debug)]
+pub struct SimulatedCameras {
+    hardware: Hardware,
+    period_ns: f64,
+    generator: CameraName,
+    cameras: BTreeMap<CameraName, Camera>,
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct Camera {
+    shape: ImageShape,
+    /// From the pulse to the end of the transfer.
+    transfer_ns: u64,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    acquiring: bool,
+    starts: u64,
+    stopped_at: Option<Instant>,
+    capture_began: Option<Instant>,
+    generator: Generator,
+    streams: BTreeMap<CameraName, Stream>,
+}
+
+#[derive(Debug, Default)]
+struct Generator {
+    running: bool,
+    /// The last pulse before the latest start, and the time of that start.
+    base: u64,
+    started_ns: u64,
+    /// The last pulse.
+    sent: u64,
+}
+
+/// The driver's side of one camera.
+#[derive(Debug, Default)]
+struct Stream {
+    /// The last pulse whose image was decided about.
+    pulse: u64,
+    /// The number of the last image, delivered or lost.
+    number: u64,
+    /// The number of the last image that was taken.
+    taken: u64,
+    lost: u64,
+    /// Counters of the board, which no start sets back.
+    lost_on_board: u64,
+    trigger_acks_missing: u64,
+    waiting: VecDeque<Arrived>,
+    held: usize,
+    /// Those that no held image occupies, so an image waits in some of them.
+    free_buffers: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Arrived {
+    pulse: u64,
+    number: u64,
+    transferred_ns: u64,
+}
+
+/// Applies the requested settings with the differences that the script asks for.
+fn set_up(
+    script: &Script,
+    request: &OpenRequest,
+) -> Result<(Opened, BTreeMap<CameraName, Camera>), CameraError> {
+    let mut applied = BTreeMap::new();
+    let mut facts = BTreeMap::new();
+    let mut cameras = BTreeMap::new();
+    for (connector, (&name, camera)) in (1..).zip(&request.cameras) {
+        let mut settings = camera.settings.clone();
+        for different in &script.different_settings {
+            if different.camera == name {
+                different.apply(&mut settings)?;
+            }
+        }
+        let shape = ImageShape::new(settings.readout_region, request.pixel_format)
+            .map_err(CameraError::failed)?;
+        let sensor_readout_us = readout_us(settings.readout_region.height());
+        let transfer_us = settings.exposure_time_us + sensor_readout_us;
+        let simulated = Camera {
+            shape,
+            transfer_ns: (transfer_us * 1e3) as u64,
+        };
+        cameras.insert(name, simulated);
+        let camera_facts = CameraFacts {
+            model: "simulated".to_owned(),
+            connector,
+            sensor_readout_us,
+            driver_buffers: driver_buffers(shape, request.hardware.frame_rate_hz),
+            highest_acquisition_rate_hz: 1e6 / sensor_readout_us,
+            highest_transfer_rate_hz: 1.25e6 / sensor_readout_us,
+        };
+        facts.insert(name, camera_facts);
+        let readback = CameraReadback {
+            pixel_format: request.pixel_format,
+            settings,
+        };
+        applied.insert(camera.hardware_id.clone(), readback);
+    }
+    let generator = cameras.keys().next().copied();
+    let opened = Opened {
+        applied: Readback {
+            frame_rate_hz: request.hardware.frame_rate_hz,
+            pulse_width_us: request.hardware.pulse_width_us,
+            cameras: applied,
+        },
+        cameras: facts,
+        generator: generator.ok_or_else(|| CameraError::failed("no camera was requested"))?,
+    };
+    Ok((opened, cameras))
+}
+
+impl SimulatedCameras {
+    fn new(hardware: Hardware, opened: &Opened, cameras: BTreeMap<CameraName, Camera>) -> Self {
+        // Drawing a whole image takes too long during a capture.
+        let streams = cameras.iter().map(|(&name, camera)| {
+            let buffers = opened.cameras[&name].driver_buffers as usize;
+            let stream = Stream {
+                free_buffers: vec![picture::new_buffer(name, camera.shape); buffers],
+                ..Stream::default()
+            };
+            (name, stream)
+        });
+        Self {
+            period_ns: 1e9 / opened.applied.frame_rate_hz,
+            generator: opened.generator,
+            state: Mutex::new(State {
+                streams: streams.collect(),
+                ..State::default()
+            }),
+            cameras,
+            hardware,
+        }
+    }
+
+    /// Everything that happened until now has its effect in the result.
+    fn state(&self) -> MutexGuard<'_, State> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = MonotonicNanos::now().0;
+        let generator = &mut state.generator;
+        if generator.running && self.hardware.script.pace == Pace::RealTime {
+            let passed = now.saturating_sub(generator.started_ns) as f64;
+            generator.sent = generator.base + (passed / self.period_ns) as u64;
+        }
+        if state.acquiring {
+            for (&name, camera) in &self.cameras {
+                self.receive(name, camera, &mut state, now);
+            }
+        }
+        let settled = |at: Instant| at.elapsed() >= LOST_AFTER_STOP;
+        if state.stopped_at.is_some_and(settled) {
+            state.stopped_at = None;
+            for incident in &self.hardware.script.incidents {
+                if let Incident::LostAfterStop { camera } = incident
+                    && let Some(stream) = state.streams.get_mut(camera)
+                {
+                    stream.lose_image();
+                }
+            }
+        }
+        state
+    }
+
+    fn has(&self, incident: &Incident) -> bool {
+        self.hardware.script.incidents.contains(incident)
+    }
+
+    /// Moves the images that have arrived into the buffers of the driver.
+    fn receive(&self, name: CameraName, camera: &Camera, state: &mut State, now: u64) {
+        let State {
+            generator, streams, ..
+        } = state;
+        let Some(stream) = streams.get_mut(&name) else {
+            return;
+        };
+        while stream.pulse < generator.sent {
+            let pulse = stream.pulse + 1;
+            let (mut skipped, mut lost, mut late) = (false, false, Duration::ZERO);
+            for incident in &self.hardware.script.incidents {
+                match *incident {
+                    Incident::SkippedPulse { camera, pulse: at } => {
+                        let packet_lost = (camera, at) == (name, pulse);
+                        stream.trigger_acks_missing += u64::from(packet_lost);
+                        skipped |= packet_lost;
+                    }
+                    Incident::Silent { camera, from_pulse } => {
+                        skipped |= camera == name && from_pulse <= pulse;
+                    }
+                    Incident::LostImage { camera, pulse: at } => {
+                        lost |= (camera, at) == (name, pulse);
+                    }
+                    Incident::LateImage {
+                        camera,
+                        pulse: at,
+                        by,
+                    } if (camera, at) == (name, pulse) => late = by,
+                    Incident::HalfRate => skipped |= pulse.is_multiple_of(2),
+                    Incident::LateImage { .. }
+                    | Incident::StrayImage { .. }
+                    | Incident::ForeignPulses
+                    | Incident::LostAfterStop { .. }
+                    | Incident::ShortImage { .. }
+                    | Incident::CorruptImage { .. } => {}
+                }
+            }
+            let after_start = (pulse - generator.base) as f64 * self.period_ns;
+            let transferred_ns = generator.started_ns
+                + after_start as u64
+                + camera.transfer_ns
+                + jitter_ns(name, pulse)
+                + late.as_nanos() as u64;
+            let on_its_way = self.hardware.script.pace == Pace::RealTime && transferred_ns > now;
+            if !skipped && on_its_way {
+                return;
+            }
+            stream.pulse = pulse;
+            if skipped {
+                continue;
+            }
+            if lost || stream.waiting.len() >= stream.free_buffers.len() {
+                stream.lose_image();
+                continue;
+            }
+            stream.number += 1;
+            stream.waiting.push_back(Arrived {
+                pulse,
+                number: stream.number,
+                transferred_ns,
+            });
+        }
+    }
+
+    /// With [`Pace::WhenTaken`] a wait causes the next pulse, unless a camera that
+    /// stopped delivering would then make the others lose images. Returns whether
+    /// it did.
+    fn request_pulse(&self, state: &mut State) -> bool {
+        let room = |stream: &Stream| stream.waiting.len() + stream.held < AHEAD;
+        let possible = self.hardware.script.pace == Pace::WhenTaken
+            && (state.generator.running || self.has(&Incident::ForeignPulses))
+            && state.streams.values().all(room);
+        state.generator.sent += u64::from(possible);
+        possible
+    }
+}
+
+impl Stream {
+    fn lose_image(&mut self) {
+        self.number += 1;
+        self.lost += 1;
+        self.lost_on_board += 1;
+    }
+}
+
+/// The transfer of an image ends up to twice [`JITTER_NS`] later than it could, in a
+/// way that is the same in every run.
+fn jitter_ns(camera: CameraName, pulse: u64) -> u64 {
+    let mixed = (pulse * 8 + camera as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed >> 32) % (2 * JITTER_NS + 1)
+}
+
+impl DifferentSetting {
+    fn apply(&self, settings: &mut cam_recorder_config::CameraSettings) -> Result<(), CameraError> {
+        let region = settings.readout_region;
+        let [x, y, width, height] = region.to_array();
+        let (name, requested) = match self.setting {
+            Setting::ExposureTime => ("ExposureTime", settings.exposure_time_us),
+            Setting::Gain => ("Gain", settings.gain_db),
+            Setting::BlackLevel => ("BlackLevel", settings.black_level),
+            Setting::Gamma => ("Gamma", settings.gamma),
+            Setting::Width => ("Width", width as f64),
+            Setting::Height => ("Height", height as f64),
+        };
+        if (requested - self.value).abs() > TOLERANCE {
+            return Err(CameraError::SettingDiffers {
+                camera: Some(self.camera),
+                setting: name.to_owned(),
+                requested: requested.to_string(),
+                actual: self.value.to_string(),
+            });
+        }
+        let resized =
+            |width, height| ReadoutRegion::new(x, y, width, height).map_err(CameraError::failed);
+        match self.setting {
+            Setting::ExposureTime => settings.exposure_time_us = self.value,
+            Setting::Gain => settings.gain_db = self.value,
+            Setting::BlackLevel => settings.black_level = self.value,
+            Setting::Gamma => settings.gamma = self.value,
+            Setting::Width => settings.readout_region = resized(self.value as u64, height)?,
+            Setting::Height => settings.readout_region = resized(width, self.value as u64)?,
+        }
+        Ok(())
+    }
+}
+
+impl Cameras for SimulatedCameras {
+    type Image<'a> = SimulatedImage<'a>;
+
+    fn start_acquisition(&self) -> Result<(), CameraError> {
+        self.hardware.call(Step::StartAcquisition, || {
+            let mut state = self.state();
+            if state.acquiring || state.generator.running {
+                return Err(CameraError::failed(
+                    "acquisition starts while it runs or while pulses come",
+                ));
+            }
+            state.acquiring = true;
+            state.starts += 1;
+            state.capture_began = Some(Instant::now());
+            let sent = state.generator.sent;
+            for (&camera, stream) in &mut state.streams {
+                *stream = Stream {
+                    pulse: sent,
+                    free_buffers: std::mem::take(&mut stream.free_buffers),
+                    lost_on_board: stream.lost_on_board,
+                    trigger_acks_missing: stream.trigger_acks_missing,
+                    ..Stream::default()
+                };
+                if self.has(&Incident::StrayImage { camera }) {
+                    stream.number = 1;
+                    stream.waiting.push_back(Arrived {
+                        pulse: sent,
+                        number: 1,
+                        transferred_ns: MonotonicNanos::now().0,
+                    });
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn stop_acquisition(&self) -> Result<(), CameraError> {
+        self.hardware.call(Step::StopAcquisition, || {
+            let mut state = self.state();
+            if state.streams.values().any(|stream| stream.held > 0) {
+                return Err(CameraError::failed("images are held"));
+            }
+            state.acquiring = false;
+            Ok(())
+        })
+    }
+
+    fn start_triggers(&self) -> Result<(), CameraError> {
+        self.hardware.call(Step::StartTriggers, || {
+            let mut state = self.state();
+            if !state.acquiring {
+                return Err(CameraError::failed("pulses start without acquisition"));
+            }
+            state.stopped_at = None;
+            state.generator = Generator {
+                running: true,
+                base: state.generator.sent,
+                started_ns: MonotonicNanos::now().0,
+                sent: state.generator.sent,
+            };
+            self.hardware.board.note(PULSES_ON);
+            Ok(())
+        })
+    }
+
+    fn stop_triggers(&self) -> Result<(), CameraError> {
+        self.hardware.call(Step::StopTriggers, || {
+            let mut state = self.state();
+            if state.generator.running {
+                state.generator.running = false;
+                state.stopped_at = Some(Instant::now());
+            }
+            self.hardware.board.note(PULSES_OFF);
+            Ok(())
+        })
+    }
+
+    fn wait_image(
+        &self,
+        camera: CameraName,
+        deadline: Instant,
+    ) -> Result<Option<SimulatedImage<'_>>, FailedImage> {
+        let shape = match self.cameras.get(&camera) {
+            Some(camera) => camera.shape,
+            None => return Err(CameraError::failed("there is no such camera").into()),
+        };
+        self.hardware.call(Step::WaitImage { camera }, || Ok(()))?;
+        loop {
+            let mut state = self.state();
+            if !state.acquiring {
+                return Err(CameraError::failed("acquisition is stopped").into());
+            }
+            let mut arrived = None;
+            let mut requested = false;
+            if let Some(stream) = state.streams.get_mut(&camera)
+                && let Some(image) = stream.waiting.pop_front()
+            {
+                stream.held += 1;
+                let missing_before = image.number - stream.taken - 1;
+                stream.taken = image.number;
+                let facts = ImageFacts {
+                    number: image.number,
+                    transferred_ns: image.transferred_ns,
+                    missing_before,
+                    lost: stream.lost,
+                };
+                arrived = Some((image.pulse, facts, stream.free_buffers.pop()));
+            } else {
+                requested = self.request_pulse(&mut state);
+            }
+            drop(state);
+            if let Some((pulse, facts, buffer)) = arrived {
+                let mut pixels = buffer.unwrap_or_else(|| picture::new_buffer(camera, shape));
+                picture::deliver(&mut pixels, camera, pulse, shape);
+                // Dropping it gives the buffer back if the script lets this fail.
+                let image = SimulatedImage {
+                    cameras: self,
+                    camera,
+                    pulse,
+                    facts,
+                    pixels,
+                };
+                if self.has(&Incident::CorruptImage { camera, pulse }) {
+                    return Err(FailedImage {
+                        number: Some(facts.number),
+                        status: ImageStatus::Corrupt,
+                        error_code: Some(TRANSFER_ERROR),
+                        error: CameraError::failed("the transfer damaged the image"),
+                    });
+                }
+                let step = Step::TakeImage { camera, pulse };
+                return Ok(self.hardware.call(step, || Ok(Some(image)))?);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            if !requested {
+                thread::sleep(POLL_INTERVAL.min(deadline - now));
+            }
+        }
+    }
+
+    fn waiting_images(&self, camera: CameraName) -> Result<u64, CameraError> {
+        let state = self.state();
+        let stream = state.streams.get(&camera);
+        Ok(stream.map_or(0, |stream| stream.waiting.len() as u64))
+    }
+
+    fn lost_images(&self, camera: CameraName) -> Result<u64, CameraError> {
+        self.hardware.call(Step::ReadLostImages { camera }, || {
+            let state = self.state();
+            Ok(state.streams.get(&camera).map_or(0, |stream| stream.lost))
+        })
+    }
+
+    fn pulse_count(&self) -> Result<u64, CameraError> {
+        self.hardware.call(Step::ReadPulseCount, || {
+            Ok((FIRST_PULSE_COUNT + self.state().generator.sent) % (1 << 16))
+        })
+    }
+
+    fn counters(&self, camera: CameraName) -> CameraCounters {
+        // A counter that cannot be read is not an error of the whole report.
+        let counters = self.hardware.call(Step::ReadCounters, || {
+            let pulses = CounterReading::Value(self.pulse_count()?);
+            let state = self.state();
+            let count = CounterReading::Value;
+            let stream = state.streams.get(&camera);
+            let is_generator = camera == self.generator;
+            Ok(CameraCounters {
+                packet_buffer_overflows: count(0),
+                frames_lost: count(stream.map_or(0, |stream| stream.lost_on_board)),
+                frames_corrupt: count(0),
+                trigger_acks_missing: count(stream.map_or(0, |stream| stream.trigger_acks_missing)),
+                period_limit_exceeded: count(0),
+                pulses_in: count(0),
+                pulses_out: pulses,
+                missed_triggers: count(0),
+                // A real board reports one with each start for the cameras that
+                // listen to the generator of another one, although no image is
+                // missing.
+                missing_response: count(if is_generator { 0 } else { state.starts }),
+            })
+        });
+        counters.unwrap_or_else(CameraCounters::unavailable)
+    }
+
+    fn front_input(&self) -> Result<bool, CameraError> {
+        self.hardware.call(Step::ReadFrontInput, || {
+            let began = self.state().capture_began;
+            let passed = began.map_or(Duration::ZERO, |began| began.elapsed());
+            if let Some(flutter) = self.hardware.script.front_input_flutter {
+                let changes = passed.as_nanos() / flutter.as_nanos().max(1);
+                return Ok(!changes.is_multiple_of(2));
+            }
+            let levels = self.hardware.script.front_input.iter();
+            let current = levels.take_while(|(from, _)| *from <= passed).last();
+            Ok(current.is_some_and(|&(_, high)| high))
+        })
+    }
+
+    fn set_acknowledgement(&self, high: bool) -> Result<(), CameraError> {
+        let (step, line) = if high {
+            (Step::RaiseAcknowledgement, ACKNOWLEDGEMENT_HIGH)
+        } else {
+            (Step::LowerAcknowledgement, ACKNOWLEDGEMENT_LOW)
+        };
+        self.hardware.call(step, || {
+            self.hardware.board.note(line);
+            Ok(())
+        })
+    }
+
+    fn close(self) -> Result<(), CameraError> {
+        self.hardware.call(Step::Close, || {
+            self.hardware.board.note(CLOSED);
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct SimulatedImage<'a> {
+    cameras: &'a SimulatedCameras,
+    camera: CameraName,
+    pulse: u64,
+    facts: ImageFacts,
+    pixels: Vec<u8>,
+}
+
+impl CapturedImage for SimulatedImage<'_> {
+    fn facts(&self) -> ImageFacts {
+        self.facts
+    }
+
+    fn pixels(&self) -> &[u8] {
+        let (camera, pulse) = (self.camera, self.pulse);
+        let missing = self.cameras.has(&Incident::ShortImage { camera, pulse });
+        &self.pixels[usize::from(missing)..]
+    }
+
+    fn release(self) -> Result<(), CameraError> {
+        let (camera, pulse) = (self.camera, self.pulse);
+        let step = Step::ReleaseImage { camera, pulse };
+        self.cameras.hardware.call(step, || Ok(()))
+    }
+}
+
+impl Drop for SimulatedImage<'_> {
+    fn drop(&mut self) {
+        if let Some(stream) = self.cameras.state().streams.get_mut(&self.camera) {
+            stream.held -= 1;
+            stream.free_buffers.push(std::mem::take(&mut self.pixels));
+        }
+    }
+}
