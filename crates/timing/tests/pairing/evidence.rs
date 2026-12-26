@@ -1,0 +1,309 @@
+//! Several things fail at once: cameras skip pulses, the driver loses frames, clocks
+//! fail, cameras fall silent, and readings are missing or belong to another capture.
+//! Whatever a fault says about missing frames must be what really happened, and only
+//! evidence that cannot be true may contradict it.
+
+use std::collections::BTreeSet;
+
+use cam_recorder_timing::{Delivery, MissingFrames, PairingFault, SegmentProof};
+use proptest::{prelude::*, sample::Index};
+
+use crate::{
+    properties::{limits, rig},
+    simulator::{Rig, Run},
+};
+
+/// What is wrong with the timestamp of a frame.
+#[derive(Clone, Copy, Debug)]
+enum Clock {
+    Missing,
+    Zero,
+    /// The same as in the frame before.
+    Frozen,
+    Backward,
+}
+
+#[derive(Clone, Debug)]
+struct Trouble {
+    /// Camera 0 answers every pulse, because skips of all cameras while settling cannot
+    /// be told from the start of the pulses.
+    rig: Rig,
+    /// Pulses whose frame the driver loses, for each camera.
+    lost: Vec<BTreeSet<usize>>,
+    /// Camera and group.
+    clocks: Vec<(usize, usize, Clock)>,
+    /// A camera that delivers nothing from this group on.
+    silent: Option<(usize, usize)>,
+    /// The program stops after this many groups.
+    groups: usize,
+}
+
+/// Up to the last group that was observed.
+struct Truth {
+    pulses: usize,
+    /// Per camera, up to the pulse of its last frame.
+    delivered: Vec<usize>,
+    missing: Vec<usize>,
+    /// Deliveries that the last frame shows to be lost.
+    lost: Vec<usize>,
+}
+
+impl Trouble {
+    /// Pulse and delivery number of each frame that reaches the program.
+    fn frames(&self, camera: usize) -> Vec<(usize, u64)> {
+        let answered = self.rig.cameras[camera].answered().into_iter();
+        let numbered = answered.zip(1..);
+        numbered
+            .filter(|(pulse, _)| !self.lost[camera].contains(pulse))
+            .collect()
+    }
+
+    fn deliveries(&self) -> Vec<Vec<Option<Delivery>>> {
+        let frames: Vec<_> = (0..self.lost.len())
+            .map(|camera| self.frames(camera))
+            .collect();
+        let count = frames.iter().map(Vec::len).min().unwrap_or(0);
+        let mut groups: Vec<Vec<Option<Delivery>>> = (0..count.min(self.groups))
+            .map(|group| {
+                let frames = frames.iter().enumerate();
+                let frames = frames.map(|(camera, frames)| {
+                    let (pulse, number) = frames[group];
+                    let timestamp_ns = Some(self.rig.transfer_ns(&self.rig.cameras[camera], pulse));
+                    Some(Delivery {
+                        number,
+                        timestamp_ns,
+                    })
+                });
+                frames.collect()
+            })
+            .collect();
+        for &(camera, group, clock) in &self.clocks {
+            if group == 0 || group >= groups.len() {
+                continue;
+            }
+            let before = groups[group - 1][camera].and_then(|frame| frame.timestamp_ns);
+            let frame = groups[group][camera].as_mut().unwrap();
+            frame.timestamp_ns = match clock {
+                Clock::Missing => None,
+                Clock::Zero => Some(0),
+                Clock::Frozen => before,
+                Clock::Backward => before.map(|ns| ns.saturating_sub(12_345)),
+            };
+        }
+        if let Some((camera, from)) = self.silent {
+            for group in groups.iter_mut().skip(from) {
+                group[camera] = None;
+            }
+        }
+        groups
+    }
+
+    fn play(&self) -> (Run, Option<PairingFault>) {
+        let mut run = self.rig.begin();
+        for group in self.deliveries() {
+            if let Err(fault) = run.observe(&group) {
+                return (run, Some(fault));
+            }
+        }
+        (run, None)
+    }
+
+    fn truth(&self, observed: usize) -> Truth {
+        let mut truth = Truth {
+            pulses: 0,
+            delivered: vec![],
+            missing: vec![],
+            lost: vec![],
+        };
+        for camera in 0..self.lost.len() {
+            let silent = self.silent.filter(|&(silent, _)| silent == camera);
+            let delivered = silent.map_or(observed, |(_, from)| from.min(observed));
+            let frames = &self.frames(camera)[..delivered];
+            let shown = frames.last().map_or(0, |&(pulse, _)| pulse + 1);
+            // Only a frame of the last group can show a loss, because it ends the run.
+            let lost = match frames {
+                [.., (_, before), (_, last)] if delivered == observed => last - before - 1,
+                _ => 0,
+            };
+            truth.pulses = truth.pulses.max(shown);
+            truth.delivered.push(delivered);
+            truth.missing.push(shown - delivered);
+            truth.lost.push(lost as usize);
+        }
+        truth
+    }
+
+    fn is_torn(&self, group: usize) -> bool {
+        let shown: BTreeSet<_> = (0..self.lost.len())
+            .map(|camera| self.frames(camera)[group].0)
+            .collect();
+        shown.len() > 1
+    }
+}
+
+/// Failures come at most a few groups apart, so that several often meet in one group.
+fn trouble() -> impl Strategy<Value = Trouble> {
+    let clock = prop_oneof![
+        Just(Clock::Missing),
+        Just(Clock::Zero),
+        Just(Clock::Frozen),
+        Just(Clock::Backward)
+    ];
+    let near = || prop_oneof![3 => 0..2_usize, 1 => 0..8_usize];
+    (
+        (rig(2..=4, 24, 2), any::<Index>(), any::<bool>()),
+        prop::collection::vec((any::<Index>(), near()), 0..4),
+        prop::collection::vec((any::<Index>(), near()), 0..3),
+        prop::collection::vec((any::<Index>(), near(), clock), 0..3),
+        prop::option::weighted(0.2, (any::<Index>(), near())),
+        prop_oneof![1 => 0..4_usize, 2 => Just(usize::MAX)],
+    )
+        .prop_map(
+            |((mut rig, place, settling), skips, losses, clocks, silent, end)| {
+                let cameras = rig.cameras.len();
+                let start = limits(rig.rate_hz).start;
+                let pulses = rig.cameras[0].deviations.len();
+                let place = if settling {
+                    place.index(start)
+                } else {
+                    place.index(pulses)
+                };
+                for (camera, after) in skips {
+                    let camera = &mut rig.cameras[1 + camera.index(cameras - 1)];
+                    camera.skipped.insert(place + after);
+                }
+                let mut lost = vec![BTreeSet::new(); cameras];
+                for (camera, after) in losses {
+                    // The first frame of a camera has nothing before it that shows a loss.
+                    lost[camera.index(cameras)].insert(place + after + pulses / 8 + 1);
+                }
+                let after = |after: usize| place + after + 1;
+                let clocks = clocks.into_iter();
+                Trouble {
+                    clocks: clocks
+                        .map(|(camera, group, clock)| (camera.index(cameras), after(group), clock))
+                        .collect(),
+                    silent: silent.map(|(camera, group)| (camera.index(cameras), after(group))),
+                    groups: end.saturating_add(after(0)),
+                    rig,
+                    lost,
+                }
+            },
+        )
+}
+
+fn range(fault: &PairingFault, camera: usize) -> MissingFrames {
+    let none = MissingFrames {
+        camera,
+        at_least: 0,
+        at_most: Some(0),
+    };
+    let mut stated = fault
+        .missing
+        .iter()
+        .filter(|missing| missing.camera == camera);
+    stated.next().copied().unwrap_or(none)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4000))]
+
+    #[test]
+    fn a_fault_states_what_really_is_missing(trouble in trouble()) {
+        let (run, Some(fault)) = trouble.play() else { return Ok(()) };
+        let truth = trouble.truth(run.pairing().received_groups() as usize);
+        for (camera, &missing) in truth.missing.iter().enumerate() {
+            let range = range(&fault, camera);
+            prop_assert!(range.at_least >= truth.lost[camera] as u64, "{range:?}, {fault:?}");
+            prop_assert!(range.at_least <= missing as u64, "{range:?}, not {missing}, {fault:?}");
+            let most = range.at_most.is_none_or(|most| most >= missing as u64);
+            prop_assert!(most, "{range:?}, not {missing}, {fault:?}");
+        }
+    }
+
+    #[test]
+    fn only_counts_that_cannot_be_true_contradict(
+        trouble in trouble(),
+        // Nobody followed the counter, so it may have wrapped.
+        unwatched in any::<bool>(),
+        wrong in any::<Index>(),
+    ) {
+        let (mut run, fault) = trouble.play();
+        let truth = trouble.truth(run.pairing().received_groups() as usize);
+        let confirmed = run.pairing().confirmed();
+        let lost_proof = fault.as_ref().is_some_and(|fault| !fault.keeps_confirmed);
+        let any_missing = truth.missing.iter().any(|&missing| missing > 0);
+        let received = |missing: &[usize]| -> Vec<usize> {
+            missing.iter().map(|missing| truth.pulses - missing).collect()
+        };
+        // Nothing explains a missing frame without a fault.
+        let unexplained = any_missing
+            && (fault.is_none() || lost_proof && !confirmed.is_empty());
+        run.stop_counted(truth.pulses, &received(&truth.missing), unwatched);
+        prop_assert_eq!(run.has_contradiction(), unexplained, "{:?}", fault);
+        if !unexplained && !lost_proof {
+            for group in confirmed {
+                prop_assert_eq!(run.judge(group..group + 1), Ok(SegmentProof::Proven));
+            }
+        }
+
+        // One camera claims to have delivered a frame that the driver has lost. If no
+        // camera sets a limit, a wrap that nobody saw would explain that too.
+        let cameras = truth.missing.len();
+        let camera = wrong.index(cameras);
+        let limited = fault.as_ref().is_some_and(|fault| {
+            (0..cameras).any(|camera| range(fault, camera).at_most.is_some())
+        });
+        if truth.lost[camera] > 0 && (limited || !unwatched) {
+            let mut claimed = truth.missing.clone();
+            claimed[camera] = truth.lost[camera] - 1;
+            let (mut run, _) = trouble.play();
+            run.stop_counted(truth.pulses, &received(&claimed), unwatched);
+            prop_assert!(run.has_contradiction(), "{:?}", fault);
+        }
+        // Every camera misses a frame that no fault explains.
+        if fault.is_none() {
+            let (mut run, _) = trouble.play();
+            run.stop_counted(truth.pulses + 1, &received(&truth.missing), unwatched);
+            prop_assert!(run.has_contradiction());
+        }
+    }
+
+    #[test]
+    fn readings_of_another_capture_prove_and_refute_nothing(
+        trouble in trouble(),
+        more in 0..3_usize,
+        unwatched in any::<bool>(),
+    ) {
+        let (mut run, fault) = trouble.play();
+        let observed = run.pairing().received_groups() as usize;
+        let judged = |run: &Run| -> Vec<_> {
+            (0..observed as u64).map(|group| run.judge(group..group + 1)).collect()
+        };
+        let before = judged(&run);
+        // They agree with each other, and often with what this run has observed.
+        let counts = vec![observed + more; trouble.lost.len()];
+        run.stop_of_another_capture(observed + more, &counts, unwatched);
+        prop_assert_eq!(&judged(&run), &before);
+        for (group, proof) in before.iter().enumerate() {
+            prop_assert!(*proof != Ok(SegmentProof::Proven) || !trouble.is_torn(group));
+        }
+        // The right ones still count afterwards.
+        let truth = trouble.truth(observed);
+        if fault.is_none() && truth.missing.iter().any(|&missing| missing > 0) {
+            trouble.stop_truthfully(&mut run, &truth);
+            prop_assert!(run.has_contradiction());
+        }
+    }
+}
+
+impl Trouble {
+    fn stop_truthfully(&self, run: &mut Run, truth: &Truth) {
+        let received: Vec<_> = truth
+            .missing
+            .iter()
+            .map(|missing| truth.pulses - missing)
+            .collect();
+        run.stop_counted(truth.pulses, &received, false);
+    }
+}
