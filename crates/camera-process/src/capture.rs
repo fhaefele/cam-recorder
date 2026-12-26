@@ -12,12 +12,18 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     BoundaryReading, CameraError, CaptureFault, CompletedGroup, CounterReport, Deliveries,
-    FailedImage, Frame, FromCameras, ImageStatus, MonotonicNanos, QuietBoundaries, StartCapture,
+    FailedImage, Frame, FromCameras, MonotonicNanos, QuietBoundaries, StartCapture,
 };
-use cam_recorder_images::{CameraPool, SlotWriter};
+use cam_recorder_images::CameraPool;
 use cam_recorder_model::CameraName;
 
-use crate::{Cameras, CapturedImage, front_input, session::Shared, spawn};
+use crate::{
+    Cameras, CapturedImage,
+    copying::{Copied, Copying},
+    front_input,
+    session::Shared,
+    spawn,
+};
 
 /// How often a thread that waits for the next group looks whether it should stop.
 const CHECK_INTERVAL: Duration = Duration::from_millis(5);
@@ -249,10 +255,14 @@ impl<C: Cameras> Context<C> {
     }
 
     fn deliver_groups(&self, group_limit: Duration) {
-        let mut result = Ok(true);
-        while let Ok(true) = result {
-            result = self.deliver_group(group_limit);
-        }
+        let copying = Copying::new(self.pool.layout());
+        let result = thread::scope(|scope| {
+            copying.with_helpers(scope, || {
+                while self.deliver_group(group_limit, &copying)? {}
+                Ok(())
+            })
+        });
+        let result = result.unwrap_or_else(|error| Err(CameraError::failed(error).into()));
         if let Err(error) = result {
             let mut phase = self.phase();
             match *phase {
@@ -266,7 +276,11 @@ impl<C: Cameras> Context<C> {
 
     /// Sends the next group. Returns false if the capture ended before that. After
     /// an error nothing says any more which images belong together.
-    fn deliver_group(&self, limit: Duration) -> Result<bool, CaptureFault> {
+    fn deliver_group<'a>(
+        &'a self,
+        limit: Duration,
+        copying: &Copying<'a, C::Image<'a>>,
+    ) -> Result<bool, CaptureFault> {
         // All cameras come before the first copy. A copy in between would delay
         // the later cameras and make their driver buffers run out.
         let Some(Received {
@@ -285,19 +299,21 @@ impl<C: Cameras> Context<C> {
         // Until a slot is free the images stay in the buffers of the driver, so a
         // short delay of the recorder loses nothing.
         let slot = self.shared.slots.begin(&self.pool, || self.ending());
-        let Some(mut slot) = slot.map_err(CameraError::failed)? else {
+        let Some(slot) = slot.map_err(CameraError::failed)? else {
             return Ok(false);
         };
-        for (camera, error) in copy(&mut slot, &images) {
-            let failed = FailedImage {
-                number: images.get(&camera).map(|image| image.facts().number),
-                status: ImageStatus::Incomplete,
-                error_code: None,
-                error,
-            };
-            let image = failed.clone();
-            result = result.and(Err(CaptureFault::Image { camera, image }));
-            frames.insert(camera, Frame::Failed(failed));
+        let Copied {
+            slot,
+            images,
+            failed,
+        } = copying.copy(slot, images);
+        for (camera, image) in failed {
+            let fault = image.clone();
+            result = result.and(Err(CaptureFault::Image {
+                camera,
+                image: fault,
+            }));
+            frames.insert(camera, Frame::Failed(image));
         }
         let slot = slot.finish();
         for (_, image) in images {
@@ -430,39 +446,4 @@ impl<I> Received<I> {
             self.result = Err(error);
         }
     }
-}
-
-/// Copies all images at once, each on its own thread, and returns those that did
-/// not fit.
-fn copy(
-    slot: &mut SlotWriter<'_>,
-    images: &BTreeMap<CameraName, impl CapturedImage>,
-) -> Vec<(CameraName, CameraError)> {
-    thread::scope(|scope| {
-        let mut copies = Vec::new();
-        let mut last = None;
-        for target in slot.images() {
-            let camera = target.camera();
-            let Some(image) = images.get(&camera) else {
-                continue;
-            };
-            let copy = move || target.fill(image.pixels());
-            if let Some((camera, copy)) = last.replace((camera, copy)) {
-                copies.push((camera, scope.spawn(copy)));
-            }
-        }
-        // This thread copies one image itself.
-        let own = last.map(|(camera, copy)| (camera, copy()));
-        let others = copies.into_iter().map(|(camera, copy)| {
-            let result = copy.join();
-            (
-                camera,
-                result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            )
-        });
-        own.into_iter()
-            .chain(others)
-            .filter_map(|(camera, result)| Some((camera, CameraError::failed(result.err()?))))
-            .collect()
-    })
 }

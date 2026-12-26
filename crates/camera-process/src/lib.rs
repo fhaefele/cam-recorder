@@ -34,6 +34,7 @@ mod acknowledgement;
 mod alarm;
 mod cameras;
 mod capture;
+mod copying;
 mod front_input;
 mod outbox;
 mod outputs;
