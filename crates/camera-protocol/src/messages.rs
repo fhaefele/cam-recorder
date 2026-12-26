@@ -469,7 +469,9 @@ fn one_line(text: impl fmt::Display, longest: usize) -> String {
 /// most about one message per millisecond, however often the level changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputSample {
-    /// When the level was read.
+    /// When the reading of a new level had ended, and when a later one of the same
+    /// level began. So no level looks longer than it was seen, however slow the
+    /// readings are.
     pub at: MonotonicNanos,
     pub high: bool,
 }
