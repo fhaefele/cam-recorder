@@ -16,10 +16,10 @@ use crate::{CameraTiming, FrameRate};
 /// 0.1 ms sooner than exposure and readout after its pulse.
 const EARLIEST_END_NS: i128 = 200_000;
 
-/// The clock of the host may be off by one part in this many while it measures the
-/// time from a frame to a reading. The kernel lets a program that sets the clock change
-/// its rate by up to 10.05 %. So much tolerance costs little, because this time is short
-/// whenever the comparison is tight.
+/// This part of a time that the host measured from a frame to a reading is given up. It
+/// covers a clock that is up to a seventh too fast or a ninth too slow. The kernel lets a
+/// program that sets the clock change its rate by up to 10.05 %. So much tolerance costs
+/// little, because this time is short whenever the comparison is tight.
 const HOST_CLOCK_TOLERANCE: i128 = 8;
 
 /// Part of a period by which readings move from pulse to pulse. The golden ratio
