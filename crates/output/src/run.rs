@@ -224,13 +224,13 @@ impl RunDirectory {
         }
         match staged.publish() {
             Ok(path) => Ok((path, staged)),
-            // They are stored under the right name. Only the system does not
-            // say where the directory is, which is no reason to remove them.
+            // They are stored, and nothing says that another file has their name. That
+            // the system does not tell more is no reason to remove them.
             Err(NotStored {
                 step: PublishStep::Confirm,
                 state:
                     FileState {
-                        final_name: NameState::ThisFile,
+                        final_name: NameState::ThisFile | NameState::Unknown,
                         ..
                     },
                 source,

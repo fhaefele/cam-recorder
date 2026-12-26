@@ -320,14 +320,17 @@ impl Staged {
         let named = own
             .first()
             .and_then(|name| Some(directory.as_ref()?.join(&name.text)));
-        let leads_here = |path: &PathBuf| match directory::leads_to(path, &self.file) {
-            Ok(leads_here) => leads_here,
-            // This process may not follow the path, but it can still be right.
-            Err(_) => own
-                .first()
-                .is_some_and(|name| self.name_state(name) == NameState::ThisFile),
-        };
-        let is_moving = named.as_ref().is_some_and(|path| !leads_here(path));
+        let is_moving = own.first().is_some_and(|name| {
+            let followed = named
+                .as_ref()
+                .map(|path| directory::leads_to(path, &self.file));
+            match followed {
+                Some(Ok(leads_here)) => !leads_here,
+                // This process cannot follow the path or does not know it, but the
+                // directory is open.
+                Some(Err(_)) | None => self.name_state(name) != NameState::ThisFile,
+            }
+        });
         let path = named
             .filter(|_| !is_moving)
             .or_else(|| self.handles().find_map(directory::location));

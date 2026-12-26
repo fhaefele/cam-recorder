@@ -390,6 +390,63 @@ fn a_recording_that_never_stands_still_is_not_called_published() {
     }
 }
 
+/// Another program gives the settings the name that is looked at next.
+#[test]
+fn settings_that_never_stand_still_are_not_removed() {
+    let scene = Scene::new();
+    let run = scene.run();
+    let removed = AtomicBool::new(false);
+    let gate: Gate = Arc::new(move |step, name| {
+        if step == Step::RemoveFile && name == "effective-session.toml.incomplete" {
+            removed.store(true, Ordering::Relaxed);
+        }
+        if step == Step::Examine && removed.load(Ordering::Relaxed) {
+            let names = [
+                "effective-session.toml",
+                "effective-session.toml.incomplete",
+            ];
+            let other = names.iter().find(|other| **other != name).unwrap();
+            if run.join(other).exists() {
+                fs::rename(run.join(other), run.join(name))?;
+            }
+        }
+        Ok(())
+    });
+    let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
+    let error = run.save_settings(0, SETTINGS[0]).unwrap_err();
+    assert_eq!(error.retained, [Retained::Unknown]);
+    let kept = names(&scene.run())
+        .into_iter()
+        .find(|name| name.starts_with("effective-session.toml"));
+    let kept = scene.run().join(kept.unwrap());
+    assert_eq!(fs::read_to_string(kept).unwrap(), SETTINGS[0]);
+}
+
+/// The final name leaves the run directory, which is then removed.
+#[test]
+fn a_recording_without_its_run_directory_is_not_called_published() {
+    let scene = Scene::new();
+    let (run, moved) = (scene.run(), scene.elsewhere().join("s.h5"));
+    let to = moved.clone();
+    let removed = AtomicBool::new(false);
+    let gate: Gate = Arc::new(move |step, name| {
+        if name == "s.incomplete.h5" {
+            match step {
+                Step::RemoveFile => removed.store(true, Ordering::Relaxed),
+                Step::Examine if removed.swap(false, Ordering::Relaxed) => {
+                    fs::rename(run.join("s.h5"), &to)?;
+                    fs::remove_dir(&run)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    let error = segment(&scene, &gate).publish().unwrap_err();
+    assert_eq!(error.step, PublishStep::Confirm);
+    assert_names_data(&error, &moved);
+}
+
 /// The run directory moves and a file takes its place.
 #[test]
 fn a_path_through_a_file_is_not_returned() {
@@ -1285,7 +1342,7 @@ fn directories_below_another_disk_are_synced() {
         for is_known in [true, false] {
             if !is_known {
                 if nearest.above[1].device == nearest.above[2].device {
-                    return;
+                    continue;
                 }
                 nearest.above[1].device = None;
             }
