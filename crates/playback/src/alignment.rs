@@ -46,13 +46,13 @@
 //!   period with every frame until the delay is over, or by a twentieth in a
 //!   recording of fewer than 12 frames,
 //! - it skips no pulse between the start of a delay of half a period or more and
-//!   the first frame that is on time again, and
+//!   the first frame with a time that is on time again, and
 //! - the pulse rate is within 200 ppm of the configured one.
 //!
 //! The second and the third limit are ones of principle. A camera that stays late
 //! by exactly one period, or that is late by one period and then skips a pulse,
 //! has the times of a camera that skipped a pulse earlier. For the same reason,
-//! two cameras that are always apart by almost one period, because their exposure
+//! two cameras that are always apart by about one period, because their exposure
 //! or readout time is wrong, look as if one of them had started a pulse later.
 
 mod camera;
