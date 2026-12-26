@@ -206,8 +206,9 @@ fn from_cameras() -> Vec<FromCameras> {
         },
         FromCameras::InputFailed(error()),
         FromCameras::Fault(CaptureFault::Image {
-            camera: CameraName::Camera4,
+            camera: CameraName::Camera3,
             image: failed(),
+            others: BTreeMap::from([(CameraName::Camera4, failed())]),
         }),
         FromCameras::Fault(CaptureFault::Other(error())),
         FromCameras::CleanedUp(report()),
@@ -291,7 +292,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (5, 12_150_687_340_108_040_112, 800_050_575_050_907_961),
+        (5, 4_755_000_266_327_951_437, 17_094_490_474_899_540_969),
         "{structure}"
     );
 }

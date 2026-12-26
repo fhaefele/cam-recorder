@@ -71,8 +71,9 @@ pub enum FromCameras {
     },
     /// The front input is not read any more.
     InputFailed(CameraError),
-    /// No further group arrives until the next start. The pulses still run. A
-    /// capture that fails before they do is an error of the start instead.
+    /// No further group arrives until the next start. The process stops the pulses
+    /// right after this message, and the end of the capture still has all counts. A
+    /// capture that fails before the pulses run is an error of the start instead.
     Fault(CaptureFault),
 
     /// The only message of a cleanup process.
@@ -332,6 +333,8 @@ pub enum CaptureFault {
     Image {
         camera: CameraName,
         image: FailedImage,
+        /// More images for the same group that cannot be used, of other cameras.
+        others: BTreeMap<CameraName, FailedImage>,
     },
     Other(CameraError),
 }
@@ -342,6 +345,22 @@ impl CaptureFault {
             Self::Image { image, .. } => &image.error,
             Self::Other(error) => error,
         }
+    }
+
+    /// Every image that cannot be used, once.
+    pub fn images(&self) -> impl Iterator<Item = (CameraName, &FailedImage)> {
+        let (first, others) = match self {
+            Self::Image {
+                camera,
+                image,
+                others,
+            } => (Some((*camera, image)), Some(others)),
+            Self::Other(_) => (None, None),
+        };
+        let others = others.into_iter().flatten();
+        first
+            .into_iter()
+            .chain(others.map(|(&camera, image)| (camera, image)))
     }
 }
 
@@ -635,7 +654,7 @@ wire_enum!(ImageStatus {
     3 => FailedBuffer,
 });
 wire_enum!(CaptureFault {
-    1 => Image { camera, image },
+    1 => Image { camera, image, others },
     2 => Other(error),
 });
 wire_struct!(FrameFacts {

@@ -63,7 +63,7 @@ fn buffer_counts(settings: &Settings, opened: &Opened) -> BTreeMap<String, u64> 
 }
 
 fn observation(settings: &Settings, fault: CaptureFault) -> ObservationFault {
-    let CaptureFault::Image { camera, image } = fault else {
+    let CaptureFault::Image { camera, image, .. } = fault else {
         panic!("not an image: {fault:?}");
     };
     let FailedImage {
