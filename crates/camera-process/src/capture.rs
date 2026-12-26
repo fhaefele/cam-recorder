@@ -52,6 +52,8 @@ struct Context<C: Cameras> {
     deliveries: Mutex<BTreeMap<CameraName, Delivered>>,
     /// Counts how often the capture thread began to wait with nothing in hand.
     waits: AtomicU64,
+    /// Since when images have to come, while pulses do.
+    pulses_since: Mutex<Option<Instant>>,
 }
 
 /// Images of one camera since the start.
@@ -91,6 +93,7 @@ impl<C: Cameras> Capture<C> {
             quiet: request.quiet,
             ending: AtomicBool::new(false),
             waits: AtomicU64::new(0),
+            pulses_since: Mutex::new(None),
         });
         let mut capture = Self {
             context,
@@ -164,6 +167,12 @@ impl<C: Cameras> Capture<C> {
         }
     }
 
+    /// Says whether pulses come now. While they do, silence of all cameras is a fault.
+    /// Call this after they have started and before they stop.
+    pub fn expect_images(&self, expected: bool) {
+        *self.context.pulses_since() = expected.then(Instant::now);
+    }
+
     /// Fails if the capture has failed.
     pub fn check(&self) -> Result<(), CameraError> {
         match &*self.context.phase() {
@@ -225,6 +234,13 @@ impl<C: Cameras> Context<C> {
     fn phase(&self) -> MutexGuard<'_, Phase> {
         // Every change is complete before anything can panic.
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pulses_since(&self) -> MutexGuard<'_, Option<Instant>> {
+        // It only ever changes as a whole.
+        self.pulses_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn deliveries(&self) -> MutexGuard<'_, BTreeMap<CameraName, Delivered>> {
@@ -348,6 +364,7 @@ impl<C: Cameras> Context<C> {
             frames: BTreeMap::new(),
             result: Ok(()),
         };
+        let began = Instant::now();
         let mut deadline = None;
         for (camera, _) in self.pool.layout().shapes() {
             let image = loop {
@@ -365,9 +382,18 @@ impl<C: Cameras> Context<C> {
                 if !matches!(image, Ok(None)) || deadline.is_some_and(|deadline| now >= deadline) {
                     break image;
                 }
+                if deadline.is_some() {
+                    continue;
+                }
                 // Another camera may be the first one of the group.
-                if deadline.is_none() && self.other_image_waits(camera)? {
+                if self.other_image_waits(camera)? {
                     deadline = Some(Instant::now() + limit);
+                } else if let Some(since) = *self.pulses_since()
+                    && now.saturating_duration_since(since.max(began)) >= limit
+                {
+                    let limit = limit.as_secs_f64() * 1e3;
+                    let error = format!("no camera delivered an image within {limit:.0} ms");
+                    return Err(CameraError::failed(error).into());
                 }
             };
             deadline = deadline.or_else(|| Some(Instant::now() + limit));

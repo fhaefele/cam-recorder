@@ -172,7 +172,11 @@ impl Opened {
 /// camera process looks for images itself and stops looking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartCapture {
-    /// How long after the first image of a group the others may arrive.
+    /// How long to wait for the first image of the next group while pulses come, and
+    /// after that for the images of the other cameras. The capture fails then.
+    ///
+    /// The recorder has one rule for this, its capture deadline. Less than
+    /// [`Opened::shortest_quiet`] is refused.
     pub group_limit: Duration,
     /// Time between the two readings of [`QuietBoundaries`], here and at the stop.
     /// An image on its way is in no reading, so less than
