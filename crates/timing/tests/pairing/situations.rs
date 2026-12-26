@@ -796,6 +796,43 @@ fn a_rate_whose_period_is_not_a_whole_number_is_followed_at_the_tolerance() {
 }
 
 #[test]
+fn a_skip_of_every_camera_between_two_delays_is_found() {
+    // No camera corrects the expected time for as long as possible: camera 1
+    // skips the pulse between two delays, and camera 0 skips one while camera 1
+    // is late. Later frames are as early as allowed.
+    for hz in [200.0, 150.0, 100.0, 50.0] {
+        let rate = FrameRate::from_hz(hz).unwrap();
+        let delay = PairingMonitor::longest_delay(rate) as usize;
+        let period = rate.period_ns();
+        let early = 4 - PairingMonitor::jitter_bound_ns(rate);
+        let step = period / 20 + 2 * (period / 5000 + 1) + 3;
+        let end = 3 * delay + 10;
+        let shrinking = |last| (0..delay as i64).rev().map(move |n| last + n * step);
+        let mut rig = Rig::at(
+            hz,
+            vec![
+                Camera::steady(end)
+                    .delayed(2, shrinking(period / 2))
+                    .skipping(&[delay + 2])
+                    .delayed(delay + 3, vec![early; end]),
+                Camera::steady(end)
+                    .delayed(0, shrinking(period / 6))
+                    .skipping(&[delay])
+                    .delayed(delay + 1, shrinking(period / 2 - period / 12))
+                    .delayed(2 * delay + 1, vec![early; end]),
+            ],
+        );
+        rig.slow_ppm = -199.0;
+        let (monitor, _, fault) = run(&rig);
+        assert!(fault.is_some(), "{hz} Hz");
+        assert!(
+            !confirmed(&monitor).any(|group| rig.is_torn(group)),
+            "{hz} Hz"
+        );
+    }
+}
+
+#[test]
 fn a_fast_generator_and_a_long_delay_do_not_look_like_a_wrong_time_base() {
     // All cameras use the bound in full. The expected time moves forward during
     // the delay while the pulses come earlier and earlier. The first frame

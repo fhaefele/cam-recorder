@@ -307,6 +307,52 @@ proptest! {
         prop_assert!(stopped.is_some());
     }
 
+    /// Every regular frame is as early or as late as allowed, which moves the
+    /// expected time as far as possible.
+    #[test]
+    fn skips_with_deviations_at_the_ends_of_the_bound_are_never_confirmed(
+        rate_hz in rates(),
+        slow_ppm in prop_oneof![Just(-199.0), Just(199.0)],
+        early in prop_oneof![Just(0.0), Just(0.5), Just(1.0)],
+        cameras in prop::collection::vec(
+            (
+                // Late frames until here, early ones afterwards.
+                any::<prop::sample::Index>(),
+                0_usize..3,
+                0_usize..2,
+                any::<bool>(),
+                prop_oneof![Just(0.0), Just(0.17), Just(0.42), Just(0.501)],
+            ),
+            2..=3),
+    ) {
+        let rate = FrameRate::from_hz(rate_hz).unwrap();
+        let (start, longest_delay) = (settling_groups(rate), longest_delay(rate));
+        let period = rate.period_ns();
+        let spread = PairingMonitor::jitter_bound_ns(rate) - 4;
+        let earliest = -((early * spread as f64) as i64);
+        // The least by which a delay shrinks, also with a generator that is off.
+        let step = period / 20 + 2 * (period / 5000 + 1) + 3;
+        let pulses = 4 * start + 4;
+        let cameras = cameras.into_iter().map(|(switch, on_time, gap, two_delays, last)| {
+            let switch = switch.index(start + 2);
+            let skip = on_time + longest_delay + gap;
+            let last = earliest + (last * period as f64) as i64;
+            let delay = (0..longest_delay as i64).rev().map(|n| last + n * step);
+            let regular = (0..pulses)
+                .map(|pulse| if pulse < switch { earliest + spread } else { earliest });
+            let camera = Camera::steady(pulses)
+                .delayed(0, regular)
+                .delayed(on_time, delay.clone())
+                .skipping(&[skip]);
+            if two_delays { camera.delayed(skip + 1, delay) } else { camera }
+        });
+        let mut rig = Rig::at(rate_hz, cameras.collect());
+        rig.slow_ppm = slow_ppm;
+        let (_, stopped) = check_claims(&rig)?;
+        let torn = (start..rig.groups().len()).any(|group| rig.is_torn(group));
+        prop_assert!(!torn || stopped.is_some());
+    }
+
     #[test]
     fn a_skip_without_delays_is_reported_one_group_later(
         rate_hz in rates(),
@@ -335,9 +381,9 @@ proptest! {
 #[test]
 fn the_bound_leaves_room_for_the_measured_jitter() {
     let bound = |hz| PairingMonitor::jitter_bound_ns(FrameRate::from_hz(hz).unwrap());
-    assert_eq!(bound(200.0), 2_465_932);
-    assert_eq!(bound(50.0), 9_959_980);
-    assert!(bound(700.0) > 700_000);
+    assert_eq!(bound(200.0), 2_432_866);
+    assert_eq!(bound(50.0), 9_923_962);
+    assert_eq!(bound(700.0), 695_056);
 }
 
 #[test]

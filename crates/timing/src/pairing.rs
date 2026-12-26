@@ -214,29 +214,40 @@ impl PairingFault {
 /// # Bound
 ///
 /// Let every frame deviate from its pulse by between `-a` and `+b`, except for
-/// delays as described above that bring it back within `b` after at most
-/// `longest_delay` groups. Let the generator differ from the applied rate by at
-/// most the tolerance `s`. Let `n` be the number of settling groups.
+/// delays as described above that bring it back within `b` after at most `d`
+/// groups, the longest delay. A skipped pulse may separate two delays. Let the
+/// generator differ from the applied rate by at most the tolerance `s`.
 ///
-/// The expected time is never earlier than the true time by more than `a`. After
-/// settling it is never later by more than `b + 2 * n * s`: at most `n` groups
-/// pass since a frame within `b` corrected it, and in each it can gain `s` by
-/// moving forward and `s` by a generator that runs fast. Therefore
+/// The expected time is never earlier than the true time by more than `a`. It is
+/// later by at most `b` when a frame within `b` has corrected it. Until the next
+/// correction it gains `s` per group by moving forward, and `s` per pulse by a
+/// generator that runs fast.
+///
+/// - While a camera has not skipped a pulse, it corrects the time after at most
+///   `d` groups.
+/// - The longest time without a correction follows if every camera skips one
+///   just then. The last of them can be delayed for `d` groups, skip the pulse
+///   that would have ended the delay and be delayed for `d` groups again. Its
+///   next frame comes `2 * d + 1` groups after the last correction and shows a
+///   pulse that is `2 * d + 2` later. If the time were still wrong enough then,
+///   this frame would look on time.
+///
+/// Therefore
 ///
 /// - a frame within the bounds lags by at most `a + b`, and
-/// - a frame after a skipped pulse lags by at least one period minus
-///   `a + b + 2 * n * s`.
+/// - the first frame without delay after a skipped pulse lags by at least one
+///   period minus `a + b + (4 * d + 3) * s`.
 ///
 /// Both fall on the correct side of half a period when `a + b` is below half a
-/// period minus `2 * n * s`, which is
+/// period minus `(4 * d + 3) * s`, which is
 /// [`jitter_bound_ns`](Self::jitter_bound_ns). Up to that spread jitter is never
 /// reported, and a skipped pulse is always reported and its group never
-/// confirmed. At 200 Hz the bound is 2.466 ms. Undisturbed cameras stayed within
+/// confirmed. At 200 Hz the bound is 2.432 ms. Undisturbed cameras stayed within
 /// 0.51 ms. Under load a camera was delayed by 5.97 ms and stayed above 0.5 ms
 /// for nine more groups.
 ///
 /// A frame that is early by half a period, compared with the time of any of the
-/// last `n` groups, shows that this time was wrong. A fast generator moves the
+/// last groups, shows that this time was wrong. A fast generator moves the
 /// pulses by `s` per group, which is allowed for. So this cannot happen within
 /// the bound either.
 ///
@@ -309,7 +320,8 @@ impl PairingMonitor {
     /// Spread of the transfer times, from the earliest to the latest deviation,
     /// below which every skip is found and no jitter is reported.
     pub const fn jitter_bound_ns(rate: FrameRate) -> i64 {
-        let drift = 2 * Self::settling_groups(rate) as i64 * clock_tolerance_ns(rate.period_ns());
+        let steps = 4 * Self::longest_delay(rate) as i64 + 3;
+        let drift = steps * clock_tolerance_ns(rate.period_ns());
         rate.period_ns() / 2 - drift
     }
 
