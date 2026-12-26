@@ -362,7 +362,7 @@ impl<R: BufRead> Iterator for LogReader<R> {
             line: self.lines,
             content,
         };
-        self.session.observe(&entry);
+        self.session.observe_entry(&entry);
         Some(entry)
     }
 }
