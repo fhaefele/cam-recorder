@@ -11,15 +11,20 @@ use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::ser::Formatter;
 use std::io;
 
+pub(super) fn of_file(report: &Report, command: &impl Serialize) -> String {
+    document(&Document::new(report, command))
+}
+
+/// A report as JSON that a person can read too.
+///
 /// Everything beyond printable ASCII is escaped, which JSON allows inside
 /// strings. The report is then readable with every encoding and harmless in a
-/// terminal.
-pub(super) fn document(report: &Report, command: &impl Serialize) -> String {
-    let document = Document::new(report, command);
+/// terminal. All keys must be text.
+pub fn document(report: &impl Serialize) -> String {
     let mut json = Vec::new();
     let mut serializer = serde_json::Serializer::with_formatter(&mut json, Layout::default());
     // Only maps with keys that are no text can fail.
-    document
+    report
         .serialize(&mut serializer)
         .expect("all keys are text");
     json.push(b'\n');

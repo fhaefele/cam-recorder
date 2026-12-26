@@ -3,6 +3,7 @@
 mod json;
 mod text;
 
+pub use json::document;
 pub use text::safe;
 
 use crate::{Counts, Object, OpenError, Recording};
@@ -30,7 +31,7 @@ impl Report {
 
     /// One JSON object. `command` adds the outcome of the command at its end.
     pub fn json(&self, command: &impl serde::Serialize) -> String {
-        json::document(self, command)
+        json::of_file(self, command)
     }
 
     /// Lines to read in a terminal. Control characters are escaped.

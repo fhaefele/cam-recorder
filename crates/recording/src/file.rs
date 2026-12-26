@@ -32,17 +32,8 @@ impl FileState {
 
 impl PinnedFile {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        // The first look keeps devices and pipes from being opened at all.
-        require_regular(&std::fs::metadata(path)?)?;
-        Self::open_checked(path)
-    }
-
-    /// The second look is about the file that was really opened.
-    fn open_checked(path: &Path) -> io::Result<Self> {
-        let file = system::open(path)?;
-        let metadata = file.metadata()?;
-        require_regular(&metadata)?;
-        let state = FileState::of(&metadata);
+        let file = open_regular(path)?;
+        let state = FileState::of(&file.metadata()?);
         Ok(Self { file, state })
     }
 
@@ -71,6 +62,21 @@ impl PinnedFile {
         system::read_exact_at(&self.file, &mut bytes, offset)?;
         Ok(bytes)
     }
+}
+
+/// Opens a regular file for reading and nothing else. A pipe or a device is
+/// refused without waiting for it.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    // The first look keeps devices and pipes from being opened at all.
+    require_regular(&std::fs::metadata(path)?)?;
+    open_checked(path)
+}
+
+/// The second look is about the file that was really opened.
+fn open_checked(path: &Path) -> io::Result<File> {
+    let file = system::open(path)?;
+    require_regular(&file.metadata()?)?;
+    Ok(file)
 }
 
 fn require_regular(metadata: &Metadata) -> io::Result<()> {
@@ -210,7 +216,7 @@ mod tests {
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for path in [&pipe, Path::new("/dev/zero")] {
-                let opened = PinnedFile::open_checked(path);
+                let opened = open_checked(path);
                 send.send(opened.err().map(|error| error.kind())).unwrap();
             }
         });
