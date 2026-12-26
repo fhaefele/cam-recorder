@@ -2,6 +2,7 @@
 
 mod limits;
 mod recorder;
+mod rule_breaker;
 mod session;
 #[path = "../support/mod.rs"]
 mod support;
@@ -817,6 +818,41 @@ fn no_process_starts_beside_a_cleanup_that_survived_its_kill() {
         }
         None
     });
+}
+
+#[test]
+fn the_next_process_starts_after_the_cleanup() {
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(500));
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, slow)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    drop(process);
+    assert!(bench.board().pulses_running);
+    let process = supervisor.start().unwrap();
+    assert!(bench.board().is_safe());
+    drop(process);
+}
+
+#[test]
+fn the_device_file_stays_open_while_the_board_may_still_write() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, Fault::Crash)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    let killed = Instant::now();
+    drop(process);
+    drop(supervisor);
+    assert!(killed.elapsed() >= Duration::from_secs(1));
 }
 
 #[test]
