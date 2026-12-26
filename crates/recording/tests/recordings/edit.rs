@@ -2,7 +2,7 @@
 
 use cam_recorder_recording::Recording;
 use rust_hdf5::{
-    BitPad, ByteOrder, DatatypeMessage, Filter, FilterPipeline, H5Dataset, H5File, H5Group,
+    BitPad, ByteOrder, DatatypeMessage, Filter, FilterPipeline, H5Dataset, H5File, H5Group, H5Type,
     format::messages::filter::{FILTER_FLETCHER32, FILTER_SHUFFLE},
     types::HBool,
 };
@@ -76,6 +76,10 @@ pub trait Edit {
     fn text(&self, name: &str, value: &str);
     fn number(&self, name: &str, value: i64);
     fn boolean(&self, name: &str, value: bool);
+    /// Writes a column in the place of another one.
+    fn column<T: H5Type>(&self, name: &str, values: &[T]);
+    fn texts(&self, name: &str, values: &[&str]);
+    fn dictionary(&self, name: &str, codes: &[u32], entries: &[&str]);
     fn images(&self, layout: &Images) -> H5Dataset;
 }
 
@@ -129,6 +133,40 @@ impl Edit for H5Group {
 
     fn boolean(&self, name: &str, value: bool) {
         self.set_attr_numeric(name, &HBool::from(value)).unwrap();
+    }
+
+    fn column<T: H5Type>(&self, name: &str, values: &[T]) {
+        let _ = self.delete_link(name);
+        let column = self.new_dataset::<T>().shape([values.len() as u64]);
+        column.create(name).unwrap().write_raw(values).unwrap();
+    }
+
+    fn texts(&self, name: &str, values: &[&str]) {
+        let _ = self.delete_link(name);
+        let size = values.iter().map(|value| value.len()).max().unwrap().max(1);
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend(value.as_bytes());
+            bytes.resize(bytes.len().next_multiple_of(size), 0);
+        }
+        let datatype = DatatypeMessage::FixedString {
+            size: size as u32,
+            padding: 1,
+            charset: 1,
+        };
+        let column = self.new_dataset::<u8>().datatype(datatype);
+        let column = column.shape([values.len() as u64]).create(name).unwrap();
+        column.write_raw_bytes(&bytes).unwrap();
+    }
+
+    fn dictionary(&self, name: &str, codes: &[u32], entries: &[&str]) {
+        let mut packed = Vec::new();
+        for entry in entries {
+            packed.extend((entry.len() as u32).to_le_bytes());
+            packed.extend(entry.as_bytes());
+        }
+        self.column(name, codes);
+        self.column(&format!("{name}_dictionary"), &packed);
     }
 
     fn images(&self, layout: &Images) -> H5Dataset {

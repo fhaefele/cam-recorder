@@ -122,7 +122,7 @@ fn describe(contents: &Contents, file_bytes: u64, lines: &mut Vec<String>) {
     let kinds = evidence.map(|entries| super::count_values(entries, "kind"));
     line(format!(
         "Integrity evidence: {} entries; kinds {}",
-        optional(evidence.map(<[_]>::len)),
+        optional(contents.evidence_count()),
         counted(kinds.as_ref())
     ));
     for camera in &contents.cameras {

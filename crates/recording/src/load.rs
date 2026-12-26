@@ -12,6 +12,7 @@ use crate::{
     images::{self, Images, MAX_FRAME_BYTES},
     json,
     loader::{Column, DictionaryColumn, Loader, MAX_ROWS},
+    timeline,
     value::{Attributes, Value},
 };
 use cam_recorder_model::Orientation;
@@ -115,7 +116,7 @@ impl Loader<'_> {
             contents.recording = self.attributes(&recording, &RECORDING);
             contents.configuration = self.configuration(&recording);
             contents.losses = self.required_texts(&recording, "losses");
-            contents.evidence = self.evidence(&recording);
+            (contents.evidence, contents.unreadable_evidence) = self.evidence(&recording);
             contents.rejections = self.rejections(&recording);
             contents.trigger = self
                 .group(&recording, "recording_trigger", None)
@@ -131,6 +132,7 @@ impl Loader<'_> {
         }
         self.cameras(&mut contents);
         self.check_boundaries(&contents);
+        self.check_order(&contents);
         contents
     }
 
@@ -256,14 +258,18 @@ impl Loader<'_> {
         }
     }
 
-    fn evidence(&mut self, recording: &str) -> Option<Vec<json::Object>> {
-        let texts = self.required_texts(recording, "evidence")?;
+    /// The readable entries and the number of the others.
+    fn evidence(&mut self, recording: &str) -> (Option<Vec<json::Object>>, u64) {
+        let Some(texts) = self.required_texts(recording, "evidence") else {
+            return (None, 0);
+        };
         let mut entries = Vec::new();
         for (index, text) in texts.iter().enumerate() {
             let entry = json::object(text, &mut self.used);
             entries.extend(self.note(Impact::Images, &format!("evidence[{index}]"), entry));
         }
-        Some(entries)
+        let unreadable = (texts.len() - entries.len()) as u64;
+        (Some(entries), unreadable)
     }
 
     fn rejections(&mut self, recording: &str) -> Rejections {
@@ -407,6 +413,7 @@ impl Loader<'_> {
         self.rows(Impact::Images, &group, &columns, ("image row count", count));
         let column = ("frame_id", Column::U64);
         let frame_ids = self.values(Impact::Images, &group, column, Self::unsigned);
+        self.check_times(&group);
         let mut frame_id_source = None;
         let path = format!("{group}/frame_id");
         if self.container.dataset(&path).is_some() {
@@ -537,6 +544,7 @@ impl Loader<'_> {
         let clocks = texts("clock_source");
         let device_clocks = texts("device_clock_source");
 
+        self.check_times(&group);
         let column = ("frame_id", Column::U64);
         let frame_ids = self.values(Impact::Images, &group, column, Self::unsigned);
         let mut flags = |name| {
@@ -568,6 +576,18 @@ impl Loader<'_> {
             device_clock_sources: count_texts(device_clocks),
             with_device_timestamp,
             with_raw_ticks,
+        }
+    }
+
+    /// Every recorder refuses a frame that is not later than the one before.
+    fn check_times(&mut self, group: &str) {
+        let column = ("timestamp_ns", Column::I64);
+        let times = self.values(Impact::Evidence, group, column, Self::signed);
+        let is_later = |pair: &[i64]| pair[0] < pair[1];
+        if times.is_some_and(|times| !times.windows(2).all(is_later)) {
+            let place = format!("{group}/timestamp_ns");
+            let problem = "the times of the frames do not increase";
+            self.findings.add(Impact::Evidence, &place, problem);
         }
     }
 
@@ -621,6 +641,17 @@ impl Loader<'_> {
         }
         for problem in problems {
             self.findings.add(Impact::Images, &camera.group, problem);
+        }
+    }
+
+    /// A lost frame makes a recording invalid.
+    fn check_order(&mut self, contents: &Contents) {
+        if contents.valid() != Some(true) {
+            return;
+        }
+        for camera in &contents.cameras {
+            let result = timeline::check_order(camera).map_err(Unreadable);
+            self.note(Impact::Evidence, &camera.group, result);
         }
     }
 

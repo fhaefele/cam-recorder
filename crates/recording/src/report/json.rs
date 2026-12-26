@@ -105,7 +105,7 @@ impl<'a, C> Document<'a, C> {
             }),
             rejected_triggers: Rejected::new(&contents.rejections),
             losses: contents.losses.as_deref(),
-            evidence: Evidence::new(contents.evidence.as_deref()),
+            evidence: Evidence::new(contents),
             errors: report.errors(),
             warnings: report.warnings(),
             metadata_only: true,
@@ -181,9 +181,10 @@ struct Evidence<'a> {
 }
 
 impl<'a> Evidence<'a> {
-    fn new(entries: Option<&'a [Object]>) -> Self {
+    fn new(contents: &'a Contents) -> Self {
+        let entries = contents.evidence.as_deref();
         Self {
-            count: entries.map(|entries| entries.len() as u64),
+            count: contents.evidence_count(),
             by_kind: entries.map(|entries| super::count_values(entries, "kind")),
             by_camera: entries.map(|entries| super::count_values(entries, "camera_id")),
             entries,

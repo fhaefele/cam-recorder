@@ -51,7 +51,8 @@ pub(crate) fn recording(contents: &Contents) -> Vec<String> {
         );
     }
     let has_losses = contents.losses.as_ref().is_some_and(|l| !l.is_empty())
-        || contents.evidence.as_ref().is_some_and(|e| !e.is_empty());
+        || contents.evidence.as_ref().is_some_and(|e| !e.is_empty())
+        || contents.unreadable_evidence > 0;
     require(
         !(valid && has_losses),
         "valid cannot be true with stored losses or failure evidence",

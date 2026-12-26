@@ -94,9 +94,6 @@ impl Timeline {
                 Some("unknown") => Counter::endless(0),
                 _ => Counter::new(source, 0).ok_or("unsupported identifier provenance")?,
             };
-            if !ids.iter().all(|&id| counter.has(id)) {
-                return Err("CXP source tag outside 16-bit range".into());
-            }
             let boundary = camera.hardware_id.as_deref().zip(boundaries.as_ref());
             if let Some((id, boundaries)) = boundary {
                 let boundary = boundaries
@@ -104,10 +101,7 @@ impl Timeline {
                     .ok_or("inconsistent boundary camera coverage")?;
                 consistency::boundary(*boundary, ids, window.pre, source)?;
             }
-            let consecutive = |pair: &[u64]| counter.step(pair[0], pair[1]) == Some(1);
-            if !ids.windows(2).all(consecutive) {
-                return Err("frame identifier sequence contradicts ordinal positions".into());
-            }
+            counter.check_sequence(ids)?;
         }
         // The rules of the window keep both numbers far below 2^63.
         let first = -(window.pre as i64);
@@ -152,6 +146,19 @@ impl Timeline {
             positions: (last - first + 1) as u64,
             cameras,
         })
+    }
+}
+
+/// Fails if the frame IDs of a camera that lost nothing do not follow each
+/// other. The Python recorder does not look for gaps in the numbers of pylon,
+/// so there they do not make its statement wrong.
+pub(crate) fn check_order(camera: &Camera) -> Result<()> {
+    let source = camera.frame_id_source.as_deref();
+    match (Counter::new(source, 0), &camera.frame_ids) {
+        (Some(counter), Some(ids)) if source != Some(PYLON_IMAGE_NUMBER) => {
+            counter.check_sequence(ids)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -243,6 +250,17 @@ impl Counter {
 
     fn has(&self, id: u64) -> bool {
         !self.wraps || i128::from(id) < CXP_TAGS
+    }
+
+    fn check_sequence(&self, ids: &[u64]) -> Result<()> {
+        if !ids.iter().all(|&id| self.has(id)) {
+            return Err("CXP source tag outside 16-bit range".into());
+        }
+        let consecutive = |pair: &[u64]| self.step(pair[0], pair[1]) == Some(1);
+        if !ids.windows(2).all(consecutive) {
+            return Err("frame identifier sequence contradicts ordinal positions".into());
+        }
+        Ok(())
     }
 
     /// The position relative to the trigger. A counter that wraps leaves only
@@ -530,6 +548,15 @@ mod tests {
             [Some(0), Some(1), None, Some(2), Some(3)]
         );
 
+        // More than half a turn could also be less than one in the other
+        // direction.
+        let loss = json!([{"kind": "failed_buffer", "source": "deterministic_cxp_fixture",
+                           "camera_id": "SYN-0", "frame_id": 501}]);
+        let ids = [500 + 65536 - 16_000, 500, 17_500];
+        let far = recording(CXP_SOURCE_TAG, false, &[&ids], loss);
+        let problem = Timeline::new(&far).unwrap_err();
+        assert_eq!(problem, "ambiguous CXP wrap extent");
+
         // Other counters have 64 bits, so there this is a jump backwards.
         let mut contents = recording(PYLON, true, &[&[65534, 65535, 0, 1, 2]], json!([]));
         set_boundary(&mut contents, 65535);
@@ -588,6 +615,19 @@ mod tests {
                 false,
                 &[499, 500, 501, u64::MAX],
                 json!([lost(0, 502)]),
+            ),
+            (
+                "exceeds size limit",
+                false,
+                &[499, 500, 502, 503],
+                json!([lost(0, 501 + (5 << 20))]),
+            ),
+            (
+                "identifier provenance",
+                false,
+                &[499, 500, 502, 503],
+                json!([{"kind": "corrupt_frame", "source": "framegrabber_sdk",
+                        "camera_id": "SYN-0", "frame_id": 501}]),
             ),
             (
                 "missing frame placement",

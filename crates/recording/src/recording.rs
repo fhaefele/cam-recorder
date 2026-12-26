@@ -146,9 +146,7 @@ impl Recording {
             findings.add(Impact::Images, "", problem);
         }
         let playback = playback(path, &contents, &findings);
-        if let Playback::PositionsUnknown(problem) = &playback
-            && findings.errors().next().is_none()
-        {
+        if let Playback::PositionsUnknown(problem) = &playback {
             let problem = format!("Frame positions are unknown: {problem}");
             findings.add(Impact::Note, "", problem);
         }
