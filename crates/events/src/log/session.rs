@@ -1,9 +1,14 @@
 use super::reader::{Decoded, Entry, Record};
 use crate::{
-    ConfigurationApplied, Decision, EventBody, EventId, FrameLoss, HostNanos, PreviewReady,
+    ConfigurationApplied, Decision, EventBody, FrameLoss, HostNanos, PreviewReady,
     RecordingSummary, SegmentRef, SessionStart, Startup, Validity,
 };
-use std::{collections::HashMap, fmt, num::NonZeroU64, path::Path};
+use std::{
+    collections::HashMap,
+    fmt,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+};
 
 /// How a session ended, as far as its log can prove.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +28,8 @@ pub enum SessionEnd {
     ///   settings revision than `shutdown-complete`.
     /// - Every recording was accepted once, before any other event about it.
     ///   Those events repeat its acquisition index and settings revision.
+    /// - No two recordings have the same file. A capture is not valid after its
+    ///   acknowledgement failed.
     /// - A finished recording has the path that was reserved for it and is
     ///   valid exactly if its capture was. No event changes that verdict, or
     ///   the result of a recording that has a file.
@@ -31,6 +38,9 @@ pub enum SessionEnd {
     ///
     /// [`Decoded::Unknown`] events are intact, because a later version can add
     /// some.
+    ///
+    /// Only what can change the outcome or the counts is compared. Other facts
+    /// can contradict each other, such as the hashes of applied settings.
     ///
     /// Damage that leaves a plausible and consistent log cannot be found. A
     /// changed value that no other event repeats, such as a frame count or the
@@ -132,8 +142,8 @@ impl fmt::Display for Conflict {
             Self::Acceptance => {
                 "has another acquisition index or settings revision than the accepted request"
             }
-            Self::RecordingPath => "has another path than the accepted request",
-            Self::Verdict => "does not repeat whether the capture of the recording was valid",
+            Self::RecordingPath => "has a path that does not fit the accepted request",
+            Self::Verdict => "contradicts what is known about the validity of the recording",
             Self::Result => "changes the result of a recording that was already stored",
             Self::Count {
                 what,
@@ -220,11 +230,13 @@ struct Run {
     acquisition_started: bool,
     newest_revision: u64,
     rejected: u64,
-    accepted: HashMap<EventId, Recording>,
+    /// By the reserved path. Paths are equal if they have the same parts.
+    accepted: HashMap<PathBuf, Recording>,
 }
 
 struct Recording {
     segment: SegmentRef,
+    acknowledgement_failed: bool,
     /// Whether the capture was valid, as soon as that was decided.
     capture_valid: Option<bool>,
     /// The recorder can try again after a failure, so the last one counts.
@@ -300,6 +312,10 @@ impl Run {
                 return Ok(Some(shutdown.summary));
             }
             _ => {
+                if let EventBody::SegmentIncomplete(incomplete) = body {
+                    let is_reserved = self.accepted.contains_key(Path::new(&incomplete.path));
+                    agree(!is_reserved, Conflict::RecordingPath)?;
+                }
                 if let Some(segment) = body.segment() {
                     self.recording(segment)?.observe(body)?;
                 }
@@ -357,10 +373,13 @@ impl Run {
         )?;
         let recording = Recording {
             segment: segment.clone(),
+            acknowledgement_failed: false,
             capture_valid: None,
             result: None,
         };
-        let before = self.accepted.insert(segment.event_id.clone(), recording);
+        let before = self
+            .accepted
+            .insert(segment.event_id.as_str().into(), recording);
         agree(before.is_none(), Conflict::RepeatedAcceptance)
     }
 
@@ -368,7 +387,7 @@ impl Run {
     fn recording(&mut self, segment: &SegmentRef) -> Result<&mut Recording, Conflict> {
         let recording = self
             .accepted
-            .get_mut(&segment.event_id)
+            .get_mut(Path::new(segment.event_id.as_str()))
             .ok_or(Conflict::NeverAccepted)?;
         agree(recording.segment == *segment, Conflict::Acceptance)?;
         Ok(recording)
@@ -422,7 +441,12 @@ impl Recording {
         // An incomplete recording has another name in the same directory.
         let beside = |path: &str| Path::new(path).parent() == Path::new(reserved).parent();
         match body {
+            EventBody::Acknowledgement(acknowledgement) => {
+                self.acknowledgement_failed |= acknowledgement.failure.is_some();
+            }
             EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) => {
+                let possible = !(summary.valid && self.acknowledgement_failed);
+                agree(possible, Conflict::Verdict)?;
                 let verdict = self.capture_valid.get_or_insert(summary.valid);
                 agree(*verdict == summary.valid, Conflict::Verdict)?;
             }

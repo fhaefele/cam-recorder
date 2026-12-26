@@ -64,7 +64,7 @@ fn shutdown_cannot_erase_recorded_rejections() {
     };
     assert_eq!(
         reason.to_string(),
-        "line 69 of the log counts 0 rejected requests, but the lines before it have 2"
+        "line 71 of the log counts 0 rejected requests, but the lines before it have 2"
     );
 }
 
@@ -251,6 +251,30 @@ fn a_stored_recording_cannot_get_another_verdict_or_result() {
         let end = end_with(place, counted_as);
         assert_eq!(end, contradiction(last + 1, conflict), "{place}");
     }
+}
+
+#[test]
+fn two_recordings_cannot_have_the_same_file() {
+    let text = text(&example()).replace("/clip-000002.h5", "/./clip-000001.h5");
+    let second = contradiction(line_of("request/3") + 1, Conflict::RepeatedAcceptance);
+    assert_eq!(end_of(text), second);
+
+    let stored = example()[line_of("writer-complete/0")]["path"].clone();
+    let place = "segment-incomplete/0";
+    assert_eq!(
+        end_of_events(&changed(place, "path", stored)),
+        contradiction(line_of(place) + 1, Conflict::RecordingPath)
+    );
+}
+
+#[test]
+fn a_capture_is_not_valid_after_its_acknowledgement_failed() {
+    let mut events = example();
+    events[line_of("acknowledgement/1")]["failure"] = json!("output stayed high");
+    assert_eq!(
+        end_of_events(&events),
+        contradiction(line_of("frame-loss/0") + 1, Conflict::Verdict)
+    );
 }
 
 /// The recorder can store what is left after a failed attempt.
