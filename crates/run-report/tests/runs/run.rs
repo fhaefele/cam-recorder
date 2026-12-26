@@ -1,5 +1,5 @@
 //! Builds a run directory: a log written as plain JSON, settings and copies of
-//! the synthetic recordings of the reader's tests.
+//! synthetic recordings.
 
 use cam_recorder_config::DeclaredSession;
 use cam_recorder_run_report::{RequestState, RunReport};
@@ -20,7 +20,8 @@ pub const RUN: &str = "/data/record-20300102T030405.000006Z";
 const DROPPED: &str = "kind=dropped_frame; source=framegrabber_sdk; camera=SYN-C; \
                        expected_position=3; frame_id=2003; reported_by_transport=True";
 
-/// The settings with some revision, which differ in the exposure time.
+/// The settings with some revision, which differ in the width of the pulses. A
+/// recording repeats the settings of its cameras, which are always the same.
 pub struct Settings {
     pub toml: String,
     pub json: String,
@@ -33,21 +34,27 @@ pub fn settings(revision: u64) -> Settings {
 [hardware]
 board_serial = "SYN-BOARD"
 frame_rate_hz = 100
-pulse_width_us = 12
+pulse_width_us = {}
 [camera]
-roi = [16, 32, 800, 600]
-exposure_time_us = {}
+pixel_format = "Mono12"
+gain_db = 1.5
+black_level = 0.25
 [camera1]
 hardware_id = "SYN-A"
+roi = [16, 8, 7, 5]
+exposure_time_us = 1000
 [camera3]
 hardware_id = "SYN-C"
+roi = [16, 8, 4, 300]
+exposure_time_us = 1001
+reverse_horizontal = true
 orientation_degrees = 270
 [recording]
 directory = "/data"
 pre_trigger_frames = 2
 post_trigger_frames = 3
 "#,
-        1000 + revision
+        12 + revision
     );
     let declared = DeclaredSession::parse(text.as_bytes()).unwrap();
     let session = declared.with_directory(Path::new("/data")).unwrap();
@@ -456,7 +463,7 @@ pub fn recording(fixture: &str, name: &str, revision: u64) -> Vec<u8> {
 
 pub fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../recording/tests/data")
+        .join("tests/data")
         .join(name)
 }
 
