@@ -111,7 +111,7 @@ fn no_flipped_bit_in_an_index_changes_an_image_unnoticed() {
     assert!(unchanged > 0);
 }
 
-const NEVER_WRITTEN: &str = "or a part of it was never written";
+const NEVER_WRITTEN: &str = "counted from 0, or a part of it was never written";
 
 /// Takes the entry of one chunk out of the index.
 fn without_chunk(bytes: &mut [u8], entries: &[usize], removed: usize) {
@@ -131,7 +131,7 @@ fn an_image_that_was_never_written_fails_alone() {
                 let entries = first_camera_entries(bytes);
                 without_chunk(bytes, &entries, missing);
             });
-            let problem = format!("image {missing} {NEVER_WRITTEN}");
+            let problem = format!("stored image {missing}, {NEVER_WRITTEN}");
             assert_eq!(
                 copy.problems(),
                 [format!("/Video/Camera_1/images: {problem}")]
@@ -166,7 +166,7 @@ fn an_image_that_was_partly_written_is_missing() {
             let entries = second_camera_entries(bytes);
             without_chunk(bytes, &entries, part);
         });
-        let problem = format!("image 3 {NEVER_WRITTEN}");
+        let problem = format!("stored image 3, {NEVER_WRITTEN}");
         assert_eq!(
             copy.problems(),
             [format!("/Video/Camera_3/images: {problem}")]
@@ -192,7 +192,9 @@ fn images_of_which_nothing_was_written_all_fail() {
     });
     assert_eq!(
         never_written.problems(),
-        ["/Video/Camera_1/images: images 0-4 or parts of them were never written"]
+        [
+            "/Video/Camera_1/images: stored images 0-4, counted from 0, or parts of them were never written"
+        ]
     );
     let recording = never_written.open();
     for frame in 0..5 {
@@ -223,7 +225,9 @@ fn a_missing_chunk_can_belong_to_several_images() {
     });
     assert_eq!(
         copy.problems(),
-        ["/Video/Camera_1/images: images 0-1, 4 or parts of them were never written"]
+        [
+            "/Video/Camera_1/images: stored images 0-1, 4, counted from 0, or parts of them were never written"
+        ]
     );
     let recording = copy.open();
     for frame in 0..5 {
@@ -254,7 +258,7 @@ fn chunks_of_all_cameras_are_counted() {
         bytes[entry.unwrap() - 4] = 1;
     });
     let of_first = [
-        "images 0-1023 or parts of them were never written",
+        "stored images 0-1023, counted from 0, or parts of them were never written",
         "a chunk was stored without all of its filters",
     ];
     for (copy, of_first) in [never_written, damaged].into_iter().zip(of_first) {
