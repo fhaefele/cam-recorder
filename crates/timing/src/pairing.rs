@@ -110,8 +110,9 @@ pub struct MissingFrames {
     /// usable timestamp, or the expected time is not established, was wrong or may have
     /// been wrong.
     ///
-    /// The number can be too low if all cameras were late from the start on. The verdict
-    /// is then stricter than necessary.
+    /// The number can be too low if all cameras were late from the start on, or if one
+    /// frame is very late and the next one early. The verdict is then stricter than
+    /// necessary.
     pub at_most: Option<u64>,
 }
 
@@ -321,8 +322,9 @@ impl PairingFault {
 ///
 /// - *At least* the frames that the driver counted and lost before the last one, and
 ///   one more if the lag of the camera does not end like a delay.
-/// - *At most* as many as there are periods in the lag of its last frame, rounded,
-///   because a frame never comes before its pulse. A part of the lag may be a delay.
+/// - *At most* as many as there are periods in the lag of its last frame, and in its
+///   pause since the frame before the late ones, each rounded. A frame never comes
+///   before its pulse, and that frame was on time. A part of both may be a delay.
 ///
 /// A source that fails only removes the limit that it would have set. Without a
 /// timestamp, or with one that did not advance, one camera has no upper limit. While
@@ -689,18 +691,16 @@ impl PairingMonitor {
             return Vec::new();
         };
         let has_time = !self.settled_ns.is_empty() && !too_early && keeps_confirmed;
-        let expected_ns = group.expected_ns.filter(|_| has_time);
         let cameras = runs.iter().zip(&group.frames).enumerate();
         cameras
             .map(|(camera, (run, frame))| {
                 let skipped = u64::from(run.is_skip && !too_early);
                 let at_least = frame.lost_deliveries().saturating_add(skipped);
-                let lag_ns = frame.time_ns.zip(expected_ns).map(|(now, then)| now - then);
+                let limit = frame.time_ns.filter(|_| has_time);
                 MissingFrames {
                     camera,
                     at_least,
-                    at_most: lag_ns
-                        .map(|lag_ns| whole_periods(lag_ns, group.period_ns).max(at_least)),
+                    at_most: limit.map(|_| run.pulses_behind.max(at_least)),
                 }
             })
             .filter(|missing| missing.at_most != Some(0))
