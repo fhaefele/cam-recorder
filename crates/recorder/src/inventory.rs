@@ -211,6 +211,40 @@ impl Camera {
     }
 }
 
+fn position(boards: &[Board], camera: &Camera) -> Option<usize> {
+    boards
+        .iter()
+        .position(|board| board.interface_id == camera.board_interface_id)
+}
+
+fn known<'a>(fact: Option<&'a str>, otherwise: &'a str) -> &'a str {
+    fact.filter(|fact| !fact.is_empty()).unwrap_or(otherwise)
+}
+
+/// Aligns columns. All rows have as many cells as the first one.
+fn table(rows: &[Vec<&str>]) -> Vec<String> {
+    let rows: Vec<Vec<_>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| one_line(cell)).collect())
+        .collect();
+    let columns = rows.first().map_or(0, Vec::len);
+    let widths: Vec<_> = (0..columns)
+        .map(|column| {
+            let cells = rows.iter().map(|row| row[column].chars().count());
+            cells.max().unwrap_or(0)
+        })
+        .collect();
+    rows.iter()
+        .map(|row| {
+            let mut line = String::new();
+            for (cell, &width) in row.iter().zip(&widths) {
+                line += &format!("  {cell:width$}");
+            }
+            line.trim_end().to_owned()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,38 +294,4 @@ mod tests {
             .collect();
         assert_eq!(order, ["a1", "a2", "b1", "no port", "no board"]);
     }
-}
-
-fn position(boards: &[Board], camera: &Camera) -> Option<usize> {
-    boards
-        .iter()
-        .position(|board| board.interface_id == camera.board_interface_id)
-}
-
-fn known<'a>(fact: Option<&'a str>, otherwise: &'a str) -> &'a str {
-    fact.filter(|fact| !fact.is_empty()).unwrap_or(otherwise)
-}
-
-/// Aligns columns. All rows have as many cells as the first one.
-fn table(rows: &[Vec<&str>]) -> Vec<String> {
-    let rows: Vec<Vec<_>> = rows
-        .iter()
-        .map(|row| row.iter().map(|cell| one_line(cell)).collect())
-        .collect();
-    let columns = rows.first().map_or(0, Vec::len);
-    let widths: Vec<_> = (0..columns)
-        .map(|column| {
-            let cells = rows.iter().map(|row| row[column].chars().count());
-            cells.max().unwrap_or(0)
-        })
-        .collect();
-    rows.iter()
-        .map(|row| {
-            let mut line = String::new();
-            for (cell, &width) in row.iter().zip(&widths) {
-                line += &format!("  {cell:width$}");
-            }
-            line.trim_end().to_owned()
-        })
-        .collect()
 }
