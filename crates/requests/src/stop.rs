@@ -1,6 +1,6 @@
 use std::{
-    io::{self, IsTerminal},
-    os::fd::{AsFd, OwnedFd},
+    io,
+    os::fd::{AsFd, BorrowedFd},
     sync::{
         Arc,
         atomic::AtomicBool,
@@ -12,10 +12,11 @@ use std::{
 use crate::{
     Input, MonotonicNanos, StopCause, StopRequest,
     signals::{
-        Claim, Handlers, Pipe, accept_in_this_thread, forward_to_pipe, is_ignored,
-        refuse_to_suspend, refuse_too_large_files, restore_terminal_in_crash, watch_for_continuing,
+        Claim, Handlers, Pipe, accept_in_this_thread, forward_to_pipe, is_ignored, is_stopping,
+        note_stop, refuse_to_suspend, refuse_too_large_files, restore_terminal_in_crash,
+        watch_for_continuing,
     },
-    terminal::is_closed,
+    terminal::{is_closed, is_terminal},
 };
 
 /// Turns `SIGINT`, `SIGTERM` and `SIGHUP` into [`Input::Stop`] instead of ending the
@@ -29,8 +30,12 @@ use crate::{
 /// signals end or suspend the process at once. A [`Keyboard`](crate::Keyboard) keeps it
 /// alive too.
 ///
-/// Install it before other threads start. They inherit that faults are not blocked, without
-/// which the terminal would not come back after one.
+/// Install it before anything that can take long, because a script that starts the recorder
+/// with `&` makes it ignore `SIGINT` until then. Nothing in here waits for a disk or a
+/// terminal. [`Step`](crate::Step) is for what does.
+///
+/// Also install it before other threads start. They inherit that faults are not blocked,
+/// without which the terminal would not come back after one.
 ///
 /// `SIGHUP` stays ignored if it was ignored when the program started, as `nohup`
 /// does.
@@ -68,11 +73,7 @@ impl StopSignals {
         if !is_ignored(libc::SIGHUP)? {
             signals.push(libc::SIGHUP);
         }
-        let stdin = io::stdin();
-        let terminal = stdin
-            .is_terminal()
-            .then(|| stdin.as_fd().try_clone_to_owned())
-            .transpose()?;
+        let stdin = io::stdin().as_fd().try_clone_to_owned()?;
 
         let (inputs, receiver) = mpsc::channel();
         let (pipe, stop) = forward_to_pipe(&signals)?;
@@ -95,11 +96,17 @@ impl StopSignals {
                 // `SIGCONT` is for the keyboard.
                 signals.push(libc::SIGCONT);
                 accept_in_this_thread(&signals);
-                forward(pipe, terminal.as_ref(), &inputs);
+                forward(pipe, stdin.as_fd(), &inputs);
             })?;
         handling.thread = Some(thread);
         let shared = Arc::new(handling);
         Ok((Self { shared }, receiver))
+    }
+
+    /// Whether the session should end, for a reason that is in the receiver or on its way
+    /// there. A signal counts from the moment its handler has run.
+    pub fn is_stopping(&self) -> bool {
+        is_stopping()
     }
 }
 
@@ -114,7 +121,7 @@ impl Drop for Handling {
 }
 
 /// Returns when the pipe is closed. The receiver may be gone, if the session has ended.
-fn forward(pipe: &Pipe, terminal: Option<&OwnedFd>, inputs: &Sender<Input>) {
+fn forward(pipe: &Pipe, stdin: BorrowedFd<'_>, inputs: &Sender<Input>) {
     let mut buffer = [0; 16];
     loop {
         let signals = match pipe.read(&mut buffer) {
@@ -122,6 +129,7 @@ fn forward(pipe: &Pipe, terminal: Option<&OwnedFd>, inputs: &Sender<Input>) {
             Ok(None) => return,
             Err(error) => {
                 let error = format!("could not receive signals: {error}");
+                note_stop();
                 let _ = inputs.send(Input::Failed(io::Error::other(error)));
                 return;
             }
@@ -132,9 +140,7 @@ fn forward(pipe: &Pipe, terminal: Option<&OwnedFd>, inputs: &Sender<Input>) {
                 libc::SIGINT => StopCause::CtrlC,
                 libc::SIGTERM => StopCause::Sigterm,
                 // The kernel and the shell send it when the window is closed.
-                _ if terminal.is_some_and(|terminal| is_closed(terminal.as_fd())) => {
-                    StopCause::TerminalClosed
-                }
+                _ if is_closed(stdin) && is_terminal(stdin) => StopCause::TerminalClosed,
                 _ => StopCause::Sighup,
             };
             let _ = inputs.send(Input::Stop(StopRequest { cause, detected }));
@@ -168,7 +174,7 @@ mod tests {
     #[test]
     fn a_pipe_that_fails_is_reported() {
         let (inputs, receiver) = mpsc::channel();
-        forward(&Pipe::broken(), None, &inputs);
+        forward(&Pipe::broken(), io::stdin().as_fd(), &inputs);
         assert!(matches!(receiver.try_recv(), Ok(Input::Failed(_))));
     }
 }
