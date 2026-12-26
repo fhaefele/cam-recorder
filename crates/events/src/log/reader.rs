@@ -326,6 +326,11 @@ impl<R: BufRead> LogReader<R> {
             if available.is_empty() {
                 return Err(LineProblem::Truncated);
             }
+            // One byte more than allowed is enough to see that the log is too long.
+            let allowed = (self.limits.total_bytes - self.bytes).saturating_add(1);
+            let visible = usize::try_from(allowed)
+                .map_or(available.len(), |allowed| allowed.min(available.len()));
+            let available = &available[..visible];
             let end = available.iter().position(|&byte| byte == b'\n');
             let used = end.map_or(available.len(), |at| at + 1);
             self.input.consume(used);

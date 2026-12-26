@@ -590,6 +590,27 @@ fn long_lines_are_skipped_and_long_logs_are_cut() {
     );
 }
 
+#[test]
+fn a_reader_takes_at_most_one_byte_more_than_allowed() {
+    // The line is too long, the log is too long, or both.
+    for (line_bytes, total_bytes) in [(1, 3), (4, 3), (3, 3), (0, 0), (1, 9)] {
+        let mut input = &b"123456789\nnext\n"[..];
+        let limits = ReadLimits {
+            line_bytes,
+            total_bytes,
+        };
+        let content = LogReader::with_limits(&mut input, limits)
+            .next()
+            .unwrap()
+            .content;
+        assert!(
+            matches!(content, Err(LineProblem::LogTooLong { limit }) if limit == total_bytes),
+            "{content:?}"
+        );
+        assert_eq!(15 - input.len() as u64, total_bytes + 1);
+    }
+}
+
 proptest! {
     #[test]
     fn every_intact_line_survives_any_damage_around_it(
