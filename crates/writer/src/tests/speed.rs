@@ -1,0 +1,103 @@
+//! How long a recording of full size takes. Run it alone and in release mode:
+//!
+//! ```text
+//! TMPDIR=/var/tmp cargo test --release -p cam-recorder-writer speed -- --ignored --nocapture
+//! ```
+//!
+//! It needs 6 GB of memory and up to 4 GB of disk, and `SPEED_KEEP` names a
+//! directory that gets the recordings.
+
+use std::{env, fs, path::Path, time::Instant};
+
+use cam_recorder_images::ImageShape;
+use cam_recorder_model::{CameraName, PixelFormat};
+
+use super::rig::{Images, Rig, Setup};
+use crate::{Publication, probe::Production};
+
+const PAIRS: u32 = 480;
+
+fn textured(shape: ImageShape, seed: u64) -> Vec<u8> {
+    let format = shape.format();
+    let mut noise = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed + 1);
+    let mut bytes = Vec::with_capacity(shape.bytes());
+    for row in 0..shape.height() {
+        for column in 0..shape.width() {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            let pattern = 60 + (column / 40 + row / 30 + seed as usize * 7) % 90;
+            let grain = (noise & 7) + ((noise >> 8) & 7) + ((noise >> 16) & 7);
+            let sample = pattern as u16 + grain as u16;
+            match format {
+                PixelFormat::Mono8 => bytes.push(sample as u8),
+                _ => bytes.extend((sample << 8).to_le_bytes()),
+            }
+        }
+    }
+    bytes
+}
+
+fn dark(shape: ImageShape, seed: u64) -> Vec<u8> {
+    let mut bytes = vec![0; shape.bytes()];
+    // A few hot pixels.
+    for pixel in 0..200 {
+        let place = (pixel * 7_919 + seed) * 613 % shape.bytes() as u64;
+        bytes[place as usize] = 0x10;
+    }
+    bytes
+}
+
+/// Repeats a few images. Each gets its number, so that all are different.
+fn repeated(make: fn(ImageShape, u64) -> Vec<u8>, shape: ImageShape) -> Images {
+    let images: Vec<_> = (0..8).map(|seed| make(shape, seed)).collect();
+    Box::new(move |group, camera, _, bytes| {
+        let number = group * 4 + camera as u64;
+        bytes.clear();
+        bytes.extend(&images[number as usize % images.len()]);
+        bytes[..16].fill(0);
+        bytes[..8].copy_from_slice(&(number << 4).to_be_bytes());
+    })
+}
+
+#[test]
+#[ignore = "takes minutes and gigabytes"]
+fn full_size_recordings() {
+    let cameras = vec![
+        (CameraName::Camera1, 2448, 2048),
+        (CameraName::Camera3, 2448, 2048),
+    ];
+    let keep = env::var("SPEED_KEEP").ok();
+    for (name, make, format) in [
+        ("dark", dark as fn(_, _) -> _, PixelFormat::Mono8),
+        ("textured", textured, PixelFormat::Mono8),
+    ] {
+        let mut rig = Rig::new(Setup {
+            cameras: cameras.clone(),
+            format,
+            pre: PAIRS / 2,
+            post: PAIRS / 2,
+            capacity: 1,
+            level: 4,
+        });
+        let shape = rig.shape(CameraName::Camera1);
+        rig = rig.with_images(repeated(make, shape));
+        let started = Instant::now();
+        let publication = rig.store_with(&Production);
+        let all = started.elapsed();
+        let Publication::Complete(event) = publication else {
+            panic!("{publication:?}");
+        };
+        let bytes = fs::metadata(&event.path).unwrap().len();
+        println!(
+            "{name} {format}: {:.2} s for {} MB in {} MB (capture and store {:.1} s)",
+            event.write_duration_seconds.as_secs_f64(),
+            event.uncompressed_bytes / 1_000_000,
+            bytes / 1_000_000,
+            all.as_secs_f64(),
+        );
+        if let Some(keep) = &keep {
+            fs::rename(&event.path, Path::new(keep).join(format!("{name}.h5"))).unwrap();
+        }
+    }
+}
