@@ -408,3 +408,23 @@ fn a_pipe_gets_every_event_in_one_atomic_write() {
             .ends_with("clip-000001.h5")
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_failure_label_keeps_the_reason() {
+    let (mut reader, output) = pipe();
+    let mut status = RecordStatus::json(output, StatusStream::disabled());
+    let label = format!("Cannot open /{}", "é/".repeat(900));
+    let failure = Failure::new(Outcome::ResourcesUnavailable, label, "disk full");
+    status.failed(&failure);
+    status.close();
+
+    let mut received = String::new();
+    reader.read_to_string(&mut received).unwrap();
+    let line = &json_lines(&received)[0];
+    assert_eq!(line["details_omitted"], true);
+    assert_eq!(line["code"], "resources_unavailable");
+    let message = line["message"].as_str().unwrap();
+    assert!(message.starts_with("Cannot open /é/"), "{message}");
+    assert!(message.ends_with(": disk full"), "{message}");
+}

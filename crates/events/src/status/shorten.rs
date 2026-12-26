@@ -73,13 +73,16 @@ const WORD_BYTES: usize = 40;
 ///
 /// Only a cause is cut. A part of a path or an address is worse than none, and
 /// a part of a list looks like a complete one.
-pub(super) fn shorten(event: &Fields, limit: usize) -> String {
+///
+/// If the `message` is `label: reason`, each of the two is cut for itself, so
+/// that a long label does not cost the reason. Without a label it is one text.
+pub(super) fn shorten(event: &Fields, label: &str, limit: usize) -> String {
     let mut short = Short::new(event, limit);
     let segment = match event.get(EVENT_ID) {
         Some(Value::String(id)) if !id.is_empty() => Some(&**id),
         _ => None,
     };
-    let causes = causes(event);
+    let causes = causes(event, label);
     let mut facts = facts(event, segment.is_some(), &causes);
 
     for key in VERDICT {
@@ -193,7 +196,7 @@ impl Short {
             let empty = entry_len(cause.key, &"".into());
             let room = self.room_for(cause.part, cause.key);
             let room = room.saturating_sub(empty).min(bytes);
-            let beginning = beginning(cause.text, room);
+            let beginning = cause.beginning(room);
             if !beginning.is_empty() {
                 self.keep(cause.part, cause.key, beginning.into());
             }
@@ -305,19 +308,51 @@ fn facts<'a>(event: &'a Fields, has_segment: bool, causes: &[Cause]) -> Vec<Fact
 struct Cause<'a> {
     part: Part,
     key: &'static str,
+    /// What failed, or empty if `text` is everything.
+    label: &'a str,
     text: &'a str,
+}
+
+/// Between a label and its reason.
+const COLON: &str = ": ";
+
+impl Cause<'_> {
+    /// The beginning of the label and of the text, together at most so many
+    /// bytes in JSON. Each gets half of them, and what the other leaves over.
+    fn beginning(&self, bytes: usize) -> String {
+        if self.label.is_empty() {
+            return beginning(self.text, bytes).into();
+        }
+        let bytes = bytes.saturating_sub(COLON.len());
+        let half = beginning(self.text, bytes / 2);
+        let label = beginning(self.label, bytes - text_len(half));
+        let text = beginning(self.text, bytes - text_len(label));
+        if text.is_empty() {
+            return String::new();
+        }
+        [label, COLON, text].concat()
+    }
 }
 
 /// The causes in an event, the best one first. That of the fault comes last,
 /// because an event with a cause of its own happened after the fault.
-fn causes(event: &Fields) -> Vec<Cause<'_>> {
+fn causes<'a>(event: &'a Fields, label: &'a str) -> Vec<Cause<'a>> {
     let mut causes = causes_of(Part::Event, event);
+    if !label.is_empty()
+        && let Some(message) = causes.iter_mut().find(|cause| cause.key == "message")
+        && let Some(text) = message.text.strip_prefix(label)
+        && let Some(reason) = text.strip_prefix(COLON)
+        && !reason.is_empty()
+    {
+        (message.label, message.text) = (label, reason);
+    }
     if causes.is_empty()
         && let Some(text) = first_of_list(event)
     {
         causes.push(Cause {
             part: Part::Event,
             key: "failure_cause",
+            label: "",
             text,
         });
     }
@@ -340,9 +375,19 @@ fn causes_of(part: Part, fields: &Fields) -> Vec<Cause<'_>> {
         .into_iter()
         .filter_map(|key| {
             let text = fields.get(key)?.as_str()?;
-            (!text.is_empty()).then_some(Cause { part, key, text })
+            (!text.is_empty()).then_some(Cause {
+                part,
+                key,
+                label: "",
+                text,
+            })
         })
         .collect()
+}
+
+/// The bytes of a text within a JSON text.
+fn text_len(text: &str) -> usize {
+    text.chars().map(encoded_len).sum()
 }
 
 /// The bytes of a character within a JSON text.
@@ -392,7 +437,7 @@ mod tests {
     const PIPE: usize = 4095;
 
     fn shortened(fields: &Value, limit: usize) -> Value {
-        let line = shorten(&json::fields(fields), limit);
+        let line = shorten(&json::fields(fields), "", limit);
         assert!(line.len() <= limit, "{} bytes: {line}", line.len());
         let short: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(short[OMITTED], true);
@@ -535,6 +580,44 @@ mod tests {
             assert_eq!(short["code"], "recording_failed");
             assert_eq!(short["exit_code"], 1);
             assert_eq!(short["message"], "Recording failed: disk full");
+        }
+    }
+
+    #[test]
+    fn a_label_and_its_reason_share_the_room() {
+        let shortened = |label: &str, reason: &str, limit| {
+            let error = json!({"event": "error", "event_version": 2, "command_version": 1,
+                "code": "resources_unavailable", "severity": "error", "exit_code": 1,
+                "message": format!("{label}: {reason}"), "diagnostic": {"x": "y".repeat(3000)}});
+            let line = shorten(&json::fields(&error), label, limit);
+            assert!(line.len() <= limit);
+            let short: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(short["code"], "resources_unavailable");
+            short["message"].as_str().unwrap().to_owned()
+        };
+        let long = "é/".repeat(900);
+        for limit in [511, PIPE] {
+            // A short part stays whole and leaves the rest of the room to the other.
+            let message = shortened(&long, "disk full: 0 bytes", limit);
+            let label = message.strip_suffix(": disk full: 0 bytes").unwrap();
+            assert!(
+                long.starts_with(label) && label.len() * 4 > limit,
+                "{label}"
+            );
+            let message = shortened("Cannot open a: b", &long, limit);
+            let reason = message.strip_prefix("Cannot open a: b: ").unwrap();
+            assert!(
+                long.starts_with(reason) && reason.len() * 4 > limit,
+                "{reason}"
+            );
+            // Of two long ones each keeps about half.
+            let message = shortened(&long, &"x".repeat(9000), limit);
+            let (label, reason) = message.split_once(": ").unwrap();
+            assert!(
+                long.starts_with(label) && label.len() * 8 > limit,
+                "{label}"
+            );
+            assert!(reason.len() * 4 > limit, "{reason}");
         }
     }
 

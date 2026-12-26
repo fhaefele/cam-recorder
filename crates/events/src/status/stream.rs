@@ -75,13 +75,14 @@ impl StatusStream {
         }
     }
 
-    /// Sends an event as one line, shortened if it is too long.
-    pub(super) fn send_json(&self, event: &impl Serialize) {
+    /// Sends an event as one line, shortened if it is too long. `label` is
+    /// empty or the first part of its `message`, as for [`shorten`].
+    pub(super) fn send_json(&self, event: &impl Serialize, label: &str) {
         let line = json::line(event);
         self.send_text(match self.line_limit {
             // The line end is written too.
             Some(limit) if line.len() >= limit => {
-                shorten(&json::fields(event), limit.saturating_sub(1))
+                shorten(&json::fields(event), label, limit.saturating_sub(1))
             }
             _ => line,
         });
