@@ -94,7 +94,9 @@ impl Expectations {
     }
 
     /// Leaves an operation at most this much time.
-    pub fn shorten(&mut self, operation: Operation, limit: Duration) {
+    pub fn shorten(&mut self, operation: Operation, limit: Duration, now: Instant) {
+        // The time until now was not a part of this limit.
+        self.look(Duration::ZERO, now);
         for expected in &mut self.waiting {
             if expected.operation == operation {
                 expected.left = expected.left.min(limit);
@@ -157,6 +159,11 @@ mod tests {
         fn expect(&mut self, operation: Operation, milliseconds: u64) {
             let limit = Duration::from_millis(milliseconds);
             self.expected.expect(operation, limit, self.now);
+        }
+
+        fn shorten(&mut self, operation: Operation, milliseconds: u64) {
+            let limit = Duration::from_millis(milliseconds);
+            self.expected.shorten(operation, limit, self.now);
         }
 
         /// Without a message.
@@ -242,14 +249,13 @@ mod tests {
         clock.expect(Operation::Stop, 6000);
         clock.pass(1000);
         clock.expect(Operation::DeliverGroup, 2000);
-        clock
-            .expected
-            .shorten(Operation::Stop, Duration::from_millis(9000));
+        clock.shorten(Operation::Stop, 9000);
         clock.expected.end(Operation::DeliverGroup);
         assert_eq!(clock.next(), Some((Operation::Stop, 5000)));
-        clock
-            .expected
-            .shorten(Operation::Stop, Duration::from_millis(100));
+        // Nobody has looked for a while.
+        clock.now += Duration::from_millis(350);
+        clock.shorten(Operation::Stop, 700);
+        clock.pass(600);
         assert_eq!(clock.next(), Some((Operation::Stop, 100)));
     }
 }

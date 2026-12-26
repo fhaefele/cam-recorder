@@ -189,7 +189,10 @@ fn a_stop_may_take_the_quiet_time_of_its_start() {
         ..START
     };
     capture(&mut process, &request(2), 4, start).unwrap();
-    group(&mut process).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    // The times of a start that is refused are not those of the capture.
+    process.start_capture(START).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Err(_))) {}
     let limit = Duration::from_millis(100);
     process.stop_capture(StopCapture { limit }).unwrap();
     while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}

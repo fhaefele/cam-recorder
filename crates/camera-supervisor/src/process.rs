@@ -226,14 +226,20 @@ pub struct CameraProcess<'a> {
     open_requested: bool,
     /// Two frame periods of the applied settings.
     two_periods: Duration,
-    /// Time between the readings of the counts, as requested with the last start.
-    quiet: Duration,
-    /// How long the next group of the running capture may take, and of the one that
-    /// was requested last.
-    group_limit: Duration,
-    requested_group_limit: Duration,
+    /// The times of the capture that runs, and of the one that was requested last.
+    running: CaptureTimes,
+    requested: CaptureTimes,
     /// The last message, once it has arrived.
     closed: Option<Option<ReleaseReport>>,
+}
+
+/// The times that a request to start a capture contains.
+#[derive(Clone, Copy, Debug, Default)]
+struct CaptureTimes {
+    /// For all images of one group.
+    group: Duration,
+    /// Between the readings of the counts.
+    quiet: Duration,
 }
 
 #[derive(Debug)]
@@ -267,9 +273,8 @@ impl<'a> CameraProcess<'a> {
             failure: None,
             open_requested: false,
             two_periods: Duration::ZERO,
-            quiet: Duration::ZERO,
-            group_limit: Duration::MAX,
-            requested_group_limit: Duration::MAX,
+            running: CaptureTimes::default(),
+            requested: CaptureTimes::default(),
             closed: None,
         })
     }
@@ -323,19 +328,21 @@ impl<'a> CameraProcess<'a> {
     pub fn start_capture(&mut self, capture: StartCapture) -> Result<(), RequestError> {
         let quiet = capture.quiet.saturating_mul(2);
         let limit = self.supervisor.limits.start.saturating_add(quiet);
-        // The process itself waits so long for the last camera of a group.
-        let group = self.supervisor.limits.group;
-        let group = group.saturating_add(capture.group_limit);
+        let requested = CaptureTimes {
+            group: capture.group_limit,
+            quiet: capture.quiet,
+        };
         self.request(Operation::Start, limit, ToCameras::Start(capture))?;
-        self.requested_group_limit = group.saturating_add(self.two_periods);
-        self.quiet = capture.quiet;
+        self.requested = requested;
         Ok(())
     }
 
     /// Answered by [`Event::Stopped`].
     pub fn stop_capture(&mut self, stop: StopCapture) -> Result<(), RequestError> {
         // The last pair of readings can begin at the end of the limit.
-        let own = stop.limit.saturating_add(self.quiet);
+        // The answer to the last start can still be on its way.
+        let quiet = self.running.quiet.max(self.requested.quiet);
+        let own = stop.limit.saturating_add(quiet);
         let limit = self.supervisor.limits.stop.saturating_add(own);
         self.request(Operation::Stop, limit, ToCameras::Stop(stop))?;
         self.expected.end(Operation::DeliverGroup);
@@ -378,7 +385,7 @@ impl<'a> CameraProcess<'a> {
             return;
         }
         let limit = self.supervisor.limits.acknowledgement;
-        self.expected.shorten(lowering, limit);
+        self.expected.shorten(lowering, limit, Instant::now());
         match encode(ToCameras::LowerAcknowledgement) {
             Ok(bytes) => self.send(&bytes),
             Err(error) => self.failure = Some(Failure::WrongMessage(error.to_string())),
@@ -474,8 +481,15 @@ impl<'a> CameraProcess<'a> {
     /// Begins the time for the next group anew, if one is expected.
     fn expect_next_group(&mut self) {
         if self.expected.has(Operation::DeliverGroup) {
-            self.expect(Operation::DeliverGroup, self.group_limit);
+            self.expect(Operation::DeliverGroup, self.group_limit());
         }
+    }
+
+    /// How long the next group of the running capture may take.
+    fn group_limit(&self) -> Duration {
+        // The process itself waits so long for the last camera of a group.
+        let own = self.running.group.saturating_add(self.two_periods);
+        own.saturating_add(self.supervisor.limits.group)
     }
 
     /// Waits for the next message, or returns `None` when the time is over.
@@ -544,8 +558,8 @@ impl<'a> CameraProcess<'a> {
                     .iter()
                     .any(|&operation| self.expected.has(operation));
                 if result.is_ok() && !is_ending {
-                    self.group_limit = self.requested_group_limit;
-                    self.expect(Operation::DeliverGroup, self.group_limit);
+                    self.running = self.requested;
+                    self.expect(Operation::DeliverGroup, self.group_limit());
                 }
                 Event::Started(result)
             }
