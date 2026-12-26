@@ -8,15 +8,17 @@ use std::{
 };
 
 use cam_recorder_images::{
-    AllocateError, BeginError, CameraImage, CameraPool, Grant, ImageLease, ImagePool,
-    InvalidMessage, PageResidence, ReceiveError, Usage, WrongImageSize,
+    AllocateError, BeginError, CameraImage, CameraPool, ImageLease, ImagePool, InvalidMessage,
+    PageResidence, ReceiveError, Usage, WrongImageSize,
 };
 use cam_recorder_model::{
     CameraName::{Camera1, Camera2, Camera3, Camera4},
     PixelFormat::{Mono8, Mono10, Mono12},
 };
 
-use crate::synthetic::{allocate, assert_holds, connect, delivered, fill, layout, stored};
+use crate::synthetic::{
+    allocate, assert_holds, connect, delivered, fill, layout, send_filled, send_grant, stored,
+};
 
 fn small_pool(slots: u32) -> ImagePool {
     allocate(
@@ -134,104 +136,65 @@ fn a_camera_without_an_image_has_no_handle() {
 }
 
 #[test]
-fn messages_that_do_not_fit_a_grant_are_refused() {
-    let pool = small_pool(3);
+fn a_filled_slot_is_accepted_only_once() {
+    let pool = small_pool(1);
     let camera_side = connect(&pool);
     let grant = pool.grant().unwrap();
+    let first = grant.id();
     camera_side.add_grant(grant).unwrap();
-    let filled = fill(&camera_side, 8, &[Camera1]);
-    let before = pool.usage();
+    let sent = send_filled(fill(&camera_side, 8, &[Camera1]));
+    let refused = |pool: &ImagePool| pool.accept(sent.receive()).unwrap_err();
 
-    let with = |change: fn(&mut Grant)| {
-        let mut message = filled.clone();
-        change(&mut message.grant);
-        (message.grant, message)
-    };
-    let (changed, message) = with(|grant| grant.slot = 3);
+    let other = small_pool(1);
+    let _granted = other.grant().unwrap();
     assert_eq!(
-        pool.accept(message).unwrap_err(),
-        InvalidMessage::NoSuchSlot {
-            slots: 3,
-            grant: changed
-        }
-    );
-    let (changed, message) = with(|grant| grant.generation += 1);
-    assert_eq!(
-        pool.accept(message).unwrap_err(),
+        refused(&other),
         InvalidMessage::OtherGeneration {
-            current: pool.generation(),
-            grant: changed
+            current: other.generation(),
+            grant: first
         }
     );
-    let (changed, message) = with(|grant| grant.number += 1);
-    assert_eq!(
-        pool.accept(message).unwrap_err(),
-        InvalidMessage::NotGranted(changed)
-    );
-    let mut message = filled.clone();
-    message.cameras.insert(Camera2);
-    assert_eq!(
-        pool.accept(message).unwrap_err(),
-        InvalidMessage::UnknownCamera {
-            camera: Camera2,
-            grant
-        }
-    );
-    assert_eq!(pool.usage(), before);
+    assert_eq!(other.usage().granted, 1);
 
-    let lease = pool.accept(filled.clone()).unwrap();
-    assert_eq!(
-        pool.accept(filled.clone()).unwrap_err(),
-        InvalidMessage::NotGranted(grant)
-    );
+    let lease = pool.accept(sent.receive()).unwrap();
+    assert_eq!(refused(&pool), InvalidMessage::NotGranted(first));
     drop(lease);
-    // The same slot is granted again, but the old message does not count for it.
+    // The only slot is granted again, but the old message does not count for it.
     let again = pool.grant().unwrap();
-    assert_eq!(again.slot, grant.slot);
-    assert_eq!(
-        pool.accept(filled).unwrap_err(),
-        InvalidMessage::NotGranted(grant)
-    );
+    assert_ne!(again.id(), first);
+    assert_eq!(refused(&pool), InvalidMessage::NotGranted(first));
+    assert_eq!(pool.usage().granted, 1);
 }
 
 #[test]
 fn the_camera_side_refuses_grants_that_would_share_a_slot() {
-    let pool = small_pool(2);
+    let pool = small_pool(1);
     let camera_side = connect(&pool);
-    let grant = pool.grant().unwrap();
-    camera_side.add_grant(grant).unwrap();
-
-    let again = Grant {
-        number: grant.number + 1,
-        ..grant
-    };
+    let grant = send_grant(pool.grant().unwrap());
+    camera_side.add_grant(grant.receive()).unwrap();
     let slot = camera_side.begin().unwrap();
+
+    // The recorder takes the slot back too early and grants it again.
+    pool.reclaim_granted();
+    let early = pool.grant().unwrap();
+    let id = early.id();
     assert_eq!(
-        camera_side.add_grant(again),
-        Err(InvalidMessage::AlreadyGranted(again))
+        camera_side.add_grant(early),
+        Err(InvalidMessage::AlreadyGranted(id))
     );
     slot.finish().unwrap();
     assert_eq!(
-        camera_side.add_grant(grant),
-        Err(InvalidMessage::NotGranted(grant))
+        camera_side.add_grant(grant.receive()),
+        Err(InvalidMessage::NotGranted(grant.receive().id()))
     );
-    let beyond = Grant { slot: 2, ..again };
-    assert_eq!(
-        camera_side.add_grant(beyond),
-        Err(InvalidMessage::NoSuchSlot {
-            slots: 2,
-            grant: beyond
-        })
-    );
-    let other = Grant {
-        generation: grant.generation + 1,
-        ..again
-    };
+
+    let other = small_pool(1).grant().unwrap();
+    let id = other.id();
     assert_eq!(
         camera_side.add_grant(other),
         Err(InvalidMessage::OtherGeneration {
-            current: grant.generation,
-            grant: other
+            current: pool.generation(),
+            grant: id
         })
     );
     assert!(camera_side.begin().is_err());
@@ -241,9 +204,9 @@ fn the_camera_side_refuses_grants_that_would_share_a_slot() {
 fn grants_are_accepted_in_any_order_but_only_once() {
     let pool = small_pool(3);
     let camera_side = connect(&pool);
-    let grants = [(); 3].map(|()| pool.grant().unwrap());
-    for grant in [grants[2], grants[0], grants[1]] {
-        camera_side.add_grant(grant).unwrap();
+    let grants = [(); 3].map(|()| send_grant(pool.grant().unwrap()));
+    for at in [2, 0, 1] {
+        camera_side.add_grant(grants[at].receive()).unwrap();
     }
     let leases = [31, 32, 33].map(|group| {
         let filled = fill(&camera_side, group, &[Camera1, Camera3]);
@@ -252,10 +215,10 @@ fn grants_are_accepted_in_any_order_but_only_once() {
     for (group, lease) in &leases {
         assert_holds(lease, *group);
     }
-    for grant in grants {
+    for grant in &grants {
         assert_eq!(
-            camera_side.add_grant(grant),
-            Err(InvalidMessage::NotGranted(grant))
+            camera_side.add_grant(grant.receive()),
+            Err(InvalidMessage::NotGranted(grant.receive().id()))
         );
     }
 }
@@ -264,15 +227,18 @@ fn grants_are_accepted_in_any_order_but_only_once() {
 fn a_new_camera_process_refuses_the_grants_of_the_previous_one() {
     let pool = small_pool(3);
     let first = connect(&pool);
-    let [used, unused] = [(); 2].map(|()| pool.grant().unwrap());
-    first.add_grant(used).unwrap();
+    let [used, unused] = [(); 2].map(|()| send_grant(pool.grant().unwrap()));
+    first.add_grant(used.receive()).unwrap();
     let kept = pool.accept(fill(&first, 7, &[Camera1, Camera3])).unwrap();
     drop(first);
     pool.reclaim_granted();
 
     let second = connect(&pool);
     for old in [used, unused] {
-        assert_eq!(second.add_grant(old), Err(InvalidMessage::NotGranted(old)));
+        assert_eq!(
+            second.add_grant(old.receive()),
+            Err(InvalidMessage::NotGranted(old.receive().id()))
+        );
     }
     assert!(matches!(second.begin(), Err(BeginError::NoGrantedSlot)));
     for group in [8, 9] {

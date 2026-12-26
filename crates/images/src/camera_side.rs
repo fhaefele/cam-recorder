@@ -11,7 +11,7 @@ use std::{
 use cam_recorder_model::CameraName;
 
 use crate::{
-    grant::{FilledSlot, Grant, InvalidMessage},
+    grant::{FilledSlot, Grant, GrantId, InvalidMessage},
     handover::PoolDescription,
     layout::{ImageShape, SlotLayout},
     mapping::Mapping,
@@ -37,7 +37,7 @@ pub struct CameraPool {
 
 #[derive(Debug)]
 struct Grants {
-    waiting: VecDeque<Grant>,
+    waiting: VecDeque<GrantId>,
     slots: Vec<SlotGrants>,
 }
 
@@ -88,6 +88,7 @@ impl CameraPool {
     /// Grants may arrive in another order than they were issued. A grant from
     /// before this process got the pool is refused, and so is a repeated one.
     pub fn add_grant(&self, grant: Grant) -> Result<(), InvalidMessage> {
+        let grant = grant.id();
         if grant.generation != self.generation {
             return Err(InvalidMessage::OtherGeneration {
                 current: self.generation,
@@ -157,7 +158,7 @@ impl CameraPool {
 #[derive(Debug)]
 pub struct SlotWriter<'a> {
     pool: &'a CameraPool,
-    grant: Grant,
+    grant: GrantId,
     complete: Vec<(CameraName, bool)>,
     submitted: bool,
 }
@@ -191,16 +192,15 @@ impl SlotWriter<'_> {
         self.close()?;
         self.submitted = true;
         self.pool.grants().slots[self.grant.slot as usize].held = false;
-        // Pairs with the fence after the recorder receives the message.
+        // Pairs with the fence after the recorder receives the message, if the
+        // channel uses atomic values.
         fence(Ordering::Release);
-        Ok(FilledSlot {
-            grant: self.grant,
-            cameras: self
-                .complete
-                .iter()
-                .filter_map(|&(camera, complete)| complete.then_some(camera))
-                .collect::<BTreeSet<_>>(),
-        })
+        let complete = self
+            .complete
+            .iter()
+            .filter_map(|&(camera, complete)| complete.then_some(camera))
+            .collect::<BTreeSet<_>>();
+        Ok(FilledSlot::new(self.grant, complete))
     }
 
     fn close(&self) -> io::Result<()> {
@@ -323,6 +323,36 @@ mod tests {
         recorder.send_to(&sender).unwrap();
         let pool = CameraPool::receive_from(&receiver).unwrap();
         (recorder, pool)
+    }
+
+    /// Only changed bytes can lead to such messages.
+    #[test]
+    fn messages_that_no_pool_could_mean_are_refused() {
+        let (recorder, pool) = connected(2);
+        let grant = recorder.grant().unwrap();
+        let id = grant.id();
+        let beyond = GrantId { slot: 2, ..id };
+        let refused = Err(InvalidMessage::NoSuchSlot {
+            slots: 2,
+            grant: beyond,
+        });
+        assert_eq!(pool.add_grant(Grant::new(beyond)), refused);
+        pool.add_grant(grant).unwrap();
+        pool.begin().unwrap().finish().unwrap();
+
+        let accept = |id, cameras: &[CameraName]| {
+            let filled = FilledSlot::new(id, cameras.iter().copied().collect());
+            recorder.accept(filled).map(drop)
+        };
+        assert_eq!(accept(beyond, &[]), refused);
+        assert_eq!(
+            accept(id, &[CameraName::Camera1, CameraName::Camera2]),
+            Err(InvalidMessage::UnknownCamera {
+                camera: CameraName::Camera2,
+                grant: id
+            })
+        );
+        assert_eq!(accept(id, &[CameraName::Camera1]), Ok(()));
     }
 
     #[test]

@@ -5,7 +5,9 @@ use cam_recorder_model::{
 };
 use proptest::prelude::*;
 
-use crate::synthetic::{allocate, assert_holds, connect, fill, layout};
+use crate::synthetic::{
+    Sent, allocate, assert_holds, connect, fill, layout, send_filled, send_grant,
+};
 
 #[derive(Clone, Debug)]
 enum Step {
@@ -57,9 +59,11 @@ struct World {
     pool: ImagePool,
     camera_side: CameraPool,
     /// Every grant ever issued. Each was sent once to its camera process.
-    grants: Vec<Grant>,
+    grants: Vec<Sent<{ Grant::BYTES }>>,
     /// Every message ever made, and whether it may still be accepted.
-    messages: Vec<(u64, FilledSlot, bool)>,
+    messages: Vec<(u64, Sent<{ FilledSlot::BYTES }>, bool)>,
+    /// The pool of every group.
+    generations: Vec<u64>,
     /// Leases of all generations with the group they belong to.
     leases: Vec<(u64, ImageLease)>,
     waiting: u32,
@@ -72,9 +76,7 @@ impl World {
             .leases
             .iter()
             .map(|(group, _)| *group)
-            .filter(|&group| {
-                self.messages[group as usize].1.grant.generation == self.pool.generation()
-            })
+            .filter(|&group| self.generations[group as usize] == self.pool.generation())
             .collect();
         groups.sort_unstable();
         groups.dedup();
@@ -85,7 +87,8 @@ impl World {
         match step {
             Step::Grant => match self.pool.grant() {
                 Some(grant) => {
-                    self.camera_side.add_grant(grant).unwrap();
+                    let grant = send_grant(grant);
+                    self.camera_side.add_grant(grant.receive()).unwrap();
                     self.grants.push(grant);
                     self.waiting += 1;
                 }
@@ -93,8 +96,9 @@ impl World {
             },
             Step::RepeatGrant(_) if self.grants.is_empty() => {}
             Step::RepeatGrant(pick) => {
-                let grant = self.grants[pick % self.grants.len()];
-                prop_assert!(self.camera_side.add_grant(grant).is_err(), "{:?}", grant);
+                let grant = self.grants[pick % self.grants.len()].receive();
+                let id = grant.id();
+                prop_assert!(self.camera_side.add_grant(grant).is_err(), "{}", id);
             }
             Step::Fill(_) | Step::AbandonSlot if self.waiting == 0 => {
                 prop_assert!(self.camera_side.begin().is_err());
@@ -103,14 +107,15 @@ impl World {
             Step::Fill(cameras) => {
                 let group = self.messages.len() as u64;
                 let filled = fill(&self.camera_side, group, &cameras);
-                self.messages.push((group, filled, true));
+                self.messages.push((group, send_filled(filled), true));
+                self.generations.push(self.pool.generation());
                 self.waiting -= 1;
             }
             Step::Deliver(_) if self.messages.is_empty() => {}
             Step::Deliver(pick) => {
                 let pick = pick % self.messages.len();
                 let (group, message, open) = &mut self.messages[pick];
-                let lease = self.pool.accept(message.clone());
+                let lease = self.pool.accept(message.receive());
                 prop_assert_eq!(lease.is_ok(), *open);
                 *open = false;
                 self.leases.extend(lease.ok().map(|lease| (*group, lease)));
@@ -159,6 +164,7 @@ proptest! {
             pool,
             grants: Vec::new(),
             messages: Vec::new(),
+            generations: Vec::new(),
             leases: Vec::new(),
             waiting: 0,
         };

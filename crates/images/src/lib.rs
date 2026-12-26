@@ -21,6 +21,8 @@
 //!
 //! - Each grant is accepted once and only for the slot, pool and cameras it was
 //!   issued for. Everything else is an [`InvalidMessage`] and changes nothing.
+//! - Within a program, a [`Grant`] comes only from the pool and a [`FilledSlot`]
+//!   only from a writer that has ended.
 //! - A retained slot is not granted again before its last lease ends.
 //! - A camera process accepts only grants issued after the pool was sent to it,
 //!   and each of them once. A pool with granted slots cannot be sent, so no slot
@@ -30,6 +32,12 @@
 //! - Shared memory is accessed only as atomic words and copied from there. A
 //!   forbidden write of the other process can change samples, but it cannot
 //!   cause undefined behaviour in this one.
+//!
+//! # What rests on the channel
+//!
+//! [`Grant::from_bytes`] and [`FilledSlot::from_bytes`] must get exactly the
+//! bytes that the other process sent. What else the channel has to provide is
+//! described at [`FilledSlot`].
 //!
 //! # What rests on the camera process
 //!
@@ -67,7 +75,7 @@ mod samples;
 mod test_support;
 
 pub use camera_side::{BeginError, CameraPool, ImageWriter, SlotWriter, WrongImageSize};
-pub use grant::{FilledSlot, Grant, InvalidMessage};
+pub use grant::{FilledSlot, Grant, GrantId, InvalidMessage, NotThisMessage};
 pub use handover::{ReceiveError, SendError};
 pub use layout::{ImageShape, SlotLayout, TooLarge};
 pub use ledger::Usage;

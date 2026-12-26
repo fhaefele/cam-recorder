@@ -20,7 +20,7 @@ use cam_recorder_images::{
     BeginError, CameraPool, FilledSlot, Grant, ImageLease, ImagePool, InvalidMessage,
 };
 use cam_recorder_model::{
-    CameraName::{self, Camera1, Camera2},
+    CameraName::{Camera1, Camera2},
     PixelFormat::{Mono8, Mono12},
 };
 
@@ -29,27 +29,31 @@ use crate::synthetic::{allocate, assert_holds, delivered, fill, layout};
 const ROLE: &str = "CAM_RECORDER_IMAGES_TEST_CAMERA_PROCESS";
 const PATIENCE: Duration = Duration::from_secs(30);
 
-const POOL: u64 = 1;
-const GRANT: u64 = 2;
-const FILL: u64 = 3;
-const STOP_WHILE_FILLING: u64 = 4;
+/// A pool follows.
+const POOL: u8 = 1;
+/// A grant follows.
+const GRANT: u8 = 2;
+/// The number of the group follows, for this request and the next.
+const FILL: u8 = 3;
+const STOP_WHILE_FILLING: u8 = 4;
 
-const FILLED: u64 = 1;
-const NO_SLOT: u64 = 2;
-const FILLING: u64 = 3;
+/// A filled slot follows.
+const FILLED: u8 = 1;
+const NO_SLOT: u8 = 2;
+const FILLING: u8 = 3;
 
-fn send(mut socket: &UnixStream, message: [u64; 5]) {
-    let bytes: Vec<u8> = message.into_iter().flat_map(u64::to_le_bytes).collect();
-    socket.write_all(&bytes).unwrap();
+fn send(mut socket: &UnixStream, kind: u8, content: &[u8]) {
+    socket.write_all(&[&[kind], content].concat()).unwrap();
 }
 
-fn receive(mut socket: &UnixStream) -> io::Result<[u64; 5]> {
-    let mut bytes = [0; 40];
+fn receive<const BYTES: usize>(mut socket: &UnixStream) -> io::Result<[u8; BYTES]> {
+    let mut bytes = [0; BYTES];
     socket.read_exact(&mut bytes)?;
-    let mut numbers = bytes
-        .chunks(8)
-        .map(|field| u64::from_le_bytes(field.try_into().unwrap()));
-    Ok(std::array::from_fn(|_| numbers.next().unwrap()))
+    Ok(bytes)
+}
+
+fn receive_group(socket: &UnixStream) -> u64 {
+    u64::from_le_bytes(receive(socket).unwrap())
 }
 
 /// Runs only when this test program was started as camera process.
@@ -61,7 +65,7 @@ fn camera_process() {
     let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
     let mut pool = None;
     loop {
-        let [request, first, second, third, _] = match receive(&socket) {
+        let [request] = match receive(&socket) {
             Ok(request) => request,
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return,
             Err(error) => panic!("{error}"),
@@ -74,38 +78,29 @@ fn camera_process() {
         }
         let pool = pool.as_ref().unwrap();
         match request {
-            GRANT => pool
-                .add_grant(Grant {
-                    generation: first,
-                    slot: second as u32,
-                    number: third,
-                })
-                .unwrap(),
-            FILL => match pool.begin() {
-                Ok(slot) => {
-                    drop(slot);
-                    let filled = fill(pool, first, &[Camera1, Camera2]);
-                    let cameras = filled.cameras.iter().map(|&camera| 1 << camera as u64);
-                    send(
-                        &socket,
-                        [
-                            FILLED,
-                            filled.grant.generation,
-                            u64::from(filled.grant.slot),
-                            filled.grant.number,
-                            cameras.sum(),
-                        ],
-                    );
+            GRANT => {
+                let grant = receive::<{ Grant::BYTES }>(&socket).unwrap();
+                pool.add_grant(Grant::from_bytes(&grant).unwrap()).unwrap();
+            }
+            FILL => {
+                let group = receive_group(&socket);
+                match pool.begin() {
+                    Ok(slot) => {
+                        drop(slot);
+                        let filled = fill(pool, group, &[Camera1, Camera2]);
+                        send(&socket, FILLED, &filled.into_bytes());
+                    }
+                    Err(BeginError::NoGrantedSlot) => send(&socket, NO_SLOT, &[]),
+                    Err(error) => panic!("{error}"),
                 }
-                Err(BeginError::NoGrantedSlot) => send(&socket, [NO_SLOT, 0, 0, 0, 0]),
-                Err(error) => panic!("{error}"),
-            },
+            }
             STOP_WHILE_FILLING => {
+                let group = receive_group(&socket);
                 let mut slot = pool.begin().unwrap();
                 let image = slot.images().next().unwrap();
-                let source = delivered(first, image.camera(), image.shape());
+                let source = delivered(group, image.camera(), image.shape());
                 image.fill(&source).unwrap();
-                send(&socket, [FILLING, 0, 0, 0, 0]);
+                send(&socket, FILLING, &[]);
                 thread::sleep(PATIENCE);
             }
             other => panic!("unknown request {other}"),
@@ -137,34 +132,23 @@ impl CameraProcess {
     }
 
     fn give(&self, pool: &ImagePool) {
-        send(&self.socket, [POOL, 0, 0, 0, 0]);
+        send(&self.socket, POOL, &[]);
         pool.send_to(&self.socket).unwrap();
     }
 
     fn grant_all(&self, pool: &ImagePool) {
         while let Some(grant) = pool.grant() {
-            let slot = u64::from(grant.slot);
-            send(
-                &self.socket,
-                [GRANT, grant.generation, slot, grant.number, 0],
-            );
+            send(&self.socket, GRANT, &grant.into_bytes());
         }
     }
 
     /// `None` if the camera process has no slot.
     fn fill(&self, group: u64) -> Option<FilledSlot> {
-        send(&self.socket, [FILL, group, 0, 0, 0]);
-        let [answer, generation, slot, number, cameras] = receive(&self.socket).unwrap();
-        (answer == FILLED).then(|| FilledSlot {
-            grant: Grant {
-                generation,
-                slot: slot as u32,
-                number,
-            },
-            cameras: CameraName::ALL
-                .into_iter()
-                .filter(|&camera| cameras & (1 << camera as u64) != 0)
-                .collect(),
+        send(&self.socket, FILL, &group.to_le_bytes());
+        let [answer] = receive(&self.socket).unwrap();
+        (answer == FILLED).then(|| {
+            let filled = receive::<{ FilledSlot::BYTES }>(&self.socket).unwrap();
+            FilledSlot::from_bytes(&filled).unwrap()
         })
     }
 
@@ -228,8 +212,8 @@ fn a_killed_camera_process_costs_only_groups_not_accepted_before_reclaiming() {
     let kept = camera.capture(&pool, 7);
     let sent = camera.fill(8).unwrap();
     let forgotten = camera.fill(9).unwrap();
-    send(&camera.socket, [STOP_WHILE_FILLING, 10, 0, 0, 0]);
-    assert_eq!(receive(&camera.socket).unwrap()[0], FILLING);
+    send(&camera.socket, STOP_WHILE_FILLING, &10_u64.to_le_bytes());
+    assert_eq!(receive(&camera.socket).unwrap(), [FILLING]);
     camera.child.kill().unwrap();
     assert_eq!(camera.child.wait().unwrap().signal(), Some(9));
 
@@ -238,9 +222,10 @@ fn a_killed_camera_process_costs_only_groups_not_accepted_before_reclaiming() {
     assert_eq!(pool.usage().free, 2);
     let next = CameraProcess::start(&pool);
     next.grant_all(&pool);
+    let id = forgotten.id();
     assert_eq!(
-        pool.accept(forgotten.clone()).unwrap_err(),
-        InvalidMessage::NotGranted(forgotten.grant)
+        pool.accept(forgotten).unwrap_err(),
+        InvalidMessage::NotGranted(id)
     );
     let after = [20, 21].map(|group| (group, next.capture(&pool, group)));
     assert_eq!(next.fill(22), None);

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, num::NonZeroU32, os::unix::net::UnixStream};
 
 use cam_recorder_images::{
-    AllocateError, CameraPool, FilledSlot, ImageLease, ImagePool, ImageShape, SlotLayout,
+    AllocateError, CameraPool, FilledSlot, Grant, ImageLease, ImagePool, ImageShape, SlotLayout,
 };
 use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
 
@@ -29,6 +29,31 @@ pub fn connect(pool: &ImagePool) -> CameraPool {
     let (recorder, camera) = UnixStream::pair().unwrap();
     pool.send_to(&recorder).unwrap();
     CameraPool::receive_from(&camera).unwrap()
+}
+
+/// A message as it is on its way. Reading it more than once stands for a message
+/// that arrives more than once.
+#[derive(Clone, Debug)]
+pub struct Sent<const BYTES: usize>([u8; BYTES]);
+
+pub fn send_grant(grant: Grant) -> Sent<{ Grant::BYTES }> {
+    Sent(grant.into_bytes())
+}
+
+pub fn send_filled(filled: FilledSlot) -> Sent<{ FilledSlot::BYTES }> {
+    Sent(filled.into_bytes())
+}
+
+impl Sent<{ Grant::BYTES }> {
+    pub fn receive(&self) -> Grant {
+        Grant::from_bytes(&self.0).unwrap()
+    }
+}
+
+impl Sent<{ FilledSlot::BYTES }> {
+    pub fn receive(&self) -> FilledSlot {
+        FilledSlot::from_bytes(&self.0).unwrap()
+    }
 }
 
 fn sample(group: u64, camera: CameraName, row: usize, column: usize, format: PixelFormat) -> u16 {

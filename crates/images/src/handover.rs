@@ -266,7 +266,10 @@ impl Error for ReceiveError {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::{BeginError, Grant};
+    use crate::{
+        BeginError,
+        grant::{Grant, GrantId},
+    };
     use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
 
     /// The system refuses every writable mapping of the memory in this test. If
@@ -294,11 +297,11 @@ mod tests {
         let pool = CameraPool::receive_from(&camera).unwrap();
 
         // Only the start of a group asks for write access.
-        let grant = Grant {
+        let grant = Grant::new(GrantId {
             generation: 5,
             slot: 2,
             number: 1,
-        };
+        });
         pool.add_grant(grant).unwrap();
         assert!(matches!(pool.begin(), Err(BeginError::Protection(_))));
     }

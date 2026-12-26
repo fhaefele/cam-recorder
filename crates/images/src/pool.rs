@@ -154,12 +154,12 @@ impl ImagePool {
     /// The caller has to send the grant. `None` means that leases and earlier
     /// grants hold all slots.
     pub fn grant(&self) -> Option<Grant> {
-        self.ledger.lock().grant()
+        self.ledger.lock().grant().map(Grant::new)
     }
 
-    /// Takes over a slot that the camera process says it has filled.
+    /// Takes over a slot that the camera process has filled.
     pub fn accept(&self, filled: FilledSlot) -> Result<ImageLease, InvalidMessage> {
-        let FilledSlot { grant, cameras } = filled;
+        let (grant, cameras) = filled.into_parts();
         if grant.generation == self.slots.generation {
             for &camera in &cameras {
                 if self.slots.layout.placement(camera).is_none() {
@@ -168,7 +168,8 @@ impl ImagePool {
             }
         }
         self.ledger.lock().retain(grant)?;
-        // Pairs with the fence before the camera process sends the message.
+        // Pairs with the fence before the camera process sends the message, if
+        // the channel uses atomic values.
         fence(Ordering::Acquire);
         Ok(ImageLease(Arc::new(RetainedSlot {
             slots: Arc::clone(&self.slots),

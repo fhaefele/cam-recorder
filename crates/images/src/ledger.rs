@@ -1,4 +1,4 @@
-use crate::grant::{Grant, InvalidMessage};
+use crate::grant::{GrantId, InvalidMessage};
 
 /// Who may use each slot, as the recorder sees it.
 ///
@@ -58,20 +58,20 @@ impl Ledger {
         }
     }
 
-    pub fn grant(&mut self) -> Option<Grant> {
+    pub fn grant(&mut self) -> Option<GrantId> {
         let slot = self.free.pop()?;
         let number = self.next_number;
         self.next_number += 1;
         self.slots[slot as usize] = Slot::Granted { number };
         self.granted += 1;
-        Some(Grant {
+        Some(GrantId {
             generation: self.generation,
             slot,
             number,
         })
     }
 
-    pub fn retain(&mut self, grant: Grant) -> Result<(), InvalidMessage> {
+    pub fn retain(&mut self, grant: GrantId) -> Result<(), InvalidMessage> {
         if grant.generation != self.generation {
             return Err(InvalidMessage::OtherGeneration {
                 current: self.generation,
@@ -132,14 +132,14 @@ mod tests {
         Grant,
         /// Returns one of the grants issued so far, possibly again.
         Retain(usize),
-        Invent(Grant),
+        Invent(GrantId),
         Release(usize),
         PeerDied,
     }
 
     fn step() -> impl Strategy<Value = Step> {
         let invented = (6_u64..9, 0_u32..7, 0_u64..40).prop_map(|(generation, slot, number)| {
-            Step::Invent(Grant {
+            Step::Invent(GrantId {
                 generation,
                 slot,
                 number,
