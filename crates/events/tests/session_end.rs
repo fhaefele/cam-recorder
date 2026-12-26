@@ -233,8 +233,13 @@ fn a_stored_recording_cannot_get_another_verdict_or_result() {
             later[key] = stored[key].clone();
         }
         later["acquisition_index"] = events[last]["acquisition_index"].clone();
-        if place == "frame-loss/0" {
-            later["valid"] = json!(false);
+        match place {
+            "frame-loss/0" => later["valid"] = json!(false),
+            "segment-incomplete/0" => {
+                let path = stored["path"].as_str().unwrap();
+                later["path"] = path.replace(".h5", ".incomplete.h5").into();
+            }
+            _ => {}
         }
         let summary = &mut events[last]["summary"];
         for (key, more) in [("saved_valid", -1), (counted_as, 1)] {
@@ -259,21 +264,38 @@ fn two_recordings_cannot_have_the_same_file() {
     let second = contradiction(line_of("request/3") + 1, Conflict::RepeatedAcceptance);
     assert_eq!(end_of(text), second);
 
-    let stored = example()[line_of("writer-complete/0")]["path"].clone();
-    let place = "segment-incomplete/0";
-    assert_eq!(
-        end_of_events(&changed(place, "path", stored)),
-        contradiction(line_of(place) + 1, Conflict::RecordingPath)
-    );
+    let path_of = |place| example()[line_of(place)]["path"].clone();
+    let stored = path_of("writer-complete/0");
+    let reserved = example()[line_of("segment-incomplete/0")]["event_id"].clone();
+    let of_another = json!(stored.as_str().unwrap().replace(".h5", ".incomplete.h5"));
+    for place in ["segment-incomplete/0", "segment-incomplete-queued/0"] {
+        for path in [&stored, &reserved, &of_another] {
+            assert_eq!(
+                end_of_events(&changed(place, "path", path.clone())),
+                contradiction(line_of(place) + 1, Conflict::RecordingPath),
+                "{place} {path}"
+            );
+        }
+    }
 }
 
 #[test]
-fn a_capture_is_not_valid_after_its_acknowledgement_failed() {
+fn a_capture_is_not_valid_if_its_acknowledgement_failed() {
     let mut events = example();
     events[line_of("acknowledgement/1")]["failure"] = json!("output stayed high");
     assert_eq!(
         end_of_events(&events),
         contradiction(line_of("frame-loss/0") + 1, Conflict::Verdict)
+    );
+
+    let mut events = example();
+    let verdict = line_of("frame-loss/0");
+    let mut late = events[line_of("acknowledgement/1")].clone();
+    late["failure"] = json!("output stayed high");
+    events.insert(verdict + 1, late);
+    assert_eq!(
+        end_of_events(&events),
+        contradiction(verdict + 2, Conflict::Verdict)
     );
 }
 

@@ -28,8 +28,9 @@ pub enum SessionEnd {
     ///   settings revision than `shutdown-complete`.
     /// - Every recording was accepted once, before any other event about it.
     ///   Those events repeat its acquisition index and settings revision.
-    /// - No two recordings have the same file. A capture is not valid after its
-    ///   acknowledgement failed.
+    /// - No two recordings have the same file. An incomplete one has the
+    ///   reserved path with `.incomplete` before the extension. A capture whose
+    ///   acknowledgement failed is not valid.
     /// - A finished recording has the path that was reserved for it and is
     ///   valid exactly if its capture was. No event changes that verdict, or
     ///   the result of a recording that has a file.
@@ -312,10 +313,6 @@ impl Run {
                 return Ok(Some(shutdown.summary));
             }
             _ => {
-                if let EventBody::SegmentIncomplete(incomplete) = body {
-                    let is_reserved = self.accepted.contains_key(Path::new(&incomplete.path));
-                    agree(!is_reserved, Conflict::RecordingPath)?;
-                }
                 if let Some(segment) = body.segment() {
                     self.recording(segment)?.observe(body)?;
                 }
@@ -438,17 +435,17 @@ impl Run {
 impl Recording {
     fn observe(&mut self, body: &EventBody) -> Result<(), Conflict> {
         let reserved = self.segment.event_id.as_str();
-        // An incomplete recording has another name in the same directory.
-        let beside = |path: &str| Path::new(path).parent() == Path::new(reserved).parent();
+        // No other recording can have this name, complete or not.
+        let is_incomplete = |path: &str| Path::new(path) == incomplete_path(Path::new(reserved));
         match body {
             EventBody::Acknowledgement(acknowledgement) => {
                 self.acknowledgement_failed |= acknowledgement.failure.is_some();
+                self.verdict_is_possible()?;
             }
             EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) => {
-                let possible = !(summary.valid && self.acknowledgement_failed);
-                agree(possible, Conflict::Verdict)?;
                 let verdict = self.capture_valid.get_or_insert(summary.valid);
                 agree(*verdict == summary.valid, Conflict::Verdict)?;
+                self.verdict_is_possible()?;
             }
             EventBody::WriterStart(start) => {
                 agree(start.path == reserved, Conflict::RecordingPath)?;
@@ -465,15 +462,20 @@ impl Recording {
             }
             EventBody::WriterFailure(_) => self.settle(RecordingResult::Failed)?,
             EventBody::SegmentIncompleteQueued(queued) => {
-                agree(beside(&queued.path), Conflict::RecordingPath)?;
+                agree(is_incomplete(&queued.path), Conflict::RecordingPath)?;
             }
             EventBody::SegmentIncomplete(incomplete) => {
-                agree(beside(&incomplete.path), Conflict::RecordingPath)?;
+                agree(is_incomplete(&incomplete.path), Conflict::RecordingPath)?;
                 self.settle(RecordingResult::Incomplete)?;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn verdict_is_possible(&self) -> Result<(), Conflict> {
+        let impossible = self.acknowledgement_failed && self.capture_valid == Some(true);
+        agree(!impossible, Conflict::Verdict)
     }
 
     fn settle(&mut self, result: RecordingResult) -> Result<(), Conflict> {
@@ -482,4 +484,14 @@ impl Recording {
         self.result = Some(result);
         Ok(())
     }
+}
+
+fn incomplete_path(reserved: &Path) -> PathBuf {
+    let mut name = reserved.file_stem().unwrap_or_default().to_owned();
+    name.push(".incomplete");
+    if let Some(extension) = reserved.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    reserved.with_file_name(name)
 }
