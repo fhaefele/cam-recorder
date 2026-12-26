@@ -12,7 +12,8 @@ fn input_that_is_no_terminal_is_refused() {
     for error in errors {
         assert_eq!(
             error.unwrap_err().to_string(),
-            "keyboard requests require an interactive terminal"
+            "keyboard requests require an interactive terminal. Run the recorder in one, \
+             or set recording.keyboard_enabled = false"
         );
     }
 }

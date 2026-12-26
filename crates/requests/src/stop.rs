@@ -10,15 +10,17 @@ use std::{
 
 use crate::{
     Input, MonotonicNanos, StopCause, StopRequest,
-    signals::{Closer, SignalPipe, is_ignored},
+    signals::{
+        Handlers, Pipe, SignalPipe, is_ignored, refuse_to_suspend, restore_terminal_in_crash,
+    },
     terminal::is_closed,
 };
 
 /// Turns `SIGINT`, `SIGTERM` and `SIGHUP` into [`Input::Stop`] instead of ending the
-/// process.
+/// process, and makes `SIGTSTP` do nothing, because a suspended recorder loses images.
 ///
-/// Keep it until everything that was recorded is on disk, because the signals end
-/// the process at once when it is dropped. A [`Keyboard`](crate::Keyboard) keeps it
+/// Keep it until everything that was recorded is on disk. Once it is dropped, these
+/// signals end or suspend the process at once. A [`Keyboard`](crate::Keyboard) keeps it
 /// alive too.
 ///
 /// `SIGHUP` stays ignored if it was ignored when the program started, as `nohup`
@@ -31,8 +33,12 @@ pub struct StopSignals {
 #[derive(Debug)]
 pub(crate) struct Handling {
     pub inputs: Sender<Input>,
-    closer: Closer,
     thread: Option<JoinHandle<()>>,
+    signals: SignalPipe,
+    _no_suspension: Handlers,
+    /// Here and not in the keyboard, so that they are there until the end if the
+    /// terminal could not be restored when the keyboard was closed.
+    _crash: Handlers,
 }
 
 impl StopSignals {
@@ -50,24 +56,26 @@ impl StopSignals {
             .transpose()?;
 
         let (inputs, receiver) = mpsc::channel();
-        let pipe = SignalPipe::install(&signals)?;
-        let closer = pipe.closer();
-        let sender = inputs.clone();
+        let mut handling = Handling {
+            inputs: inputs.clone(),
+            thread: None,
+            signals: SignalPipe::install(&signals)?,
+            _no_suspension: refuse_to_suspend()?,
+            _crash: restore_terminal_in_crash()?,
+        };
+        let pipe = handling.signals.pipe;
         let thread = thread::Builder::new()
             .name("stop-signals".into())
-            .spawn(move || forward(&pipe, terminal.as_ref(), &sender))?;
-        let shared = Arc::new(Handling {
-            inputs,
-            closer,
-            thread: Some(thread),
-        });
+            .spawn(move || forward(pipe, terminal.as_ref(), &inputs))?;
+        handling.thread = Some(thread);
+        let shared = Arc::new(handling);
         Ok((Self { shared }, receiver))
     }
 }
 
 impl Drop for Handling {
     fn drop(&mut self) {
-        self.closer.close();
+        self.signals.pipe.close();
         if let Some(thread) = self.thread.take() {
             // The thread has nothing to report.
             let _ = thread.join();
@@ -75,9 +83,19 @@ impl Drop for Handling {
     }
 }
 
-fn forward(pipe: &SignalPipe, terminal: Option<&OwnedFd>, inputs: &Sender<Input>) {
+/// Returns when the pipe is closed. The receiver may be gone, if the session has ended.
+fn forward(pipe: &Pipe, terminal: Option<&OwnedFd>, inputs: &Sender<Input>) {
     let mut buffer = [0; 16];
-    while let Ok(Some(signals)) = pipe.read(&mut buffer) {
+    loop {
+        let signals = match pipe.read(&mut buffer) {
+            Ok(Some(signals)) => signals,
+            Ok(None) => return,
+            Err(error) => {
+                let error = format!("could not receive signals: {error}");
+                let _ = inputs.send(Input::Failed(io::Error::other(error)));
+                return;
+            }
+        };
         let detected = MonotonicNanos::now();
         for &signal in signals {
             let cause = match i32::from(signal) {
@@ -89,8 +107,19 @@ fn forward(pipe: &SignalPipe, terminal: Option<&OwnedFd>, inputs: &Sender<Input>
                 }
                 _ => StopCause::Sighup,
             };
-            // Nobody listens any more if the session has ended.
             let _ = inputs.send(Input::Stop(StopRequest { cause, detected }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pipe_that_fails_is_reported() {
+        let (inputs, receiver) = mpsc::channel();
+        forward(Pipe::broken(), None, &inputs);
+        assert!(matches!(receiver.try_recv(), Ok(Input::Failed(_))));
     }
 }

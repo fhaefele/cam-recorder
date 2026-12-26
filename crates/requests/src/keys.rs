@@ -100,6 +100,11 @@ impl KeyReader {
         None
     }
 
+    /// For a release that may have gone to another program.
+    pub fn forget_held(&mut self) {
+        self.request_key_down = None;
+    }
+
     fn extend_paste(&mut self, now: MonotonicNanos) {
         if let Some(last) = &mut self.pasting {
             *last = now;

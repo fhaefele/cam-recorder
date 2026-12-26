@@ -4,8 +4,8 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     ptr,
     sync::{
-        Arc,
-        atomic::{AtomicPtr, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicPtr, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -13,11 +13,12 @@ use std::{
 
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{Mode, OFlags},
+    fs::{self, OFlags},
     io::Errno,
+    process::{Pid, getpgrp, getpid},
     termios::{
-        LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush, tcgetattr,
-        tcgetpgrp, tcsetattr,
+        InputModes, LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush,
+        tcgetattr, tcgetpgrp, tcsetattr,
     },
 };
 
@@ -27,7 +28,9 @@ use crate::{
 };
 
 /// How long a terminal that does not read its input may delay us.
-const WRITE_LIMIT: Duration = Duration::from_millis(250);
+pub const PATIENT: Duration = Duration::from_millis(250);
+/// Tries once.
+pub const AT_ONCE: Duration = Duration::ZERO;
 
 /// Turns a special character off.
 const DISABLED: u8 = 0;
@@ -36,29 +39,11 @@ const DISABLED: u8 = 0;
 /// bracketed paste, and for the kind of terminal, which every terminal answers.
 const QUERY: &[u8] = b"\x1b[?u\x1b[?2004$p\x1b[c";
 
-/// Report keys as sequences instead of control characters, and report repeats and
-/// releases.
-pub const FEATURES: u32 = 0b11;
-
-/// The control sequences that turn the mode on, repeat it and undo it.
-struct Sequences {
-    start: &'static [u8],
-    again: &'static [u8],
-    undo: &'static [u8],
-}
-
-const WITH_PASTE: Sequences = Sequences {
-    start: b"\x1b[>3u\x1b[?2004h",
-    again: b"\x1b[=3u\x1b[?2004h",
-    undo: b"\x1b[?2004l\x1b[<u",
-};
-
-/// For a terminal that already marked pastes before.
-const WITHOUT_PASTE: Sequences = Sequences {
-    start: b"\x1b[>3u",
-    again: b"\x1b[=3u",
-    undo: b"\x1b[<u",
-};
+/// The features that the keyboard cannot do without: keys as sequences instead of
+/// control characters (1), and their repeats and releases (2).
+pub const REQUIRED_FEATURES: u32 = 0b11;
+/// Also the key of the base layout (4), which not every terminal knows.
+const WANTED_FEATURES: u32 = 0b111;
 
 /// What a terminal says about itself.
 pub struct Answer {
@@ -76,10 +61,10 @@ pub struct Terminal(Arc<OwnedFd>);
 
 impl Terminal {
     pub fn open(terminal: BorrowedFd<'_>) -> Result<Self, Errno> {
-        let device = rustix::fs::open(
+        let device = fs::open(
             format!("/proc/self/fd/{}", terminal.as_raw_fd()),
             OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
-            Mode::empty(),
+            fs::Mode::empty(),
         )?;
         Ok(Self(Arc::new(device)))
     }
@@ -154,148 +139,172 @@ impl Terminal {
     }
 
     fn write(&self, bytes: &[u8]) -> Result<(), Errno> {
-        write(self.as_fd(), bytes, WRITE_LIMIT)
+        write(self.as_fd(), bytes, PATIENT)
     }
 }
 
-/// The terminal delivers keys at once and without showing them. Dropping this
-/// restores what was before.
+/// The mode in which a terminal delivers each key at once, and what was before.
+///
+/// [`CHANGED`] holds it from the first change of the terminal until everything is undone.
+/// Both the change and the undo set fixed values, so they can be repeated at any time and
+/// by anybody, also in part. The protocol could stack its features instead, but an undo
+/// that ran twice would then take away those of an outer program.
 #[derive(Debug)]
-pub struct KeyMode {
+struct Mode {
     terminal: Terminal,
+    /// A child process without a program of its own must not touch the terminal.
+    process: Pid,
+    settings_before: Termios,
     settings: Termios,
-    marks_pastes: bool,
+    /// Known once the terminal has answered.
+    sequences: OnceLock<Sequences>,
 }
 
-/// What brings the terminal back to normal.
-struct Undo {
-    terminal: Terminal,
-    settings: Termios,
-    sequences: &'static [u8],
+#[derive(Debug)]
+struct Sequences {
+    change: Vec<u8>,
+    undo: Vec<u8>,
 }
 
-/// The one mode that is active, reachable from a signal handler. Whoever takes the
-/// pointer out restores the terminal, so it happens once.
-static ACTIVE: AtomicPtr<Undo> = AtomicPtr::new(ptr::null_mut());
+/// The mode that is not completely undone, reachable from a signal handler.
+static CHANGED: AtomicPtr<Mode> = AtomicPtr::new(ptr::null_mut());
+
+/// The process is ending and may be using the mode in [`CHANGED`].
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Owns the mode of the terminal. Dropping this undoes it.
+#[derive(Debug)]
+pub struct KeyMode(Arc<Mode>);
 
 impl KeyMode {
-    /// Fails if a mode is active already.
-    pub fn enter(terminal: &Terminal) -> Result<Self, Errno> {
-        let before = tcgetattr(terminal.as_fd())?;
-        let mut settings = before.clone();
-        // Ctrl+C as a control character still makes a signal, in case the terminal
-        // falls back to it. Ctrl+Z must not, because it would lose a recording.
+    /// Only remembers how the terminal is now.
+    pub fn new(terminal: &Terminal) -> Result<Self, Errno> {
+        // A keyboard that was closed while its terminal had stalled.
+        undo()?;
+        let settings_before = tcgetattr(terminal.as_fd())?;
+        let mut settings = settings_before.clone();
         settings.local_modes -= LocalModes::ICANON | LocalModes::ECHO;
         settings.special_codes[SpecialCodeIndex::VMIN] = 1;
         settings.special_codes[SpecialCodeIndex::VTIME] = 0;
+        // Of the control characters, only Ctrl+C still means something to the kernel.
+        // The others may be part of a paste, and would end or suspend the recorder or
+        // stop its output.
+        settings.special_codes[SpecialCodeIndex::VQUIT] = DISABLED;
         settings.special_codes[SpecialCodeIndex::VSUSP] = DISABLED;
-
-        let undo = Box::into_raw(Box::new(Undo {
+        settings.input_modes -= InputModes::IXON | InputModes::IXOFF | InputModes::IXANY;
+        Ok(Self(Arc::new(Mode {
             terminal: terminal.clone(),
-            settings: before,
-            sequences: b"",
-        }));
-        let activated =
-            ACTIVE.compare_exchange(ptr::null_mut(), undo, Ordering::AcqRel, Ordering::Acquire);
-        if activated.is_err() {
-            // SAFETY: The pointer comes from `Box::into_raw` and was not shared.
-            drop(unsafe { Box::from_raw(undo) });
-            return Err(Errno::BUSY);
-        }
-        let mode = Self {
-            terminal: terminal.clone(),
+            process: getpid(),
+            settings_before,
             settings,
-            marks_pastes: false,
+            sequences: OnceLock::new(),
+        })))
+    }
+
+    /// From now on, [`Self::apply`] turns on the protocol too, and marks pastes.
+    pub fn use_protocol(&self, features_before: u32, marked_pastes: bool) {
+        let mut sequences = Sequences {
+            change: format!("\x1b[={WANTED_FEATURES}u").into_bytes(),
+            undo: format!("\x1b[={features_before}u").into_bytes(),
         };
-        tcsetattr(terminal.as_fd(), OptionalActions::Now, &mode.settings)?;
-        Ok(mode)
-    }
-
-    /// Turns on the keyboard protocol. `marks_pastes` tells whether the terminal
-    /// marked pastes before, which then stays as it is.
-    pub fn start_protocol(&mut self, marks_pastes: bool) -> Result<(), Errno> {
-        self.marks_pastes = marks_pastes;
-        let active = ACTIVE.load(Ordering::Acquire);
-        // SAFETY: While the mode exists, the pointer is valid or a crash took it out.
-        // Only the owner of the mode replaces it.
-        let Some(before) = (unsafe { active.as_ref() }) else {
-            return Err(Errno::CANCELED);
-        };
-        let undo = Box::into_raw(Box::new(Undo {
-            terminal: self.terminal.clone(),
-            settings: before.settings.clone(),
-            sequences: self.sequences().undo,
-        }));
-        let replaced = ACTIVE.compare_exchange(active, undo, Ordering::AcqRel, Ordering::Acquire);
-        // SAFETY: Both pointers come from `Box::into_raw`. The one that is freed is no
-        // longer in `ACTIVE`, and a crash that took the other out keeps it.
-        drop(unsafe { Box::from_raw(if replaced.is_ok() { active } else { undo }) });
-        replaced.map_err(|_| Errno::CANCELED)?;
-        self.terminal.write(self.sequences().start)
-    }
-
-    /// Sets everything again after another program may have changed it.
-    pub fn repeat(&self) -> Result<(), Errno> {
-        tcsetattr(self.terminal.as_fd(), OptionalActions::Now, &self.settings)?;
-        self.terminal.write(self.sequences().again)
-    }
-
-    /// Restores the terminal. A closed terminal needs nothing.
-    pub fn leave(self) -> Result<(), Errno> {
-        restore_active()
-    }
-
-    fn sequences(&self) -> &'static Sequences {
-        if self.marks_pastes {
-            &WITHOUT_PASTE
-        } else {
-            &WITH_PASTE
+        if !marked_pastes {
+            sequences.change.extend(b"\x1b[?2004h");
+            sequences.undo.extend(b"\x1b[?2004l");
         }
+        // The terminal is asked once.
+        let _ = self.0.sequences.set(sequences);
+    }
+
+    /// Changes the terminal, or changes it again after another program used it. Fails
+    /// with [`Errno::TIMEDOUT`] if only the control sequences are missing.
+    pub fn apply(&self, limit: Duration) -> Result<(), Errno> {
+        if ENDING.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mode = Arc::into_raw(self.0.clone()).cast_mut();
+        let changed =
+            CHANGED.compare_exchange(ptr::null_mut(), mode, Ordering::SeqCst, Ordering::SeqCst);
+        if changed.is_err() {
+            // `CHANGED` has this mode already, because only one can exist.
+            // SAFETY: The pointer comes from `Arc::into_raw` just now.
+            drop(unsafe { Arc::from_raw(mode) });
+        }
+        let terminal = self.0.terminal.as_fd();
+        let result = tcsetattr(terminal, OptionalActions::Now, &self.0.settings).and_then(|()| {
+            match self.0.sequences.get() {
+                Some(sequences) => write(terminal, &sequences.change, limit),
+                None => Ok(()),
+            }
+        });
+        // Somebody may have restored the terminal just before this changed it.
+        if ENDING.load(Ordering::SeqCst) {
+            restore_in_crash();
+        }
+        result
     }
 }
 
 impl Drop for KeyMode {
     fn drop(&mut self) {
-        // Nobody is left to tell.
-        let _ = restore_active();
+        // If this fails, the end of the process tries once more.
+        let _ = undo();
     }
 }
 
-fn restore_active() -> Result<(), Errno> {
-    let undo = ACTIVE.swap(ptr::null_mut(), Ordering::AcqRel);
-    if undo.is_null() {
+/// Undoes what is changed in the terminal, if anything is. After a failure it can be
+/// tried again.
+pub fn undo() -> Result<(), Errno> {
+    let changed = CHANGED.load(Ordering::SeqCst);
+    // SAFETY: Only the thread with the keyboard frees a mode, and it is the one that
+    // undoes it.
+    let Some(mode) = (unsafe { changed.as_ref() }) else {
         return Ok(());
+    };
+    mode.undo()?;
+    CHANGED.store(ptr::null_mut(), Ordering::SeqCst);
+    // Whoever ends the process announces that before it looks at `CHANGED`. Then either
+    // it finds nothing, or this sees the announcement and leaves the memory alone.
+    if !ENDING.load(Ordering::SeqCst) {
+        // SAFETY: The pointer comes from `Arc::into_raw`, and nobody can find it any more.
+        drop(unsafe { Arc::from_raw(changed) });
     }
-    // SAFETY: The pointer comes from `Box::into_raw`, and taking it out of `ACTIVE`
-    // made us its only owner.
-    unsafe { Box::from_raw(undo) }.restore(WRITE_LIMIT)
+    Ok(())
 }
 
-/// Restores the terminal if a mode is active. For signal handlers and the end of the
-/// process: it neither waits nor allocates.
+/// Undoes what is changed in the terminal. For signal handlers and the end of the
+/// process, so it does not allocate.
 pub fn restore_in_crash() {
-    let undo = ACTIVE.swap(ptr::null_mut(), Ordering::AcqRel);
-    // SAFETY: As in `restore_active`, but the memory is never freed, because a signal
-    // handler must not do that.
-    if let Some(undo) = unsafe { undo.as_ref() } {
-        let _ = undo.restore(Duration::ZERO);
+    ENDING.store(true, Ordering::SeqCst);
+    // SAFETY: After the announcement, nobody frees the mode.
+    if let Some(mode) = unsafe { CHANGED.load(Ordering::SeqCst).as_ref() }
+        && mode.process == getpid()
+    {
+        let _ = mode.undo();
     }
 }
 
-impl Undo {
-    fn restore(&self, limit: Duration) -> Result<(), Errno> {
+impl Mode {
+    fn undo(&self) -> Result<(), Errno> {
         let terminal = self.terminal.as_fd();
         without_job_control(|| {
-            let undone = write(terminal, self.sequences, limit);
             // Another job sets the terminal as it needs it.
-            let set = if is_in_foreground(terminal) {
-                // What was typed was meant for the recorder.
-                let _ = tcflush(terminal, QueueSelector::IFlush);
-                tcsetattr(terminal, OptionalActions::Now, &self.settings)
+            let is_ours = is_in_foreground(terminal);
+            // First, because it never waits.
+            let settings = if is_ours {
+                tcsetattr(terminal, OptionalActions::Now, &self.settings_before)
             } else {
                 Ok(())
             };
-            match undone.and(set) {
+            let sequences = match self.sequences.get() {
+                Some(sequences) => write(terminal, &sequences.undo, PATIENT),
+                None => Ok(()),
+            };
+            if is_ours {
+                // What was typed was meant for the recorder.
+                let _ = tcflush(terminal, QueueSelector::IFlush);
+            }
+            match settings.and(sequences) {
+                // Nothing is left to undo.
                 Err(_) if is_closed(terminal) => Ok(()),
                 result => result,
             }
@@ -305,7 +314,7 @@ impl Undo {
 
 fn is_in_foreground(terminal: BorrowedFd<'_>) -> bool {
     // A terminal that does not control this process has no jobs to tell apart.
-    tcgetpgrp(terminal).map_or(true, |group| group == rustix::process::getpgrp())
+    tcgetpgrp(terminal).map_or(true, |group| group == getpgrp())
 }
 
 pub fn is_closed(terminal: BorrowedFd<'_>) -> bool {
@@ -318,20 +327,22 @@ pub fn is_closed(terminal: BorrowedFd<'_>) -> bool {
 }
 
 /// Fails with [`Errno::TIMEDOUT`] if the terminal does not take everything in time.
-fn write(terminal: BorrowedFd<'_>, mut bytes: &[u8], limit: Duration) -> Result<(), Errno> {
+fn write(terminal: BorrowedFd<'_>, bytes: &[u8], limit: Duration) -> Result<(), Errno> {
     let start = Instant::now();
-    while !bytes.is_empty() {
+    loop {
         match rustix::io::write(terminal, bytes) {
-            Ok(length) => bytes = &bytes[length..],
-            Err(Errno::INTR) => {}
-            Err(Errno::AGAIN) if start.elapsed() < limit => {
-                // Waiting for free space is not enough, because another writer that is
-                // stuck also keeps us out.
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(Errno::AGAIN) => return Err(Errno::TIMEDOUT),
+            Ok(length) if length == bytes.len() => return Ok(()),
+            // Other output may follow the part that was taken, so all of it is sent
+            // again. An escape character ends the sequence before.
+            Ok(_) | Err(Errno::AGAIN) => {}
+            Err(Errno::INTR) => continue,
             Err(error) => return Err(error),
         }
+        if start.elapsed() >= limit {
+            return Err(Errno::TIMEDOUT);
+        }
+        // Waiting for free space is not enough, because another writer that is stuck
+        // also keeps us out.
+        thread::sleep(Duration::from_millis(1));
     }
-    Ok(())
 }

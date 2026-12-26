@@ -2,7 +2,7 @@
 //! [`crate::terminal::restore_in_crash`].
 
 use std::{
-    ffi::c_int,
+    ffi::{c_int, c_void},
     io, mem,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     ptr,
@@ -24,126 +24,138 @@ const SIGNAL_LIMIT: usize = 65;
 static PIPES: [AtomicPtr<Pipe>; SIGNAL_LIMIT] =
     [const { AtomicPtr::new(ptr::null_mut()) }; SIGNAL_LIMIT];
 
-/// What happened on a fault before the terminal had to be restored first.
-static BEFORE_CRASH_HANDLER: [AtomicPtr<libc::sigaction>; SIGNAL_LIMIT] =
+/// Rust's handlers for faults, which run after the terminal is restored.
+static FAULT_HANDLERS: [AtomicPtr<libc::sigaction>; SIGNAL_LIMIT] =
     [const { AtomicPtr::new(ptr::null_mut()) }; SIGNAL_LIMIT];
 
+/// Signals that this crate handles, with what happened on them before. Dropping this
+/// restores that.
+#[derive(Default)]
+pub struct Handlers(Vec<(c_int, libc::sigaction)>);
+
+impl Handlers {
+    fn replace(&mut self, signal: c_int, action: &libc::sigaction) -> io::Result<()> {
+        let before = current_action(signal)?;
+        set_action(signal, action)?;
+        self.0.push((signal, before));
+        Ok(())
+    }
+
+    fn restore(&mut self) {
+        for (signal, before) in self.0.drain(..) {
+            // Setting an action that was in force before cannot fail.
+            let _ = set_action(signal, &before);
+        }
+    }
+}
+
+impl Drop for Handlers {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+impl std::fmt::Debug for Handlers {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let signals = self.0.iter().map(|(signal, _)| signal);
+        formatter.debug_list().entries(signals).finish()
+    }
+}
+
+/// Brings signals to a thread.
+///
 /// Never freed, because a handler may still run in another thread when it is
 /// replaced, and a closed descriptor could be a recording by then.
 #[derive(Debug)]
-struct Pipe {
+pub struct Pipe {
     reader: OwnedFd,
     writer: OwnedFd,
     is_closing: AtomicBool,
 }
 
-/// Turns signals into bytes that a thread can wait for.
-#[derive(Debug)]
-pub struct SignalPipe {
-    pipe: &'static Pipe,
-    replaced: Vec<Replaced>,
-}
-
-/// Tells the reader of a [`SignalPipe`] to end.
-#[derive(Clone, Copy, Debug)]
-pub struct Closer(&'static Pipe);
-
-/// A signal and what happened on it before.
-struct Replaced {
-    signal: c_int,
-    before: libc::sigaction,
-}
-
-impl SignalPipe {
-    /// Handles `signals` until the pipe is dropped. Only one pipe can handle a
-    /// signal at a time.
-    pub fn install(signals: &[c_int]) -> io::Result<Self> {
+impl Pipe {
+    fn open() -> io::Result<&'static Self> {
         let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
         // A handler must not wait. If the pipe is full, the reader has enough to do.
         rustix::fs::fcntl_setfl(&writer, OFlags::NONBLOCK)?;
-        let pipe: &'static Pipe = Box::leak(Box::new(Pipe {
+        Ok(Box::leak(Box::new(Self {
             reader,
             writer,
             is_closing: AtomicBool::new(false),
-        }));
-        let mut installed = Self {
-            pipe,
-            replaced: Vec::new(),
-        };
-        for &signal in signals {
-            PIPES[signal as usize]
-                .compare_exchange(
-                    ptr::null_mut(),
-                    ptr::from_ref(pipe).cast_mut(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .map_err(|_| io::Error::other(format!("signal {signal} is already handled")))?;
-            // Known before the handler is active, so that a failure undoes it.
-            installed.replaced.push(Replaced {
-                signal,
-                before: current_action(signal)?,
-            });
-            set_action(
-                signal,
-                &action(forward as *const () as usize, libc::SA_RESTART),
-            )?;
-        }
-        Ok(installed)
+        })))
+    }
+
+    /// Always ready to read, which then fails.
+    #[cfg(test)]
+    pub fn broken() -> &'static Self {
+        let open = || std::fs::OpenOptions::new().write(true).open("/dev/null");
+        Box::leak(Box::new(Self {
+            reader: open().unwrap().into(),
+            writer: open().unwrap().into(),
+            is_closing: AtomicBool::new(false),
+        }))
     }
 
     pub fn as_fd(&self) -> BorrowedFd<'_> {
-        self.pipe.reader.as_fd()
+        self.reader.as_fd()
     }
 
     /// Waits for signals and returns them in the order they arrived, or `None` after
-    /// [`Closer::close`].
+    /// [`Self::close`].
     pub fn read<'buffer>(
         &self,
         buffer: &'buffer mut [u8; 16],
     ) -> io::Result<Option<&'buffer [u8]>> {
-        let length =
-            rustix::io::retry_on_intr(|| rustix::io::read(&self.pipe.reader, &mut *buffer))?;
-        let is_open = !self.pipe.is_closing.load(Ordering::Acquire);
+        let length = rustix::io::retry_on_intr(|| rustix::io::read(&self.reader, &mut *buffer))?;
+        let is_open = !self.is_closing.load(Ordering::Acquire);
         Ok(is_open.then_some(&buffer[..length]))
     }
 
-    pub fn closer(&self) -> Closer {
-        Closer(self.pipe)
+    /// Tells the reader to end.
+    pub fn close(&self) {
+        self.is_closing.store(true, Ordering::Release);
+        // Only wakes the reader, which a full pipe does as well.
+        let _ = rustix::io::write(&self.writer, &[0]);
     }
+}
 
-    /// Stops the process as if nobody handled `SIGTSTP`, and returns when it goes
-    /// on. The kernel does not stop a process that no shell could continue.
-    pub fn suspend_process() -> io::Result<()> {
-        let handled = current_action(libc::SIGTSTP)?;
-        set_action(libc::SIGTSTP, &action(libc::SIG_DFL, 0))?;
-        // SAFETY: `raise` has no requirements.
-        unsafe { libc::raise(libc::SIGTSTP) };
-        set_action(libc::SIGTSTP, &handled)
+/// Sends signals to a [`Pipe`] until it is dropped.
+#[derive(Debug)]
+pub struct SignalPipe {
+    pub pipe: &'static Pipe,
+    handlers: Handlers,
+}
+
+impl SignalPipe {
+    /// Only one pipe can receive a signal at a time.
+    pub fn install(signals: &[c_int]) -> io::Result<Self> {
+        let mut installed = Self {
+            pipe: Pipe::open()?,
+            handlers: Handlers::default(),
+        };
+        let pipe = ptr::from_ref(installed.pipe).cast_mut();
+        for &signal in signals {
+            PIPES[signal as usize]
+                .compare_exchange(ptr::null_mut(), pipe, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| {
+                    io::Error::other(format!("the recorder already handles signal {signal}"))
+                })?;
+            let forward = action(forward as *const () as usize, libc::SA_RESTART);
+            installed.handlers.replace(signal, &forward)?;
+        }
+        Ok(installed)
     }
 }
 
 impl Drop for SignalPipe {
     fn drop(&mut self) {
-        for Replaced { signal, before } in &self.replaced {
-            // Setting an action that was in force before cannot fail.
-            let _ = set_action(*signal, before);
-            PIPES[*signal as usize].store(ptr::null_mut(), Ordering::Release);
+        self.handlers.restore();
+        let pipe = ptr::from_ref(self.pipe).cast_mut();
+        for slot in &PIPES {
+            // The slots of other pipes stay.
+            let _ =
+                slot.compare_exchange(pipe, ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed);
         }
-    }
-}
-
-impl Closer {
-    pub fn close(self) {
-        self.0.is_closing.store(true, Ordering::Release);
-        // Only wakes the reader, which a full pipe does as well.
-        let _ = rustix::io::write(&self.0.writer, &[0]);
-    }
-}
-
-impl std::fmt::Debug for Replaced {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "signal {}", self.signal)
     }
 }
 
@@ -161,67 +173,100 @@ pub fn is_ignored(signal: c_int) -> io::Result<bool> {
     Ok(current_action(signal)?.sa_sigaction == libc::SIG_IGN)
 }
 
-/// Restores the terminal when a signal or `std::process::exit` ends the process
-/// without running destructors.
-#[derive(Debug)]
-pub struct CrashHandlers {
-    replaced: Vec<Replaced>,
+/// Makes `SIGTSTP` do nothing. Child processes would inherit an ignored signal, but
+/// not a handler.
+pub fn refuse_to_suspend() -> io::Result<Handlers> {
+    extern "C" fn nothing(_signal: c_int) {}
+
+    let mut handlers = Handlers::default();
+    if !is_ignored(libc::SIGTSTP)? {
+        let nothing = action(nothing as *const () as usize, libc::SA_RESTART);
+        handlers.replace(libc::SIGTSTP, &nothing)?;
+    }
+    Ok(handlers)
 }
 
-impl CrashHandlers {
-    /// Signals that end the process and that nothing else in the recorder handles.
-    const SIGNALS: [c_int; 11] = [
+/// Restores the terminal when a signal or `std::process::exit` ends the process
+/// without running destructors.
+///
+/// Signals that somebody ignores or handles stay as they are. The other deadly signals
+/// are `SIGKILL`, those of [`StopSignals`](crate::StopSignals), and 32 and 33, which the
+/// C library keeps for itself.
+pub fn restore_terminal_in_crash() -> io::Result<Handlers> {
+    const SIGNALS: [c_int; 19] = [
         libc::SIGABRT,
         libc::SIGALRM,
         libc::SIGBUS,
         libc::SIGFPE,
         libc::SIGILL,
+        libc::SIGIO,
+        libc::SIGPIPE,
+        libc::SIGPROF,
+        libc::SIGPWR,
         libc::SIGQUIT,
         libc::SIGSEGV,
+        libc::SIGSTKFLT,
+        libc::SIGSYS,
+        libc::SIGTRAP,
         libc::SIGUSR1,
         libc::SIGUSR2,
+        libc::SIGVTALRM,
         libc::SIGXCPU,
         libc::SIGXFSZ,
     ];
+    static AT_EXIT: Once = Once::new();
+    AT_EXIT.call_once(|| {
+        // SAFETY: The function does not unwind. A failure to register only leaves out
+        // the case of an exit without destructors.
+        unsafe { libc::atexit(at_exit) };
+    });
 
-    pub fn install() -> io::Result<Self> {
-        static AT_EXIT: Once = Once::new();
-        AT_EXIT.call_once(|| {
-            // SAFETY: The function does not unwind. A failure to register only
-            // leaves out the case of an exit without destructors.
-            unsafe { libc::atexit(at_exit) };
-        });
-
-        let mut installed = Self {
-            replaced: Vec::new(),
-        };
-        for signal in Self::SIGNALS {
-            let before = current_action(signal)?;
-            if before.sa_sigaction == libc::SIG_IGN {
+    let mut handlers = Handlers::default();
+    // Rust gives its threads a second stack to report a full one.
+    let flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+    let mut crash = action(crash as *const () as usize, flags);
+    // SAFETY: `sa_mask` is a valid signal set.
+    unsafe { libc::sigfillset(&mut crash.sa_mask) };
+    for signal in SIGNALS
+        .into_iter()
+        .chain(libc::SIGRTMIN()..=libc::SIGRTMAX())
+    {
+        let before = current_action(signal)?;
+        if before.sa_sigaction != libc::SIG_DFL {
+            if !is_rust_fault_handler(signal, &before) {
                 continue;
             }
             // Never freed, because a handler could be about to read it.
-            BEFORE_CRASH_HANDLER[signal as usize]
+            FAULT_HANDLERS[signal as usize]
                 .store(Box::into_raw(Box::new(before)), Ordering::Release);
-            installed.replaced.push(Replaced { signal, before });
-            let mut crash = action(
-                crash as *const () as usize,
-                // Rust gives its threads a second stack to report a full one.
-                libc::SA_SIGINFO | libc::SA_ONSTACK,
-            );
-            // SAFETY: `sa_mask` is a valid signal set.
-            unsafe { libc::sigfillset(&mut crash.sa_mask) };
-            set_action(signal, &crash)?;
         }
-        Ok(installed)
+        handlers.replace(signal, &crash)?;
     }
+    Ok(handlers)
 }
 
-impl Drop for CrashHandlers {
-    fn drop(&mut self) {
-        for Replaced { signal, before } in &self.replaced {
-            let _ = set_action(*signal, before);
-        }
+/// Rust handles `SIGSEGV` and `SIGBUS` from the start of every program, to report a full
+/// stack, and lets every other fault end the process.
+///
+/// Its function has no name to compare, so this compares the signal, the flags, and that
+/// the function is part of the program and not of a loaded library. Another handler that
+/// looks the same still runs, after the terminal is restored.
+fn is_rust_fault_handler(signal: c_int, action: &libc::sigaction) -> bool {
+    // The C library adds it.
+    const SA_RESTORER: c_int = 0x0400_0000;
+
+    matches!(signal, libc::SIGSEGV | libc::SIGBUS)
+        && action.sa_flags & !SA_RESTORER == libc::SA_SIGINFO | libc::SA_ONSTACK
+        && module_of(action.sa_sigaction) == module_of(crash as *const () as usize)
+}
+
+/// Where the program or library with this function was loaded.
+fn module_of(function: usize) -> Option<*mut c_void> {
+    // SAFETY: Zeros are a valid `Dl_info`, and `dladdr` accepts any address.
+    unsafe {
+        let mut module: libc::Dl_info = mem::zeroed();
+        let is_known = libc::dladdr(function as *const c_void, &mut module) != 0;
+        is_known.then_some(module.dli_fbase)
     }
 }
 
@@ -229,7 +274,7 @@ extern "C" fn at_exit() {
     terminal::restore_in_crash();
 }
 
-extern "C" fn crash(signal: c_int, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
+extern "C" fn crash(signal: c_int, info: *mut libc::siginfo_t, _context: *mut c_void) {
     terminal::restore_in_crash();
     let is_fault = matches!(
         signal,
@@ -237,18 +282,23 @@ extern "C" fn crash(signal: c_int, info: *mut libc::siginfo_t, _context: *mut li
     );
     // SAFETY: The kernel passes a valid description to a handler with `SA_SIGINFO`.
     let sent_by_a_process = unsafe { (*info).si_code } <= 0;
-    if is_fault && !sent_by_a_process {
-        // The fault happens again when this handler returns. Rust's own handler then
-        // tells whether a stack was full.
-        let before = BEFORE_CRASH_HANDLER[signal as usize].load(Ordering::Acquire);
-        // SAFETY: The action was stored before this handler was set and is never freed.
-        // `sigaction` may be called in a handler.
-        unsafe { libc::sigaction(signal, before, ptr::null_mut()) };
-    } else {
-        // SAFETY: Both functions may be called in a handler. The signal is blocked until
-        // the handler returns, and then ends the process.
-        unsafe {
-            libc::sigaction(signal, &action(libc::SIG_DFL, 0), ptr::null_mut());
+    let happens_again = is_fault && !sent_by_a_process;
+
+    let default = action(libc::SIG_DFL, 0);
+    let rust_handler = FAULT_HANDLERS[signal as usize].load(Ordering::Acquire);
+    // SAFETY: A stored action is never freed.
+    let next = match unsafe { rust_handler.as_ref() } {
+        Some(handler) if happens_again => handler,
+        _ => &default,
+    };
+    // SAFETY: Both functions may be called in a handler, and the action is the default or
+    // was in force before. The signal is blocked until this handler returns.
+    unsafe {
+        libc::sigaction(signal, next, ptr::null_mut());
+        if happens_again {
+            // Rust's handler aborts, and its small stack has no room for this one again.
+            libc::sigaction(libc::SIGABRT, &default, ptr::null_mut());
+        } else {
             libc::raise(signal);
         }
     }

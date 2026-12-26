@@ -2,13 +2,20 @@
 
 mod support;
 
+use std::{os::unix::process::ExitStatusExt, time::Duration};
+
 use rustix::process::Signal;
-use support::emulator::{Emulator, Protocol, ended_by};
+use support::{
+    emulator::{Emulator, Protocol, ended_by},
+    program::ANSWER_DELAY,
+};
 
 const REQUEST: &str = "\x1b[114;5u";
 const REPEAT: &str = "\x1b[114;5:2u";
 const RELEASE: &str = "\x1b[114;1:3u";
 const CTRL_C: &str = "\x1b[99;5u";
+const NOT_CLOSED: &str =
+    "not closed: could not restore the terminal: it did not accept the complete control sequence";
 const CTRL_Z: &str = "\x1b[122;5u";
 
 /// The program that the emulator starts. It does nothing in a normal test run.
@@ -76,13 +83,51 @@ fn a_terminal_that_cannot_report_a_held_key_is_refused() {
         let mut terminal = Emulator::start("", protocol);
         assert_eq!(terminal.wait_for_end().code(), Some(2));
         terminal.wait_for_normal_mode();
-        assert_eq!(terminal.reported, [message]);
+        let advice = "Run the recorder outside tmux and screen, in a terminal such as Kitty, \
+            Ghostty or foot, or set recording.keyboard_enabled = false";
+        assert_eq!(terminal.reported, [format!("{message}. {advice}")]);
     }
 }
 
 #[test]
+fn a_terminal_that_knows_no_layouts_is_enough() {
+    let mut terminal = Emulator::start("", Protocol::WithoutLayouts);
+    terminal.wait_for("open");
+    request(&mut terminal);
+}
+
+#[test]
+fn keys_that_are_typed_before_the_terminal_answers_count() {
+    // Ctrl+C as an outer program had the terminal send it.
+    let mut terminal = Emulator::start_in("", Protocol::Complete, 1, false);
+    terminal.typed_before_answers = vec![CTRL_C];
+    assert!(terminal.wait_for_end().success());
+    assert_eq!(terminal.reported, ["open", "stop by CtrlC", "closed"]);
+    terminal.wait_for_normal_mode();
+
+    let mut terminal = Emulator::start("typed early", Protocol::Complete);
+    terminal.answer_delay = ANSWER_DELAY;
+    terminal.typed_before_answers = vec!["", REQUEST];
+    terminal.wait_for("request from Keyboard");
+    terminal.wait_for("typed early: true");
+}
+
+#[test]
+fn control_characters_in_a_paste_change_nothing() {
+    let mut terminal = open("");
+    for paste in ["abc\x1cdef", "abc\x13def"] {
+        terminal.press(&format!("\x1b[200~{paste}\x1b[201~"));
+        request(&mut terminal);
+    }
+    terminal.press(CTRL_C);
+    assert!(terminal.wait_for_end().success());
+    assert_eq!(terminal.reported.last().unwrap(), "closed");
+    terminal.wait_for_normal_mode();
+}
+
+#[test]
 fn modes_of_an_outer_program_stay() {
-    let mut terminal = Emulator::start_in("", Protocol::Complete, vec![0, 1], true);
+    let mut terminal = Emulator::start_in("", Protocol::Complete, 1, true);
     terminal.wait_for("open");
     terminal.wait_for_key_mode();
     terminal.press(CTRL_C);
@@ -173,18 +218,78 @@ fn every_other_deadly_signal_restores_the_terminal_and_still_kills() {
         Signal::BUS,
         Signal::FPE,
         Signal::ILL,
+        Signal::IO,
+        Signal::POWER,
+        Signal::PROF,
         Signal::QUIT,
         Signal::SEGV,
+        Signal::STKFLT,
+        Signal::SYS,
+        Signal::TRAP,
         Signal::USR1,
         Signal::USR2,
+        Signal::VTALARM,
         Signal::XCPU,
         Signal::XFSZ,
+        real_time(libc::SIGRTMIN()),
+        real_time(libc::SIGRTMAX()),
     ] {
         let mut terminal = open("");
         terminal.signal(signal);
-        assert_eq!(ended_by(terminal.wait_for_end()), Some(signal));
+        assert_eq!(terminal.wait_for_end().signal(), Some(signal.as_raw()));
         terminal.wait_for_normal_mode();
     }
+}
+
+fn real_time(number: i32) -> Signal {
+    // SAFETY: The C library leaves these to programs.
+    unsafe { Signal::from_raw_unchecked(number) }
+}
+
+#[test]
+fn signals_that_another_library_handles_stay_with_it() {
+    let mut terminal = open("own handlers");
+    terminal.signal(Signal::USR1);
+    terminal.signal(Signal::SEGV);
+    request(&mut terminal);
+    terminal.wait_for_key_mode();
+    terminal.press(CTRL_C);
+    assert!(terminal.wait_for_end().success());
+}
+
+#[test]
+fn a_deadly_signal_restores_a_terminal_that_is_never_idle() {
+    for _ in 0..10 {
+        let mut terminal = open("chatter");
+        request(&mut terminal);
+        terminal.wait_for("chattering");
+        terminal.signal(Signal::QUIT);
+        assert_eq!(ended_by(terminal.wait_for_end()), Some(Signal::QUIT));
+        terminal.wait_for_normal_mode();
+    }
+}
+
+#[test]
+fn a_deadly_signal_during_a_slow_end_leaves_normal_settings() {
+    let mut terminal = open("stall");
+    terminal.press(&[REQUEST, RELEASE].concat());
+    terminal.wait_without_reading("stalled");
+    terminal.press(CTRL_C);
+    terminal.wait_without_reading("stop by CtrlC");
+    std::thread::sleep(Duration::from_millis(100));
+    terminal.signal(Signal::QUIT);
+    terminal.wait_for_end_without_reading();
+    assert!(!terminal.is_changed());
+}
+
+#[test]
+fn a_child_process_leaves_the_terminal_to_the_recorder() {
+    let mut terminal = open("fork");
+    request(&mut terminal);
+    terminal.wait_for("child ended");
+    assert!(terminal.is_changed());
+    request(&mut terminal);
+    terminal.wait_for_key_mode();
 }
 
 #[test]
@@ -192,7 +297,7 @@ fn after_sigkill_nobody_restores_the_terminal() {
     let mut terminal = open("");
     terminal.signal(Signal::KILL);
     assert_eq!(ended_by(terminal.wait_for_end()), Some(Signal::KILL));
-    assert_eq!(terminal.features, [0, 3]);
+    assert_eq!(terminal.features, 7);
     assert!(terminal.is_changed());
 }
 
@@ -211,23 +316,30 @@ fn a_closed_terminal_is_reported_as_such() {
 }
 
 #[test]
-fn the_terminal_is_normal_while_the_recorder_is_suspended() {
-    let mut terminal = open("shell ");
-    for _ in 0..2 {
-        // Held while suspended, and released where the recorder does not see it.
-        terminal.press(REQUEST);
-        terminal.wait_for("request from Keyboard");
+fn a_request_to_suspend_does_nothing() {
+    let mut terminal = open("shell slow end");
+    for _ in 0..50 {
         terminal.signal_job(Signal::TSTP);
-        terminal.wait_for("job stopped");
-        terminal.wait_for_normal_mode();
-        terminal.press("fg\n");
-        terminal.wait_for_key_mode();
+        std::thread::sleep(Duration::from_micros(30));
+        terminal.signal_job(Signal::CONT);
     }
+    terminal.signal_job(Signal::TSTP);
     request(&mut terminal);
+    terminal.wait_for_key_mode();
     terminal.press(CTRL_C);
     terminal.wait_for("closed");
-    terminal.wait_for("job ended with Some(0)");
     terminal.wait_for_normal_mode();
+
+    // Also while recordings are still being written.
+    terminal.press("\x1a");
+    terminal.signal_job(Signal::TSTP);
+    // What the program waits for before it ends.
+    terminal.signal_job(Signal::INT);
+    terminal.signal_job(Signal::HUP);
+    terminal.signal_job(Signal::TERM);
+    terminal.wait_for("finished");
+    terminal.wait_for("job ended with Some(0)");
+    assert!(!terminal.reported.contains(&"job stopped".to_owned()));
 }
 
 #[test]
@@ -247,31 +359,13 @@ fn ctrl_z_during_a_session_changes_nothing() {
 #[test]
 fn ctrl_z_while_the_terminal_is_asked_changes_nothing() {
     let mut terminal = Emulator::start("shell ", Protocol::Complete);
-    terminal.typed_before_answer = "\x1a";
+    terminal.typed_before_answers = vec!["\x1a", "\x1a"];
     terminal.wait_for("open");
     request(&mut terminal);
     terminal.press(CTRL_C);
     terminal.wait_for("job ended with Some(0)");
     terminal.wait_for_normal_mode();
     assert!(!terminal.reported.contains(&"job stopped".to_owned()));
-}
-
-#[test]
-fn ctrl_z_after_the_keyboard_is_closed_only_pauses_the_end() {
-    let mut terminal = open("shell slow end");
-    terminal.press(CTRL_C);
-    terminal.wait_for("closed");
-    terminal.wait_for_normal_mode();
-    terminal.press("\x1a");
-    terminal.wait_for("job stopped");
-    terminal.press("fg\n");
-    // What the program waits for before it ends.
-    terminal.signal_job(Signal::INT);
-    terminal.signal_job(Signal::HUP);
-    terminal.signal_job(Signal::TERM);
-    terminal.wait_for("finished");
-    terminal.wait_for("job ended with Some(0)");
-    terminal.wait_for_normal_mode();
 }
 
 #[test]
@@ -286,17 +380,17 @@ fn ctrl_z_requests_if_it_is_the_configured_key() {
 #[test]
 fn a_recorder_in_the_background_leaves_the_terminal_to_the_shell() {
     let mut terminal = open("shell ");
-    terminal.signal_job(Signal::TSTP);
+    terminal.signal_job(Signal::STOP);
     terminal.wait_for("job stopped");
-    terminal.wait_for_normal_mode();
     terminal.press("bg\n");
     terminal.wait_for("job in background");
+    terminal.wait_for_normal_mode();
     terminal.press("fg\n");
     terminal.wait_for_key_mode();
     request(&mut terminal);
 
     // It can also end there.
-    terminal.signal_job(Signal::TSTP);
+    terminal.signal_job(Signal::STOP);
     terminal.wait_for("job stopped");
     terminal.press("bg\n");
     terminal.wait_for("job in background");
@@ -308,7 +402,7 @@ fn a_recorder_in_the_background_leaves_the_terminal_to_the_shell() {
 #[test]
 fn a_window_closed_on_a_suspended_recorder_ends_it() {
     let mut terminal = open("shell ");
-    terminal.signal_job(Signal::TSTP);
+    terminal.signal_job(Signal::STOP);
     terminal.wait_for("job stopped");
     terminal.close();
     terminal.wait_for("stop by TerminalClosed");
@@ -318,10 +412,13 @@ fn a_window_closed_on_a_suspended_recorder_ends_it() {
 #[test]
 fn the_key_mode_returns_after_a_stop_that_nobody_can_catch() {
     let mut terminal = open("shell ");
+    // Held while suspended, and released where the recorder does not see it.
+    terminal.press(REQUEST);
+    terminal.wait_for("request from Keyboard");
     terminal.signal_job(Signal::STOP);
     terminal.wait_for("job stopped");
     // In place of the shell, which would switch to its own mode.
-    terminal.features = vec![0, 0];
+    terminal.features = 0;
     terminal.press("fg\n");
     terminal.wait_for_key_mode();
     request(&mut terminal);
@@ -337,7 +434,7 @@ fn a_recorder_that_wakes_in_the_background_leaves_the_settings_of_the_shell() {
     terminal.wait_for("job stopped");
     terminal.press("bg and edit\n");
     terminal.wait_for("job in background");
-    terminal.wait_for_features(&[0]);
+    terminal.wait_for_features(0);
     terminal.signal_job(Signal::TERM);
     terminal.wait_for("closed");
     assert!(terminal.is_changed());
@@ -347,7 +444,8 @@ fn a_recorder_that_wakes_in_the_background_leaves_the_settings_of_the_shell() {
 fn a_recorder_started_in_the_background_is_refused() {
     let mut terminal = Emulator::start("shell-in-background ", Protocol::Complete);
     terminal.wait_for(
-        "keyboard requests require the recorder to run in the foreground of its terminal",
+        "keyboard requests require the recorder to run in the foreground of its terminal. \
+         Start it without &, or set recording.keyboard_enabled = false",
     );
     terminal.wait_for("job ended with Some(2)");
     terminal.wait_for_normal_mode();
@@ -362,10 +460,42 @@ fn a_stalled_terminal_delays_neither_requests_nor_the_end() {
     terminal.wait_without_reading("request from Keyboard");
     terminal.press(CTRL_C);
     assert!(terminal.wait_for_end_without_reading().success());
-    assert_eq!(
-        terminal.reported.last().unwrap(),
-        "not closed: keyboard terminal did not accept the complete control sequence"
-    );
+    assert_eq!(terminal.reported.last().unwrap(), NOT_CLOSED);
     // The settings of the kernel do not depend on the emulator.
     assert!(!terminal.is_changed());
+}
+
+#[test]
+fn a_stalled_terminal_is_changed_as_soon_as_it_reads_again() {
+    let mut terminal = open("stall");
+    terminal.press(&[REQUEST, RELEASE].concat());
+    terminal.wait_without_reading("stalled");
+    terminal.signal(Signal::CONT);
+    terminal.press(&[REQUEST, RELEASE].concat());
+    terminal.wait_without_reading("request from Keyboard");
+    // As if another program had used the terminal.
+    terminal.features = 0;
+    terminal.wait_for_key_mode();
+    request(&mut terminal);
+}
+
+#[test]
+fn what_a_stalled_terminal_could_not_undo_is_tried_again() {
+    for reads_again in [false, true] {
+        let mut terminal = open("shell stall");
+        terminal.press(&[REQUEST, RELEASE].concat());
+        terminal.wait_without_reading("stalled");
+        terminal.signal_job(Signal::STOP);
+        terminal.wait_without_reading("job stopped");
+        terminal.press("bg\n");
+        terminal.wait_without_reading("job in background");
+        // The recorder gives up for the first time.
+        std::thread::sleep(Duration::from_millis(400));
+        if reads_again {
+            terminal.wait_for_normal_mode();
+        }
+        terminal.signal_job(Signal::TERM);
+        let end = if reads_again { "closed" } else { NOT_CLOSED };
+        terminal.wait_without_reading(end);
+    }
 }

@@ -3,7 +3,7 @@ use std::{
     fmt, io,
     os::fd::{AsFd, BorrowedFd},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
+    sync::{Arc, mpsc::Sender},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -18,18 +18,18 @@ use rustix::{
 use crate::{
     Input, MonotonicNanos, RecordingRequest, RequestSource, StopCause, StopRequest, StopSignals,
     keys::{KeyAction, KeyReader},
-    signals::{Closer, CrashHandlers, SignalPipe, is_ignored, without_job_control},
+    signals::{Pipe, SignalPipe, without_job_control},
     stop::Handling,
-    terminal::{FEATURES, KeyMode, Terminal},
+    terminal::{AT_ONCE, Answer, KeyMode, PATIENT, REQUIRED_FEATURES, Terminal, undo},
 };
 
 /// How long a terminal may take to answer. Nearly every terminal answers at once,
 /// also to say that it lacks the protocol, so only slow connections need this.
 const ANSWER_LIMIT: Duration = Duration::from_secs(1);
 
-/// How often a recorder in the background checks whether it is in the foreground.
-/// Not every shell tells it.
-const FOREGROUND_CHECK: Timespec = Timespec {
+/// How often to look for the foreground, which not every shell announces, and to repeat
+/// a change of a terminal that has stalled.
+const RETRY: Timespec = Timespec {
     tv_sec: 0,
     tv_nsec: 200_000_000,
 };
@@ -44,27 +44,30 @@ const FOREGROUND_CHECK: Timespec = Timespec {
 /// # The terminal comes back to normal
 ///
 /// - when this is closed or dropped, also by an error or a panic;
-/// - when a signal ends the process, except for `SIGKILL`, and when the process
-///   calls [`std::process::exit`];
-/// - while another process has suspended the recorder with `SIGTSTP`.
+/// - when a signal ends the process, except for `SIGKILL` and the signals 32 and 33,
+///   which the C library keeps for itself;
+/// - when the process calls [`std::process::exit`].
 ///
-/// Ctrl+Z does nothing unless it is the configured key, because nobody would receive
-/// images while the recorder is suspended.
+/// If the terminal has stalled, its settings in the kernel come back at once, but it
+/// cannot be told to report keys as before. [`Self::close`] and the end of the process
+/// try that again.
 ///
-/// Nothing can restore the terminal after `SIGKILL`. It may then show no typed text,
-/// and it sends sequences instead of control characters until it is reset from the
-/// menu of its window or closed.
+/// Nothing can restore the terminal after `SIGKILL`, or while `SIGSTOP` suspends the
+/// recorder. It may then show no typed text, and it sends sequences instead of control
+/// characters until it is reset from the menu of its window or closed, or until the
+/// recorder continues. A recorder that continues in the background gives the terminal
+/// back, and takes it again in the foreground.
 ///
 /// # Blocking
 ///
-/// Only the thread waits for the terminal. It never waits for output, except when it
-/// changes the mode, and then for at most a quarter of a second. [`Self::open`] takes
-/// at most about 3 s and [`Self::close`] about half a second, even if the terminal
-/// has stalled.
+/// Only the thread waits for the terminal. [`Self::open`] takes at most about 3 s and
+/// [`Self::close`] about half a second, even if the terminal has stalled.
 #[derive(Debug)]
 pub struct Keyboard {
-    closer: Closer,
     thread: Option<JoinHandle<Result<(), Errno>>>,
+    /// Tells when the process was suspended and continues.
+    continued: SignalPipe,
+    _signals: Arc<Handling>,
 }
 
 impl Keyboard {
@@ -84,7 +87,8 @@ impl Keyboard {
 
     /// Changes the mode of `terminal`, normally standard input, and begins to read.
     ///
-    /// Keys pressed before this returns may already have sent inputs.
+    /// Of the keys pressed before this returns, only Ctrl+C is sure to count. A request
+    /// may count from the moment the terminal has changed.
     pub fn open(
         terminal: impl AsFd,
         binding: &KeyboardBinding,
@@ -99,65 +103,33 @@ impl Keyboard {
     fn start(
         terminal: BorrowedFd<'_>,
         letter: char,
-        stop: Arc<Handling>,
+        signals: Arc<Handling>,
     ) -> Result<Self, KeyboardError> {
         let terminal = open_terminal(terminal)?;
-        let mut signals = vec![libc::SIGCONT];
-        if !is_ignored(libc::SIGTSTP).map_err(KeyboardError::Failed)? {
-            signals.push(libc::SIGTSTP);
-        }
-        let signals = SignalPipe::install(&signals).map_err(KeyboardError::Failed)?;
-        let closer = signals.closer();
-        let crash_handlers = CrashHandlers::install().map_err(KeyboardError::Failed)?;
-
-        let failed = |error| KeyboardError::Failed(terminal_error(error));
-        let mut mode = KeyMode::enter(&terminal).map_err(failed)?;
-        let before = terminal
-            .ask(ANSWER_LIMIT)
-            .map_err(failed)?
-            .ok_or(KeyboardError::NoAnswer)?;
-        if before.features.is_none() {
-            return Err(KeyboardError::NoProtocol);
-        }
-        let started = MonotonicNanos::now();
-        mode.start_protocol(before.marks_pastes).map_err(failed)?;
-        let after = terminal
-            .ask(ANSWER_LIMIT)
-            .map_err(failed)?
-            .ok_or(KeyboardError::NoAnswer)?;
-        if !after
-            .features
-            .is_some_and(|features| features & FEATURES == FEATURES)
-        {
-            return Err(KeyboardError::NoKeyReleases);
-        }
-
+        // First, because it fails if another keyboard is open.
+        let continued = SignalPipe::install(&[libc::SIGCONT]).map_err(KeyboardError::Failed)?;
         let mut reader = Reader {
+            mode: KeyMode::new(&terminal).map_err(change_failed)?,
             terminal,
-            state: State::Reading(mode),
-            marks_pastes: before.marks_pastes,
-            letter,
+            state: State::Reading { complete: true },
             keys: KeyReader::new(letter),
-            signals,
-            stop,
+            pipe: continued.pipe,
+            inputs: signals.inputs.clone(),
         };
-        // Ctrl+C may already be among the answers.
-        reader.interpret(&after.received, started);
+        reader.negotiate()?;
         let thread = thread::Builder::new()
             .name("keyboard".into())
-            .spawn(move || {
-                let _crash_handlers = crash_handlers;
-                without_job_control(|| reader.run())
-            })
+            .spawn(move || without_job_control(|| reader.run()))
             .map_err(KeyboardError::Failed)?;
         Ok(Self {
-            closer,
             thread: Some(thread),
+            continued,
+            _signals: signals,
         })
     }
 
-    /// Stops reading and restores the terminal. An error means that the terminal may
-    /// still be in the wrong mode.
+    /// Stops reading and restores the terminal. An error means that the terminal still
+    /// reports keys as sequences.
     pub fn close(mut self) -> io::Result<()> {
         self.end()
     }
@@ -166,10 +138,10 @@ impl Keyboard {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
-        self.closer.close();
+        self.continued.pipe.close();
         match thread.join() {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(terminal_error(error)),
+            Ok(Err(error)) => Err(terminal_error("restore", error)),
             Err(_) => Err(io::Error::other("the keyboard thread panicked")),
         }
     }
@@ -185,16 +157,19 @@ impl Drop for Keyboard {
 /// The thread that owns the terminal.
 struct Reader {
     terminal: Terminal,
+    mode: KeyMode,
     state: State,
-    marks_pastes: bool,
-    letter: char,
     keys: KeyReader,
-    signals: SignalPipe,
-    stop: Arc<Handling>,
+    pipe: &'static Pipe,
+    inputs: Sender<Input>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
-    Reading(KeyMode),
+    Reading {
+        /// Whether the terminal has taken everything that changes its mode.
+        complete: bool,
+    },
     /// The terminal belongs to another job, normally the shell.
     Background,
     /// The terminal is gone or failed.
@@ -202,152 +177,132 @@ enum State {
 }
 
 impl Reader {
-    fn run(mut self) -> Result<(), Errno> {
-        // Without its thread, the keyboard would lose requests silently.
-        let result = catch_unwind(AssertUnwindSafe(|| self.read_until_closed()));
-        let result = result.unwrap_or_else(|_| {
-            self.fail(io::Error::other("the keyboard thread panicked"));
-            Ok(())
-        });
-        self.leave().and(result)
+    fn negotiate(&mut self) -> Result<(), KeyboardError> {
+        self.mode.apply(PATIENT).map_err(change_failed)?;
+        // A request needs the recorder to be ready, but Ctrl+C counts at any time.
+        let before = self.ask(&[KeyAction::Stop])?;
+        let features = before.features.ok_or(KeyboardError::NoProtocol)?;
+        self.mode.use_protocol(features, before.marks_pastes);
+        self.mode.apply(PATIENT).map_err(change_failed)?;
+        let features = self
+            .ask(&[KeyAction::Stop, KeyAction::Request])?
+            .features
+            .unwrap_or_default();
+        if features & REQUIRED_FEATURES != REQUIRED_FEATURES {
+            return Err(KeyboardError::NoKeyReleases);
+        }
+        Ok(())
     }
 
-    fn read_until_closed(&mut self) -> Result<(), Errno> {
+    /// Sends the keys in `counted` that were typed before the terminal answered. An outer
+    /// program may have turned on the protocol already.
+    fn ask(&mut self, counted: &[KeyAction]) -> Result<Answer, KeyboardError> {
+        let asked = MonotonicNanos::now();
+        let answer = self
+            .terminal
+            .ask(ANSWER_LIMIT)
+            .map_err(change_failed)?
+            .ok_or(KeyboardError::NoAnswer)?;
+        for &byte in &answer.received {
+            if let Some((action, detected)) = self.keys.feed(byte, asked)
+                && counted.contains(&action)
+            {
+                self.send_key(action, detected);
+            }
+        }
+        Ok(answer)
+    }
+
+    fn run(mut self) -> Result<(), Errno> {
+        // Without its thread, the keyboard would lose requests silently.
+        match catch_unwind(AssertUnwindSafe(|| self.watch())) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => self.fail(&error),
+            Err(_) => self.fail(&"its thread panicked"),
+        }
+        undo()
+    }
+
+    /// Returns when the keyboard is closed.
+    fn watch(&mut self) -> io::Result<()> {
         loop {
             let (wanted, timeout) = match self.state {
-                State::Reading(_) => (PollFlags::IN, None),
-                State::Background => (PollFlags::empty(), Some(&FOREGROUND_CHECK)),
+                State::Reading { complete: true } => (PollFlags::IN, None),
+                State::Reading { complete: false } => (PollFlags::IN, Some(&RETRY)),
+                State::Background => (PollFlags::empty(), Some(&RETRY)),
                 State::Ended => (PollFlags::empty(), None),
             };
             let mut ready = [
-                PollFd::from_borrowed_fd(self.signals.as_fd(), PollFlags::IN),
+                PollFd::from_borrowed_fd(self.pipe.as_fd(), PollFlags::IN),
                 PollFd::from_borrowed_fd(self.terminal.as_fd(), wanted),
             ];
-            let watched = if matches!(self.state, State::Ended) {
-                1
-            } else {
-                2
-            };
-            match poll(&mut ready[..watched], timeout) {
+            // A closed terminal is always ready.
+            let watched = if self.state == State::Ended { 1 } else { 2 };
+            let count = match poll(&mut ready[..watched], timeout) {
                 Err(Errno::INTR) => continue,
                 result => result?,
             };
             let now = MonotonicNanos::now();
-            let has_signal = !ready[0].revents().is_empty();
-            let terminal = ready[1].revents();
-
-            // Keys that arrived before a signal count.
-            if watched == 2 && !terminal.is_empty() {
+            let was_continued = !ready[0].revents().is_empty();
+            if was_continued {
+                self.keys.forget_held();
+            }
+            if watched == 2 && !ready[1].revents().is_empty() {
                 self.read_terminal(now);
             }
-            if has_signal {
-                let mut buffer = [0; 16];
-                let Ok(Some(signals)) = self.signals.read(&mut buffer) else {
-                    return Ok(());
-                };
-                for &signal in signals {
-                    if i32::from(signal) == libc::SIGTSTP {
-                        self.suspend();
-                    }
-                    self.resume();
-                }
-            } else if matches!(self.state, State::Background) {
-                self.resume();
+            if was_continued && self.pipe.read(&mut [0; 16])?.is_none() {
+                return Ok(());
+            }
+            if was_continued || count == 0 {
+                self.settle();
             }
         }
     }
 
     fn read_terminal(&mut self, now: MonotonicNanos) {
         let mut buffer = [0; 1024];
-        let result = match self.state {
-            State::Reading(_) if self.terminal.is_in_foreground() => {
-                self.terminal.read(&mut buffer)
-            }
-            State::Reading(_) if !self.terminal.is_closed() => {
-                self.step_back();
-                return;
-            }
-            _ => Ok(0),
+        // Keys in the background are not for the recorder.
+        let result = match self.terminal.is_in_foreground() {
+            true => self.terminal.read(&mut buffer),
+            false => Ok(0),
         };
-        match result {
-            // What was typed just before the end is still there.
-            Ok(length) if length > 0 => self.interpret(&buffer[..length], now),
-            _ if self.terminal.is_closed() => self.closed(now),
-            Ok(_) => {}
-            Err(error) => self.fail(terminal_error(error)),
-        }
-    }
-
-    fn interpret(&mut self, bytes: &[u8], now: MonotonicNanos) {
-        for &byte in bytes {
-            let Some((action, detected)) = self.keys.feed(byte, now) else {
-                continue;
-            };
-            match action {
-                KeyAction::Request => self.send(Input::Request(RecordingRequest {
-                    source: RequestSource::Keyboard,
-                    detected,
-                })),
-                KeyAction::Stop => self.send(Input::Stop(StopRequest {
-                    cause: StopCause::CtrlC,
-                    detected,
-                })),
-            }
-        }
-    }
-
-    /// Gives the terminal back and stops the process until a shell continues it.
-    fn suspend(&mut self) {
-        let _ = self.leave();
-        if let Err(error) = SignalPipe::suspend_process() {
-            self.fail(error);
-        }
-    }
-
-    /// Takes the terminal again if it is ours, and gives it back if it is not.
-    fn resume(&mut self) {
         let is_ours = self.terminal.is_in_foreground();
-        let result = match &self.state {
-            State::Ended => return,
-            State::Reading(mode) if is_ours => mode.repeat(),
-            State::Reading(_) => {
-                self.step_back();
-                return;
+        match Arrival::judge(result, self.terminal.is_closed(), is_ours) {
+            Arrival::Keys(length) => {
+                for &byte in &buffer[..length] {
+                    if let Some((action, detected)) = self.keys.feed(byte, now) {
+                        self.send_key(action, detected);
+                    }
+                }
             }
-            State::Background if is_ours => self.enter(),
-            State::Background => return,
+            Arrival::Nothing => {}
+            Arrival::NotOurs => self.settle(),
+            Arrival::Closed => self.closed(now),
+            Arrival::Failed(error) => self.fail(&io::Error::from(error)),
+        }
+    }
+
+    /// Changes the terminal if it is ours, and undoes that if it is not. If it has
+    /// stalled, that is tried again later, and keys are still read.
+    fn settle(&mut self) {
+        if self.state == State::Ended {
+            return;
+        }
+        if !self.terminal.is_in_foreground() {
+            self.state = State::Background;
+            let _ = undo();
+            return;
+        }
+        if self.state == State::Background {
+            self.keys.forget_held();
+        }
+        self.state = match self.mode.apply(AT_ONCE) {
+            Ok(()) => State::Reading { complete: true },
+            Err(Errno::TIMEDOUT) => State::Reading { complete: false },
+            Err(_) if self.terminal.is_closed() => return self.closed(MonotonicNanos::now()),
+            Err(_) if !self.terminal.is_in_foreground() => State::Background,
+            Err(error) => return self.fail(&io::Error::from(error)),
         };
-        if let Err(error) = result {
-            if self.terminal.is_closed() {
-                self.closed(MonotonicNanos::now());
-            } else {
-                self.fail(terminal_error(error));
-            }
-        }
-    }
-
-    fn enter(&mut self) -> Result<(), Errno> {
-        let mut mode = KeyMode::enter(&self.terminal)?;
-        mode.start_protocol(self.marks_pastes)?;
-        self.state = State::Reading(mode);
-        // Releases in the meantime went to somebody else.
-        self.keys = KeyReader::new(self.letter);
-        Ok(())
-    }
-
-    fn step_back(&mut self) {
-        let _ = self.leave();
-    }
-
-    fn leave(&mut self) -> Result<(), Errno> {
-        match std::mem::replace(&mut self.state, State::Background) {
-            State::Reading(mode) => mode.leave(),
-            State::Background => Ok(()),
-            State::Ended => {
-                self.state = State::Ended;
-                Ok(())
-            }
-        }
     }
 
     fn closed(&mut self, detected: MonotonicNanos) {
@@ -358,25 +313,64 @@ impl Reader {
         }));
     }
 
-    fn fail(&mut self, error: io::Error) {
-        let _ = self.leave();
+    fn fail(&mut self, error: &dyn fmt::Display) {
         self.state = State::Ended;
-        self.send(Input::KeyboardFailed(error));
+        // `close` tries again and reports a failure.
+        let _ = undo();
+        self.send(Input::Failed(io::Error::other(format!(
+            "could not read the keyboard: {error}"
+        ))));
+    }
+
+    fn send_key(&self, action: KeyAction, detected: MonotonicNanos) {
+        self.send(match action {
+            KeyAction::Request => Input::Request(RecordingRequest {
+                source: RequestSource::Keyboard,
+                detected,
+            }),
+            KeyAction::Stop => Input::Stop(StopRequest {
+                cause: StopCause::CtrlC,
+                detected,
+            }),
+        });
     }
 
     fn send(&self, input: Input) {
         // Nobody listens any more if the session has ended.
-        let _ = self.stop.inputs.send(input);
+        let _ = self.inputs.send(input);
     }
 }
 
-/// Why no keys can be read. The terminal is as it was before.
+/// What reading the terminal brought.
+#[derive(Debug, PartialEq, Eq)]
+enum Arrival {
+    Keys(usize),
+    Nothing,
+    /// Another job has the terminal, even if that happened only during the read.
+    NotOurs,
+    Closed,
+    Failed(Errno),
+}
+
+impl Arrival {
+    fn judge(result: Result<usize, Errno>, is_closed: bool, is_ours: bool) -> Self {
+        match result {
+            // What was typed just before the end is still there.
+            Ok(length @ 1..) => Self::Keys(length),
+            _ if is_closed => Self::Closed,
+            _ if !is_ours => Self::NotOurs,
+            Ok(0) => Self::Nothing,
+            Err(error) => Self::Failed(error),
+        }
+    }
+}
+
+/// Why no keys can be read. The terminal is as it was before, unless it has stalled.
 #[derive(Debug)]
 pub enum KeyboardError {
     NoTerminal,
     /// The recorder runs in the background, so keys go to the shell.
     Background,
-    Open(io::Error),
     NoAnswer,
     NoProtocol,
     /// The terminal knows the protocol but does not tell when a key is released.
@@ -386,45 +380,143 @@ pub enum KeyboardError {
 
 impl fmt::Display for KeyboardError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::NoTerminal => "keyboard requests require an interactive terminal",
-            Self::Background => {
-                "keyboard requests require the recorder to run in the foreground of its terminal"
-            }
-            Self::Open(error) => {
+        const OTHER_TERMINAL: &str = "Run the recorder outside tmux and screen, in a terminal \
+            such as Kitty, Ghostty or foot";
+        const OR_WITHOUT: &str = "or set recording.keyboard_enabled = false";
+        let (problem, advice) = match self {
+            Self::NoTerminal => (
+                "keyboard requests require an interactive terminal",
+                "Run the recorder in one",
+            ),
+            Self::Background => (
+                "keyboard requests require the recorder to run in the foreground of its terminal",
+                "Start it without &",
+            ),
+            Self::NoAnswer => (
+                "keyboard requests require a terminal supporting the Kitty keyboard protocol, \
+                 and this one did not answer within 1 s",
+                OTHER_TERMINAL,
+            ),
+            Self::NoProtocol => (
+                "keyboard requests require a terminal supporting the Kitty keyboard protocol",
+                OTHER_TERMINAL,
+            ),
+            Self::NoKeyReleases => (
+                "terminal cannot report Kitty keyboard press, repeat, and release events",
+                OTHER_TERMINAL,
+            ),
+            Self::Failed(error) => {
                 return write!(
                     formatter,
-                    "could not open the keyboard terminal for negotiation: {error}"
+                    "could not use the keyboard: {error}. Try another terminal, {OR_WITHOUT}"
                 );
             }
-            Self::NoAnswer => {
-                "keyboard requests require a terminal supporting the Kitty keyboard protocol, \
-                 and this one did not answer within 1 s"
-            }
-            Self::NoProtocol => {
-                "keyboard requests require a terminal supporting the Kitty keyboard protocol"
-            }
-            Self::NoKeyReleases => {
-                "terminal cannot report Kitty keyboard press, repeat, and release events"
-            }
-            Self::Failed(error) => return error.fmt(formatter),
-        })
+        };
+        write!(formatter, "{problem}. {advice}, {OR_WITHOUT}")
     }
 }
 
 impl Error for KeyboardError {}
 
 fn open_terminal(terminal: BorrowedFd<'_>) -> Result<Terminal, KeyboardError> {
-    Terminal::open(terminal).map_err(|error| KeyboardError::Open(error.into()))
+    Terminal::open(terminal).map_err(|error| KeyboardError::Failed(terminal_error("open", error)))
 }
 
-fn terminal_error(error: Errno) -> io::Error {
-    match error {
-        Errno::TIMEDOUT => io::Error::new(
-            io::ErrorKind::TimedOut,
-            "keyboard terminal did not accept the complete control sequence",
-        ),
-        Errno::BUSY => io::Error::other("the keyboard is already open"),
-        _ => error.into(),
+fn change_failed(error: Errno) -> KeyboardError {
+    KeyboardError::Failed(terminal_error("change", error))
+}
+
+fn terminal_error(action: &str, error: Errno) -> io::Error {
+    let error = io::Error::from(error);
+    let kind = error.kind();
+    let cause = if kind == io::ErrorKind::TimedOut {
+        "it did not accept the complete control sequence".to_owned()
+    } else {
+        error.to_string()
+    };
+    io::Error::new(kind, format!("could not {action} the terminal: {cause}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        os::fd::OwnedFd,
+        sync::{Mutex, MutexGuard, mpsc},
+    };
+
+    use rustix::{
+        fs::{Mode, OFlags, open},
+        io::ioctl_fionread,
+        pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+        termios::tcgetattr,
+    };
+
+    use super::*;
+
+    /// The process can change only one terminal at a time.
+    fn terminal() -> (MutexGuard<'static, ()>, OwnedFd, Terminal) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let guard = ONE.lock().unwrap();
+        let screen = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&screen).unwrap();
+        unlockpt(&screen).unwrap();
+        let name = ptsname(&screen, Vec::new()).unwrap();
+        let device = open(name, OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).unwrap();
+        (guard, screen, Terminal::open(device.as_fd()).unwrap())
+    }
+
+    #[test]
+    fn what_was_typed_for_the_recorder_does_not_reach_the_shell() {
+        let (_guard, screen, terminal) = terminal();
+        let mode = KeyMode::new(&terminal).unwrap();
+        mode.apply(PATIENT).unwrap();
+        rustix::io::write(&screen, b"rm\n").unwrap();
+        while ioctl_fionread(terminal.as_fd()) != Ok(3) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        undo().unwrap();
+        assert_eq!(ioctl_fionread(terminal.as_fd()), Ok(0));
+    }
+
+    #[test]
+    fn a_keyboard_that_fails_is_reported_and_restores_the_terminal() {
+        let (_guard, _screen, terminal) = terminal();
+        let settings = || format!("{:?}", tcgetattr(terminal.as_fd()).unwrap());
+        let before = settings();
+        let (inputs, receiver) = mpsc::channel();
+        let mode = KeyMode::new(&terminal).unwrap();
+        mode.apply(PATIENT).unwrap();
+        assert_ne!(settings(), before);
+        let reader = Reader {
+            terminal: terminal.clone(),
+            mode,
+            state: State::Reading { complete: true },
+            keys: KeyReader::new('r'),
+            pipe: Pipe::broken(),
+            inputs,
+        };
+        assert_eq!(reader.run(), Ok(()));
+        let Ok(Input::Failed(error)) = receiver.try_recv() else {
+            panic!("no failure");
+        };
+        assert!(
+            error
+                .to_string()
+                .starts_with("could not read the keyboard: "),
+            "{error}"
+        );
+        assert_eq!(settings(), before);
+    }
+
+    #[test]
+    fn an_error_while_another_job_takes_the_terminal_is_no_failure() {
+        let error = Err(Errno::IO);
+        assert_eq!(Arrival::judge(error, false, false), Arrival::NotOurs);
+        assert_eq!(
+            Arrival::judge(error, false, true),
+            Arrival::Failed(Errno::IO)
+        );
+        assert_eq!(Arrival::judge(error, true, false), Arrival::Closed);
+        assert_eq!(Arrival::judge(Ok(3), true, false), Arrival::Keys(3));
     }
 }

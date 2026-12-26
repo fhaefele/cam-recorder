@@ -3,6 +3,7 @@
 
 use std::{
     error::Error,
+    fs::File,
     io::{self, Write},
     os::{fd::AsFd, unix::process::CommandExt},
     process::{Command, exit},
@@ -13,7 +14,7 @@ use std::{
 };
 
 use cam_recorder_config::{DeclaredSession, KeyboardBinding};
-use cam_recorder_requests::{Input, Keyboard, StopSignals};
+use cam_recorder_requests::{Input, Keyboard, MonotonicNanos, RecordingRequest, StopSignals};
 use rustix::{
     fs::{Mode, OFlags, open},
     process::{
@@ -25,6 +26,10 @@ use rustix::{
 
 /// The variable that names the program to run.
 pub const PROGRAM: &str = "CAM_RECORDER_TEST_PROGRAM";
+
+/// How late a terminal is that answers slowly. The program checks the time of keys that
+/// were typed meanwhile.
+pub const ANSWER_DELAY: Duration = Duration::from_millis(200);
 
 /// Marks the lines that are for the test.
 pub const REPORT: &str = "@@ ";
@@ -90,6 +95,14 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
         // SAFETY: Ignoring a signal has no requirements.
         unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     }
+    if reaction == "own handlers" {
+        extern "C" fn nothing(_signal: libc::c_int) {}
+        for signal in [libc::SIGUSR1, libc::SIGSEGV] {
+            // SAFETY: The function does nothing.
+            unsafe { libc::signal(signal, nothing as *const () as libc::sighandler_t) };
+        }
+    }
+    let started = MonotonicNanos::now();
     let (signals, inputs) = StopSignals::install()?;
     let chord = if reaction == "bound-to-z" {
         "Ctrl+Z"
@@ -97,9 +110,10 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
         "Ctrl+R"
     };
     let keyboard = Keyboard::open(io::stdin(), &binding(chord), &signals)?;
+    let opened = MonotonicNanos::now();
     report("open");
     let mut react = Some(reaction);
-    take(&inputs, || {
+    take(&inputs, started, |request| {
         match react.take() {
             Some("error") => return Err("the session failed".into()),
             Some("panic") => panic!("the session panicked"),
@@ -118,6 +132,14 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
                 report("other thread panicked");
             }
             Some("stall") => stall(),
+            Some("chatter") => {
+                thread::spawn(chatter);
+            }
+            Some("fork") => fork(),
+            Some("typed early") => {
+                let ahead = Duration::from_nanos(opened.0 - request.detected.0);
+                report(format!("typed early: {}", ahead >= ANSWER_DELAY));
+            }
             _ => {}
         }
         Ok(())
@@ -138,19 +160,25 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
 
 fn take(
     inputs: &Receiver<Input>,
-    mut requested: impl FnMut() -> Result<(), Box<dyn Error>>,
+    started: MonotonicNanos,
+    mut requested: impl FnMut(RecordingRequest) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
+    let check = |detected: MonotonicNanos| {
+        assert!(started <= detected && detected <= MonotonicNanos::now());
+    };
     loop {
         match inputs.recv()? {
             Input::Request(request) => {
+                check(request.detected);
                 report(format!("request from {:?}", request.source));
-                requested()?;
+                requested(request)?;
             }
             Input::Stop(stop) => {
+                check(stop.detected);
                 report(format!("stop by {:?}", stop.cause));
                 return Ok(());
             }
-            Input::KeyboardFailed(error) => return Err(error.into()),
+            Input::Failed(error) => return Err(error.into()),
         }
     }
 }
@@ -201,6 +229,28 @@ fn stall() {
         }
     }
     report("stalled");
+}
+
+/// Never stops writing to the terminal.
+fn chatter() {
+    let mut terminal = File::options().write(true).open("/dev/tty").unwrap();
+    report("chattering");
+    loop {
+        terminal.write_all(&[b'.'; 512]).unwrap();
+    }
+}
+
+/// A child process that ends without a program of its own, as in some libraries.
+fn fork() {
+    // SAFETY: The child only ends. That runs what was registered for the end.
+    let child = unsafe {
+        match libc::fork() {
+            0 => libc::exit(0),
+            child => Pid::from_raw(child).unwrap(),
+        }
+    };
+    waitpid(Some(child), WaitOptions::empty()).unwrap();
+    report("child ended");
 }
 
 /// Runs one job and obeys `fg` and `bg`, which it reads from the terminal.

@@ -19,7 +19,7 @@
 //!     // Between two frame groups, without waiting:
 //!     match inputs.try_recv() {
 //!         Ok(Input::Request(request)) => println!("requested at {:?}", request.detected),
-//!         Ok(Input::Stop(_) | Input::KeyboardFailed(_)) => break,
+//!         Ok(Input::Stop(_) | Input::Failed(_)) => break,
 //!         Err(_) => {}
 //!     }
 //! }
@@ -67,8 +67,8 @@ pub enum Input {
     /// Sent for every cause. Only the first one matters, and later ones must not end
     /// the session any faster.
     Stop(StopRequest),
-    /// No further keys will arrive. The terminal was restored as far as possible.
-    KeyboardFailed(std::io::Error),
+    /// Keys or signals can no longer be noticed, so the session should end.
+    Failed(std::io::Error),
 }
 
 /// Somebody or something asked the session to stop.

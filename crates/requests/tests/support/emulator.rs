@@ -26,6 +26,8 @@ const PATIENCE: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, PartialEq)]
 pub enum Protocol {
     Complete,
+    /// Without the key of the base layout.
+    WithoutLayouts,
     WithoutReleases,
     Unknown,
     /// Answers nothing at all.
@@ -39,12 +41,13 @@ pub struct Emulator {
     program_side: Option<OwnedFd>,
     before: Termios,
     protocol: Protocol,
-    /// The active features and those that were active before.
-    pub features: Vec<u32>,
+    /// The active features of the protocol.
+    pub features: u32,
     pub marks_pastes: bool,
-    normal: (Vec<u32>, bool),
-    /// Typed right before every answer about the kind of terminal.
-    pub typed_before_answer: &'static str,
+    normal: (u32, bool),
+    /// Typed right before the first answer, the second and so on.
+    pub typed_before_answers: Vec<&'static str>,
+    pub answer_delay: Duration,
     output: Vec<u8>,
     child: Child,
     reports: File,
@@ -56,16 +59,11 @@ pub struct Emulator {
 
 impl Emulator {
     pub fn start(program: &str, protocol: Protocol) -> Self {
-        Self::start_in(program, protocol, vec![0], false)
+        Self::start_in(program, protocol, 0, false)
     }
 
     /// Starts `program` in a terminal that other programs have used before.
-    pub fn start_in(
-        program: &str,
-        protocol: Protocol,
-        features: Vec<u32>,
-        marks_pastes: bool,
-    ) -> Self {
+    pub fn start_in(program: &str, protocol: Protocol, features: u32, marks_pastes: bool) -> Self {
         let screen =
             openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
         grantpt(&screen).unwrap();
@@ -102,10 +100,11 @@ impl Emulator {
             before,
             program_side: Some(program_side),
             protocol,
-            normal: (features.clone(), marks_pastes),
+            normal: (features, marks_pastes),
             features,
             marks_pastes,
-            typed_before_answer: "",
+            typed_before_answers: Vec::new(),
+            answer_delay: Duration::ZERO,
             output: Vec::new(),
             child,
             reports: reports.into(),
@@ -150,18 +149,17 @@ impl Emulator {
 
     pub fn wait_for_key_mode(&mut self) {
         self.wait_until("key mode", |this| {
-            this.features.last() == Some(&3) && this.marks_pastes && this.is_changed()
+            this.features & 0b11 == 0b11 && this.marks_pastes && this.is_changed()
         });
     }
 
-    pub fn wait_for_features(&mut self, features: &[u32]) {
+    pub fn wait_for_features(&mut self, features: u32) {
         self.wait_until("change of features", |this| this.features == features);
     }
 
     pub fn wait_for_normal_mode(&mut self) {
         self.wait_until("normal mode", |this| {
-            (&this.features, this.marks_pastes) == (&this.normal.0, this.normal.1)
-                && !this.is_changed()
+            (this.features, this.marks_pastes) == this.normal && !this.is_changed()
         });
     }
 
@@ -232,6 +230,9 @@ impl Emulator {
         while let Some(sequence) = self.next_sequence() {
             self.obey(&sequence);
         }
+        // Only a sequence that is not complete is still needed.
+        let rest = self.output.iter().rposition(|&byte| byte == b'\x1b');
+        self.output.drain(..rest.unwrap_or(self.output.len()));
     }
 
     fn next_sequence(&mut self) -> Option<String> {
@@ -245,18 +246,29 @@ impl Emulator {
     }
 
     fn obey(&mut self, sequence: &str) {
-        let knows_protocol = matches!(
-            self.protocol,
-            Protocol::Complete | Protocol::WithoutReleases
-        );
-        let supported = if self.protocol == Protocol::Complete {
-            3
-        } else {
-            1
+        let supported = match self.protocol {
+            Protocol::Complete => Some(0b111),
+            Protocol::WithoutLayouts => Some(0b011),
+            Protocol::WithoutReleases => Some(0b001),
+            Protocol::Unknown => None,
+            Protocol::Silent => return,
+        };
+        let new_features = || {
+            sequence
+                .strip_prefix('=')?
+                .strip_suffix('u')?
+                .parse::<u32>()
+                .ok()
         };
         match sequence {
-            _ if self.protocol == Protocol::Silent => {}
-            "c" => self.press(&format!("{}\x1b[?62;4c", self.typed_before_answer)),
+            "c" => {
+                let typed = match self.typed_before_answers.is_empty() {
+                    true => "",
+                    false => self.typed_before_answers.remove(0),
+                };
+                std::thread::sleep(self.answer_delay);
+                self.press(&format!("{typed}\x1b[?62;4c"));
+            }
             "?2004$p" => self.press(if self.marks_pastes {
                 "\x1b[?2004;1$y"
             } else {
@@ -264,12 +276,12 @@ impl Emulator {
             }),
             "?2004h" => self.marks_pastes = true,
             "?2004l" => self.marks_pastes = false,
-            _ if !knows_protocol => {}
-            "?u" => self.press(&format!("\x1b[?{}u", self.features.last().unwrap())),
-            ">3u" => self.features.push(3 & supported),
-            "=3u" => *self.features.last_mut().unwrap() = 3 & supported,
-            "<u" => {
-                self.features.pop();
+            "?u" if supported.is_some() => {
+                self.press(&format!("\x1b[?{}u", self.features));
+            }
+            "?u" => {}
+            _ if let Some(new) = new_features() => {
+                self.features = supported.map_or(self.features, |supported| new & supported);
             }
             _ => panic!("unexpected sequence {sequence:?}"),
         }
