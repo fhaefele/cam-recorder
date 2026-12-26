@@ -442,8 +442,9 @@ impl<'a> CameraProcess<'a> {
     /// go on. While the cameras are being opened this can take long.
     ///
     /// The groups that arrive meanwhile keep their slots, so images are lost if more
-    /// of them wait than slots are free. Whoever needs all calls [`Self::next`] until
-    /// [`Event::Stopped`] first.
+    /// of them wait than slots are free. Without a request to stop, only the counters of
+    /// the board show them, because no [`CaptureEnd`] comes. Whoever needs all images or
+    /// their counts calls [`Self::next`] until [`Event::Stopped`] first.
     pub fn finish(mut self) -> End {
         self.end(true)
     }
