@@ -47,9 +47,15 @@ impl Ledger {
         }
     }
 
-    /// The number that the next grant will have.
-    pub fn next_number(&self) -> u64 {
-        self.next_number
+    /// The number of the first grant for a camera process that gets the pool now.
+    ///
+    /// Fails with the number of granted slots if there are any. The new process
+    /// will not know them, so nobody would ever return them.
+    pub fn first_number_for_new_process(&self) -> Result<u64, u32> {
+        match self.granted {
+            0 => Ok(self.next_number),
+            granted => Err(granted),
+        }
     }
 
     pub fn grant(&mut self) -> Option<Grant> {

@@ -144,8 +144,9 @@ impl ImagePool {
         &self.slots.memory
     }
 
-    pub(crate) fn next_number(&self) -> u64 {
-        self.ledger.lock().next_number()
+    /// See [`Ledger::first_number_for_new_process`].
+    pub(crate) fn first_number_for_new_process(&self) -> Result<u64, u32> {
+        self.ledger.lock().first_number_for_new_process()
     }
 
     /// Lets the camera process fill one more slot, if one is free.

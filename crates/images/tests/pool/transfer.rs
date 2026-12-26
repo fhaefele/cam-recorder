@@ -286,6 +286,35 @@ fn a_new_camera_process_refuses_the_grants_of_the_previous_one() {
 }
 
 #[test]
+fn a_pool_with_granted_slots_is_not_sent() {
+    let pool = small_pool(4);
+    let first = connect(&pool);
+    while let Some(grant) = pool.grant() {
+        first.add_grant(grant).unwrap();
+    }
+    let _kept = pool.accept(fill(&first, 5, &[Camera1])).unwrap();
+    drop(first);
+
+    let (recorder, camera) = UnixStream::pair().unwrap();
+    assert_eq!(
+        pool.send_to(&recorder).unwrap_err().to_string(),
+        "cannot give the image slots to a camera process: 3 of them are still granted"
+    );
+    camera.set_nonblocking(true).unwrap();
+    assert!(matches!(
+        CameraPool::receive_from(&camera),
+        Err(ReceiveError::Io(error)) if error.kind() == ErrorKind::WouldBlock
+    ));
+
+    pool.reclaim_granted();
+    let second = connect(&pool);
+    let granted = std::iter::from_fn(|| pool.grant())
+        .map(|grant| second.add_grant(grant).unwrap())
+        .count();
+    assert_eq!(granted, 3);
+}
+
+#[test]
 fn a_grant_issued_while_the_pool_is_on_its_way_is_valid() {
     let pool = small_pool(1);
     let (recorder, camera) = UnixStream::pair().unwrap();

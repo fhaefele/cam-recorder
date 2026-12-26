@@ -56,14 +56,22 @@ impl ImagePool {
     /// refuses them, because their slots may hold images by now. Grants issued
     /// from here on are valid, even if the pool has not arrived yet. Send them
     /// after the pool.
-    pub fn send_to(&self, socket: &UnixStream) -> io::Result<()> {
+    ///
+    /// A slot that is still granted would be lost, because the new process does
+    /// not know about it. If there is one, nothing is sent and the call fails
+    /// with [`SendError::SlotsGranted`]. [Reclaim](Self::reclaim_granted) the
+    /// slots of the previous process first.
+    pub fn send_to(&self, socket: &UnixStream) -> Result<(), SendError> {
+        let next_number = self
+            .first_number_for_new_process()
+            .map_err(|granted| SendError::SlotsGranted { granted })?;
         let message = encode(&PoolDescription {
             generation: self.generation(),
             slots: self.slots(),
-            next_number: self.next_number(),
+            next_number,
             layout: self.layout().clone(),
         });
-        send(socket, &message, self.memory())
+        send(socket, &message, self.memory()).map_err(SendError::Io)
     }
 }
 
@@ -184,6 +192,38 @@ fn decode(message: &[u8; MESSAGE_BYTES]) -> Option<PoolDescription> {
         next_number,
         layout: SlotLayout::new(&shapes).ok()?,
     })
+}
+
+/// The camera process did not get the pool.
+#[derive(Debug)]
+pub enum SendError {
+    /// Slots are granted already, to an earlier camera process or too early.
+    SlotsGranted {
+        granted: u32,
+    },
+    Io(io::Error),
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SlotsGranted { granted } => write!(
+                f,
+                "cannot give the image slots to a camera process: \
+                 {granted} of them are still granted"
+            ),
+            Self::Io(_) => f.write_str("cannot give the image slots to a camera process"),
+        }
+    }
+}
+
+impl Error for SendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::SlotsGranted { .. } => None,
+            Self::Io(error) => Some(error),
+        }
+    }
 }
 
 /// The recorder's pool did not arrive or cannot be used.

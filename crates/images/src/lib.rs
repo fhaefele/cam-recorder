@@ -22,6 +22,9 @@
 //! - Each grant is accepted once and only for the slot, pool and cameras it was
 //!   issued for. Everything else is an [`InvalidMessage`] and changes nothing.
 //! - A retained slot is not granted again before its last lease ends.
+//! - A camera process accepts only grants issued after the pool was sent to it,
+//!   and each of them once. A pool with granted slots cannot be sent, so no slot
+//!   is lost between two processes.
 //! - Neither process can resize the memory, and the recorder owns it. If the
 //!   camera process ends, all images stay readable.
 //! - Shared memory is accessed only as atomic words and copied from there. A
@@ -65,7 +68,7 @@ mod test_support;
 
 pub use camera_side::{BeginError, CameraPool, ImageWriter, SlotWriter, WrongImageSize};
 pub use grant::{FilledSlot, Grant, InvalidMessage};
-pub use handover::ReceiveError;
+pub use handover::{ReceiveError, SendError};
 pub use layout::{ImageShape, SlotLayout, TooLarge};
 pub use ledger::Usage;
 pub use pool::{AllocateError, CameraImage, Image, ImageLease, ImagePool, PageResidence};
