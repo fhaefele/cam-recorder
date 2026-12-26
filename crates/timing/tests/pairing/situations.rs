@@ -423,6 +423,39 @@ fn a_skip_that_shows_up_too_late_is_not_an_excuse() {
 }
 
 #[test]
+fn a_lag_that_jumps_without_a_pause_of_the_camera_is_not_an_excuse() {
+    // Camera 0 is 1 ms late for longer than any tolerated delay from the start
+    // on. Camera 1 skips a pulse, which its early frames hide until one of them
+    // comes 2.45 ms later than the one before. Its lag is then most of a period,
+    // but the pulse was skipped long before.
+    let skip = 5;
+    let revealed = START + 2;
+    let end = START + 30;
+    let hidden = vec![-2_450_000; revealed - skip];
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(end).delayed(0, vec![MS; revealed + 5]),
+            Camera::steady(end)
+                .delayed(0, vec![1_200_000; skip])
+                .delayed(skip + 1, hidden)
+                .skipping(&[skip]),
+        ],
+    );
+    let (monitor, _, fault) = run(&rig);
+    let fault = fault.unwrap();
+    assert_eq!(fault.cause, different(&[1]));
+    assert_eq!(fault.first_group() as usize, revealed);
+    assert!(fault.groups[0].frames[1].lag_ns > Some(3_750_000));
+    assert_eq!(fault.missing, []);
+    assert!(rig.is_torn(START));
+    assert_eq!(
+        judge(START..START + 1, &monitor, &rig.audit()),
+        SegmentProof::Refuted
+    );
+}
+
+#[test]
 fn a_lag_between_two_pulses_proves_no_number_of_missing_frames() {
     let skip = START + 5;
     let mut skipping = Camera::steady(START + 30).skipping(&[skip]);

@@ -105,7 +105,8 @@ pub struct PairingFault {
     /// [settling](PairingMonitor::settling_groups).
     pub groups: Vec<GroupEvidence>,
     /// Frames that this fault proves to be missing, by camera. A lag proves them
-    /// only if it began with more than three quarters of a period and is within a
+    /// only if it began with more than three quarters of a period, the camera
+    /// itself paused for as much longer than a period, and the lag is within a
     /// quarter of a period of a whole number of periods.
     pub missing: Vec<FramesMissing>,
 }
@@ -465,16 +466,20 @@ impl PairingMonitor {
             recovers &= closest.is_none_or(|closest: i128| closest - phase_ns >= recovery);
             closest = Some(closest.map_or(phase_ns, |closest| closest.min(phase_ns)));
         }
-        let first_lag_ns = run.last().and_then(|&(first, _)| {
-            let group = self.open.iter().find(|group| group.index == first)?;
-            group.lag_ns(camera)
+        let most_of_a_period = |ns: i128| 4 * ns > 3 * i128::from(self.period_ns);
+        let began_with_jump = run.last().is_some_and(|&(first, _)| {
+            let group = self.open.iter().find(|group| group.index == first);
+            group.is_some_and(|group| {
+                let interval_ns = group.frames[camera].interval_ns.map(i128::from);
+                group.lag_ns(camera).is_some_and(most_of_a_period)
+                    && interval_ns.is_some_and(|ns| most_of_a_period(ns - group.period_ns))
+            })
         });
         LateRun {
             first_group: run.last().map_or(self.received, |&(group, _)| group),
             groups: run.len() as u64,
             is_skip: !recovers || run.len() as u64 > self.longest_delay,
-            began_with_jump: first_lag_ns
-                .is_some_and(|lag_ns| 4 * lag_ns > 3 * i128::from(self.period_ns)),
+            began_with_jump,
         }
     }
 
@@ -553,9 +558,9 @@ struct LateRun {
     groups: u64,
     /// The lag does not end the way a delay does.
     is_skip: bool,
-    /// The first late frame was behind by most of a period at once, as after a
-    /// skip. A lag that only crosses the limit can also mean that the expected
-    /// time was wrong and that the camera skipped a pulse long before.
+    /// The first late frame was behind by most of a period and came later after
+    /// its predecessor by as much, as after a skip. A lag alone can also mean that
+    /// the expected time was wrong and that the camera skipped a pulse long before.
     began_with_jump: bool,
 }
 
