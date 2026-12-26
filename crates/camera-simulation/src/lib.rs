@@ -18,11 +18,13 @@ use std::env;
 
 pub use board::Board;
 pub use cameras::{
-    BUFFERS, FIRST_PULSE_COUNT, SimulatedCameras, SimulatedDriver, SimulatedImage, TOLERANCE,
-    readout_us,
+    BUFFERS, FIRST_PULSE_COUNT, JITTER_NS, SimulatedCameras, SimulatedDriver, SimulatedImage,
+    TOLERANCE, readout_us,
 };
 pub use picture::{sample, stored};
-pub use script::{DifferentSetting, Fault, Incident, Pace, Script, Setting, Step};
+pub use script::{
+    DifferentSetting, Fault, Incident, Moment, Pace, PlannedFault, Script, Setting, Step,
+};
 
 /// The `main` of a camera program with simulated cameras.
 ///

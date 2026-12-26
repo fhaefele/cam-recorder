@@ -133,6 +133,19 @@ impl Recorder {
         }
     }
 
+    /// Everything that the process sent before it handled this call. The counters
+    /// are left out. A capture has to run.
+    pub fn until_now(&mut self) -> Vec<FromCameras> {
+        self.send(ToCameras::ReturnPool);
+        let mut messages = Vec::new();
+        loop {
+            match self.next() {
+                FromCameras::PoolReturned(_) => return messages,
+                message => messages.push(message),
+            }
+        }
+    }
+
     pub fn wait(&mut self) -> ExitStatus {
         eventually("the end of the camera process", || {
             self.process.try_wait().unwrap()

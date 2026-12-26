@@ -1,5 +1,6 @@
 //! The camera process, seen from the other end of its socket.
 
+mod counts;
 mod recorder;
 #[path = "../support/mod.rs"]
 mod support;
@@ -17,7 +18,8 @@ use cam_recorder_camera_protocol::{
     InputSample, Role, StartCapture, ToCameras, VERSION, encode,
 };
 use cam_recorder_camera_simulation::{
-    BUFFERS, DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, Pace, Script, Setting, Step,
+    BUFFERS, DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, JITTER_NS, Pace, PlannedFault,
+    Script, Setting, Step,
 };
 use cam_recorder_model::CameraName::{self, Camera1, Camera2, Camera3};
 use proptest::prelude::*;
@@ -97,7 +99,8 @@ fn two_captures_deliver_every_image_and_count_every_pulse() {
             );
             times.push(facts(&group.frames[&Camera2]).transferred_ns);
         }
-        assert!(times.is_sorted_by(|a, b| b - a == 5_000_000), "{times:?}");
+        let on_time = |a: &u64, b: &u64| (b - a).abs_diff(5_000_000) <= 2 * JITTER_NS;
+        assert!(times.is_sorted_by(on_time), "{times:?}");
 
         let (rest, end) = stop(&mut recorder);
         (pulse, received) = (pulse + rest, received + rest);
@@ -186,11 +189,11 @@ fn the_facts_show_what_the_script_did_to_the_images() {
         let times: Vec<_> = camera(name).map(|facts| facts.transferred_ns).collect();
         times
             .windows(2)
-            .map(|pair| (pair[1] - pair[0]) / 1000)
+            .map(|pair| (pair[1] - pair[0] + 500_000) / 1_000_000)
             .collect()
     };
-    assert_eq!(intervals(Camera2)[..3], [5000, 10_000, 5000]);
-    assert_eq!(intervals(Camera3)[3..], [5000, 7000, 3000]);
+    assert_eq!(intervals(Camera2)[..3], [5, 10, 5]);
+    assert_eq!(intervals(Camera3)[3..], [5, 7, 3]);
     close(recorder);
 }
 
@@ -236,14 +239,9 @@ fn images_wait_in_the_driver_while_no_slot_is_free() {
     let (_, first) = recorder.group(&pool);
     // The only slot is in use now, so no further group can come.
     std::thread::sleep(Duration::from_millis(50));
-    recorder.send(ToCameras::LowerAcknowledgement);
-    loop {
-        match recorder.next() {
-            FromCameras::AcknowledgementLowered(_) => break,
-            FromCameras::Started(Ok(_)) => {}
-            other => panic!("unexpected {other:?}"),
-        }
-    }
+    let messages = recorder.until_now();
+    let started = |message: &_| matches!(message, FromCameras::Started(Ok(_)));
+    assert!(messages.iter().all(started), "{messages:?}");
     drop(first);
     let (group, _) = recorder.group(&pool);
     assert_eq!(numbers(&group.frames), [2, 2]);
@@ -303,7 +301,6 @@ fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
         (ToCameras::Start(START), "no camera is open"),
         (ToCameras::Stop(STOP), "no camera is open"),
         (pulse(1), "no camera is open"),
-        (ToCameras::LowerAcknowledgement, "no camera is open"),
     ] {
         recorder.send(message);
         assert_eq!(refused(recorder.next()), expected);
@@ -384,7 +381,7 @@ fn an_acknowledgement_pulse_ends_by_itself_after_its_length() {
 #[test]
 fn a_failed_acknowledgement_is_lowered_nevertheless() {
     let script = Script {
-        faults: vec![(
+        faults: vec![PlannedFault::new(
             Step::RaiseAcknowledgement,
             Fault::Fail("the output stays".to_owned()),
         )],
@@ -410,7 +407,7 @@ fn a_failed_acknowledgement_is_lowered_nevertheless() {
 #[test]
 fn a_slow_answer_does_not_hold_up_groups() {
     let script = Script {
-        faults: vec![(
+        faults: vec![PlannedFault::new(
             Step::RaiseAcknowledgement,
             Fault::Slow(Duration::from_millis(300)),
         )],
@@ -470,7 +467,10 @@ fn the_front_input_arrives_in_order_with_its_edges() {
 #[test]
 fn a_front_input_that_cannot_be_read_is_reported() {
     let script = Script {
-        faults: vec![(Step::ReadFrontInput, Fault::Fail("no level".to_owned()))],
+        faults: vec![PlannedFault::new(
+            Step::ReadFrontInput,
+            Fault::Fail("no level".to_owned()),
+        )],
         ..Script::default()
     };
     let mut recorder = Recorder::start(script);
@@ -508,7 +508,7 @@ fn a_recorder_that_does_not_read_ends_the_process() {
     let mut recorder = Recorder::start(bench.script());
     recorder.open(&request(2));
     // Nobody reads the answers. Writing fails when the process has ended.
-    let request = encode(ToCameras::LowerAcknowledgement).unwrap();
+    let request = encode(ToCameras::ReturnPool).unwrap();
     while recorder.socket.write_all(&request).is_ok() {}
     let code = recorder.wait().code();
     assert_eq!(code, Some(ExitReason::RecorderNotReading.code()));
@@ -533,7 +533,7 @@ fn a_hanging_call_does_not_keep_the_process_or_its_outputs_alive() {
         std::thread::spawn(move || {
             let bench = Bench::new();
             let mut recorder = Recorder::start(Script {
-                faults: vec![(step, Fault::Hang)],
+                faults: vec![PlannedFault::new(step, Fault::Hang)],
                 ..bench.script()
             });
             let _pool = recorder.default_capture(&request(2));

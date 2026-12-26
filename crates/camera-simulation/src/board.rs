@@ -1,3 +1,4 @@
+use crate::Step;
 use std::{
     fs::{File, TryLockError},
     io::{self, Write},
@@ -12,14 +13,17 @@ use std::{
 pub struct Board {
     pub pulses_running: bool,
     pub acknowledgement_high: bool,
+    /// Whether the last process that opened the board has given it back.
+    pub closed: bool,
     /// All changes and calls, oldest first. Of the frequent calls, which read
-    /// images and levels, it has only those with a fault.
+    /// images and levels, it has only those with a planned fault.
     pub log: Vec<String>,
 }
 
 pub(crate) const PULSES_ON: &str = "pulses on";
 pub(crate) const PULSES_OFF: &str = "pulses off";
 pub(crate) const ACKNOWLEDGEMENT_HIGH: &str = "acknowledgement high";
+pub(crate) const CLOSED: &str = "closed";
 pub(crate) const ACKNOWLEDGEMENT_LOW: &str = "acknowledgement low";
 
 impl Board {
@@ -32,20 +36,24 @@ impl Board {
                 PULSES_OFF => board.pulses_running = false,
                 ACKNOWLEDGEMENT_HIGH => board.acknowledgement_high = true,
                 ACKNOWLEDGEMENT_LOW => board.acknowledgement_high = false,
+                CLOSED => board.closed = true,
                 _ => {}
+            }
+            if line == begun(Step::Open) {
+                board.closed = false;
             }
             board.log.push(line.to_owned());
         }
         Ok(board)
     }
 
-    /// Whether this step was begun, by its name in [`Step`](crate::Step).
-    pub fn has_begun(&self, step: crate::Step) -> bool {
+    /// Whether this step was begun, by its name in [`Step`].
+    pub fn has_begun(&self, step: Step) -> bool {
         self.log.contains(&begun(step))
     }
 }
 
-pub(crate) fn begun(step: crate::Step) -> String {
+pub(crate) fn begun(step: Step) -> String {
     format!("begin {step:?}")
 }
 
