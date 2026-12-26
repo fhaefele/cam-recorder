@@ -252,6 +252,10 @@ pub struct CounterReport {
 
 /// Counters of the board for one camera, as read. They start at any value and
 /// some wrap, so only differences mean something.
+///
+/// `pulses_out`, `missed_triggers` and `missing_response` belong to a generator. They
+/// are [`CounterReading::Unavailable`] for a camera that listens to the generator of
+/// another one, because the board compares its images with its own idle generator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CameraCounters {
     pub packet_buffer_overflows: CounterReading,
