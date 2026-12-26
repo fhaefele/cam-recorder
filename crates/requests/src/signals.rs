@@ -62,6 +62,28 @@ impl std::fmt::Debug for Handlers {
     }
 }
 
+/// At most one exists. Whoever installs handlers for a session holds it until all of them
+/// are gone, or the next session would take them for those of a library.
+#[derive(Debug)]
+pub struct Installed(());
+
+static IS_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+impl Installed {
+    pub fn claim() -> io::Result<Self> {
+        match IS_INSTALLED.swap(true, Ordering::AcqRel) {
+            true => Err(io::Error::other("the recorder already handles signals")),
+            false => Ok(Self(())),
+        }
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        IS_INSTALLED.store(false, Ordering::Release);
+    }
+}
+
 /// Brings signals to a thread.
 ///
 /// Never freed, because a handler may still run in another thread when it is
@@ -336,7 +358,7 @@ fn action(handler: libc::sighandler_t, flags: c_int) -> libc::sigaction {
     action
 }
 
-fn current_action(signal: c_int) -> io::Result<libc::sigaction> {
+pub fn current_action(signal: c_int) -> io::Result<libc::sigaction> {
     let mut current = action(libc::SIG_DFL, 0);
     // SAFETY: Without a new action, `sigaction` only writes to `current`.
     match unsafe { libc::sigaction(signal, ptr::null(), &mut current) } {

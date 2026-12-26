@@ -11,7 +11,8 @@ use std::{
 use crate::{
     Input, MonotonicNanos, StopCause, StopRequest,
     signals::{
-        Handlers, Pipe, SignalPipe, is_ignored, refuse_to_suspend, restore_terminal_in_crash,
+        Handlers, Installed, Pipe, SignalPipe, is_ignored, refuse_to_suspend,
+        restore_terminal_in_crash,
     },
     terminal::is_closed,
 };
@@ -39,12 +40,15 @@ pub(crate) struct Handling {
     /// Here and not in the keyboard, so that they are there until the end if the
     /// terminal could not be restored when the keyboard was closed.
     _crash: Handlers,
+    /// Last, because fields are dropped in this order.
+    _installed: Installed,
 }
 
 impl StopSignals {
     /// The receiver gets the inputs of the signals and of a keyboard that is opened
     /// with them, in the order they happened.
     pub fn install() -> io::Result<(Self, Receiver<Input>)> {
+        let installed = Installed::claim()?;
         let mut signals = vec![libc::SIGINT, libc::SIGTERM];
         if !is_ignored(libc::SIGHUP)? {
             signals.push(libc::SIGHUP);
@@ -62,6 +66,7 @@ impl StopSignals {
             signals: SignalPipe::install(&signals)?,
             _no_suspension: refuse_to_suspend()?,
             _crash: restore_terminal_in_crash()?,
+            _installed: installed,
         };
         let pipe = handling.signals.pipe;
         let thread = thread::Builder::new()
@@ -115,6 +120,25 @@ fn forward(pipe: &Pipe, terminal: Option<&OwnedFd>, inputs: &Sender<Input>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signals::current_action;
+
+    #[test]
+    fn the_next_session_waits_for_all_handlers_of_the_last() {
+        // The last one that is put back.
+        let handler = || current_action(libc::SIGRTMAX()).unwrap().sa_sigaction;
+        for _ in 0..100 {
+            let (session, _inputs) = StopSignals::install().unwrap();
+            assert_ne!(handler(), libc::SIG_DFL);
+            thread::scope(|scope| {
+                let next = scope.spawn(|| {
+                    while Installed::claim().is_err() {}
+                    handler()
+                });
+                drop(session);
+                assert_eq!(next.join().unwrap(), libc::SIG_DFL);
+            });
+        }
+    }
 
     #[test]
     fn a_pipe_that_fails_is_reported() {
