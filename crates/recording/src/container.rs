@@ -349,8 +349,16 @@ struct Node {
 }
 
 enum Content {
-    Group { members: Vec<String> },
+    Group {
+        members: Vec<String>,
+        has_more: bool,
+    },
     Dataset(Dataset),
+}
+
+fn is_inside(path: &str, group: &str) -> bool {
+    let rest = path.strip_prefix(group);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// An HDF5 file. Paths start with `/` and have no final `/`.
@@ -378,7 +386,7 @@ impl Container {
         };
         Ok(Self {
             file: file.clone(),
-            root,
+            root: root.links,
             group_blocks: reader.group_blocks,
             nodes: BTreeMap::new(),
         })
@@ -407,6 +415,7 @@ impl Container {
             attributes: object.attributes,
             content: Content::Group {
                 members: Vec::new(),
+                has_more: false,
             },
         };
         self.nodes.insert(format!("/{name}"), node);
@@ -437,7 +446,7 @@ impl Container {
         pending.extend(found);
         while let Some((path, address, depth)) = pending.pop() {
             let of_path = |error: Unreadable| Unreadable(format!("{path}: {error}"));
-            let origin = if path == "/Video" || path.starts_with("/Video/") {
+            let origin = if is_inside(&path, "/Video") {
                 Origin::Recorder
             } else {
                 Origin::Anybody
@@ -447,10 +456,11 @@ impl Container {
                 content,
             } = reader.object(address, origin).map_err(of_path)?;
             let content = match content {
-                structure::Content::Group(links) => {
-                    let (members, found) = members_of(&path, depth, links)?;
+                structure::Content::Group(found) => {
+                    let has_more = found.has_more;
+                    let (members, found) = members_of(&path, depth, found.links)?;
                     pending.extend(found);
-                    Content::Group { members }
+                    Content::Group { members, has_more }
                 }
                 structure::Content::Dataset(parts) => {
                     Content::Dataset(Dataset::describe(*parts).map_err(of_path)?)
@@ -469,10 +479,20 @@ impl Container {
         Ok(())
     }
 
+    /// The indexed groups inside a group that can have members which the index
+    /// does not count.
+    pub(crate) fn groups_with_more(&self, path: &str) -> impl Iterator<Item = &str> {
+        let has_more = |node: &Node| matches!(node.content, Content::Group { has_more: true, .. });
+        self.nodes
+            .iter()
+            .filter(move |(name, node)| has_more(node) && is_inside(name, path))
+            .map(|(name, _)| name.as_str())
+    }
+
     /// The names in an indexed group, or `None` if there is no such group.
     pub(crate) fn members(&self, path: &str) -> Option<&[String]> {
         match &self.nodes.get(path)?.content {
-            Content::Group { members } => Some(members),
+            Content::Group { members, .. } => Some(members),
             Content::Dataset(_) => None,
         }
     }

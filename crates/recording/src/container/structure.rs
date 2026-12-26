@@ -94,8 +94,17 @@ pub(super) struct Object {
     pub(super) content: Content,
 }
 
+/// What the index of a group says.
+pub(super) struct Members {
+    pub(super) links: Vec<(String, Link)>,
+    /// Something follows the last entry in a block of the index, such as members
+    /// that a smaller number of entries hides. Old versions of HDF5 also leave
+    /// remains there.
+    pub(super) has_more: bool,
+}
+
 pub(super) enum Content {
-    Group(Vec<(String, Link)>),
+    Group(Members),
     Dataset(Box<DatasetParts>),
     Neither,
 }
@@ -243,7 +252,10 @@ impl Reader<'_> {
             for message in read_dense_links(&info, &SIZES, self)?.whole()? {
                 links.push(link(message)?);
             }
-            return Ok(Content::Group(links));
+            return Ok(Content::Group(Members {
+                links,
+                has_more: false,
+            }));
         }
         let (Some(space), Some(datatype), Some(layout)) = (
             find(messages::MSG_DATASPACE),
@@ -362,27 +374,29 @@ impl Reader<'_> {
         address: u64,
         size: Option<u64>,
         used: impl Fn(&[u8]) -> Result<u64>,
+        has_more: &mut bool,
     ) -> Result<Vec<u8>> {
         let Some(size) = size else {
             return self.block(address, 24, used);
         };
         let mut block = self.exactly(address, size)?;
         let used = used(&block)? as usize;
-        if block.get(used..).ok_or(CUT)?.iter().any(|&byte| byte != 0) {
-            return Err("the index of an HDF5 group has more entries than it says".into());
-        }
+        let rest = block.get(used..).ok_or(CUT)?;
+        *has_more |= rest.iter().any(|&byte| byte != 0);
         block.truncate(used);
         Ok(block)
     }
 
-    fn symbol_table(&mut self, tree: u64, heap: u64) -> Result<Vec<(String, Link)>> {
+    fn symbol_table(&mut self, tree: u64, heap: u64) -> Result<Members> {
         let heap = LocalHeapHeader::decode(&self.exactly(heap, 32)?, 8, 8)?;
         let names = self.exactly(heap.data_addr, heap.data_size)?;
         let mut links = Vec::new();
+        let mut has_more = false;
         let mut pending = vec![(tree, None)];
         while let Some((address, level)) = pending.pop() {
             let size = self.group_blocks.map(|blocks| blocks.tree_node);
-            let block = self.index_block(address, size, |start| TreeNode::bytes(start, 8))?;
+            let used = |start: &[u8]| TreeNode::bytes(start, 8);
+            let block = self.index_block(address, size, used, &mut has_more)?;
             let node = TreeNode::decode(block, TreeKind::Group, level)?;
             if let Some(below) = node.level.checked_sub(1) {
                 for index in (0..node.children).rev() {
@@ -393,8 +407,8 @@ impl Reader<'_> {
             for index in 0..node.children {
                 let child = node.child(index)?;
                 let size = self.group_blocks.map(|blocks| blocks.leaf);
-                let entries_end = |start: &[u8]| Ok(8 + 40 * u64::from(u16_at(start, 6)?));
-                let block = self.index_block(child, size, entries_end)?;
+                let used = |start: &[u8]| Ok(8 + 40 * u64::from(u16_at(start, 6)?));
+                let block = self.index_block(child, size, used, &mut has_more)?;
                 for entry in SymbolTableNode::decode(&block, 8, 8, u16::MAX)?.entries {
                     let name = local_heap_get_bytes(&names, entry.name_offset)?;
                     let link = match entry.cache {
@@ -413,7 +427,7 @@ impl Reader<'_> {
                 }
             }
         }
-        Ok(links)
+        Ok(Members { links, has_more })
     }
 }
 

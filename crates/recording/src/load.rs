@@ -48,6 +48,10 @@ impl Loader<'_> {
             layout: self.known_attributes(VIDEO, &layout::VIDEO),
             ..Contents::default()
         };
+        for group in self.container.groups_with_more(VIDEO) {
+            let problem = "the index of this group has more entries than it says";
+            self.findings.add(Impact::Evidence, group, problem);
+        }
         if let Some(recording) = self.group(VIDEO, "recording", Some(Impact::Images)) {
             contents.recording = self.known_group(&recording, &layout::RECORDING);
             contents.configuration = self.configuration(&recording);

@@ -1,6 +1,6 @@
 use crate::edit::{CONFIGURATION, Copy, Edit, fixture};
 use cam_recorder_recording::{
-    FoundLayout, OpenError, OpenProblem, Recording, StoredJson, report::Report,
+    FoundLayout, OpenError, OpenProblem, Playback, Recording, StoredJson, report::Report,
 };
 use rust_hdf5::{H5File, H5Group, H5Type};
 use std::path::Path;
@@ -463,14 +463,37 @@ fn no_member_can_disappear_from_the_index_of_a_group() {
         if valid[at + 6] == 0 {
             continue;
         }
-        found[kind] += 1;
         let mut bytes = valid.clone();
         bytes[at + 6] -= 1;
-        let problem = problem_when_opened(&copy.path, &bytes).unwrap();
-        let expected = "the index of an HDF5 group has more entries than it says";
-        assert!(problem.ends_with(expected), "{at} {problem}");
+        std::fs::write(&copy.path, bytes).unwrap();
+        // Without the group of the recording, it is not one.
+        let Ok(recording) = Recording::open(&copy.path) else {
+            continue;
+        };
+        found[kind] += 1;
+        let expected = "the index of this group has more entries than it says";
+        let mut errors = recording.findings().errors();
+        assert!(errors.any(|error| error.problem == expected), "{at}");
     }
-    assert!(found.into_iter().min() >= Some(10), "{found:?}");
+    assert!(found.into_iter().min() >= Some(9), "{found:?}");
+}
+
+/// One wrong bit in the unused space does not touch the recording.
+#[test]
+fn remains_after_the_last_member_leave_a_recording_playable() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        // The first one is that of the root group, outside the recording.
+        let index = bytes
+            .windows(8)
+            .rposition(|part| part == b"SNOD\x01\0\x01\0");
+        let after_first_entry = index.unwrap() + 8 + 40;
+        bytes[after_first_entry + 50] = 4;
+    });
+    let recording = copy.open();
+    let errors: Vec<_> = recording.findings().errors().collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(matches!(recording.playback(), Playback::Ready(_)));
+    assert!(recording.read_image(1, 4).is_ok());
 }
 
 #[test]
