@@ -1,0 +1,335 @@
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+};
+
+use cam_recorder_config::Settings;
+use cam_recorder_images::{ImageShape, SlotLayout, TooLarge};
+
+use crate::available::Available;
+
+const MIB: u128 = 1024 * 1024;
+/// Groups besides those that history and segments keep: one that is being
+/// filled, two on their way between the processes, as a filled slot or as a
+/// grant, and one that the preview may hold.
+const WORKING_GROUPS: u128 = 4;
+/// Recordings store images in chunks of this many rows.
+const CHUNK_ROWS: u128 = 256;
+/// Private memory of the recorder and the camera process, and of each writer
+/// after the first.
+const PROCESS_OVERHEAD: u128 = 512 * MIB;
+const LEAST_WRITER_OVERHEAD: u128 = 64 * MIB;
+const LEAST_MARGIN: u128 = 512 * MIB;
+const FILE_OVERHEAD: u128 = MIB;
+const FRAME_METADATA: u128 = 128;
+
+/// Estimated bytes of memory and disk space for one session.
+///
+/// The sizes have 128 bits because a session file may ask for far more than a
+/// machine can have, and the refusal shall say how much.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// The images of one segment.
+    pub completed_segment_bytes: u128,
+    /// The images kept for the pre-trigger frames of the next segment.
+    pub live_pre_trigger_bytes: u128,
+    /// The rest of the image pool: groups on their way, and alignment.
+    pub capture_working_bytes: u128,
+    /// The buffers of the camera SDK, as far as their number is known.
+    pub acquisition_buffer_bytes: u128,
+    pub writer_overhead_bytes: u128,
+    pub process_overhead_bytes: u128,
+    pub safety_margin_bytes: u128,
+    /// Everything above, with one segment per unit of `recording_capacity`.
+    pub peak_memory_bytes: u128,
+    /// The images of one recording, if compression saves nothing.
+    pub disk_artifact_bytes: u128,
+    /// All recordings that can be unfinished at once, with their metadata.
+    pub disk_total_bytes: u128,
+    /// The memory shared with the camera process, which is a part of the peak.
+    pub shared_memory_bytes: u128,
+    /// Hardware IDs of the cameras whose number of buffers is unknown.
+    pub unknown_buffer_counts: Vec<String>,
+    slots: u128,
+}
+
+impl Budget {
+    /// `buffer_counts` holds the SDK buffers of each camera by hardware ID.
+    pub fn new(
+        settings: &Settings,
+        buffer_counts: &BTreeMap<String, u64>,
+    ) -> Result<Self, EstimateTooLarge> {
+        let slot_bytes = slot_layout(settings)
+            .map_err(|TooLarge| EstimateTooLarge)?
+            .slot_bytes();
+        Self::checked(settings, slot_bytes as u128, buffer_counts).ok_or(EstimateTooLarge)
+    }
+
+    /// Returns nothing if a number does not fit into 128 bits.
+    fn checked(
+        settings: &Settings,
+        slot_bytes: u128,
+        buffer_counts: &BTreeMap<String, u64>,
+    ) -> Option<Self> {
+        let recording = &settings.recording;
+        let pre_trigger = u128::from(recording.window.pre_trigger_frames());
+        let frames = u128::from(recording.window.total_frames());
+        let capacity = u128::from(recording.recording_capacity);
+        let workers = u128::from(recording.writer_workers);
+
+        let mut group = 0_u128;
+        let mut chunked_group = 0_u128;
+        let mut buffers = 0_u128;
+        let mut unknown_buffer_counts = Vec::new();
+        for camera in settings.cameras.values() {
+            let region = camera.settings.readout_region;
+            let height = u128::from(region.height());
+            let row = u128::from(region.width())
+                .checked_mul(settings.pixel_format.bytes_per_sample() as u128)?;
+            let image = row.checked_mul(height)?;
+            let stored_rows = height.next_multiple_of(CHUNK_ROWS.min(height));
+            group = group.checked_add(image)?;
+            chunked_group = chunked_group.checked_add(row.checked_mul(stored_rows)?)?;
+            match buffer_counts.get(&camera.hardware_id) {
+                None | Some(0) => unknown_buffer_counts.push(camera.hardware_id.clone()),
+                Some(&count) => {
+                    buffers = buffers.checked_add(image.checked_mul(u128::from(count))?)?;
+                }
+            }
+        }
+
+        let segment = group.checked_mul(frames)?;
+        let live = group.checked_mul(pre_trigger)?;
+        let segments = segment.checked_mul(capacity)?;
+        let slots = capacity
+            .checked_mul(frames)?
+            .checked_add(pre_trigger + WORKING_GROUPS)?;
+        let shared = slots.checked_mul(slot_bytes)?;
+        // Slots are at least as large as their images.
+        let working = shared.checked_sub(segments.checked_add(live)?)?;
+
+        let writers = workers
+            .checked_mul(LEAST_WRITER_OVERHEAD.max(five_percent(segment)))?
+            .checked_add(workers.checked_sub(1)?.checked_mul(PROCESS_OVERHEAD)?)?;
+        let subtotal = shared
+            .checked_add(buffers)?
+            .checked_add(writers)?
+            .checked_add(PROCESS_OVERHEAD)?;
+        let margin = LEAST_MARGIN.max(five_percent(subtotal));
+
+        // Without compression, chunks reach the disk with their unused rows.
+        let artifact = match recording.gzip_compression_level {
+            0 => chunked_group.checked_mul(frames)?,
+            _ => segment,
+        };
+        let metadata = frames * settings.cameras.len() as u128 * FRAME_METADATA;
+        let file = artifact
+            .checked_add(five_percent(artifact))?
+            .checked_add(FILE_OVERHEAD + metadata)?;
+
+        Some(Self {
+            completed_segment_bytes: segment,
+            live_pre_trigger_bytes: live,
+            capture_working_bytes: working,
+            acquisition_buffer_bytes: buffers,
+            writer_overhead_bytes: writers,
+            process_overhead_bytes: PROCESS_OVERHEAD,
+            safety_margin_bytes: margin,
+            peak_memory_bytes: subtotal.checked_add(margin)?,
+            disk_artifact_bytes: artifact,
+            disk_total_bytes: file.checked_mul(capacity)?,
+            shared_memory_bytes: shared,
+            unknown_buffer_counts,
+            slots,
+        })
+    }
+
+    /// The number of image slots to allocate.
+    pub fn pool_slots(&self) -> Result<NonZeroU32, PoolTooLarge> {
+        let addressable = isize::try_from(self.shared_memory_bytes).is_ok();
+        u32::try_from(self.slots)
+            .ok()
+            .filter(|_| addressable)
+            .and_then(NonZeroU32::new)
+            .ok_or(PoolTooLarge {
+                slots: self.slots,
+                bytes: self.shared_memory_bytes,
+            })
+    }
+
+    /// Everything the machine has too little of.
+    ///
+    /// If [`Self::unknown_buffer_counts`] is not empty, more may be missing.
+    pub fn shortages(&self, available: &Available) -> Vec<Shortage> {
+        let memory = Shortage::Memory {
+            required_bytes: self.peak_memory_bytes,
+            available_bytes: available.memory_bytes,
+        };
+        let disk = Shortage::Disk {
+            required_bytes: self.disk_total_bytes,
+            available_bytes: available.disk_bytes,
+        };
+        [memory, disk]
+            .into_iter()
+            .filter(Shortage::is_real)
+            .collect()
+    }
+
+    /// Refuses a session that does not fit or whose size is not fully known.
+    ///
+    /// After this, [`Self::pool_slots`] succeeds.
+    ///
+    /// `directory` is the one of the session, for the message.
+    pub fn require(&self, available: &Available, directory: &Path) -> Result<(), CannotRecord> {
+        if let Some(hardware_id) = self.unknown_buffer_counts.first() {
+            return Err(CannotRecord::UnknownBufferCount(hardware_id.clone()));
+        }
+        let shortages = self.shortages(available);
+        if !shortages.is_empty() {
+            return Err(CannotRecord::Shortages {
+                directory: directory.to_owned(),
+                shortages,
+            });
+        }
+        self.pool_slots().map_err(CannotRecord::PoolTooLarge)?;
+        Ok(())
+    }
+}
+
+/// Five percent, rounded up to whole bytes.
+fn five_percent(bytes: u128) -> u128 {
+    bytes.div_ceil(20)
+}
+
+/// The slots that hold the images of this session.
+pub fn slot_layout(settings: &Settings) -> Result<SlotLayout, TooLarge> {
+    let shapes = settings
+        .cameras
+        .iter()
+        .map(|(&name, camera)| {
+            let region = camera.settings.readout_region;
+            Ok((name, ImageShape::new(region, settings.pixel_format)?))
+        })
+        .collect::<Result<_, TooLarge>>()?;
+    SlotLayout::new(&shapes)
+}
+
+/// Something the machine has too little of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortage {
+    Memory {
+        required_bytes: u128,
+        available_bytes: u64,
+    },
+    Disk {
+        required_bytes: u128,
+        available_bytes: u64,
+    },
+}
+
+impl Shortage {
+    fn is_real(&self) -> bool {
+        let (Self::Memory {
+            required_bytes,
+            available_bytes,
+        }
+        | Self::Disk {
+            required_bytes,
+            available_bytes,
+        }) = *self;
+        required_bytes > u128::from(available_bytes)
+    }
+}
+
+impl fmt::Display for Shortage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (what, required, available) = match self {
+            Self::Memory {
+                required_bytes,
+                available_bytes,
+            } => ("available memory", required_bytes, available_bytes),
+            Self::Disk {
+                required_bytes,
+                available_bytes,
+            } => ("free disk space", required_bytes, available_bytes),
+        };
+        write!(
+            f,
+            "record estimate exceeds {what} ({required} B required, {available} B available)"
+        )
+    }
+}
+
+/// Why a session is refused before it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CannotRecord {
+    /// The hardware ID of a camera with an unknown number of SDK buffers.
+    UnknownBufferCount(String),
+    Shortages {
+        directory: PathBuf,
+        shortages: Vec<Shortage>,
+    },
+    PoolTooLarge(PoolTooLarge),
+}
+
+impl fmt::Display for CannotRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownBufferCount(hardware_id) => {
+                write!(f, "acquisition buffer count unavailable for {hardware_id}")
+            }
+            Self::Shortages {
+                directory,
+                shortages,
+            } => {
+                write!(f, "Cannot record to {}: ", directory.display())?;
+                for (index, shortage) in shortages.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{shortage}")?;
+                }
+                Ok(())
+            }
+            Self::PoolTooLarge(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for CannotRecord {}
+
+/// The session needs an image pool that no machine can have, however much memory
+/// it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolTooLarge {
+    pub slots: u128,
+    pub bytes: u128,
+}
+
+impl fmt::Display for PoolTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the session keeps {} groups of images ({} B) at once, \
+             more than one image pool can hold",
+            self.slots, self.bytes
+        )
+    }
+}
+
+impl Error for PoolTooLarge {}
+
+/// The session needs more memory than can be counted or addressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EstimateTooLarge;
+
+impl fmt::Display for EstimateTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the images of this session need more memory than any system can address")
+    }
+}
+
+impl Error for EstimateTooLarge {}
