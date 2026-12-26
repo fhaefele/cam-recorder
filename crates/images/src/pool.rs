@@ -15,6 +15,7 @@ use cam_recorder_model::CameraName;
 
 use crate::{
     grant::{FilledSlot, Grant, InvalidMessage},
+    handover::{self, SendError},
     layout::{ImageShape, PAGE_BYTES, Placement, SlotLayout, TooLarge},
     ledger::{Ledger, Usage},
     mapping::{self, Mapping},
@@ -143,9 +144,15 @@ impl ImagePool {
         &self.slots.memory
     }
 
-    /// See [`Ledger::first_number_for_new_process`].
-    pub(crate) fn first_number_for_new_process(&self) -> Result<u64, u32> {
-        self.ledger.lock().first_number_for_new_process()
+    /// Makes every earlier handover outdated and returns the number of the new
+    /// one.
+    pub(crate) fn start_handover(&self) -> Result<u64, SendError> {
+        let mut ledger = self.ledger.lock();
+        let number = ledger
+            .start_handover()
+            .map_err(|granted| SendError::SlotsGranted { granted })?;
+        handover::announce(&self.slots.memory, number)?;
+        Ok(number)
     }
 
     /// Lets the camera process fill one more slot, if one is free.

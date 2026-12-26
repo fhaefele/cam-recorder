@@ -20,6 +20,8 @@ pub struct Ledger {
     free: Vec<u32>,
     granted: u32,
     next_number: u64,
+    /// How often the pool was handed over to a camera process.
+    handover: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,18 +49,21 @@ impl Ledger {
             free: (0..slots).rev().collect(),
             granted: 0,
             next_number: 1,
+            handover: 0,
         }
     }
 
-    /// The number of the first grant for a camera process that gets the pool now.
+    /// Starts the next handover and returns its number. All later grants belong
+    /// to it.
     ///
     /// Fails with the number of granted slots if there are any. The new process
     /// will not know them, so nobody would ever return them.
-    pub fn first_number_for_new_process(&self) -> Result<u64, u32> {
-        match self.granted {
-            0 => Ok(self.next_number),
-            granted => Err(granted),
+    pub fn start_handover(&mut self) -> Result<u64, u32> {
+        if self.granted > 0 {
+            return Err(self.granted);
         }
+        self.handover += 1;
+        Ok(self.handover)
     }
 
     pub fn grant(&mut self) -> Option<GrantId> {
@@ -69,6 +74,7 @@ impl Ledger {
         self.granted += 1;
         Some(GrantId {
             pool: self.pool,
+            handover: self.handover,
             slot,
             number,
         })
@@ -89,7 +95,8 @@ impl Ledger {
         let expected = Slot::Granted {
             number: grant.number,
         };
-        if *slot != expected {
+        // Granted slots always belong to the latest handover.
+        if *slot != expected || grant.handover != self.handover {
             return Err(InvalidMessage::NotGranted(grant));
         }
         *slot = Slot::Retained;
@@ -138,12 +145,15 @@ mod tests {
         Invent(GrantId),
         Release(usize),
         PeerDied,
+        HandOver,
     }
 
     fn step() -> impl Strategy<Value = Step> {
-        let invented = (6_u128..9, 0_u32..7, 0_u64..40).prop_map(|(pool, slot, number)| {
+        let invented = (6_u128..9, 0_u64..4, 0_u32..7, 0_u64..40);
+        let invented = invented.prop_map(|(pool, handover, slot, number)| {
             Step::Invent(GrantId {
                 pool: PoolId::from_bits(pool),
+                handover,
                 slot,
                 number,
             })
@@ -154,6 +164,7 @@ mod tests {
             2 => invented,
             5 => any::<usize>().prop_map(Step::Release),
             1 => Just(Step::PeerDied),
+            2 => Just(Step::HandOver),
         ]
     }
 
@@ -172,6 +183,7 @@ mod tests {
             let id = PoolId::from_bits(7);
             let mut ledger = Ledger::new(id, SLOTS);
             let mut issued = Vec::new();
+            let mut handovers = 0;
             let mut held = BTreeMap::new();
             let mut retained = Vec::new();
             for step in steps {
@@ -179,6 +191,7 @@ mod tests {
                     Step::Grant => match ledger.grant() {
                         Some(grant) => {
                             prop_assert!(!retained.contains(&grant.slot));
+                            prop_assert_eq!(grant.handover, handovers);
                             prop_assert_eq!(held.insert(grant.slot, grant), None);
                             issued.push(grant);
                         }
@@ -216,6 +229,13 @@ mod tests {
                     Step::Release(pick) => {
                         let slot = retained.swap_remove(pick % retained.len());
                         ledger.release(slot);
+                    }
+                    Step::HandOver if held.is_empty() => {
+                        handovers += 1;
+                        prop_assert_eq!(ledger.start_handover(), Ok(handovers));
+                    }
+                    Step::HandOver => {
+                        prop_assert_eq!(ledger.start_handover(), Err(held.len() as u32));
                     }
                     Step::PeerDied => {
                         ledger.reclaim_granted();

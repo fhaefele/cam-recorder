@@ -49,6 +49,8 @@ pub struct Grant(GrantId);
 pub struct GrantId {
     /// Which pool the slot belongs to. A changed layout gives a new pool.
     pub(crate) pool: PoolId,
+    /// Which handover of the pool the grant was issued for.
+    pub(crate) handover: u64,
     pub(crate) slot: u32,
     /// Counts the grants of a pool, so that a repeated message about an earlier
     /// use of the same slot is recognized.
@@ -102,8 +104,8 @@ pub struct FilledSlot {
     cameras: BTreeSet<CameraName>,
 }
 
-const GRANT_MARKER: [u8; 8] = *b"CRGRANT1";
-const FILLED_MARKER: [u8; 8] = *b"CRFILLD1";
+const GRANT_MARKER: [u8; 8] = *b"CRGRANT2";
+const FILLED_MARKER: [u8; 8] = *b"CRFILLD2";
 
 impl Grant {
     /// The size of an encoded grant.
@@ -204,21 +206,23 @@ fn bit(camera: CameraName) -> u8 {
 }
 
 impl GrantId {
-    const BYTES: usize = 16 + 4 + 8;
+    const BYTES: usize = 16 + 8 + 4 + 8;
 
     fn to_bytes(self) -> [u8; Self::BYTES] {
         let mut bytes = [0; Self::BYTES];
         bytes[..16].copy_from_slice(&self.pool.to_bits().to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.slot.to_le_bytes());
-        bytes[20..].copy_from_slice(&self.number.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.handover.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.slot.to_le_bytes());
+        bytes[28..].copy_from_slice(&self.number.to_le_bytes());
         bytes
     }
 
     fn from_bytes(bytes: &[u8; Self::BYTES]) -> Self {
         Self {
             pool: PoolId::from_bits(u128::from_le_bytes(array::from_fn(|at| bytes[at]))),
-            slot: u32::from_le_bytes(array::from_fn(|at| bytes[16 + at])),
-            number: u64::from_le_bytes(array::from_fn(|at| bytes[20 + at])),
+            handover: u64::from_le_bytes(array::from_fn(|at| bytes[16 + at])),
+            slot: u32::from_le_bytes(array::from_fn(|at| bytes[24 + at])),
+            number: u64::from_le_bytes(array::from_fn(|at| bytes[28 + at])),
         }
     }
 }
@@ -227,8 +231,8 @@ impl fmt::Display for GrantId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "grant {} for image slot {} of pool {}",
-            self.number, self.slot, self.pool
+            "grant {} for image slot {} of pool {} in handover {}",
+            self.number, self.slot, self.pool, self.handover
         )
     }
 }
@@ -261,8 +265,8 @@ pub enum InvalidMessage {
         slots: u32,
         grant: GrantId,
     },
-    /// The slot is not granted, or this grant was used before or issued for an
-    /// earlier camera process.
+    /// The slot is not granted, or this grant was used before or issued for
+    /// another camera process.
     NotGranted(GrantId),
     /// The slot was granted before and not returned since.
     AlreadyGranted(GrantId),
@@ -301,6 +305,7 @@ mod tests {
 
     const ID: GrantId = GrantId {
         pool: PoolId::from_bits(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10),
+        handover: 0x3132_3334_3536_3738,
         slot: 0x1112_1314,
         number: 0x2122_2324_2526_2728,
     };

@@ -9,7 +9,7 @@ use std::{
 
 use cam_recorder_images::{
     AllocateError, BeginError, CameraImage, CameraPool, ImageLease, ImagePool, InvalidMessage,
-    PageResidence, ReceiveError, Usage, WrongImageSize,
+    PageResidence, ReceiveError, SendError, Usage, WrongImageSize,
 };
 use cam_recorder_model::{
     CameraName::{Camera1, Camera2, Camera3, Camera4},
@@ -249,6 +249,65 @@ fn a_new_camera_process_refuses_the_grants_of_the_previous_one() {
         assert_holds(&next, group);
     }
     assert_holds(&kept, 7);
+}
+
+#[test]
+fn a_handover_that_nobody_read_cannot_be_used_later() {
+    let pool = small_pool(1);
+    let outdated = |socket: &UnixStream| {
+        matches!(
+            CameraPool::receive_from(socket),
+            Err(ReceiveError::Outdated)
+        )
+    };
+    // The first process ends before it reads anything, and its slot is unused.
+    let (to_first, first) = UnixStream::pair().unwrap();
+    pool.send_to(&to_first).unwrap();
+    let unused = send_grant(pool.grant().unwrap());
+    pool.reclaim_granted();
+
+    // So does the second one, but the third uses the same sockets.
+    let (to_later, later) = UnixStream::pair().unwrap();
+    pool.send_to(&to_later).unwrap();
+    pool.send_to(&to_later).unwrap();
+    assert!(outdated(&later));
+    let third = CameraPool::receive_from(&later).unwrap();
+    let used = send_grant(pool.grant().unwrap());
+    third.add_grant(used.receive()).unwrap();
+    let kept = pool.accept(fill(&third, 7, &[Camera1])).unwrap();
+    drop(third);
+
+    assert!(outdated(&first));
+    pool.send_to(&to_later).unwrap();
+    let fourth = CameraPool::receive_from(&later).unwrap();
+    for old in [unused, used] {
+        assert!(fourth.add_grant(old.receive()).is_err());
+    }
+    assert_holds(&kept, 7);
+}
+
+#[test]
+fn a_grant_from_before_every_handover_is_void() {
+    let pool = small_pool(1);
+    let early = send_grant(pool.grant().unwrap());
+    pool.reclaim_granted();
+    let camera_side = connect(&pool);
+    assert_eq!(
+        camera_side.add_grant(early.receive()),
+        Err(InvalidMessage::NotGranted(early.receive().id()))
+    );
+}
+
+#[test]
+fn a_failed_handover_costs_nothing() {
+    let pool = small_pool(1);
+    let (recorder, camera) = UnixStream::pair().unwrap();
+    drop(camera);
+    assert!(matches!(pool.send_to(&recorder), Err(SendError::Io(_))));
+    let camera_side = connect(&pool);
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    let lease = pool.accept(fill(&camera_side, 2, &[Camera1])).unwrap();
+    assert_holds(&lease, 2);
 }
 
 #[test]

@@ -29,8 +29,8 @@ use crate::{
 pub struct CameraPool {
     id: PoolId,
     slots: u32,
-    /// Lower numbers belong to grants from before this process got the pool.
-    first_number: u64,
+    /// Grants of every other handover were not meant for this process.
+    handover: u64,
     layout: SlotLayout,
     mapping: Mapping,
     grants: Mutex<Grants>,
@@ -56,13 +56,13 @@ impl CameraPool {
         let PoolDescription {
             id,
             slots,
-            next_number,
+            handover,
             layout,
         } = description;
         Self {
             id,
             slots,
-            first_number: next_number,
+            handover,
             layout,
             mapping,
             grants: Mutex::new(Grants {
@@ -86,8 +86,9 @@ impl CameraPool {
 
     /// Adds a slot that the recorder allows this process to fill.
     ///
-    /// Grants may arrive in another order than they were issued. A grant from
-    /// before this process got the pool is refused, and so is a repeated one.
+    /// Grants may arrive in another order than they were issued. A grant
+    /// from before or after the handover to this process is refused, and so is a
+    /// repeated one.
     pub fn add_grant(&self, grant: Grant) -> Result<(), InvalidMessage> {
         let grant = grant.id();
         if grant.pool != self.id {
@@ -107,7 +108,7 @@ impl CameraPool {
         if slot.held {
             return Err(InvalidMessage::AlreadyGranted(grant));
         }
-        if grant.number < self.first_number || grant.number <= slot.last_number {
+        if grant.handover != self.handover || grant.number <= slot.last_number {
             return Err(InvalidMessage::NotGranted(grant));
         }
         *slot = SlotGrants {

@@ -26,9 +26,10 @@
 //! - A message about any other pool is refused, also after a restart of the
 //!   recorder.
 //! - A retained slot is not granted again before its last lease ends.
-//! - A camera process accepts only grants issued after the pool was sent to it,
-//!   and each of them once. A pool with granted slots cannot be sent, so no slot
-//!   is lost between two processes.
+//! - A camera process accepts only grants issued for its own handover of the
+//!   pool, and each of them once. A handover that is not the latest is refused.
+//! - A pool with granted slots cannot be handed over, so no slot is lost between
+//!   two processes.
 //! - Neither process can resize the memory, and the recorder owns it. If the
 //!   camera process ends, all images stay readable.
 //! - Shared memory is accessed only as atomic words and copied from there. A
