@@ -12,7 +12,10 @@ use std::{
     ptr,
 };
 
-use rustix::process::{Signal, set_parent_process_death_signal};
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, getpid, getppid, set_parent_process_death_signal},
+};
 
 /// A service that is stopped, a computer that shuts down, a terminal and a user
 /// send these. Their default is an end without stopping the hardware.
@@ -50,15 +53,25 @@ pub fn block() -> io::Result<OwnedFd> {
 /// switch anything after this process has ended. The thread has to wait for it.
 pub fn tool(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
-    let prepare = || {
+    let this_process = getpid();
+    let prepare = move || {
         set_mask(libc::SIG_SETMASK, &empty_set())?;
-        set_parent_process_death_signal(Some(Signal::KILL))?;
-        Ok(())
+        end_with_parent(this_process)
     };
     // SAFETY: The closure only makes system calls, which are allowed between fork
     // and exec.
     unsafe { command.pre_exec(prepare) };
     command
+}
+
+/// Fails if the parent has ended before it could be watched.
+fn end_with_parent(parent: Pid) -> io::Result<()> {
+    set_parent_process_death_signal(Some(Signal::KILL))?;
+    if getppid() == Some(parent) {
+        Ok(())
+    } else {
+        Err(Errno::SRCH.into())
+    }
 }
 
 fn empty_set() -> libc::sigset_t {
@@ -101,6 +114,16 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// The process that started this one ended in between, so another one is the
+    /// parent now.
+    #[test]
+    fn a_tool_whose_parent_is_gone_already_does_not_start() {
+        let mut orphan = Command::new("true");
+        // SAFETY: As in `tool`.
+        unsafe { orphan.pre_exec(|| end_with_parent(Pid::INIT)) };
+        assert!(orphan.status().is_err());
     }
 
     #[test]
