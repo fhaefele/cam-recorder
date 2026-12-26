@@ -418,6 +418,10 @@ impl<'a> CameraProcess<'a> {
     ///
     /// The process first does what it was asked before, for which the usual limits
     /// go on. While the cameras are being opened this can take long.
+    ///
+    /// The groups that arrive meanwhile keep their slots, so images are lost if more
+    /// of them wait than slots are free. Whoever needs all calls [`Self::next`] until
+    /// [`Event::Stopped`] first.
     pub fn finish(mut self) -> End {
         self.end(true)
     }
