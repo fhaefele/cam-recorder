@@ -212,10 +212,8 @@ impl Nearest {
         let devices: Vec<_> = self.above.iter().map(|above| above.device).collect();
         let count = on_same_device(&devices, self.directory.identity.device);
         for Above { handle, path, .. } in &self.above[self.above.len() - count..] {
-            // A recorder only creates something where it may write and list.
-            if check_access(handle).is_err() {
-                continue;
-            }
+            // A recorder creates nothing where it may not list. It may have had
+            // the right to write earlier, so that one does not matter.
             let opened = match open_at(handle, OsStr::new("."), READ_DIRECTORY) {
                 Ok(opened) => opened,
                 Err(Errno::ACCESS) => continue,

@@ -836,6 +836,34 @@ fn nothing_is_recorded_below_a_directory_whose_name_is_not_synced() {
     }
 }
 
+/// The rights to a directory can change after something was created in it.
+#[test]
+fn a_directory_above_that_became_read_only_is_synced() {
+    if geteuid().is_root() {
+        return;
+    }
+    let scene = Scene::new();
+    let recordings = scene.root().join("new/recordings");
+    let root = scene.root().file_name().unwrap().to_owned();
+    let gate: Gate = Arc::new(move |step, name| match step {
+        Step::SyncDirectory if name == root => Err(Errno::IO.into()),
+        _ => Ok(()),
+    });
+    let failed = gate_after((Step::CreateDirectory, "new"), Step::SyncDirectory, || {
+        Err(Errno::IO.into())
+    });
+    assert!(RunDirectory::create_with(&recordings, start(), &failed).is_err());
+    fs::set_permissions(scene.root(), Permissions::from_mode(0o555)).unwrap();
+    let checked = check_with(&recordings, &gate).map(drop);
+    let created = RunDirectory::create_with(&recordings, start(), &gate).map(drop);
+    // Without the error a directory that is read-only is not in the way.
+    let healthy = check_with(&recordings, &open_gate()).map(drop);
+    fs::set_permissions(scene.root(), Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(checked, Err(OutputError::Access { .. })));
+    assert!(matches!(created, Err(OutputError::Access { .. })));
+    healthy.unwrap();
+}
+
 /// Where the device changes, another disk can begin.
 #[test]
 fn only_directories_on_the_same_device_are_synced() {
@@ -886,8 +914,9 @@ fn a_directory_above_that_needs_no_sync_is_not_in_the_way() {
     if geteuid().is_root() {
         return;
     }
-    // One can only be read and one only be written.
-    for (second, mode) in [(1, 0o555), (2, 0o333)] {
+    // Neither can be opened for reading. The home directories above that of the
+    // operator are often like the second one.
+    for (second, mode) in [(1, 0o333), (2, 0o111)] {
         let gate: Gate = Arc::new(|step, name| match step {
             Step::SyncDirectory if name == "above" => Err(Errno::IO.into()),
             _ => Ok(()),
