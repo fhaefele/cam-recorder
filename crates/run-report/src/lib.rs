@@ -721,4 +721,36 @@ mod tests {
         let sentence = "2 lines were left out";
         assert!(report.errors().iter().any(|error| error.contains(sentence)));
     }
+
+    /// The log itself is whole here, so only what was left out is not known.
+    #[test]
+    fn settings_beyond_the_limit_make_the_outcome_unknown() {
+        let applied = |revision: u64| {
+            format!(
+                concat!(
+                    r#"{{"event":"configuration-applied","event_version":2,"monotonic_ns":7,"#,
+                    r#""acquisition_index":1,"configuration_revision":{0},"#,
+                    r#""configuration_sha256":"{0}","resolved_configuration":{{}},"#,
+                    r#""requested_configuration":{{}},"snapshot":"/data/syn/{0}.toml"}}"#
+                ),
+                revision
+            )
+        };
+        let (start, end) = SESSION.trim_end().split_once('\n').unwrap();
+        let end = end.replace(
+            r#""configuration_revision":0"#,
+            r#""configuration_revision":2"#,
+        );
+        let log = [start.to_owned(), applied(1), applied(2), end].join("\n") + "\n";
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join(LOG_NAME), log).unwrap();
+        // The files with the settings are missing.
+        assert_eq!(RunReport::new(run.path()).outcome(), Outcome::Inconsistent);
+        let limits = Limits {
+            history_bytes: 0,
+            ..LIMITS
+        };
+        let report = RunReport::with(run.path(), limits, |_| ());
+        assert_eq!(report.outcome(), Outcome::Unknown);
+    }
 }
