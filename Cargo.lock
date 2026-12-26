@@ -171,6 +171,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-simulated"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder",
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "cam-recorder-output",
+ "rustix",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-viewer"
 version = "1.0.0-dev"
 dependencies = [
