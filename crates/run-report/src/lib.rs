@@ -29,6 +29,8 @@ mod accounting;
 mod directory;
 mod excerpt;
 mod facts;
+mod faults;
+mod harmless;
 mod history;
 mod incidents;
 mod json;
@@ -108,7 +110,8 @@ pub enum Outcome {
     /// Every request and every file is accounted for, but something went wrong:
     /// a recording is not valid, or the session had a fault.
     Explained,
-    /// Every accepted request has a valid recording, and nothing went wrong.
+    /// Every accepted request has a valid recording. Every event of the log was
+    /// understood, and all of them are known to be harmless.
     Complete,
 }
 
@@ -245,8 +248,14 @@ impl RunReport {
         }
         let unknown = history.unknown_events.total();
         if unknown > 0 {
+            let names: Vec<_> = history
+                .unknown_events
+                .iter()
+                .map(|(name, _)| name)
+                .collect();
             self.problems.warning(format!(
-                "The log has {unknown} events that this version does not know"
+                "The log has {unknown} events that this version does not know: {}",
+                names.join(", ")
             ));
         }
         if history.incidents.has_too_many_cameras() {
@@ -269,7 +278,7 @@ impl RunReport {
             Outcome::Inconsistent
         } else if self.requests.iter().all(is_valid)
             && !history.incidents.are_serious()
-            && history.unknown_events.total() == 0
+            && !self.problems.has_doubt
         {
             Outcome::Complete
         } else {

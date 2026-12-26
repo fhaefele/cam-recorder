@@ -12,15 +12,17 @@ use std::collections::HashMap;
 /// What became of an accepted request, as far as log and files prove it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RequestState {
-    /// The log and a published recording agree that nothing was lost. Lines that
-    /// are missing or damaged can still say something else, so it only holds for
-    /// certain if the [outcome](crate::Outcome) of the run is known.
+    /// The log and a published recording agree that nothing was lost, and no
+    /// event speaks against it. Lines that are missing can still do so, so it
+    /// only holds for certain if the [outcome](crate::Outcome) of the run is
+    /// known.
     Valid,
     /// The log and a published recording agree that something was lost.
     Invalid,
     /// The log and a recording agree that the capture ended early.
     Incomplete,
-    /// The log says that the recording could not be stored, and there is none.
+    /// The log says that the recording could not be stored, and there is no
+    /// published one. The reason names an unfinished file that is still there.
     Failed,
     /// There is no file for the request, and the log does not say why.
     Missing,
@@ -30,9 +32,10 @@ pub enum RequestState {
     /// name of an unfinished one.
     Unpublished,
     /// There is a recording, but the log has no result for it, says that storing
-    /// it failed, or is damaged where it should prove the rest.
+    /// it failed, or lacks an event that should prove the rest.
     Unconfirmed,
-    /// The recording is there under a name that it was not stored with.
+    /// The recording is there under a name that it was not stored with. An
+    /// incomplete one can have the name of a finished one.
     Renamed,
     /// Another recording has the name of this one.
     Replaced,
@@ -44,8 +47,8 @@ pub enum RequestState {
     Unsupported,
     /// The log contradicts itself or the file.
     Contradictory,
-    /// The log and the file call the recording valid, but a camera skipped a
-    /// Frame Trigger, and it is not known when.
+    /// The log and the file call the recording valid, but the log also tells of
+    /// a fault, and nothing proves that it does not concern the recording.
     Doubtful,
 }
 
@@ -261,7 +264,7 @@ fn finish_roles(
         let (severity, sentence) = match role {
             FileRole::OfRequest(_) => continue,
             FileRole::SecondName(first) => (
-                Severity::Warning,
+                Severity::Note,
                 format!("{name} is a second name of {}", files[first].shown_name),
             ),
             FileRole::Extra(_) => (
@@ -282,8 +285,11 @@ fn finish_roles(
             continue;
         }
         if let Some(problem) = file.condition.problem() {
+            // The recorder can still be writing it.
+            let is_open = !known.log_is_whole && has_unfinished_name(name);
             let severity = match file.condition {
                 Condition::Vanished => Severity::Warning,
+                _ if is_open => Severity::Warning,
                 _ => Severity::Error,
             };
             problems.add(severity, format!("{name}: {problem}"));
@@ -431,9 +437,11 @@ impl Judge<'_> {
                         .into(),
                 ),
             };
-            if let Some(problem) = file.condition.problem() {
-                reason += &format!("; the unfinished file cannot be used: {problem}");
-            }
+            let name = &file.shown_name;
+            reason += &match file.condition.problem() {
+                Some(problem) => format!("; {name} is there, but cannot be read: {problem}"),
+                None => format!("; {name} is there and can be read"),
+            };
             return (state, Some(reason));
         }
         let facts = match &file.condition {
@@ -455,13 +463,19 @@ impl Judge<'_> {
         if !differences.is_empty() {
             return (RequestState::Contradictory, Some(differences.join("; ")));
         }
+        if result == Some(Incomplete) && !is_unfinished {
+            let reason = format!(
+                "the recording is incomplete, but {} is the name of a finished one",
+                file.shown_name
+            );
+            return (RequestState::Renamed, Some(reason));
+        }
+        if let Some(missing) = self.missing_event() {
+            return (RequestState::Unconfirmed, Some(missing));
+        }
         let state = match result {
             Some(Valid) => {
-                let acquisition = self.request.recording.segment().capture_acquisition_index;
-                match self.history.incidents.doubt(acquisition) {
-                    Some(doubt) => return (RequestState::Doubtful, Some(doubt)),
-                    None => return (RequestState::Valid, None),
-                }
+                return self.valid();
             }
             Some(Invalid) => RequestState::Invalid,
             Some(Incomplete) => RequestState::Incomplete,
@@ -479,6 +493,47 @@ impl Judge<'_> {
             }
         };
         (state, self.request.cause.as_ref().map(ToString::to_string))
+    }
+
+    /// The state if the log and the file call the recording valid.
+    fn valid(&self) -> (RequestState, Option<String>) {
+        if let Some(line) = self.request.named_by_fault {
+            let reason = format!("line {line} of the log tells of a fault in this recording");
+            return (RequestState::Contradictory, Some(reason));
+        }
+        let segment = self.request.recording.segment();
+        let everywhere = self.history.faults.doubt(segment.capture_acquisition_index);
+        let doubt = everywhere.map(str::to_owned);
+        match doubt.or_else(|| self.request.doubt.map(|doubt| doubt.to_string())) {
+            Some(doubt) => (RequestState::Doubtful, Some(doubt)),
+            None => (RequestState::Valid, None),
+        }
+    }
+
+    /// What the log should say about a recording with a result, but does not.
+    fn missing_event(&self) -> Option<String> {
+        let result = self.request.recording.result()?;
+        let is_stored = matches!(result, RecordingResult::Valid | RecordingResult::Invalid);
+        let revision = self.request.recording.segment().configuration_revision;
+        let steps = self.request.steps;
+        // The last events can still come if the log goes on.
+        let is_over = self.known.log_is_whole;
+        let missing = if result == RecordingResult::Failed {
+            return None;
+        } else if !self.history.revisions.contains_key(&revision) {
+            format!("the settings of revision {revision}")
+        } else if self.request.frame_counts.is_none() {
+            "how many images were captured".into()
+        } else if is_stored && !steps.writing_started {
+            "that writing it began".into()
+        } else if is_stored && is_over && !steps.acknowledged {
+            "that its request was acknowledged".into()
+        } else if is_stored && is_over && !steps.capacity_released {
+            "that its slot became free again".into()
+        } else {
+            return None;
+        };
+        Some(format!("the log does not tell {missing}"))
     }
 
     /// Where the file and the log do not say the same. A fact that is missing
@@ -586,10 +641,10 @@ impl Judge<'_> {
 
     fn report(&self, judged: &Judged, problems: &mut Problems) {
         let severity = match judged.state {
-            RequestState::Valid
-            | RequestState::Invalid
-            | RequestState::Incomplete
-            | RequestState::Failed => return,
+            RequestState::Valid | RequestState::Invalid | RequestState::Incomplete => return,
+            // The file can hold the only copy of the images.
+            RequestState::Failed if judged.file.is_some() => Severity::Warning,
+            RequestState::Failed => return,
             RequestState::Missing => {
                 let was_stored = self.request.recording.result().is_some();
                 if was_stored && self.known.files_are_complete || self.known.log_is_whole {
@@ -599,8 +654,8 @@ impl Judge<'_> {
                 }
             }
             RequestState::Unfinished => {
-                let file = judged.file.map(|file| &self.files[file].condition);
-                if self.known.log_is_whole || file.is_some_and(|file| file.problem().is_some()) {
+                // The recorder can still be writing the file.
+                if self.known.log_is_whole {
                     Severity::Error
                 } else {
                     Severity::Warning
@@ -644,6 +699,10 @@ fn hides(found: &LoggedConflict, state: RequestState) -> bool {
             | RequestState::Unsupported
     );
     is_proven || !found.can_be_damage && !is_about_file
+}
+
+fn has_unfinished_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".incomplete.h5")
 }
 
 struct Differences(Vec<String>);

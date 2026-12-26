@@ -25,7 +25,6 @@ fn a_run_with_only_valid_recordings_is_complete() {
     run.record("one", End::Valid);
     run.tune();
     run.reject("writer_busy");
-    run.recover();
     run.record("two", End::Valid);
     run.stop();
     let report = run.report();
@@ -42,7 +41,7 @@ fn a_run_with_only_valid_recordings_is_complete() {
     );
     assert_eq!(report["summary"]["hardware_ids"], json!(["SYN-A", "SYN-C"]));
     assert_eq!(report["requests"][1]["configuration_revision"], 1);
-    assert_eq!(report["requests"][1]["capture_acquisition_index"], 2);
+    assert_eq!(report["requests"][1]["capture_acquisition_index"], 1);
 }
 
 #[test]
@@ -102,6 +101,37 @@ fn a_recording_that_kept_its_unfinished_name_is_unpublished() {
     let report = run.report();
     assert_eq!(states(&report), [("one", Unpublished)]);
     assert_eq!(report.outcome(), Outcome::Inconsistent);
+}
+
+/// The name keeps a player from showing such a recording as a finished one.
+#[test]
+fn an_incomplete_recording_with_a_finished_name_is_renamed() {
+    let run = stored(End::Incomplete);
+    run.rename("one.incomplete.h5", "one.h5");
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Renamed)]);
+    assert_eq!(report.outcome(), Outcome::Inconsistent);
+    assert!(reason(&report).contains("one.h5 is the name of a finished one"));
+}
+
+/// The images can be saved from it.
+#[test]
+fn a_file_that_is_left_after_a_failure_is_named() {
+    let run = stored(End::Failed);
+    run.store("one", End::Valid);
+    run.rename("one.h5", "one.incomplete.h5");
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Failed)]);
+    assert_eq!(report.outcome(), Outcome::Explained);
+    assert!(!report.has_errors());
+    let text = report.text();
+    let sentence = "No space left on device; one.incomplete.h5 is there and can be read";
+    assert!(text.contains(sentence), "{text}");
+    assert!(report.warnings()[0].contains("one.incomplete.h5"));
+
+    run.write("one.incomplete.h5", b"synthetic");
+    let report = run.report();
+    assert!(reason(&report).contains("one.incomplete.h5 is there, but cannot be read"));
 }
 
 #[test]
@@ -335,83 +365,6 @@ fn a_valid_file_does_not_overrule_the_log_and_neither_the_other_way_round() {
     }
 }
 
-fn skipped(run: &mut Run, camera: &str) {
-    run.event(
-        "integrity-fault",
-        json!({"kind": "skipped-frame-triggers", "reason": "fewer frames than Frame Triggers",
-            "camera_id": camera, "generated_frame_triggers": 900, "delivered_frames": 899}),
-    );
-}
-
-/// The frame numbers in the file continue, so the file itself looks valid.
-#[test]
-fn a_skipped_frame_trigger_makes_the_recordings_of_its_acquisition_doubtful() {
-    let mut run = Run::start();
-    run.record("before", End::Valid);
-    skipped(&mut run, "SYN-C");
-    run.recover();
-    run.record("after", End::Valid);
-    run.stop();
-    let report = run.report();
-    assert_eq!(states(&report), [("before", Doubtful), ("after", Valid)]);
-    assert_eq!(report.outcome(), Outcome::Inconsistent);
-    assert!(reason(&report).starts_with("camera SYN-C skipped 1 Frame Triggers"));
-    let text = report.text();
-    assert!(text.contains("Faults of camera SYN-C: skipped-frame-triggers=1"));
-    let runtime = &document(&report)["runtime"];
-    assert_eq!(
-        runtime["camera_faults"],
-        json!({"SYN-C": {"skipped-frame-triggers": 1}})
-    );
-    assert_eq!(runtime["failures"][0]["camera_ids"], json!(["SYN-C"]));
-}
-
-/// It can be such a fault.
-#[test]
-fn a_fault_that_cannot_be_read_makes_recordings_doubtful() {
-    let mut run = Run::start();
-    run.record("one", End::Valid);
-    skipped(&mut run, "SYN-C");
-    run.events.last_mut().unwrap()["delivered_frames"] = json!("many");
-    let report = run.report();
-    assert_eq!(states(&report), [("one", Doubtful)]);
-    assert!(reason(&report).contains("cannot be read"));
-}
-
-/// The transfer times show which recording has the gap.
-#[test]
-fn a_located_skip_does_not_affect_the_other_recordings() {
-    let mut run = Run::start();
-    run.record("one", End::Valid);
-    run.accept("two");
-    run.about(
-        "two",
-        "integrity-fault",
-        json!({"kind": "frame-trigger-correspondence", "reason": "different Frame Triggers",
-            "frame_intervals_ns": {"SYN-A": 10_000_000, "SYN-C": 20_000_000},
-            "frame_period_ns": 10_000_000, "frame_ids": {"SYN-A": 41, "SYN-C": 41},
-            "frame_timestamps_ns": {"SYN-A": 1, "SYN-C": 10_000_001}}),
-    );
-    run.finish("two", End::Invalid);
-    skipped(&mut run, "SYN-C");
-    run.stop();
-    let report = run.report();
-    assert_eq!(states(&report), [("one", Valid), ("two", Invalid)]);
-    assert_eq!(report.outcome(), Outcome::Explained);
-}
-
-#[test]
-fn faults_outside_of_recordings_keep_a_run_from_being_complete() {
-    let mut run = Run::start();
-    skipped(&mut run, "SYN-A");
-    run.recover();
-    run.record("one", End::Valid);
-    run.stop();
-    let report = run.report();
-    assert_eq!(states(&report), [("one", Valid)]);
-    assert_eq!(report.outcome(), Outcome::Explained);
-}
-
 #[test]
 fn settings_files_are_compared_with_the_log() {
     let mut run = Run::start();
@@ -434,7 +387,7 @@ fn settings_files_are_compared_with_the_log() {
     run.write(name, settings(1).toml.as_bytes());
     run.write("effective-session-0002.toml", settings(2).toml.as_bytes());
     let report = run.report();
-    assert_eq!(report.outcome(), Outcome::Complete);
+    assert_eq!(report.outcome(), Outcome::Explained);
     assert!(report.warnings()[0].contains("effective-session-0002.toml"));
     run.remove("effective-session-0002.toml");
 

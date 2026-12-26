@@ -9,14 +9,18 @@ const MAX_CHARACTERS: usize = 2048;
 pub(crate) enum Severity {
     /// Something is damaged, missing or contradicts something else.
     Error,
-    /// Something is not known, or worth knowing.
+    /// Something is not known, so the run is not complete.
     Warning,
+    /// Known to be harmless, but worth knowing. It is shown as a warning.
+    Note,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Problems {
     pub(crate) errors: Sentences,
     pub(crate) warnings: Sentences,
+    /// Whether there was a [`Severity::Warning`].
+    pub(crate) has_doubt: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,9 +31,10 @@ pub(crate) struct Sentences {
 
 impl Problems {
     pub(crate) fn add(&mut self, severity: Severity, sentence: impl Into<String>) {
+        self.has_doubt |= severity == Severity::Warning;
         let sentences = match severity {
             Severity::Error => &mut self.errors,
-            Severity::Warning => &mut self.warnings,
+            Severity::Warning | Severity::Note => &mut self.warnings,
         };
         if sentences.kept.len() == MAX_SENTENCES {
             sentences.omitted += 1;

@@ -142,6 +142,11 @@ impl Run {
         self.events.last_mut().unwrap()
     }
 
+    /// Lets the clock of the session go on.
+    pub fn wait(&mut self, ns: u64) {
+        self.clock += ns;
+    }
+
     pub fn startup(&mut self) {
         let path = format!("{RUN}/{}", self.settings_name());
         self.event(
@@ -171,7 +176,29 @@ impl Run {
         );
     }
 
+    /// Ends the acquisition with the faults that had a line of their own.
+    pub fn stop_acquisition(&mut self) -> &mut Value {
+        let own = |event: &&Value| {
+            event["event"] == "integrity-fault" && event["acquisition_index"] == self.acquisition
+        };
+        let faults = self.events.iter().filter(own);
+        let faults: Vec<_> = faults.map(fault_of).collect();
+        self.event(
+            "acquisition-stopped",
+            json!({"frame_triggers_stopped": true, "preallocated_image_bytes": 0,
+                "camera_timing": {}, "capture_timeout_ms": 1000, "frame_ids": {},
+                "frame_id_sources": {}, "trigger_eligible": false,
+                "observed_counts": {"SYN-A": 900, "SYN-C": 900}, "observation_losses": 0,
+                "outstanding_segments": 0, "transport_counters": {},
+                "transport_counter_error": null, "integrity_faults": faults,
+                "preview_failure_message": null, "ready_frame_counts": {},
+                "ready_frame_count_error": null, "processes": [], "resident_bytes": 0}),
+        )
+    }
+
+    /// A camera is started again without a fault, which only a damaged log says.
     pub fn recover(&mut self) {
+        self.stop_acquisition();
         let next = self.acquisition + 1;
         self.event(
             "recovery-restarting",
@@ -223,6 +250,15 @@ impl Run {
             End::Failed => "publication_failures",
         };
         *self.counts.entry(counted).or_default() += 1;
+        for phase in ["command-issued", "completed"] {
+            self.about(
+                name,
+                "acknowledgement",
+                json!({"phase": phase, "failure": null, "repeated_failure": false,
+                    "high_started_ns": 1, "high_completed_ns": 2, "low_started_ns": 3,
+                    "low_completed_ns": 4}),
+            );
+        }
         if end == End::Incomplete {
             let path = path.replace(".h5", ".incomplete.h5");
             self.about(
@@ -233,6 +269,12 @@ impl Run {
             );
             return self.store(name, end);
         }
+        let images = if end == End::Invalid { [5, 4] } else { [5, 5] };
+        self.about(
+            name,
+            "capture-complete",
+            json!({"frame_counts": {"SYN-A": images[0], "SYN-C": images[1]}}),
+        );
         let losses = if end == End::Invalid {
             vec![DROPPED]
         } else {
@@ -255,6 +297,7 @@ impl Run {
                 "writer-failure",
                 json!({"error": "No space left on device"}),
             );
+            self.release(name);
             return;
         }
         self.about(
@@ -263,7 +306,16 @@ impl Run {
             json!({"path": path, "valid": end == End::Valid, "failure_cause": losses.first(),
                 "uncompressed_bytes": 99, "write_duration_seconds": 0.5}),
         );
+        self.release(name);
         self.store(name, end);
+    }
+
+    fn release(&mut self, name: &str) {
+        self.about(
+            name,
+            "capacity-released",
+            json!({"recording_capacity": 2, "outstanding_segments": 0}),
+        );
     }
 
     pub fn record(&mut self, name: &str, end: End) {
@@ -283,6 +335,11 @@ impl Run {
     }
 
     pub fn stop(&mut self) {
+        self.stop_acquisition();
+        self.shut_down();
+    }
+
+    pub fn shut_down(&mut self) {
         let of = |counts: &BTreeMap<_, _>, what| counts.get(what).copied().unwrap_or(0);
         let results = [
             "saved_valid",
@@ -319,6 +376,24 @@ impl Run {
         self.write("runtime.jsonl", self.log().as_bytes());
         RunReport::new(self.path())
     }
+}
+
+/// The facts of a fault without those of the event.
+pub fn fault_of(event: &Value) -> Value {
+    let mut facts = event.as_object().unwrap().clone();
+    facts.retain(|key, _| {
+        ![
+            "event",
+            "event_version",
+            "monotonic_ns",
+            "acquisition_index",
+            "configuration_revision",
+            "event_id",
+            "capture_acquisition_index",
+        ]
+        .contains(&key.as_str())
+    });
+    facts.into()
 }
 
 pub fn time_of(name: &str) -> u64 {

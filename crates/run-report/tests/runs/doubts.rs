@@ -1,0 +1,688 @@
+//! Events that speak against a session or a recording, and those that do not.
+
+use crate::run::*;
+use cam_recorder_run_report::{Outcome, RequestState::*, RunReport};
+use serde_json::{Value, json};
+
+const NO_COUNTERS: &str = "camera group does not expose transport counters";
+const SECOND_NS: u64 = 1_000_000_000;
+
+fn reason(report: &RunReport, request: usize) -> &str {
+    report.requests()[request].reason.as_deref().unwrap_or("")
+}
+
+fn skipped(run: &mut Run, camera: &str, missing: u64) {
+    run.event(
+        "integrity-fault",
+        json!({"kind": "skipped-frame-triggers", "reason": "fewer frames than Frame Triggers",
+            "camera_id": camera, "generated_frame_triggers": 900, "delivered_frames": 900 - missing}),
+    );
+}
+
+/// The first camera group after a skip shows a longer interval.
+pub fn correspondence(group: u64) -> Value {
+    json!({"kind": "frame-trigger-correspondence", "reason": "different Frame Triggers",
+        "frame_intervals_ns": {"SYN-A": 10_000_000, "SYN-C": 20_000_000},
+        "frame_period_ns": 10_000_000, "frame_ids": {"SYN-A": group, "SYN-C": group},
+        "frame_timestamps_ns": {"SYN-A": 1, "SYN-C": 10_000_001}})
+}
+
+fn transport(overflows: u64) -> Value {
+    let counters = |overflows| {
+        json!({"trigger_input_count": 0, "camera_trigger_output_count": 9,
+            "overflow_count": overflows, "camera_frame_lost_count": 0,
+            "camera_frame_corrupt_count": 0, "trigger_ack_missing_count": 0,
+            "period_limit_violations": 0, "frame_trigger_missed_count": 0,
+            "missing_camera_response_count": 0, "unavailable_reasons": {}, "raw_diagnostics": {}})
+    };
+    json!({"kind": "transport", "reason": "transport fault evidence increased",
+        "camera_id": "SYN-A", "increments": {"overflow_count": overflows},
+        "before": counters(0), "after": counters(overflows)})
+}
+
+fn timing(changes: &Value) -> Value {
+    let mut timing = json!({"configured_rate_hz": 100.0, "observed_rate_hz": 100.0,
+        "receive_rate_hz": null, "clock_source": "sdk-dma-transfer", "observed_frames": 70,
+        "frame_id_gaps": 0, "nonmonotonic_timestamps": 0, "longest_interval_ns": 10_100_000,
+        "drift_ns": 5, "segment_rate_hz": 99.5, "interval_stddev_ns": 812.5, "stall_count": 0,
+        "drift_ppm": 0.05, "sustained_drift": false});
+    change(&mut timing, changes);
+    json!({"SYN-A": timing})
+}
+
+fn change(event: &mut Value, changes: &Value) {
+    let changes = changes.as_object().unwrap().clone();
+    event.as_object_mut().unwrap().extend(changes);
+}
+
+/// One valid recording in a session that ends well.
+fn with_events(events: &[(&str, Value)]) -> RunReport {
+    let mut run = Run::start();
+    for (name, facts) in events {
+        run.event(name, facts.clone());
+    }
+    run.record("one", End::Valid);
+    run.stop();
+    run.report()
+}
+
+fn stopped_with(event: &str, changes: &Value) -> RunReport {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.stop();
+    let mut events = run.events.iter_mut();
+    let last = events.rfind(|one| one["event"] == event).unwrap();
+    change(last, changes);
+    run.report()
+}
+
+#[test]
+fn a_session_is_only_complete_if_it_stopped_as_it_should() {
+    for (event, changes) in [
+        (
+            "shutdown-complete",
+            json!({"acknowledgement_output": "unknown"}),
+        ),
+        (
+            "shutdown-complete",
+            json!({"acknowledgement_output": "not-opened"}),
+        ),
+        (
+            "shutdown-complete",
+            json!({"acknowledgement_output": "floating"}),
+        ),
+        (
+            "shutdown-complete",
+            json!({"frame_triggers_stopped": false}),
+        ),
+        ("shutdown-complete", json!({"frame_triggers_stopped": null})),
+        ("shutdown-complete", json!({"outstanding_segments": 3})),
+        (
+            "acquisition-stopped",
+            json!({"frame_triggers_stopped": false}),
+        ),
+        (
+            "acquisition-stopped",
+            json!({"frame_triggers_stopped": null}),
+        ),
+        ("acquisition-stopped", json!({"trigger_eligible": true})),
+        ("acquisition-stopped", json!({"observation_losses": 4})),
+        (
+            "acquisition-stopped",
+            json!({"observed_counts": {"SYN-A": 500, "SYN-C": 499}}),
+        ),
+        (
+            "acquisition-stopped",
+            json!({"transport_counter_error": "read failed"}),
+        ),
+        ("acquisition-stopped", json!({"transport_counters": null})),
+        (
+            "acquisition-stopped",
+            json!({"ready_frame_count_error": "read failed"}),
+        ),
+        ("acquisition-stopped", json!({"ready_frame_counts": null})),
+        (
+            "acquisition-stopped",
+            json!({"camera_timing": timing(&json!({"frame_id_gaps": 1}))}),
+        ),
+    ] {
+        let report = stopped_with(event, &changes);
+        assert_eq!(report.outcome(), Outcome::Explained, "{event} {changes}");
+        assert_eq!(states(&report), [("one", Valid)], "{event} {changes}");
+        let shown = report.incidents().iter().any(|one| one.event == event);
+        assert!(shown, "{event} {changes}");
+    }
+}
+
+#[test]
+fn every_event_that_is_not_known_to_be_harmless_counts() {
+    let route = |validated, high| {
+        json!({"validated": validated, "details": {"adapter": "synthetic",
+            "signal_mode": "single-ended", "input_bias": "pull-up",
+            "output_inversion": "not-inverted", "front_gpi1_high": high,
+            "front_gpo1_source": "GND"}})
+    };
+    let counters = |error: Value, unavailable: Value| {
+        json!({"error": error, "unavailable": unavailable, "unavailable_reasons": {},
+            "raw_diagnostics": {}})
+    };
+    let gpio = route(true, false)["details"].clone();
+    for (event, facts) in [
+        ("recovery-restarting-announced", json!({})),
+        ("lifecycle", json!({"state": "frame-trigger-stop-failed"})),
+        ("lifecycle", json!({"state": "melting"})),
+        (
+            "lifecycle",
+            json!({"state": "armed", "request_gate": "ajar"}),
+        ),
+        (
+            "shutdown-requested",
+            json!({"reason": "runtime-log-failure"}),
+        ),
+        ("shutdown-requested", json!({"reason": "writer-failure"})),
+        (
+            "shutdown-requested",
+            json!({"reason": "acquisition-integrity-fault"}),
+        ),
+        ("shutdown-requested", json!({"reason": "earthquake"})),
+        (
+            "failure",
+            json!({"error_type": "io", "message": "synthetic"}),
+        ),
+        (
+            "cleanup-failure",
+            json!({"stage": "runtime-log", "error_type": "io", "message": "synthetic"}),
+        ),
+        (
+            "boundary-unavailable",
+            json!({"source": "keyboard", "stage": "capture-lock", "error_type": "timeout",
+                "message": "synthetic"}),
+        ),
+        ("front-gpio-startup", gpio),
+        ("acknowledgement-startup", route(false, true)),
+        ("acknowledgement-startup", route(true, false)),
+        (
+            "camera-timing",
+            json!({"cameras": timing(&json!({"frame_id_gaps": 1}))}),
+        ),
+        (
+            "camera-timing",
+            json!({"cameras": timing(&json!({"nonmonotonic_timestamps": 1}))}),
+        ),
+        (
+            "camera-timing",
+            json!({"cameras": timing(&json!({"stall_count": 1}))}),
+        ),
+        (
+            "camera-timing",
+            json!({"cameras": timing(&json!({"sustained_drift": true}))}),
+        ),
+        (
+            "integrity-counters",
+            counters(json!("read failed"), json!({})),
+        ),
+        (
+            "integrity-counters",
+            counters(Value::Null, json!({"SYN-A": ["overflow_count"]})),
+        ),
+        (
+            "recovery-history-ready",
+            json!({"pre_trigger_frames": 2, "outstanding_segments": 0}),
+        ),
+        (
+            "recovery-acquisition-stopped",
+            json!({"acknowledgement_output": "low", "frame_triggers_stopped": true,
+                "outstanding_segments": 0}),
+        ),
+    ] {
+        let report = with_events(&[(event, facts.clone())]);
+        assert_eq!(report.outcome(), Outcome::Explained, "{event} {facts}");
+        assert!(
+            !report.has_errors(),
+            "{event} {facts}: {:?}",
+            report.errors()
+        );
+        assert!(report.text().contains(event), "{event} {facts}");
+    }
+}
+
+/// A false alarm costs trust in the others.
+#[test]
+fn a_sound_session_raises_no_doubt() {
+    let lifecycle = |state| ("lifecycle", json!({"state": state, "request_gate": "open"}));
+    let followers = [
+        "frame_trigger_missed_count",
+        "missing_camera_response_count",
+    ];
+    let reasons = json!({followers[0]: "synthetic", followers[1]: "synthetic"});
+    let report = with_events(&[
+        lifecycle("hardware-ready"),
+        lifecycle("arming"),
+        lifecycle("armed"),
+        lifecycle("capturing_post"),
+        lifecycle("writer_busy"),
+        lifecycle("tuning-draining"),
+        lifecycle("frame-triggers-stopped"),
+        (
+            "trigger-eligibility",
+            json!({"eligible": true, "outstanding_segments": 0}),
+        ),
+        ("camera-timing", json!({"cameras": timing(&json!({}))})),
+        (
+            "integrity-counters",
+            json!({"error": null, "unavailable": {"SYN-A": [], "SYN-C": followers},
+                "unavailable_reasons": {"SYN-C": reasons}, "raw_diagnostics": {}}),
+        ),
+        (
+            "integrity-counters",
+            json!({"error": NO_COUNTERS, "unavailable": {"SYN-A": ["overflow_count"]},
+                "unavailable_reasons": {}, "raw_diagnostics": {}}),
+        ),
+        ("preview-failure", json!({"message": "no browser"})),
+        ("tuning-unlocked", json!({})),
+        (
+            "tuning-operation-failed",
+            json!({"operation": "7", "action": "apply", "message": "too large"}),
+        ),
+        (
+            "tuning-locked",
+            json!({"recording_capacity": 2, "outstanding_segments": 0}),
+        ),
+        ("shutdown-requested", json!({"reason": "ctrl-c"})),
+        ("shutdown-requested", json!({"reason": "terminal-closed"})),
+    ]);
+    assert_eq!(report.outcome(), Outcome::Complete, "{}", report.text());
+
+    let nothing = json!({"transport_counters": null, "transport_counter_error": NO_COUNTERS,
+        "ready_frame_counts": null, "preview_failure_message": "no browser",
+        "ready_frame_count_error": "camera group does not expose SDK-ready frame counts"});
+    let report = stopped_with("acquisition-stopped", &nothing);
+    assert_eq!(report.outcome(), Outcome::Complete, "{}", report.text());
+
+    let mut run = Run::start();
+    for reason in [
+        "not_armed",
+        "capturing_post",
+        "writer_busy",
+        "trigger-boundary-processing",
+        "acknowledgement-output-busy",
+        "shutting-down",
+        "tuning",
+    ] {
+        run.reject(reason);
+    }
+    run.stop();
+    assert_eq!(run.report().outcome(), Outcome::Complete);
+}
+
+#[test]
+fn a_session_that_never_opened_a_camera_is_only_complete_without_a_failure() {
+    let mut run = Run::start();
+    // The settings are saved before the cameras are opened.
+    run.events.truncate(1);
+    run.shut_down();
+    let nothing = json!({"acknowledgement_output": "not-opened", "frame_triggers_stopped": null});
+    change(run.events.last_mut().unwrap(), &nothing);
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Complete);
+    assert_eq!(
+        report.warnings(),
+        ["The session ended before it used the settings in effective-session.toml"]
+    );
+}
+
+#[test]
+fn a_rejection_for_a_technical_reason_counts() {
+    for reason in [
+        "trigger-boundary-unavailable",
+        "recording-filename-unavailable",
+        "full-moon",
+    ] {
+        let mut run = Run::start();
+        run.reject(reason);
+        run.stop();
+        let report = run.report();
+        assert_eq!(report.outcome(), Outcome::Explained, "{reason}");
+        assert!(
+            report
+                .incidents()
+                .iter()
+                .next()
+                .unwrap()
+                .description
+                .contains(reason)
+        );
+    }
+}
+
+#[test]
+fn an_acquisition_without_an_end_keeps_a_run_from_being_complete() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.shut_down();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid)]);
+    assert_eq!(report.outcome(), Outcome::Explained);
+    assert!(report.warnings()[0].contains("how acquisition 1 ended"));
+}
+
+#[test]
+fn a_new_start_of_the_cameras_without_a_fault_counts() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.recover();
+    run.record("two", End::Valid);
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid), ("two", Valid)]);
+    assert_eq!(report.outcome(), Outcome::Explained);
+}
+
+/// Every fault has a line of its own when it is found. If only a summary has
+/// it, nobody knows when that was.
+#[test]
+fn a_fault_that_only_a_summary_tells_of_makes_recordings_doubtful() {
+    let facts = json!({"kind": "acquisition-error", "reason": "synthetic",
+        "error_type": "timeout"});
+    let episode = json!({"fault": facts, "episode_attempts": 1, "elapsed_ns": 5,
+        "message": "synthetic", "reason": "synthetic"});
+    for (event, summary) in [
+        ("recovery-started", json!({"fault": facts})),
+        ("recovery-retry", episode.clone()),
+        ("recovery-failed", episode),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event(event, summary.clone());
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)], "{event}");
+        assert!(reason(&report, 0).contains("no line of its own"), "{event}");
+
+        // The same summary of a fault with a line of its own, after the verdict.
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", facts.clone());
+        run.event(event, summary);
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Valid)], "{event}");
+        assert_eq!(report.outcome(), Outcome::Explained, "{event}");
+    }
+    let report = stopped_with("acquisition-stopped", &json!({"integrity_faults": [facts]}));
+    assert_eq!(states(&report), [("one", Doubtful)]);
+    let shown = report.incidents().iter().next().unwrap();
+    assert_eq!(shown.kind.as_deref(), Some("acquisition-error"));
+}
+
+/// The frame numbers in the file continue, so the file itself looks valid.
+#[test]
+fn a_skipped_frame_trigger_makes_the_recordings_of_its_acquisition_doubtful() {
+    let mut run = Run::start();
+    run.record("before", End::Valid);
+    skipped(&mut run, "SYN-C", 1);
+    run.recover();
+    run.record("after", End::Valid);
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("before", Doubtful), ("after", Valid)]);
+    assert_eq!(report.outcome(), Outcome::Inconsistent);
+    assert!(reason(&report, 0).starts_with("camera SYN-C skipped 1 Frame Triggers"));
+    let text = report.text();
+    assert!(text.contains("Faults of camera SYN-C: skipped-frame-triggers=1"));
+    let runtime = &document(&report)["runtime"];
+    assert_eq!(
+        runtime["camera_faults"],
+        json!({"SYN-C": {"skipped-frame-triggers": 1}})
+    );
+    assert_eq!(runtime["failures"][0]["camera_ids"], json!(["SYN-C"]));
+}
+
+/// The transfer times show which recording has the gap.
+#[test]
+fn a_located_skip_does_not_affect_the_recordings_before_it() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.accept("two");
+    run.about("two", "integrity-fault", correspondence(41));
+    run.finish("two", End::Invalid);
+    skipped(&mut run, "SYN-C", 1);
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid), ("two", Invalid)]);
+    assert_eq!(report.outcome(), Outcome::Explained);
+}
+
+/// After a skip all groups are shifted until the cameras start again.
+#[test]
+fn a_fault_affects_every_recording_that_is_judged_after_it() {
+    for with_count in [false, true] {
+        let mut run = Run::start();
+        run.record("before", End::Valid);
+        run.accept("during");
+        run.event("integrity-fault", correspondence(41));
+        run.finish("during", End::Valid);
+        run.record("after", End::Valid);
+        if with_count {
+            skipped(&mut run, "SYN-C", 1);
+        }
+        run.recover();
+        run.record("restarted", End::Valid);
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [
+                ("before", Valid),
+                ("during", Doubtful),
+                ("after", Doubtful),
+                ("restarted", Valid)
+            ]
+        );
+        assert_eq!(report.outcome(), Outcome::Inconsistent);
+        assert!(reason(&report, 1).contains("after the fault in line"));
+    }
+}
+
+#[test]
+fn a_lost_frame_affects_every_recording_that_is_judged_after_it() {
+    let mut run = Run::start();
+    run.event(
+        "frame-loss",
+        json!({"phase": "observed", "camera_id": "SYN-A", "frame_id": 7, "timestamp_ns": null,
+            "status": "dropped", "source": "framegrabber_sdk", "error_code": null,
+            "error_description": null}),
+    );
+    run.record("one", End::Valid);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+}
+
+#[test]
+fn a_recording_that_a_fault_names_is_not_valid() {
+    for with_count in [false, true] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.about("one", "integrity-fault", correspondence(41));
+        if with_count {
+            skipped(&mut run, "SYN-C", 1);
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Contradictory)]);
+        assert!(reason(&report, 0).contains("a fault in this recording"));
+        assert_eq!(report.outcome(), Outcome::Inconsistent);
+    }
+}
+
+#[test]
+fn a_skip_that_is_located_later_does_not_explain_an_earlier_count() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    skipped(&mut run, "SYN-C", 1);
+    run.accept("two");
+    run.about("two", "integrity-fault", correspondence(41));
+    run.finish("two", End::Invalid);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Doubtful), ("two", Invalid)]);
+}
+
+/// Another camera or fewer skips than were counted explain nothing.
+#[test]
+fn a_count_needs_every_skip_of_its_camera() {
+    for (camera, missing, state) in [
+        ("SYN-C", 1, Valid),
+        ("SYN-C", 2, Doubtful),
+        ("SYN-A", 1, Doubtful),
+        ("SYN-C", 0, Doubtful),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", correspondence(41));
+        skipped(&mut run, camera, missing);
+        run.stop();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{camera} {missing}"
+        );
+    }
+}
+
+#[test]
+fn more_faults_than_can_be_compared_raise_doubt() {
+    for (faults, state) in [(4096, Valid), (4097, Doubtful)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        for group in 0..faults {
+            run.event("integrity-fault", correspondence(group));
+        }
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{faults}");
+    }
+}
+
+#[test]
+fn more_acquisitions_than_can_be_compared_raise_doubt() {
+    for (acquisitions, state) in [(4096, Valid), (4097, Doubtful)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        for acquisition in 2..=acquisitions {
+            run.acquisition = acquisition;
+            run.event("integrity-fault", correspondence(41));
+        }
+        assert_eq!(states(&run.report()), [("one", state)], "{acquisitions}");
+    }
+}
+
+/// It can be a skipped Frame Trigger in the words of a later version.
+#[test]
+fn a_fault_that_is_not_understood_makes_recordings_doubtful() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event(
+        "integrity-fault",
+        json!({"kind": "skipped-frame-trigger3", "reason": "synthetic"}),
+    );
+    run.recover();
+    run.record("two", End::Valid);
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful), ("two", Valid)]);
+    assert!(reason(&report, 0).contains("skipped-frame-trigger3"));
+    assert_eq!(report.outcome(), Outcome::Inconsistent);
+
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    skipped(&mut run, "SYN-C", 1);
+    run.events.last_mut().unwrap()["delivered_frames"] = json!("many");
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful)]);
+    assert!(reason(&report, 0).contains("cannot be read"));
+}
+
+/// The transport counters are read once per second.
+#[test]
+fn a_transport_fault_affects_the_recordings_of_the_last_two_seconds() {
+    for (wait_ns, state) in [(0, Doubtful), (SECOND_NS, Doubtful), (3 * SECOND_NS, Valid)] {
+        let mut run = Run::start();
+        run.record("long-ago", End::Valid);
+        run.wait(5 * SECOND_NS);
+        run.record("one", End::Valid);
+        run.wait(wait_ns);
+        run.event("integrity-fault", transport(2));
+        run.recover();
+        run.record("two", End::Valid);
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [("long-ago", Valid), ("one", state), ("two", Valid)],
+            "{wait_ns}"
+        );
+    }
+    // A new start clears the counters.
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.recover();
+    run.event("integrity-fault", transport(2));
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+}
+
+/// The log is whole for its reader, but it lacks an event that every stored
+/// recording has.
+#[test]
+fn a_missing_event_about_a_recording_raises_doubt() {
+    for (event, missing) in [
+        ("capture-complete", "how many images were captured"),
+        ("writer-start", "that writing it began"),
+        ("acknowledgement", "that its request was acknowledged"),
+        ("capacity-released", "that its slot became free again"),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.stop();
+        run.events.retain(|one| one["event"] != event);
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Unconfirmed)], "{event}");
+        assert!(reason(&report, 0).ends_with(missing), "{event}");
+        assert_eq!(report.outcome(), Outcome::Inconsistent, "{event}");
+    }
+}
+
+#[test]
+fn the_captured_images_are_compared_with_the_stored_ones() {
+    for counts in [
+        json!({"SYN-A": 500, "SYN-C": 400}),
+        json!({"SYN-A": 5}),
+        json!({"SYN-A": 5, "SYN-C": 5, "SYN-X": 5}),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.stop();
+        let mut events = run.events.iter_mut();
+        let capture = events.find(|one| one["event"] == "capture-complete");
+        capture.unwrap()["frame_counts"] = counts.clone();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Contradictory)], "{counts}");
+        assert!(reason(&report, 0).starts_with("frame_counts is"));
+    }
+}
+
+/// Nothing tells then whether the recording was made with those settings.
+#[test]
+fn a_recording_with_settings_that_the_log_does_not_mention_is_unconfirmed() {
+    for remove_file in [false, true] {
+        let mut run = Run::start();
+        run.tune();
+        run.record("one", End::Valid);
+        run.stop();
+        run.events
+            .retain(|one| one["event"] != "configuration-applied");
+        if remove_file {
+            run.remove("effective-session-0001.toml");
+        }
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Unconfirmed)]);
+        assert!(reason(&report, 0).ends_with("the settings of revision 1"));
+        assert_eq!(report.outcome(), Outcome::Inconsistent);
+    }
+}
+
+#[test]
+fn a_revision_has_the_same_settings_everywhere_in_the_log() {
+    for key in ["configuration_sha256", "requested_configuration_sha256"] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.recover();
+        run.stop();
+        let mut events = run.events.iter_mut();
+        let second = events.rfind(|one| one["event"] == "startup").unwrap();
+        second[key] = json!("ef".repeat(32));
+        let report = run.report();
+        assert_eq!(report.outcome(), Outcome::Inconsistent, "{key}");
+        let error = &report.errors()[0];
+        assert!(error.contains("other settings for revision 0"), "{error}");
+    }
+}

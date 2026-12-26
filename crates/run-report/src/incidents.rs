@@ -1,19 +1,15 @@
 //! What went wrong during a session, as far as its log tells.
 
-use crate::{problems::shortened, tally::Tally};
-use cam_recorder_events::{
-    AcknowledgementPhase, EventBody, Fault, FaultEvidence, FrameLoss, Record, SkippedFrameTriggers,
+use crate::{
+    faults::{Place, late_cameras},
+    harmless::Meaning,
+    problems::shortened,
+    tally::Tally,
 };
-use std::{
-    collections::{BTreeMap, HashSet},
-    hash::{DefaultHasher, Hash, Hasher},
-    num::NonZeroU64,
-};
+use cam_recorder_events::{EventBody, Fault, FaultEvidence, FrameLoss, Record};
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 const MAX_KEPT: usize = 64;
-/// Distinct faults that are remembered to recognise a repeated one.
-const MAX_KNOWN: usize = 4096;
-const MAX_ACQUISITIONS: usize = 4096;
 
 /// One event that tells of a problem.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,20 +36,6 @@ pub struct Incidents {
     by_camera: BTreeMap<String, Tally>,
     cameras_omitted: bool,
     serious: bool,
-    known_faults: HashSet<u64>,
-    acquisitions: BTreeMap<NonZeroU64, Skips>,
-    too_many_acquisitions: bool,
-}
-
-/// What is known about skipped Frame Triggers in one acquisition.
-#[derive(Clone, Debug, Default)]
-struct Skips {
-    /// By counting, with the line of the event.
-    counted: BTreeMap<String, (u64, u64)>,
-    /// By transfer times, so that the affected recordings are known.
-    located: BTreeMap<String, u64>,
-    /// The first line that tells of a fault but not of which.
-    unreadable: Option<u64>,
 }
 
 impl Incidents {
@@ -73,7 +55,7 @@ impl Incidents {
             .map(|(camera, kinds)| (camera.as_str(), kinds))
     }
 
-    /// Whether there was more than a loss of comfort, such as of the preview.
+    /// Whether anything happened that is not known to be harmless.
     pub(crate) fn are_serious(&self) -> bool {
         self.serious
     }
@@ -82,126 +64,46 @@ impl Incidents {
         self.cameras_omitted
     }
 
-    /// Why the recordings of an acquisition can have frames of different Frame
-    /// Triggers in one group although nothing in them shows it.
-    pub(crate) fn doubt(&self, acquisition: NonZeroU64) -> Option<String> {
-        if self.too_many_acquisitions {
-            return Some("the log has more faults than can be compared".into());
-        }
-        let skips = self.acquisitions.get(&acquisition)?;
-        if let Some(line) = skips.unreadable {
-            return Some(format!(
-                "line {line} tells of a fault in acquisition {acquisition} that cannot be read"
-            ));
-        }
-        let (camera, (missing, line)) = skips
-            .counted
-            .iter()
-            .find(|(camera, (missing, _))| *missing > *skips.located.get(*camera).unwrap_or(&0))?;
-        Some(format!(
-            "camera {camera} skipped {missing} Frame Triggers in acquisition {acquisition} \
-             (line {line}), and nothing tells for each of them which recordings it affects"
-        ))
-    }
-
-    /// Notes an event with this name that has damaged facts.
-    pub(crate) fn unreadable(&mut self, line: u64, record: &Record) {
-        if !matches!(&*record.name, "integrity-fault" | "acquisition-stopped") {
-            return;
-        }
-        if let Some(skips) = self.acquisition(record.acquisition_index) {
-            skips.unreadable.get_or_insert(line);
-        }
-    }
-
-    fn acquisition(&mut self, index: NonZeroU64) -> Option<&mut Skips> {
-        if !self.acquisitions.contains_key(&index) && self.acquisitions.len() == MAX_ACQUISITIONS {
-            self.too_many_acquisitions = true;
-            return None;
-        }
-        Some(self.acquisitions.entry(index).or_default())
-    }
-
-    pub(crate) fn observe(&mut self, line: u64, record: &Record, body: &EventBody) {
-        let mut add = |serious, description: String| {
-            self.serious |= serious;
-            let incident = Incident::new(line, record, body, description);
-            self.keep(incident);
-        };
-        match body {
-            EventBody::IntegrityFault(event) => {
-                let recording = event.segment.as_ref();
-                let recording = recording.map(|segment| segment.event_id.as_str());
-                self.fault(line, record, body, recording, &event.fault);
-            }
-            EventBody::AcquisitionStopped(stopped) => {
-                // Usually all of them had an event of their own.
-                for fault in &stopped.integrity_faults {
-                    self.fault(line, record, body, None, fault);
-                }
-            }
-            EventBody::FrameLoss(FrameLoss::Observed(loss)) => {
-                let description = loss
-                    .error_description
-                    .as_deref()
-                    .unwrap_or("no reason given");
-                let description = format!("a frame arrived as {}: {description}", loss.status);
-                self.serious = true;
-                self.count(&loss.camera_id, "frame-loss");
-                let mut incident = Incident::new(line, record, body, description);
-                incident.cameras = vec![shortened(loss.camera_id.clone())];
-                self.keep(incident);
-            }
-            EventBody::Acknowledgement(event) => {
-                let has_failed = event.phase == AcknowledgementPhase::LowFailed;
-                match &event.failure {
-                    Some(failure) if !event.repeated_failure => add(true, failure.clone()),
-                    None if has_failed => add(true, "the output did not go low".into()),
-                    _ => {}
-                }
-            }
-            EventBody::WriterFailure(event) => add(true, event.error.clone()),
-            EventBody::Failure(event) => {
-                add(true, format!("{}: {}", event.error_type, event.message));
-            }
-            EventBody::CleanupFailure(event) => {
-                add(true, format!("{}: {}", event.stage, event.message));
-            }
-            EventBody::RecoveryFailed(event) => add(true, event.message.clone()),
-            EventBody::PreviewFailure(event) => add(false, event.message.clone()),
-            EventBody::BoundaryUnavailable(event) => {
-                add(false, format!("{}: {}", event.stage, event.message));
-            }
-            _ => {}
-        }
-    }
-
-    fn fault(
+    pub(crate) fn observe(
         &mut self,
         line: u64,
         record: &Record,
         body: &EventBody,
-        recording: Option<&str>,
-        fault: &Fault,
+        meaning: Meaning,
+    ) {
+        let description = match meaning {
+            Meaning::Harmless => return,
+            Meaning::Shown(description) => description,
+            Meaning::Trouble(description) => {
+                self.serious = true;
+                description
+            }
+        };
+        let mut incident = Incident::new(line, record, body, description);
+        if let EventBody::FrameLoss(FrameLoss::Observed(loss)) = body {
+            self.count(&loss.camera_id, "frame-loss");
+            incident.cameras = vec![shortened(loss.camera_id.clone())];
+        }
+        self.keep(incident);
+    }
+
+    /// A fault that only repeats what an earlier line said is not shown again.
+    pub(crate) fn fault(
+        &mut self,
+        line: u64,
+        record: &Record,
+        body: &EventBody,
+        (fault, place, is_new): (&Fault, Place, bool),
     ) {
         self.serious = true;
-        let mut hasher = DefaultHasher::new();
-        (record.acquisition_index, format!("{fault:?}")).hash(&mut hasher);
-        let is_new = !self.known_faults.contains(&hasher.finish());
-        if !is_new && matches!(body, EventBody::AcquisitionStopped(_)) {
+        if !is_new && place != Place::Here {
             return;
-        }
-        if self.known_faults.len() < MAX_KNOWN {
-            self.known_faults.insert(hasher.finish());
         }
         let Described {
             kind,
             cameras,
             facts,
         } = describe(&fault.evidence);
-        if is_new {
-            self.remember_skips(line, record.acquisition_index, &fault.evidence);
-        }
         for camera in &cameras {
             self.count(camera, &kind);
         }
@@ -212,40 +114,8 @@ impl Incidents {
         self.keep(Incident {
             kind: Some(shortened(kind)),
             cameras: cameras.into_iter().take(16).map(shortened).collect(),
-            recording: recording.map(|path| shortened(path.into())),
             ..Incident::new(line, record, body, description)
         });
-    }
-
-    fn remember_skips(&mut self, line: u64, acquisition: NonZeroU64, evidence: &FaultEvidence) {
-        let skipped: Vec<_> = match evidence {
-            FaultEvidence::SkippedFrameTriggers(counts) => {
-                vec![(counts.camera_id.clone(), missing(counts))]
-            }
-            FaultEvidence::FrameTriggerCorrespondence(fault) => {
-                late_cameras(&fault.frame_intervals_ns, fault.frame_period_ns)
-            }
-            _ => return,
-        };
-        let Some(skips) = self.acquisition(acquisition) else {
-            return;
-        };
-        let mut has_room = true;
-        for (camera, missing) in skipped {
-            if skips.counted.len() + skips.located.len() >= 64 || camera.len() > 512 {
-                has_room = false;
-            } else if matches!(evidence, FaultEvidence::SkippedFrameTriggers(_)) {
-                // A later count includes the earlier ones.
-                let most = skips.counted.entry(camera).or_insert((missing, line));
-                if missing > most.0 {
-                    *most = (missing, line);
-                }
-            } else {
-                let located = skips.located.entry(camera).or_default();
-                *located = located.saturating_add(missing);
-            }
-        }
-        self.too_many_acquisitions |= !has_room;
     }
 
     fn count(&mut self, camera: &str, kind: &str) {
@@ -279,30 +149,6 @@ impl Incident {
             description: shortened(description),
         }
     }
-}
-
-fn missing(counts: &SkippedFrameTriggers) -> u64 {
-    // More frames than Frame Triggers contradict the fault itself. That is no
-    // reason to trust the recordings.
-    let missing = counts
-        .generated_frame_triggers
-        .checked_sub(counts.delivered_frames);
-    missing.unwrap_or(u64::MAX).max(1)
-}
-
-/// The cameras that waited for more than one period, and for how many more.
-fn late_cameras(intervals_ns: &BTreeMap<String, i64>, period_ns: u64) -> Vec<(String, u64)> {
-    let Some(half) = std::num::NonZeroU64::new(period_ns.div_ceil(2)) else {
-        return Vec::new();
-    };
-    intervals_ns
-        .iter()
-        .filter_map(|(camera, &interval)| {
-            let halves = u64::try_from(interval).ok()? / half;
-            let more = halves.div_ceil(2).saturating_sub(1);
-            (halves >= 3).then(|| (camera.clone(), more.max(1)))
-        })
-        .collect()
 }
 
 struct Described {

@@ -76,6 +76,49 @@ fn a_killed_recorder_leaves_an_unknown_outcome_without_an_error() {
     );
 }
 
+/// The log was read before the files, so the last ones can be from later on.
+#[test]
+fn a_recorder_that_is_still_writing_is_no_error() {
+    let mut run = run();
+    run.accept("three");
+    run.write("three.incomplete.h5", b"half of a file");
+    run.write("four.incomplete.h5", b"half of a file");
+    let report = run.report();
+    assert_eq!(states(&report)[2], ("three", Unfinished));
+    assert_eq!(report.outcome(), Outcome::Unknown);
+    assert!(!report.has_errors(), "{:?}", report.errors());
+
+    // At the end of the session nobody writes any more.
+    run.count("publication_failures");
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report)[2], ("three", Unfinished));
+    assert_eq!(report.outcome(), Outcome::Inconsistent);
+}
+
+/// Nobody knows which files a directory has that cannot be listed.
+#[cfg(unix)]
+#[test]
+fn a_directory_without_a_listing_did_not_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut run = run();
+    run.stop();
+    run.write("runtime.jsonl", run.log().as_bytes());
+    let permit = |mode| fs::set_permissions(run.path(), fs::Permissions::from_mode(mode)).unwrap();
+    permit(0o311);
+    let report = RunReport::new(run.path());
+    // Permissions do not hold for everybody.
+    let is_refused = fs::read_dir(run.path()).is_err();
+    permit(0o755);
+    if is_refused {
+        assert_eq!(states(&report), [("one", Missing), ("two", Missing)]);
+        let reason = report.requests()[0].reason.as_deref().unwrap();
+        assert!(reason.starts_with("not all files of the directory are known"));
+        assert_eq!(document(&report)["changed_during_inspection"], false);
+        assert_eq!(report.outcome(), Outcome::Unknown);
+    }
+}
+
 #[test]
 fn a_damaged_line_is_named_and_does_not_hide_the_others() {
     let mut run = run();
@@ -136,7 +179,8 @@ fn a_log_with_lines_of_two_versions_is_not_refused_as_a_whole() {
     }
     let report = run.report();
     assert_eq!(report.outcome(), Outcome::Unknown);
-    assert_eq!(states(&report)[1], ("two", Invalid));
+    // The settings were in one of the lines.
+    assert_eq!(states(&report)[1], ("two", Unconfirmed));
     let errors = report.errors();
     assert!(errors[0].starts_with("Line 1 of the log cannot be read: unsupported"));
     assert!(errors[1].starts_with("1 more lines"), "{errors:?}");

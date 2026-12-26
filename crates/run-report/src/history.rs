@@ -2,17 +2,20 @@
 
 use crate::{
     Excerpt, Incidents, Tally,
+    faults::{self, Doubt, Faults},
+    harmless::Meaning,
     problems::{Problems, shortened},
 };
 use cam_recorder_events::{
-    Conflict, Decision, Decoded, EventBody, EventId, HostNanos, LineProblem, LogReader,
-    LoggedRecording, PerCamera, ReadLimits, Record, Request, SegmentRef, SessionEnd,
-    ShutdownComplete, UnknownEnd, Validity,
+    AcknowledgementPhase, Conflict, Decision, Decoded, EventBody, EventId, FrameLoss, HostNanos,
+    LineProblem, LogReader, LoggedRecording, PerCamera, ReadLimits, Record, Request, SegmentRef,
+    SessionEnd, ShutdownComplete, UnknownEnd, Validity,
 };
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
     fmt,
     io::BufRead,
+    num::NonZeroU64,
 };
 
 const MAX_CAMERAS: usize = 16;
@@ -31,6 +34,10 @@ pub(crate) struct History {
     /// The revision that each settings file must hold, by the name of the file.
     pub(crate) saved_settings: BTreeMap<String, u64>,
     pub(crate) incidents: Incidents,
+    pub(crate) faults: Faults,
+    /// The first acquisition that started and whose end has no event.
+    without_stop: Option<NonZeroU64>,
+    running: Option<NonZeroU64>,
     pub(crate) events: BTreeMap<&'static str, u64>,
     pub(crate) unknown_events: Tally,
     pub(crate) unreadable_lines: u64,
@@ -56,9 +63,21 @@ pub(crate) struct LoggedRequest {
     pub(crate) acceptance: Option<Acceptance>,
     /// Why the recording was not stored, or not as valid.
     pub(crate) cause: Option<Excerpt>,
-    /// Of an incomplete recording, by serial number.
+    /// The images that were captured, by serial number.
     pub(crate) frame_counts: Option<PerCamera<u64>>,
+    pub(crate) steps: Steps,
+    /// The line with a fault that names exactly this recording.
+    pub(crate) named_by_fault: Option<u64>,
+    pub(crate) doubt: Option<Doubt>,
     pub(crate) conflict: Option<LoggedConflict>,
+}
+
+/// The events that every stored recording has besides those with its result.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Steps {
+    pub(crate) acknowledged: bool,
+    pub(crate) writing_started: bool,
+    pub(crate) capacity_released: bool,
 }
 
 #[derive(Debug)]
@@ -86,6 +105,16 @@ pub(crate) struct LoggedSettings {
     pub(crate) sha256: Excerpt,
     /// Not in every event with settings.
     pub(crate) requested_sha256: Option<Excerpt>,
+}
+
+impl LoggedSettings {
+    fn agrees(&self, other: &Self) -> bool {
+        let requested = self
+            .requested_sha256
+            .as_ref()
+            .zip(other.requested_sha256.as_ref());
+        self.sha256 == other.sha256 && requested.is_none_or(|(a, b)| a == b)
+    }
 }
 
 impl LoggedRequest {
@@ -126,6 +155,10 @@ impl History {
                 Err(problem) => problem,
             };
             history.unreadable_lines += 1;
+            // What a killed recorder did not write is missing in any case.
+            if !matches!(problem, LineProblem::Truncated) {
+                history.faults.unreadable(entry.line);
+            }
             match problem {
                 // The whole log can have this version, which is only one problem.
                 LineProblem::UnsupportedVersion(version) if history.has_no_event() => {
@@ -137,6 +170,13 @@ impl History {
             }
         }
         history.end = reader.session_end();
+        let without_stop = history.without_stop.or(history.running);
+        if let (Some(index), SessionEnd::Stopped(_)) = (without_stop, history.end) {
+            problems.warning(format!(
+                "The log does not tell how acquisition {index} ended, so its faults and counts \
+                 are not all known"
+            ));
+        }
         if let Some((line, version)) = first {
             if history.has_no_event() {
                 // The reader stops at a version that a second line confirms.
@@ -165,6 +205,9 @@ impl History {
             revisions: BTreeMap::new(),
             saved_settings: BTreeMap::new(),
             incidents: Incidents::default(),
+            faults: Faults::default(),
+            without_stop: None,
+            running: None,
             events: BTreeMap::new(),
             unknown_events: Tally::default(),
             unreadable_lines: 0,
@@ -217,16 +260,24 @@ impl History {
             Decoded::Unknown => return self.unknown_events.add(&record.name),
             Decoded::Invalid(reason) => {
                 self.unreadable_lines += 1;
-                self.incidents.unreadable(line, record);
+                self.faults.unreadable(line);
                 return problems.error(damaged(line, &format!("{}: {reason}", record.name)));
             }
         };
         *self.events.entry(body.name()).or_default() += 1;
-        self.incidents.observe(line, record, body);
+        let meaning = Meaning::of(body, self.has_started());
+        self.incidents.observe(line, record, body, meaning);
+        self.faults(line, record, body);
         let revision = record.configuration_revision;
         match body {
             EventBody::Request(request) => self.request(line, request),
+            EventBody::AcquisitionStopped(_) => {
+                self.running
+                    .take_if(|index| *index == record.acquisition_index);
+            }
             EventBody::Startup(startup) => {
+                let before = self.running.replace(record.acquisition_index);
+                self.without_stop = self.without_stop.or(before);
                 let settings = LoggedSettings {
                     line,
                     sha256: Excerpt::new(&startup.configuration_sha256),
@@ -246,8 +297,25 @@ impl History {
             EventBody::ShutdownComplete(shutdown) => self.shutdown = Some(shutdown.clone()),
             _ => {
                 if let Some(segment) = body.segment() {
-                    self.recording(line, segment, body);
+                    self.recording(line, record.monotonic_ns, segment, body);
                 }
+            }
+        }
+    }
+
+    /// Whether an acquisition was announced, after which requests are possible.
+    pub(crate) fn has_started(&self) -> bool {
+        self.events.contains_key("startup")
+    }
+
+    fn faults(&mut self, line: u64, record: &Record, body: &EventBody) {
+        self.faults.lost_frame(line, record, body);
+        for (fault, place) in faults::in_event(body) {
+            let (is_new, affected) = self.faults.observe(line, record, fault, place);
+            self.incidents
+                .fault(line, record, body, (fault, place, is_new));
+            for (index, doubt) in affected {
+                self.requests[index].doubt.get_or_insert(doubt);
             }
         }
     }
@@ -281,7 +349,7 @@ impl History {
         self.held_bytes += held;
     }
 
-    fn recording(&mut self, line: u64, segment: &SegmentRef, body: &EventBody) {
+    fn recording(&mut self, line: u64, now: HostNanos, segment: &SegmentRef, body: &EventBody) {
         let has_damage = self.unreadable_lines > 0;
         let Some(request) = self.about(line, segment) else {
             return;
@@ -302,10 +370,34 @@ impl History {
             EventBody::WriterFailure(failure) => request.cause = Some(Excerpt::new(&failure.error)),
             EventBody::SegmentIncomplete(incomplete) => {
                 request.cause = Some(Excerpt::new(&incomplete.failure_cause));
-                let counts = &incomplete.frame_counts;
-                let is_plausible = counts.len() <= MAX_CAMERAS
-                    && counts.keys().all(|camera| camera.len() <= MAX_ID_BYTES);
-                request.frame_counts = is_plausible.then(|| counts.clone());
+                request.frame_counts = plausible(&incomplete.frame_counts);
+            }
+            EventBody::CaptureComplete(complete) => {
+                request.frame_counts = plausible(&complete.frame_counts);
+            }
+            EventBody::IntegrityFault(_) => {
+                request.named_by_fault.get_or_insert(line);
+                return;
+            }
+            EventBody::FrameLoss(FrameLoss::SegmentSummary(_)) => {
+                let index = self.by_id[&segment.event_id];
+                let acquisition = segment.capture_acquisition_index;
+                if let Some(doubt) = self.faults.judged(index, acquisition, now) {
+                    self.requests[index].doubt.get_or_insert(doubt);
+                }
+                return;
+            }
+            EventBody::Acknowledgement(event) => {
+                request.steps.acknowledged |= event.phase == AcknowledgementPhase::Completed;
+                return;
+            }
+            EventBody::WriterStart(_) => {
+                request.steps.writing_started = true;
+                return;
+            }
+            EventBody::CapacityReleased(_) => {
+                request.steps.capacity_released = true;
+                return;
             }
             _ => return,
         }
@@ -332,6 +424,9 @@ impl History {
             acceptance: None,
             cause: None,
             frame_counts: None,
+            steps: Steps::default(),
+            named_by_fault: None,
+            doubt: None,
             conflict: None,
         };
         // Two requests can never have one file.
@@ -354,15 +449,19 @@ impl History {
         problems: &mut Problems,
     ) {
         let line = settings.line;
-        match self.revisions.get(&revision) {
-            Some(known) if known.sha256 != settings.sha256 => {
+        match self.revisions.get_mut(&revision) {
+            Some(known) if !known.agrees(&settings) => {
                 return problems.error(format!(
                     "Line {line} of the log has other settings for revision {revision} than \
                      line {}",
                     known.line
                 ));
             }
-            Some(_) => {}
+            Some(known) => {
+                if known.requested_sha256.is_none() {
+                    known.requested_sha256 = settings.requested_sha256;
+                }
+            }
             None if self.held_bytes > self.max_held_bytes => {
                 self.lines_left_out += 1;
                 return;
@@ -391,6 +490,13 @@ impl History {
             ));
         }
     }
+}
+
+/// Nothing if no recorder has so many cameras or such names.
+fn plausible(counts: &PerCamera<u64>) -> Option<PerCamera<u64>> {
+    let is_plausible =
+        counts.len() <= MAX_CAMERAS && counts.keys().all(|camera| camera.len() <= MAX_ID_BYTES);
+    is_plausible.then(|| counts.clone())
 }
 
 fn damaged(line: u64, problem: &impl fmt::Display) -> String {

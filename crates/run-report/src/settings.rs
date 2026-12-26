@@ -21,6 +21,8 @@ pub enum SettingsState {
     Changed(u64),
     /// The log is known to its end and does not mention it.
     NotInLog,
+    /// The session ended before a request was possible, so nothing used it.
+    NeverUsed,
     /// The log does not tell what must be in it.
     Unexplained,
     /// It is damaged, or the system did not let it be read.
@@ -36,6 +38,7 @@ impl SettingsState {
             Self::AsApplied(_) => "as-applied",
             Self::Changed(_) => "changed",
             Self::NotInLog => "not-in-log",
+            Self::NeverUsed => "never-used",
             Self::Unexplained => "unexplained",
             Self::Unreadable(_) => "unreadable",
             Self::ForeignPath => "unchecked",
@@ -44,10 +47,12 @@ impl SettingsState {
 
     pub(crate) fn of(path: &Path, listed: &FileState, name: &str, history: &History) -> Self {
         let Some(&revision) = history.saved_settings.get(name) else {
-            return if history.is_whole() {
+            return if !history.is_whole() {
+                Self::Unexplained
+            } else if history.has_started() || !history.requests.is_empty() {
                 Self::NotInLog
             } else {
-                Self::Unexplained
+                Self::NeverUsed
             };
         };
         let applied = history.revisions.get(&revision);
@@ -76,12 +81,17 @@ impl SettingsState {
                 Severity::Warning,
                 format!("The log does not say that the settings in {name} were applied"),
             ),
+            Self::NeverUsed => (
+                Severity::Note,
+                format!("The session ended before it used the settings in {name}"),
+            ),
             Self::Unexplained => (
                 Severity::Warning,
                 format!("The log does not tell which settings {name} must hold"),
             ),
+            // The recordings are compared with the log all the same.
             Self::ForeignPath => (
-                Severity::Warning,
+                Severity::Note,
                 format!("{name} has a path of another system and was not compared with the log"),
             ),
             Self::Unreadable(problem) => (
