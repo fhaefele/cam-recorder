@@ -219,7 +219,8 @@ impl PulseRun {
     ///   range there or without a fault none.
     ///
     /// If the counter may have [wrapped unnoticed](PulseCountError::AmbiguousGap), every
-    /// number of wraps is tried. If a fault has taken the proof of confirmed groups away,
+    /// number of wraps is tried. If the number of pulses is unknown, the cameras are only
+    /// compared with each other. If a fault has taken the proof of confirmed groups away,
     /// no frame may be missing, because the skip may have come before them.
     pub fn has_contradiction(&self) -> bool {
         let fault = self.pairing.fault();

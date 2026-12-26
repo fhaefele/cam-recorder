@@ -287,7 +287,8 @@ impl PulseTotal {
                 let missing = rest.wrapping_sub(least) % PULSE_COUNT_MODULUS;
                 least.checked_add(missing)
             }
-            Self::Unknown => return true,
+            // Any number is possible, but it has to be the same for all cameras.
+            Self::Unknown => Some(least),
         };
         first.is_some_and(|first| most.is_none_or(|most| first <= most))
     }
@@ -379,27 +380,33 @@ impl PulseAudit {
         must_agree: bool,
     ) -> bool {
         let start = &self.baseline.0.cameras;
-        let Some(end) = self
-            .end
-            .as_ref()
-            .filter(|end| end.cameras.len() == start.len())
-        else {
+        let Some(end) = &self.end else {
             return false;
         };
+        // `None` if a count went back, which says nothing about the pulses.
+        let received: Vec<Option<u64>> = start
+            .iter()
+            .zip(&end.cameras)
+            .map(|(start, end)| end.received.checked_sub(start.received))
+            .collect();
+        // An observed frame was taken from the driver between the readings, so one of
+        // them is wrong. Frames that the driver lost are in neither number.
+        if received
+            .iter()
+            .zip(observed)
+            .any(|(received, &observed)| received.unwrap_or(0) < observed)
+        {
+            return true;
+        }
+        if start.len() != end.cameras.len() {
+            return false;
+        }
         let explained = fault.map_or(&[][..], |fault| &fault.missing);
         // The pulses that every camera allows.
         let (mut least, mut most) = (0, None);
-        for (camera, ((start, end), &observed)) in
-            start.iter().zip(&end.cameras).zip(observed).enumerate()
-        {
-            let received = end.received.checked_sub(start.received);
-            // An observed frame was taken from the driver between the readings, so one of
-            // them is wrong. Frames that the driver lost are in neither number.
-            if received.unwrap_or(0) < observed {
-                return true;
-            }
+        for (camera, received) in received.into_iter().enumerate() {
             let Some(received) = received else {
-                return false;
+                continue;
             };
             let missing = explained.iter().find(|missing| missing.camera == camera);
             let (at_least, at_most) =
@@ -557,6 +564,25 @@ mod tests {
             audit.finish(Ok(quiet(15_953, &[1831, 1831])), Duration::from_secs(10)),
             AuditDecision::Agreed { pulses: 1831 }
         );
+    }
+
+    #[test]
+    fn counts_that_cannot_be_compared_hide_no_contradiction_of_the_others() {
+        let contradicts = |start: &[u64], end: (u64, &[u64]), observed: &[u64]| {
+            let mut audit = PulseAudit::begin(rate(200.0), quiet(9, start));
+            let _ = audit.finish(Ok(quiet(end.0, end.1)), SECOND);
+            audit.contradicts(observed, None, false)
+        };
+        // Another number of cameras, and fewer frames than were observed.
+        assert!(contradicts(&[0, 0], (39, &[10, 30, 30]), &[30, 30]));
+        assert!(!contradicts(&[0, 0], (39, &[30, 30, 30]), &[30, 30]));
+        // The count of one camera went back. The other one misses a frame or not.
+        assert!(contradicts(&[5, 0], (39, &[4, 29]), &[0, 29]));
+        assert!(contradicts(&[0, 5], (39, &[29, 4]), &[29, 0]));
+        assert!(!contradicts(&[5, 0], (39, &[4, 30]), &[0, 30]));
+        // The number of pulses is no value of the counter.
+        assert!(contradicts(&[0, 0], (70_000, &[30, 29]), &[29, 29]));
+        assert!(!contradicts(&[0, 0], (70_000, &[30, 30]), &[29, 29]));
     }
 
     #[test]
