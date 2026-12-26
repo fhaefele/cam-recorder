@@ -77,22 +77,26 @@ impl CameraDriver for SimulatedDriver {
             released: is_open.then(|| Box::new(unknown(&error))),
             error,
         })?;
+        // Before anything can fail, because an earlier process may have left them on.
+        let safe = hardware.make_safe();
         let absent = |id: &String| hardware.script.absent.contains(id);
         let ids = request.cameras.values().map(|camera| &camera.hardware_id);
         let missing: Vec<_> = ids.filter(|id| absent(id)).cloned().collect();
         if !missing.is_empty() {
-            return Err(untouched(CameraError::CamerasMissing { missing }));
+            return Err(OpenFailure {
+                error: CameraError::CamerasMissing { missing },
+                released: Some(Box::new(safe)),
+            });
         }
 
         match set_up(&hardware.script, request) {
             Ok((opened, cameras)) => {
-                hardware.make_safe();
                 let cameras = SimulatedCameras::new(hardware, &opened, cameras);
                 Ok((cameras, opened))
             }
             Err(error) => Err(OpenFailure {
                 error,
-                released: Some(Box::new(hardware.make_safe())),
+                released: Some(Box::new(safe)),
             }),
         }
     }

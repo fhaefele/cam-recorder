@@ -98,6 +98,25 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
     }
 }
 
+/// The board was opened, so what an earlier process left on is off.
+#[test]
+fn a_missing_camera_does_not_leave_the_outputs_on() {
+    let bench = Bench::new();
+    bench.leave_outputs_on();
+    let mut recorder = Recorder::start(Script {
+        absent: vec!["synthetic-2".to_owned()],
+        ..bench.script()
+    });
+    recorder.send(ToCameras::Open(request(2)));
+    let missing = vec!["synthetic-2".to_owned()];
+    assert_eq!(
+        recorder.next(),
+        FromCameras::Opened(Err(CameraError::CamerasMissing { missing }))
+    );
+    close(recorder);
+    assert!(bench.board().is_safe());
+}
+
 #[test]
 fn pulses_that_run_after_a_failed_start_are_stopped() {
     let bench = Bench::new();
