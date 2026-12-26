@@ -35,8 +35,9 @@ pub trait Cameras {
     /// no failure. The last event must be `shutdown-complete`, whose totals
     /// decide the outcome of a session that did not fail.
     ///
-    /// `controls` can already contain a stop, because Ctrl+C counts from the
-    /// start of the command. If a keyboard was opened, close it before this
+    /// Only this can end the command from now on, so it must read
+    /// [`Controls::inputs`] during every wait, from the first one on. If a
+    /// keyboard was opened, close it before this
     /// returns. A terminal that cannot be restored, for example because it has
     /// stalled, is no reason to call the recordings failed.
     ///
@@ -61,6 +62,12 @@ pub struct Controls<'a> {
     /// For [`Keyboard::open`](cam_recorder_requests::Keyboard::open).
     pub signals: &'a StopSignals,
     /// What the signals and a keyboard send.
+    ///
+    /// Ctrl+C, SIGTERM and SIGHUP have no other effect than an input here. So
+    /// this must be read during every wait, also while cameras are searched and
+    /// opened, and a call that can block belongs on another thread. A session
+    /// that does not do so, or that drops the receiver early, can only be ended
+    /// with SIGQUIT or SIGKILL. A stop can be waiting here from the start.
     pub inputs: Receiver<Input>,
 }
 
