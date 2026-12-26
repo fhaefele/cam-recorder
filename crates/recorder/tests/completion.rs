@@ -18,6 +18,10 @@ fn shells_complete_commands_options_values_and_paths() {
             ("inspect syn", &["synthetic.h5", "synthetic-session"], &[]),
             ("self ", &["completion", "update"], &["record"]),
             ("self completion ", &shells, &["synthetic.h5"]),
+            ("help ", &["record", "self"], &["synthetic.h5", "ls"]),
+            ("help --color=al", &["always"], &["never"]),
+            ("help rec", &["record"], &["check", "recode"]),
+            ("help self ", &["completion", "update"], &["record", "ls"]),
         ],
     );
 }

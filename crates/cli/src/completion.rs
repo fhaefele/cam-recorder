@@ -19,12 +19,38 @@ pub(crate) enum ShellName {
 pub(crate) fn code(shell: ShellName, command: &Command) -> String {
     // The generator also offers commands that the help does not show.
     let offered = command.get_subcommands().filter(|own| !own.is_hide_set());
-    let command = &without_commands(command).subcommands(offered.cloned());
+    let offered: Vec<_> = offered.cloned().collect();
+    let command = &without_commands(command)
+        .subcommands(&offered)
+        // It takes any words, for which shells would offer files or all programs.
+        .mut_subcommands(|own| match own.get_name() {
+            "help" => with_topics(&own, &offered),
+            _ => own,
+        });
     match shell {
         ShellName::Bash => bash(command),
         ShellName::Zsh => zsh(command),
         ShellName::Fish => fish(command),
         ShellName::PowerShell => generated(Shell::PowerShell, command.clone()),
+    }
+}
+
+/// The `help` command as if its topics were commands of its own.
+fn with_topics(help: &Command, commands: &[Command]) -> Command {
+    fn topic(command: &Command) -> Command {
+        with_about(empty(command), command).subcommands(command.get_subcommands().map(topic))
+    }
+    // Not `help` itself, because fish would take the command for its own topic.
+    let topics = commands
+        .iter()
+        .filter(|own| own.get_name() != help.get_name());
+    with_about(without_positionals(help), help).subcommands(topics.map(topic))
+}
+
+fn with_about(copy: Command, command: &Command) -> Command {
+    match command.get_about() {
+        Some(about) => copy.about(about.clone()),
+        None => copy,
     }
 }
 

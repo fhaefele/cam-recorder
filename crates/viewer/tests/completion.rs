@@ -24,6 +24,7 @@ fn shells_complete_files_commands_and_the_options_of_each() {
             ("inspect syn", &["synthetic.h5"], &[]),
             ("self ", &["completion", "update"], &["inspect", "help"]),
             ("self completion ", &shells, &["synthetic.h5"]),
+            ("help ", &["inspect", "self"], &["synthetic.h5", "ls"]),
             ("self completion z", &["zsh"], &["bash"]),
         ],
     );
