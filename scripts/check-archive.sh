@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs two archives one after the other, goes back and removes them.
+# Installs an archive, updates to another one and back, and uninstalls it.
 #
 #   scripts/check-archive.sh OLD NEW
 #
@@ -56,10 +56,10 @@ installer=cam-recorder-install
 expect "$old"
 "$installer" install "$new"
 expect "$new"
-"$installer" rollback
+"$installer" install "$old"
 expect "$old"
-"$installer" remove
-if [ -e "$HOME/.local/share/cam-recorder" ] || [ -n "$(ls "$HOME/.local/bin")" ]; then
+"$installer" uninstall
+if [ -e "$HOME/.local/share/cam-recorder-install" ] || [ -n "$(ls "$HOME/.local/bin")" ]; then
     fail "something is left of the installation"
 fi
 echo "The archives work on this computer."

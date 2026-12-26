@@ -82,27 +82,28 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
+      # Beside the checkout, because the cache restores old files in target/.
       - name: Build the archive
         run: |
           read -ra programs <<< "$PROGRAMS"
-          scripts/build-archive.sh "$TARGET" target/archive/new "${programs[@]}"
+          scripts/build-archive.sh "$TARGET" ../archive/new "${programs[@]}"
       - name: Start the viewer from the archive
         run: |
-          mkdir target/archive/unpacked
-          tar -xzf target/archive/new/*.tar.gz -C target/archive/unpacked
-          target/archive/unpacked/*/cam-recorder-viewer --version
+          mkdir ../archive/unpacked
+          tar -xzf ../archive/new/*.tar.gz -C ../archive/unpacked
+          ../archive/unpacked/*/cam-recorder-viewer --version
       # The container has nothing but busybox, so the programs must bring
       # everything themselves. The other commit makes it another version.
-      - name: Install, update, go back and remove in an empty container
+      - name: Install, update and uninstall in an empty container
         if: runner.os == 'Linux'
         run: |
           release="target/$TARGET/release"
           read -ra programs <<< "$PROGRAMS"
-          mkdir target/archive/old
+          mkdir ../archive/old
           "$release/cam-recorder-package" --commit "$(printf '0%.0s' {1..40})" \
-            --output target/archive/old "${programs[@]/#/$release/}"
+            --output ../archive/old "${programs[@]/#/$release/}"
           docker run --rm --network none \
-            --volume "$PWD/target/archive:/archive:ro" --volume "$PWD/scripts:/scripts:ro" \
+            --volume "$PWD/../archive:/archive:ro" --volume "$PWD/scripts:/scripts:ro" \
             busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028 \
             sh -c 'sh /scripts/check-archive.sh /archive/old/*.tar.gz /archive/new/*.tar.gz'
 
