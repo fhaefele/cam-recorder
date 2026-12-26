@@ -27,6 +27,9 @@ const DOCUMENTED_WITH: PciLink = PciLink {
 pub const RATE_MARGIN: f64 = 0.005;
 
 /// What a camera reports for the settings in effect.
+///
+/// The cameras that were measured report the same value for both rates, also if the
+/// connection is the reason. So an error cannot say which one it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraLimits {
     /// The highest rate that exposure and readout allow.
@@ -38,9 +41,13 @@ pub struct CameraLimits {
 }
 
 impl CameraLimits {
+    fn reported_hz(&self) -> f64 {
+        self.sensor_hz.min(self.link_hz)
+    }
+
     /// The highest rate for a recording.
     pub fn highest_rate_hz(&self) -> f64 {
-        self.sensor_hz.min(self.link_hz) / (1.0 + RATE_MARGIN)
+        self.reported_hz() / (1.0 + RATE_MARGIN)
     }
 
     pub fn check(&self, camera: CameraName, frame_rate_hz: f64) -> Result<(), TooMuchData> {
@@ -48,39 +55,32 @@ impl CameraLimits {
         if frame_rate_hz <= highest_hz {
             return Ok(());
         }
-        let with_margin_hz = frame_rate_hz * (1.0 + RATE_MARGIN);
-        let sensor_is_slow = with_margin_hz > self.sensor_hz;
-        let link_is_slow = with_margin_hz > self.link_hz;
-        let mut reasons = Vec::new();
-        if sensor_is_slow {
-            reasons.push(format!(
-                "its sensor reaches {:.2} Hz with an exposure of {} us and a readout of {} us",
-                self.sensor_hz, self.exposure_us, self.readout_us
-            ));
-        }
-        if link_is_slow {
-            reasons.push(format!(
-                "its connection to the frame grabber carries {:.2} Hz",
-                self.link_hz
-            ));
-        }
         let mut advice = format!("at most {:.2} Hz", round_down(highest_hz, 100.0));
-        // The shortest distance follows a long exposure one to one, but a readout that
-        // takes too long stays.
-        let period_us = 1e6 / with_margin_hz;
-        let exposure_us = self.exposure_us - (1e6 / self.sensor_hz - period_us);
-        if !link_is_slow && period_us > self.readout_us && exposure_us >= 1.0 {
-            advice += &format!(
-                ", or an exposure of at most {} us at {frame_rate_hz} Hz",
-                exposure_us.floor()
-            );
+        if let Some(exposure_us) = self.longest_exposure_us(frame_rate_hz) {
+            advice +=
+                &format!(", or an exposure of at most {exposure_us} us at {frame_rate_hz} Hz");
         }
         Err(TooMuchData(format!(
-            "{camera} cannot deliver {frame_rate_hz} Hz with the applied settings: {}. With a \
-             margin of {} % it allows {advice}",
-            reasons.join(", and "),
+            "{camera} cannot deliver {frame_rate_hz} Hz: it reports at most {:.2} Hz with an \
+             exposure of {} us, a readout of {} us and the other applied settings. With a margin \
+             of {} % it allows {advice}",
+            self.reported_hz(),
+            self.exposure_us,
+            self.readout_us,
             RATE_MARGIN * 100.0,
         )))
+    }
+
+    /// `None` if a shorter exposure alone does not help.
+    fn longest_exposure_us(&self, frame_rate_hz: f64) -> Option<f64> {
+        let shortest_us = 1e6 / self.reported_hz();
+        let period_us = 1e6 / (frame_rate_hz * (1.0 + RATE_MARGIN));
+        if self.link_hz < self.sensor_hz || period_us < self.readout_us {
+            return None;
+        }
+        // The shortest period follows a long exposure one to one.
+        let longest_us = (self.exposure_us - (shortest_us - period_us)).floor();
+        (longest_us >= 1.0).then_some(longest_us)
     }
 }
 
@@ -312,37 +312,43 @@ mod tests {
 
     #[test]
     fn the_rate_stays_below_the_limits_of_the_camera_by_a_margin() {
-        // Exposure and 50 us more until the next one.
-        let limits = CameraLimits {
-            sensor_hz: 200.0,
-            link_hz: 240.0,
-            exposure_us: 4950.0,
-            readout_us: 4100.0,
+        // As measured: both rates are the same, and the shortest period is 263 us longer
+        // than a long exposure.
+        let reported = |exposure_us: f64, readout_us: f64| {
+            let highest_hz = 1e6 / (exposure_us + 263.0).max(readout_us);
+            CameraLimits {
+                sensor_hz: highest_hz,
+                link_hz: highest_hz,
+                exposure_us,
+                readout_us,
+            }
         };
-        limits.check(Camera3, 199.0).unwrap();
+        let limits = reported(4500.0, 4680.0);
+        limits.check(Camera3, 208.0).unwrap();
         assert_eq!(
-            limits.check(Camera3, 200.0).unwrap_err().to_string(),
-            "camera3 cannot deliver 200 Hz with the applied settings: its sensor reaches 200.00 \
-             Hz with an exposure of 4950 us and a readout of 4100 us. With a margin of 0.5 % it \
-             allows at most 199.00 Hz, or an exposure of at most 4925 us at 200 Hz"
+            limits.check(Camera3, 210.0).unwrap_err().to_string(),
+            "camera3 cannot deliver 210 Hz: it reports at most 209.95 Hz with an exposure of \
+             4500 us, a readout of 4680 us and the other applied settings. With a margin of 0.5 % \
+             it allows at most 208.90 Hz, or an exposure of at most 4475 us at 210 Hz"
         );
-        // This exposure works, if the camera behaves like that.
-        let shorter = CameraLimits {
-            sensor_hz: 1e6 / 4975.0,
-            exposure_us: 4925.0,
-            ..limits
-        };
-        shorter.check(Camera3, 200.0).unwrap();
+        reported(4475.0, 4680.0).check(Camera3, 210.0).unwrap();
+        assert!(reported(4476.0, 4680.0).check(Camera3, 210.0).is_err());
 
-        // No exposure is short enough for the readout or for the link.
-        for (rate_hz, names_link) in [(243.0, true), (239.5, true), (230.0, false)] {
-            let limits = CameraLimits {
-                readout_us: 4400.0,
-                ..limits
-            };
-            let text = limits.check(Camera3, rate_hz).unwrap_err().to_string();
+        // No exposure is short enough for a longer readout, or for a connection that
+        // is slower than the sensor.
+        let slow_link = CameraLimits {
+            link_hz: 200.0,
+            ..reported(4400.0, 4000.0)
+        };
+        for limits in [
+            reported(1000.0, 6875.0),
+            reported(4700.0, 4800.0),
+            slow_link,
+        ] {
+            let text = limits.check(Camera3, 210.0).unwrap_err().to_string();
             assert!(!text.contains("or an exposure"), "{text}");
-            assert_eq!(text.contains("frame grabber carries 240.00 Hz"), names_link);
         }
+        assert!(slow_link.check(Camera3, 199.5).is_err());
+        slow_link.check(Camera3, 199.0).unwrap();
     }
 }
