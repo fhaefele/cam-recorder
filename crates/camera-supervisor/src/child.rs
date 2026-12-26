@@ -23,8 +23,8 @@ use rustix::{
 
 use crate::output::{Output, OutputReader};
 
-/// How long dropping a process waits for its end.
-const LAST_ATTEMPT: Duration = Duration::from_secs(1);
+/// How long somebody waits once more for a process that was killed before.
+pub const LAST_ATTEMPT: Duration = Duration::from_secs(1);
 
 /// The program that calls the library of the camera vendor.
 #[derive(Clone, Debug, Default)]

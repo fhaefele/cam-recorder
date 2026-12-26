@@ -35,7 +35,7 @@ impl CleanUpEnd {
                 .is_ok_and(|report| report.released.is_ok())
     }
 
-    fn failed(reason: String) -> Self {
+    pub(crate) fn failed(reason: String) -> Self {
         Self {
             report: Err(reason),
             output: Output::default(),

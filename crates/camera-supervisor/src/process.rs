@@ -182,7 +182,8 @@ pub enum Outputs {
     Untouched,
     /// The pulses are stopped and the acknowledgement is low, which was read back.
     Safe,
-    /// A cleanup process has been started. [`Supervisor::settle`] has its result.
+    /// A cleanup process has been started, or will be once this process has ended.
+    /// [`Supervisor::settle`] has its result.
     Unknown,
 }
 
