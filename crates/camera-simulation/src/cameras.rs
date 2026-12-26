@@ -268,7 +268,14 @@ fn set_up(
 
 impl SimulatedCameras {
     fn new(hardware: Hardware, opened: &Opened, cameras: BTreeMap<CameraName, Camera>) -> Self {
-        let streams = cameras.keys().map(|&name| (name, Stream::default()));
+        // Drawing a whole image takes too long during a capture.
+        let streams = cameras.iter().map(|(&name, camera)| {
+            let stream = Stream {
+                free_buffers: vec![picture::new_buffer(name, camera.shape); BUFFERS],
+                ..Stream::default()
+            };
+            (name, stream)
+        });
         Self {
             period_ns: 1e9 / opened.applied.frame_rate_hz,
             generator: opened.generator,
