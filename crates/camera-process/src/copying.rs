@@ -62,20 +62,18 @@ impl<'a, I: CapturedImage> Copying<'a, I> {
         }
     }
 
-    /// Starts the helpers and runs `work`, which can call [`Self::copy`]. They end
-    /// after it.
-    pub fn with_helpers<'scope, 'env, T>(
+    /// Starts the helpers. They end when the result is dropped.
+    pub fn start_helpers<'scope>(
         &'scope self,
-        scope: &'scope Scope<'scope, 'env>,
-        work: impl FnOnce() -> T,
-    ) -> io::Result<T> {
-        // The scope waits for the helpers, also after an error or a panic.
-        let _end = End(self);
+        scope: &'scope Scope<'scope, '_>,
+    ) -> io::Result<Helpers<'scope, 'a, I>> {
+        // Also ends those that were started before one that could not be.
+        let helpers = Helpers(self);
         for _ in 0..HELPERS {
             let helper = Builder::new().name("copy images".to_owned());
             helper.spawn_scoped(scope, || self.help())?;
         }
-        Ok(work())
+        Ok(helpers)
     }
 
     /// Copies all images into the slot. Only one thread may call this.
@@ -173,10 +171,11 @@ pub struct Copied<'a, I> {
     pub failed: BTreeMap<CameraName, FailedImage>,
 }
 
-/// Ends the helpers when it is dropped.
-struct End<'c, 'a, I: CapturedImage>(&'c Copying<'a, I>);
+/// Ends the helpers when it is dropped, also in a panic. Their scope waits for them.
+#[derive(Debug)]
+pub struct Helpers<'c, 'a, I: CapturedImage>(&'c Copying<'a, I>);
 
-impl<I: CapturedImage> Drop for End<'_, '_, I> {
+impl<I: CapturedImage> Drop for Helpers<'_, '_, I> {
     fn drop(&mut self) {
         self.0.round().ended = true;
         self.0.changed.notify_all();

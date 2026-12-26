@@ -20,8 +20,12 @@ use cam_recorder_camera_simulation::{
     Script, Setting, Step,
 };
 use cam_recorder_images::ImagePool;
-use cam_recorder_model::CameraName::{self, Camera1, Camera2, Camera3};
+use cam_recorder_model::{
+    CameraName::{self, Camera1, Camera2, Camera3},
+    ReadoutRegion,
+};
 use proptest::prelude::*;
+use rustix::process::{Pid, Resource, Rlimit, prlimit};
 
 use crate::{
     recorder::{Recorder, accept},
@@ -237,6 +241,33 @@ fn a_silent_camera_ends_the_groups_with_the_images_of_the_others() {
     assert_eq!(groups, 0);
     let received = |camera| end.boundaries.later.cameras[&camera].received;
     assert_eq!([Camera1, Camera2, Camera3].map(received), [3, 4, 4]);
+    close(recorder);
+}
+
+/// All threads exist from the start on. Nothing can refuse one in the middle of a
+/// recording, and images of several parts still arrive whole.
+#[test]
+fn a_capture_needs_no_new_threads() {
+    let mut request = request(2);
+    for camera in request.cameras.values_mut() {
+        camera.settings.readout_region = ReadoutRegion::new(0, 0, 1100, 500).unwrap();
+    }
+    let mut recorder = Recorder::start(Script::default());
+    let pool = recorder.default_capture(&request);
+    assert!(pool.layout().shapes().all(|(_, shape)| shape.parts() > 1));
+    recorder.group(&pool);
+    // Counts all threads of the user, so this process gets no other one.
+    let none = Rlimit {
+        current: Some(1),
+        maximum: Some(1),
+    };
+    let process = Pid::from_child(&recorder.process);
+    prlimit(Some(process), Resource::Nproc, none).unwrap();
+    for pulse in 2..=6 {
+        let (_, images) = recorder.group(&pool);
+        assert_images(&images, &[(Camera1, pulse), (Camera2, pulse)].into());
+    }
+    assert!(stop(&mut recorder, &pool).1.boundaries.settled());
     close(recorder);
 }
 

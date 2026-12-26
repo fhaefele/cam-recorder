@@ -14,6 +14,7 @@
 //! | acknowledgement | the output | The recorder misses the answer. |
 //! | front input, counters | readings | The recorder misses samples. |
 //! | guards, one for each output | switching it off after the alarm | The process ends after its limit. |
+//! | copies | nothing | |
 //! | receiver, sender, watch | nothing | |
 //!
 //! No thread waits for another one that calls the cameras, except the main thread

@@ -11,8 +11,8 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    BoundaryReading, CameraError, CaptureFault, CompletedGroup, CounterReport, Deliveries,
-    FailedImage, Frame, FromCameras, MonotonicNanos, QuietBoundaries, StartCapture,
+    BoundaryReading, CameraError, CaptureFault, CompletedGroup, CounterReport, Deliveries, Frame,
+    FromCameras, MonotonicNanos, QuietBoundaries, StartCapture,
 };
 use cam_recorder_images::CameraPool;
 use cam_recorder_model::CameraName;
@@ -256,13 +256,12 @@ impl<C: Cameras> Context<C> {
 
     fn deliver_groups(&self, group_limit: Duration) {
         let copying = Copying::new(self.pool.layout());
-        let result = thread::scope(|scope| {
-            copying.with_helpers(scope, || {
-                while self.deliver_group(group_limit, &copying)? {}
-                Ok(())
-            })
+        let result: Result<(), CaptureFault> = thread::scope(|scope| {
+            let helpers = copying.start_helpers(scope);
+            let _helpers = helpers.map_err(CameraError::failed)?;
+            while self.deliver_group(group_limit, &copying)? {}
+            Ok(())
         });
-        let result = result.unwrap_or_else(|error| Err(CameraError::failed(error).into()));
         if let Err(error) = result {
             let mut phase = self.phase();
             match *phase {
