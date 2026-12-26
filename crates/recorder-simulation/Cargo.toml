@@ -19,6 +19,7 @@ cam-recorder-events.workspace = true
 cam-recorder-model.workspace = true
 cam-recorder-output.workspace = true
 cam-recorder-requests.workspace = true
+rustix = { workspace = true, features = ["process"] }
 serde_json.workspace = true
 
 [dev-dependencies]

@@ -122,6 +122,12 @@ impl StatusStream {
         }
     }
 
+    /// Waits at most `timeout` until the reader has got every line that must not
+    /// be left out, and returns whether that is so.
+    pub(super) fn wait(&self, timeout: Duration) -> bool {
+        self.lines.as_ref().is_none_or(|lines| lines.wait(timeout))
+    }
+
     /// The same stream for another thread. Closing one of them closes both.
     pub(super) fn share(&self) -> Self {
         Self {

@@ -204,6 +204,20 @@ impl LineQueue {
         self.shared.lock().stop.clone()
     }
 
+    /// Waits at most `timeout` until every line that was offered is written, and
+    /// returns whether that is so.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let state = self.shared.lock();
+        let offered = state.offered;
+        let is_pending = |state: &mut State| state.stop.is_none() && state.written < offered;
+        let (state, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, timeout, is_pending)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.written >= offered
+    }
+
     /// Accepts no further line and waits at most `timeout` for the others.
     ///
     /// A writer thread that hangs in the destination is left behind.
@@ -270,6 +284,7 @@ fn write_lines(shared: &Shared, sink: &mut impl Sink) {
                 Entry::Line(line) => {
                     state.written += 1;
                     state.lines.bytes -= line.len();
+                    shared.changed.notify_all();
                 }
                 Entry::Extra(line) => state.extra.bytes -= line.len(),
                 Entry::LeftOut(_) => {}

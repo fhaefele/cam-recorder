@@ -1,6 +1,7 @@
 //! `record` and readers that are slow, gone or never there.
 
 use super::*;
+use std::os::unix::process::ExitStatusExt;
 
 #[test]
 fn a_recording_is_the_same_whoever_reads_its_output() {
@@ -175,6 +176,24 @@ fn a_panic_is_a_failure_with_a_reason() {
     assert_eq!(errors.matches(report).count(), 10);
     assert!(errors.contains(": a synthetic\\n\\u{1b}[2Jfault\n"));
     assert!(errors.ends_with("(2 lines left out here)\n"));
+}
+
+/// The line still waits behind those of the camera library, for which the pipe
+/// has no more room, when the process ends.
+#[test]
+fn a_panic_that_ends_the_process_is_still_reported() {
+    let session = Session::new();
+    let (mut reader, stderr) = pipe().unwrap();
+    let child = start("camera-lines=300 aborts", &session)
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    assert_eq!(end_of(child).signal(), Some(Signal::ABORT.as_raw()));
+    let mut errors = String::new();
+    reader.read_to_string(&mut errors).unwrap();
+    let report = ": a synthetic fault in a callback\n";
+    assert_eq!(errors.matches(report).count(), 1, "{errors}");
 }
 
 #[test]

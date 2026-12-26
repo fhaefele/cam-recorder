@@ -42,7 +42,9 @@ pub trait Cameras {
     ///
     /// A panic in here becomes a failure, after everything on the stack was
     /// dropped. One in another thread is only reported on stderr, so a thread
-    /// that was joined must be checked for it.
+    /// that was joined must be checked for it. The line on stderr has no
+    /// backtrace, whatever `RUST_BACKTRACE` says. A panic in a function that C
+    /// calls ends the process, see [`PanicReports`](cam_recorder_events::PanicReports).
     fn record(
         &mut self,
         session: LoadedSession,
