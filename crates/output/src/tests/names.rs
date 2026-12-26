@@ -355,6 +355,60 @@ fn names_that_change_while_they_are_examined_are_examined_again() {
     }
 }
 
+/// Nobody can follow the path, but the run directory is open.
+#[test]
+fn a_name_that_cannot_be_reached_by_its_path_is_examined_again() {
+    if geteuid().is_root() {
+        return;
+    }
+    let scene = Scene::new();
+    let (run, recordings) = (scene.run(), scene.recordings());
+    let removed = Mutex::new(None);
+    let gate: Gate = Arc::new(move |step, name| {
+        let mut removed = removed.lock().unwrap();
+        match (*removed, step) {
+            (None, Step::RemoveFile) if name == "s.incomplete.h5" => *removed = Some(true),
+            (Some(true), Step::Examine) if name == "s.incomplete.h5" => {
+                fs::rename(run.join("s.h5"), run.join(name))?;
+                fs::write(run.join("s.h5"), FOREIGN)?;
+                fs::set_permissions(&recordings, Permissions::from_mode(0o000))?;
+                *removed = Some(false);
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    let result = segment(&scene, &gate).publish();
+    fs::set_permissions(scene.recordings(), Permissions::from_mode(0o755)).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.step, PublishStep::Confirm);
+    assert_names_data(&error, &incomplete(&scene));
+}
+
+/// After a failed link, somebody gives the recording its final name between two
+/// looks.
+#[test]
+fn the_name_of_the_data_is_never_called_missing() {
+    let scene = Scene::new();
+    let run = scene.run();
+    let failed = Mutex::new(false);
+    let gate: Gate = Arc::new(move |step, name| {
+        let mut failed = failed.lock().unwrap();
+        if step == Step::Link && name == "s.h5" {
+            *failed = true;
+            return Err(Errno::NOSPC.into());
+        }
+        if *failed && step == Step::Examine && name == "s.incomplete.h5" {
+            *failed = false;
+            fs::rename(run.join(name), run.join("s.h5"))?;
+        }
+        Ok(())
+    });
+    let error = segment(&scene, &gate).publish().unwrap_err();
+    assert_eq!(error.state.final_name, NameState::ThisFile);
+    assert_names_data(&error, &scene.run().join("s.h5"));
+}
+
 /// The run directory was moved, so its old path leads nowhere.
 #[test]
 fn errors_name_where_things_are_after_a_move() {
@@ -1164,4 +1218,25 @@ fn a_directory_above_is_left_out_once_its_other_disk_is_known() {
     assert_ne!(root.device, None);
     root.device = None;
     nearest.sync().unwrap();
+}
+
+#[test]
+fn directories_below_another_disk_are_synced() {
+    // Linux mounts it apart from `/dev`.
+    let base = tempfile::tempdir_in("/dev/shm").unwrap();
+    let recordings = base.path().join("new/recordings");
+    fs::create_dir_all(&recordings).unwrap();
+    for failing in ["shm", "new"] {
+        let gate: Gate = Arc::new(move |step, name| match step {
+            Step::SyncDirectory if name == failing => Err(Errno::IO.into()),
+            _ => Ok(()),
+        });
+        let mut nearest = Directory::open_nearest(&recordings, &gate).unwrap();
+        for is_known in [true, false] {
+            if !is_known {
+                nearest.above[1].device = None;
+            }
+            nearest.sync().unwrap_err();
+        }
+    }
 }

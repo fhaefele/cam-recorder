@@ -312,13 +312,27 @@ impl Staged {
         let named = own
             .first()
             .and_then(|name| Some(directory.as_ref()?.join(&name.text)));
-        // A path that this process may not follow can still be right.
-        let leads_elsewhere =
-            |path: &PathBuf| matches!(directory::leads_to(path, &self.file), Ok(false));
-        let goes_together = !named.as_ref().is_some_and(leads_elsewhere);
+        let leads_here = |path: &PathBuf| match directory::leads_to(path, &self.file) {
+            Ok(leads_here) => leads_here,
+            // This process may not follow the path, but it can still be right.
+            Err(_) => own
+                .first()
+                .is_some_and(|name| self.name_state(name) == NameState::ThisFile),
+        };
+        let is_moving = named.as_ref().is_some_and(|path| !leads_here(path));
         let path = named
-            .filter(|_| goes_together)
+            .filter(|_| !is_moving)
             .or_else(|| self.handles().find_map(directory::location));
+        // The system can give a name that did not lead to the file just now.
+        let is_new = |name: &Name, found| {
+            let own = directory
+                .as_ref()
+                .map(|directory| directory.join(&name.text));
+            found != NameState::ThisFile && own.is_some() && own == path
+        };
+        let goes_together = !is_moving
+            && !is_new(&self.final_name, final_name)
+            && !is_new(&self.temporary_name, temporary_name);
         let state = FileState {
             published: self.published,
             final_name,

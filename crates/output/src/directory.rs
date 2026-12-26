@@ -213,7 +213,8 @@ impl Nearest {
     pub fn sync(&self) -> io::Result<()> {
         let devices: Vec<_> = self.above.iter().map(|above| above.device).collect();
         let count = on_same_device(&devices, self.directory.identity.device);
-        for Above { handle, path, .. } in &self.above[self.above.len() - count..] {
+        let nearest_first = self.above[self.above.len() - count..].iter().rev();
+        for Above { handle, path, .. } in nearest_first {
             // It may have had the right to write earlier, so that one does not
             // matter. Without the right to list nothing can be synced, and a
             // home directory like that must not stop a session.
