@@ -14,23 +14,10 @@ const PATIENCE: Duration = Duration::from_millis(250);
 
 type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>;
 
-/// Reports the panics of all threads as lines on stderr, until it is dropped.
-///
-/// Rust would write them directly. If nobody reads stderr, the failed thread
-/// then waits forever, and so does everything that waits for that thread.
-///
-/// The failed thread waits at most 0.25 seconds until its line is written,
-/// because a panic can also end the process, for example in a function that C
-/// calls. After one wait in vain, no later panic waits.
-///
-/// Such a panic, and one while another unwinds, has a limit that no hook can
-/// change: Rust itself writes a last line to stderr before it ends the process.
-/// If nobody reads stderr, the process hangs there until somebody does, or until
-/// `SIGQUIT` or `SIGKILL` ends it.
-///
-/// The line has the place and the message. There is no backtrace, whatever
-/// `RUST_BACKTRACE` says.
-pub struct PanicReports {
+/// See [`RecordStatus::report_panics`](super::RecordStatus::report_panics).
+/// Dropping this waits for panics that are being reported, and leaves later ones
+/// to the hook from before.
+pub(super) struct PanicReports {
     before: Option<Hook>,
 }
 

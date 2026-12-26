@@ -340,8 +340,11 @@ fn a_client_gets_events_only_and_the_verdict_last() {
                 "publication_failures": 0, "rejected": 0}})
     );
     // Whoever has lost the events still learns why the exit code is not 0.
-    let errors = "Not every recording is valid: 1 invalid, 0 incomplete\n";
-    assert_eq!(text(&output.stderr).lines().last(), errors.lines().next());
+    let account = format!(
+        "Not every recording is valid: 1 of 2 in {}\n  clip-0002.h5: invalid\n",
+        run_directory.display()
+    );
+    assert!(text(&output.stderr).ends_with(&account));
 }
 
 #[test]

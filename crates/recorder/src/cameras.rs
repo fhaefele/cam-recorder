@@ -31,9 +31,10 @@ pub trait Cameras {
     /// The session file is valid, its timing limits are met, and if it enables
     /// the keyboard, standard input is a terminal.
     ///
-    /// The status is only a display. It never waits for its reader and reports
-    /// no failure. The last event must be `shutdown-complete`, whose totals
-    /// decide the outcome of a session that did not fail.
+    /// The status never waits for its reader and reports no failure. It must get
+    /// every event of the session log, because the events decide the outcome of
+    /// a session that did not fail. The last one is `shutdown-complete`. See
+    /// [`RecordStatus::finished`] for what has to agree.
     ///
     /// Only this can end the command from now on, so it must read
     /// [`Controls::inputs`] during every wait, from the first one on. If a
@@ -45,7 +46,7 @@ pub trait Cameras {
     /// dropped. One in another thread is only reported on stderr, so a thread
     /// that was joined must be checked for it. The line on stderr has no
     /// backtrace, whatever `RUST_BACKTRACE` says. A panic in a function that C
-    /// calls ends the process, see [`PanicReports`](cam_recorder_events::PanicReports).
+    /// calls ends the process, see [`RecordStatus::report_panics`].
     fn record(
         &mut self,
         session: LoadedSession,
@@ -65,7 +66,8 @@ pub struct Controls<'a> {
     ///
     /// Ctrl+C, SIGTERM and SIGHUP have no other effect than an input here. So
     /// this must be read during every wait, also while cameras are searched and
-    /// opened, and a call that can block belongs on another thread. A session
+    /// opened, and a call that can block belongs in a
+    /// [`Step`](cam_recorder_requests::Step), which ends the wait. A session
     /// that does not do so, or that drops the receiver early, can only be ended
     /// with SIGQUIT or SIGKILL. A stop can be waiting here from the start.
     pub inputs: Receiver<Input>,
@@ -74,9 +76,11 @@ pub struct Controls<'a> {
 /// A session that stopped without an error. Its recordings can still be invalid.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FinishedSession {
-    /// Nothing if the directory was removed because nothing was requested.
+    /// That of `session-start`. Nothing if the directory was removed because no
+    /// request was accepted.
     pub run_directory: Option<String>,
-    /// The valid and invalid recordings in the order of their acceptance.
+    /// The valid and invalid recordings in the order of their acceptance, with
+    /// the paths from the events.
     pub recordings: Vec<String>,
 }
 

@@ -6,7 +6,7 @@ use crate::{
 };
 use cam_recorder_cli::{ColorArgument, console, path};
 use cam_recorder_config::LoadedSession;
-use cam_recorder_events::{EventRenderer, Failure, RecordStatus, StatusStream, Style, error_text};
+use cam_recorder_events::{EventRenderer, Failure, RecordStatus, StatusTarget, Style, error_text};
 use cam_recorder_requests::{Input, Keyboard, StopSignals};
 use clap::Args;
 use std::{
@@ -55,7 +55,10 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
     let session = contained(|| prepare(arguments));
     // Threads that start later inherit how they treat signals from this one.
     let stop = StopSignals::install();
-    let (output, errors) = (StatusStream::stdout(), StatusStream::stderr());
+    let (output, errors) = (
+        StatusTarget::stdout().start(),
+        StatusTarget::stderr().start(),
+    );
     let mut status = if arguments.json {
         RecordStatus::json(output, errors)
     } else {
@@ -64,7 +67,7 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
         let error_style = Style::for_stream(color.into(), &io::stderr());
         RecordStatus::text(output, errors, renderer, error_style)
     };
-    let panics = status.report_panics();
+    status.report_panics();
     let (signals, result) = match stop {
         Ok((signals, inputs)) => {
             let controls = Controls {
@@ -85,7 +88,6 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
         Err(failure) => status.failed(&failure),
     };
     status.close();
-    drop(panics);
     // Before this, Ctrl+C would have cut off the last line.
     drop(signals);
     outcome.into()
@@ -139,6 +141,7 @@ mod tests {
     use super::*;
     use crate::{DiscoveryError, HardwareFindings, Inventory};
     use cam_recorder_events::Outcome;
+    use cam_recorder_events::StatusStream;
     use cam_recorder_requests::{MonotonicNanos, StopCause, StopRequest};
     use std::{fs, sync::mpsc};
 
