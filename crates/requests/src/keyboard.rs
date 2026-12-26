@@ -442,6 +442,7 @@ mod tests {
     use std::{
         os::fd::OwnedFd,
         sync::{Mutex, MutexGuard, mpsc},
+        time::Instant,
     };
 
     use rustix::{
@@ -476,6 +477,32 @@ mod tests {
         }
         undo().unwrap();
         assert_eq!(ioctl_fionread(terminal.as_fd()), Ok(0));
+    }
+
+    #[test]
+    fn a_stalled_terminal_does_not_delay_the_settings_of_the_kernel() {
+        let (_guard, _screen, terminal) = terminal();
+        let settings = || format!("{:?}", tcgetattr(terminal.as_fd()).unwrap());
+        let before = settings();
+        let mode = KeyMode::new(&terminal).unwrap();
+        mode.use_protocol(0, false);
+        while rustix::io::write(terminal.as_fd(), b".").is_ok() {}
+
+        let restores_first = || {
+            assert_eq!(mode.apply(AT_ONCE), Err(Errno::TIMEDOUT));
+            thread::scope(|scope| {
+                let undoing = scope.spawn(|| (undo(), Instant::now()));
+                while settings() != before {
+                    thread::yield_now();
+                }
+                let restored = Instant::now();
+                let (result, ended) = undoing.join().unwrap();
+                assert_eq!(result, Err(Errno::TIMEDOUT));
+                restored + PATIENT / 2 < ended
+            })
+        };
+        // On a busy computer, this thread may look too late.
+        assert!((0..20).any(|_| restores_first()));
     }
 
     #[test]

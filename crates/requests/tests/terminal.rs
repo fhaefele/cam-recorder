@@ -473,6 +473,8 @@ fn a_stalled_terminal_is_changed_as_soon_as_it_reads_again() {
     terminal.signal(Signal::CONT);
     terminal.press(&[REQUEST, RELEASE].concat());
     terminal.wait_without_reading("request from Keyboard");
+    // Longer than the recorder waits for a terminal.
+    std::thread::sleep(Duration::from_millis(400));
     // As if another program had used the terminal.
     terminal.features = 0;
     terminal.wait_for_key_mode();

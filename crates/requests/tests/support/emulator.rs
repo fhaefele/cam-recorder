@@ -84,9 +84,12 @@ impl Emulator {
             .stdin(program_side.try_clone().unwrap())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // SAFETY: Both calls go directly to the kernel, as a new process requires.
+        // SAFETY: The calls may run in a signal handler, as a new process requires.
         unsafe {
             command.pre_exec(|| {
+                // A script that runs the tests in the background turns these off.
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                 setsid()?;
                 ioctl_tiocsctty(std::io::stdin().as_fd())?;
                 Ok(())
@@ -129,10 +132,15 @@ impl Emulator {
         self.screen = None;
     }
 
-    pub fn signal_job(&self, signal: Signal) {
+    pub fn signal_job(&mut self, signal: Signal) {
+        // The job may have reported something before the shell.
+        self.wait_until("job", |this| this.job().is_some());
+        kill_process(self.job().unwrap(), signal).unwrap();
+    }
+
+    fn job(&self) -> Option<Pid> {
         let number = |report: &String| report.strip_prefix("job ")?.parse().ok();
-        let job = self.reported.iter().find_map(number).unwrap();
-        kill_process(Pid::from_raw(job).unwrap(), signal).unwrap();
+        Pid::from_raw(self.reported.iter().find_map(number)?)
     }
 
     /// Waits for a report that comes after the last one that was waited for.
