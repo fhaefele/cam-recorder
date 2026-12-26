@@ -412,11 +412,11 @@ fn a_quiet_time_in_which_an_image_can_be_on_its_way_is_refused() {
     recorder.hand_over(&pool);
     let start = |quiet| StartCapture { quiet, ..START };
     let too_short = shortest - Duration::from_micros(1);
+    // Such a limit for a group would find a silence before the first image.
     let short_limit = StartCapture {
-        group_limit: too_short,
+        group_limit: too_short + Duration::from_millis(5),
         ..START
     };
-    // Such a limit for a group would find a silence between two pulses.
     for (start, name) in [
         (start(too_short), "a quiet time of "),
         (short_limit, "a limit for a group of "),
@@ -434,6 +434,33 @@ fn a_quiet_time_in_which_an_image_can_be_on_its_way_is_refused() {
     recorder.send(ToCameras::Start(start(shortest)));
     recorder.group(&pool);
     assert!(stop(&mut recorder, &pool).1.boundaries.settled());
+}
+
+/// The first pulse only comes after a period, and then its images are on their way.
+#[test]
+fn the_shortest_limit_for_a_group_is_enough_for_the_first_image() {
+    let late = [Camera1, Camera2].map(|camera| Incident::LateImage {
+        camera,
+        pulse: 1,
+        by: Duration::from_millis(100),
+    });
+    let mut recorder = Recorder::start(Script {
+        incidents: late.into(),
+        pace: Pace::RealTime,
+        ..Script::default()
+    });
+    let mut request = request(2);
+    request.hardware.frame_rate_hz = 4.0;
+    let opened = recorder.open(&request);
+    let pool = pool(request.slot_layout(&opened.applied).unwrap(), 6);
+    recorder.hand_over(&pool);
+    recorder.send(ToCameras::Start(StartCapture {
+        group_limit: opened.shortest_group_limit(),
+        quiet: opened.shortest_quiet(),
+        ..START
+    }));
+    let (group, _) = recorder.group(&pool);
+    assert_eq!(numbers(&group.frames), [1, 1]);
 }
 
 #[test]
