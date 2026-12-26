@@ -5,7 +5,8 @@ use crate::{FrameRate, pairing::saturate};
 const WINDOW: usize = 64;
 const DRIFT_BLOCK: usize = 8;
 const DRIFT_INTERVALS: usize = 31;
-const DRIFT_LIMIT: f64 = 0.01;
+/// One part in this many of a period.
+const DRIFT_LIMIT: f64 = 100.0;
 
 /// Timing of one camera for the operator and the event log. It is diagnostic
 /// and never decides whether a recording is valid.
@@ -201,7 +202,9 @@ impl TransferClock {
         } else {
             means[middle]
         };
-        (median * rate.hz() / 1e9 - 1.0).abs() > DRIFT_LIMIT
+        let period = 1e9 / rate.hz();
+        // Exact for whole periods, as neither side is divided.
+        (median - period).abs() * DRIFT_LIMIT > period
     }
 }
 
@@ -259,6 +262,10 @@ mod tests {
     fn drift_must_exceed_one_percent_over_enough_intervals() {
         for (interval_ns, count, expected) in [
             (PERIOD_NS + 40_000, 64, false),
+            (PERIOD_NS + 50_000, 64, false),
+            (PERIOD_NS + 50_001, 64, true),
+            (PERIOD_NS - 50_000, 64, false),
+            (PERIOD_NS - 50_001, 64, true),
             (PERIOD_NS + 60_000, 64, true),
             (PERIOD_NS - 60_000, 64, true),
             (PERIOD_NS + 60_000, 30, false),
