@@ -123,7 +123,10 @@ impl PulseRun {
 
     /// Compares pulses and frames at the stop. `elapsed` counts from the last
     /// sample to the end boundary.
-    /// A second call changes nothing.
+    ///
+    /// The first call decides and a second one changes nothing. So if
+    /// [`QuietBoundary::settled`] fails, read again and repeat it until the program
+    /// gives up. Only then pass its error on.
     pub fn stop(
         &mut self,
         end: Result<QuietBoundary, Unsettled>,
