@@ -1,0 +1,670 @@
+//! Gives every request and every file of a run exactly one state.
+
+use crate::{
+    Condition, Excerpt, Facts,
+    history::{History, LoggedRequest},
+    problems::{Problems, Severity, shortened},
+};
+use cam_recorder_events::{HostNanos, LoggedRecording, PerCamera, RecordingResult};
+use cam_recorder_recording::CompletionState;
+use std::collections::HashMap;
+
+/// What became of an accepted request, as far as log and files prove it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RequestState {
+    /// The log and a published recording agree that nothing was lost.
+    Valid,
+    /// The log and a published recording agree that something was lost.
+    Invalid,
+    /// The log and a recording agree that the capture ended early.
+    Incomplete,
+    /// The log says that the recording could not be stored, and there is none.
+    Failed,
+    /// There is no file for the request, and the log does not say why.
+    Missing,
+    /// The log ends before the result. There is only an unfinished file.
+    Unfinished,
+    /// The log says that the recording was stored, but its file still has the
+    /// name of an unfinished one.
+    Unpublished,
+    /// There is a published recording, but the log does not say that it was
+    /// stored.
+    Unconfirmed,
+    /// The recording is there under a name that it was not stored with.
+    Renamed,
+    /// Another recording has the name of this one.
+    Replaced,
+    /// The file is damaged or contradicts itself.
+    Damaged,
+    /// The system did not let the file be read, or it is no regular file.
+    Unreadable,
+    /// The file is from a recorder version that this program does not read.
+    Unsupported,
+    /// The log contradicts itself or the file.
+    Contradictory,
+    /// The log and the file call the recording valid, but a camera skipped a
+    /// Frame Trigger, and it is not known when.
+    Doubtful,
+}
+
+/// What a file with the name of a recording is to the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRole {
+    /// The recording that the state of this request is about, by its index.
+    OfRequest(usize),
+    /// A second name of another recording of this list, by its index.
+    SecondName(usize),
+    /// Another file for a request that already has one, by its index.
+    Extra(usize),
+    /// The whole log is known and says nothing about it.
+    NotInLog,
+    /// The log does not tell whether it belongs to the run.
+    Unexplained,
+}
+
+impl RequestState {
+    pub const ALL: [Self; 15] = [
+        Self::Valid,
+        Self::Invalid,
+        Self::Incomplete,
+        Self::Failed,
+        Self::Missing,
+        Self::Unfinished,
+        Self::Unpublished,
+        Self::Unconfirmed,
+        Self::Renamed,
+        Self::Replaced,
+        Self::Damaged,
+        Self::Unreadable,
+        Self::Unsupported,
+        Self::Contradictory,
+        Self::Doubtful,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Invalid => "invalid",
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+            Self::Missing => "missing",
+            Self::Unfinished => "unfinished",
+            Self::Unpublished => "unpublished",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Renamed => "renamed",
+            Self::Replaced => "replaced",
+            Self::Damaged => "damaged",
+            Self::Unreadable => "unreadable",
+            Self::Unsupported => "unsupported",
+            Self::Contradictory => "contradictory",
+            Self::Doubtful => "doubtful",
+        }
+    }
+}
+
+impl FileRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OfRequest(_) => "recording",
+            Self::SecondName(_) => "second-name",
+            Self::Extra(_) => "extra",
+            Self::NotInLog => "not-in-log",
+            Self::Unexplained => "unexplained",
+        }
+    }
+}
+
+/// A file with the name of a recording.
+pub(crate) struct Candidate {
+    /// Nothing if it is not UTF-8. No request has such a name.
+    pub(crate) name: Option<String>,
+    pub(crate) shown_name: String,
+    pub(crate) identity: Option<(u64, u64)>,
+    pub(crate) condition: Condition,
+}
+
+pub(crate) struct Judged {
+    pub(crate) state: RequestState,
+    pub(crate) reason: Option<String>,
+    pub(crate) file: Option<usize>,
+}
+
+pub(crate) struct Accounts {
+    /// One for each request of the history.
+    pub(crate) requests: Vec<Judged>,
+    /// One for each file.
+    pub(crate) files: Vec<FileRole>,
+}
+
+/// Whether nothing else can be in the directory or in the log.
+#[derive(Clone, Copy)]
+pub(crate) struct Knowledge {
+    /// The log has one whole session without a contradiction.
+    pub(crate) log_is_whole: bool,
+    /// All names in the directory are known.
+    pub(crate) files_are_complete: bool,
+}
+
+pub(crate) fn account(
+    history: &History,
+    files: &[Candidate],
+    known: Knowledge,
+    problems: &mut Problems,
+) -> Accounts {
+    let mut roles: Vec<Option<FileRole>> = vec![None; files.len()];
+    let by_name: HashMap<&str, usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file.condition != Condition::Vanished)
+        .filter_map(|(index, file)| Some((file.name.as_deref()?, index)))
+        .collect();
+    // Files that say they belong to a request, whatever their names are.
+    let mut by_request: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, file) in files.iter().enumerate() {
+        let id = file
+            .condition
+            .facts()
+            .and_then(|facts| facts.event_id.as_ref());
+        if let Some(request) = id.and_then(|id| history.request_with_id(id)) {
+            by_request.entry(request).or_default().push(index);
+        }
+    }
+
+    // First every request takes the files with its own names.
+    let mut own = Vec::with_capacity(history.requests.len());
+    for (index, request) in history.requests.iter().enumerate() {
+        let names = OwnFiles::find(history, index, request, &by_name);
+        let chosen = names.chosen(request);
+        if let Some(file) = chosen {
+            roles[file] = Some(FileRole::OfRequest(index));
+        }
+        for other in names.all().filter(|&file| Some(file) != chosen) {
+            roles[other] = Some(FileRole::Extra(index));
+        }
+        own.push(names);
+    }
+    // Then those that found none take one with another name, if nobody has it.
+    let mut renamed = vec![None; history.requests.len()];
+    for (index, names) in own.iter().enumerate() {
+        if names.all().next().is_some() {
+            continue;
+        }
+        let same = by_request.get(&index).into_iter().flatten();
+        let mut free = same.filter(|&&file| roles[file].is_none());
+        if let Some(&file) = free.next() {
+            renamed[index] = Some(file);
+            roles[file] = Some(FileRole::OfRequest(index));
+        }
+    }
+
+    let requests = history.requests.iter().enumerate().map(|(index, request)| {
+        let judge = Judge {
+            history,
+            request,
+            files,
+            known,
+        };
+        let judged = judge.judge(&own[index], renamed[index]);
+        judge.report(&judged, problems);
+        judged
+    });
+    let requests = requests.collect();
+    let files = finish_roles(files, roles, &by_request, known, problems);
+    Accounts { requests, files }
+}
+
+fn finish_roles(
+    files: &[Candidate],
+    mut roles: Vec<Option<FileRole>>,
+    by_request: &HashMap<usize, Vec<usize>>,
+    known: Knowledge,
+    problems: &mut Problems,
+) -> Vec<FileRole> {
+    let mut first_names = HashMap::new();
+    let has_request = |role: &Option<FileRole>| matches!(role, Some(FileRole::OfRequest(_)));
+    // The name that a request has comes before any other name of the same file.
+    for wanted in [true, false] {
+        for (index, file) in files.iter().enumerate() {
+            if let Some(identity) = file.identity
+                && has_request(&roles[index]) == wanted
+            {
+                first_names.entry(identity).or_insert(index);
+            }
+        }
+    }
+    let copies: HashMap<usize, usize> = by_request
+        .iter()
+        .flat_map(|(&request, files)| files.iter().map(move |&file| (file, request)))
+        .collect();
+    for (index, file) in files.iter().enumerate() {
+        if has_request(&roles[index]) {
+            continue;
+        }
+        let first = file
+            .identity
+            .and_then(|identity| first_names.get(&identity));
+        let role = match (first, roles[index]) {
+            (Some(&first), _) if first != index => FileRole::SecondName(first),
+            (_, Some(role)) => role,
+            (_, None) => match copies.get(&index) {
+                Some(&request) => FileRole::Extra(request),
+                None if known.log_is_whole && file.condition != Condition::Vanished => {
+                    FileRole::NotInLog
+                }
+                None => FileRole::Unexplained,
+            },
+        };
+        roles[index] = Some(role);
+        let name = &file.shown_name;
+        let (severity, sentence) = match role {
+            FileRole::OfRequest(_) => continue,
+            FileRole::SecondName(first) => (
+                Severity::Warning,
+                format!("{name} is a second name of {}", files[first].shown_name),
+            ),
+            FileRole::Extra(_) => (
+                Severity::Error,
+                format!("{name} is a second file for a request that already has one"),
+            ),
+            FileRole::NotInLog => (
+                Severity::Error,
+                format!("{name} is not in the log of this run"),
+            ),
+            FileRole::Unexplained => (
+                Severity::Warning,
+                format!("The log does not tell whether {name} belongs to this run"),
+            ),
+        };
+        problems.add(severity, sentence);
+        if matches!(role, FileRole::SecondName(_)) {
+            continue;
+        }
+        if let Some(problem) = file.condition.problem() {
+            let severity = match file.condition {
+                Condition::Vanished => Severity::Warning,
+                _ => Severity::Error,
+            };
+            problems.add(severity, format!("{name}: {problem}"));
+        }
+    }
+    let roles = roles.into_iter();
+    roles
+        .map(|role| role.unwrap_or(FileRole::Unexplained))
+        .collect()
+}
+
+/// The files with the two names that a request reserved.
+struct OwnFiles {
+    published: Option<usize>,
+    unfinished: Option<usize>,
+}
+
+impl OwnFiles {
+    fn find(
+        history: &History,
+        index: usize,
+        request: &LoggedRequest,
+        by_name: &HashMap<&str, usize>,
+    ) -> Self {
+        let name = LoggedRecording::reserved_name(request.id());
+        // Of two requests with the same name only the first one has it.
+        let name = name.filter(|name| history.request_named(name) == Some(index));
+        let unfinished = request.recording.incomplete_path();
+        let unfinished = unfinished
+            .rsplit_once('/')
+            .map_or(&*unfinished, |(_, name)| name);
+        Self {
+            published: name.and_then(|name| by_name.get(name).copied()),
+            unfinished: name.and_then(|_| by_name.get(unfinished).copied()),
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = usize> {
+        self.published.into_iter().chain(self.unfinished)
+    }
+
+    /// The file that the state of the request is about.
+    fn chosen(&self, request: &LoggedRequest) -> Option<usize> {
+        match request.recording.result() {
+            Some(RecordingResult::Incomplete) => self.unfinished.or(self.published),
+            _ => self.published.or(self.unfinished),
+        }
+    }
+}
+
+struct Judge<'a> {
+    history: &'a History,
+    request: &'a LoggedRequest,
+    files: &'a [Candidate],
+    known: Knowledge,
+}
+
+impl Judge<'_> {
+    fn judge(&self, own: &OwnFiles, renamed: Option<usize>) -> Judged {
+        let file = own.chosen(self.request).or(renamed);
+        let is_unfinished = file.is_some() && file == own.unfinished;
+        let (state, reason) = match file {
+            None => self.without_file(),
+            Some(index) => {
+                let file = &self.files[index];
+                self.with_file(file, is_unfinished, renamed.is_some())
+            }
+        };
+        // No state that proves something survives a log that contradicts itself.
+        let (state, reason) = match &self.request.conflict {
+            Some(found) if !is_worse_than_a_conflict(state) => {
+                let reason = format!("line {} of the log {}", found.line, found.conflict);
+                if found.can_be_damage {
+                    (RequestState::Unconfirmed, Some(reason))
+                } else {
+                    (RequestState::Contradictory, Some(reason))
+                }
+            }
+            _ => (state, reason),
+        };
+        Judged {
+            state,
+            reason: reason.map(shortened),
+            file,
+        }
+    }
+
+    fn without_file(&self) -> (RequestState, Option<String>) {
+        let result = self.request.recording.result();
+        let reason = match result {
+            Some(RecordingResult::Failed) => {
+                let cause = self.request.cause.as_ref();
+                return (RequestState::Failed, cause.map(ToString::to_string));
+            }
+            _ if !self.known.files_are_complete => {
+                "the directory has more files than were read, and this one is not among them"
+            }
+            Some(RecordingResult::Incomplete) => {
+                "the log says that it was stored as incomplete, but there is no file"
+            }
+            Some(_) => "the log says that it was stored, but there is no file",
+            None if self.known.log_is_whole => "the log has no result for it, and there is no file",
+            None => "the log ends or is damaged before its result, and there is no file",
+        };
+        (RequestState::Missing, Some(reason.into()))
+    }
+
+    fn with_file(
+        &self,
+        file: &Candidate,
+        is_unfinished: bool,
+        is_renamed: bool,
+    ) -> (RequestState, Option<String>) {
+        use RecordingResult::{Failed, Incomplete, Invalid, Valid};
+        let result = self.request.recording.result();
+        if is_unfinished {
+            match result {
+                Some(Valid | Invalid) => {
+                    let reason = "the log says that it was stored, but its file still has the name \
+                                  of an unfinished one";
+                    return (RequestState::Unpublished, Some(reason.into()));
+                }
+                None => {
+                    let reason = match file.condition.problem() {
+                        Some(problem) => format!("the unfinished file cannot be used: {problem}"),
+                        None => "the log ends or is damaged before its result, and the file was \
+                                 not published"
+                            .into(),
+                    };
+                    return (RequestState::Unfinished, Some(reason));
+                }
+                Some(Failed) => {
+                    let cause = self.request.cause.as_ref();
+                    return (RequestState::Failed, cause.map(ToString::to_string));
+                }
+                Some(Incomplete) => {}
+            }
+        }
+        let facts = match &file.condition {
+            Condition::Read(facts) => facts,
+            Condition::Unsupported(problem) => {
+                return (RequestState::Unsupported, Some(problem.clone()));
+            }
+            Condition::Damaged(problem) => return (RequestState::Damaged, Some(problem.clone())),
+            other => return (RequestState::Unreadable, other.problem()),
+        };
+        // An identity can be read from a file with other damage.
+        let id = Excerpt::new(self.request.id().as_str());
+        if let Some(other) = facts.event_id.as_ref().filter(|found| **found != id) {
+            let reason = format!("the file belongs to {other}");
+            return (RequestState::Replaced, Some(reason));
+        }
+        if let Some(problem) = facts.problem() {
+            return (RequestState::Damaged, Some(problem));
+        }
+        if is_renamed {
+            let reason = format!("the file has the name {}", file.shown_name);
+            return (RequestState::Renamed, Some(reason));
+        }
+        let differences = self.differences(facts);
+        if !differences.is_empty() {
+            return (RequestState::Contradictory, Some(differences.join("; ")));
+        }
+        let state = match result {
+            Some(Valid) => {
+                let acquisition = self.request.recording.segment().capture_acquisition_index;
+                match self.history.incidents.doubt(acquisition) {
+                    Some(doubt) => return (RequestState::Doubtful, Some(doubt)),
+                    None => return (RequestState::Valid, None),
+                }
+            }
+            Some(Invalid) => RequestState::Invalid,
+            Some(Incomplete) => RequestState::Incomplete,
+            None => {
+                let reason = "there is a published recording, but the log has no result for it";
+                return (RequestState::Unconfirmed, Some(reason.into()));
+            }
+            Some(Failed) => {
+                let cause = self.request.cause.as_ref();
+                let cause = cause.map_or(String::new(), |cause| format!(": {cause}"));
+                let reason = format!(
+                    "there is a published recording, but the log says that storing it failed{cause}"
+                );
+                return (RequestState::Unconfirmed, Some(reason));
+            }
+        };
+        (state, self.request.cause.as_ref().map(ToString::to_string))
+    }
+
+    /// Where the file and the log do not say the same. A fact that is missing
+    /// in the file counts too, because then the file proves nothing.
+    fn differences(&self, facts: &Facts) -> Vec<String> {
+        let mut found = Differences(Vec::new());
+        let segment = self.request.recording.segment();
+        let id = Excerpt::new(segment.event_id.as_str());
+        found.compare("event_id", facts.event_id.as_ref(), Some(&id));
+        if let Some(acceptance) = &self.request.acceptance {
+            let accepted = Excerpt::new("accepted");
+            let time = |time: HostNanos| i128::from(time.0);
+            found.compare("decision", facts.decision.as_ref(), Some(&accepted));
+            let source = Some(&acceptance.source);
+            found.compare("request_source", facts.request_source.as_ref(), source);
+            let input = Some(&acceptance.configured_input);
+            found.compare("configured_input", facts.configured_input.as_ref(), input);
+            for (what, stored, logged) in [
+                (
+                    "request_detected_ns",
+                    facts.detected_ns,
+                    acceptance.detected_ns,
+                ),
+                (
+                    "decision_timestamp_ns",
+                    facts.decided_ns,
+                    acceptance.decided_ns,
+                ),
+                (
+                    "boundary_committed_ns",
+                    facts.committed_ns,
+                    acceptance.committed_ns,
+                ),
+            ] {
+                found.compare(what, stored.as_ref(), Some(&time(logged)));
+            }
+        }
+        let revision = i128::from(segment.configuration_revision);
+        let stored = facts.configuration_revision.as_ref();
+        found.compare("configuration_revision", stored, Some(&revision));
+        if let Some(settings) = self.history.revisions.get(&segment.configuration_revision) {
+            let stored = facts.configuration_sha256.as_ref();
+            found.compare("configuration_sha256", stored, Some(&settings.sha256));
+            if let Some(requested) = &settings.requested_sha256 {
+                let stored = facts.requested_configuration_sha256.as_ref();
+                found.compare("requested_configuration_sha256", stored, Some(requested));
+            }
+        }
+        if let Some(name) = &facts.output_filename {
+            let reserved = LoggedRecording::reserved_name(&segment.event_id);
+            found.compare(
+                "output_filename",
+                Some(name),
+                reserved.map(Excerpt::new).as_ref(),
+            );
+        }
+        self.compare_result(facts, &mut found);
+        found.0
+    }
+
+    fn compare_result(&self, facts: &Facts, found: &mut Differences) {
+        let result = self.request.recording.result();
+        let is_incomplete = result == Some(RecordingResult::Incomplete);
+        let is_stored = matches!(
+            result,
+            Some(RecordingResult::Valid | RecordingResult::Invalid)
+        );
+        let expected = if is_incomplete {
+            CompletionState::Incomplete
+        } else {
+            CompletionState::Complete
+        };
+        if !facts.is_state(expected) {
+            let state = facts.completion_state.as_ref();
+            let state = state.map_or("missing".into(), ToString::to_string);
+            found
+                .0
+                .push(format!("completion_state is {state} in the file"));
+        }
+        if !is_incomplete && !facts.published {
+            found.0.push("the file was not published".into());
+        }
+        found.compare(
+            "capture_complete",
+            facts.capture_complete.as_ref(),
+            Some(&!is_incomplete),
+        );
+        if is_stored {
+            let valid = result == Some(RecordingResult::Valid);
+            found.compare("valid", facts.valid.as_ref(), Some(&valid));
+        } else if is_incomplete {
+            found.compare("valid", facts.valid.as_ref(), Some(&false));
+        }
+        if is_stored || is_incomplete {
+            let cause = facts.failure_cause.as_ref();
+            found.compare("failure_cause", cause, self.request.cause.as_ref());
+        }
+        if let Some(logged) = &self.request.frame_counts {
+            let stored = facts.cameras.iter();
+            let stored = stored.map(|camera| Some((camera.hardware_id.clone()?, camera.images?)));
+            let stored: Option<_> = stored.collect();
+            found.compare("frame_counts", stored.as_ref(), Some(logged));
+        }
+    }
+
+    fn report(&self, judged: &Judged, problems: &mut Problems) {
+        let severity = match judged.state {
+            RequestState::Valid
+            | RequestState::Invalid
+            | RequestState::Incomplete
+            | RequestState::Failed => return,
+            RequestState::Missing => {
+                let was_stored = self.request.recording.result().is_some();
+                if was_stored && self.known.files_are_complete || self.known.log_is_whole {
+                    Severity::Error
+                } else {
+                    Severity::Warning
+                }
+            }
+            RequestState::Unfinished => {
+                let file = judged.file.map(|file| &self.files[file].condition);
+                if self.known.log_is_whole || file.is_some_and(|file| file.problem().is_some()) {
+                    Severity::Error
+                } else {
+                    Severity::Warning
+                }
+            }
+            RequestState::Unconfirmed => {
+                // The recorder reports a failure if only the second name stayed.
+                let has_failed = self.request.recording.result() == Some(RecordingResult::Failed);
+                if self.known.log_is_whole && !has_failed {
+                    Severity::Error
+                } else {
+                    Severity::Warning
+                }
+            }
+            _ => Severity::Error,
+        };
+        let name = self.request.id().as_str();
+        let name = name.rsplit_once('/').map_or(name, |(_, name)| name);
+        let reason = judged.reason.as_deref().unwrap_or_default();
+        let state = judged.state.as_str();
+        problems.add(severity, format!("{name} is {state}: {reason}"));
+    }
+}
+
+/// These say more about the recording than that the log contradicts itself.
+fn is_worse_than_a_conflict(state: RequestState) -> bool {
+    matches!(
+        state,
+        RequestState::Missing
+            | RequestState::Replaced
+            | RequestState::Damaged
+            | RequestState::Unreadable
+            | RequestState::Unsupported
+    )
+}
+
+struct Differences(Vec<String>);
+
+impl Differences {
+    fn compare<T: PartialEq + Shown>(
+        &mut self,
+        what: &str,
+        stored: Option<&T>,
+        logged: Option<&T>,
+    ) {
+        if stored != logged {
+            let shown = |value: Option<&T>| value.map_or("missing".into(), Shown::shown);
+            self.0.push(format!(
+                "{what} is {} in the file and {} in the log",
+                shown(stored),
+                shown(logged)
+            ));
+        }
+    }
+}
+
+trait Shown {
+    fn shown(&self) -> String;
+}
+
+macro_rules! shown_as_displayed {
+    ($($type:ty),+) => {
+        $(impl Shown for $type {
+            fn shown(&self) -> String {
+                self.to_string()
+            }
+        })+
+    };
+}
+
+shown_as_displayed!(Excerpt, i128, bool);
+
+impl Shown for PerCamera<u64> {
+    fn shown(&self) -> String {
+        format!("{self:?}")
+    }
+}

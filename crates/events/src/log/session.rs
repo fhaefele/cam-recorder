@@ -500,7 +500,9 @@ impl LoggedRecording {
     /// they contradict. A result counts even then. An event about no segment
     /// changes nothing.
     pub fn observe(&mut self, body: &EventBody) -> Result<(), Conflict> {
-        let same = body.segment().is_none_or(|segment| self.segment == *segment);
+        let same = body
+            .segment()
+            .is_none_or(|segment| self.segment == *segment);
         agree(same, Conflict::Acceptance).and(self.take(body))
     }
 

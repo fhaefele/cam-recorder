@@ -55,6 +55,9 @@ mod tests {
         assert_eq!(a.as_str(), b.as_str());
         assert_ne!(a, b);
         assert_eq!(a, Excerpt::new(&format!("{long}a")));
-        assert_eq!(a.to_string(), format!("{}… (10001 bytes)", "ä".repeat(2048)));
+        assert_eq!(
+            a.to_string(),
+            format!("{}… (10001 bytes)", "ä".repeat(2048))
+        );
     }
 }

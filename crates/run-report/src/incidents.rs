@@ -116,7 +116,10 @@ impl Incidents {
                 }
             }
             EventBody::FrameLoss(FrameLoss::Observed(loss)) => {
-                let description = loss.error_description.as_deref().unwrap_or("no reason given");
+                let description = loss
+                    .error_description
+                    .as_deref()
+                    .unwrap_or("no reason given");
                 let description = format!("a frame arrived as {}: {description}", loss.status);
                 self.serious = true;
                 self.count(&loss.camera_id, "frame-loss");

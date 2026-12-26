@@ -1,0 +1,200 @@
+//! The report as text for people.
+
+use crate::{
+    Condition, FileRole, OtherRole, Outcome, RequestState, RunReport, SettingsState, Tally,
+    directory::LOG_NAME,
+};
+use cam_recorder_events::SessionEnd;
+use cam_recorder_recording::report::safe;
+
+pub(crate) fn lines(report: &RunReport) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Recording session: {}",
+        safe(&report.path.display().to_string())
+    )];
+    let mut line = |indent: usize, text: String| {
+        lines.push(format!("{}{}", "  ".repeat(indent), safe(&text)));
+    };
+    line(1, format!("Outcome: {}", explain(report)));
+    let history = &report.log.history;
+    line(
+        1,
+        format!(
+            "Requests: {} accepted; {} rejected; reasons {}; sources {}",
+            history.accepted(),
+            history.rejected.total(),
+            counted(&history.rejected),
+            counted(&history.sources)
+        ),
+    );
+    let states = RequestState::ALL.map(|state| (state, report.count(state)));
+    let states = states.iter().filter(|(_, count)| *count > 0);
+    let states: Vec<_> = states
+        .map(|(state, count)| format!("{}={count}", state.as_str()))
+        .collect();
+    line(
+        1,
+        format!("Recordings of accepted requests: {}", list(states)),
+    );
+    for request in &report.requests {
+        let reserved = request.event_id.rsplit_once('/');
+        let name = reserved.map_or(&*request.event_id, |(_, name)| name);
+        let reason = request.reason.as_deref();
+        let reason = reason.map_or(String::new(), |reason| format!(" - {reason}"));
+        line(2, format!("{name}: {}{reason}", request.state.as_str()));
+    }
+
+    line(
+        1,
+        format!(
+            "Files: {} with the name of a recording; {} others; list complete: {}",
+            report.recordings.len(),
+            report.other_files.len(),
+            yes(report.has_all_names)
+        ),
+    );
+    for file in &report.recordings {
+        let what = match file.role {
+            // It is in the list of the requests.
+            FileRole::OfRequest(_) => continue,
+            FileRole::SecondName(first) => {
+                format!("second name of {}", report.recordings[first].name)
+            }
+            FileRole::Extra(request) => {
+                format!("second file for {}", report.requests[request].event_id)
+            }
+            FileRole::NotInLog => "not in the log of this run".into(),
+            FileRole::Unexplained => "the log does not tell whether it belongs to this run".into(),
+        };
+        let condition = match &file.condition {
+            Condition::Read(facts) => format!(
+                "says of itself: completion_state={}, valid={}",
+                shown(facts.completion_state.as_ref()),
+                shown(facts.valid)
+            ),
+            other => other.problem().unwrap_or_default(),
+        };
+        line(2, format!("{}: {what}; {condition}", file.name));
+    }
+    for file in &report.other_files {
+        let what = match &file.role {
+            OtherRole::Log => "the log of the run".into(),
+            OtherRole::Settings(SettingsState::AsApplied(revision)) => {
+                format!("settings of revision {revision}, as in the log")
+            }
+            OtherRole::Settings(state) => format!("settings, {}", state.as_str()),
+            OtherRole::Foreign(what) => format!("{what} that the recorder did not write"),
+        };
+        line(2, format!("{}: {what}", file.name));
+    }
+
+    line(1, "Runtime log:".into());
+    let ended = match (&report.log.absence, history.end) {
+        (Some(_), _) => format!("there is no readable {LOG_NAME}"),
+        (None, SessionEnd::Unknown(reason)) => format!("unknown, {reason}"),
+        (None, SessionEnd::Stopped(_)) => "as the log says".into(),
+    };
+    line(2, format!("End of the session: {ended}"));
+    if let Some(shutdown) = &history.shutdown {
+        let triggers = match shutdown.stopped.frame_triggers_stopped {
+            Some(stopped) => yes(stopped),
+            None => "unknown",
+        };
+        let output = &shutdown.stopped.acknowledgement_output;
+        line(
+            2,
+            format!(
+                "After the stop: acknowledgement output {output}; Frame Triggers stopped: {triggers}"
+            ),
+        );
+    }
+    line(
+        2,
+        format!(
+            "Events: {}; damaged lines: {}; unknown events: {}",
+            history.event_count(),
+            history.unreadable_lines,
+            history.unknown_events.total()
+        ),
+    );
+    for (camera, kinds) in history.incidents.by_camera() {
+        line(2, format!("Faults of camera {camera}: {}", counted(kinds)));
+    }
+    for incident in history.incidents.iter() {
+        let kind = incident.kind.as_deref();
+        let kind = kind.map_or(String::new(), |kind| format!(" {kind}"));
+        line(
+            2,
+            format!(
+                "Line {}, acquisition {}: {}{kind}: {}",
+                incident.line, incident.acquisition, incident.event, incident.description
+            ),
+        );
+    }
+    if history.incidents.omitted() > 0 {
+        let omitted = history.incidents.omitted();
+        line(2, format!("{omitted} more incidents are not shown"));
+    }
+
+    for (label, sentences) in [
+        ("Error", &report.problems.errors),
+        ("Warning", &report.problems.warnings),
+    ] {
+        for sentence in &sentences.kept {
+            line(1, format!("{label}: {sentence}"));
+        }
+        if sentences.omitted > 0 {
+            line(
+                1,
+                format!("{label}: {} more are not shown", sentences.omitted),
+            );
+        }
+    }
+    lines.push(
+        "Metadata inspection only; image payloads/checksums and physical exposure \
+         alignment were not verified."
+            .into(),
+    );
+    lines
+}
+
+fn explain(report: &RunReport) -> &'static str {
+    match report.outcome() {
+        Outcome::Unknown => "unknown - log and files do not show everything that happened",
+        Outcome::Inconsistent => "inconsistent - the files are not what the log says",
+        Outcome::Explained => {
+            "explained - every request and file is accounted for, but something went wrong"
+        }
+        Outcome::Complete if report.requests.is_empty() => {
+            "complete - no request was accepted, and nothing went wrong"
+        }
+        Outcome::Complete => "complete - every accepted request has a valid recording",
+    }
+}
+
+fn yes(is: bool) -> &'static str {
+    if is { "yes" } else { "no" }
+}
+
+fn shown(value: Option<impl ToString>) -> String {
+    value.map_or("unavailable".into(), |value| value.to_string())
+}
+
+fn counted(tally: &Tally) -> String {
+    let mut counts: Vec<_> = tally
+        .iter()
+        .map(|(word, count)| format!("{word}={count}"))
+        .collect();
+    if tally.others() > 0 {
+        counts.push(format!("others={}", tally.others()));
+    }
+    list(counts)
+}
+
+fn list(items: Vec<String>) -> String {
+    if items.is_empty() {
+        "none recorded".into()
+    } else {
+        items.join(", ")
+    }
+}
