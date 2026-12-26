@@ -49,4 +49,4 @@ pub use messages::{
 };
 pub use program::{ExitReason, Role};
 pub use time::MonotonicNanos;
-pub use wire::{Input, Malformed, Wire};
+pub use wire::{Input, Malformed, Schema, Wire};

@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, error::Error, fmt, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+    time::Duration,
+};
 
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant};
@@ -16,6 +21,47 @@ use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
 pub trait Wire: Sized {
     fn put(self, out: &mut Vec<u8>);
     fn take(input: &mut Input<'_>) -> Result<Self, Malformed>;
+    /// Adds the name of the type, and what it consists of.
+    fn describe(schema: &mut Schema);
+}
+
+/// Everything that a type can contain, as a text that changes with every change of
+/// a structure or an enumeration.
+#[derive(Debug, Default)]
+pub struct Schema {
+    text: String,
+    described: BTreeSet<&'static str>,
+}
+
+impl Schema {
+    pub fn of<T: Wire>() -> String {
+        let mut schema = Self::default();
+        T::describe(&mut schema);
+        schema.text
+    }
+
+    pub fn add(&mut self, text: &str) {
+        self.text += text;
+        self.text.push(' ');
+    }
+
+    /// Describes the parts of a type the first time that it is named.
+    pub fn named(&mut self, name: &'static str, parts: impl FnOnce(&mut Self)) {
+        self.add(name);
+        if self.described.insert(name) {
+            self.add("{");
+            parts(self);
+            self.add("}");
+        }
+    }
+
+    /// Describes a part. The caller lets the compiler infer its type from the
+    /// result, which has no value.
+    pub fn part<T: Wire>(&mut self, name: &str) -> Option<T> {
+        self.add(name);
+        T::describe(self);
+        None
+    }
 }
 
 /// The part of a message that was not decoded yet.
@@ -77,6 +123,13 @@ macro_rules! wire_struct {
             fn take(input: &mut $crate::Input<'_>) -> Result<Self, $crate::Malformed> {
                 Ok(Self { $($field: $crate::Wire::take(input)?),+ })
             }
+            fn describe(schema: &mut $crate::Schema) {
+                schema.named(stringify!($type), |schema| {
+                    $(let $field = schema.part(stringify!($field));)+
+                    // Never called. It says which type each part has.
+                    let _ = || Some(Self { $($field: $field?),+ });
+                });
+            }
         }
     };
 }
@@ -108,6 +161,15 @@ macro_rules! wire_enum {
                     _ => return Err($crate::Malformed(stringify!($type))),
                 })
             }
+            fn describe(schema: &mut $crate::Schema) {
+                schema.named(stringify!($type), |schema| { $({
+                    schema.add(concat!($number, " ", stringify!($variant)));
+                    $($(let $item = schema.part("");)+)?
+                    $($(let $field = schema.part(stringify!($field));)+)?
+                    // Never called. It says which type each part has.
+                    let _ = || Some(Self::$variant $(($($item?),+))? $({ $($field: $field?),+ })?);
+                })+ });
+            }
         }
     };
 }
@@ -121,6 +183,9 @@ macro_rules! wire_numbers {
             fn take(input: &mut Input<'_>) -> Result<Self, Malformed> {
                 input.array().map(Self::from_le_bytes)
             }
+            fn describe(schema: &mut Schema) {
+                schema.add(stringify!($number));
+            }
         }
     )+ };
 }
@@ -130,6 +195,9 @@ impl Wire for () {
     fn put(self, _: &mut Vec<u8>) {}
     fn take(_: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok(())
+    }
+    fn describe(schema: &mut Schema) {
+        schema.add("()");
     }
 }
 
@@ -143,6 +211,9 @@ impl Wire for bool {
             1 => Ok(true),
             _ => Err(Malformed("a yes or no")),
         }
+    }
+    fn describe(schema: &mut Schema) {
+        schema.add("bool");
     }
 }
 
@@ -160,6 +231,9 @@ impl Wire for String {
         let bytes = u32::take(input)? as usize;
         let text = str::from_utf8(input.slice(bytes)?).map_err(|_| Malformed("a text"))?;
         Ok(text.to_owned())
+    }
+    fn describe(schema: &mut Schema) {
+        schema.add("String");
     }
 }
 
@@ -181,6 +255,10 @@ impl<T: Wire> Wire for Vec<T> {
         }
         Ok(items)
     }
+    fn describe(schema: &mut Schema) {
+        schema.add("Vec");
+        T::describe(schema);
+    }
 }
 
 impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
@@ -195,6 +273,10 @@ impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
             Err(Malformed("the order of entries"))
         }
     }
+    fn describe(schema: &mut Schema) {
+        schema.add("BTreeMap");
+        <(K, V)>::describe(schema);
+    }
 }
 
 impl<A: Wire, B: Wire> Wire for (A, B) {
@@ -204,6 +286,10 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
     }
     fn take(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Ok((A::take(input)?, B::take(input)?))
+    }
+    fn describe(schema: &mut Schema) {
+        A::describe(schema);
+        B::describe(schema);
     }
 }
 
@@ -216,6 +302,10 @@ impl<T: Wire> Wire for Option<T> {
     }
     fn take(input: &mut Input<'_>) -> Result<Self, Malformed> {
         bool::take(input)?.then(|| T::take(input)).transpose()
+    }
+    fn describe(schema: &mut Schema) {
+        schema.add("Option");
+        T::describe(schema);
     }
 }
 
@@ -234,6 +324,10 @@ impl<T: Wire, E: Wire> Wire for Result<T, E> {
             Err(E::take(input)?)
         })
     }
+    fn describe(schema: &mut Schema) {
+        schema.add("Result");
+        <(T, E)>::describe(schema);
+    }
 }
 
 /// In nanoseconds. Longer times become the longest one, after 584 years.
@@ -243,6 +337,9 @@ impl Wire for Duration {
     }
     fn take(input: &mut Input<'_>) -> Result<Self, Malformed> {
         u64::take(input).map(Duration::from_nanos)
+    }
+    fn describe(schema: &mut Schema) {
+        schema.add("Duration");
     }
 }
 
@@ -254,6 +351,9 @@ impl Wire for CameraName {
         let position = usize::from(u8::take(input)?);
         let name = Self::ALL.get(position).copied();
         name.ok_or(Malformed("a camera name"))
+    }
+    fn describe(schema: &mut Schema) {
+        schema.add(&format!("CameraName {:?}", Self::ALL));
     }
 }
 
@@ -267,6 +367,9 @@ impl Wire for PixelFormat {
         formats
             .find(|format| format.significant_bits() == bits)
             .ok_or(Malformed("a pixel format"))
+    }
+    fn describe(schema: &mut Schema) {
+        schema.add(&format!("PixelFormat {:?}", Self::ALL));
     }
 }
 
@@ -285,6 +388,9 @@ impl Wire for ReadoutRegion {
         ];
         Self::new(x, y, width, height).map_err(|_| Malformed("a readout region"))
     }
+    fn describe(schema: &mut Schema) {
+        schema.add("ReadoutRegion");
+    }
 }
 
 impl Wire for Grant {
@@ -294,6 +400,9 @@ impl Wire for Grant {
     fn take(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Self::from_bytes(input.slice(Self::BYTES)?).map_err(|_| Malformed("a grant"))
     }
+    fn describe(schema: &mut Schema) {
+        schema.add("Grant");
+    }
 }
 
 impl Wire for FilledSlot {
@@ -302,6 +411,9 @@ impl Wire for FilledSlot {
     }
     fn take(input: &mut Input<'_>) -> Result<Self, Malformed> {
         Self::from_bytes(input.slice(Self::BYTES)?).map_err(|_| Malformed("a filled slot"))
+    }
+    fn describe(schema: &mut Schema) {
+        schema.add("FilledSlot");
     }
 }
 

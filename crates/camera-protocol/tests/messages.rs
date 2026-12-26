@@ -1,14 +1,16 @@
-use std::{collections::BTreeMap, io::Read, time::Duration};
+use std::{
+    collections::BTreeMap, io::Read, num::NonZeroU32, os::unix::net::UnixStream, time::Duration,
+};
 
 use cam_recorder_camera_protocol::{
     BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CompletedGroup,
-    CounterReading, CounterReport, Deliveries, Frame, FrameFacts, FromCameras, Hello, Input,
-    InputSample, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened,
-    QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, StartCapture, StopCapture,
-    Switched, ToCameras, VERSION, Wire, WrongHello, encode,
+    CounterReading, CounterReport, Deliveries, ExitReason, Frame, FrameFacts, FromCameras, Hello,
+    Input, InputSample, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened,
+    QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema, StartCapture,
+    StopCapture, Switched, ToCameras, VERSION, Wire, WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
-use cam_recorder_images::{FilledSlot, Grant};
+use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
 use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
 use proptest::prelude::*;
 
@@ -220,16 +222,62 @@ fn every_message_arrives_unchanged() {
     );
 }
 
-/// If this fails, the bytes of a message have changed. Raise [`VERSION`] and
-/// write the new number here.
+/// The message that hands over a pool, without the random identifier of the pool.
+fn pool_message() -> Vec<u8> {
+    let region = ReadoutRegion::new(0, 0, 40, 20).unwrap();
+    let shape = ImageShape::new(region, PixelFormat::Mono12).unwrap();
+    let layout = SlotLayout::new(&[(CameraName::Camera2, shape)].into()).unwrap();
+    let pool = ImagePool::allocate(layout, NonZeroU32::new(3).unwrap(), 1 << 30).unwrap();
+    let (recorder, mut camera) = UnixStream::pair().unwrap();
+    pool.send_to(&recorder).unwrap();
+    drop(recorder);
+    let mut bytes = Vec::new();
+    camera.read_to_end(&mut bytes).unwrap();
+    bytes.drain(8..24);
+    bytes
+}
+
+/// If this fails, something that both programs have to agree on has changed. Raise
+/// [`VERSION`], unless no release has the present one, and write the new numbers
+/// here.
+///
+/// The structure covers what the examples leave out, such as a new request. The
+/// examples cover how values are encoded.
 #[test]
-fn changed_messages_need_a_new_version() {
-    let bytes = [encode_all(to_cameras()), encode_all(from_cameras())].concat();
+fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
+    let structure = [
+        Schema::of::<ToCameras>(),
+        Schema::of::<FromCameras>(),
+        format!("{:?}", Role::ALL.map(Role::argument)),
+        format!(
+            "{:?}",
+            (0..=255)
+                .filter_map(|code| Some((code, ExitReason::from_code(code)?)))
+                .collect::<Vec<_>>()
+        ),
+    ]
+    .concat();
+    let examples = [
+        encode_all(to_cameras()),
+        encode_all(from_cameras()),
+        pool_message(),
+    ]
+    .concat();
     // FNV-1a
-    let fingerprint = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    assert_eq!((VERSION, fingerprint), (1, 8_961_300_493_796_645_149));
+    let fingerprint = |bytes: &[u8]| {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    };
+    assert_eq!(
+        (
+            VERSION,
+            fingerprint(structure.as_bytes()),
+            fingerprint(&examples)
+        ),
+        (1, 10_627_840_916_567_508_909, 6_110_170_492_418_001_505),
+        "{structure}"
+    );
 }
 
 #[test]

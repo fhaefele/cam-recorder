@@ -15,6 +15,8 @@ pub enum Role {
 }
 
 impl Role {
+    pub const ALL: [Self; 2] = [Self::Serve, Self::CleanUp];
+
     pub const fn argument(self) -> &'static str {
         match self {
             Self::Serve => "serve",
@@ -23,7 +25,7 @@ impl Role {
     }
 
     pub fn from_argument(argument: &str) -> Option<Self> {
-        [Self::Serve, Self::CleanUp]
+        Self::ALL
             .into_iter()
             .find(|role| role.argument() == argument)
     }

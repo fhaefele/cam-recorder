@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use rustix::time::{ClockId, clock_gettime};
 
-use crate::{Input, Malformed, Wire};
+use crate::{Input, Malformed, Schema, Wire};
 
 /// Nanoseconds of the host's monotonic clock, which all processes of a computer
 /// share.
@@ -27,5 +27,8 @@ impl Wire for MonotonicNanos {
     }
     fn take(input: &mut Input<'_>) -> Result<Self, Malformed> {
         u64::take(input).map(Self)
+    }
+    fn describe(schema: &mut Schema) {
+        schema.add("MonotonicNanos");
     }
 }
