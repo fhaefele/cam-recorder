@@ -41,11 +41,17 @@ struct Context<C: Cameras> {
     pool: Arc<CameraPool>,
     ending: AtomicBool,
     phase: Mutex<Phase>,
-    /// Images that were sent, and those that were taken from the driver and not
-    /// sent yet.
-    deliveries: Mutex<BTreeMap<CameraName, Deliveries>>,
+    deliveries: Mutex<BTreeMap<CameraName, Delivered>>,
     /// Counts how often the capture thread began to wait with nothing in hand.
     waits: AtomicU64,
+}
+
+/// Images of one camera since the start.
+#[derive(Clone, Copy, Debug, Default)]
+struct Delivered {
+    sent: u64,
+    /// Taken from the driver and not sent yet.
+    in_hand: u64,
 }
 
 /// Who hears about an error of the capture thread.
@@ -67,7 +73,7 @@ impl<C: Cameras> Capture<C> {
         request: StartCapture,
     ) -> io::Result<Self> {
         let shapes = pool.layout().shapes();
-        let deliveries = shapes.map(|(camera, _)| (camera, Deliveries::default()));
+        let deliveries = shapes.map(|(camera, _)| (camera, Delivered::default()));
         let context = Arc::new(Context {
             cameras: Arc::clone(cameras),
             phase: Mutex::new(Phase::Starting),
@@ -120,26 +126,29 @@ impl<C: Cameras> Capture<C> {
     }
 
     /// Reads the counts until two readings agree, and at most until `limit` has
-    /// passed. The pulses must be stopped.
-    pub fn boundaries(
-        &self,
-        quiet: Duration,
-        limit: Duration,
-    ) -> Result<QuietBoundaries, CameraError> {
+    /// passed or the process has to end. The pulses must be stopped.
+    pub fn boundaries(&self, quiet: Duration, limit: Duration) -> QuietBoundaries {
         let give_up = Instant::now() + limit;
         let capture_ended = || self.threads.first().is_none_or(JoinHandle::is_finished);
-        let mut earlier = self.context.boundary()?;
+        let mut earlier = self.context.boundary();
         loop {
             // An image that was just taken is in no count for a moment. If the
             // capture thread begins to wait between the readings, it was not
             // stuck in this moment during both.
             let waits = self.context.waits.load(SeqCst);
-            self.context.sleep(quiet)?;
+            if !self.context.sleep(quiet) {
+                return QuietBoundaries {
+                    earlier: None,
+                    later: earlier,
+                };
+            }
             let counted = self.context.waits.load(SeqCst) != waits || capture_ended();
-            let later = self.context.boundary()?;
-            let boundaries = QuietBoundaries { earlier, later };
+            let boundaries = QuietBoundaries {
+                earlier: Some(earlier),
+                later: self.context.boundary(),
+            };
             if (boundaries.settled() && counted) || Instant::now() >= give_up {
-                return Ok(boundaries);
+                return boundaries;
             }
             earlier = boundaries.later;
         }
@@ -190,18 +199,17 @@ impl<C: Cameras> Context<C> {
         self.ending.load(SeqCst) || self.shared.alarm.raised().is_some()
     }
 
-    /// Fails as soon as the process has to end.
-    fn sleep(&self, time: Duration) -> Result<(), CameraError> {
+    /// Returns false as soon as the process has to end.
+    fn sleep(&self, time: Duration) -> bool {
         let until = Instant::now() + time;
         while self.shared.alarm.raised().is_none() {
             let rest = until.saturating_duration_since(Instant::now());
             if rest.is_zero() {
-                return Ok(());
+                return true;
             }
             thread::sleep(rest.min(CHECK_INTERVAL));
         }
-        let text = "the camera process is ending";
-        Err(CameraError::NotPossibleNow(text.to_owned()))
+        false
     }
 
     fn phase(&self) -> MutexGuard<'_, Phase> {
@@ -209,29 +217,32 @@ impl<C: Cameras> Context<C> {
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn deliveries(&self) -> MutexGuard<'_, BTreeMap<CameraName, Deliveries>> {
+    fn deliveries(&self) -> MutexGuard<'_, BTreeMap<CameraName, Delivered>> {
         // Every change is complete before anything can panic.
         self.deliveries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn boundary(&self) -> Result<BoundaryReading, CameraError> {
-        let cameras = &self.cameras;
+    fn boundary(&self) -> BoundaryReading {
         // Images only move from the driver to this process, so reading in this
         // order can count one twice but cannot leave one out.
-        let mut waiting = BTreeMap::new();
-        for (camera, _) in self.pool.layout().shapes() {
-            waiting.insert(camera, cameras.waiting_images(camera)?);
+        let cameras = self.pool.layout().shapes();
+        let waiting = cameras.map(|(camera, _)| (camera, self.cameras.waiting_images(camera)));
+        let waiting: Vec<_> = waiting.collect();
+        let delivered = self.deliveries().clone();
+        let cameras = waiting.into_iter().map(|(camera, waiting)| {
+            let Delivered { sent, in_hand } = delivered[&camera];
+            let deliveries = Deliveries {
+                received: sent,
+                queued: waiting.map(|waiting| waiting + in_hand),
+            };
+            (camera, deliveries)
+        });
+        BoundaryReading {
+            cameras: cameras.collect(),
+            pulse_count: self.cameras.pulse_count(),
         }
-        let mut deliveries = self.deliveries().clone();
-        for (camera, deliveries) in &mut deliveries {
-            deliveries.queued += waiting[camera];
-        }
-        Ok(BoundaryReading {
-            pulse_count: cameras.pulse_count()?,
-            cameras: deliveries,
-        })
     }
 
     fn deliver_groups(&self, group_limit: Duration) {
@@ -295,8 +306,8 @@ impl<C: Cameras> Context<C> {
         }));
         let mut deliveries = self.deliveries();
         for (camera, deliveries) in &mut *deliveries {
-            deliveries.queued = 0;
-            deliveries.received += u64::from(delivered.contains(camera));
+            deliveries.in_hand = 0;
+            deliveries.sent += u64::from(delivered.contains(camera));
         }
         result.map(|()| true)
     }
@@ -338,7 +349,7 @@ impl<C: Cameras> Context<C> {
                 Ok(Some(image)) => {
                     let facts = image.facts().received_now();
                     if let Some(deliveries) = self.deliveries().get_mut(&camera) {
-                        deliveries.queued = 1;
+                        deliveries.in_hand = 1;
                     }
                     group.images.insert(camera, image);
                     Frame::Delivered(facts)

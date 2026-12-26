@@ -23,7 +23,8 @@ pub enum ToCameras {
     /// Answered by [`FromCameras::Started`] when the pulses run. The first groups
     /// can arrive before that.
     Start(StartCapture),
-    /// Answered by [`FromCameras::Stopped`], after all groups.
+    /// Stops the pulses, and later the acquisition. Answered by
+    /// [`FromCameras::Stopped`], after all groups.
     Stop(StopCapture),
     /// Asks for the pool while no capture runs. Answered by
     /// [`FromCameras::PoolReturned`].
@@ -47,6 +48,7 @@ pub enum FromCameras {
     Opened(Result<Opened, CameraError>),
     PoolTaken,
     Started(Result<QuietBoundaries, CameraError>),
+    /// The error means that there was nothing to stop.
     Stopped(Result<CaptureEnd, CameraError>),
     /// The process has no access to the slots any more.
     PoolReturned(Result<(), CameraError>),
@@ -169,36 +171,55 @@ pub struct StopCapture {
 /// every pulse before has been answered or never will be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuietBoundaries {
-    pub earlier: BoundaryReading,
+    /// `None` if the process had to end before it could read again.
+    pub earlier: Option<BoundaryReading>,
     pub later: BoundaryReading,
 }
 
 impl QuietBoundaries {
     pub fn settled(&self) -> bool {
-        self.earlier == self.later && self.later.cameras.values().all(|camera| camera.queued == 0)
+        self.earlier.as_ref() == Some(&self.later)
+            && self.later.pulse_count.is_ok()
+            && self
+                .later
+                .cameras
+                .values()
+                .all(|camera| camera.queued == Ok(0))
+    }
+
+    /// The first count that the later reading could not get.
+    pub fn failure(&self) -> Option<&CameraError> {
+        let cameras = self.later.cameras.values();
+        let mut errors = cameras.filter_map(|camera| camera.queued.as_ref().err());
+        self.later.pulse_count.as_ref().err().or(errors.next())
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundaryReading {
     /// The counter of the generator as read. It wraps and starts anywhere.
-    pub pulse_count: u64,
+    pub pulse_count: Result<u64, CameraError>,
     pub cameras: BTreeMap<CameraName, Deliveries>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Deliveries {
     /// Images in groups that were sent since the start.
     pub received: u64,
     /// Images that wait in the driver or for a slot.
-    pub queued: u64,
+    pub queued: Result<u64, CameraError>,
 }
 
+/// The result of each step that ends a capture. A step that fails leaves the results
+/// of the others as they are, because they may prove that a recording is complete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureEnd {
+    /// The generator is stopped, which was read back.
+    pub triggers_stopped: Result<(), CameraError>,
     pub boundaries: QuietBoundaries,
     /// Images since the start that the driver discarded, read after the last one.
-    pub lost: BTreeMap<CameraName, u64>,
+    pub lost: BTreeMap<CameraName, Result<u64, CameraError>>,
+    pub acquisition_stopped: Result<(), CameraError>,
 }
 
 /// One image of each camera in the order of their arrival.
@@ -436,7 +457,12 @@ wire_struct!(BoundaryReading {
     cameras,
 });
 wire_struct!(Deliveries { received, queued });
-wire_struct!(CaptureEnd { boundaries, lost });
+wire_struct!(CaptureEnd {
+    triggers_stopped,
+    boundaries,
+    lost,
+    acquisition_stopped,
+});
 wire_struct!(CompletedGroup {
     slot,
     frames,

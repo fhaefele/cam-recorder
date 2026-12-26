@@ -104,6 +104,10 @@ pub enum Step {
         camera: CameraName,
         pulse: u64,
     },
+    ReadLostImages {
+        camera: CameraName,
+    },
+    ReadPulseCount,
     StopTriggers,
     StopAcquisition,
     RaiseAcknowledgement,
@@ -227,6 +231,8 @@ wire_enum!(Step {
     12 => CleanUp,
     13 => WaitImage { camera },
     14 => ReleaseImage { camera, pulse },
+    15 => ReadLostImages { camera },
+    16 => ReadPulseCount,
 });
 wire_struct!(PlannedFault {
     step,

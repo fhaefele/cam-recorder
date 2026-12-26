@@ -155,6 +155,8 @@ impl Hardware {
                 | Step::ReleaseImage { .. }
                 | Step::ReadFrontInput
                 | Step::ReadCounters
+                | Step::ReadLostImages { .. }
+                | Step::ReadPulseCount
         );
         // Thousands of lines would hide the others.
         if !frequent || self.script.faults.iter().any(|fault| fault.step == step) {
@@ -665,12 +667,16 @@ impl Cameras for SimulatedCameras {
     }
 
     fn lost_images(&self, camera: CameraName) -> Result<u64, CameraError> {
-        let state = self.state();
-        Ok(state.streams.get(&camera).map_or(0, |stream| stream.lost))
+        self.hardware.call(Step::ReadLostImages { camera }, || {
+            let state = self.state();
+            Ok(state.streams.get(&camera).map_or(0, |stream| stream.lost))
+        })
     }
 
     fn pulse_count(&self) -> Result<u64, CameraError> {
-        Ok((FIRST_PULSE_COUNT + self.state().generator.sent) % (1 << 16))
+        self.hardware.call(Step::ReadPulseCount, || {
+            Ok((FIRST_PULSE_COUNT + self.state().generator.sent) % (1 << 16))
+        })
     }
 
     fn counters(&self, camera: CameraName) -> CameraCounters {

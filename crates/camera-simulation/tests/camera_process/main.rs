@@ -109,15 +109,18 @@ fn two_captures_deliver_every_image_and_count_every_pulse() {
         let (rest, end) = stop(&mut recorder, &pool);
         (pulse, received) = (pulse + rest, received + rest);
         assert!(end.boundaries.settled());
-        assert!(end.lost.values().all(|&lost| lost == 0));
+        assert!(end.lost.values().all(|lost| *lost == Ok(0)));
         let count = Deliveries {
             received,
-            queued: 0,
+            queued: Ok(0),
         };
         let later = end.boundaries.later;
-        assert!(later.cameras.values().all(|&camera| camera == count));
+        assert!(later.cameras.values().all(|camera| *camera == count));
         // The counter has wrapped.
-        assert_eq!(later.pulse_count, (FIRST_PULSE_COUNT + pulse) % (1 << 16));
+        assert_eq!(
+            later.pulse_count,
+            Ok((FIRST_PULSE_COUNT + pulse) % (1 << 16))
+        );
         pool.reclaim_granted();
         recorder.send(ToCameras::ReturnPool);
         assert_eq!(recorder.next(), FromCameras::PoolReturned(Ok(())));

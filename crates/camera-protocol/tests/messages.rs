@@ -83,18 +83,18 @@ fn to_cameras() -> Vec<ToCameras> {
 fn from_cameras() -> Vec<FromCameras> {
     let error = || CameraError::failed("no\nanswer");
     let reading = |received| BoundaryReading {
-        pulse_count: 65_530,
+        pulse_count: Ok(65_530),
         cameras: [(
             CameraName::Camera1,
             Deliveries {
                 received,
-                queued: 1,
+                queued: Err(error()),
             },
         )]
         .into(),
     };
     let boundaries = || QuietBoundaries {
-        earlier: reading(3),
+        earlier: Some(reading(3)),
         later: reading(4),
     };
     let switched = Switched {
@@ -144,7 +144,9 @@ fn from_cameras() -> Vec<FromCameras> {
         FromCameras::Started(Ok(boundaries())),
         FromCameras::Stopped(Ok(CaptureEnd {
             boundaries: boundaries(),
-            lost: [(CameraName::Camera1, 2)].into(),
+            triggers_stopped: Err(error()),
+            lost: [(CameraName::Camera1, Ok(2))].into(),
+            acquisition_stopped: Ok(()),
         })),
         FromCameras::PoolReturned(Err(CameraError::NotPossibleNow("capturing".to_owned()))),
         FromCameras::AcknowledgementRaised(Ok(switched)),
@@ -275,7 +277,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (1, 10_627_840_916_567_508_909, 6_110_170_492_418_001_505),
+        (1, 16_811_960_657_821_155_700, 11_727_754_771_225_695_628),
         "{structure}"
     );
 }

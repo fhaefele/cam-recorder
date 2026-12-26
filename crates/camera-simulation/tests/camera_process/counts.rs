@@ -6,7 +6,8 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CaptureEnd, CounterReading, Frame, FromCameras, MonotonicNanos, StopCapture, ToCameras,
+    CameraError, CaptureEnd, CounterReading, Frame, FromCameras, MonotonicNanos, StopCapture,
+    ToCameras,
 };
 use cam_recorder_camera_simulation::{
     FIRST_PULSE_COUNT, Fault, Incident, Pace, PlannedFault, Script, Step,
@@ -23,7 +24,7 @@ use crate::{
 /// The pulses between the start and the end of a capture. The counter starts at
 /// [`FIRST_PULSE_COUNT`] and has 16 bits.
 fn pulses(end: &CaptureEnd) -> u64 {
-    let count = end.boundaries.later.pulse_count as u16;
+    let count = end.boundaries.later.pulse_count.clone().unwrap() as u16;
     count.wrapping_sub(FIRST_PULSE_COUNT as u16).into()
 }
 
@@ -45,7 +46,8 @@ fn lost_images_are_in_the_counts_at_the_end() {
     }
     let (_, end) = stop(&mut recorder, &pool);
     let lost = BTreeMap::from([(Camera1, 2), (Camera2, 3), (Camera3, 2)]);
-    assert_eq!(end.lost, lost);
+    let counted = lost.iter().map(|(&camera, &lost)| (camera, Ok(lost)));
+    assert_eq!(end.lost, counted.collect());
     let received = end.boundaries.later.cameras[&Camera1].received;
     assert_eq!(received + 2, pulses(&end));
 
@@ -84,7 +86,7 @@ fn a_camera_that_answers_every_second_pulse_shows_only_in_the_counts() {
     }
     let (_, end) = stop(&mut recorder, &pool);
     assert!(end.boundaries.settled());
-    assert!(end.lost.values().all(|&lost| lost == 0));
+    assert!(end.lost.values().all(|lost| *lost == Ok(0)));
     for camera in end.boundaries.later.cameras.values() {
         assert_eq!(camera.received, pulses(&end).div_ceil(2));
     }
@@ -116,12 +118,53 @@ fn images_without_a_slot_are_counted_as_queued() {
         assert!(!end.boundaries.settled());
         for (camera, count) in &end.boundaries.later.cameras {
             assert_eq!(count.received, 1);
-            assert_eq!(count.queued > 1, in_driver, "{count:?}");
-            let known = count.received + count.queued + end.lost[camera];
+            let queued = count.queued.clone().unwrap();
+            assert_eq!(queued > 1, in_driver, "{count:?}");
+            let known = count.received + queued + end.lost[camera].clone().unwrap();
             assert_eq!(known, pulses(&end));
         }
         drop(held);
     }
+}
+
+/// The counts prove that the recording is complete, whatever fails after it.
+#[test]
+fn a_step_of_a_stop_that_fails_leaves_the_results_of_the_others() {
+    let fault = |step, text: &str| PlannedFault::new(step, Fault::Fail(text.to_owned()));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![
+            fault(Step::StopAcquisition, "still acquiring"),
+            fault(Step::ReadLostImages { camera: Camera1 }, "no answer"),
+        ],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    recorder.group(&pool);
+    let (_, end) = stop(&mut recorder, &pool);
+    let failed = |text: &str| CameraError::Failed(text.to_owned());
+    assert_eq!(end.triggers_stopped, Ok(()));
+    assert_eq!(end.acquisition_stopped, Err(failed("still acquiring")));
+    let lost = [(Camera1, Err(failed("no answer"))), (Camera2, Ok(0))];
+    assert_eq!(end.lost, lost.into());
+    assert!(end.boundaries.settled());
+    for camera in end.boundaries.later.cameras.values() {
+        assert_eq!(camera.received, pulses(&end));
+    }
+}
+
+/// Without an answer of the generator nobody knows whether it is quiet.
+#[test]
+fn a_start_without_a_pulse_count_says_why() {
+    let error = "the counter does not answer".to_owned();
+    let mut recorder = Recorder::start(Script {
+        faults: vec![
+            PlannedFault::new(Step::ReadPulseCount, Fault::Fail(error.clone())).times(u32::MAX),
+        ],
+        ..Script::default()
+    });
+    let _pool = recorder.default_capture(&request(1));
+    let answer = FromCameras::Started(Err(CameraError::Failed(error)));
+    assert_eq!(recorder.next(), answer);
 }
 
 #[test]
@@ -202,9 +245,7 @@ fn an_image_that_cannot_be_copied_or_given_back_ends_the_groups() {
         };
         assert_eq!(
             fault,
-            failure.unwrap_or_else(|| {
-                cam_recorder_camera_protocol::CameraError::Failed("not given back".to_owned())
-            })
+            failure.unwrap_or_else(|| { CameraError::Failed("not given back".to_owned()) })
         );
         let (groups, end) = stop(&mut recorder, &pool);
         assert_eq!(groups, 0);
