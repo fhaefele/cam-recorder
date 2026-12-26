@@ -1,5 +1,7 @@
 use crate::edit::{CONFIGURATION, Copy, Edit, fixture};
-use cam_recorder_recording::{FoundLayout, OpenError, OpenProblem, Recording, report::Report};
+use cam_recorder_recording::{
+    FoundLayout, OpenError, OpenProblem, Recording, StoredJson, report::Report,
+};
 use rust_hdf5::{DatatypeMessage, H5File, H5Group, H5Type};
 use std::path::Path;
 
@@ -357,6 +359,36 @@ fn a_later_validation_and_data_beside_the_recording_are_allowed() {
         root.create_group("Audio").unwrap();
     });
     assert_eq!(copy.problems(), [""; 0]);
+}
+
+/// Another kind of header entry would hide the settings that the cameras
+/// confirmed, and with them how the images are turned.
+#[test]
+fn no_flipped_bit_makes_the_settings_disappear() {
+    let copy = Copy::of("valid.h5");
+    let valid = std::fs::read(&copy.path).unwrap();
+    let name = b"resolved_configuration_json\0";
+    let name = valid.windows(name.len()).position(|part| part == name);
+    // Before the name are the kind and the size of the entry, its flags and the
+    // sizes of the parts of the attribute.
+    let start = name.unwrap() - 16;
+    assert_eq!(valid[start], 0x0c);
+    let mut opened = 0;
+    for bit in start * 8..(start + 16) * 8 {
+        let mut bytes = valid.clone();
+        bytes[bit / 8] ^= 1 << (bit % 8);
+        std::fs::write(&copy.path, bytes).unwrap();
+        if let Ok(recording) = Recording::open(&copy.path) {
+            opened += 1;
+            let is_known = matches!(
+                recording.contents().configuration.applied,
+                StoredJson::Object(_)
+            );
+            let has_errors = recording.findings().errors().next().is_some();
+            assert!(is_known || has_errors, "bit {bit}");
+        }
+    }
+    assert!(opened > 0);
 }
 
 fn problem_when_opened(path: &Path, bytes: &[u8]) -> Option<String> {

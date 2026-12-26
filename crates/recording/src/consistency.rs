@@ -13,13 +13,15 @@
 //! | observations without an image | evidence | [`reported`] |
 //! | counters | images, window, evidence | [`accounting`] |
 //! | boundary | frame IDs before the trigger | [`boundary`], and the timeline for the positions |
-//! | boundary cameras, configured cameras, groups | each other | [`boundaries`], [`membership`] |
+//! | boundary cameras, configured cameras, groups | each other | [`boundaries`], [`has_known_boundaries`], [`membership`] |
 //! | settings | shape and type of the images | [`settings`] |
 //! | settings, rate, source of the frames | applied configuration, `fps`, `frame_id/@source` | [`repeated`] |
-//! | `losses` | evidence | the timeline |
+//! | `losses`, stored cameras | evidence | [`evidence`], and the timeline if there are other losses |
 //! | names of groups, columns and attributes | [`layout`] | the loader |
 //! | number of rows of the columns of a group | each other | the loader |
 //! | size of a value | its shape and type | the container |
+//! | digest of the settings | settings | the loader |
+//! | entries in the header of an object | their number, and the kind of the object | the container |
 //! | index of the chunks | shape and storage of the images | the container and `images` |
 //!
 //! Not compared, because no image or position depends on it: the statistics in
@@ -30,7 +32,7 @@
 
 use crate::{
     contents::{Camera, Configuration, Contents, Counts, Window},
-    evidence::{loss_of_status, reported_losses},
+    evidence::{describe, loss_of_status, reported_losses},
     images::Images,
     json::Object,
     layout,
@@ -371,6 +373,45 @@ pub(crate) fn boundaries(
         return Err("inconsistent boundary camera coverage");
     }
     Ok(Some(by_name))
+}
+
+/// Whether every boundary is about another stored camera.
+pub(crate) fn has_known_boundaries(contents: &Contents) -> bool {
+    let trigger = contents.trigger.as_ref();
+    let names = trigger.and_then(|trigger| trigger.boundary_cameras.as_deref());
+    let names = names.unwrap_or_default();
+    names.iter().all(|name| is_stored(contents, name))
+        && names.iter().collect::<BTreeSet<_>>().len() == names.len()
+}
+
+fn is_stored(contents: &Contents, hardware_id: &str) -> bool {
+    let mut cameras = contents.cameras.iter();
+    cameras.any(|camera| camera.hardware_id.as_deref() == Some(hardware_id))
+}
+
+/// Every entry of the evidence is about a stored camera, and `losses` has its
+/// description in the same order. Other losses can stand between them.
+pub(crate) fn evidence(contents: &Contents) -> Vec<&'static str> {
+    let evidence = contents.evidence.as_deref().unwrap_or_default();
+    let mut problems = Vec::new();
+    let is_known = |entry: &Object| {
+        let hardware_id = entry.get("camera_id").and_then(Value::as_str);
+        hardware_id.is_some_and(|id| is_stored(contents, id))
+    };
+    if !evidence.iter().all(is_known) {
+        problems.push("evidence is about a camera that is not stored");
+    }
+    if let Some(losses) = &contents.losses {
+        let mut losses = losses.iter();
+        let mut is_described = |entry| {
+            let description = describe(entry);
+            description.is_some_and(|description| losses.any(|loss| *loss == description))
+        };
+        if !evidence.iter().all(&mut is_described) {
+            problems.push("losses do not describe the evidence");
+        }
+    }
+    problems
 }
 
 /// The frame ID that the boundary must have if nothing was lost. Without frames
