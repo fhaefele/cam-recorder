@@ -14,8 +14,8 @@ pub trait CameraDriver: Send + 'static {
 
     /// Finds the board and the cameras and applies all settings.
     ///
-    /// Stopping the pulses and lowering the acknowledgement comes first, because an
-    /// earlier process may have left both on. If the recorder ends in the meantime,
+    /// Stopping the pulses and lowering the acknowledgement comes first, before it
+    /// looks for the cameras, because an earlier process may have left both on. If the recorder ends in the meantime,
     /// the process waits for this call up to
     /// [`OPENING_LIMIT`](crate::OPENING_LIMIT).
     ///
@@ -39,7 +39,8 @@ pub trait CameraDriver: Send + 'static {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenFailure {
     pub error: CameraError,
-    /// The state of pulses and outputs, or `None` if nothing was changed.
+    /// The state of pulses and outputs, or `None` if the board was not opened. Its
+    /// outputs are as somebody else left them then, which can also be on.
     pub released: Option<Box<ReleaseReport>>,
 }
 

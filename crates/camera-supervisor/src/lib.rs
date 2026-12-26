@@ -60,6 +60,7 @@
 
 mod child;
 mod clean_up;
+mod connection;
 mod expectations;
 mod inbox;
 mod output;

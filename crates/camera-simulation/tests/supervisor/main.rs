@@ -628,7 +628,10 @@ fn a_process_that_returns_its_slots_gets_no_other() {
     drop(held);
     let nothing = process.next(Instant::now() + Duration::from_millis(20));
     assert!(matches!(nothing, Ok(None)), "{nothing:?}");
-    process.start_capture(START).unwrap();
+    assert_eq!(
+        process.start_capture(START),
+        Err(RequestError::NotAnsweredYet(Operation::ReturnPool))
+    );
     assert_eq!(process.pool().unwrap().usage().granted, 0);
     signal(&process, Signal::CONT);
     let event = next(&mut process).unwrap();
@@ -639,6 +642,32 @@ fn a_process_that_returns_its_slots_gets_no_other() {
 }
 
 /// The images that wait for a slot belong to the recording as well.
+/// Every message for a process that is busy can hold up the recorder, and a capture
+/// without new slots loses images.
+#[test]
+fn a_start_that_cannot_go_well_is_refused_before_anything_is_sent() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    // More slots than one message grants.
+    capture(&mut process, &request(2), 2500, START).unwrap();
+    let granted = |process: &CameraProcess<'_>| process.pool().unwrap().usage().granted;
+    let before = granted(&process);
+    let refused = |operation| Err(RequestError::NotAnsweredYet(operation));
+    assert_eq!(process.start_capture(START), refused(Operation::Start));
+    assert_eq!(granted(&process), before);
+    group(&mut process).unwrap();
+
+    // The process refuses this during a capture, but the answer is not there yet.
+    process.request_pool().unwrap();
+    process.stop_capture(STOP).unwrap();
+    assert_eq!(process.start_capture(START), refused(Operation::ReturnPool));
+    while !matches!(next(&mut process).unwrap(), Event::PoolReturned(Err(_))) {}
+    process.start_capture(START).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+}
+
 #[test]
 fn ending_during_a_stop_still_gets_all_groups() {
     let bench = Bench::new();

@@ -15,9 +15,16 @@ const LONGEST_PAUSE: Duration = Duration::from_millis(2);
 pub fn watch(cameras: &impl Cameras, stopped: impl Fn() -> bool, out: &Outbox) {
     let mut thinning = Thinning::default();
     while !stopped() {
-        let at = MonotonicNanos::now();
+        let began = MonotonicNanos::now();
         match cameras.front_input() {
-            Ok(high) => thinning.add(InputSample { at, high }, |message| out.send(message)),
+            Ok(high) => {
+                let reading = Reading {
+                    began,
+                    ended: MonotonicNanos::now(),
+                    high,
+                };
+                thinning.add(reading, |message| out.send(message));
+            }
             Err(error) => {
                 thinning.finish(|message| out.send(message));
                 return out.send(FromCameras::InputFailed(error));
@@ -26,6 +33,27 @@ pub fn watch(cameras: &impl Cameras, stopped: impl Fn() -> bool, out: &Outbox) {
         thread::sleep(READ_INTERVAL);
     }
     thinning.finish(|message| out.send(message));
+}
+
+/// The input had this level at some moment between the two times, which can be far
+/// apart if the reading was slow.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    began: MonotonicNanos,
+    ended: MonotonicNanos,
+    high: bool,
+}
+
+impl Reading {
+    /// Takes the time that makes no level longer than it was seen: a new one counts
+    /// from the end of its first reading, and lasts until the last one began.
+    fn after(self, last: Option<InputSample>) -> InputSample {
+        let is_new = last.is_none_or(|last| last.high != self.high);
+        InputSample {
+            at: if is_new { self.ended } else { self.began },
+            high: self.high,
+        }
+    }
 }
 
 /// Leaves out what says nothing new, and sends the rest at most once in each
@@ -42,7 +70,8 @@ struct Thinning {
 }
 
 impl Thinning {
-    fn add(&mut self, sample: InputSample, mut report: impl FnMut(FromCameras)) {
+    fn add(&mut self, reading: Reading, mut report: impl FnMut(FromCameras)) {
+        let sample = reading.after(self.last);
         if let Some(last) = self.last {
             if last.high != sample.high {
                 self.keep_last();
@@ -104,6 +133,12 @@ mod tests {
     use Report::{Pause, Samples};
 
     fn reports(samples: &[(u64, u8)]) -> Vec<Report> {
+        let readings = samples.iter().map(|&(at, level)| (at, at, level));
+        reports_of_readings(readings)
+    }
+
+    /// The readings with the times when they began and ended.
+    fn reports_of_readings(readings: impl IntoIterator<Item = (u64, u64, u8)>) -> Vec<Report> {
         let mut reports = Vec::new();
         let mut report = |message| {
             reports.push(match message {
@@ -117,12 +152,13 @@ mod tests {
             });
         };
         let mut thinning = Thinning::default();
-        for &(at, level) in samples {
-            let sample = InputSample {
-                at: MonotonicNanos(at * 1000),
+        for (began, ended, level) in readings {
+            let reading = Reading {
+                began: MonotonicNanos(began * 1000),
+                ended: MonotonicNanos(ended * 1000),
                 high: level == 1,
             };
-            thinning.add(sample, &mut report);
+            thinning.add(reading, &mut report);
         }
         thinning.finish(&mut report);
         reports
@@ -138,6 +174,28 @@ mod tests {
                 Samples(vec![(300, 0), (450, 1), (600, 1), (750, 0)]),
             ]
         );
+    }
+
+    /// Otherwise a slow reading makes a disturbance long enough for a request, or gives
+    /// an edge a time before it.
+    #[test]
+    fn a_slow_reading_does_not_make_a_level_longer() {
+        let readings = [(0, 10, 0), (100, 900, 1), (1000, 1800, 1), (1900, 1910, 0)];
+        assert_eq!(
+            reports_of_readings(readings),
+            [
+                Samples(vec![(10, 0)]),
+                Samples(vec![(900, 1), (1000, 1), (1910, 0)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reading_that_takes_too_long_is_a_pause() {
+        let same = [(0, 10, 0), (100, 3000, 0), (3100, 3110, 0)];
+        assert!(reports_of_readings(same).contains(&Pause(100, 3100)));
+        let new = [(0, 10, 0), (100, 3000, 1)];
+        assert!(reports_of_readings(new).contains(&Pause(10, 3000)));
     }
 
     #[test]
