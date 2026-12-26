@@ -18,7 +18,7 @@ use crate::{
     close, facts, numbers,
     recorder::{Recorder, accept},
     stop,
-    support::{START, STOP, pool, request},
+    support::{Bench, START, STOP, pool, request},
 };
 
 /// The pulses between the start and the end of a capture. The counter starts at
@@ -127,6 +127,83 @@ fn images_without_a_slot_are_counted_as_queued() {
 }
 
 /// The counts prove that the recording is complete, whatever fails after it.
+/// Too short for a call to the cameras that takes [`LONG_CALL`].
+const SHORT_STOP: StopCapture = StopCapture {
+    limit: Duration::from_millis(30),
+};
+const LONG_CALL: Duration = Duration::from_millis(300);
+
+/// Stops while the call `step` runs, and returns the images of each camera that were
+/// delivered, and the end.
+fn stop_during(step: Step, call: Duration, incidents: Vec<Incident>) -> ([u64; 2], CaptureEnd) {
+    let bench = Bench::new();
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(step, Fault::Slow(call))],
+        incidents,
+        ..bench.script()
+    });
+    let pool = recorder.capture(&request(2), 4, START);
+    bench.wait_for_board("the call", |board| board.has_begun(step));
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let mut delivered = [0; 2];
+    loop {
+        match recorder.next() {
+            FromCameras::Group(group) => {
+                let frames = accept(&pool, group).0.frames;
+                for (count, camera) in delivered.iter_mut().zip([Camera1, Camera2]) {
+                    let frame = frames.get(&camera);
+                    *count += u64::from(matches!(frame, Some(Frame::Delivered(_))));
+                }
+            }
+            FromCameras::Stopped(end) => return (delivered, end.unwrap()),
+            _ => {}
+        }
+    }
+}
+
+/// No group may follow the last counts, whatever the capture does at that moment.
+#[test]
+fn the_last_counts_contain_every_group() {
+    for step in [
+        Step::ReleaseImage {
+            camera: Camera1,
+            pulse: 1,
+        },
+        Step::TakeImage {
+            camera: Camera2,
+            pulse: 1,
+        },
+    ] {
+        let (delivered, end) = stop_during(step, LONG_CALL, Vec::new());
+        let later = &end.boundaries.later;
+        let counted = [Camera1, Camera2].map(|camera| later.cameras[&camera].received);
+        assert_eq!(delivered, counted, "{step:?}");
+        assert!(end.boundaries.is_complete, "{step:?}");
+        assert_eq!(end.acquisition_stopped, Ok(()));
+    }
+}
+
+/// The only image is in the hand of the capture while the counts are read.
+#[test]
+fn a_stop_does_not_overlook_an_image_that_is_being_taken() {
+    let step = Step::TakeImage {
+        camera: Camera1,
+        pulse: 1,
+    };
+    let silent = Incident::Silent {
+        camera: Camera2,
+        from_pulse: 1,
+    };
+    let (_, end) = stop_during(step, LONG_CALL, vec![silent.clone()]);
+    assert!(!end.boundaries.settled(), "{end:?}");
+
+    // This call does not return before the capture is given up.
+    let (delivered, end) = stop_during(step, Duration::from_secs(3), vec![silent]);
+    assert_eq!(delivered, [0, 0]);
+    assert!(!end.boundaries.is_complete && !end.boundaries.settled());
+    assert!(end.acquisition_stopped.is_err());
+}
+
 #[test]
 fn a_step_of_a_stop_that_fails_leaves_the_results_of_the_others() {
     let fault = |step, text: &str| PlannedFault::new(step, Fault::Fail(text.to_owned()));

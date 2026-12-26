@@ -249,12 +249,12 @@ impl<D: CameraDriver> Session<D> {
     fn stop(&mut self, request: StopCapture) -> Result<CaptureEnd, CameraError> {
         let outputs = Arc::clone(&self.shared.outputs);
         let open = self.opened()?;
-        let Some(capture) = &open.capture else {
+        let Some(capture) = &mut open.capture else {
             return Err(not_now("no capture is running"));
         };
         capture.expect_images(false);
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
-        let boundaries = capture.boundaries(request.limit);
+        let (boundaries, has_ended) = capture.finish(request.limit);
         // Last, because the driver can still lose an image of the last pulses.
         let layout = open.layout.iter().flat_map(SlotLayout::shapes);
         let lost = layout
@@ -264,7 +264,13 @@ impl<D: CameraDriver> Session<D> {
             triggers_stopped,
             boundaries,
             lost,
-            acquisition_stopped: open.end_capture(),
+            // It must not stop while a thread can still have an image.
+            acquisition_stopped: if has_ended {
+                open.end_capture()
+            } else {
+                let error = "a call to the cameras did not return in time";
+                Err(CameraError::failed(error))
+            },
         })
     }
 

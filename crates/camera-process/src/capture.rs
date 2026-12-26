@@ -28,6 +28,9 @@ use crate::{
 /// How often a thread that waits for the next group looks whether it should stop.
 const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the threads of a capture have at least to end. They notice it within
+/// some milliseconds, unless a call to the cameras takes longer.
+const ENDING_TIME: Duration = Duration::from_secs(1);
 
 /// The threads between a start and a stop of the acquisition.
 ///
@@ -49,11 +52,19 @@ struct Context<C: Cameras> {
     quiet: Duration,
     ending: AtomicBool,
     phase: Mutex<Phase>,
-    deliveries: Mutex<BTreeMap<CameraName, Delivered>>,
+    sent: Mutex<Sent>,
     /// Counts how often the capture thread began to wait with nothing in hand.
     waits: AtomicU64,
     /// Since when images have to come, while pulses do.
     pulses_since: Mutex<Option<Instant>>,
+}
+
+/// What the recorder has been told.
+#[derive(Debug)]
+struct Sent {
+    images: BTreeMap<CameraName, Delivered>,
+    /// The last counts were read, so nothing may follow that they do not contain.
+    is_final: bool,
 }
 
 /// Images of one camera since the start.
@@ -83,12 +94,15 @@ impl<C: Cameras> Capture<C> {
         request: StartCapture,
     ) -> io::Result<Self> {
         let shapes = pool.layout().shapes();
-        let deliveries = shapes.map(|(camera, _)| (camera, Delivered::default()));
+        let images = shapes.map(|(camera, _)| (camera, Delivered::default()));
         let context = Arc::new(Context {
             cameras: Arc::clone(cameras),
             phase: Mutex::new(Phase::Starting),
             shared: Arc::clone(shared),
-            deliveries: Mutex::new(deliveries.collect()),
+            sent: Mutex::new(Sent {
+                images: images.collect(),
+                is_final: false,
+            }),
             pool,
             quiet: request.quiet,
             ending: AtomicBool::new(false),
@@ -143,7 +157,7 @@ impl<C: Cameras> Capture<C> {
     pub fn boundaries(&self, limit: Duration) -> QuietBoundaries {
         let give_up = Instant::now() + limit;
         let capture_ended = || self.threads.first().is_none_or(JoinHandle::is_finished);
-        let mut earlier = self.context.boundary();
+        let mut earlier = self.context.read_counts(false);
         loop {
             // An image that was just taken is in no count for a moment. If the
             // capture thread begins to wait between the readings, it was not
@@ -153,18 +167,55 @@ impl<C: Cameras> Capture<C> {
                 return QuietBoundaries {
                     earlier: None,
                     later: earlier,
+                    is_complete: false,
                 };
             }
             let counted = self.context.waits.load(SeqCst) != waits || capture_ended();
             let boundaries = QuietBoundaries {
                 earlier: Some(earlier),
-                later: self.context.boundary(),
+                later: self.context.read_counts(false),
+                is_complete: counted,
             };
-            if (boundaries.settled() && counted) || Instant::now() >= give_up {
+            if boundaries.settled() || Instant::now() >= give_up {
                 return boundaries;
             }
             earlier = boundaries.later;
         }
+    }
+
+    /// Reads the counts for the last time, once no more images come or `limit` has
+    /// passed. The pulses must be stopped.
+    ///
+    /// All threads end before the last reading, so that every image is in it. If one
+    /// does not end in time, the reading is not complete and no group is sent any
+    /// more. Returns whether all have ended.
+    pub fn finish(&mut self, limit: Duration) -> (QuietBoundaries, bool) {
+        let give_up = Instant::now() + limit;
+        let quiet = self.boundaries(limit);
+        let has_ended = self.end_until(give_up.max(Instant::now() + ENDING_TIME));
+        let boundaries = QuietBoundaries {
+            earlier: quiet.earlier,
+            later: self.context.read_counts(true),
+            is_complete: has_ended,
+        };
+        (boundaries, has_ended)
+    }
+
+    /// Asks all threads to end, and returns whether they have ended until then.
+    fn end_until(&mut self, give_up: Instant) -> bool {
+        self.ask_to_end();
+        while !self.threads.iter().all(JoinHandle::is_finished) {
+            if Instant::now() >= give_up {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    fn ask_to_end(&mut self) {
+        self.context.ending.store(true, SeqCst);
+        self.counters = None;
     }
 
     /// Says whether pulses come now. While they do, silence of all cameras is a fault.
@@ -189,17 +240,13 @@ impl<C: Cameras> Capture<C> {
             return Err(error.clone());
         }
         *phase = Phase::Started;
-        self.context
-            .shared
-            .out
-            .send(FromCameras::Started(Ok(boundaries)));
+        self.context.send(FromCameras::Started(Ok(boundaries)));
         Ok(())
     }
 
     /// Ends all threads. Afterwards no image is held.
     pub fn end(mut self) {
-        self.context.ending.store(true, SeqCst);
-        self.counters = None;
+        self.ask_to_end();
         for thread in self.threads.drain(..) {
             // A panic has raised the alarm already.
             let _ = thread.join();
@@ -243,20 +290,31 @@ impl<C: Cameras> Context<C> {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn deliveries(&self) -> MutexGuard<'_, BTreeMap<CameraName, Delivered>> {
-        // Every change is complete before anything can panic.
-        self.deliveries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// Sends a message of this capture, unless its last counts were read.
+    fn send(&self, message: FromCameras) {
+        let sent = self.sent();
+        if !sent.is_final {
+            self.shared.out.send(message);
+        }
     }
 
-    fn boundary(&self) -> BoundaryReading {
+    fn sent(&self) -> MutexGuard<'_, Sent> {
+        // Every change is complete before anything can panic.
+        self.sent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// After the last reading nothing of this capture is sent any more.
+    fn read_counts(&self, is_last: bool) -> BoundaryReading {
         // Images only move from the driver to this process, so reading in this
         // order can count one twice but cannot leave one out.
         let cameras = self.pool.layout().shapes();
         let waiting = cameras.map(|(camera, _)| (camera, self.cameras.waiting_images(camera)));
         let waiting: Vec<_> = waiting.collect();
-        let delivered = self.deliveries().clone();
+        let delivered = {
+            let mut sent = self.sent();
+            sent.is_final |= is_last;
+            sent.images.clone()
+        };
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
             let Delivered { sent, in_hand } = delivered[&camera];
             let deliveries = Deliveries {
@@ -284,7 +342,7 @@ impl<C: Cameras> Context<C> {
             match *phase {
                 Phase::Starting => *phase = Phase::Failed(error.error().clone()),
                 Phase::Started | Phase::Failed(_) => {
-                    self.shared.out.send(FromCameras::Fault(error));
+                    self.send(FromCameras::Fault(error));
                 }
             }
         }
@@ -340,17 +398,22 @@ impl<C: Cameras> Context<C> {
             .filter(|(_, frame)| matches!(frame, Frame::Delivered(_)))
             .map(|(&camera, _)| camera)
             .collect();
+        let mut sent = self.sent();
+        if sent.is_final {
+            // The images stay in hand, which is what the last counts say.
+            return Ok(false);
+        }
         self.shared.out.send(FromCameras::Group(CompletedGroup {
             slot,
             frames,
             pulse_count,
             finished: MonotonicNanos::now(),
         }));
-        let mut deliveries = self.deliveries();
-        for (camera, deliveries) in &mut *deliveries {
-            deliveries.in_hand = 0;
-            deliveries.sent += u64::from(delivered.contains(camera));
+        for (camera, images) in &mut sent.images {
+            images.in_hand = 0;
+            images.sent += u64::from(delivered.contains(camera));
         }
+        drop(sent);
         result.map(|()| true)
     }
 
@@ -400,8 +463,8 @@ impl<C: Cameras> Context<C> {
             let frame = match image {
                 Ok(Some(image)) => {
                     let facts = image.facts().received_now();
-                    if let Some(deliveries) = self.deliveries().get_mut(&camera) {
-                        deliveries.in_hand = 1;
+                    if let Some(images) = self.sent().images.get_mut(&camera) {
+                        images.in_hand = 1;
                     }
                     group.images.insert(camera, image);
                     Frame::Delivered(facts)
@@ -457,10 +520,8 @@ impl<C: Cameras> Context<C> {
         let at = MonotonicNanos::now();
         let cameras = self.pool.layout().shapes();
         let cameras = cameras.map(|(camera, _)| (camera, self.cameras.counters(camera)));
-        self.shared.out.send(FromCameras::Counters(CounterReport {
-            at,
-            cameras: cameras.collect(),
-        }));
+        let cameras = cameras.collect();
+        self.send(FromCameras::Counters(CounterReport { at, cameras }));
     }
 }
 

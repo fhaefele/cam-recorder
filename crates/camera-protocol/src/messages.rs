@@ -203,18 +203,24 @@ pub struct StopCapture {
     pub limit: Duration,
 }
 
-/// Two readings with stopped pulses. If they are equal and nothing is queued,
-/// every pulse before has been answered or never will be.
+/// Two readings with stopped pulses. If they are [settled](Self::settled), every
+/// pulse before has been answered or never will be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuietBoundaries {
     /// `None` if the process had to end before it could read again.
     pub earlier: Option<BoundaryReading>,
     pub later: BoundaryReading,
+    /// Whether every image that the driver has given away is in the later reading.
+    /// At a stop it comes after the last group was sent. `false` if the capture still
+    /// had an image in hand when the time was over, and then the counts are not final.
+    pub is_complete: bool,
 }
 
 impl QuietBoundaries {
+    /// Whether the readings are complete and equal, and no image waits.
     pub fn settled(&self) -> bool {
-        self.earlier.as_ref() == Some(&self.later)
+        self.is_complete
+            && self.earlier.as_ref() == Some(&self.later)
             && self.later.pulse_count.is_ok()
             && self
                 .later
@@ -242,7 +248,7 @@ pub struct BoundaryReading {
 pub struct Deliveries {
     /// Images in groups that were sent since the start.
     pub received: u64,
-    /// Images that wait in the driver or for a slot.
+    /// Images that wait in the driver, or that the process has taken and not sent.
     pub queued: Result<u64, CameraError>,
 }
 
@@ -255,6 +261,8 @@ pub struct CaptureEnd {
     pub boundaries: QuietBoundaries,
     /// Images since the start that the driver discarded, read after the last one.
     pub lost: BTreeMap<CameraName, Result<u64, CameraError>>,
+    /// An error also if the capture could not be ended in time. It counts as running
+    /// then, and another request to stop tries again.
     pub acquisition_stopped: Result<(), CameraError>,
 }
 
@@ -588,7 +596,11 @@ wire_struct!(StartCapture {
     watch_front_input,
 });
 wire_struct!(StopCapture { limit });
-wire_struct!(QuietBoundaries { earlier, later });
+wire_struct!(QuietBoundaries {
+    earlier,
+    later,
+    is_complete,
+});
 wire_struct!(BoundaryReading {
     pulse_count,
     cameras,
