@@ -2,8 +2,7 @@ mod common;
 
 use cam_recorder_events::{
     ColorChoice, Diagnostic, Event, EventBody, EventRenderer, Failure, Outcome, RecordStatus,
-    RecordingSummary, StatusStream, StatusTarget, Style, deliver_failure, deliver_report,
-    usage_error_event,
+    RecordingSummary, StatusStream, Style, deliver_failure, deliver_report, usage_error_event,
 };
 use common::{SESSION, event, events};
 use serde_json::{Value, json};
@@ -916,7 +915,7 @@ fn stderr_says_that_output_was_lost() {
             "{errors}"
         );
 
-        let errors = account(StatusTarget::stalled().start());
+        let errors = account(cam_recorder_events::StatusTarget::stalled().start());
         let expected = "The output is not complete, nothing was shown: it does not answer\n";
         assert_eq!(errors, expected);
 
