@@ -361,7 +361,8 @@ pub struct PublishError {
 
 impl PublishError {
     /// Gives back the open file, for example to mark the recording as failed.
-    /// `None` if the recording was published or may have been.
+    /// `None` once the recorder has tried to give it its final name, whatever
+    /// came of it.
     ///
     /// Call [`keep_incomplete`](SegmentFile::keep_incomplete) after writing to
     /// it, because the changes are not synced otherwise.
@@ -370,7 +371,7 @@ impl PublishError {
         // it.
         match self.segment.staged.published() {
             Published::No => Some(*self.segment),
-            Published::Unclear | Published::Yes => None,
+            Published::Failed | Published::Yes => None,
         }
     }
 }
@@ -428,18 +429,25 @@ impl fmt::Display for PublishError {
                     return state.durability.fmt(f);
                 }
             }
-            Published::Unclear => write!(
-                f,
-                "it is not known whether the recording was published to {published}: {source}"
-            )?,
+            Published::Failed => {
+                let begin = match state.final_name {
+                    NameState::Missing | NameState::OtherFile => {
+                        "the recording is complete but does not have its final name"
+                    }
+                    NameState::ThisFile => {
+                        "the recording now has its final name, but giving it failed:"
+                    }
+                    NameState::Unknown => {
+                        "it is not known whether the complete recording has its final name"
+                    }
+                };
+                write!(f, "{begin} {published}: {source}")?;
+            }
             Published::No => match step {
                 PublishStep::CheckTemporaryName => write!(
                     f,
                     "recording artifact replaced or linked: {incomplete}: {source}"
                 )?,
-                PublishStep::Link if source.kind() == io::ErrorKind::AlreadyExists => {
-                    write!(f, "recording artifact already exists for {published}")?;
-                }
                 PublishStep::Confirm if state.temporary_name == NameState::ThisFile => {
                     write!(
                         f,

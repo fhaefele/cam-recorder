@@ -226,7 +226,16 @@ fn a_target_that_appears_while_writing_is_never_replaced() {
     );
     assert_eq!(fs::read(run.path().join("s.h5")).unwrap(), b"foreign");
     assert_eq!(fs::read(data(&error)).unwrap(), b"recording");
-    assert!(error.into_unpublished().is_some());
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the recording is complete but does not have its final name {}: File exists (os \
+             error 17). Its data is in {}",
+            run.path().join("s.h5").display(),
+            run.path().join("s.incomplete.h5").display()
+        )
+    );
+    assert!(error.into_unpublished().is_none());
 }
 
 #[test]

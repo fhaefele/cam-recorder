@@ -183,10 +183,13 @@ fn a_recording_that_failed_to_sync_is_never_published() {
 }
 
 #[test]
-fn a_recording_that_was_not_linked_can_be_marked_and_stored() {
+fn a_recording_that_was_not_to_be_linked_yet_can_be_marked_and_stored() {
     let scene = Scene::new();
-    let error = stop_publication(&scene, Step::Link, no_space);
+    let written = (Step::SyncFile, "s.incomplete.h5");
+    let gate = gate_after(written, Step::SyncDirectory, || Err(no_space()));
+    let error = segment(&scene, &gate).publish().unwrap_err();
     let incomplete = scene.run().join("s.incomplete.h5");
+    assert_eq!(error.step, PublishStep::SyncTemporaryName);
     assert_eq!(data(&error), incomplete);
     let segment = error.into_unpublished().unwrap();
     segment.file().write_all(b", failed").unwrap();

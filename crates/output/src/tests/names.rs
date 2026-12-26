@@ -151,31 +151,6 @@ fn success_means_that_the_final_name_leads_to_the_recording() {
     }
 }
 
-/// The last name of the file can be the link that the server denies.
-#[test]
-fn a_recording_that_was_collected_after_a_denied_link_is_not_given_back() {
-    for errno in [Errno::ROFS, Errno::EXIST] {
-        let scene = Scene::new();
-        let (unfinished, collected) = (incomplete(&scene), moved(&scene));
-        let published = scene.run().join("s.h5");
-        let gate: Gate = Arc::new(move |step, name| {
-            if (step, name) != (LINKED.0, OsStr::new(LINKED.1)) {
-                return Ok(());
-            }
-            fs::hard_link(&unfinished, &collected)?;
-            fs::remove_file(&unfinished)?;
-            if errno == Errno::EXIST {
-                fs::write(&published, FOREIGN)?;
-            }
-            Err(errno.into())
-        });
-        let error = segment(&scene, &gate).publish().unwrap_err();
-        assert_eq!(error.state.published, Published::Unclear, "{errno}");
-        assert!(error.into_unpublished().is_none(), "{errno}");
-        assert_eq!(fs::read(moved(&scene)).unwrap(), FINISHED, "{errno}");
-    }
-}
-
 /// Marking it as failed would damage a finished recording.
 #[test]
 fn a_published_recording_that_was_moved_is_not_given_back() {
@@ -210,153 +185,114 @@ fn a_published_recording_that_was_moved_is_not_given_back() {
     }
 }
 
-/// The answer to a link is lost on the way from the server.
-#[test]
-fn a_recording_that_may_have_been_published_is_not_given_back() {
-    for temporary_name_goes in [false, true] {
-        let scene = Scene::new();
-        let (temporary, to) = (incomplete(&scene), moved(&scene));
-        let gate: Gate = Arc::new(move |step, name| {
-            if (step, name) == (LINKED.0, OsStr::new(LINKED.1)) {
-                // The link was created and collected already.
-                fs::hard_link(&temporary, &to)?;
-                if temporary_name_goes {
-                    fs::remove_file(&temporary)?;
-                }
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            Ok(())
-        });
-        let error = segment(&scene, &gate).publish().unwrap_err();
-        assert_unclear(&error);
-        if temporary_name_goes {
-            assert_eq!(error.state.data, DataLocation::Unknown);
-        } else {
-            assert_names_data(&error, &incomplete(&scene));
-        }
-        assert!(error.into_unpublished().is_none());
-    }
-}
-
-#[track_caller]
-fn assert_unclear(error: &PublishError) {
-    let text = error.to_string();
-    assert_eq!(error.state.published, Published::Unclear, "{text}");
-    assert!(
-        text.starts_with("it is not known whether the recording was published to "),
-        "{text}"
-    );
-}
-
-#[test]
-fn only_an_error_that_proves_it_means_that_nothing_was_linked() {
-    let stop = |errno: Errno| {
-        let scene = Scene::new();
-        let gate: Gate = Arc::new(move |step, name| match step {
-            Step::Link if name == "s.h5" => Err(errno.into()),
-            _ => Ok(()),
-        });
-        segment(&scene, &gate).publish().unwrap_err()
-    };
-    for errno in [
-        Errno::PERM,
-        Errno::OPNOTSUPP,
-        Errno::NOSYS,
-        Errno::MLINK,
-        Errno::ACCESS,
-        Errno::ROFS,
-        Errno::NOSPC,
-        Errno::DQUOT,
-        Errno::NAMETOOLONG,
-        Errno::XDEV,
-        Errno::NOENT,
-    ] {
-        let error = stop(errno);
-        assert_eq!(error.state.published, Published::No, "{error}");
-        assert!(error.into_unpublished().is_some());
-    }
-    // A repeated request finds the name taken by the link of the first one,
-    // which may be gone by the time the recorder looks.
-    for errno in [
-        Errno::IO,
-        Errno::TIMEDOUT,
-        Errno::STALE,
-        Errno::INTR,
-        Errno::EXIST,
-    ] {
-        let error = stop(errno);
-        assert_unclear(&error);
-        assert!(error.into_unpublished().is_none());
-    }
-}
-
 /// A server can create the link, lose the answer and refuse the repeated
-/// request.
+/// request. Until the recorder looks, others can have done anything with the
+/// finished recording.
 #[test]
-fn the_final_name_decides_before_the_error_of_the_link() {
+fn a_recording_is_never_given_back_once_its_final_name_was_tried() {
     type Change = fn(&Scene) -> io::Result<()>;
-    fn give_name(scene: &Scene) -> io::Result<()> {
-        fs::hard_link(incomplete(scene), scene.run().join("s.h5"))
-    }
-    fn write_foreign(scene: &Scene) -> io::Result<()> {
-        fs::write(scene.run().join("s.h5"), FOREIGN)
-    }
-    fn give_other_name(scene: &Scene) -> io::Result<()> {
-        fs::hard_link(incomplete(scene), moved(scene))
-    }
-    fn close(scene: &Scene) -> io::Result<()> {
-        fs::set_permissions(scene.run(), Permissions::from_mode(0o000))
-    }
-    use Published::{No, Unclear, Yes};
-    // The result for an error that refuses the link, for a taken name and for
-    // any other error.
-    let mut cases: Vec<(&str, Change, [Published; 3])> = vec![
-        ("this file", give_name, [Yes, Yes, Yes]),
-        ("missing", |_| Ok(()), [No, Unclear, Unclear]),
-        ("other file", write_foreign, [No, No, Unclear]),
-        ("moved away", give_other_name, [Unclear; 3]),
-        (
-            "moved away and replaced",
-            |scene| give_other_name(scene).and_then(|()| write_foreign(scene)),
-            [Unclear; 3],
-        ),
+    const LINK: Change = |scene| fs::hard_link(incomplete(scene), scene.run().join("s.h5"));
+    const COLLECT: Change = |scene| fs::rename(scene.run().join("s.h5"), moved(scene));
+    const REMOVE: Change = |scene| fs::remove_file(incomplete(scene));
+    const REPLACE: Change = |scene| fs::write(scene.run().join("s.h5"), FOREIGN);
+    const CLOSE: Change = |scene| fs::set_permissions(scene.run(), Permissions::from_mode(0o000));
+    let mut cases: Vec<(&[Change], NameState)> = vec![
+        (&[LINK], NameState::ThisFile),
+        (&[], NameState::Missing),
+        (&[REPLACE], NameState::OtherFile),
+        (&[LINK, COLLECT], NameState::Missing),
+        (&[LINK, COLLECT, REPLACE], NameState::OtherFile),
+        (&[LINK, COLLECT, REMOVE], NameState::Missing),
+        (&[LINK, COLLECT, REMOVE, REPLACE], NameState::OtherFile),
     ];
     if !geteuid().is_root() {
-        cases.push(("unknown", close, [Unclear; 3]));
+        cases.push((&[CLOSE], NameState::Unknown));
     }
-    for (name, change, expected) in cases {
-        for (errno, expected) in [Errno::ROFS, Errno::EXIST, Errno::IO]
-            .into_iter()
-            .zip(expected)
-        {
-            let context = format!("{name}, {errno}");
+    for (changes, final_name) in cases {
+        for errno in [Errno::ROFS, Errno::PERM, Errno::EXIST, Errno::IO] {
             let scene = Arc::new(Scene::new());
             let changed = Arc::clone(&scene);
             let gate: Gate = Arc::new(move |step, name| {
                 if (step, name) == (LINKED.0, OsStr::new(LINKED.1)) {
-                    change(&changed)?;
+                    changes.iter().try_for_each(|change| change(&changed))?;
                     return Err(errno.into());
                 }
                 Ok(())
             });
             let result = segment(&scene, &gate).publish();
             fs::set_permissions(scene.run(), Permissions::from_mode(0o755)).unwrap();
-            if expected == Yes {
-                assert_eq!(result.unwrap(), scene.run().join("s.h5"), "{context}");
-                assert_eq!(names(&scene.run()), ["s.h5".to_owned()].into(), "{context}");
+            let published = scene.run().join("s.h5");
+            if final_name == NameState::ThisFile {
+                assert_eq!(result.unwrap(), published);
+                assert_eq!(names(&scene.run()), ["s.h5".to_owned()].into());
                 continue;
             }
             let error = result.unwrap_err();
-            assert_eq!(error.step, PublishStep::Link, "{context}");
-            assert_eq!(error.state.published, expected, "{context}");
-            assert_eq!(fs::read(incomplete(&scene)).unwrap(), FINISHED, "{context}");
+            let text = error.to_string();
+            assert_eq!(error.step, PublishStep::Link);
             assert_eq!(
-                error.into_unpublished().is_some(),
-                expected == No,
-                "{context}"
+                (error.state.published, error.state.final_name),
+                (Published::Failed, final_name),
+                "{text}"
             );
+            let begin = match final_name {
+                NameState::Unknown => {
+                    "it is not known whether the complete recording has its final name"
+                }
+                _ => "the recording is complete but does not have its final name",
+            };
+            let begin = format!("{begin} {}: ", published.display());
+            assert!(text.starts_with(&begin), "{text}");
+            if incomplete(&scene).exists() {
+                assert_names_data(&error, &incomplete(&scene));
+            } else {
+                assert_eq!(error.state.data, DataLocation::Unknown);
+            }
+            assert!(error.into_unpublished().is_none(), "{text}");
         }
     }
+}
+
+/// The name can appear between two looks at it.
+#[test]
+fn a_final_name_that_appears_late_is_not_denied() {
+    let scene = Scene::new();
+    let gate: Gate = Arc::new(|step, name| match step {
+        Step::Link if name == "s.h5" => Err(Errno::TIMEDOUT.into()),
+        _ => Ok(()),
+    });
+    let mut error = segment(&scene, &gate).publish().unwrap_err();
+    error.state.final_name = NameState::ThisFile;
+    let text = error.to_string();
+    assert!(
+        text.starts_with("the recording now has its final name, but giving it failed: "),
+        "{text}"
+    );
+}
+
+/// A reader does not count as a name of the file.
+#[test]
+fn a_recording_that_somebody_reads_is_not_given_back() {
+    let scene = Scene::new();
+    let (unfinished, published) = (incomplete(&scene), scene.run().join("s.h5"));
+    let changed = change_final_name(&scene, Change::Replace);
+    let reader = Arc::new(Mutex::new(None));
+    let opened = Arc::clone(&reader);
+    let gate: Gate = Arc::new(move |step, name| {
+        if (step, name) == (LINKED.0, OsStr::new(LINKED.1)) {
+            fs::hard_link(&unfinished, &published)?;
+            *opened.lock().unwrap() = Some(fs::File::open(&published)?);
+            changed();
+            return Err(Errno::EXIST.into());
+        }
+        Ok(())
+    });
+    let error = segment(&scene, &gate).publish().unwrap_err();
+    if let Some(segment) = error.into_unpublished() {
+        segment.file().write_all(b", failed").unwrap();
+    }
+    let seen = io::read_to_string(reader.lock().unwrap().take().unwrap()).unwrap();
+    assert_eq!(seen.as_bytes(), FINISHED);
 }
 
 /// The second handle only helps to find a file that is moved later.

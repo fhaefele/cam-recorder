@@ -5,7 +5,7 @@ use std::{fs::File, io, path::PathBuf, sync::Arc};
 use rustix::fs::OFlags;
 
 use crate::{
-    directory::{self, Directory, Leftover, LinkError, NameState, NotCreated, NotRemoved},
+    directory::{self, Directory, Leftover, NameState, NotCreated, NotRemoved},
     state::{DataLocation, Durability, FileState, Published},
 };
 
@@ -221,50 +221,21 @@ impl Staged {
     }
 
     fn link(&mut self) -> io::Result<()> {
+        // From here on nobody may write to the file, whatever happens. A server
+        // can create the link, lose the answer and refuse the repeated request,
+        // and somebody can open the finished recording and move its name away
+        // in between. Neither an error nor any name proves that this was not so.
+        self.published = Published::Failed;
         let result = self.directory.link(&self.file, &self.final_name.text);
-        self.published = match &result {
-            Ok(()) => Published::Yes,
-            Err(error) => self.published_despite(error),
-        };
-        if self.published == Published::Yes {
-            self.published_file = self
-                .directory
-                .reopen_file(&self.final_name.text, &self.file)
-                .ok();
-            return Ok(());
+        if result.is_err() && self.name_state(&self.final_name) != NameState::ThisFile {
+            return result;
         }
-        result.map_err(|error| error.source)
-    }
-
-    /// Whether the file was published although the link step reported `error`.
-    ///
-    /// The final name decides before the error does. A network file system can
-    /// create the link, lose the answer and refuse the repeated request, so
-    /// that even an error that proves something about one request says nothing
-    /// about the one before it.
-    fn published_despite(&self, error: &LinkError) -> Published {
-        let not_linked = match self.name_state(&self.final_name) {
-            NameState::ThisFile => return Published::Yes,
-            // It could be this file.
-            NameState::Unknown => false,
-            NameState::Missing => error.refused,
-            // The name can also be what stopped the link.
-            NameState::OtherFile => {
-                error.refused || error.source.kind() == io::ErrorKind::AlreadyExists
-            }
-        };
-        // The file had one name before this step. If it has another one now, that
-        // can be the link, moved away since.
-        let only_known_names = match directory::link_count(&self.file) {
-            Ok(0) => true,
-            Ok(1) => self.name_state(&self.temporary_name) == NameState::ThisFile,
-            _ => false,
-        };
-        if not_linked && only_known_names {
-            Published::No
-        } else {
-            Published::Unclear
-        }
+        self.published = Published::Yes;
+        self.published_file = self
+            .directory
+            .reopen_file(&self.final_name.text, &self.file)
+            .ok();
+        Ok(())
     }
 
     /// Fails unless `found`, which `name` leads to, is this file.
@@ -315,7 +286,7 @@ impl Staged {
             own.push(&self.final_name);
         }
         // The name that the recorder gave the file last comes first.
-        if self.published != Published::No {
+        if self.published == Published::Yes {
             own.reverse();
         }
         let path = own

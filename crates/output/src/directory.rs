@@ -145,48 +145,17 @@ pub(crate) fn fingerprint(file: &File) -> io::Result<Fingerprint> {
     Ok(fs::fstat(file)?.into())
 }
 
-/// Why [`Directory::link`] failed.
-pub(crate) struct LinkError {
-    pub source: io::Error,
-    /// The error proves that this request created no link. Any other one can
-    /// also mean that the server of a network file system created it and that
-    /// its answer was lost. A taken name can be such a case too, because the
-    /// request is repeated.
-    pub refused: bool,
-}
-
-impl From<io::Error> for LinkError {
-    fn from(source: io::Error) -> Self {
-        let errno = Errno::from_io_error(&source);
-        let unsupported = matches!(
-            errno,
-            Some(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS | Errno::MLINK)
-        );
-        let refused = unsupported
-            || matches!(
-                errno,
-                Some(
-                    Errno::ACCESS
-                        | Errno::ROFS
-                        | Errno::NOSPC
-                        | Errno::DQUOT
-                        | Errno::NAMETOOLONG
-                        | Errno::XDEV
-                        | Errno::NOENT
-                )
-            );
-        let source = if unsupported {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "the file system does not support hard links, which keep a recording from \
-                     replacing another file ({source})"
-                ),
-            )
-        } else {
-            source
-        };
-        Self { source, refused }
+/// Says what it means if a file system has no hard links.
+fn explain_link(source: io::Error) -> io::Error {
+    match Errno::from_io_error(&source) {
+        Some(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS | Errno::MLINK) => io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "the file system does not support hard links, which keep a recording from \
+                 replacing another file ({source})"
+            ),
+        ),
+        _ => source,
     }
 }
 
@@ -496,16 +465,11 @@ impl Directory {
     ///
     /// The handle decides which file it is, so another file under its first
     /// name cannot be linked by mistake.
-    pub fn link(&self, file: &File, name: &str) -> Result<(), LinkError> {
-        self.pass(Step::Link, OsStr::new(name))?;
-        fs::linkat(
-            CWD,
-            handle_path(file),
-            &self.handle,
-            name,
-            AtFlags::SYMLINK_FOLLOW,
-        )
-        .map_err(|error| io::Error::from(error).into())
+    pub fn link(&self, file: &File, name: &str) -> io::Result<()> {
+        let (path, flags) = (handle_path(file), AtFlags::SYMLINK_FOLLOW);
+        self.pass(Step::Link, OsStr::new(name))
+            .and_then(|()| Ok(fs::linkat(CWD, path, &self.handle, name, flags)?))
+            .map_err(explain_link)
     }
 
     /// Makes the names in this directory survive a power failure.

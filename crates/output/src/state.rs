@@ -22,10 +22,12 @@ pub struct FileState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Published {
+    /// The recorder did not try to give the file its final name.
     No,
-    /// Linking the final name failed, but the link may exist. A network file
-    /// system can create it and lose the answer.
-    Unclear,
+    /// The recorder tried it and failed. The file must not be changed any more,
+    /// because a network file system can report an error although others see the
+    /// recording under its final name.
+    Failed,
     /// The recording is complete and must not be changed any more.
     Yes,
 }
