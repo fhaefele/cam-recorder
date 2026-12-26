@@ -22,6 +22,7 @@ cam-recorder-config = { path = "crates/config" }
 cam-recorder-display = { path = "crates/display" }
 cam-recorder-images = { path = "crates/images" }
 cam-recorder-model = { path = "crates/model" }
+cam-recorder-playback = { path = "crates/playback" }
 cam-recorder-recording = { path = "crates/recording" }
 cam-recorder-web = { path = "crates/web" }
 clap = { version = "4.5", features = ["derive"] }

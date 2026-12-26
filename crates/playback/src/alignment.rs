@@ -1,0 +1,354 @@
+//! Which images of several cameras belong to the same Frame Trigger pulse.
+//!
+//! A camera can skip a pulse while the numbers of its frames stay consecutive,
+//! so the order of the images proves nothing. Their transfer times do, but a
+//! transfer can be late, sometimes by more than a whole period. An image that is
+//! late by exactly one period looks like an image of the next pulse. Showing it
+//! there would be wrong and look right, so every image needs a proof.
+//!
+//! # Proof
+//!
+//! Pulses come at a constant rate, a pulse causes at most one frame, and frames
+//! of a camera arrive in order and never before their pulse. The *level* of a
+//! frame is its time minus one period for every frame of this camera before it.
+//! While a camera answers every pulse and nothing is late, its level is constant.
+//! A skipped pulse raises the level by one period for good. A delay raises it
+//! until the delay ends.
+//!
+//! 1. An image is *late* if a later one of the same camera has a clearly lower
+//!    level. Skipped pulses cannot lower the level, so the first image was
+//!    delayed.
+//! 2. After the level has risen, an image is *undecided* if all remaining ones
+//!    come closer to their pulses with every frame, as during a delay, because
+//!    the recording ends before the delay would. That includes the last image.
+//! 3. The remaining images are *steady*. Together they show the phase of the
+//!    pulses, and a steady image that fits this phase is an *anchor*: its pulse
+//!    is known.
+//! 4. If two anchors of a camera are as many pulses apart as they are frames
+//!    apart, nothing was skipped between them, and the pulse of every image in
+//!    between is known as well. Behind the last anchor, an image is known if the
+//!    count of frames and the time allow only one pulse.
+//!
+//! A known image is still shown only if it arrived at the expected time or
+//! together with an image of another camera. The *tolerance* for this is half a
+//! millisecond, or a sixth of a period if that is less. Everything else is
+//! [`Cell::Uncertain`]. [`Cell::Missing`] means that the camera has no image of
+//! this pulse.
+//!
+//! # Limits
+//!
+//! No wrong image is shown as certain as long as
+//!
+//! - the times of all frames that are not delayed deviate from their pulses by
+//!   less than half a period minus the tolerance, from the earliest to the
+//!   latest,
+//! - a delayed camera comes closer to its pulses by at least a twentieth of a
+//!   period with every frame until the delay is over,
+//! - it skips no pulse between the start of a delay of half a period or more and
+//!   the first frame that is on time again, and
+//! - the pulse rate is within 200 ppm of the configured one.
+//!
+//! The third limit is one of principle. If a frame is late by exactly one period
+//! and the next pulse is skipped, the times are those of a camera that skipped
+//! the first pulse.
+
+mod camera;
+mod grid;
+
+use camera::{Known, Slots};
+use grid::Reading;
+use std::fmt;
+
+/// How far the pulse rate may be from the configured one.
+const CLOCK_TOLERANCE: f64 = 200e-6;
+/// Jitter of 0.33 ms was measured. It must stay small against the period.
+const SHORTEST_PERIOD_NS: f64 = 1_000_000.0;
+const LARGEST_TOLERANCE_NS: f64 = 500_000.0;
+/// What the exposure and readout times of two cameras may leave unexplained in
+/// the long run. Up to 0.02 ms were measured.
+const LARGEST_BIAS_NS: f64 = 200_000.0;
+/// All cameras together.
+const MAX_CELLS: i64 = 4 << 20;
+
+/// A frame with a transfer time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// Counts the frames that the camera delivered.
+    pub id: u64,
+    /// Transfer time without the part that only this camera's settings cause.
+    /// Times of all cameras are on one clock.
+    pub time_ns: i64,
+    /// The stored image, or `None` if the frame was lost after it had arrived.
+    pub image: Option<u64>,
+}
+
+/// The frames of one camera in the order of their arrival.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraFrames {
+    pub frames: Vec<Frame>,
+    /// The ID of the first frame from the Recording Trigger on.
+    pub trigger_id: u64,
+}
+
+/// What a camera has at a position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Image(u64),
+    /// The camera has no image of this pulse.
+    Missing,
+    /// There may be an image of this pulse, but it is not known which.
+    Uncertain,
+}
+
+/// The images of all cameras by pulse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alignment {
+    first: i64,
+    cameras: Vec<Vec<Cell>>,
+}
+
+impl Alignment {
+    /// The number of pulses from the first to the last one with a frame.
+    pub fn len(&self) -> u64 {
+        self.cameras.first().map_or(0, |cells| cells.len() as u64)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The first position relative to the trigger. Position 0 is the pulse of the
+    /// earliest trigger frame.
+    pub fn first_trigger_relative(&self) -> i64 {
+        self.first
+    }
+
+    /// `None` outside of the recording.
+    pub fn cell(&self, camera: usize, position: u64) -> Option<Cell> {
+        let cells = self.cameras.get(camera)?;
+        cells.get(usize::try_from(position).ok()?).copied()
+    }
+}
+
+/// Why no alignment can be offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignmentError {
+    /// The configured rate is too high or not a rate.
+    Rate,
+    /// A frame number does not increase.
+    FrameNumbers,
+    TimeWentBack,
+    NoTriggerTime,
+    /// Too long without a steady frame to count the pulses.
+    Pause,
+    TooLong,
+    /// Fewer than two cameras follow the same pulses.
+    NoMatch,
+    /// Two cameras are always apart by a time that nothing explains.
+    Bias,
+}
+
+impl fmt::Display for AlignmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rate => "the frame rate is above 1000 Hz or unusable, so timestamps cannot tell its pulses apart",
+            Self::FrameNumbers => "the frame numbers of a camera do not increase",
+            Self::TimeWentBack => "frame grabber timestamps go backwards",
+            Self::NoTriggerTime => {
+                "recording has no frame grabber timestamp for the Trigger Frame"
+            }
+            Self::Pause => "no frame arrived as expected for too long to count the pulses",
+            Self::TooLong => "the timestamps span more positions than can be shown",
+            Self::Bias => {
+                "the cameras are constantly further apart than their exposure and readout times explain"
+            }
+            Self::NoMatch => "frame grabber timestamps have no confident cross-camera matches",
+        })
+    }
+}
+
+impl std::error::Error for AlignmentError {}
+
+/// The distances that decide, all in nanoseconds.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    period_ns: f64,
+    /// Images further apart are not shown together.
+    tolerance_ns: f64,
+    /// Lies in the middle between the largest jitter and the smallest delay that
+    /// makes an image look like one of the next pulse.
+    late_ns: f64,
+}
+
+impl Limits {
+    fn new(rate_hz: f64) -> Result<Self, AlignmentError> {
+        let period_ns = 1e9 / rate_hz;
+        if !(period_ns.is_finite() && period_ns >= SHORTEST_PERIOD_NS) {
+            return Err(AlignmentError::Rate);
+        }
+        let tolerance_ns = LARGEST_TOLERANCE_NS.min(period_ns / 6.0);
+        Ok(Self {
+            period_ns,
+            tolerance_ns,
+            late_ns: period_ns / 2.0 - tolerance_ns,
+        })
+    }
+
+    /// How far the pulses can drift away from the configured rate.
+    fn drift_ns(&self, periods: f64) -> f64 {
+        periods * self.period_ns * CLOCK_TOLERANCE
+    }
+}
+
+/// Finds the pulse of every image, or says why that is impossible.
+pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, AlignmentError> {
+    let limits = Limits::new(rate_hz)?;
+    for camera in cameras {
+        let pairs = || camera.frames.windows(2);
+        if pairs().any(|pair| pair[1].id <= pair[0].id) {
+            return Err(AlignmentError::FrameNumbers);
+        }
+        if pairs().any(|pair| pair[1].time_ns < pair[0].time_ns) {
+            return Err(AlignmentError::TimeWentBack);
+        }
+        if let (Some(first), Some(last)) = (camera.frames.first(), camera.frames.last())
+            && last.id - first.id > MAX_CELLS as u64
+        {
+            return Err(AlignmentError::TooLong);
+        }
+    }
+    let origin = cameras.iter().flat_map(|camera| camera.frames.first());
+    let origin = origin.map(|frame| frame.time_ns).min().unwrap_or(0);
+    let steady: Vec<_> = cameras
+        .iter()
+        .map(|camera| camera::steady(&camera.frames, origin, &limits))
+        .collect();
+    let mut readings = grid::place(cameras, &steady, origin, &limits)?;
+    let anchored = |readings: &[Vec<Reading>]| {
+        let anchored = readings.iter().filter(|r| r.iter().any(|r| r.is_anchor));
+        anchored.count()
+    };
+    if anchored(&readings) < 2 {
+        return Err(AlignmentError::NoMatch);
+    }
+    exclude_biased(&mut readings);
+    if anchored(&readings) < 2 {
+        return Err(AlignmentError::Bias);
+    }
+    let slots: Vec<_> = cameras
+        .iter()
+        .zip(&readings)
+        .map(|(camera, readings)| Slots::new(&camera.frames, readings, &limits))
+        .collect();
+
+    let trigger = cameras.iter().zip(&slots).filter_map(|(camera, slots)| {
+        let frame = camera.frames.iter();
+        let mut frame = frame.zip(&slots.by_frame);
+        Some(*frame.find(|(frame, _)| frame.id == camera.trigger_id)?.1)
+    });
+    let trigger = trigger.min().ok_or(AlignmentError::NoTriggerTime)?;
+    let used = || slots.iter().filter_map(|slots| slots.range());
+    let (Some(first), Some(last)) = (used().map(|r| r.0).min(), used().map(|r| r.1).max()) else {
+        return Err(AlignmentError::NoMatch);
+    };
+    let length = last - first + 1;
+    if length.saturating_mul(cameras.len() as i64) > MAX_CELLS {
+        return Err(AlignmentError::TooLong);
+    }
+    let mut cells = vec![vec![Cell::Missing; length as usize]; cameras.len()];
+    for (cells, slots) in cells.iter_mut().zip(&slots) {
+        for &(from, to) in &slots.uncertain {
+            cells[(from.max(first) - first) as usize..=(to - first) as usize].fill(Cell::Uncertain);
+        }
+    }
+    let mut known: Vec<(i64, usize, Known)> = slots
+        .iter()
+        .enumerate()
+        .flat_map(|(camera, slots)| slots.known.iter().map(move |&k| (k.slot, camera, k)))
+        .collect();
+    known.sort_unstable_by_key(|&(slot, camera, _)| (slot, camera));
+    for position in known.chunk_by(|a, b| a.0 == b.0) {
+        let shown = shown_together(position.iter().map(|(_, _, known)| known), &limits);
+        for (&(slot, camera, known), shown) in position.iter().zip(shown) {
+            let image = cameras[camera].frames[known.frame].image;
+            cells[camera][(slot - first) as usize] = match image {
+                Some(image) if shown => Cell::Image(image),
+                Some(_) => Cell::Uncertain,
+                None => Cell::Missing,
+            };
+        }
+    }
+    let is_image = |cell: &Cell| matches!(cell, Cell::Image(_));
+    if !cells.iter().flatten().any(is_image) {
+        return Err(AlignmentError::NoMatch);
+    }
+    Ok(Alignment {
+        first: first - trigger,
+        cameras: cells,
+    })
+}
+
+/// A camera that is always early or late by more than its settings explain could
+/// just as well be off by a whole period more, so nothing is known about it.
+fn exclude_biased(readings: &mut [Vec<Reading>]) {
+    let biases: Vec<_> = readings
+        .iter()
+        .enumerate()
+        .filter_map(|(camera, readings)| {
+            let anchors = readings.iter().filter(|reading| reading.is_anchor);
+            let mut phases: Vec<_> = anchors.map(|reading| reading.phase_ns).collect();
+            phases.sort_unstable_by(f64::total_cmp);
+            Some((camera, *phases.get(phases.len() / 2)?))
+        })
+        .collect();
+    let agreeing = strongest(biases.iter().map(|&(_, bias)| bias), LARGEST_BIAS_NS);
+    for (&(camera, _), agrees) in biases.iter().zip(agreeing) {
+        if !agrees {
+            for reading in &mut readings[camera] {
+                reading.is_anchor = false;
+            }
+        }
+    }
+}
+
+/// Which images of one pulse are shown.
+fn shown_together<'a>(
+    known: impl ExactSizeIterator<Item = &'a Known> + Clone,
+    limits: &Limits,
+) -> Vec<bool> {
+    let phases = known.clone().map(|known| known.phase_ns);
+    let together = strongest(phases, limits.tolerance_ns);
+    if together.iter().filter(|&&member| member).count() > 1 {
+        return together;
+    }
+    // Nothing arrived together, so an image can only stand for itself.
+    let anchors = known.clone().filter(|known| known.is_anchor).count();
+    known.map(|k| k.is_anchor && anchors == 1).collect()
+}
+
+/// The largest group of values that lie within `spread`. If there are several,
+/// the tightest one counts, and nothing if that is still not unique.
+fn strongest(values: impl ExactSizeIterator<Item = f64> + Clone, spread: f64) -> Vec<bool> {
+    let mut best: Option<(usize, f64, f64)> = None;
+    let mut is_unique = false;
+    for start in values.clone() {
+        let members = values
+            .clone()
+            .filter(|v| (0.0..=spread).contains(&(v - start)));
+        let (count, width) = members.fold((0, 0.0_f64), |(count, width), value| {
+            (count + 1, width.max(value - start))
+        });
+        let better = best.is_none_or(|(most, least, _)| (count, -width) > (most, -least));
+        let same = best
+            .is_some_and(|(most, least, from)| (count, width) == (most, least) && from != start);
+        if better {
+            (best, is_unique) = (Some((count, width, start)), true);
+        } else if same {
+            is_unique = false;
+        }
+    }
+    let best = best.filter(|_| is_unique);
+    values
+        .map(|value| best.is_some_and(|(_, width, start)| (0.0..=width).contains(&(value - start))))
+        .collect()
+}

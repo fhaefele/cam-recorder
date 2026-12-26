@@ -140,6 +140,13 @@ name = "cam-recorder-model"
 version = "1.0.0-dev"
 
 [[package]]
+name = "cam-recorder-playback"
+version = "1.0.0-dev"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "cam-recorder-recording"
 version = "1.0.0-dev"
 dependencies = [
