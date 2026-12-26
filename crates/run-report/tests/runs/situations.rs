@@ -366,6 +366,33 @@ fn a_valid_file_does_not_overrule_the_log_and_neither_the_other_way_round() {
 }
 
 #[test]
+fn another_cause_in_the_log_than_in_the_file_is_a_contradiction() {
+    let mut run = Run::start();
+    run.record("one", End::Invalid);
+    run.stop();
+    let mut events = run.events.iter_mut();
+    let complete = events.find(|one| one["event"] == "writer-complete");
+    complete.unwrap()["failure_cause"] = json!("another cause");
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Contradictory)]);
+    assert!(
+        reason(&report).starts_with("failure_cause is"),
+        "{}",
+        reason(&report)
+    );
+}
+
+#[test]
+fn the_sizes_of_the_files_are_told() {
+    let run = stored(End::Valid);
+    let size = |name| fs::metadata(run.file(name)).unwrap().len();
+    let report = document(&run.report());
+    assert_eq!(report["artifacts"][0]["size_bytes"], size("one.h5"));
+    assert_eq!(report["summary"]["total_size_bytes"], size("one.h5"));
+    assert_eq!(report["runtime"]["size_bytes"], size("runtime.jsonl"));
+}
+
+#[test]
 fn settings_files_are_compared_with_the_log() {
     let mut run = Run::start();
     run.tune();

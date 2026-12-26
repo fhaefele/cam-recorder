@@ -902,3 +902,120 @@ fn a_revision_has_the_same_settings_everywhere_in_the_log() {
         assert!(error.contains("other settings for revision 0"), "{error}");
     }
 }
+
+#[test]
+fn an_acknowledgement_that_was_only_started_is_none() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.stop();
+    run.events.retain(|one| one["phase"] != "completed");
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Unconfirmed)]);
+    assert!(reason(&report, 0).ends_with("that its request was acknowledged"));
+}
+
+#[test]
+fn counts_that_no_recorder_writes_are_not_used() {
+    let many: serde_json::Map<_, _> = (0..17)
+        .map(|camera| (format!("SYN-{camera}"), json!(5)))
+        .collect();
+    for counts in [many.into(), json!({"S".repeat(513): 5})] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.stop();
+        let mut events = run.events.iter_mut();
+        let capture = events.find(|one| one["event"] == "capture-complete");
+        capture.unwrap()["frame_counts"] = counts;
+        assert_eq!(states(&run.report()), [("one", Unconfirmed)]);
+    }
+}
+
+/// The recorder logs the requested settings only when an acquisition starts.
+#[test]
+fn requested_settings_that_the_log_tells_later_are_compared_too() {
+    let mut run = Run::start();
+    run.tune();
+    run.record("one", End::Valid);
+    run.recover();
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+    let mut events = run.events.iter_mut();
+    let second = events.rfind(|one| one["event"] == "startup").unwrap();
+    second["requested_configuration_sha256"] = json!("ef".repeat(32));
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Contradictory)]);
+    assert!(reason(&report, 0).starts_with("requested_configuration_sha256 is"));
+}
+
+#[test]
+fn the_end_of_another_acquisition_does_not_count() {
+    let mut run = Run::start();
+    run.recover();
+    run.events.remove(2);
+    run.stop();
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Explained);
+    assert!(report.warnings()[0].contains("how acquisition 1 ended"));
+
+    // The cameras stop again before the second acquisition is announced.
+    let mut run = Run::start();
+    run.recover();
+    run.events.remove(2);
+    run.events.pop();
+    run.stop();
+    let names: Vec<_> = run.events.iter().map(|one| &one["event"]).collect();
+    assert_eq!(
+        names,
+        [
+            "session-start",
+            "startup",
+            "recovery-restarting",
+            "acquisition-stopped",
+            "shutdown-complete"
+        ]
+    );
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Explained);
+    assert!(report.warnings()[0].contains("how acquisition 1 ended"));
+}
+
+#[test]
+fn a_fault_without_a_consequence_still_counts() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", correspondence(41));
+    run.event("integrity-fault", correspondence(41));
+    run.stop_acquisition()["integrity_faults"] = json!([]);
+    run.shut_down();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid)]);
+    assert_eq!(report.outcome(), Outcome::Explained);
+    // Each line of its own is shown, also with the same facts.
+    assert_eq!(report.incidents().iter().count(), 2);
+}
+
+#[test]
+fn faults_of_more_cameras_than_can_be_compared_raise_doubt() {
+    let late = |cameras: Vec<String>| {
+        let mut fault = correspondence(41);
+        let intervals: serde_json::Map<_, _> = cameras
+            .into_iter()
+            .map(|camera| (camera, json!(20_000_000)))
+            .collect();
+        fault["frame_intervals_ns"] = intervals.into();
+        fault
+    };
+    let many = |count| late((0..count).map(|camera| format!("SYN-{camera}")).collect());
+    for (fault, state) in [
+        (many(64), Valid),
+        (many(65), Doubtful),
+        (late(vec!["S".repeat(512)]), Valid),
+        (late(vec!["S".repeat(513)]), Doubtful),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", fault);
+        run.stop();
+        assert_eq!(states(&run.report()), [("one", state)]);
+    }
+}

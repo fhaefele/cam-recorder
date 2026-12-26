@@ -94,6 +94,31 @@ fn a_recorder_that_is_still_writing_is_no_error() {
     let report = run.report();
     assert_eq!(states(&report)[2], ("three", Unfinished));
     assert_eq!(report.outcome(), Outcome::Inconsistent);
+    let errors = report.errors();
+    let has = |start| errors.iter().any(|error| error.starts_with(start));
+    assert!(has("three.h5 is unfinished"), "{errors:?}");
+    assert!(has("four.incomplete.h5: "), "{errors:?}");
+}
+
+/// Only unfinished files are still written.
+#[test]
+fn a_damaged_file_with_a_finished_name_is_an_error_at_any_time() {
+    let run = run();
+    run.write("three.h5", b"half of a file");
+    let report = run.report();
+    assert!(report.errors()[0].starts_with("three.h5: "));
+}
+
+/// The end of a line that a killed recorder did not write is no fault.
+#[test]
+fn a_last_line_without_its_end_raises_no_doubt_about_recordings() {
+    let run = run();
+    let mut log = run.log();
+    log.push_str("{\"event\":\"lifecy");
+    run.write("runtime.jsonl", log.as_bytes());
+    let report = RunReport::new(run.path());
+    assert_eq!(states(&report)[0], ("one", Valid));
+    assert_eq!(report.outcome(), Outcome::Unknown);
 }
 
 /// Nobody knows which files a directory has that cannot be listed.

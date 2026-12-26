@@ -100,8 +100,10 @@ struct Summary<'a> {
 }
 
 /// The numbers in damaged files can be anything.
-fn checked_sum(mut numbers: impl Iterator<Item = u64>) -> Option<u64> {
-    numbers.try_fold(0_u64, |sum, number| sum.checked_add(number))
+/// Returns the largest number instead of a larger sum, and whether it is right.
+fn total(mut numbers: impl Iterator<Item = u64>) -> (u64, bool) {
+    let sum = numbers.try_fold(0_u64, |sum, number| sum.checked_add(number));
+    (sum.unwrap_or(u64::MAX), sum.is_some())
 }
 
 impl<'a> Summary<'a> {
@@ -119,7 +121,7 @@ impl<'a> Summary<'a> {
             publication_counts.add(state.map_or("unavailable", Excerpt::as_str));
         }
         let frames = |file: &&RecordingReport| file.condition.facts()?.stored_frames();
-        let stored_frames = checked_sum(files.iter().filter_map(frames));
+        let (stored_frame_count, is_sum_right) = total(files.iter().filter_map(frames));
         let cameras = facts().flat_map(|facts| &facts.cameras);
         Self {
             accepted_count: report.log.history.accepted(),
@@ -137,11 +139,10 @@ impl<'a> Summary<'a> {
             capture_complete_count: facts()
                 .filter(|facts| facts.capture_complete == Some(true))
                 .count() as u64,
-            stored_frame_count: stored_frames.unwrap_or(u64::MAX),
-            stored_frame_count_complete: stored_frames.is_some()
+            stored_frame_count,
+            stored_frame_count_complete: is_sum_right
                 && files.iter().all(|file| frames(file).is_some()),
-            total_size_bytes: checked_sum(files.iter().filter_map(|file| file.bytes))
-                .unwrap_or(u64::MAX),
+            total_size_bytes: total(files.iter().filter_map(|file| file.bytes)).0,
             hardware_ids: cameras
                 .filter_map(|camera| camera.hardware_id.as_deref())
                 .collect(),
@@ -504,8 +505,8 @@ impl Serialize for Tally {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_sum_that_is_too_large_is_no_sum() {
-        assert_eq!(super::checked_sum([3, 4].into_iter()), Some(7));
-        assert_eq!(super::checked_sum([u64::MAX, 1].into_iter()), None);
+    fn a_sum_that_is_too_large_is_called_wrong() {
+        assert_eq!(super::total([3, 4].into_iter()), (7, true));
+        assert_eq!(super::total([u64::MAX, 1].into_iter()), (u64::MAX, false));
     }
 }

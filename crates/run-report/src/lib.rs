@@ -79,7 +79,9 @@ const LIMITS: Limits = Limits {
 /// When a test can change the directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Moment {
-    /// The names are known, and no file but the log was opened.
+    /// Nothing but the log was read.
+    LogRead,
+    /// The names are known, too.
     Listed,
     /// Everything was read.
     Read,
@@ -174,6 +176,7 @@ impl RunReport {
     fn with(path: &Path, limits: Limits, mut reached: impl FnMut(Moment)) -> Self {
         let mut problems = Problems::default();
         let log = Log::read(&path.join(LOG_NAME), limits, &mut problems);
+        reached(Moment::LogRead);
         let list = || Listing::of(path, limits.entries);
         let listing = list();
         if let Err(error) = &listing {
@@ -546,6 +549,20 @@ mod tests {
         "\n"
     );
 
+    fn accepted(number: u64) -> String {
+        format!(
+            concat!(
+                r#"{{"event":"request","event_version":2,"monotonic_ns":7,"#,
+                r#""acquisition_index":1,"configuration_revision":0,"source":"keyboard","#,
+                r#""detected_ns":1,"configured_input":"Ctrl+R","decision_timestamp_ns":2,"#,
+                r#""event_id":"/data/syn/{}.h5","capture_acquisition_index":1,"#,
+                r#""decision":"accepted","recording_capacity":2,"outstanding_segments":1,"#,
+                r#""rejection_reason":null,"boundary_committed_ns":3}}"#
+            ),
+            number
+        )
+    }
+
     fn run() -> tempfile::TempDir {
         let run = tempfile::tempdir().unwrap();
         fs::write(run.path().join(LOG_NAME), SESSION).unwrap();
@@ -601,16 +618,54 @@ mod tests {
         assert_eq!(report.outcome(), Outcome::Unknown);
     }
 
+    /// The events of the old log say nothing about the files of the new one.
+    #[test]
+    fn a_log_that_changes_before_the_files_are_listed_is_noticed() {
+        let changes: [fn(&Path); 2] = [
+            |log| fs::write(log, SESSION.repeat(2)).unwrap(),
+            |log| fs::remove_file(log).unwrap(),
+        ];
+        for change in changes {
+            let run = run();
+            let report = changed_at(Moment::LogRead, run.path(), |run| {
+                change(&run.join(LOG_NAME));
+            });
+            assert_eq!(report.outcome(), Outcome::Unknown);
+            assert!(report.warnings()[0].starts_with("Files changed"));
+        }
+    }
+
+    /// The recorder removes the second name after it has published a file.
+    #[test]
+    fn a_name_that_was_just_removed_is_no_second_file() {
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join(LOG_NAME), accepted(1) + "\n").unwrap();
+        for name in ["1.h5", "1.incomplete.h5"] {
+            fs::write(run.path().join(name), "no recording").unwrap();
+        }
+        let report = changed_at(Moment::Listed, run.path(), |run| {
+            fs::remove_file(run.join("1.incomplete.h5")).unwrap();
+        });
+        assert_eq!(report.requests()[0].state, RequestState::Damaged);
+        assert_eq!(report.recordings()[0].role, FileRole::OfRequest(0));
+        assert_eq!(report.recordings()[1].role, FileRole::Unexplained);
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_the_file_that_was_listed_is_read() {
         let outside = tempfile::tempdir().unwrap();
         let secret = outside.path().join("secret.h5");
         fs::write(&secret, "outside of the run").unwrap();
-        let exchanges: [&dyn Fn(&Path); 3] = [
+        let exchanges: [&dyn Fn(&Path); 4] = [
             &|clip| std::os::unix::fs::symlink(&secret, clip).unwrap(),
             &|clip| fs::write(clip, "another file").unwrap(),
             &|clip| fs::create_dir(clip).unwrap(),
+            &|clip| {
+                use std::os::unix::fs::PermissionsExt;
+                fs::write(clip, "another file").unwrap();
+                fs::set_permissions(clip, fs::Permissions::from_mode(0o000)).unwrap();
+            },
         ];
         for exchange in exchanges {
             let run = run();
@@ -652,18 +707,9 @@ mod tests {
     #[test]
     fn requests_beyond_the_limit_are_counted_as_left_out() {
         let run = tempfile::tempdir().unwrap();
-        let request = |number: u64| {
-            format!(
-                r#"{{"event":"request","event_version":2,"monotonic_ns":7,"acquisition_index":1,
-                "configuration_revision":0,"source":"keyboard","detected_ns":1,
-                "configured_input":"Ctrl+R","decision_timestamp_ns":2,
-                "event_id":"/data/syn/{number}.h5","capture_acquisition_index":1,
-                "decision":"accepted","recording_capacity":2,"outstanding_segments":1,
-                "rejection_reason":null,"boundary_committed_ns":3}}"#
-            )
-            .replace('\n', "")
-        };
-        let log = [request(1), request(2), request(3)].join("\n") + "\n";
+        let end = SESSION.lines().last().unwrap();
+        let end = end.replace(r#""accepted":0"#, r#""accepted":3"#);
+        let log = [accepted(1), accepted(2), accepted(3), end].join("\n") + "\n";
         fs::write(run.path().join(LOG_NAME), log).unwrap();
         let limits = Limits {
             history_bytes: 0,
