@@ -1,0 +1,776 @@
+//! From the objects of a file to [`Contents`], with every rule checked once.
+
+use crate::{
+    budget::MetadataUse,
+    consistency::{self, DerivedCounts, Rows, slot},
+    container::{Container, Element, Filter, MAX_CHUNKS, Storage, Unreadable, product},
+    contents::{
+        Camera, Compression, Configuration, Contents, Counts, Observations, Omitted, Rejections,
+        StoredImages, StoredJson, Trigger,
+    },
+    findings::Impact,
+    images::{self, Images, MAX_FRAME_BYTES},
+    json,
+    layout::{self, Column},
+    loader::{DictionaryColumn, Loader, MAX_ROWS},
+    timeline,
+    value::{Attributes, Value},
+};
+use cam_recorder_model::Orientation;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+const VIDEO: &str = "/Video";
+/// One image of every camera.
+const MAX_GROUP_BYTES: u64 = 2 * MAX_FRAME_BYTES;
+const MAX_ID_CHARACTERS: usize = 512;
+
+/// Reads everything but the images of an indexed file that has the marker of a
+/// recording. The second part says where the images of each camera are.
+pub(crate) fn load(
+    container: &Container,
+    used: MetadataUse,
+) -> (Contents, Vec<Option<Images>>, Loader<'_>) {
+    let mut loader = Loader::new(container, used);
+    let (contents, images) = loader.contents();
+    (contents, images, loader)
+}
+
+/// The columns of the images that the observations have too.
+struct ImageColumns {
+    frame_ids: Option<Vec<u64>>,
+    times: Option<Vec<i64>>,
+}
+
+impl Loader<'_> {
+    fn contents(&mut self) -> (Contents, Vec<Option<Images>>) {
+        let mut contents = Contents {
+            layout: self.known_attributes(VIDEO, &layout::VIDEO),
+            ..Contents::default()
+        };
+        if let Some(recording) = self.group(VIDEO, "recording", Some(Impact::Images)) {
+            contents.recording = self.known_group(&recording, &layout::RECORDING);
+            contents.configuration = self.configuration(&recording);
+            contents.losses = self.required_texts(&recording, "losses");
+            (contents.evidence, contents.unreadable_evidence) = self.evidence(&recording);
+            contents.rejections = self.rejections(&recording);
+            contents.trigger = self
+                .group(&recording, "recording_trigger", None)
+                .map(|trigger| self.trigger(&trigger));
+        }
+        if contents.configuration.frame_rate().is_none() {
+            let problem = "expected a positive configured rate";
+            self.findings
+                .add(Impact::Images, "configuration/fps", problem);
+        }
+        for name in consistency::applied_window(&contents.configuration) {
+            let place = format!("configuration/{name}");
+            let problem = "contradicts the applied configuration";
+            self.findings.add(Impact::Images, &place, problem);
+        }
+        for problem in consistency::recording(&contents) {
+            self.findings.add(Impact::Images, "recording", problem);
+        }
+        let images = self.cameras(&mut contents);
+        for problem in consistency::evidence(&contents) {
+            self.findings.add(Impact::Evidence, "recording", problem);
+        }
+        self.check_boundaries(&contents);
+        self.check_order(&contents);
+        (contents, images)
+    }
+
+    fn required_texts(&mut self, group: &str, name: &str) -> Option<Vec<String>> {
+        let texts = self.texts(group, name);
+        self.note(Impact::Images, &format!("{group}/{name}"), texts)
+    }
+
+    /// Checks columns without reading them. They all describe the same rows.
+    fn rows(
+        &mut self,
+        impact: Impact,
+        group: &str,
+        columns: &[(&str, Column)],
+        reference: (&str, Option<u64>),
+    ) {
+        let mut lengths = Vec::new();
+        for &(name, column) in columns {
+            let dataset = self.column(group, name, column);
+            if let Some(dataset) = self.note(impact, &format!("{group}/{name}"), dataset) {
+                lengths.push((name, dataset.shape[0]));
+            }
+        }
+        let (reference, expected) = reference;
+        let of_reference = lengths.iter().find(|(name, _)| *name == reference);
+        let Some(expected) = expected.or(of_reference.map(|&(_, length)| length)) else {
+            return;
+        };
+        for (name, length) in lengths {
+            if length != expected {
+                let place = format!("{group}/{name}");
+                let problem = format!("row count does not match {reference}");
+                self.findings.add(impact, &place, problem);
+            }
+        }
+    }
+
+    /// Reads a column that [`Self::rows`] has checked, so that a wrong type is
+    /// not reported twice.
+    fn values<T>(
+        &mut self,
+        impact: Impact,
+        group: &str,
+        (name, column): (&str, Column),
+        read: impl FnOnce(&mut Self, &str, &str) -> Result<T, Unreadable>,
+    ) -> Option<T> {
+        self.column(group, name, column).ok()?;
+        let values = read(self, group, name);
+        self.note(impact, &format!("{group}/{name}"), values)
+    }
+
+    fn configuration(&mut self, recording: &str) -> Configuration {
+        let Some(group) = self.group(recording, "configuration", Some(Impact::Images)) else {
+            return Configuration::default();
+        };
+        let mut attributes = self.known_group(&group, &layout::CONFIGURATION);
+        let applied = self.stored_json(
+            &mut attributes,
+            "resolved_configuration_json",
+            "configuration_sha256",
+            Impact::Images,
+        );
+        let requested = self.stored_json(
+            &mut attributes,
+            "requested_configuration_json",
+            "requested_configuration_sha256",
+            Impact::Evidence,
+        );
+        let toml = format!("{group}/effective-session.toml");
+        let has_toml = self.container.contains(&toml);
+        if has_toml {
+            let found = self.text_dataset(&toml).map(drop);
+            self.note(Impact::Evidence, &toml, found);
+        }
+        Configuration {
+            attributes,
+            applied,
+            requested,
+            has_effective_toml: Some(has_toml),
+        }
+    }
+
+    fn stored_json(
+        &mut self,
+        attributes: &mut Attributes,
+        name: &str,
+        digest_name: &str,
+        impact: Impact,
+    ) -> StoredJson {
+        let place = format!("configuration/{name}");
+        let text = match attributes.remove(name) {
+            Some(Some(Value::Text(text))) => text,
+            Some(_) => {
+                self.findings.add(impact, &place, "expected readable text");
+                return StoredJson::Unreadable;
+            }
+            None => {
+                if attributes.contains(digest_name) {
+                    let problem = format!("missing, but the file has {digest_name}");
+                    self.findings.add(impact, &place, problem);
+                }
+                return StoredJson::Missing;
+            }
+        };
+        match attributes.get(digest_name) {
+            None => {
+                let problem = format!("Cannot verify {name} without {digest_name}");
+                self.findings.add(Impact::Note, "", problem);
+            }
+            Some(digest) => {
+                if *digest != Value::Text(hexadecimal(&Sha256::digest(&text))) {
+                    let problem = format!("does not match {digest_name}");
+                    self.findings.add(Impact::Evidence, &place, problem);
+                }
+            }
+        }
+        let object = json::object(&text, &mut self.used).and_then(|object| {
+            if object.get("schema_version") == Some(&2.into()) {
+                Ok(object)
+            } else {
+                Err("unsupported resolved configuration schema".into())
+            }
+        });
+        match self.note(impact, &place, object) {
+            Some(object) => StoredJson::Object(object),
+            None => StoredJson::Unreadable,
+        }
+    }
+
+    /// The readable entries and the number of the others.
+    fn evidence(&mut self, recording: &str) -> (Option<Vec<json::Object>>, u64) {
+        let Some(texts) = self.required_texts(recording, "evidence") else {
+            return (None, 0);
+        };
+        let mut entries = Vec::new();
+        for (index, text) in texts.iter().enumerate() {
+            let entry = json::object(text, &mut self.used);
+            entries.extend(self.note(Impact::Images, &format!("evidence[{index}]"), entry));
+        }
+        let unreadable = (texts.len() - entries.len()) as u64;
+        (Some(entries), unreadable)
+    }
+
+    fn rejections(&mut self, recording: &str) -> Rejections {
+        let required = Some(Impact::Evidence);
+        let Some(group) = self.group(recording, "rejected_triggers", required) else {
+            return Rejections::default();
+        };
+        let columns = layout::REJECTIONS.columns;
+        self.rows(Impact::Evidence, &group, columns, ("reason", None));
+        for &(name, column) in columns {
+            if column == Column::Dictionary {
+                let column = (name, column);
+                self.values(Impact::Evidence, &group, column, Self::dictionary);
+            }
+        }
+        let [reasons, sources] = ["reason", "source"].map(|name| {
+            let column = (name, Column::Text);
+            self.values(Impact::Evidence, &group, column, Self::texts)
+        });
+        let attributes = self.known_group(&group, &layout::REJECTIONS);
+        let count = reasons.as_ref().map(|reasons| reasons.len() as u64);
+        let omitted = omitted(&attributes, count);
+        match &omitted {
+            None => {
+                let problem = "invalid rejected request overflow metadata";
+                self.findings.add(Impact::Evidence, &group, problem);
+            }
+            Some(Omitted { count: 0, .. }) => {}
+            Some(Omitted { count, limit }) => {
+                let problem = format!(
+                    "HDF5 omitted {count} rejection details after the {limit} limit. \
+                     See runtime.jsonl for the full history."
+                );
+                self.findings.add(Impact::Note, "", problem);
+            }
+        }
+        Rejections {
+            count,
+            by_reason: reasons.map(|reasons| counts(&reasons)),
+            by_source: sources.map(|sources| counts(&sources)),
+            omitted,
+        }
+    }
+
+    fn trigger(&mut self, group: &str) -> Trigger {
+        let attributes = self.known_group(group, &layout::TRIGGER);
+        let [names, ids] = ["boundary_camera_id", "boundary_frame_id"];
+        let cameras = self.texts(group, names);
+        let boundary_cameras = self.note(Impact::Evidence, &format!("{group}/{names}"), cameras);
+        let frame_ids = self.unsigned(group, ids);
+        let boundary_frame_ids = self.note(Impact::Evidence, &format!("{group}/{ids}"), frame_ids);
+        if let (Some(cameras), Some(ids)) = (&boundary_cameras, &boundary_frame_ids)
+            && cameras.len() != ids.len()
+        {
+            let problem = "row count does not match boundary_camera_id";
+            self.findings.add(
+                Impact::Evidence,
+                &format!("{group}/boundary_frame_id"),
+                problem,
+            );
+        }
+        Trigger {
+            attributes,
+            boundary_cameras,
+            boundary_frame_ids,
+        }
+    }
+
+    fn cameras(&mut self, contents: &mut Contents) -> Vec<Option<Images>> {
+        let mut slots = Vec::new();
+        let mut complete = true;
+        for name in self.container.members(VIDEO).unwrap_or_default() {
+            if layout::VIDEO.has_member(name) {
+                continue;
+            }
+            let place = format!("{VIDEO}/{name}");
+            let problem = match slot(name, "Camera_") {
+                Some(Some(number)) if self.container.members(&place).is_some() => {
+                    slots.push((number, name));
+                    continue;
+                }
+                Some(Some(_)) => format!("expected group: {name}"),
+                _ => format!("unexpected video member: {name}"),
+            };
+            complete = false;
+            self.findings.add(Impact::Images, &place, problem);
+        }
+        slots.sort();
+        let mut chunks_left = MAX_CHUNKS;
+        if slots.is_empty() {
+            complete = false;
+            let problem = "recording must have 1..16 cameras";
+            self.findings.add(Impact::Images, VIDEO, problem);
+        }
+        let mut images = Vec::new();
+        for (_, group) in slots {
+            let (camera, of_camera) = self.camera(contents, group, &mut chunks_left);
+            self.check_camera(contents, &camera, of_camera.as_ref());
+            contents.cameras.push(camera);
+            images.push(of_camera);
+        }
+        let identities: Vec<_> = contents.cameras.iter().map(|c| &c.hardware_id).collect();
+        if identities.iter().collect::<HashSet<_>>().len() != identities.len() {
+            let problem = "duplicate camera hardware identities";
+            self.findings.add(Impact::Images, VIDEO, problem);
+        }
+        if let StoredJson::Object(applied) = &contents.configuration.applied
+            && let Err(problem) = consistency::membership(&contents.cameras, applied)
+        {
+            complete = false;
+            self.findings.add(Impact::Images, VIDEO, problem);
+        }
+        let found = || images.iter().flatten();
+        let bytes = found().filter_map(Images::frame_bytes);
+        if bytes.sum::<u64>() > MAX_GROUP_BYTES {
+            let problem = "one image of every camera takes more than 64 MiB";
+            self.findings.add(Impact::Images, VIDEO, problem);
+        }
+        if !images::are_separate(found()) {
+            let problem = "two images share a part of the file";
+            self.findings.add(Impact::Images, VIDEO, problem);
+        }
+        contents.camera_list_complete = complete;
+        images
+    }
+
+    fn camera(
+        &mut self,
+        contents: &Contents,
+        name: &str,
+        chunks_left: &mut u64,
+    ) -> (Camera, Option<Images>) {
+        let group = format!("{VIDEO}/{name}");
+        let attributes = self.known_group(&group, &layout::CAMERA);
+        let hardware_id = attributes
+            .text("id")
+            .filter(|id| !id.is_empty() && id.chars().count() <= MAX_ID_CHARACTERS)
+            .map(str::to_owned);
+        if hardware_id.is_none() {
+            let problem = "invalid camera hardware identity";
+            self.findings.add(Impact::Images, &group, problem);
+        }
+        let (stored_images, images) = self.images(&group, chunks_left);
+        let count = stored_images.as_ref().map(|images| images.count);
+        let columns = layout::CAMERA.columns;
+        self.rows(Impact::Images, &group, columns, ("image row count", count));
+        let column = ("frame_id", Column::U64);
+        let columns = ImageColumns {
+            frame_ids: self.values(Impact::Images, &group, column, Self::unsigned),
+            times: self.times(&group),
+        };
+        let mut frame_id_source = None;
+        let path = format!("{group}/frame_id");
+        if self.container.dataset(&path).is_some() {
+            let attributes = self.attributes(&path, &[]);
+            frame_id_source = attributes.text("source").map(str::to_owned);
+            if frame_id_source.is_none() {
+                let problem = "missing required attribute source";
+                self.findings.add(Impact::Images, &path, problem);
+            }
+        }
+        let required = Some(Impact::Images);
+        let settings = self.section(&group, "settings", &layout::SETTINGS, required);
+        let mut timing = self.section(&group, "timing", &layout::TIMING, required);
+        if let Some(timing) = &mut timing {
+            self.read_long_integers(&format!("{group}/timing"), timing);
+        }
+        let accounting = self.section(&group, "accounting", &layout::ACCOUNTING, None);
+        let hardware = hardware_id.as_deref().unwrap_or_default();
+        let observations = self.observations(&group, hardware, &columns, contents);
+        self.check_latencies(&group, observations.count);
+        let mut camera = Camera {
+            group: name.to_owned(),
+            name: name.to_owned(),
+            attributes,
+            orientation: None,
+            stored_orientation: None,
+            stored_images,
+            frame_id_source,
+            settings,
+            timing,
+            accounting,
+            observations,
+            hardware_id,
+            frame_ids: columns.frame_ids,
+        };
+        self.apply_configuration(&mut camera, &contents.configuration.applied);
+        (camera, images)
+    }
+
+    /// Attributes in a group of their own. `missing` says what it means if there
+    /// is none.
+    fn section(
+        &mut self,
+        camera: &str,
+        name: &str,
+        layout: &layout::Group,
+        missing: Option<Impact>,
+    ) -> Option<Attributes> {
+        let group = self.group(camera, name, missing)?;
+        Some(self.known_group(&group, layout))
+    }
+
+    /// Not every recorder writes these. There is one for each observation.
+    fn check_latencies(&mut self, camera: &str, observations: Option<u64>) {
+        let group = format!("{camera}/accounting");
+        for column in layout::ACCOUNTING.columns {
+            if self.container.contains(&format!("{group}/{}", column.0)) {
+                let reference = ("observations", observations);
+                self.rows(Impact::Evidence, &group, &[*column], reference);
+            }
+        }
+    }
+
+    fn images(
+        &mut self,
+        group: &str,
+        chunks_left: &mut u64,
+    ) -> (Option<StoredImages>, Option<Images>) {
+        let path = format!("{group}/images");
+        let Some(dataset) = self.container.dataset(&path) else {
+            let problem = "missing required images dataset";
+            self.findings.add(Impact::Images, group, problem);
+            return (None, None);
+        };
+        let images = Images::find(self.container, dataset, chunks_left);
+        let images = self.note(Impact::Images, &path, images);
+        if let Some(problem) = images.as_ref().and_then(Images::missing) {
+            // The others can still be shown.
+            self.findings.add(Impact::Evidence, &path, problem);
+        }
+        let [count, height, width] = dataset.shape[..] else {
+            return (None, None);
+        };
+        let (chunks, filters) = match &dataset.storage {
+            Storage::Whole(_) => (None, &[][..]),
+            Storage::Chunked { shape, filters, .. } => (Some(shape.clone()), &filters[..]),
+        };
+        let compression = filters.iter().find_map(|filter| match filter {
+            Filter::Deflate { level } => Some(Compression::Gzip { level: *level }),
+            Filter::Lzf => Some(Compression::Lzf),
+            Filter::Other(_) => Some(Compression::Unknown),
+            Filter::Shuffle { .. } | Filter::Fletcher32 => None,
+        });
+        let stored = StoredImages {
+            count,
+            height,
+            width,
+            sample_type: sample_type(&dataset.element),
+            bytes: dataset.element.bytes().and_then(|bytes| {
+                let pixels = u128::from(product(&[height, width])?);
+                pixels.checked_mul(count.into())?.checked_mul(bytes.into())
+            }),
+            chunks,
+            compression,
+            shuffled: filters.iter().any(|f| matches!(f, Filter::Shuffle { .. })),
+            checksums: filters.contains(&Filter::Fletcher32),
+        };
+        (Some(stored), images)
+    }
+
+    /// Integers that can be too long for HDF5 are stored as text then.
+    fn read_long_integers(&mut self, place: &str, timing: &mut Attributes) {
+        for name in ["drift_ns", "frame_id_gaps", "longest_interval_ns"] {
+            let Some(text) = timing.text(name) else {
+                continue;
+            };
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            let number = text
+                .parse()
+                .ok()
+                .filter(|_| digits.bytes().all(|byte| byte.is_ascii_digit()));
+            match number {
+                Some(number) => timing.insert(name.to_owned(), Some(Value::Integer(number))),
+                None => {
+                    let problem = format!("invalid timing integer {name}");
+                    self.findings.add(Impact::Images, place, problem);
+                }
+            }
+        }
+    }
+
+    fn observations(
+        &mut self,
+        camera: &str,
+        hardware_id: &str,
+        images: &ImageColumns,
+        contents: &Contents,
+    ) -> Observations {
+        let Some(group) = self.group(camera, "observations", Some(Impact::Images)) else {
+            return Observations::default();
+        };
+        self.known_group(&group, &layout::OBSERVATIONS);
+        let columns = layout::OBSERVATIONS.columns;
+        self.rows(Impact::Images, &group, columns, ("status", None));
+        let mut texts = |name| {
+            self.values(
+                Impact::Images,
+                &group,
+                (name, Column::Dictionary),
+                Self::dictionary,
+            )
+        };
+        let statuses = texts("status");
+        let sources = texts("source");
+        texts("device_clock_reason");
+        let clocks = texts("clock_source");
+        let device_clocks = texts("device_clock_source");
+
+        // Without losses both groups have the same columns. Reading them twice
+        // would use up the memory limit of long recordings of many cameras.
+        let is_shared = |name| self.container.is_same_data(camera, &group, name);
+        let [has_shared_times, has_shared_ids] = ["timestamp_ns", "frame_id"].map(is_shared);
+        if !has_shared_times
+            && let Some(times) = self.times(&group)
+            && let (Some(statuses), Some(of_images)) = (&statuses, &images.times)
+        {
+            let result = consistency::times(statuses, &times, of_images);
+            let place = format!("{group}/timestamp_ns");
+            self.note(Impact::Evidence, &place, result.map_err(Unreadable::from));
+        }
+        let column = ("frame_id", Column::U64);
+        let own_ids = (!has_shared_ids)
+            .then(|| self.values(Impact::Images, &group, column, Self::unsigned))
+            .flatten();
+        let frame_ids = if has_shared_ids {
+            images.frame_ids.as_deref()
+        } else {
+            own_ids.as_deref()
+        };
+        let mut flags = |name| {
+            self.values(
+                Impact::Images,
+                &group,
+                (name, Column::Boolean),
+                Self::booleans,
+            )
+        };
+        let available = flags("frame_id_available");
+        let count_of = |flags: Option<Vec<bool>>| {
+            flags.map(|flags| flags.into_iter().filter(|&flag| flag).count() as u64)
+        };
+        let with_device_timestamp = count_of(flags("device_timestamp_available"));
+        let with_raw_ticks = count_of(flags("raw_ticks_available"));
+        let mut last_before_trigger = None;
+        if let (Some(statuses), Some(frame_ids), Some(available)) =
+            (&statuses, frame_ids, &available)
+        {
+            let rows = Rows {
+                statuses,
+                frame_ids,
+                available,
+            };
+            if let Some(image_ids) = &images.frame_ids {
+                let valid = contents.valid() == Some(true);
+                let result = consistency::observations(rows, image_ids, valid);
+                self.note(Impact::Images, &group, result.map_err(Unreadable::from));
+            }
+            if contents.unreadable_evidence == 0 {
+                let evidence = contents.evidence.as_deref().unwrap_or_default();
+                let result = consistency::reported(rows, evidence, hardware_id);
+                self.note(Impact::Evidence, &group, result.map_err(Unreadable::from));
+            }
+            last_before_trigger = contents
+                .configuration
+                .window()
+                .and_then(|window| rows.last_before_trigger(window));
+        }
+        let count_texts = |texts: Option<DictionaryColumn>| texts.map(|texts| texts.counts());
+        Observations {
+            count: statuses.as_ref().map(|statuses| statuses.len() as u64),
+            by_status: count_texts(statuses),
+            sources: count_texts(sources),
+            clock_sources: count_texts(clocks),
+            device_clock_sources: count_texts(device_clocks),
+            with_device_timestamp,
+            with_raw_ticks,
+            last_before_trigger,
+        }
+    }
+
+    /// Every recorder refuses a frame that is not later than the one before.
+    fn times(&mut self, group: &str) -> Option<Vec<i64>> {
+        let column = ("timestamp_ns", Column::I64);
+        let times = self.values(Impact::Evidence, group, column, Self::signed)?;
+        if !times.windows(2).all(|pair| pair[0] < pair[1]) {
+            let place = format!("{group}/timestamp_ns");
+            let problem = "the times of the frames do not increase";
+            self.findings.add(Impact::Evidence, &place, problem);
+        }
+        Some(times)
+    }
+
+    fn apply_configuration(&mut self, camera: &mut Camera, applied: &StoredJson) {
+        let applied = match applied {
+            StoredJson::Object(applied) => applied,
+            StoredJson::Missing => {
+                camera.orientation = Some(Orientation::Deg0);
+                return;
+            }
+            StoredJson::Unreadable => return,
+        };
+        let Some((name, details)) = consistency::applied_camera(applied, camera) else {
+            return;
+        };
+        camera.name.clone_from(name);
+        camera.stored_orientation = details.get("orientation_degrees").cloned();
+        let degrees = camera.stored_orientation.as_ref().and_then(|d| d.as_i64());
+        camera.orientation = degrees.and_then(|degrees| degrees.try_into().ok());
+        if camera.orientation.is_none() {
+            let problem = "unsupported Camera Orientation";
+            self.findings.add(Impact::Images, &camera.group, problem);
+        }
+    }
+
+    fn check_camera(&mut self, contents: &Contents, camera: &Camera, images: Option<&Images>) {
+        if let Some(settings) = &camera.settings {
+            if let Some(images) = images {
+                let result = consistency::settings(camera, images).map_err(Unreadable::from);
+                self.note(Impact::Images, &camera.group, result);
+            }
+            for problem in consistency::numbers(settings) {
+                self.findings.add(Impact::Images, &camera.group, problem);
+            }
+        }
+        for problem in consistency::repeated(camera, &contents.configuration) {
+            self.findings.add(Impact::Evidence, &camera.group, problem);
+        }
+        let Some(window) = contents.configuration.window() else {
+            return;
+        };
+        let images = camera.stored_images.as_ref().map(|images| images.count);
+        let (Some(observed), Some(images)) = (camera.observations.count, images) else {
+            return;
+        };
+        let complete = contents.capture_complete() == Some(true);
+        let mut problems = consistency::camera(camera, window, observed, images, complete);
+        if contents.valid() == Some(true)
+            && let Some(counters) = &camera.accounting
+        {
+            problems.extend(consistency::accounting(counters, images, window, &[]));
+        }
+        for problem in problems {
+            self.findings.add(Impact::Images, &camera.group, problem);
+        }
+    }
+
+    /// A lost frame makes a recording invalid.
+    fn check_order(&mut self, contents: &Contents) {
+        let lost_nothing = contents.valid() == Some(true);
+        for camera in &contents.cameras {
+            let result = timeline::check_order(camera, lost_nothing).map_err(Unreadable);
+            self.note(Impact::Evidence, &camera.group, result);
+        }
+    }
+
+    /// A contradiction leaves the images as they are, but not their positions.
+    fn check_boundaries(&mut self, contents: &Contents) {
+        let (Some(trigger), Some(valid), Some(window)) = (
+            &contents.trigger,
+            contents.valid(),
+            contents.configuration.window(),
+        ) else {
+            return;
+        };
+        if trigger.boundary_cameras.is_none() || trigger.boundary_frame_ids.is_none() {
+            return;
+        }
+        let boundaries = match consistency::boundaries(contents, window.pre == 0) {
+            Ok(Some(boundaries)) => boundaries,
+            Ok(None) => return,
+            // The last frame before the trigger can be one that was lost, and
+            // then its ID can be unknown.
+            Err(_) if !valid && consistency::has_known_boundaries(contents) => return,
+            Err(problem) => {
+                let place = "/Video/recording/recording_trigger";
+                self.findings.add(Impact::Evidence, place, problem);
+                return;
+            }
+        };
+        for camera in &contents.cameras {
+            let boundary = camera
+                .hardware_id
+                .as_deref()
+                .and_then(|id| boundaries.get(id));
+            let last = match (camera.observations.last_before_trigger, &camera.frame_ids) {
+                (Some(id), _) => Ok(id.into()),
+                (None, Some(ids)) if valid => consistency::last_before_trigger(ids, window.pre),
+                // After a loss the images do not say which frame was the last.
+                _ => continue,
+            };
+            if let Some(&boundary) = boundary {
+                let source = camera.frame_id_source.as_deref();
+                let result = last.and_then(|last| consistency::boundary(boundary, last, source));
+                let result = result.map_err(Unreadable::from);
+                self.note(Impact::Evidence, &camera.group, result);
+            }
+        }
+    }
+}
+
+impl Camera {
+    /// `None` as long as the window or a number of rows is unknown.
+    pub(crate) fn derived_counts(&self, configuration: &Configuration) -> Option<DerivedCounts> {
+        Some(DerivedCounts::new(
+            configuration.window()?,
+            self.observations.count?,
+            self.stored_images.as_ref()?.count,
+        ))
+    }
+}
+
+fn omitted(attributes: &Attributes, rows: Option<u64>) -> Option<Omitted> {
+    let count = u64::try_from(attributes.integer("omitted_count")?).ok()?;
+    let limit = attributes.text("limit")?;
+    let possible = match limit {
+        "" => count == 0,
+        "rows" => count > 0 && rows == Some(MAX_ROWS),
+        "configured_input" | "acknowledgement_route_startup_json" => count > 0,
+        _ => false,
+    };
+    possible.then(|| Omitted {
+        count,
+        limit: limit.to_owned(),
+    })
+}
+
+fn counts(texts: &[String]) -> Counts {
+    let mut counts = Counts::new();
+    for text in texts {
+        *counts.entry(text.clone()).or_default() += 1;
+    }
+    counts
+}
+
+fn hexadecimal(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The name that readers of the JSON report know from Python.
+fn sample_type(element: &Element) -> String {
+    use crate::container::ByteOrder::Big;
+    let (kind, short, bytes, order) = match element {
+        Element::Unsigned { bytes, order } => ("uint", 'u', bytes, order),
+        Element::Signed { bytes, order } => ("int", 'i', bytes, order),
+        Element::Float { bytes, order } => ("float", 'f', bytes, order),
+        Element::Boolean => return "bool".into(),
+        Element::Text { bytes, .. } => return format!("|S{bytes}"),
+        Element::Unsupported(what) => return what.clone(),
+    };
+    if *order == Big && *bytes > 1 {
+        format!(">{short}{bytes}")
+    } else {
+        format!("{kind}{}", 8 * bytes)
+    }
+}

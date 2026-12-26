@@ -1,0 +1,231 @@
+use crate::edit::{CAMERA_1, Copy, Edit, RECORDING, fixture};
+use cam_recorder_model::{Orientation, PixelFormat};
+use cam_recorder_recording::{CompletionState, Contents, Playback, Recording, Samples, Timeline};
+use rust_hdf5::H5Group;
+
+/// The formula of `make_fixtures.py`.
+pub fn sample(camera: usize, frame: usize, row: usize, column: usize, bits: u32) -> u16 {
+    let value = (1 + camera) * 616 + frame * 131 + row * 17 + column * 3;
+    (value % (1 << bits)) as u16
+}
+
+pub fn first_camera(frame: usize) -> Samples {
+    let samples = (0..5 * 7).map(|i| sample(0, frame, i / 7, i % 7, 8) as u8);
+    Samples::Eight(samples.collect())
+}
+
+pub fn second_camera(frame: usize) -> Samples {
+    let samples = (0..300 * 4).map(|i| sample(1, frame, i / 4, i % 4, 12));
+    Samples::Sixteen(samples.collect())
+}
+
+pub fn timeline(recording: &Recording) -> &Timeline {
+    match recording.playback() {
+        Playback::Ready(timeline) => timeline,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn states(contents: &Contents) -> (Option<CompletionState>, Option<bool>, Option<bool>) {
+    let published = contents.completion_state();
+    (published, contents.capture_complete(), contents.valid())
+}
+
+#[test]
+fn every_image_of_a_valid_recording_is_at_its_position() {
+    assert_is_valid(&Recording::open(&fixture("valid.h5")).unwrap());
+}
+
+/// The newest files have other headers, groups and indexes.
+#[test]
+fn files_in_the_latest_format_of_hdf5_read_the_same() {
+    for name in ["valid-latest.h5", "valid-ordered.h5"] {
+        assert_is_valid(&Recording::open(&fixture(name)).unwrap());
+    }
+}
+
+fn assert_is_valid(recording: &Recording) {
+    let contents = recording.contents();
+    assert_eq!(recording.findings().iter().next(), None);
+    let complete = Some(CompletionState::Complete);
+    assert_eq!(states(contents), (complete, Some(true), Some(true)));
+    assert!(recording.is_published());
+
+    let [first, second] = &contents.cameras[..] else {
+        panic!("{} cameras", contents.cameras.len());
+    };
+    assert_eq!((&*first.name, &*second.name), ("camera1", "camera3"));
+    assert_eq!(second.hardware_id.as_deref(), Some("SYN-C"));
+    assert_eq!(second.pixel_format(), Some(PixelFormat::Mono12));
+    assert_eq!(second.orientation, Some(Orientation::Deg270));
+    assert_eq!(
+        second.frame_ids.as_deref(),
+        Some(&[2000, 2001, 2002, 2003, 2004][..])
+    );
+
+    let timeline = timeline(recording);
+    assert_eq!((timeline.len(), timeline.first_trigger_relative()), (5, -2));
+    for position in 0..5 {
+        let read = |camera| {
+            let image = timeline.image(camera, position).unwrap();
+            recording.read_image(camera, image).unwrap()
+        };
+        assert_eq!(read(0), first_camera(position as usize));
+        assert_eq!(read(1), second_camera(position as usize));
+    }
+    assert_eq!(timeline.image(0, 5), None);
+    assert_eq!(timeline.image(2, 0), None);
+    assert!(recording.read_image(0, 5).is_err());
+    assert!(recording.read_image(2, 0).is_err());
+}
+
+/// Without losses, a camera and its observations are links to the same columns.
+/// Long recordings of many cameras would reach the memory limit if these were
+/// read twice.
+#[test]
+fn columns_with_two_names_are_read_once() {
+    const ROWS: u64 = 10_000;
+    let bytes_read = |name: &str, is_linked: bool| {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let write = |group: &H5Group| {
+                if name == "frame_id" {
+                    group.column(name, &(0..ROWS).collect::<Vec<_>>());
+                } else {
+                    group.column(name, &(0..ROWS as i64).collect::<Vec<_>>());
+                }
+            };
+            let camera = root.at(CAMERA_1);
+            write(&camera.at("observations"));
+            if is_linked {
+                camera.delete_link(name).unwrap();
+                let target = format!("/{CAMERA_1}/observations/{name}");
+                camera.link(name, &target).unwrap();
+            } else {
+                write(&camera);
+            }
+        });
+        copy.open().metadata_use().bytes_read
+    };
+    for name in ["timestamp_ns", "frame_id"] {
+        let saved = bytes_read(name, false) - bytes_read(name, true);
+        // Some bytes differ because the second column has a header.
+        assert!(saved.abs_diff(8 * ROWS) < 2000, "{name}: {saved}");
+    }
+}
+
+#[test]
+fn a_lost_frame_leaves_a_hole_and_moves_no_other_image() {
+    let recording = Recording::open(&fixture("dropped-frame.h5")).unwrap();
+    let complete = Some(CompletionState::Complete);
+    assert_eq!(
+        states(recording.contents()),
+        (complete, Some(true), Some(false))
+    );
+    assert_eq!(recording.findings().iter().next(), None);
+    let timeline = timeline(&recording);
+    let images = |camera| {
+        (0..5)
+            .map(|p| timeline.image(camera, p))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(images(0), [0, 1, 2, 3, 4].map(Some));
+    assert_eq!(images(1), [Some(0), Some(1), Some(2), None, Some(3)]);
+    assert_eq!(recording.read_image(1, 3).unwrap(), second_camera(4));
+}
+
+#[test]
+fn an_unfinished_recording_can_be_inspected_but_not_played() {
+    let recording = Recording::open(&fixture("unfinished.incomplete.h5")).unwrap();
+    let incomplete = Some(CompletionState::Incomplete);
+    assert_eq!(
+        states(recording.contents()),
+        (incomplete, Some(false), Some(false))
+    );
+    assert_eq!(recording.findings().iter().next(), None);
+    assert!(!recording.is_published());
+    assert!(matches!(recording.playback(), Playback::Unpublished(_)));
+    assert_eq!(recording.read_image(0, 2).unwrap(), first_camera(2));
+}
+
+#[test]
+fn the_session_file_is_returned_byte_by_byte() {
+    let recording = Recording::open(&fixture("valid.h5")).unwrap();
+    assert_eq!(
+        recording.effective_toml().unwrap(),
+        "schema_version = 2\n# måling\n[camera1]\nhardware_id = \"SYN-A\"\n"
+    );
+}
+
+#[test]
+fn images_are_not_read_from_a_file_that_changed() {
+    let copy = Copy::of("valid.h5");
+    let recording = Recording::open(&copy.path).unwrap();
+    assert!(recording.read_image(0, 0).is_ok());
+    let mut bytes = std::fs::read(&copy.path).unwrap();
+    bytes.push(0);
+    std::fs::write(&copy.path, bytes).unwrap();
+    assert!(recording.read_image(0, 0).is_err());
+}
+
+#[test]
+fn a_recording_can_be_shared_between_threads() {
+    let recording = Recording::open(&fixture("valid.h5")).unwrap();
+    std::thread::scope(|scope| {
+        for frame in 0..4 {
+            let recording = &recording;
+            scope.spawn(move || {
+                let image = recording.read_image(1, frame).unwrap();
+                assert_eq!(image, second_camera(frame as usize));
+            });
+        }
+    });
+}
+
+/// The last step of the recorder is the final name.
+#[test]
+fn a_complete_file_with_the_name_of_an_unfinished_one_is_not_published() {
+    let not_published = |copy: &Copy| {
+        let recording = copy.open();
+        assert_eq!(states(recording.contents()).2, Some(true));
+        assert!(!recording.is_published());
+        assert!(matches!(recording.playback(), Playback::Unpublished(_)));
+        assert_eq!(recording.findings().errors().next(), None);
+        let problem = &recording.findings().notes().next().unwrap().problem;
+        assert!(problem.contains("was not published"), "{problem}");
+    };
+    not_published(&Copy::named("valid.h5", "clip.incomplete.h5"));
+    not_published(&Copy::named("valid.h5", "clip.INCOMPLETE.2.h5"));
+    #[cfg(unix)]
+    {
+        let mut copy = Copy::named("valid.h5", "clip.incomplete.h5");
+        let link = copy.path.with_file_name("clip.h5");
+        std::os::unix::fs::symlink(&copy.path, &link).unwrap();
+        copy.path = link;
+        not_published(&copy);
+    }
+}
+
+#[test]
+fn a_recording_that_failed_its_verification_does_not_play() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        root.at(RECORDING)
+            .text("completion_state", "verification_failed");
+    });
+    let recording = copy.open();
+    let failed = Some(CompletionState::VerificationFailed);
+    assert_eq!(recording.contents().completion_state(), failed);
+    assert!(!recording.is_published());
+    assert!(matches!(recording.playback(), Playback::Unpublished(_)));
+}
+
+#[test]
+fn a_change_that_keeps_the_size_is_noticed() {
+    let copy = Copy::of("valid.h5");
+    let recording = copy.open();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&copy.path)
+        .unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    assert!(recording.read_image(0, 0).is_err());
+}
