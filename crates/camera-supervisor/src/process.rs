@@ -6,6 +6,7 @@ use std::{
     mem,
     net::Shutdown,
     os::unix::net::UnixStream,
+    sync::{Arc, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -16,12 +17,13 @@ use cam_recorder_camera_protocol::{
     QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, Switched, ToCameras,
     encode, send_all,
 };
-use cam_recorder_images::{ImageLease, ImagePool};
+use cam_recorder_images::{ImageLease, ImagePool, SendError};
 use cam_recorder_model::CameraName;
 
 use crate::{
     Exit, Output, Supervisor,
     child::Child,
+    connection::Connection,
     expectations::{Expectations, LONGEST_WAIT},
     inbox::{Nothing, Receiver, Sender, inbox},
 };
@@ -214,9 +216,11 @@ pub struct CameraProcess<'a> {
     supervisor: &'a mut Supervisor,
     /// Present until the end.
     child: Option<Child>,
-    socket: UnixStream,
+    connection: Arc<Connection>,
     arrivals: Receiver<Arrival>,
     reader: Option<JoinHandle<()>>,
+    /// Closing the channel ends the thread.
+    life: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
     /// Present while the process can write to it.
     pool: Option<ImagePool>,
     /// Whether [`Self::end`] was called.
@@ -254,17 +258,26 @@ impl<'a> CameraProcess<'a> {
     ) -> io::Result<Self> {
         socket.set_read_timeout(None)?;
         socket.set_write_timeout(Some(supervisor.limits.send))?;
+        let connection = Arc::new(Connection::new(socket));
+        // An error drops the channels, which ends the threads. The one that reads also
+        // needs the end of the process, which follows.
+        let (life, ended) = mpsc::channel();
+        let shown = Arc::clone(&connection);
+        let showing = thread::Builder::new()
+            .name("sign of life".to_owned())
+            .spawn(move || shown.show_life(&ended))?;
         let (sender, arrivals) = inbox();
-        let source = socket.try_clone()?;
+        let source = Arc::clone(&connection);
         let reader = thread::Builder::new()
             .name("camera messages".to_owned())
             .spawn(move || read(&source, &sender))?;
         Ok(Self {
             supervisor,
             child: Some(child),
-            socket,
+            connection,
             arrivals,
             reader: Some(reader),
+            life: Some((life, showing)),
             pool: None,
             is_ending: false,
             expected: Expectations::new(Instant::now()),
@@ -302,13 +315,12 @@ impl<'a> CameraProcess<'a> {
         if let Some(reason) = reason {
             return Err(HandOverRefused { pool, reason });
         }
-        let limit = self.supervisor.limits.pool;
-        // The conditions of the errors were checked above.
-        let _ = self.request(Operation::TakePool, limit, ToCameras::TakePool);
-        if self.failure.is_none() {
-            let sent = pool.send_to(&self.socket);
-            self.failure = sent.err().map(|error| sending_failed(&error));
-        }
+        self.expect(Operation::TakePool, self.supervisor.limits.pool);
+        self.write(|socket| {
+            let take = encode(ToCameras::TakePool).map_err(io::Error::other)?;
+            send_all(socket, &take)?;
+            pool.send_to(socket)
+        });
         self.pool = Some(pool);
         Ok(())
     }
@@ -336,6 +348,8 @@ impl<'a> CameraProcess<'a> {
             group: capture.group_limit,
             quiet: capture.quiet,
         };
+        // Before the first message of the capture can arrive.
+        self.arrivals.set_capturing(true);
         self.request(Operation::Start, limit, ToCameras::Start(capture))?;
         self.requested = requested;
         Ok(())
@@ -349,6 +363,7 @@ impl<'a> CameraProcess<'a> {
         let own = stop.limit.saturating_add(quiet);
         let limit = self.supervisor.limits.stop.saturating_add(own);
         self.request(Operation::Stop, limit, ToCameras::Stop(stop))?;
+        self.arrivals.set_capturing(false);
         self.expected.end(Operation::DeliverGroup);
         Ok(())
     }
@@ -403,6 +418,8 @@ impl<'a> CameraProcess<'a> {
     ///
     /// The recorder has to call this all the time, at least twice per second. It also
     /// grants the free slots, and it notices requests that are not answered in time.
+    /// From a start to the request to stop, the process ends itself if nobody calls
+    /// this for about 11 s. At any other time the recorder may be busy for longer.
     /// Time in which the recorder is slower than that does not count for the process.
     /// After a failure this returns the same one again.
     pub fn next(&mut self, until: Instant) -> Result<Option<Event>, Failure> {
@@ -447,13 +464,14 @@ impl<'a> CameraProcess<'a> {
 
     /// A failure is returned by the next call of [`Self::next`].
     fn send(&mut self, bytes: &[u8]) {
+        self.write(|socket| Ok(send_all(socket, bytes)?));
+    }
+
+    fn write(&mut self, message: impl FnOnce(&UnixStream) -> Result<(), SendError>) {
         if self.failure.is_none()
-            && let Err(error) = send_all(&self.socket, bytes)
+            && let Err(error) = self.connection.write(message)
         {
-            self.failure = Some(match error.kind() {
-                ErrorKind::WouldBlock | ErrorKind::TimedOut => Failure::NotReading,
-                _ => Failure::Ended,
-            });
+            self.failure = Some(sending_failed(&error));
         }
     }
 
@@ -662,6 +680,7 @@ impl<'a> CameraProcess<'a> {
         self.is_ending = true;
         if ask && self.failure.is_none() {
             self.expected.end(Operation::DeliverGroup);
+            self.arrivals.set_capturing(false);
             // Nothing of this kind is outstanding, and the message is short.
             let _ = self.request(Operation::Close, limits.close, ToCameras::Close);
             // The requests limit the time.
@@ -686,12 +705,16 @@ impl<'a> CameraProcess<'a> {
 
         // Everything that was sent can still be read after this. It only ends a
         // connection that somebody else holds open.
-        let _ = self.socket.shutdown(Shutdown::Both);
+        let _ = self.connection.socket().shutdown(Shutdown::Both);
         while let Ok(arrival) = self.arrivals.receive(after(Duration::MAX)) {
             events.extend(self.handle(arrival));
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
+        }
+        if let Some((life, showing)) = self.life.take() {
+            mem::drop(life);
+            let _ = showing.join();
         }
 
         let release = self.closed.take();
@@ -755,9 +778,9 @@ fn after(limit: Duration) -> Instant {
     now.checked_add(limit).unwrap_or(now + day)
 }
 
-fn sending_failed(error: &cam_recorder_images::SendError) -> Failure {
+fn sending_failed(error: &SendError) -> Failure {
     match error {
-        cam_recorder_images::SendError::Io(error)
+        SendError::Io(error)
             if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
         {
             Failure::NotReading
@@ -767,12 +790,18 @@ fn sending_failed(error: &cam_recorder_images::SendError) -> Failure {
 }
 
 /// Receives messages as soon as they arrive, so that their time is right. It only
-/// stops while the recorder has not taken one for about a second.
-fn read(socket: &UnixStream, arrivals: &Sender<Arrival>) {
+/// stops while the recorder has not taken one of a capture for about a second.
+fn read(connection: &Connection, arrivals: &Sender<Arrival>) {
     let mut reader = MessageReader::new();
     loop {
-        let message = match reader.read(socket) {
-            Ok(Some(message)) => Ok(message),
+        let message = match reader.read(connection.socket()) {
+            Ok(Some(message)) => {
+                connection.count_message();
+                if ends_capture(&message) {
+                    arrivals.capture_has_ended();
+                }
+                Ok(message)
+            }
             // A process that dies can leave a part of a message, or messages that it
             // has not read, which is an error here.
             Ok(None) | Err(ReadError::Io(_) | ReadError::CutOff) => return,
@@ -783,5 +812,15 @@ fn read(socket: &UnixStream, arrivals: &Sender<Arrival>) {
         if !arrivals.send(Arrival { at, message }) || last {
             return;
         }
+    }
+}
+
+/// Whether the process takes no more images until the next start. A start that it did
+/// not try changes nothing.
+const fn ends_capture(message: &FromCameras) -> bool {
+    match message {
+        FromCameras::Fault(_) => true,
+        FromCameras::Started(Err(error)) => !matches!(error, CameraError::NotPossibleNow(_)),
+        _ => false,
     }
 }

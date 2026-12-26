@@ -13,7 +13,7 @@ cam-recorder-camera-protocol.workspace = true
 cam-recorder-images.workspace = true
 cam-recorder-model.workspace = true
 libc.workspace = true
-rustix = { workspace = true, features = ["event", "process"] }
+rustix = { workspace = true, features = ["event", "net", "process"] }
 
 [lints]
 workspace = true

@@ -8,10 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_process::ENDING_LIMIT;
+use cam_recorder_camera_process::{ENDING_LIMIT, READING_LIMIT};
 use cam_recorder_camera_simulation::{Fault, Pace, PlannedFault, Script, Step};
 use cam_recorder_camera_supervisor::Outputs;
 use cam_recorder_model::CameraName::Camera1;
+use rustix::process::{Pid, Signal, kill_process};
 
 use crate::{
     session::{capture, group, long_limits, next, simulated},
@@ -127,6 +128,33 @@ fn a_recorder_killed_at_any_step_leaves_safe_outputs_and_no_process() {
     for test in tests {
         test.join().unwrap();
     }
+}
+
+/// Nothing is sent while the cameras are open and idle, so only the missing sign of
+/// life shows it.
+#[test]
+fn a_recorder_that_is_stopped_as_a_whole_ends_the_process() {
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(300));
+    let mut recorder = start_recorder(
+        &bench,
+        Script {
+            faults: vec![PlannedFault::new(Step::Open, slow)],
+            ..bench.script()
+        },
+    );
+    bench.wait_for_board("the opening", |board| board.has_begun(Step::Open));
+    let id = Pid::from_raw(recorder.id().try_into().unwrap()).unwrap();
+    kill_process(id, Signal::STOP).unwrap();
+    let process = fs::read_to_string(bench.path("process")).unwrap();
+    let stopped = Instant::now();
+    eventually("the end of the camera process", || {
+        has_ended(&process).then_some(())
+    });
+    assert!(stopped.elapsed() < READING_LIMIT + ENDING_LIMIT + PATIENCE / 3);
+    assert!(bench.board().is_safe() && bench.board().closed);
+    recorder.kill().unwrap();
+    recorder.wait().unwrap();
 }
 
 fn kill_recorder(step: Option<Step>) {
