@@ -393,14 +393,12 @@ impl Run {
         self.contains(segment.event_id.as_str())?;
         // The same directory in the same words and a name of its own mean a file
         // of its own. An incomplete recording has a name that no other can have.
-        let (directory, name) = split(segment.event_id.as_str());
+        let (directory, _) = split(segment.event_id.as_str());
         let first = self
             .recordings_directory
             .get_or_insert_with(|| directory.to_owned());
         agree(first == directory, Conflict::RunDirectory)?;
-        let is_usual = matches!(split_extension(name), (stem, ".h5") if !stem.is_empty())
-            && !name.contains(INCOMPLETE)
-            && !name.contains('\0');
+        let is_usual = LoggedRecording::reserved_name(&segment.event_id).is_some();
         agree(is_usual, Conflict::RecordingPath)?;
         agree(
             segment.capture_acquisition_index == self.acquisition,
@@ -482,6 +480,16 @@ impl LoggedRecording {
         self.result
     }
 
+    /// The name in the path of an accepted recording, or nothing if no recorder
+    /// reserves such a name.
+    pub fn reserved_name(id: &EventId) -> Option<&str> {
+        let (_, name) = split(id.as_str());
+        let is_usual = matches!(split_extension(name), (stem, ".h5") if !stem.is_empty())
+            && !name.contains(INCOMPLETE)
+            && !name.contains('\0');
+        is_usual.then_some(name)
+    }
+
     /// The path under which an incomplete recording is stored.
     pub fn incomplete_path(&self) -> String {
         let (stem, extension) = split_extension(self.segment.event_id.as_str());
@@ -492,9 +500,13 @@ impl LoggedRecording {
     /// they contradict. A result counts even then. An event about no segment
     /// changes nothing.
     pub fn observe(&mut self, body: &EventBody) -> Result<(), Conflict> {
-        if let Some(segment) = body.segment() {
-            agree(self.segment == *segment, Conflict::Acceptance)?;
-        }
+        let same = body
+            .segment()
+            .is_none_or(|segment| self.segment == *segment);
+        agree(same, Conflict::Acceptance).and(self.take(body))
+    }
+
+    fn take(&mut self, body: &EventBody) -> Result<(), Conflict> {
         let reserved = self.segment.event_id.as_str();
         let is_incomplete = |path: &str| path == self.incomplete_path();
         match body {
@@ -520,7 +532,7 @@ impl LoggedRecording {
                 agree(start.path == reserved, Conflict::RecordingPath)?;
             }
             EventBody::WriterComplete(complete) => {
-                agree(complete.path == reserved, Conflict::RecordingPath)?;
+                let path = agree(complete.path == reserved, Conflict::RecordingPath);
                 let valid = complete.validity == Validity::Valid;
                 let verdict = match self.capture_valid {
                     None => Err(Conflict::NoVerdict),
@@ -531,15 +543,15 @@ impl LoggedRecording {
                 } else {
                     RecordingResult::Invalid
                 });
-                verdict.and(settled)?;
+                path.and(verdict).and(settled)?;
             }
             EventBody::WriterFailure(_) => self.settle(RecordingResult::Failed)?,
             EventBody::SegmentIncompleteQueued(queued) => {
                 agree(is_incomplete(&queued.path), Conflict::RecordingPath)?;
             }
             EventBody::SegmentIncomplete(incomplete) => {
-                agree(is_incomplete(&incomplete.path), Conflict::RecordingPath)?;
-                self.settle(RecordingResult::Incomplete)?;
+                let path = agree(is_incomplete(&incomplete.path), Conflict::RecordingPath);
+                path.and(self.settle(RecordingResult::Incomplete))?;
             }
             _ => {}
         }
