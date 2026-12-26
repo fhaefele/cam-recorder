@@ -798,3 +798,52 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn a_recording_is_not_stored_before_its_capture_was_judged() {
+    let mut events = example();
+    events.remove(line_of("frame-loss/0"));
+    let line = line_of("writer-complete/0");
+    assert_eq!(
+        end_of_events(&events),
+        contradiction(line, Conflict::NoVerdict)
+    );
+}
+
+#[test]
+fn a_capture_with_an_integrity_fault_is_not_valid() {
+    let fault = |before| {
+        let mut events = example();
+        let segment = events[line_of("request/0")].clone();
+        let mut fault = events[line_of("integrity-fault/4")].clone();
+        assert!(fault["event_id"].is_null());
+        for key in [
+            "event_id",
+            "capture_acquisition_index",
+            "configuration_revision",
+        ] {
+            fault[key] = segment[key].clone();
+        }
+        events.insert(line_of(before), fault);
+        end_of_events(&events)
+    };
+    let verdict = contradiction(line_of("frame-loss/0") + 2, Conflict::Verdict);
+    assert_eq!(fault("frame-loss/0"), verdict);
+    // The capture was over.
+    assert!(matches!(fault("writer-start/0"), SessionEnd::Stopped(_)));
+}
+
+#[test]
+fn a_flood_of_recordings_is_refused_before_it_fills_the_memory() {
+    let request = &example()[line_of("request/0")];
+    let mut log = text(&example()[..=line_of("request/0")]);
+    for number in 0..40 {
+        let mut request = request.clone();
+        let id = request["event_id"].as_str().unwrap();
+        let long = format!("{}{number}.h5", "x".repeat(900_000));
+        request["event_id"] = json!(id.replace("clip-000001.h5", &long));
+        log += &text(&[request]);
+    }
+    let end = SessionEnd::Unknown(UnknownEnd::TooManyRecordings);
+    assert_eq!(end_of(log), end);
+}

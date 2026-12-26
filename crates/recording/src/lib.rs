@@ -43,6 +43,7 @@ pub use contents::{
     Camera, CompletionState, Compression, Configuration, Contents, Counts, Observations, Omitted,
     Rejections, StoredImages, StoredJson, Trigger, Window,
 };
+pub use file::{open_regular, open_regular_no_link};
 pub use findings::{Finding, Findings, Impact};
 pub use images::{FrameError, Samples};
 pub use json::Object;

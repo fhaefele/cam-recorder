@@ -1,0 +1,756 @@
+//! Compares the log of a whole recorder run with the files in its directory.
+//!
+//! [`RunReport::new`] gives every accepted request one [`RequestState`] and
+//! every entry of the directory one place in the report, so that nothing is
+//! counted twice or left out. [`RunReport::outcome`] sums it up.
+//!
+//! The files prove what is stored, and the log proves what should be. A
+//! recording only counts as [valid](RequestState::Valid) if both say so, and a
+//! run as [complete](Outcome::Complete) if its log is whole as well.
+//!
+//! # What it reads
+//!
+//! Everything but the images, without cameras or their software. The log is
+//! read as a stream and can have any length. The memory for a line and for
+//! everything that is remembered is limited, and what did not fit is named and
+//! makes the outcome [unknown](Outcome::Unknown).
+//!
+//! Nothing is written, renamed or locked, so a recorder can still be working in
+//! the directory. The log is read before the names of the files, so that a
+//! recording in the log is always expected among them. If a file changes during
+//! the report, the outcome is unknown.
+//!
+//! # What it cannot find
+//!
+//! A log or a file that was changed so that both still agree. Checksums of
+//! images are not read either.
+
+mod accounting;
+mod directory;
+mod excerpt;
+mod facts;
+mod faults;
+mod harmless;
+mod history;
+mod incidents;
+mod json;
+mod problems;
+mod settings;
+mod tally;
+mod text;
+
+pub use accounting::{FileRole, RequestState};
+pub use excerpt::Excerpt;
+pub use facts::{Condition, Facts, StoredCamera};
+pub use incidents::{Incident, Incidents};
+pub use settings::SettingsState;
+pub use tally::Tally;
+
+use accounting::{Accounts, Candidate, Knowledge, account};
+use cam_recorder_events::{Event, SessionEnd, UnknownEnd};
+use cam_recorder_recording::open_regular_no_link;
+use directory::{Entry, EntryKind, FileState, LOG_NAME, Listing, Purpose};
+use history::History;
+use problems::Problems;
+use std::{
+    collections::HashSet,
+    io::{self, BufReader},
+    path::{Path, PathBuf},
+};
+
+/// How much of a run is kept in memory. What is beyond is named and makes the
+/// outcome unknown.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// More than a recorder can need.
+    entries: usize,
+    /// For all recordings together.
+    facts_bytes: usize,
+    /// For everything in the log together.
+    history_bytes: usize,
+}
+
+const LIMITS: Limits = Limits {
+    entries: 65_536,
+    facts_bytes: 64 * 1024 * 1024,
+    history_bytes: 64 * 1024 * 1024,
+};
+
+/// When a test can change the directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moment {
+    /// Nothing but the log was read.
+    LogRead,
+    /// The names are known, too.
+    Listed,
+    /// Everything was read.
+    Read,
+}
+
+/// What became of the requests of a run, and what is in its directory.
+pub struct RunReport {
+    path: PathBuf,
+    log: Log,
+    requests: Vec<RequestReport>,
+    recordings: Vec<RecordingReport>,
+    other_files: Vec<OtherFile>,
+    has_all_names: bool,
+    changed: bool,
+    problems: Problems,
+}
+
+/// The whole run in one word. The first one that applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Nobody can tell what happened: the log is missing, damaged or ends
+    /// early, or something changed while the report was made. The recorder can
+    /// still be running.
+    Unknown,
+    /// The log is whole, but the files are not what it says, or something is
+    /// damaged.
+    Inconsistent,
+    /// Every request and every file is accounted for, but something went wrong:
+    /// a recording is not valid, or the session had a fault.
+    Explained,
+    /// Every accepted request has a valid recording. Every event of the log was
+    /// understood, and all of them are known to be harmless.
+    Complete,
+}
+
+/// The state of `runtime.jsonl`.
+struct Log {
+    /// Why it could not be read at all.
+    absence: Option<Absence>,
+    /// When it was opened.
+    state: Option<FileState>,
+    history: History,
+}
+
+enum Absence {
+    Missing,
+    Unreadable,
+}
+
+/// One accepted Recording Trigger Request.
+pub struct RequestReport {
+    /// The path that was reserved for the recording.
+    pub event_id: String,
+    pub state: RequestState,
+    /// Why it is not valid, one line that can have control characters.
+    pub reason: Option<String>,
+    /// The index of its file in [`RunReport::recordings`].
+    pub file: Option<usize>,
+}
+
+/// A file with the name of a recording.
+pub struct RecordingReport {
+    pub name: String,
+    pub bytes: Option<u64>,
+    pub role: FileRole,
+    pub condition: Condition,
+}
+
+/// Any other entry of the directory.
+pub struct OtherFile {
+    pub name: String,
+    pub bytes: Option<u64>,
+    pub role: OtherRole,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OtherRole {
+    Log,
+    Settings(SettingsState),
+    /// A settings file that was not finished. The recorder does not use it.
+    UnfinishedSettings,
+    /// No recorder writes it into a run. The text says what it is.
+    Foreign(&'static str),
+}
+
+impl RunReport {
+    /// Reads the directory of a run, but not the directories in it.
+    pub fn new(path: &Path) -> Self {
+        Self::with(path, LIMITS, |_| ())
+    }
+
+    fn with(path: &Path, limits: Limits, mut reached: impl FnMut(Moment)) -> Self {
+        let mut problems = Problems::default();
+        let log = Log::read(&path.join(LOG_NAME), limits, &mut problems);
+        reached(Moment::LogRead);
+        let list = || Listing::of(path, limits.entries);
+        let listing = list();
+        if let Err(error) = &listing {
+            problems.error(format!("The directory cannot be read: {error}"));
+        }
+        let is_listed = listing.is_ok();
+        let listing = listing.unwrap_or_default();
+        if listing.is_cut {
+            problems.error(format!(
+                "The directory has more than {} entries, the others were not read",
+                limits.entries
+            ));
+        }
+        reached(Moment::Listed);
+        let has_all_names = is_listed && !listing.is_cut;
+        let (candidates, bytes, other_files) =
+            inspect(path, &listing, &log.history, limits, &mut problems);
+        let known = Knowledge {
+            log_is_whole: log.history.is_whole(),
+            files_are_complete: has_all_names,
+        };
+        let Accounts { requests, files } = account(&log.history, &candidates, known, &mut problems);
+        check_settings(&log.history, &other_files, has_all_names, &mut problems);
+
+        reached(Moment::Read);
+        let has_vanished = |file: &Candidate| file.condition == Condition::Vanished;
+        // A directory that was never listed cannot be compared.
+        let changed = is_listed
+            && (!log.is_listed(&listing)
+                || candidates.iter().any(has_vanished)
+                || !list().is_ok_and(|now| now == listing));
+        if changed {
+            problems.warning(
+                "Files changed while the report was made. The recorder can still be running",
+            );
+        }
+        let requests = requests.into_iter().zip(&log.history.requests);
+        let requests = requests.map(|(judged, request)| RequestReport {
+            event_id: request.id().to_string(),
+            state: judged.state,
+            reason: judged.reason,
+            file: judged.file,
+        });
+        let recordings = candidates.into_iter().zip(files).zip(bytes);
+        let recordings = recordings.map(|((candidate, role), bytes)| RecordingReport {
+            name: candidate.shown_name,
+            bytes,
+            role,
+            condition: candidate.condition,
+        });
+        let mut report = Self {
+            path: full(path),
+            requests: requests.collect(),
+            recordings: recordings.collect(),
+            log,
+            other_files,
+            has_all_names,
+            changed,
+            problems,
+        };
+        report.note_what_is_left_out();
+        report
+    }
+
+    fn note_what_is_left_out(&mut self) {
+        let history = &self.log.history;
+        if history.lines_left_out > 0 {
+            self.problems.error(format!(
+                "The log has more recordings than this report has room for: {} lines were left out",
+                history.lines_left_out
+            ));
+        }
+        let unknown = history.unknown_events.total();
+        if unknown > 0 {
+            let names: Vec<_> = history
+                .unknown_events
+                .iter()
+                .map(|(name, _)| name)
+                .collect();
+            self.problems.warning(format!(
+                "The log has {unknown} events that this version does not know: {}",
+                names.join(", ")
+            ));
+        }
+        if history.incidents.has_too_many_cameras() {
+            self.problems
+                .warning("The log has faults of more cameras than are counted");
+        }
+    }
+
+    pub fn outcome(&self) -> Outcome {
+        let history = &self.log.history;
+        let is_inspected = |file: &RecordingReport| file.condition != Condition::NotInspected;
+        let is_known = history.is_whole()
+            && self.has_all_names
+            && !self.changed
+            && self.recordings.iter().all(is_inspected);
+        let is_valid = |request: &RequestReport| request.state == RequestState::Valid;
+        if !is_known {
+            Outcome::Unknown
+        } else if self.has_errors() {
+            Outcome::Inconsistent
+        } else if self.requests.iter().all(is_valid)
+            && !history.incidents.are_serious()
+            && !self.problems.has_doubt
+        {
+            Outcome::Complete
+        } else {
+            Outcome::Explained
+        }
+    }
+
+    /// Whether something is damaged, missing or contradictory. A log that only
+    /// ends early is no error, because the recorder can still be running. The
+    /// [outcome](Self::outcome) is unknown then.
+    pub fn has_errors(&self) -> bool {
+        !self.problems.errors.kept.is_empty()
+    }
+
+    /// One for each accepted request, in the order of the log.
+    pub fn requests(&self) -> &[RequestReport] {
+        &self.requests
+    }
+
+    /// How many requests have a state.
+    pub fn count(&self, state: RequestState) -> u64 {
+        let same = self
+            .requests
+            .iter()
+            .filter(|request| request.state == state);
+        same.count() as u64
+    }
+
+    /// The requests that were not accepted, by the reason.
+    pub fn rejected(&self) -> &Tally {
+        &self.log.history.rejected
+    }
+
+    /// The files with the name of a recording, in the order of their names.
+    pub fn recordings(&self) -> &[RecordingReport] {
+        &self.recordings
+    }
+
+    /// Everything else in the directory, in the order of the names.
+    pub fn other_files(&self) -> &[OtherFile] {
+        &self.other_files
+    }
+
+    /// What went wrong during the session.
+    pub fn incidents(&self) -> &Incidents {
+        &self.log.history.incidents
+    }
+
+    /// How the session ended, as far as the log proves it.
+    pub fn session_end(&self) -> SessionEnd {
+        self.log.history.end
+    }
+
+    /// The first 256 sentences about what is damaged, missing or contradictory.
+    pub fn errors(&self) -> &[String] {
+        &self.problems.errors.kept
+    }
+
+    /// The first 256 sentences about what is not known.
+    pub fn warnings(&self) -> &[String] {
+        &self.problems.warnings.kept
+    }
+
+    /// One JSON object. `command` adds the outcome of the command at its end.
+    pub fn json(&self, command: &impl serde::Serialize) -> String {
+        json::document(self, command)
+    }
+
+    /// Lines to read in a terminal. Control characters are escaped.
+    pub fn text(&self) -> String {
+        text::lines(self).join("\n") + "\n"
+    }
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Inconsistent => "inconsistent",
+            Self::Explained => "explained",
+            Self::Complete => "complete",
+        }
+    }
+}
+
+impl Log {
+    /// Whether the listing has the log that was read, in the state in which it
+    /// was opened.
+    fn is_listed(&self, listing: &Listing) -> bool {
+        match self.absence {
+            Some(Absence::Unreadable) => true,
+            _ => self.state.as_ref() == listing.log(),
+        }
+    }
+
+    fn read(path: &Path, limits: Limits, problems: &mut Problems) -> Self {
+        let max_bytes = limits.history_bytes;
+        let nothing = || History::read(io::empty(), max_bytes, &mut Problems::default());
+        let absent = |absence| Self {
+            absence: Some(absence),
+            state: None,
+            history: nothing(),
+        };
+        let opened = EntryKind::of(path).and_then(|kind| match kind {
+            EntryKind::File(_) => {
+                let file = open_regular_no_link(path)?;
+                Ok((FileState::of(&file.metadata()?), file))
+            }
+            EntryKind::NoFile(what) => Err(io::Error::other(format!("it is {what}"))),
+            EntryKind::Unknown(problem) => Err(io::Error::other(problem)),
+        });
+        let (state, file) = match opened {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                problems.warning(format!(
+                    "There is no {LOG_NAME}, so nothing tells what should be here"
+                ));
+                return absent(Absence::Missing);
+            }
+            Err(error) => {
+                problems.error(format!("{LOG_NAME} cannot be read: {error}"));
+                return absent(Absence::Unreadable);
+            }
+        };
+        let history = History::read(BufReader::with_capacity(1 << 16, file), max_bytes, problems);
+        if let Some(version) = &history.other_version {
+            let version = version.as_deref().unwrap_or("missing");
+            problems.error(format!(
+                "{LOG_NAME} is not supported: its event_version is {version}, this version reads {}",
+                Event::VERSION
+            ));
+        } else if let SessionEnd::Unknown(reason) = history.end {
+            let sentence = format!("How the session ended is unknown: {reason}");
+            match reason {
+                UnknownEnd::NoShutdown => problems.warning(sentence),
+                // The line has a sentence of its own.
+                UnknownEnd::Unreadable { .. } => {}
+                _ => problems.error(sentence),
+            }
+        }
+        Self {
+            absence: None,
+            state: Some(state),
+            history,
+        }
+    }
+}
+
+/// Reads all files but the log.
+fn inspect(
+    directory: &Path,
+    listing: &Listing,
+    history: &History,
+    limits: Limits,
+    problems: &mut Problems,
+) -> (Vec<Candidate>, Vec<Option<u64>>, Vec<OtherFile>) {
+    let (mut candidates, mut sizes, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    let mut held_bytes = 0;
+    for Entry { name, kind } in &listing.entries {
+        let path = directory.join(name);
+        let shown_name = name.to_string_lossy().into_owned();
+        let file = match kind {
+            EntryKind::File(state) => Ok(state),
+            EntryKind::NoFile(what) => Err(format!("it is {what}")),
+            EntryKind::Unknown(problem) => Err(problem.clone()),
+        };
+        let bytes = file.as_ref().ok().map(|state| state.bytes);
+        let purpose = match Purpose::of(&shown_name) {
+            Purpose::Other if history.saved_settings.contains_key(&shown_name) => Purpose::Settings,
+            purpose => purpose,
+        };
+        let role = match purpose {
+            Purpose::Recording => {
+                let identity = file.as_ref().ok().and_then(|state| state.identity);
+                let condition = match file {
+                    Err(obstacle) => Condition::Unreadable(obstacle),
+                    Ok(_) if held_bytes > limits.facts_bytes => Condition::NotInspected,
+                    Ok(state) => Condition::of(&path, state),
+                };
+                held_bytes += condition.held_bytes();
+                candidates.push(Candidate {
+                    name: name.to_str().map(str::to_owned),
+                    shown_name,
+                    identity,
+                    condition,
+                });
+                sizes.push(bytes);
+                continue;
+            }
+            Purpose::Log => OtherRole::Log,
+            Purpose::Settings => {
+                let state = match file {
+                    Err(obstacle) => SettingsState::Unreadable(obstacle),
+                    Ok(state) => SettingsState::of(&path, state, &shown_name, history),
+                };
+                state.report(&shown_name, problems);
+                OtherRole::Settings(state)
+            }
+            Purpose::UnfinishedSettings => {
+                problems.warning(format!("{shown_name} was not finished"));
+                OtherRole::UnfinishedSettings
+            }
+            Purpose::Other => OtherRole::Foreign(match kind {
+                EntryKind::File(_) => "a file",
+                EntryKind::NoFile(what) => what,
+                EntryKind::Unknown(_) => "unreadable",
+            }),
+        };
+        others.push(OtherFile {
+            name: shown_name,
+            bytes,
+            role,
+        });
+    }
+    (candidates, sizes, others)
+}
+
+/// Settings that the log names must be there.
+fn check_settings(
+    history: &History,
+    files: &[OtherFile],
+    has_all_names: bool,
+    problems: &mut Problems,
+) {
+    if !has_all_names {
+        return;
+    }
+    let names: HashSet<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    for (name, revision) in &history.saved_settings {
+        if !names.contains(name.as_str()) {
+            problems.error(format!(
+                "{name} with the settings of revision {revision} is missing"
+            ));
+        }
+    }
+}
+
+/// Links are followed so that the report names the directory that was read. The
+/// Windows form of such a path starts with `\\?\`, which few programs accept.
+fn full(path: &Path) -> PathBuf {
+    let full = if cfg!(windows) {
+        std::path::absolute(path)
+    } else {
+        path.canonicalize().or_else(|_| std::path::absolute(path))
+    };
+    full.unwrap_or_else(|_| path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A whole session without a request.
+    const SESSION: &str = concat!(
+        r#"{"event":"session-start","event_version":2,"monotonic_ns":5,"#,
+        r#""acquisition_index":1,"configuration_revision":0,"#,
+        r#""configuration_path":"/etc/syn.toml","run_directory":"/data/syn"}"#,
+        "\n",
+        r#"{"event":"shutdown-complete","event_version":2,"monotonic_ns":9,"#,
+        r#""acquisition_index":1,"configuration_revision":0,"summary":{"accepted":0,"#,
+        r#""saved_valid":0,"saved_invalid":0,"incomplete":0,"publication_failures":0,"#,
+        r#""rejected":0},"acknowledgement_output":"not-opened","#,
+        r#""frame_triggers_stopped":null,"outstanding_segments":0}"#,
+        "\n"
+    );
+
+    fn accepted(number: u64) -> String {
+        format!(
+            concat!(
+                r#"{{"event":"request","event_version":2,"monotonic_ns":7,"#,
+                r#""acquisition_index":1,"configuration_revision":0,"source":"keyboard","#,
+                r#""detected_ns":1,"configured_input":"Ctrl+R","decision_timestamp_ns":2,"#,
+                r#""event_id":"/data/syn/{}.h5","capture_acquisition_index":1,"#,
+                r#""decision":"accepted","recording_capacity":2,"outstanding_segments":1,"#,
+                r#""rejection_reason":null,"boundary_committed_ns":3}}"#
+            ),
+            number
+        )
+    }
+
+    fn run() -> tempfile::TempDir {
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join(LOG_NAME), SESSION).unwrap();
+        fs::write(run.path().join("notes"), "short").unwrap();
+        run
+    }
+
+    fn changed_at(moment: Moment, run: &Path, change: impl Fn(&Path)) -> RunReport {
+        RunReport::with(run, LIMITS, |reached| {
+            if reached == moment {
+                change(run);
+            }
+        })
+    }
+
+    /// The recorder can write while the report is made.
+    #[test]
+    fn a_change_during_the_report_makes_the_outcome_unknown() {
+        let changes: [fn(&Path); 7] = [
+            |run| fs::write(run.join("clip.incomplete.h5"), "").unwrap(),
+            |run| fs::write(run.join("notes"), "longer than before").unwrap(),
+            |run| fs::remove_file(run.join("notes")).unwrap(),
+            |run| fs::rename(run.join("notes"), run.join("other")).unwrap(),
+            |run| fs::write(run.join(LOG_NAME), SESSION.repeat(2)).unwrap(),
+            |run| fs::remove_file(run.join(LOG_NAME)).unwrap(),
+            |run| {
+                fs::write(run.join("new"), SESSION).unwrap();
+                fs::rename(run.join("new"), run.join(LOG_NAME)).unwrap();
+            },
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let run = run();
+            let report = RunReport::new(run.path());
+            assert_eq!(report.outcome(), Outcome::Complete, "{:?}", report.errors());
+            let report = changed_at(Moment::Read, run.path(), change);
+            assert_eq!(report.outcome(), Outcome::Unknown, "{index}");
+            assert!(report.warnings()[0].starts_with("Files changed"), "{index}");
+        }
+    }
+
+    /// Whoever sets the old time of a file still leaves the time of doing so.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_with_the_old_time_and_size_is_noticed() {
+        let run = run();
+        let report = changed_at(Moment::Read, run.path(), |run| {
+            let path = run.join("notes");
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::write(&path, "SHORT").unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(modified).unwrap();
+        });
+        assert_eq!(report.outcome(), Outcome::Unknown);
+    }
+
+    /// The events of the old log say nothing about the files of the new one.
+    #[test]
+    fn a_log_that_changes_before_the_files_are_listed_is_noticed() {
+        let changes: [fn(&Path); 2] = [
+            |log| fs::write(log, SESSION.repeat(2)).unwrap(),
+            |log| fs::remove_file(log).unwrap(),
+        ];
+        for change in changes {
+            let run = run();
+            let report = changed_at(Moment::LogRead, run.path(), |run| {
+                change(&run.join(LOG_NAME));
+            });
+            assert_eq!(report.outcome(), Outcome::Unknown);
+            assert!(report.warnings()[0].starts_with("Files changed"));
+        }
+    }
+
+    /// The recorder removes the second name after it has published a file.
+    #[test]
+    fn a_name_that_was_just_removed_is_no_second_file() {
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join(LOG_NAME), accepted(1) + "\n").unwrap();
+        for name in ["1.h5", "1.incomplete.h5"] {
+            fs::write(run.path().join(name), "no recording").unwrap();
+        }
+        let report = changed_at(Moment::Listed, run.path(), |run| {
+            fs::remove_file(run.join("1.incomplete.h5")).unwrap();
+        });
+        assert_eq!(report.requests()[0].state, RequestState::Damaged);
+        assert_eq!(report.recordings()[0].role, FileRole::OfRequest(0));
+        assert_eq!(report.recordings()[1].role, FileRole::Unexplained);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_file_that_was_listed_is_read() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.h5");
+        fs::write(&secret, "outside of the run").unwrap();
+        let exchanges: [&dyn Fn(&Path); 4] = [
+            &|clip| std::os::unix::fs::symlink(&secret, clip).unwrap(),
+            &|clip| fs::write(clip, "another file").unwrap(),
+            &|clip| fs::create_dir(clip).unwrap(),
+            &|clip| {
+                use std::os::unix::fs::PermissionsExt;
+                fs::write(clip, "another file").unwrap();
+                fs::set_permissions(clip, fs::Permissions::from_mode(0o000)).unwrap();
+            },
+        ];
+        for exchange in exchanges {
+            let run = run();
+            let clip = run.path().join("clip.h5");
+            fs::write(&clip, "no recording").unwrap();
+            let report = changed_at(Moment::Listed, run.path(), |run| {
+                // The old file keeps its number, so that no other one gets it.
+                fs::rename(&clip, run.join("old")).unwrap();
+                exchange(&clip);
+            });
+            assert_eq!(report.recordings()[0].condition, Condition::Vanished);
+            assert_eq!(report.outcome(), Outcome::Unknown);
+        }
+    }
+
+    #[test]
+    fn what_is_beyond_a_limit_is_named_and_makes_the_outcome_unknown() {
+        let run = run();
+        for name in ["a.h5", "b.h5"] {
+            fs::write(run.path().join(name), "no recording").unwrap();
+        }
+        let with = |limits| RunReport::with(run.path(), limits, |_| ());
+        let report = with(Limits {
+            entries: 3,
+            ..LIMITS
+        });
+        assert_eq!(report.outcome(), Outcome::Unknown);
+        assert!(report.errors()[0].contains("more than 3 entries"));
+        let report = with(Limits {
+            facts_bytes: 0,
+            ..LIMITS
+        });
+        assert_eq!(report.outcome(), Outcome::Unknown);
+        assert_eq!(report.recordings()[1].condition, Condition::NotInspected);
+        assert_ne!(report.recordings()[0].condition, Condition::NotInspected);
+        assert_eq!(with(LIMITS).outcome(), Outcome::Inconsistent);
+    }
+
+    #[test]
+    fn requests_beyond_the_limit_are_counted_as_left_out() {
+        let run = tempfile::tempdir().unwrap();
+        let end = SESSION.lines().last().unwrap();
+        let end = end.replace(r#""accepted":0"#, r#""accepted":3"#);
+        let log = [accepted(1), accepted(2), accepted(3), end].join("\n") + "\n";
+        fs::write(run.path().join(LOG_NAME), log).unwrap();
+        let limits = Limits {
+            history_bytes: 0,
+            ..LIMITS
+        };
+        let report = RunReport::with(run.path(), limits, |_| ());
+        assert_eq!(report.requests().len(), 1);
+        assert_eq!(report.outcome(), Outcome::Unknown);
+        let sentence = "2 lines were left out";
+        assert!(report.errors().iter().any(|error| error.contains(sentence)));
+    }
+
+    /// The log itself is whole here, so only what was left out is not known.
+    #[test]
+    fn settings_beyond_the_limit_make_the_outcome_unknown() {
+        let applied = |revision: u64| {
+            format!(
+                concat!(
+                    r#"{{"event":"configuration-applied","event_version":2,"monotonic_ns":7,"#,
+                    r#""acquisition_index":1,"configuration_revision":{0},"#,
+                    r#""configuration_sha256":"{0}","resolved_configuration":{{}},"#,
+                    r#""requested_configuration":{{}},"snapshot":"/data/syn/{0}.toml"}}"#
+                ),
+                revision
+            )
+        };
+        let (start, end) = SESSION.trim_end().split_once('\n').unwrap();
+        let end = end.replace(
+            r#""configuration_revision":0"#,
+            r#""configuration_revision":2"#,
+        );
+        let log = [start.to_owned(), applied(1), applied(2), end].join("\n") + "\n";
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join(LOG_NAME), log).unwrap();
+        // The files with the settings are missing.
+        assert_eq!(RunReport::new(run.path()).outcome(), Outcome::Inconsistent);
+        let limits = Limits {
+            history_bytes: 0,
+            ..LIMITS
+        };
+        let report = RunReport::with(run.path(), limits, |_| ());
+        assert_eq!(report.outcome(), Outcome::Unknown);
+    }
+}

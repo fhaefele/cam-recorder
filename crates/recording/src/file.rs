@@ -32,17 +32,12 @@ impl FileState {
 
 impl PinnedFile {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        // The first look keeps devices and pipes from being opened at all.
-        require_regular(&std::fs::metadata(path)?)?;
-        Self::open_checked(path)
+        Self::of(open_regular(path)?)
     }
 
-    /// The second look is about the file that was really opened.
-    fn open_checked(path: &Path) -> io::Result<Self> {
-        let file = system::open(path)?;
-        let metadata = file.metadata()?;
-        require_regular(&metadata)?;
-        let state = FileState::of(&metadata);
+    pub(crate) fn of(file: File) -> io::Result<Self> {
+        require_regular(&file.metadata()?)?;
+        let state = FileState::of(&file.metadata()?);
         Ok(Self { file, state })
     }
 
@@ -73,6 +68,31 @@ impl PinnedFile {
     }
 }
 
+/// Opens a regular file for reading and nothing else. A pipe or a device is
+/// refused without waiting for it.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    // The first look keeps devices and pipes from being opened at all.
+    require_regular(&std::fs::metadata(path)?)?;
+    open_checked(path)
+}
+
+/// Like [`open_regular`], but the last part of the path must not be a symbolic
+/// link. On systems other than Unix there is a moment in which one can take the
+/// place of the file.
+pub fn open_regular_no_link(path: &Path) -> io::Result<File> {
+    require_regular(&std::fs::symlink_metadata(path)?)?;
+    let file = system::open_no_link(path)?;
+    require_regular(&file.metadata()?)?;
+    Ok(file)
+}
+
+/// The second look is about the file that was really opened.
+fn open_checked(path: &Path) -> io::Result<File> {
+    let file = system::open(path)?;
+    require_regular(&file.metadata()?)?;
+    Ok(file)
+}
+
 fn require_regular(metadata: &Metadata) -> io::Result<()> {
     let problem = if metadata.is_file() {
         return Ok(());
@@ -92,8 +112,16 @@ mod system {
 
     /// A pipe that took the name after the first look does not block the open.
     pub(super) fn open(path: &Path) -> io::Result<File> {
+        open_with(path, OFlags::empty())
+    }
+
+    pub(super) fn open_no_link(path: &Path) -> io::Result<File> {
+        open_with(path, OFlags::NOFOLLOW)
+    }
+
+    fn open_with(path: &Path, more: OFlags) -> io::Result<File> {
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-        Ok(rustix::fs::open(path, flags, Mode::empty())?.into())
+        Ok(rustix::fs::open(path, flags | more, Mode::empty())?.into())
     }
 
     pub(super) fn read_exact_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
@@ -117,6 +145,10 @@ mod system {
             ));
         }
         File::open(path)
+    }
+
+    pub(super) fn open_no_link(path: &Path) -> io::Result<File> {
+        open(path)
     }
 
     /// Names such as `NUL` and `\\.\pipe\x` lead to devices.
@@ -199,6 +231,20 @@ mod tests {
         assert!(!file.is_unchanged(), "same time, another size");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_only_followed_on_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let (path, link) = (directory.path().join("a.h5"), directory.path().join("link"));
+        std::fs::write(&path, "checked").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open_regular(&link).is_ok());
+        assert!(open_regular_no_link(&path).is_ok());
+        assert!(open_regular_no_link(&link).is_err());
+        // As if it had taken the name after the first look.
+        assert!(system::open_no_link(&link).is_err());
+    }
+
     /// As if a pipe had taken the name after the first look.
     #[cfg(unix)]
     #[test]
@@ -210,7 +256,7 @@ mod tests {
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for path in [&pipe, Path::new("/dev/zero")] {
-                let opened = PinnedFile::open_checked(path);
+                let opened = open_checked(path);
                 send.send(opened.err().map(|error| error.kind())).unwrap();
             }
         });
