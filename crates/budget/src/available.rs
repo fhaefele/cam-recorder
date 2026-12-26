@@ -6,13 +6,15 @@ use std::{
 };
 
 use cam_recorder_images::{AllocateError, ImagePool, SlotLayout};
+use rustix::fs::{StatVfs, StatVfsMountFlags};
 
 /// The measurements that a session depends on.
 pub trait System {
     /// Memory that programs can get without swapping.
     fn available_memory_bytes(&self) -> io::Result<u64>;
 
-    /// Space for this user on the file system of an existing directory.
+    /// Space for this user on the file system of an existing directory. It is an
+    /// error if nothing can be written there.
     fn free_disk_bytes(&self, directory: &Path) -> io::Result<u64>;
 }
 
@@ -33,9 +35,19 @@ impl System for ThisMachine {
     }
 
     fn free_disk_bytes(&self, directory: &Path) -> io::Result<u64> {
-        let space = rustix::fs::statvfs(directory)?;
-        Ok(space.f_bavail.saturating_mul(space.f_frsize))
+        usable_disk_bytes(&rustix::fs::statvfs(directory)?)
     }
+}
+
+fn usable_disk_bytes(space: &StatVfs) -> io::Result<u64> {
+    if space.f_flag.contains(StatVfsMountFlags::RDONLY) {
+        // Zero would be reported as a full disk.
+        return Err(io::Error::new(
+            io::ErrorKind::ReadOnlyFilesystem,
+            "the file system is mounted read-only",
+        ));
+    }
+    Ok(space.f_bavail.saturating_mul(space.f_frsize))
 }
 
 fn available_memory(meminfo: &str) -> Option<u64> {
@@ -210,6 +222,35 @@ mod tests {
             "MemAvailable: 18446744073709551615 kB\n",
         ] {
             assert_eq!(available_memory(unusable), None, "{unusable}");
+        }
+    }
+
+    #[test]
+    fn free_blocks_of_a_read_only_file_system_are_not_usable() {
+        let mut space = rustix::fs::statvfs("/proc").unwrap();
+        (space.f_bavail, space.f_frsize) = (3, 4096);
+        space.f_flag = StatVfsMountFlags::NOSUID;
+        assert_eq!(usable_disk_bytes(&space).unwrap(), 12_288);
+        space.f_flag |= StatVfsMountFlags::RDONLY;
+        let error = usable_disk_bytes(&space).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ReadOnlyFilesystem);
+    }
+
+    /// Systems with programs from squashfs images have such file systems. On
+    /// others this checks nothing.
+    #[test]
+    fn read_only_mounts_of_this_machine_are_refused() {
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap();
+        for mount in mounts.lines() {
+            let directory = Path::new(mount.split(' ').nth(1).unwrap());
+            // Some mounts are for other users only.
+            let Ok(space) = rustix::fs::statvfs(directory) else {
+                continue;
+            };
+            if space.f_flag.contains(StatVfsMountFlags::RDONLY) {
+                let error = ThisMachine.free_disk_bytes(directory).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::ReadOnlyFilesystem);
+            }
         }
     }
 
