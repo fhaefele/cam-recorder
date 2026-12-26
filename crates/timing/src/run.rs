@@ -121,7 +121,8 @@ pub struct ReceivedGroup {
 ///
 /// - *While the pulses run,* the timestamps alone prove a segment. This leaves a gap: they
 ///   [cannot show every skip](PairingMonitor#what-timestamps-cannot-show), so a wrong
-///   segment can be proven, and published, before the counts are compared.
+///   segment can be proven, and published, before the counts are compared. Only a
+///   comparison with the counter while the pulses run could close it.
 /// - *At the stop* the counts can prove segments that are still open, and refute any.
 /// - *If the final reading is refused or never succeeds,* the counts say nothing. They
 ///   prove no segment, and segments that the timestamps have proven stay proven, with the
