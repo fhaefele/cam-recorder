@@ -285,16 +285,18 @@ fn has_spare_room(_: &File, _: usize) -> bool {
 /// terminals have no limit.
 #[cfg(unix)]
 fn atomic_line_limit(file: &File) -> Option<usize> {
-    use rustix::{fs, net::sockopt, pipe::PIPE_BUF};
+    use rustix::{net::sockopt, pipe::PIPE_BUF};
+    use std::os::unix::fs::FileTypeExt;
 
-    match fs::FileType::from_raw_mode(fs::fstat(file).ok()?.st_mode) {
-        fs::FileType::Fifo => Some(PIPE_BUF),
+    let kind = file.metadata().ok()?.file_type();
+    if kind.is_fifo() {
+        Some(PIPE_BUF)
+    } else if kind.is_socket() {
         // A small part of the buffer, such as that of a service manager.
-        fs::FileType::Socket => {
-            let buffer = sockopt::socket_send_buffer_size(file).ok()?;
-            Some(PIPE_BUF.min(buffer / 4))
-        }
-        _ => None,
+        let buffer = sockopt::socket_send_buffer_size(file).ok()?;
+        Some(PIPE_BUF.min(buffer / 4))
+    } else {
+        None
     }
 }
 
