@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use rustix::fs::Mode;
+use rustix::{fs::Mode, io::Errno};
 
 use crate::{
     directory::{
@@ -139,6 +139,11 @@ impl fmt::Display for OutputError {
 // The messages contain those of the system, so there is no `source`.
 impl Error for OutputError {}
 
+/// The longest path that Linux gives for an open file.
+const MAX_PATH: usize = 4095;
+/// `/record-20240229T235959.000042Z/` and the longest name of a file in there.
+const MAX_PATH_IN_RECORDINGS: usize = "/record-20240229T235959.000042Z/".len() + 255;
+
 /// Finds out whether a session can be recorded in the absolute `directory`,
 /// without creating it.
 ///
@@ -174,6 +179,10 @@ pub(crate) fn open_usable(recordings: &Path, gate: &Gate) -> Result<Nearest, Out
         directory: recordings.to_owned(),
         source,
     };
+    // Otherwise a finished recording could not be found by its path.
+    if recordings.as_os_str().len() > MAX_PATH - MAX_PATH_IN_RECORDINGS {
+        return Err(access(Errno::NAMETOOLONG.into()));
+    }
     let nearest = Directory::open_nearest(recordings, gate).map_err(access)?;
     probe(&nearest.directory)?;
     nearest.sync().map_err(access)?;

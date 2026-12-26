@@ -8,6 +8,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+use cam_recorder_config::FilenameTemplate;
 use cam_recorder_output::{OutputError, RunDirectory, check_output};
 use rustix::{
     fs::Mode,
@@ -88,6 +89,35 @@ fn unusable_paths_are_refused_without_creating_anything() {
     refusal(Path::new("recordings"));
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     assert_eq!(fs::read(&file).unwrap(), b"content");
+}
+
+/// Linux gives no path that is longer than a page.
+#[test]
+fn a_path_too_long_for_the_files_of_a_run_is_refused() {
+    let (_guard, root) = directory();
+    let path_of_length = |length: usize| {
+        let mut path = root.clone();
+        while length - path.as_os_str().len() > 256 {
+            path.push("n".repeat(200));
+        }
+        path.push("n".repeat(length - path.as_os_str().len() - 1));
+        path
+    };
+    for length in [3809, 4090] {
+        assert!(refusal(&path_of_length(length)).contains("File name too long"));
+    }
+    assert_empty(&root);
+
+    let recordings = path_of_length(3808);
+    check_output(&recordings).unwrap();
+    let mut run = RunDirectory::create(&recordings, UNIX_EPOCH).unwrap();
+    // The longest name that a segment can have.
+    let segment = run
+        .reserve(&"s".repeat(FilenameTemplate::MAX_STEM_BYTES))
+        .unwrap()
+        .create()
+        .unwrap();
+    segment.keep_incomplete().unwrap();
 }
 
 #[test]
