@@ -532,7 +532,7 @@ fn a_column_must_have_the_size_that_it_declares() {
 #[test]
 fn every_pair_of_statements_is_compared() {
     type Case = (fn(&H5Group), &'static str);
-    let cases: [Case; 12] = [
+    let cases: [Case; 14] = [
         (
             |root| {
                 let settings = root.at(CAMERA_1).at("settings");
@@ -558,6 +558,10 @@ fn every_pair_of_statements_is_compared() {
                 root.at(CONFIGURATION).number("post_trigger_frames", 2);
             },
             "configuration/pre_trigger_frames: contradicts the applied configuration",
+        ),
+        (
+            |root| root.at(CONFIGURATION).number("post_trigger_frames", 4),
+            "configuration/post_trigger_frames: contradicts the applied configuration",
         ),
         (
             |root| {
@@ -617,6 +621,13 @@ fn every_pair_of_statements_is_compared() {
                 observations.column("statuses", &[0_u32; 5]);
             },
             "/Video/Camera_1/observations: unexpected member statuses",
+        ),
+        (
+            |root| {
+                let observations = root.at(CAMERA_1).at("observations");
+                observations.column("frame_id_dictionary", &[0_u32; 5]);
+            },
+            "/Video/Camera_1/observations: unexpected member frame_id_dictionary",
         ),
     ];
     for (change, problem) in cases {
@@ -798,4 +809,45 @@ fn an_unknown_source_of_frame_ids_is_an_error_with_and_without_losses() {
         let problem = "Camera_1: unsupported identifier provenance";
         assert!(errors.iter().any(|p| p == problem), "{name} {errors:#?}");
     }
+}
+
+#[test]
+fn a_camera_has_one_boundary_also_in_a_recording_with_losses() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        root.at(TRIGGER)
+            .texts("boundary_camera_id", &["SYN-A", "SYN-A"]);
+    });
+    let problem = "/Video/recording/recording_trigger: inconsistent boundary camera coverage";
+    let problems = copy.problems();
+    assert!(problems.iter().any(|p| p == problem), "{problems:#?}");
+}
+
+/// The images cannot replace the observation, because one of them can be missing
+/// before the trigger.
+#[test]
+fn a_boundary_is_not_compared_with_a_frame_whose_number_is_unknown() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let available = [true, false, true, true, true].map(rust_hdf5::types::HBool::from);
+        let observations = root.at(CAMERA_3).at("observations");
+        observations.column("frame_id_available", &available);
+        root.at(TRIGGER)
+            .column("boundary_frame_id", &[1001_u64, 2005]);
+    });
+    let problem = "Camera_3: last pre-trigger boundary contradicts ordinal positions";
+    let problems = copy.problems();
+    assert!(!problems.iter().any(|p| p == problem), "{problems:#?}");
+}
+
+/// The other camera lost a frame, and only a known counter tells where.
+#[test]
+fn an_undeclared_source_of_frame_ids_gives_no_positions_after_a_loss() {
+    let copy = Copy::of("dropped-frame.h5").patch(|bytes| {
+        let source = b"sdk-dma-number";
+        let mut parts = bytes.windows(source.len());
+        let position = parts.position(|part| part == source).unwrap();
+        bytes[position..position + source.len()].copy_from_slice(b"unknown\0\0\0\0\0\0\0");
+    });
+    let problem = "camera1: unknown frame identifier provenance";
+    let playback = Playback::PositionsUnknown(problem.into());
+    assert_eq!(copy.open().playback(), &playback);
 }
