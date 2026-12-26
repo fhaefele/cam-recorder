@@ -122,7 +122,9 @@ pub(super) struct Known {
 }
 
 /// Stands for the first pulse of the recording in a range.
-pub(super) const BEGINNING: i64 = i64::MIN;
+const BEGINNING: i64 = i64::MIN;
+/// Stands for the last pulse of the recording in a range.
+const END: i64 = i64::MAX;
 
 /// The pulses of the frames of one camera.
 pub(super) struct Slots {
@@ -130,8 +132,6 @@ pub(super) struct Slots {
     pub(super) known: Vec<Known>,
     /// Ranges of pulses, both ends included, that can belong to other frames.
     pub(super) uncertain: Vec<(i64, i64)>,
-    /// The pulse of every frame, or the latest possible one.
-    pub(super) by_frame: Vec<i64>,
 }
 
 impl Slots {
@@ -140,7 +140,6 @@ impl Slots {
             period_ns: limits.period_ns,
             known: Vec::with_capacity(frames.len()),
             uncertain: Vec::new(),
-            by_frame: readings.iter().map(|reading| reading.slot).collect(),
         };
         let mut previous: Option<usize> = None;
         for (index, reading) in readings.iter().enumerate() {
@@ -156,28 +155,39 @@ impl Slots {
         }
         match previous {
             Some(last) => slots.behind(frames, readings, last),
-            None => {
-                // The frames can be late by any number of periods.
-                if let (Some(first), Some(last)) = (readings.first(), readings.last()) {
-                    slots.doubt(first.slot, last.slot);
-                    slots.doubt(BEGINNING, last.slot);
-                }
-            }
+            None if frames.is_empty() => {}
+            // The frames can be early or late by any number of periods.
+            None => slots.doubt(BEGINNING, END),
         }
         slots
     }
 
-    /// The first and last pulse that this camera uses.
+    /// The earliest and the latest pulse of a frame as far as the known ones around
+    /// it tell. The frame itself can be lost.
+    pub(super) fn possible(&self, frames: &[Frame], id: u64) -> (Option<i64>, Option<i64>) {
+        let next = self
+            .known
+            .partition_point(|known| frames[known.frame].id < id);
+        let apart = |known: &Known| frames[known.frame].id.abs_diff(id) as i64;
+        let before = next.checked_sub(1).map(|index| &self.known[index]);
+        let after = self.known.get(next);
+        let latest = after.map(|known| known.slot - apart(known));
+        // It is equal to the latest one if the frame itself is known.
+        let is_known = after.is_some_and(|known| frames[known.frame].id == id);
+        let earliest = before.map(|known| known.slot + apart(known));
+        (if is_known { latest } else { earliest }, latest)
+    }
+
+    /// The first and last pulse that this camera uses, if it knows any.
     pub(super) fn range(&self) -> Option<(i64, i64)> {
         let known = self.known.iter().map(|known| (known.slot, known.slot));
         known
             .chain(self.uncertain.iter().copied())
-            .filter(|&(from, _)| from != BEGINNING)
+            .filter(|&(from, to)| from != BEGINNING && to != END)
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
     }
 
     fn know(&mut self, readings: &[Reading], frame: usize, slot: i64) {
-        self.by_frame[frame] = slot;
         let periods = (readings[frame].slot - slot) as f64;
         self.known.push(Known {
             frame,

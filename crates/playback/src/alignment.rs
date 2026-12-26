@@ -106,7 +106,7 @@ pub enum Cell {
 /// The images of all cameras by pulse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Alignment {
-    first: i64,
+    first: Option<i64>,
     cameras: Vec<Vec<Cell>>,
 }
 
@@ -120,9 +120,10 @@ impl Alignment {
         self.len() == 0
     }
 
-    /// The first position relative to the trigger. Position 0 is the pulse of the
-    /// earliest trigger frame.
-    pub fn first_trigger_relative(&self) -> i64 {
+    /// The first position relative to the pulse of the earliest trigger frame, or
+    /// `None` if that pulse is not known. A camera without any known pulse does
+    /// not count.
+    pub fn first_trigger_relative(&self) -> Option<i64> {
         self.first
     }
 
@@ -244,12 +245,11 @@ pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, Alignm
         .map(|(camera, readings)| Slots::new(&camera.frames, readings, &limits))
         .collect();
 
-    let trigger = cameras.iter().zip(&slots).filter_map(|(camera, slots)| {
-        let frame = camera.frames.iter();
-        let mut frame = frame.zip(&slots.by_frame);
-        Some(*frame.find(|(frame, _)| frame.id == camera.trigger_id)?.1)
-    });
-    let trigger = trigger.min().ok_or(AlignmentError::NoTriggerTime)?;
+    let has_trigger =
+        |camera: &CameraFrames| camera.frames.iter().any(|f| f.id == camera.trigger_id);
+    if !cameras.iter().any(has_trigger) {
+        return Err(AlignmentError::NoTriggerTime);
+    }
     let used = || slots.iter().filter_map(|slots| slots.range());
     let (Some(first), Some(last)) = (used().map(|r| r.0).min(), used().map(|r| r.1).max()) else {
         return Err(AlignmentError::NoMatch);
@@ -261,7 +261,10 @@ pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, Alignm
     let mut cells = vec![vec![Cell::Missing; length as usize]; cameras.len()];
     for (cells, slots) in cells.iter_mut().zip(&slots) {
         for &(from, to) in &slots.uncertain {
-            cells[(from.max(first) - first) as usize..=(to - first) as usize].fill(Cell::Uncertain);
+            let (from, to) = (from.max(first), to.min(last));
+            if from <= to {
+                cells[(from - first) as usize..=(to - first) as usize].fill(Cell::Uncertain);
+            }
         }
     }
     let mut known: Vec<(i64, usize, Known)> = slots
@@ -286,9 +289,22 @@ pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, Alignm
         return Err(AlignmentError::NoMatch);
     }
     Ok(Alignment {
-        first: first - trigger,
+        first: trigger(cameras, &slots).map(|trigger| first - trigger),
         cameras: cells,
     })
+}
+
+/// The pulse of the earliest trigger frame.
+fn trigger(cameras: &[CameraFrames], slots: &[Slots]) -> Option<i64> {
+    let cameras = cameras.iter().zip(slots);
+    let possible: Vec<_> = cameras
+        .filter(|(_, slots)| !slots.known.is_empty())
+        .map(|(camera, slots)| slots.possible(&camera.frames, camera.trigger_id))
+        .collect();
+    let certain = possible.iter().filter(|(from, to)| from == to);
+    let earliest = certain.filter_map(|&(from, _)| from).min()?;
+    let is_earliest = |&(from, _): &(Option<i64>, _)| from.is_some_and(|from| from >= earliest);
+    possible.iter().all(is_earliest).then_some(earliest)
 }
 
 /// A camera that is always early or late by more than its settings explain could

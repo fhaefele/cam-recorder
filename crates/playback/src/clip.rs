@@ -59,11 +59,12 @@ impl Positions {
         }
     }
 
-    /// The number of the first position relative to the trigger, which has 0.
-    pub fn first_trigger_relative(&self) -> i64 {
+    /// The number of the first position relative to the trigger, which has 0, or
+    /// `None` if it is not known where the trigger is.
+    pub fn first_trigger_relative(&self) -> Option<i64> {
         match self {
             Self::Timestamps(alignment) => alignment.first_trigger_relative(),
-            Self::Recorded(timeline) => timeline.first_trigger_relative(),
+            Self::Recorded(timeline) => Some(timeline.first_trigger_relative()),
         }
     }
 

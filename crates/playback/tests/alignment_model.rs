@@ -100,8 +100,8 @@ struct Shown {
     wrong: usize,
 }
 
-/// Counts images that are shown at another pulse than their own, and pulses that
-/// are said to have no image although there is one.
+/// Counts images that are shown at another pulse than their own, pulses that are
+/// said to have no image although there is one, and a wrong pulse of the trigger.
 fn judge(recorded: &Recorded, alignment: &Alignment) -> Shown {
     let mut shown = Shown::default();
     // The alignment numbers the pulses relative to the trigger, so any certain
@@ -124,6 +124,21 @@ fn judge(recorded: &Recorded, alignment: &Alignment) -> Shown {
     let mut votes: Vec<i64> = (0..recorded.cameras.len()).flat_map(offsets).collect();
     votes.sort_unstable();
     let offset = votes[votes.len() / 2];
+    if let Some(first) = alignment.first_trigger_relative() {
+        let triggers = (0..recorded.cameras.len()).map(|camera| {
+            let recorded_frames = &recorded.cameras[camera];
+            let is_trigger = |frame: &Frame| frame.id == recorded_frames.trigger_id;
+            let index = recorded_frames.frames.iter().position(is_trigger).unwrap();
+            let is_shown = offsets(camera).next().is_some();
+            (recorded.pulses[camera][index] as i64, is_shown)
+        });
+        // A camera without any known pulse has no say.
+        let earliest = triggers.clone().map(|(pulse, _)| pulse).min().unwrap();
+        let shown_ones = triggers.filter(|&(_, is_shown)| is_shown);
+        let earliest_shown = shown_ones.map(|(pulse, _)| pulse).min().unwrap();
+        let named = offset - first;
+        shown.wrong += usize::from(!(earliest..=earliest_shown).contains(&named));
+    }
     for camera in 0..recorded.cameras.len() {
         let frames = &recorded.cameras[camera].frames;
         shown.images += frames.iter().filter(|frame| frame.image.is_some()).count();
@@ -270,7 +285,8 @@ proptest! {
         prop_assert_eq!((shown.wrong, shown.certain), (0, shown.images), "{:?}", alignment);
         let trigger = starts.iter().min().unwrap() + frames / 2;
         let first = starts.iter().min().unwrap();
-        prop_assert_eq!(alignment.first_trigger_relative(), *first as i64 - trigger as i64);
+        let expected = *first as i64 - trigger as i64;
+        prop_assert_eq!(alignment.first_trigger_relative(), Some(expected));
     }
 
     /// As measured: the camera skips single pulses, and the next image is a little

@@ -39,7 +39,7 @@ fn expect<const N: usize>(times_ms: [&[f64]; N], first: i64, expected: [&str; N]
     let alignment = align(200.0, &cameras(times_ms)).unwrap();
     let found: Vec<_> = (0..N).map(|camera| shown(&alignment, camera)).collect();
     assert_eq!(found, expected);
-    assert_eq!(alignment.first_trigger_relative(), first);
+    assert_eq!(alignment.first_trigger_relative(), Some(first));
 }
 
 /// Arrival times in ms of frames that answer these pulses, in periods.
@@ -173,6 +173,50 @@ fn one_camera_that_disagrees_does_not_spoil_the_others() {
     );
     let always = STEADY.iter().map(|time| time + 1.0).collect::<Vec<_>>();
     expect([STEADY, STEADY, &always], -1, [clean, clean, "? ? ? ? ? ?"]);
+}
+
+/// The third camera seems to be early, for example because its readout time is
+/// wrong.
+#[test]
+fn a_camera_without_known_pulses_adds_no_positions_and_no_trigger() {
+    let early = STEADY.iter().map(|time| time - 3.0).collect::<Vec<_>>();
+    let clean = "0 1 2 3 4 5";
+    expect([STEADY, STEADY, &early], -1, [clean, clean, "? ? ? ? ? ?"]);
+}
+
+#[test]
+fn the_trigger_is_known_only_from_images_that_are() {
+    let first = |times_ms: [&[f64]; 2], trigger: u64| {
+        let mut cameras = cameras(times_ms);
+        for (camera, first_id) in cameras.iter_mut().zip([1000, 2000]) {
+            camera.trigger_id = first_id + trigger;
+        }
+        let alignment = align(200.0, &cameras).unwrap();
+        alignment.first_trigger_relative()
+    };
+    // One pulse was skipped somewhere around the late images 2 to 4.
+    let after = |pulse: f64| (0..10).map(move |pulses| 5.0 * (pulse + f64::from(pulses)));
+    let late: Vec<_> = [0.0, 5.0, 15.0, 19.8, 21.0]
+        .into_iter()
+        .chain(after(6.0))
+        .collect();
+    assert_eq!(first([STEADY, &late], 1), Some(-1));
+    assert_eq!(first([STEADY, &late], 5), Some(-5));
+    // Image 2 may belong to pulse 3, but the first camera answered pulse 2.
+    assert_eq!(first([STEADY, &late], 2), Some(-2));
+    // Here only the second camera can tell whether pulse 2 or 3 is the earliest.
+    let started_later: Vec<_> = after(1.0).collect();
+    assert_eq!(first([&started_later, &late], 2), None);
+    assert_eq!(first([&late, &late], 2), None);
+
+    // The frame itself can be lost if those around it leave only one pulse.
+    let mut cameras = cameras([&started_later, STEADY]);
+    for camera in &mut cameras {
+        camera.trigger_id += 1;
+    }
+    cameras[1].frames.remove(2);
+    let alignment = align(200.0, &cameras).unwrap();
+    assert_eq!(alignment.first_trigger_relative(), Some(-2));
 }
 
 #[test]
