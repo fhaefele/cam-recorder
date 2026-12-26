@@ -144,6 +144,7 @@ pub struct Supervisor {
     /// Present until this is dropped.
     device: Option<File>,
     clean_up: Option<CleanUp>,
+    /// Of the last process that used the board, if one was necessary.
     last_clean_up: Option<CleanUpEnd>,
     /// A process that did not end when it was killed.
     stuck: Option<Child>,
@@ -179,8 +180,6 @@ impl Supervisor {
         if let Some(child) = &self.stuck {
             return Err(StartError::PreviousStillRuns { id: child.id() });
         }
-        // It says nothing about what the next process does.
-        self.last_clean_up = None;
 
         let started = Child::start(&self.program, Role::Serve);
         let (mut child, socket) = started.map_err(StartError::Program)?;
@@ -219,13 +218,19 @@ impl Supervisor {
     }
 
     /// Waits until the outputs are safe or cannot be made so, and returns what the
-    /// cleanup after the latest process has reached. Without one, none was necessary.
+    /// cleanup after the last process that used the board has reached. Without one,
+    /// none was necessary.
     pub fn settle(&mut self) -> Option<&CleanUpEnd> {
         self.wait_for_clean_up();
         if let Some(mut child) = self.stuck.take() {
             if child.wait(LAST_ATTEMPT) == Exit::StillRunning {
-                let error = StartError::PreviousStillRuns { id: child.id() };
-                self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
+                // What a cleanup could not do says more than that it still runs.
+                let end = self.last_clean_up.take();
+                let end = end.filter(|end| !end.outputs_are_safe());
+                self.last_clean_up = Some(end.unwrap_or_else(|| {
+                    let error = StartError::PreviousStillRuns { id: child.id() };
+                    CleanUpEnd::failed(error.to_string())
+                }));
                 self.stuck = Some(child);
             } else {
                 self.keep_device();

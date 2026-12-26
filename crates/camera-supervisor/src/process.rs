@@ -688,6 +688,10 @@ impl<'a> CameraProcess<'a> {
         if !given_back {
             self.supervisor.keep_device();
         }
+        if outputs != Outputs::Untouched {
+            // The outputs are no longer as an earlier cleanup left them.
+            self.supervisor.last_clean_up = None;
+        }
         let output = child.output();
         let mut pool = self.pool.take();
         if exit == Exit::StillRunning {

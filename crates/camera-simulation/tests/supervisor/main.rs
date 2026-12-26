@@ -20,8 +20,8 @@ use cam_recorder_camera_protocol::{
 };
 use cam_recorder_camera_simulation::{Fault, Pace, PlannedFault, Script, Step};
 use cam_recorder_camera_supervisor::{
-    CameraProcess, Event, Exit, Failure, Limits, Operation, Outputs, RequestError, StartError,
-    Supervisor,
+    CameraProcess, CameraProgram, Event, Exit, Failure, Limits, Operation, Outputs, RequestError,
+    StartError, Supervisor,
 };
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 use proptest::prelude::*;
@@ -33,7 +33,7 @@ use crate::{
         assert_group, capture, capture_into, group, groups, long_limits, next, open, shell,
         short_limits, simulated,
     },
-    support::{Bench, QUIET, START, STOP, eventually, pool, request},
+    support::{Bench, PROGRAM, QUIET, START, STOP, eventually, pool, request},
 };
 
 const FOREVER: Duration = Duration::from_secs(1000);
@@ -603,7 +603,7 @@ fn a_program_that_is_no_camera_program_is_refused() {
 
     let mut missing = bench.supervisor(simulated(Script::default()), long_limits());
     assert!(missing.start().is_ok());
-    let program = cam_recorder_camera_supervisor::CameraProgram {
+    let program = CameraProgram {
         path: bench.path("missing"),
         ..Default::default()
     };
@@ -807,6 +807,43 @@ fn the_result_of_a_cleanup_is_not_that_of_the_next_process() {
     open(&mut process, &request(2)).unwrap();
     drop(process);
     assert_cleaned_up(&bench, &mut supervisor);
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+    assert_eq!(supervisor.settle(), None);
+}
+
+/// The pulses run until somebody else has the board.
+#[test]
+fn a_failed_cleanup_stays_known_until_a_process_has_used_the_board() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, Fault::Crash)],
+        ..bench.script()
+    };
+    let path = bench.path("program");
+    std::os::unix::fs::symlink(PROGRAM, &path).unwrap();
+    let program = CameraProgram {
+        path: path.clone(),
+        ..simulated(script)
+    };
+    let mut supervisor = bench.supervisor(program, long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    signal(&process, Signal::KILL);
+    process.finish();
+    let failed = supervisor.settle().unwrap().clone();
+    assert!(!failed.outputs_are_safe() && bench.board().pulses_running);
+
+    let unused = supervisor.start().unwrap().finish();
+    assert_eq!(unused.outputs, Outputs::Untouched);
+    assert_eq!(supervisor.settle(), Some(&failed));
+    std::fs::remove_file(&path).unwrap();
+    supervisor.start().unwrap_err();
+    assert_eq!(supervisor.settle(), Some(&failed));
+
+    std::os::unix::fs::symlink(PROGRAM, &path).unwrap();
     let mut process = supervisor.start().unwrap();
     open(&mut process, &request(2)).unwrap();
     assert_eq!(process.finish().outputs, Outputs::Safe);
