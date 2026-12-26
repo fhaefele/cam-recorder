@@ -1,7 +1,8 @@
 //! The JSON report. Its keys are read by scripts, so they only change together
 //! with `report_format_version`. Version 1 of a report about a session is the one
 //! of the earlier recorder. The report about a single file has its own versions.
-//! Every key is always there, with nothing or zero if it has no value.
+//! Every key is always there, with nothing or zero if it has no value. Only a
+//! recording that cannot be read lacks the keys for its content.
 
 use crate::{
     Condition, Excerpt, Facts, Incident, OtherRole, Outcome, RecordingReport, RequestReport,
