@@ -319,6 +319,29 @@ fn a_different_setting_is_reported_or_refused_with_both_values() {
     assert!(!bench.board().log.contains(&"pulses on".to_owned()));
 }
 
+/// The driver would fail on its memory in a way that leaves the outputs unknown.
+#[test]
+fn a_region_that_no_camera_has_is_refused_before_the_board_is_used() {
+    for (width, height) in [(1 << 62, 1), (1 << 40, 1 << 40), (8192, 2049)] {
+        let bench = Bench::new();
+        let mut recorder = Recorder::start(bench.script());
+        let mut wrong = request(2);
+        let camera = wrong.cameras.get_mut(&Camera2).unwrap();
+        camera.settings.readout_region = ReadoutRegion::new(0, 0, width, height).unwrap();
+        recorder.send(ToCameras::Open(wrong));
+        let FromCameras::Opened(Err(error)) = recorder.next() else {
+            panic!("opened");
+        };
+        let expected =
+            format!("an image of camera2 with {width} x {height} pixels is larger than 32 MiB");
+        assert_eq!(error.to_string(), expected);
+        assert!(bench.board().log.is_empty());
+        // Nothing was used, so the right request still works.
+        recorder.open(&request(2));
+        close(recorder);
+    }
+}
+
 #[test]
 fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
     let mut recorder = Recorder::start(Script::default());

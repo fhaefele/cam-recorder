@@ -10,10 +10,10 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, MessageReader, OpenRequest,
-    Opened, ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
+    CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, MOST_IMAGE_BYTES, MessageReader,
+    OpenRequest, Opened, ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
 };
-use cam_recorder_images::{CameraPool, SlotLayout};
+use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 
 use crate::{
     CameraDriver, Cameras, OpenFailure,
@@ -50,6 +50,23 @@ pub struct Shared {
     pub outputs: Arc<Outputs>,
     pub slots: Slots,
     pub acknowledgement: Sender<Command>,
+}
+
+/// A driver reserves memory for the images before it knows whether it gets them.
+fn check_images(request: &OpenRequest) -> Result<(), CameraError> {
+    for (name, camera) in &request.cameras {
+        let region = camera.settings.readout_region;
+        let shape = ImageShape::new(region, request.pixel_format);
+        if !shape.is_ok_and(|shape| shape.bytes() <= MOST_IMAGE_BYTES) {
+            return Err(CameraError::failed(format_args!(
+                "an image of {name} with {} x {} pixels is larger than {} MiB",
+                region.width(),
+                region.height(),
+                MOST_IMAGE_BYTES >> 20
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn not_now(text: &str) -> CameraError {
@@ -176,6 +193,10 @@ impl<D: CameraDriver> Session<D> {
                 return Err(not_now("the cameras were opened before"));
             }
         };
+        if let Err(error) = check_images(request) {
+            self.state = State::Unopened(driver);
+            return Err(error);
+        }
         let outputs = &self.shared.outputs;
         outputs.opening();
         match driver.open(request) {
