@@ -204,6 +204,40 @@ fn a_stop_does_not_overlook_an_image_that_is_being_taken() {
     assert!(end.acquisition_stopped.is_err());
 }
 
+/// The image of the call that was too late is not lost from the counts.
+#[test]
+fn a_capture_that_was_given_up_can_be_stopped_later() {
+    let bench = Bench::new();
+    let step = Step::TakeImage {
+        camera: Camera1,
+        pulse: 1,
+    };
+    let long = Fault::Slow(Duration::from_millis(1500));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(step, long)],
+        ..bench.script()
+    });
+    let pool = recorder.capture(&request(2), 4, START);
+    bench.wait_for_board("the call", |board| board.has_begun(step));
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let next_end = |recorder: &mut Recorder| loop {
+        match recorder.next() {
+            FromCameras::Stopped(end) => return end.unwrap(),
+            FromCameras::Started(Ok(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(next_end(&mut recorder).acquisition_stopped.is_err());
+    std::thread::sleep(Duration::from_secs(1));
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let end = next_end(&mut recorder);
+    assert_eq!(end.acquisition_stopped, Ok(()));
+    let camera = &end.boundaries.later.cameras[&Camera1];
+    assert_eq!((camera.received, camera.queued.clone()), (0, Ok(1)));
+    drop(pool);
+    close(recorder);
+}
+
 #[test]
 fn a_step_of_a_stop_that_fails_leaves_the_results_of_the_others() {
     let fault = |step, text: &str| PlannedFault::new(step, Fault::Fail(text.to_owned()));
