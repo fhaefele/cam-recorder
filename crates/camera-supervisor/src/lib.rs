@@ -55,6 +55,7 @@
 
 mod child;
 mod clean_up;
+mod inbox;
 mod output;
 mod process;
 

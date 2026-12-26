@@ -6,7 +6,6 @@ use std::{
     mem,
     net::Shutdown,
     os::unix::net::UnixStream,
-    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -20,11 +19,12 @@ use cam_recorder_camera_protocol::{
 use cam_recorder_images::{ImageLease, ImagePool};
 use cam_recorder_model::CameraName;
 
-use crate::{Exit, Output, Supervisor, child::Child};
+use crate::{
+    Exit, Output, Supervisor,
+    child::Child,
+    inbox::{Nothing, Receiver, Sender, inbox},
+};
 
-/// Messages that wait for the recorder. With the most frequent ones, this is
-/// about three seconds. The camera process keeps as many again.
-const WAITING_MESSAGES: usize = 4096;
 /// How soon a freed slot is granted if the camera process has none.
 const GRANT_INTERVAL: Duration = Duration::from_millis(1);
 /// So many fit into one message.
@@ -70,7 +70,8 @@ pub struct Group {
     pub pulse_count: Option<u64>,
     /// When the camera process had copied the images.
     pub finished: MonotonicNanos,
-    /// When the message arrived here.
+    /// When the message arrived here, or later if the recorder was busy for more
+    /// than a second.
     pub arrived: MonotonicNanos,
 }
 
@@ -238,7 +239,7 @@ impl<'a> CameraProcess<'a> {
     ) -> io::Result<Self> {
         socket.set_read_timeout(None)?;
         socket.set_write_timeout(Some(supervisor.limits.send))?;
-        let (sender, arrivals) = sync_channel(WAITING_MESSAGES);
+        let (sender, arrivals) = inbox();
         let source = socket.try_clone()?;
         let reader = thread::Builder::new()
             .name("camera messages".to_owned())
@@ -458,30 +459,26 @@ impl<'a> CameraProcess<'a> {
             if let Some(failure) = &self.failure {
                 return Err(failure.clone());
             }
-            let failure = match self.arrivals.try_recv() {
+            let next = self.deadlines.iter().min_by_key(|(_, at)| **at);
+            let next = next.map(|(&operation, &at)| (operation, at));
+            let mut wake = next.map_or(until, |(_, at)| at.min(until));
+            if self.is_starved() {
+                wake = wake.min(Instant::now() + GRANT_INTERVAL);
+            }
+            match self.arrivals.receive(wake) {
                 Ok(arrival) => return Ok(Some(arrival)),
-                Err(TryRecvError::Disconnected) => Failure::Ended,
-                Err(TryRecvError::Empty) => {
+                Err(Nothing::More) => self.failure = Some(Failure::Ended),
+                Err(Nothing::Yet) => {
                     let now = Instant::now();
-                    let next = self.deadlines.iter().min_by_key(|(_, at)| **at);
-                    match next.map(|(&operation, &at)| (operation, at)) {
-                        Some((operation, at)) if at <= now => Failure::TimedOut(operation),
-                        _ if until <= now => return Ok(None),
-                        next => {
-                            let mut wake = next.map_or(until, |(_, at)| at.min(until));
-                            if self.is_starved() {
-                                wake = wake.min(now + GRANT_INTERVAL);
-                            }
-                            match self.arrivals.recv_timeout(wake - now) {
-                                Ok(arrival) => return Ok(Some(arrival)),
-                                Err(RecvTimeoutError::Timeout) => continue,
-                                Err(RecvTimeoutError::Disconnected) => Failure::Ended,
-                            }
-                        }
+                    if let Some((operation, at)) = next
+                        && at <= now
+                    {
+                        self.failure = Some(Failure::TimedOut(operation));
+                    } else if until <= now {
+                        return Ok(None);
                     }
                 }
-            };
-            self.failure = Some(failure);
+            }
         }
     }
 
@@ -638,7 +635,7 @@ impl<'a> CameraProcess<'a> {
         // Everything that was sent can still be read after this. It only ends a
         // connection that somebody else holds open.
         let _ = self.socket.shutdown(Shutdown::Both);
-        while let Ok(arrival) = self.arrivals.recv() {
+        while let Ok(arrival) = self.arrivals.receive(after(Duration::MAX)) {
             events.extend(self.handle(arrival));
         }
         if let Some(reader) = self.reader.take() {
@@ -713,9 +710,9 @@ fn sending_failed(error: &cam_recorder_images::SendError) -> Failure {
     }
 }
 
-/// Receives messages as soon as they arrive, so that their time is right and the
-/// camera process never waits for the recorder's other work.
-fn read(socket: &UnixStream, arrivals: &SyncSender<Arrival>) {
+/// Receives messages as soon as they arrive, so that their time is right. It only
+/// stops while the recorder has not taken one for about a second.
+fn read(socket: &UnixStream, arrivals: &Sender<Arrival>) {
     let mut reader = MessageReader::new();
     loop {
         let message = match reader.read(socket) {
@@ -727,7 +724,7 @@ fn read(socket: &UnixStream, arrivals: &SyncSender<Arrival>) {
         };
         let at = MonotonicNanos::now();
         let last = message.is_err();
-        if arrivals.send(Arrival { at, message }).is_err() || last {
+        if !arrivals.send(Arrival { at, message }) || last {
             return;
         }
     }

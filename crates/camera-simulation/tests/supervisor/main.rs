@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cam_recorder_camera_process::READING_LIMIT;
 use cam_recorder_camera_protocol::{
     CameraError, CounterReport, ExitReason, FromCameras, Hello, MonotonicNanos, ReleaseReport,
     StartCapture, VERSION, encode,
@@ -350,6 +351,68 @@ fn a_pulse_ends_once_and_only_then_the_next_one_begins() {
             .all(|event| matches!(event, Event::Counters(_)))
     );
     assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+}
+
+/// A thread of the supervisor reads all the time, which must not look as if the
+/// recorder did.
+#[test]
+fn the_cameras_end_themselves_if_the_recorder_hangs() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    process.pulse_acknowledgement(FOREVER).unwrap();
+    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
+    // From here on the recorder does nothing.
+    let id = process.id().to_string();
+    let hung = Instant::now();
+    eventually("the end of the camera process", || {
+        has_ended(&id).then_some(())
+    });
+    assert!(hung.elapsed() + Duration::from_secs(1) >= READING_LIMIT);
+    assert!(bench.board().is_safe());
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Reason(ExitReason::RecorderNotReading));
+    assert_eq!(end.outputs, Outputs::Safe);
+    // Everything that was finished before is still there.
+    let groups: Vec<_> = groups(end.events).collect();
+    assert_eq!(groups.len(), 4);
+    for (pulse, group) in (1..).zip(&groups) {
+        assert_group(group, pulse);
+    }
+}
+
+#[test]
+fn a_recorder_that_is_busy_for_seconds_gets_everything_afterwards() {
+    let bench = Bench::new();
+    let script = Script {
+        front_input_flutter: Some(Duration::from_micros(200)),
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    let start = StartCapture {
+        watch_front_input: true,
+        ..START
+    };
+    capture(&mut process, &request(2), 40, start).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let mut pulses = 1..=100;
+    let mut last = MonotonicNanos(0);
+    while !pulses.is_empty() {
+        match next(&mut process).unwrap() {
+            Event::Group(group) => assert_group(&group, pulses.next().unwrap()),
+            Event::Input(samples) => {
+                for sample in samples {
+                    assert!(sample.at > last);
+                    last = sample.at;
+                }
+            }
+            Event::Started(Ok(_)) | Event::InputPaused { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(process.finish().outputs, Outputs::Safe);
 }
 
 #[test]
