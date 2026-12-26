@@ -81,6 +81,9 @@ impl Emulator {
         let mut before = tcgetattr(&program_side).unwrap();
         // Another program may have left this on. It turns 0x83 into Ctrl+C.
         before.input_modes |= InputModes::ISTRIP;
+        // Differs from what the recorder sets.
+        before.special_codes[SpecialCodeIndex::VMIN] = 4;
+        before.special_codes[SpecialCodeIndex::VTIME] = 3;
         tcsetattr(&program_side, OptionalActions::Now, &before).unwrap();
 
         let mut command = Command::new(std::env::current_exe().unwrap());
