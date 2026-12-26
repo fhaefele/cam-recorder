@@ -191,7 +191,8 @@ impl SlotWriter<'_> {
     /// Ends the right to write and returns the message for the recorder.
     ///
     /// Images that were not written completely are left out of the message. If
-    /// the system does not end the right to write, this process ends, as it does
+    /// the system does not end the right to write, this process ends with
+    /// [`WRITABLE_MEMORY_EXIT_CODE`](crate::WRITABLE_MEMORY_EXIT_CODE), as it does
     /// when the writer is dropped.
     #[must_use = "the recorder gets the slot back only with this message"]
     pub fn finish(mut self) -> FilledSlot {

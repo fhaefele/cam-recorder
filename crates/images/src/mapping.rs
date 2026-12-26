@@ -2,14 +2,12 @@ use std::{
     io,
     ops::Range,
     os::fd::{AsFd, OwnedFd},
-    process,
     ptr::{self, NonNull},
     sync::atomic::AtomicU64,
     thread,
 };
 
 use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
     fs::{self, MemfdFlags, SealFlags},
     io::Errno,
     mm::{self, Advice, MapFlags, MprotectFlags, ProtFlags},
@@ -181,11 +179,11 @@ impl Mapping {
     /// Makes the given bytes, which must be whole pages, read-only again.
     ///
     /// The system can refuse this, for example if the process has too many
-    /// memory areas. The process ends then, because it could change images that
-    /// the recorder keeps.
+    /// memory areas. The process ends then with [`WRITABLE_MEMORY_EXIT_CODE`],
+    /// because it could change images that the recorder keeps.
     pub fn forbid_writes(&self, part: Range<usize>) {
-        if let Err(error) = self.protect(part, MprotectFlags::READ) {
-            end_process(&format!("cannot make image memory read-only: {error}\n"));
+        if self.protect(part, MprotectFlags::READ).is_err() {
+            end_process();
         }
     }
 
@@ -227,15 +225,18 @@ impl Drop for Mapping {
     }
 }
 
-/// Ends the process without returning to the caller or running its destructors.
-fn end_process(reason: &str) -> ! {
-    let stderr = io::stderr();
-    // Nobody may be reading the messages, and waiting would delay the end.
-    let mut ready = [PollFd::new(&stderr, PollFlags::OUT)];
-    if poll(&mut ready, Some(&Timespec::default())) == Ok(1) {
-        let _ = rustix::io::write(&stderr, reason.as_bytes());
-    }
-    process::abort()
+/// The camera process ends with this code if the system refuses to make image
+/// memory read-only again.
+///
+/// The code is the only sign of the reason. Writing a message could wait for
+/// whoever reads the output of the process, or for others that write to it, and
+/// the recorder can take back the slots only after the process has ended.
+pub const WRITABLE_MEMORY_EXIT_CODE: i32 = 71;
+
+/// Ends all threads at once. No destructor, exit handler or signal handler runs.
+fn end_process() -> ! {
+    // SAFETY: This takes no pointer and does not return.
+    unsafe { libc::_exit(WRITABLE_MEMORY_EXIT_CODE) }
 }
 
 #[cfg(all(test, not(miri)))]

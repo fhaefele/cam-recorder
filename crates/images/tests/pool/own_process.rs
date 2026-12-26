@@ -1,17 +1,20 @@
 //! Tests that need a process without the pools or threads of other tests.
 
 use std::{
-    env, fs, io,
+    env, fs,
     os::unix::process::ExitStatusExt,
     process::{Command, Output},
     thread,
 };
 
-use cam_recorder_images::{AllocateError, SlotWriter};
+use cam_recorder_images::{AllocateError, SlotWriter, WRITABLE_MEMORY_EXIT_CODE};
 use cam_recorder_model::{CameraName::Camera1, PixelFormat::Mono8};
 use rustix::process::{DumpableBehavior, Resource, Rlimit, set_dumpable_behavior, setrlimit};
 
-use crate::synthetic::{allocate, connect, layout};
+use crate::{
+    synthetic::{allocate, connect, layout},
+    system_calls::{Answer, Rule, answer_calls, refuse},
+};
 
 const ALONE: &str = "CAM_RECORDER_IMAGES_TEST_ALONE";
 
@@ -61,56 +64,14 @@ fn a_system_without_free_threads_gives_an_error() {
     });
 }
 
-/// From now on, the system answers this call of this thread with "out of
-/// memory". `third` limits that to calls with this third argument.
-fn refuse(call: libc::c_long, third: Option<libc::c_int>) {
-    const NUMBER: u32 = 0;
-    const THIRD_ARGUMENT: u32 = 32;
-    let step = |code: u32, k, jt, jf| libc::sock_filter {
-        code: code as u16,
-        jt,
-        jf,
-        k,
-    };
-    let load = |offset| step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, offset, 0, 0);
-    let unless_equal = |value, skipped| {
-        let code = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
-        step(code, value, 0, skipped)
-    };
-    let answer = |value| step(libc::BPF_RET | libc::BPF_K, value, 0, 0);
-    let mut program = match third {
-        Some(third) => vec![
-            load(NUMBER),
-            unless_equal(call as u32, 3),
-            load(THIRD_ARGUMENT),
-            unless_equal(third as u32, 1),
-        ],
-        None => vec![load(NUMBER), unless_equal(call as u32, 1)],
-    };
-    program.push(answer(libc::SECCOMP_RET_ERRNO | libc::ENOMEM as u32));
-    program.push(answer(libc::SECCOMP_RET_ALLOW));
-    let program = libc::sock_fprog {
-        len: program.len() as u16,
-        filter: program.as_mut_ptr(),
-    };
-    // SAFETY: The kernel copies the program, which is valid during the call. It
-    // only makes system calls fail.
-    let done = unsafe {
-        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-            && libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER,
-                &raw const program,
-            ) == 0
-    };
-    assert!(done, "{}", io::Error::last_os_error());
-}
-
 /// Ends the use of a slot between two other open ones while the system does not
 /// make it read-only.
+///
+/// Every system call after that, except the one that ends the process, ends it in
+/// another way. The end can therefore not wait for anything.
 fn assert_ends_process(name: &str, end: impl FnOnce(SlotWriter)) {
     let output = output_of(name, || {
-        // No crash report for an end that is expected.
+        // No crash report if this fails.
         set_dumpable_behavior(DumpableBehavior::NotDumpable).unwrap();
         let pool = allocate(layout(&[(Camera1, 64, 64, Mono8)]), 3).unwrap();
         let camera_side = connect(&pool);
@@ -118,16 +79,22 @@ fn assert_ends_process(name: &str, end: impl FnOnce(SlotWriter)) {
             camera_side.add_grant(pool.grant().unwrap()).unwrap();
             camera_side.begin().unwrap()
         });
-        refuse(libc::SYS_mprotect, Some(libc::PROT_READ));
+        let read_only = Rule {
+            call: libc::SYS_mprotect,
+            third: Some(libc::PROT_READ),
+            answer: Answer::OutOfMemory,
+        };
+        let exit = Rule {
+            call: libc::SYS_exit_group,
+            third: None,
+            answer: Answer::Usual,
+        };
+        answer_calls(&[read_only, exit], Answer::End);
         end(second);
     });
     let Some(output) = output else { return };
-    let messages = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{messages}");
-    assert!(
-        messages.contains("cannot make image memory read-only: Cannot allocate memory"),
-        "{messages}"
-    );
+    assert_eq!(output.status.signal(), None);
+    assert_eq!(output.status.code(), Some(WRITABLE_MEMORY_EXIT_CODE));
 }
 
 #[test]
@@ -163,7 +130,7 @@ fn a_pool_that_stays_mapped_is_read_only() {
                 .count()
         };
         assert_eq!(writable(), 1);
-        refuse(libc::SYS_munmap, None);
+        refuse(libc::SYS_munmap);
         drop(camera_side);
         assert_eq!(writable(), 0);
     });
