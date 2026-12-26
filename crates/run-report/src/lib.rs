@@ -55,7 +55,7 @@ use cam_recorder_events::{Event, SessionEnd, UnknownEnd};
 use cam_recorder_recording::open_regular_no_link;
 use directory::{Entry, EntryKind, FileState, LOG_NAME, Listing, Purpose};
 use history::History;
-use problems::Problems;
+use problems::{Problems, plural};
 use std::{
     collections::{BTreeSet, HashSet},
     io::{self, BufReader},
@@ -269,8 +269,8 @@ impl RunReport {
         let history = &self.log.history;
         if history.lines_left_out > 0 {
             self.problems.error(format!(
-                "The log has more recordings than this report has room for: {} lines were left out",
-                history.lines_left_out
+                "The log has more recordings than this report has room for: {} left out",
+                plural(history.lines_left_out, "line was", "lines were")
             ));
         }
         let unknown = history.unknown_events.total();
@@ -281,7 +281,8 @@ impl RunReport {
                 .map(|(name, _)| name)
                 .collect();
             self.problems.warning(format!(
-                "The log has {unknown} events that this version does not know: {}",
+                "The log has {} that this version does not know: {}",
+                plural(unknown, "event", "events"),
                 names.join(", ")
             ));
         }

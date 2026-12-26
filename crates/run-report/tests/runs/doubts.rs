@@ -623,7 +623,9 @@ fn a_skipped_frame_trigger_makes_the_recordings_of_its_acquisition_doubtful() {
     let report = run.report();
     assert_eq!(states(&report), [("before", Doubtful), ("after", Valid)]);
     assert_eq!(report.outcome(), Outcome::Doubtful);
-    assert!(reason(&report, 0).starts_with("camera SYN-C skipped 1 Frame Triggers"));
+    assert!(
+        reason(&report, 0).starts_with("camera SYN-C skipped 1 Frame Trigger in acquisition 1, as")
+    );
     // The files call themselves valid, so somebody has to look.
     assert!(report.has_errors());
     let text = report.text();

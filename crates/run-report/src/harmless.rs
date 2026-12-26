@@ -4,7 +4,7 @@
 //! lists, a word of a later version and a kind of event that is added here
 //! without a decision, for which this module does not even compile.
 
-use crate::{counters, timing::Irregularity};
+use crate::{counters, problems::plural, timing::Irregularity};
 use cam_recorder_events::{
     Acknowledgement, AcknowledgementOutput, AcknowledgementPhase, AcknowledgementRoute,
     AcquisitionStopped, CameraTimings, CounterErrors, Decision, DrainReason, EventBody, FrameLoss,
@@ -177,8 +177,8 @@ impl Meaning {
                 Self::Trouble("the time before a request is covered by frames again".into())
             }
             EventBody::RecoveryComplete(event) => Self::Trouble(format!(
-                "the cameras run again after {} attempts",
-                event.episode.episode_attempts
+                "the cameras run again after {}",
+                plural(event.episode.episode_attempts, "attempt", "attempts")
             )),
             EventBody::RecoveryCancelled(event) => {
                 Self::Trouble(format!("the session was ended: {}", event.reason))
@@ -393,7 +393,10 @@ fn acquisition_stopped(event: &AcquisitionStopped) -> Meaning {
             ),
             (
                 event.observation_losses == 0,
-                format!("{} frames were lost", event.observation_losses),
+                format!(
+                    "{} lost",
+                    plural(event.observation_losses, "frame was", "frames were")
+                ),
             ),
             (
                 different.next().is_none(),
@@ -434,7 +437,11 @@ fn stopped(event: &Stopped) -> [(bool, String); 3] {
         ),
         (
             event.outstanding_segments == 0,
-            format!("{} recordings are unfinished", event.outstanding_segments),
+            plural(
+                event.outstanding_segments,
+                "recording is unfinished",
+                "recordings are unfinished",
+            ),
         ),
     ]
 }

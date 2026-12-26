@@ -3,7 +3,11 @@
 //! A fault is only harmless for a recording if it is known that it happened
 //! after the frames of that recording. Everything else raises doubt.
 
-use crate::{clock::Position, counters};
+use crate::{
+    clock::Position,
+    counters,
+    problems::{plural, shortened},
+};
 use cam_recorder_events::{
     EventBody, Fault, FaultEvidence, FrameLoss, IntegrityCounters, Record, SkippedFrameTriggers,
 };
@@ -313,13 +317,13 @@ impl Acquisition {
                  {index}, but its counts do not show it"
             ),
             Some(missing) if missing > located => format!(
-                "camera {camera} skipped {missing} Frame Triggers in acquisition {index} \
-                 by {at}, and nothing tells for each of them which recordings it affects"
+                "camera {camera} skipped {} in acquisition {index}, as {at} counts, and \
+                 nothing tells which recordings that affects",
+                plural(missing, "Frame Trigger", "Frame Triggers")
             ),
             Some(_) => return,
         };
-        self.everywhere
-            .get_or_insert(crate::problems::shortened(doubt));
+        self.everywhere.get_or_insert(shortened(doubt));
     }
 }
 
