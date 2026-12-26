@@ -1,15 +1,17 @@
 //! The view of a running recording on stdout and stderr.
 
+mod panics;
 mod render;
 mod shorten;
 mod stream;
 
+pub use panics::PanicReports;
 pub use render::EventRenderer;
 pub use stream::StatusStream;
 
 use crate::{
-    Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style, camera_output, json,
-    report,
+    Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style,
+    camera_output::CameraLines, json, report,
 };
 use serde::Serialize;
 
@@ -146,16 +148,21 @@ impl RecordStatus {
     }
 
     /// Reports a session that stopped without an error, and returns its outcome.
+    /// Its totals are those of the event `shutdown-complete`. Without that event
+    /// the session has not stopped properly, which is a failure.
     ///
     /// `artifact_paths` are the valid and invalid recordings in the order of
     /// their acceptance. `run_directory` is `None` if the directory was removed
     /// because nothing was requested.
-    pub fn finished(
-        &mut self,
-        summary: RecordingSummary,
-        run_directory: Option<&str>,
-        artifact_paths: &[String],
-    ) -> Outcome {
+    pub fn finished(&mut self, run_directory: Option<&str>, artifact_paths: &[String]) -> Outcome {
+        let Some(summary) = self.summary else {
+            let reason = "the session ended without its totals";
+            return self.failed(&Failure::new(
+                Outcome::RecordingFailed,
+                "Recording failed",
+                reason,
+            ));
+        };
         let outcome = Outcome::of_session(&summary);
         match &self.form {
             Form::Text(renderer) => {
@@ -209,10 +216,22 @@ impl RecordStatus {
     /// Shows on stderr what the camera program printed. The camera library
     /// writes there whatever it likes, so this never reaches stdout. It is not
     /// in the session log either, whose readers know every kind of line.
+    ///
+    /// If stderr is not read in time, these lines are left out first.
     pub fn camera_output(&mut self, text: &str) {
-        if let Some(lines) = camera_output(text) {
-            self.errors.send_text(lines);
+        let CameraLines { omitted, shown } = CameraLines::of(text);
+        if omitted > 0 {
+            self.errors.leave_out(omitted);
         }
+        for line in shown {
+            self.errors.send_extra(line);
+        }
+    }
+
+    /// Sends the panics of all threads to stderr like every other line, as long
+    /// as the result exists. No thread then waits for a reader to fail.
+    pub fn report_panics(&self) -> PanicReports {
+        PanicReports::start(self.errors.share())
     }
 
     /// Gives the readers at most 0.25 seconds each to take the rest.

@@ -6,13 +6,26 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Where the writer thread puts the lines.
 pub(crate) trait Sink: Send + 'static {
+    /// Called first, on the writer thread.
+    fn start(&mut self) {}
+
     /// Writes one complete line, including its line end.
     fn write_line(&mut self, line: &[u8]) -> io::Result<()>;
+
+    /// Writes a line that nothing depends on, or leaves it out. `is_late` means
+    /// that the queue is being closed and has no more time for it.
+    fn write_extra(&mut self, line: &[u8], _is_late: bool) -> io::Result<()> {
+        self.write_line(line)
+    }
+
+    /// Hears that this many extra lines are missing between the lines before
+    /// and after this call.
+    fn leave_out(&mut self, _lines: u64) {}
 
     /// Called once after the last line, unless writing failed.
     fn finish(&mut self) -> io::Result<()> {
@@ -30,10 +43,17 @@ pub(crate) enum Stop {
     Failed(Arc<io::Error>),
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Limits {
     pub lines: usize,
     pub bytes: usize,
 }
+
+/// Extra lines wait in the same queue but never take the room of the others.
+const EXTRA: Limits = Limits {
+    lines: 1000,
+    bytes: 1024 * 1024,
+};
 
 /// A bounded queue with a writer thread of its own.
 ///
@@ -41,6 +61,9 @@ pub(crate) struct Limits {
 /// caller waits for no destination. The first line that cannot be accepted
 /// ends the queue: the destination gets an unbroken beginning of all offered
 /// lines, never a sequence with a hole.
+///
+/// Only extra lines, which nothing depends on, can be left out. The destination
+/// hears where and how many.
 pub(crate) struct LineQueue {
     shared: Arc<Shared>,
     limits: Limits,
@@ -53,15 +76,42 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
-    waiting: VecDeque<Vec<u8>>,
-    /// Bytes of the waiting lines and of the line that is being written.
-    bytes: usize,
+    waiting: VecDeque<Entry>,
+    lines: Waiting,
+    extra: Waiting,
     offered: u64,
     written: u64,
     stop: Option<Stop>,
     closing: bool,
+    /// When extra lines are no longer written, once the queue is being closed.
+    late: Option<Instant>,
     /// The writer thread is done, with the result of [`Sink::finish`].
     ended: Option<Result<(), Arc<io::Error>>>,
+}
+
+enum Entry {
+    Line(Vec<u8>),
+    Extra(Vec<u8>),
+    LeftOut(u64),
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// Without the line that is being written.
+    lines: usize,
+    /// With the line that is being written.
+    bytes: usize,
+}
+
+impl Waiting {
+    fn has_room(&self, line: &[u8], limits: Limits) -> bool {
+        self.lines < limits.lines && self.bytes.saturating_add(line.len()) <= limits.bytes
+    }
+
+    fn add(&mut self, line: &[u8]) {
+        self.lines += 1;
+        self.bytes += line.len();
+    }
 }
 
 /// The state of a queue when it was closed.
@@ -71,6 +121,15 @@ pub(crate) struct Closed {
     pub stop: Option<Stop>,
     /// Nothing if the writer thread was still busy.
     pub finished: Option<Result<(), Arc<io::Error>>>,
+}
+
+impl State {
+    fn leave_out(&mut self, lines: u64) {
+        match self.waiting.back_mut() {
+            Some(Entry::LeftOut(before)) => *before += lines,
+            _ => self.waiting.push_back(Entry::LeftOut(lines)),
+        }
+    }
 }
 
 impl Shared {
@@ -99,16 +158,38 @@ impl LineQueue {
         if let Some(stop) = &state.stop {
             return Err(stop.clone());
         }
-        if state.waiting.len() >= self.limits.lines
-            || state.bytes.saturating_add(line.len()) > self.limits.bytes
-        {
+        if !state.lines.has_room(&line, self.limits) {
             state.stop = Some(Stop::Full);
             return Err(Stop::Full);
         }
-        state.bytes += line.len();
-        state.waiting.push_back(line);
+        state.lines.add(&line);
+        state.waiting.push_back(Entry::Line(line));
         self.shared.changed.notify_all();
         Ok(())
+    }
+
+    /// Offers a line that is left out if too many others wait.
+    pub fn offer_extra(&self, line: Vec<u8>) {
+        let mut state = self.shared.lock();
+        if state.stop.is_some() {
+            return;
+        }
+        if state.extra.has_room(&line, EXTRA) {
+            state.extra.add(&line);
+            state.waiting.push_back(Entry::Extra(line));
+        } else {
+            state.leave_out(1);
+        }
+        self.shared.changed.notify_all();
+    }
+
+    /// Tells the destination that extra lines are missing here.
+    pub fn leave_out(&self, lines: u64) {
+        let mut state = self.shared.lock();
+        if state.stop.is_none() {
+            state.leave_out(lines);
+            self.shared.changed.notify_all();
+        }
     }
 
     /// Counts a line that cannot be offered and ends the queue. Returns why the
@@ -126,9 +207,11 @@ impl LineQueue {
     /// Accepts no further line and waits at most `timeout` for the others.
     ///
     /// A writer thread that hangs in the destination is left behind.
-    pub fn close(self, timeout: Duration) -> Closed {
+    pub fn close(&self, timeout: Duration) -> Closed {
         let mut state = self.shared.lock();
         state.closing = true;
+        // The other half is for the lines that matter.
+        state.late = Some(Instant::now() + timeout / 2);
         self.shared.changed.notify_all();
         let (state, _) = self
             .shared
@@ -152,6 +235,7 @@ impl Drop for LineQueue {
 }
 
 fn write_lines(shared: &Shared, sink: &mut impl Sink) {
+    sink.start();
     let result = loop {
         let mut state = shared.lock();
         while state.waiting.is_empty() && !state.closing {
@@ -160,19 +244,36 @@ fn write_lines(shared: &Shared, sink: &mut impl Sink) {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        let Some(line) = state.waiting.pop_front() else {
-            drop(state);
+        let entry = state.waiting.pop_front();
+        match &entry {
+            Some(Entry::Line(_)) => state.lines.lines -= 1,
+            Some(Entry::Extra(_)) => state.extra.lines -= 1,
+            Some(Entry::LeftOut(_)) | None => {}
+        }
+        let is_late = state.late.is_some_and(|late| Instant::now() >= late);
+        drop(state);
+        let Some(entry) = entry else {
             break contained(|| sink.finish()).map_err(Arc::new);
         };
-        drop(state);
 
-        let written = contained(|| sink.write_line(&line));
+        let written = contained(|| match &entry {
+            Entry::Line(line) => sink.write_line(line),
+            Entry::Extra(line) => sink.write_extra(line, is_late),
+            Entry::LeftOut(lines) => {
+                sink.leave_out(*lines);
+                Ok(())
+            }
+        });
         let mut state = shared.lock();
         match written {
-            Ok(()) => {
-                state.written += 1;
-                state.bytes -= line.len();
-            }
+            Ok(()) => match entry {
+                Entry::Line(line) => {
+                    state.written += 1;
+                    state.lines.bytes -= line.len();
+                }
+                Entry::Extra(line) => state.extra.bytes -= line.len(),
+                Entry::LeftOut(_) => {}
+            },
             Err(error) => {
                 let error = Arc::new(error);
                 state.stop = Some(Stop::Failed(Arc::clone(&error)));

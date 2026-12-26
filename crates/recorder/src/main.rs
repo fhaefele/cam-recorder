@@ -1,7 +1,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use cam_recorder::{
-    Cameras, DiscoveryError, FinishedSession, HardwareFindings, Inventory, RecordError,
+    Cameras, Controls, DiscoveryError, FinishedSession, HardwareFindings, Inventory, RecordError,
 };
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::RecordStatus;
@@ -28,6 +28,7 @@ impl Cameras for NotConnected {
     fn record(
         &mut self,
         _: LoadedSession,
+        _: Controls<'_>,
         _: &mut RecordStatus,
     ) -> Result<FinishedSession, RecordError> {
         Err(DiscoveryError::Failed(REASON.into()).into())
