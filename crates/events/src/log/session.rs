@@ -489,7 +489,8 @@ impl LoggedRecording {
     }
 
     /// Takes the facts of a later event about this recording, or tells what
-    /// they contradict. An event about no segment changes nothing.
+    /// they contradict. A result counts even then. An event about no segment
+    /// changes nothing.
     pub fn observe(&mut self, body: &EventBody) -> Result<(), Conflict> {
         if let Some(segment) = body.segment() {
             agree(self.segment == *segment, Conflict::Acceptance)?;
@@ -521,13 +522,16 @@ impl LoggedRecording {
             EventBody::WriterComplete(complete) => {
                 agree(complete.path == reserved, Conflict::RecordingPath)?;
                 let valid = complete.validity == Validity::Valid;
-                let verdict = self.capture_valid.ok_or(Conflict::NoVerdict)?;
-                agree(verdict == valid, Conflict::Verdict)?;
-                self.settle(if valid {
+                let verdict = match self.capture_valid {
+                    None => Err(Conflict::NoVerdict),
+                    Some(verdict) => agree(verdict == valid, Conflict::Verdict),
+                };
+                let settled = self.settle(if valid {
                     RecordingResult::Valid
                 } else {
                     RecordingResult::Invalid
-                })?;
+                });
+                verdict.and(settled)?;
             }
             EventBody::WriterFailure(_) => self.settle(RecordingResult::Failed)?,
             EventBody::SegmentIncompleteQueued(queued) => {
