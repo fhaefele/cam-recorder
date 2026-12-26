@@ -2,14 +2,15 @@
 
 use std::{
     collections::BTreeSet,
-    ops::Deref,
+    ops::{Deref, Range},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use cam_recorder_timing::{
-    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
-    GroupStatus, OtherCapture, PairingFault, PulseRun, QuietBoundary, Refused, Unsettled,
+    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureGroups, CaptureId,
+    Delivery, FrameRate, GroupStatus, InvalidSegment, OtherCapture, PairingFault, PulseRun,
+    QuietBoundary, SegmentProof, Unsettled,
 };
 
 /// Time of the first pulse on the clock of the frame grabber.
@@ -73,6 +74,8 @@ pub struct Run {
     capture: CaptureId,
     rate_hz: f64,
     run: PulseRun,
+    /// What the run has handed out for each group.
+    groups: Vec<CaptureGroups>,
 }
 
 impl Deref for Run {
@@ -88,12 +91,28 @@ impl Run {
         &mut self,
         deliveries: &[Option<Delivery>],
     ) -> Result<GroupStatus, PairingFault> {
-        self.run
-            .observe(self.capture, deliveries)
-            .map_err(|refused| match refused {
-                Refused::Failed(fault) => fault,
-                Refused::OtherCapture(other) => panic!("{other}"),
-            })
+        let received = self.run.observe(self.capture, deliveries).unwrap();
+        self.groups.push(received.group);
+        received.status
+    }
+
+    /// Groups that this run has received.
+    pub fn segment(&self, groups: Range<u64>) -> CaptureGroups {
+        let group = |number: u64| &self.groups[number as usize];
+        let first = group(groups.start).clone();
+        if groups.is_empty() {
+            return first.before(groups.start);
+        }
+        first.through(group(groups.end - 1)).unwrap()
+    }
+
+    pub fn judge(&self, groups: Range<u64>) -> Result<SegmentProof, InvalidSegment> {
+        self.run.judge(&self.segment(groups))
+    }
+
+    /// The same for groups of any run.
+    pub fn judge_segment(&self, segment: &CaptureGroups) -> Result<SegmentProof, InvalidSegment> {
+        self.run.judge(segment)
     }
 
     /// The counts do not settle.
@@ -161,6 +180,7 @@ impl Rig {
             capture: self.capture,
             rate_hz: self.rate_hz,
             run: PulseRun::begin(self.capture, self.rate(), &timings, baseline).unwrap(),
+            groups: Vec::new(),
         }
     }
 

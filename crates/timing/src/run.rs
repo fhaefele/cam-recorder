@@ -1,9 +1,9 @@
-use std::{fmt, ops::Range, time::Duration};
+use std::{fmt, time::Duration};
 
 use crate::{
-    AuditDecision, CameraTiming, CaptureId, Delivery, FrameRate, GroupStatus, Inconclusive,
-    OtherCapture, PairingFault, PairingMonitor, PulseCountError, QuietBoundary, Refused, Unsettled,
-    pulses::PulseAudit,
+    AuditDecision, CameraTiming, CaptureGroups, CaptureId, Delivery, FrameRate, GroupStatus,
+    Inconclusive, OtherCapture, PairingFault, PairingMonitor, PulseCountError, QuietBoundary,
+    Refused, Unsettled, pulses::PulseAudit,
 };
 
 /// What is known now about the pairing of a recorded segment.
@@ -23,23 +23,24 @@ pub enum SegmentProof {
     Refuted,
 }
 
-/// The groups cannot be those of a segment, so there is nothing to judge.
+/// The groups cannot be those of a segment of this run, so there is nothing to judge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvalidSegment {
+    OtherCapture(OtherCapture),
     Empty,
     /// The segment contains groups from before the expected time was known.
     Settling,
-    /// The monitor has not seen all groups of the segment.
-    NotReceived,
 }
 
 impl fmt::Display for InvalidSegment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Empty => "the segment has no groups",
-            Self::Settling => "the segment contains groups that were received while settling",
-            Self::NotReceived => "the segment contains groups that were not received",
-        })
+        match self {
+            Self::OtherCapture(other) => other.fmt(f),
+            Self::Empty => f.write_str("the segment has no groups"),
+            Self::Settling => {
+                f.write_str("the segment contains groups that were received while settling")
+            }
+        }
     }
 }
 
@@ -74,6 +75,15 @@ impl fmt::Display for WrongBaseline {
 
 impl std::error::Error for WrongBaseline {}
 
+/// A group that a [`PulseRun`] has taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct ReceivedGroup {
+    /// Names the group when a segment with it is [judged](PulseRun::judge).
+    pub group: CaptureGroups,
+    pub status: Result<GroupStatus, PairingFault>,
+}
+
 /// Everything that is known about the frames between one start of the pulses and
 /// their stop.
 ///
@@ -82,8 +92,9 @@ impl std::error::Error for WrongBaseline {}
 /// valid. Begin a new run for every start.
 ///
 /// Evidence of two runs cannot be mixed: every group and every reading names the
-/// [`CaptureId`] of the start that it belongs to. Anything that names another one is
-/// refused and changes nothing, so a caller can drop it and go on.
+/// [`CaptureId`] of the start that it belongs to, and so do the [groups](CaptureGroups) of a
+/// segment. Anything that names another one is refused and changes nothing, so a caller can
+/// drop it and go on.
 ///
 /// ```compile_fail,E0382
 /// # use cam_recorder_timing::{CameraTiming, CaptureId, FrameRate, PulseRun, QuietBoundary};
@@ -99,7 +110,9 @@ pub struct PulseRun {
     pairing: PairingMonitor,
     pulses: PulseAudit,
     audit: Option<AuditDecision>,
-    /// Frames of each camera that were passed on, also after a fault.
+    /// Groups that were passed on, also after a fault.
+    received: u64,
+    /// Frames of each camera in them.
     observed: Vec<u64>,
 }
 
@@ -132,11 +145,14 @@ impl PulseRun {
             pairing,
             pulses: PulseAudit::begin(rate, baseline),
             audit: None,
+            received: 0,
             observed: vec![0; cameras],
         })
     }
 
     /// Judges the next group, see [`PairingMonitor::observe`].
+    ///
+    /// The group is counted and named even if it shows a fault.
     ///
     /// # Panics
     ///
@@ -145,13 +161,15 @@ impl PulseRun {
         &mut self,
         capture: CaptureId,
         deliveries: &[Option<Delivery>],
-    ) -> Result<GroupStatus, Refused<PairingFault>> {
+    ) -> Result<ReceivedGroup, OtherCapture> {
         self.capture.accept(capture)?;
+        let group = CaptureGroups::one(self.capture, self.received);
+        self.received += 1;
         let status = self.pairing.observe(deliveries);
         for (observed, delivery) in self.observed.iter_mut().zip(deliveries) {
             *observed += u64::from(delivery.is_some());
         }
-        status.map_err(Refused::Failed)
+        Ok(ReceivedGroup { group, status })
     }
 
     /// Follows the pulse counter while pulses are generated, so that no wrap is
@@ -229,8 +247,7 @@ impl PulseRun {
         self.pulses.contradicts(&self.observed, fault, must_agree)
     }
 
-    /// Decides about the segment with these groups, counted from the start of the
-    /// pulses.
+    /// Decides about the segment with these groups of this run.
     ///
     /// - A fault inside the segment or before it refutes it.
     /// - A [contradiction](Self::has_contradiction) between counts and timestamps
@@ -238,7 +255,10 @@ impl PulseRun {
     /// - A comparison that agrees about the whole run proves all other groups.
     /// - Confirmed groups are proven, unless a later fault
     ///   [takes their proof away](PairingFault::keeps_confirmed).
-    pub fn judge(&self, groups: Range<u64>) -> Result<SegmentProof, InvalidSegment> {
+    pub fn judge(&self, segment: &CaptureGroups) -> Result<SegmentProof, InvalidSegment> {
+        let own = self.capture.accept(segment.capture());
+        own.map_err(InvalidSegment::OtherCapture)?;
+        let groups = segment.numbers();
         let pairing = &self.pairing;
         if groups.is_empty() {
             return Err(InvalidSegment::Empty);
@@ -249,9 +269,6 @@ impl PulseRun {
         let fault = pairing.fault();
         if fault.is_some_and(|fault| groups.end > fault.first_group()) {
             return Ok(SegmentProof::Refuted);
-        }
-        if groups.end > pairing.received_groups() {
-            return Err(InvalidSegment::NotReceived);
         }
         if self.has_contradiction() {
             return Ok(SegmentProof::Refuted);

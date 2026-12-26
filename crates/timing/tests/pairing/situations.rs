@@ -982,6 +982,31 @@ fn a_stop_decides_once_and_only_about_its_own_run() {
 }
 
 #[test]
+fn a_segment_cannot_be_judged_by_another_run() {
+    // Both runs have received a group of this number, and it is right in one of them.
+    let skipping = Camera::steady(24).skipping(&[22]);
+    let first = Rig::at(200.0, vec![Camera::steady(24), skipping]);
+    let second = Rig::at(200.0, vec![Camera::steady(23); 2]);
+    let (mut run, _, _) = play(&first);
+    let (other_run, _, _) = play(&second);
+    let segment = run.segment(22..23);
+    assert!(first.is_torn(22));
+    first.stop(&mut run);
+    assert_eq!(run.judge_segment(&segment), Ok(SegmentProof::Refuted));
+    let other = OtherCapture {
+        expected: second.capture,
+        received: first.capture,
+    };
+    assert_eq!(
+        other_run.judge_segment(&segment),
+        Err(InvalidSegment::OtherCapture(other))
+    );
+    assert_eq!(judge(22..23, &other_run), SegmentProof::Proven);
+    // Groups of two runs make no segment.
+    assert!(other_run.segment(20..21).through(&segment).is_err());
+}
+
+#[test]
 fn a_delay_while_settling_sets_no_limit_for_another_cameras_loss() {
     // The first frames of camera 0 make the frames of camera 1 look one pulse late.
     let delayed = Camera::steady(12).delayed(0, [18 * MS, 16 * MS]);
@@ -1395,8 +1420,10 @@ fn a_range_that_is_no_segment_is_an_error() {
     let (run, _) = settled(START + 5);
     let start = START as u64;
     let judged = |groups: Range<u64>| run.judge(groups);
+    // Joined in the wrong order.
+    let (first, last) = (run.segment(start..start + 1), run.segment(20..21));
+    assert_eq!(last.through(&first).unwrap().numbers(), 20..start + 1);
     assert_eq!(judged(start..start + 5), Ok(SegmentProof::Proven));
-    assert_eq!(judged(start..start + 6), Err(InvalidSegment::NotReceived));
     assert_eq!(judged(start + 2..start + 2), Err(InvalidSegment::Empty));
     assert_eq!(judged(0..start + 5), Err(InvalidSegment::Settling));
 }
