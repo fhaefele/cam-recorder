@@ -784,3 +784,18 @@ fn settings_that_are_gone_are_not_taken_for_settings_that_were_never_stored() {
     assert_eq!(errors_with(&[settings]), [""; 0]);
     assert_eq!(errors_with(&[]), [""; 0]);
 }
+
+#[test]
+fn an_unknown_source_of_frame_ids_is_an_error_with_and_without_losses() {
+    for name in ["valid.h5", "dropped-frame.h5"] {
+        let copy = Copy::of(name).patch(|bytes| {
+            let source = b"sdk-dma-number";
+            let mut parts = bytes.windows(source.len());
+            let position = parts.position(|part| part == source).unwrap();
+            bytes[position] ^= 1;
+        });
+        let errors: Vec<_> = copy.problems();
+        let problem = "Camera_1: unsupported identifier provenance";
+        assert!(errors.iter().any(|p| p == problem), "{name} {errors:#?}");
+    }
+}

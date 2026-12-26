@@ -149,15 +149,16 @@ impl Timeline {
     }
 }
 
-/// Fails if the frame IDs of a camera that lost nothing do not follow each
-/// other. The Python recorder does not look for gaps in the numbers of pylon,
-/// so there they do not make its statement wrong.
-pub(crate) fn check_order(camera: &Camera) -> Result<()> {
-    let source = camera.frame_id_source.as_deref();
+/// Fails if nobody knows how the frame IDs count, or if those of a camera that
+/// lost nothing do not follow each other. The Python recorder does not look for
+/// gaps in the numbers of pylon, so there they do not make its statement wrong.
+pub(crate) fn check_order(camera: &Camera, lost_nothing: bool) -> Result<()> {
+    let Some(source) = camera.frame_id_source.as_deref() else {
+        return Ok(());
+    };
+    let counter = Counter::new(Some(source), 0)?;
     match &camera.frame_ids {
-        Some(ids) if source.is_some_and(|source| source != PYLON_IMAGE_NUMBER) => {
-            Counter::new(source, 0)?.check_sequence(ids)
-        }
+        Some(ids) if lost_nothing && source != PYLON_IMAGE_NUMBER => counter.check_sequence(ids),
         _ => Ok(()),
     }
 }
