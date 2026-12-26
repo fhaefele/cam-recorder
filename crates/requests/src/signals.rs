@@ -24,7 +24,7 @@ const SIGNAL_LIMIT: usize = 65;
 static PIPES: [AtomicPtr<Pipe>; SIGNAL_LIMIT] =
     [const { AtomicPtr::new(ptr::null_mut()) }; SIGNAL_LIMIT];
 
-/// What to do with a signal that ends the process after the terminal is restored.
+/// What happened on a fault before the terminal had to be restored first.
 static BEFORE_CRASH_HANDLER: [AtomicPtr<libc::sigaction>; SIGNAL_LIMIT] =
     [const { AtomicPtr::new(ptr::null_mut()) }; SIGNAL_LIMIT];
 
@@ -231,21 +231,26 @@ extern "C" fn at_exit() {
 
 extern "C" fn crash(signal: c_int, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
     terminal::restore_in_crash();
-    let before = BEFORE_CRASH_HANDLER[signal as usize].load(Ordering::Acquire);
-    // SAFETY: The action was stored before this handler was set and is never freed.
-    // `sigaction` may be called in a handler.
-    unsafe { libc::sigaction(signal, before, ptr::null_mut()) };
     let is_fault = matches!(
         signal,
         libc::SIGBUS | libc::SIGFPE | libc::SIGILL | libc::SIGSEGV
     );
     // SAFETY: The kernel passes a valid description to a handler with `SA_SIGINFO`.
     let sent_by_a_process = unsafe { (*info).si_code } <= 0;
-    // A fault happens again when this handler returns, with its real address.
-    if !is_fault || sent_by_a_process {
-        // SAFETY: `raise` may be called in a handler. The signal is blocked until
-        // the handler returns.
-        unsafe { libc::raise(signal) };
+    if is_fault && !sent_by_a_process {
+        // The fault happens again when this handler returns. Rust's own handler then
+        // tells whether a stack was full.
+        let before = BEFORE_CRASH_HANDLER[signal as usize].load(Ordering::Acquire);
+        // SAFETY: The action was stored before this handler was set and is never freed.
+        // `sigaction` may be called in a handler.
+        unsafe { libc::sigaction(signal, before, ptr::null_mut()) };
+    } else {
+        // SAFETY: Both functions may be called in a handler. The signal is blocked until
+        // the handler returns, and then ends the process.
+        unsafe {
+            libc::sigaction(signal, &action(libc::SIG_DFL, 0), ptr::null_mut());
+            libc::raise(signal);
+        }
     }
 }
 

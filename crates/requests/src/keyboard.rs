@@ -48,11 +48,11 @@ const FOREGROUND_CHECK: Timespec = Timespec {
 /// - when a signal ends the process, except for `SIGKILL`, and when the process
 ///   calls [`std::process::exit`];
 /// - while the recorder is suspended. Ctrl+Z suspends it like any other program,
-///   unless it is the configured key.
+///   unless it is the configured key. Nobody receives images in that time.
 ///
-/// Nothing can restore the terminal after `SIGKILL`. It then shows no typed text and
-/// sends sequences instead of control characters. Closing the window helps, and so
-/// does typing `stty sane; printf '\033[<u\033[?2004l'` and Enter.
+/// Nothing can restore the terminal after `SIGKILL`. It may then show no typed text,
+/// and it sends sequences instead of control characters until it is reset from the
+/// menu of its window or closed.
 ///
 /// # Blocking
 ///
