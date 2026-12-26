@@ -214,22 +214,74 @@ impl ImagePool {
         self.ledger.lock().usage()
     }
 
-    /// Frees the memory now, or returns the pool if leases still use it.
+    /// Frees the memory now, or returns the unchanged pool if that fails.
     ///
-    /// It succeeds once [`Self::usage`] shows no retained slot.
-    /// The system has the memory back once the camera process has dropped its
-    /// side too.
-    pub fn free(self) -> Result<(), Self> {
+    /// Leases prevent it until [`Self::usage`] shows no retained slot. The system
+    /// has the memory back once the camera process has dropped its side too. A
+    /// pool that is dropped instead does not report a failure.
+    pub fn free(self) -> Result<(), FreeError> {
         let Self {
             slots,
             ledger,
             pages,
         } = self;
-        Arc::try_unwrap(slots).map(drop).map_err(|slots| Self {
+        let pool = |slots| Self {
             slots,
             ledger,
             pages,
-        })
+        };
+        let slots = match Arc::try_unwrap(slots) {
+            Ok(slots) => slots,
+            Err(slots) => return Err(FreeError::ImagesInUse(pool(slots))),
+        };
+        let Slots {
+            id,
+            count,
+            layout,
+            memory,
+            mapping,
+        } = slots;
+        mapping
+            .unmap()
+            .map_err(|(mapping, source)| FreeError::System {
+                pool: pool(Arc::new(Slots {
+                    id,
+                    count,
+                    layout,
+                    memory,
+                    mapping,
+                })),
+                source,
+            })
+    }
+}
+
+/// The memory of a pool is still in use. The pool works as before.
+#[derive(Debug)]
+pub enum FreeError {
+    /// Leases keep images of the pool.
+    ImagesInUse(ImagePool),
+    /// The system did not take the memory back.
+    System { pool: ImagePool, source: io::Error },
+}
+
+impl fmt::Display for FreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ImagesInUse(_) => f.write_str("images of the pool are still in use"),
+            Self::System { pool, .. } => {
+                write!(f, "cannot free {} B of image memory", pool.bytes())
+            }
+        }
+    }
+}
+
+impl Error for FreeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ImagesInUse(_) => None,
+            Self::System { source, .. } => Some(source),
+        }
     }
 }
 

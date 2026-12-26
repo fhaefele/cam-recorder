@@ -80,6 +80,7 @@ dependencies = [
  "cam-recorder-config",
  "cam-recorder-images",
  "cam-recorder-model",
+ "libc",
  "rustix",
 ]
 

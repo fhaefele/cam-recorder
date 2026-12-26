@@ -2,10 +2,12 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    error::Error,
     io::{self, IoSliceMut},
     mem::MaybeUninit,
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
+    thread,
 };
 
 use cam_recorder_budget::{
@@ -14,7 +16,7 @@ use cam_recorder_budget::{
 };
 use cam_recorder_config::{DeclaredSession, Settings};
 use cam_recorder_images::{
-    AllocateError, BeginError, CameraPool, FilledSlot, ImageLease, ImagePool,
+    AllocateError, BeginError, CameraPool, FilledSlot, FreeError, ImageLease, ImagePool,
 };
 use cam_recorder_model::CameraName;
 use rustix::{
@@ -22,6 +24,11 @@ use rustix::{
     io::pwrite,
     net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg},
 };
+
+// The tests of the pool use the rest of it.
+#[allow(dead_code)]
+#[path = "../../images/tests/pool/system_calls.rs"]
+mod system_calls;
 
 /// Two cameras unless `more` adds others.
 fn session(camera: &str, recording: &str, more: &str) -> Settings {
@@ -376,6 +383,30 @@ fn a_pool_with_images_in_use_is_not_replaced() {
             ..
         })
     ));
+}
+
+#[test]
+fn no_pool_is_allocated_while_the_old_one_keeps_its_memory() {
+    let settings = two_cameras(64);
+    let pool = allocate(&settings);
+    let id = pool.id();
+    let layout = slot_layout(&settings).unwrap();
+    let slots = budget(&settings).pool_slots().unwrap();
+    let machine = Machine {
+        memory: Ok(1 << 24),
+        disk: Ok(0),
+    };
+    let error = thread::spawn(move || {
+        system_calls::refuse(libc::SYS_munmap);
+        replace_pool(&machine, pool, layout, slots).unwrap_err()
+    })
+    .join()
+    .unwrap();
+    assert!(error.source().is_some());
+    let ReplaceError::NotFreed(FreeError::System { pool, .. }) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(pool.id(), id);
 }
 
 #[test]

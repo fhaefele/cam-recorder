@@ -7,12 +7,12 @@ use std::{
     thread,
 };
 
-use cam_recorder_images::{AllocateError, SlotWriter, WRITABLE_MEMORY_EXIT_CODE};
+use cam_recorder_images::{AllocateError, FreeError, SlotWriter, WRITABLE_MEMORY_EXIT_CODE};
 use cam_recorder_model::{CameraName::Camera1, PixelFormat::Mono8};
 use rustix::process::{DumpableBehavior, Resource, Rlimit, set_dumpable_behavior, setrlimit};
 
 use crate::{
-    synthetic::{allocate, connect, layout},
+    synthetic::{allocate, assert_holds, connect, fill, layout},
     system_calls::{Answer, Rule, answer_calls, refuse},
 };
 
@@ -113,6 +113,31 @@ fn a_finished_writer_that_cannot_be_closed_ends_the_process() {
             let _filled = slot.finish();
         },
     );
+}
+
+#[test]
+fn a_pool_that_cannot_be_freed_comes_back() {
+    let pool = allocate(layout(&[(Camera1, 64, 64, Mono8)]), 3).unwrap();
+    let id = pool.id();
+    // Only this thread cannot free it.
+    let error = thread::spawn(|| {
+        refuse(libc::SYS_munmap);
+        pool.free().unwrap_err()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(error.to_string(), "cannot free 12288 B of image memory");
+    let FreeError::System { pool, .. } = error else {
+        panic!("{error:?}");
+    };
+
+    assert_eq!(pool.id(), id);
+    let camera_side = connect(&pool);
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    let lease = pool.accept(fill(&camera_side, 6, &[Camera1])).unwrap();
+    assert_holds(&lease, 6);
+    drop(lease);
+    pool.free().unwrap();
 }
 
 #[test]

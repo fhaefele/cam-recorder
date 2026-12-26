@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cam_recorder_images::{AllocateError, ImagePool, SlotLayout};
+use cam_recorder_images::{AllocateError, FreeError, ImagePool, SlotLayout};
 use rustix::fs::{StatVfs, StatVfsMountFlags};
 
 /// The measurements that a session depends on.
@@ -122,7 +122,8 @@ impl Available {
 ///
 /// While images are in use, nothing is freed and the old pool comes back in
 /// [`ReplaceError::ImagesInUse`]. The caller can try again when the images are
-/// released. To continue with the old pool instead, it calls
+/// released. If the system does not take the memory back, the old pool comes back
+/// in [`ReplaceError::NotFreed`], and no other pool is allocated. To continue with the old pool instead, it calls
 /// [`ImagePool::reclaim_granted`], which the second condition allows, then
 /// [`ImagePool::send_to`], and then issues new grants. After any other error the
 /// old pool is gone.
@@ -132,7 +133,10 @@ pub fn replace_pool(
     layout: SlotLayout,
     slots: NonZeroU32,
 ) -> Result<ImagePool, ReplaceError> {
-    old.free().map_err(ReplaceError::ImagesInUse)?;
+    old.free().map_err(|error| match error {
+        FreeError::ImagesInUse(old) => ReplaceError::ImagesInUse(old),
+        FreeError::System { .. } => ReplaceError::NotFreed(error),
+    })?;
     let available_bytes = system
         .available_memory_bytes()
         .map_err(|error| ReplaceError::Measure(MeasureError::Memory(error)))?;
@@ -145,6 +149,8 @@ pub enum ReplaceError {
     /// The old pool, which still holds images that somebody uses. See
     /// [`replace_pool`] for how to use it again.
     ImagesInUse(ImagePool),
+    /// Contains the old pool, whose memory the system did not take back.
+    NotFreed(FreeError),
     Measure(MeasureError),
     Allocate(AllocateError),
 }
@@ -156,6 +162,7 @@ impl fmt::Display for ReplaceError {
                 "cannot replace retained image storage while old images remain leased; \
                  release retained views and retry Apply",
             ),
+            Self::NotFreed(error) => error.fmt(f),
             Self::Measure(error) => error.fmt(f),
             Self::Allocate(error) => error.fmt(f),
         }
@@ -167,6 +174,7 @@ impl Error for ReplaceError {
         // The messages already contain the ones of the errors themselves.
         match self {
             Self::ImagesInUse(_) => None,
+            Self::NotFreed(error) => error.source(),
             Self::Measure(error) => error.source(),
             Self::Allocate(error) => error.source(),
         }

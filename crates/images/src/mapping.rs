@@ -1,5 +1,6 @@
 use std::{
     io,
+    mem::ManuallyDrop,
     ops::Range,
     os::fd::{AsFd, OwnedFd},
     ptr::{self, NonNull},
@@ -207,6 +208,25 @@ impl Mapping {
         &words[part.start / WORD_BYTES..part.end / WORD_BYTES]
     }
 
+    /// Gives the address space back. If the system refuses, nothing has changed.
+    pub fn unmap(self) -> Result<(), (Self, io::Error)> {
+        let mapping = ManuallyDrop::new(self);
+        // SAFETY: The value is not used again if this succeeds, and nothing can
+        // be borrowed from it here.
+        match unsafe { mapping.unmap_in_place() } {
+            Ok(()) => Ok(()),
+            Err(error) => Err((ManuallyDrop::into_inner(mapping), error)),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// After success, the mapping and words borrowed from it must not be used.
+    unsafe fn unmap_in_place(&self) -> io::Result<()> {
+        // SAFETY: The range was mapped by `new`. The caller ensures the rest.
+        Ok(unsafe { mm::munmap(self.start.as_ptr().cast(), self.bytes) }?)
+    }
+
     fn address(&self, part: &Range<usize>) -> *mut std::ffi::c_void {
         assert!(part.start <= part.end && part.end <= self.bytes);
         self.start.as_ptr().wrapping_byte_add(part.start).cast()
@@ -215,9 +235,9 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: The range was mapped by `new`, and words borrowed from it are
-        // gone.
-        if unsafe { mm::munmap(self.start.as_ptr().cast(), self.bytes) }.is_err() {
+        // SAFETY: Nothing uses the value after this, and words borrowed from it
+        // are gone.
+        if unsafe { self.unmap_in_place() }.is_err() {
             // The memory stays mapped. A slot is still open if its writer was
             // forgotten instead of dropped.
             self.forbid_writes(0..self.bytes);

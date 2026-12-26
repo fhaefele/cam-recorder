@@ -8,8 +8,8 @@ use std::{
 };
 
 use cam_recorder_images::{
-    AllocateError, BeginError, CameraImage, CameraPool, ImageLease, ImagePool, InvalidMessage,
-    PageResidence, ReceiveError, SendError, Usage, WrongImageSize,
+    AllocateError, BeginError, CameraImage, CameraPool, FreeError, ImageLease, ImagePool,
+    InvalidMessage, PageResidence, ReceiveError, SendError, Usage, WrongImageSize,
 };
 use cam_recorder_model::{
     CameraName::{Camera1, Camera2, Camera3, Camera4},
@@ -401,7 +401,9 @@ fn leases_outlive_a_changed_layout() {
         .unwrap();
     drop(camera_side);
 
-    let old = old.free().unwrap_err();
+    let FreeError::ImagesInUse(old) = old.free().unwrap_err() else {
+        panic!("the lease was ignored");
+    };
     let new = allocate(layout(&[(Camera1, 50, 40, Mono12)]), 2).unwrap();
     assert_ne!(new.id(), old.id());
     drop(old);
