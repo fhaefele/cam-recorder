@@ -272,6 +272,35 @@ fn a_final_name_that_appears_late_is_not_denied() {
     assert!(text.starts_with(&expected), "{text}");
 }
 
+/// Another directory can take the place of the run while its recording is
+/// examined for the last time.
+#[test]
+fn the_path_of_a_recording_never_leads_to_another_one() {
+    let scene = Scene::new();
+    let (original, moved) = (scene.run(), scene.root().join("moved"));
+    let to = moved.clone();
+    let earlier = Mutex::new(None);
+    let gate: Gate = Arc::new(move |step, name| {
+        let mut earlier = earlier.lock().unwrap();
+        // The last look comes after the removal of the temporary name was synced.
+        *earlier = match (*earlier, step) {
+            (None, Step::RemoveFile) if name == "s.incomplete.h5" => Some(step),
+            (Some(Step::RemoveFile), Step::SyncDirectory) => Some(step),
+            (Some(Step::SyncDirectory), Step::Examine) => {
+                fs::rename(&original, &to)?;
+                fs::create_dir(&original)?;
+                fs::write(original.join("s.h5"), FOREIGN)?;
+                Some(step)
+            }
+            (unchanged, _) => unchanged,
+        };
+        Ok(())
+    });
+    let path = segment(&scene, &gate).publish().unwrap();
+    assert_eq!(path, moved.join("s.h5"));
+    assert_eq!(fs::read(path).unwrap(), FINISHED);
+}
+
 /// The run directory was moved, so its old path leads nowhere.
 #[test]
 fn errors_name_where_things_are_after_a_move() {
@@ -872,6 +901,7 @@ fn a_hidden_name_that_goes_with_the_open_file_is_no_leftover() {
         (".__smb00af", 1),
         (".__smb00AF1", 1),
         (".__smbfile_silly", 1),
+        (".__smbfile_silly01", 1),
         (".__smbfile_silly123456789", 1),
     ] {
         let scene = Scene::new();
@@ -976,8 +1006,8 @@ fn only_directories_on_the_same_device_are_synced() {
         (&[own, other], 0),
         (&[own, other, own], 1),
         // It is not known what this one is on.
-        (&[own, None, own], 1),
-        (&[own, None], 0),
+        (&[own, None, own], 3),
+        (&[other, None], 1),
     ];
     for (above, expected) in cases {
         assert_eq!(on_same_device(above, 1), expected, "{above:?}");
@@ -992,8 +1022,10 @@ fn only_directories_on_the_same_device_are_synced() {
     });
     let mut nearest = Directory::open_nearest(&recordings, &gate).unwrap();
     assert!(nearest.sync().is_err());
+    let device = nearest.above.last_mut().unwrap().device.take();
+    assert!(nearest.sync().is_err());
     let data = nearest.above.last_mut().unwrap();
-    data.device = data.device.map(|device| device + 1);
+    data.device = device.map(|device| device + 1);
     nearest.sync().unwrap();
 }
 

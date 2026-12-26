@@ -472,7 +472,7 @@ impl Error for RemovalError {}
 impl fmt::Display for KeptReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Recorded => f.write_str("a recording was started in it"),
+            Self::Recorded => f.write_str("a recording was started in it or failed to start"),
             Self::Reserved => f.write_str("the name of a recording is still reserved in it"),
             Self::HoldsOtherFile(name) => write!(f, "it also holds {}", name.display()),
             Self::FileChanged(name) => write!(f, "{name} is not known to be as the run wrote it"),

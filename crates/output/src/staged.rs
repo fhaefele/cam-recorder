@@ -1,11 +1,6 @@
 //! Writing under a temporary name and publishing without overwriting.
 
-use std::{
-    fs::File,
-    io,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{fs::File, io, path::PathBuf, sync::Arc};
 
 use rustix::fs::OFlags;
 
@@ -149,8 +144,7 @@ impl Staged {
     /// Looks at the file once. The result and everything that is said about it
     /// come from this look.
     pub fn conclude(&self, goal: Goal, result: Result<(), Failure>) -> Result<PathBuf, NotStored> {
-        let directory = self.directory.location();
-        let state = self.state(directory.as_deref());
+        let (state, directory) = self.state();
         let (step, source) = match result {
             Err(failure) => failure,
             Ok(()) => match self.confirm(goal, &state) {
@@ -283,10 +277,13 @@ impl Staged {
         self.published_file.iter().chain([&self.file])
     }
 
-    /// Finds out what is true of the file now. Its directory is at `directory`.
-    fn state(&self, directory: Option<&Path>) -> FileState {
+    /// Finds out what is true of the file now and where its directory is.
+    fn state(&self) -> (FileState, Option<PathBuf>) {
         let final_name = self.name_state(&self.final_name);
         let temporary_name = self.name_state(&self.temporary_name);
+        // Asked after the names, because the directory can move meanwhile and
+        // another one take its place.
+        let directory = self.directory.location();
         let mut own = Vec::new();
         if temporary_name == NameState::ThisFile {
             own.push(&self.temporary_name);
@@ -300,9 +297,9 @@ impl Staged {
         }
         let path = own
             .first()
-            .and_then(|name| Some(directory?.join(&name.text)))
+            .and_then(|name| Some(directory.as_ref()?.join(&name.text)))
             .or_else(|| self.handles().find_map(directory::location));
-        FileState {
+        let state = FileState {
             published: self.published,
             final_name,
             temporary_name,
@@ -320,6 +317,7 @@ impl Staged {
             } else {
                 Durability::NotSynced
             },
-        }
+        };
+        (state, directory)
     }
 }

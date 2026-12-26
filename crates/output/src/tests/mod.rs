@@ -87,7 +87,8 @@ fn names(directory: &Path) -> BTreeSet<String> {
 }
 
 /// Calls `action` before step number `first` and, if `repeat` is set, before
-/// every later one. The counter tells how many steps there were.
+/// every later one. The counter tells how many steps there were. Steps that only
+/// look do not count.
 fn gate_at(
     first: usize,
     repeat: bool,
@@ -96,6 +97,9 @@ fn gate_at(
     let count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&count);
     let gate = move |step, name: &OsStr| {
+        if step == Step::Examine {
+            return Ok(());
+        }
         let index = counter.fetch_add(1, Ordering::Relaxed);
         if index == first || (repeat && index > first) {
             action(step, name)
@@ -128,13 +132,15 @@ fn gate_after(
 
 type Steps = Arc<Mutex<Vec<(Step, String)>>>;
 
-/// Writes down every step.
+/// Writes down every step that does more than look.
 fn gate_that_records() -> (Gate, Steps) {
     let steps = Steps::default();
     let seen = Arc::clone(&steps);
     let gate = move |step, name: &OsStr| {
-        let name = name.to_str().unwrap().to_owned();
-        seen.lock().unwrap().push((step, name));
+        if step != Step::Examine {
+            let name = name.to_str().unwrap().to_owned();
+            seen.lock().unwrap().push((step, name));
+        }
         Ok(())
     };
     (Arc::new(gate), steps)

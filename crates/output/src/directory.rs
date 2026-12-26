@@ -32,6 +32,8 @@ pub(crate) enum Step {
     SyncDirectory,
     RemoveFile,
     RemoveDirectory,
+    /// Looks at what a name leads to.
+    Examine,
 }
 
 /// Runs before each [`Step`] with the name it applies to. An error takes the
@@ -247,9 +249,10 @@ impl Nearest {
 /// refuses a good session. It only matters if an interrupted run created one of
 /// them and somebody created the subvolume in there since. A bind mount keeps
 /// the number, so directories above it are synced that need not be, but they
-/// are on the same disk.
+/// are on the same disk. A directory whose device the system does not tell counts
+/// as one on this disk, because leaving out a sync must have a reason.
 pub(crate) fn on_same_device(above: &[Option<u64>], own: u64) -> usize {
-    let same = |device: &&Option<u64>| **device == Some(own);
+    let same = |device: &&Option<u64>| device.is_none_or(|device| device == own);
     above.iter().rev().take_while(same).count()
 }
 
@@ -623,7 +626,11 @@ impl Directory {
     }
 
     pub fn state_of(&self, name: &str, file: &File) -> NameState {
-        self.state_of_entry(OsStr::new(name), file)
+        let name = OsStr::new(name);
+        match self.pass(Step::Examine, name) {
+            Ok(()) => self.state_of_entry(name, file),
+            Err(_) => NameState::Unknown,
+        }
     }
 
     fn state_of_entry(&self, name: &OsStr, file: &File) -> NameState {
@@ -752,7 +759,9 @@ fn is_hidden(name: &OsStr) -> bool {
     .any(|(prefix, length, digits)| {
         let number = name.as_bytes().strip_prefix(prefix.as_bytes());
         number.is_some_and(|number| {
-            length.contains(&number.len()) && number.iter().all(|digit| digits.contains(digit))
+            length.contains(&number.len())
+                && number.iter().all(|digit| digits.contains(digit))
+                && (length.start() == length.end() || number[0] != b'0')
         })
     })
 }
