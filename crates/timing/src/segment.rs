@@ -63,7 +63,7 @@ pub fn judge_segment(
     if groups.is_empty() {
         return Err(InvalidSegment::Empty);
     }
-    if groups.start < PairingMonitor::SETTLING_GROUPS {
+    if groups.start < pairing.confirmed().start {
         return Err(InvalidSegment::Settling);
     }
     let fault = pairing.fault();

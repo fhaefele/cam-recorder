@@ -10,6 +10,10 @@ const CLOCK_TOLERANCE: i64 = 5000;
 /// of a period with every frame.
 const DELAY_RECOVERY: i64 = 20;
 
+/// Delays come from the host and the link, so they last for some time and not
+/// for some number of groups.
+const LONGEST_DELAY_MS: f64 = 80.0;
+
 /// One frame as the driver delivered it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delivery {
@@ -98,7 +102,7 @@ pub struct PairingFault {
     /// the fault, oldest first. The first entry is the one to report: it is where
     /// a skip happened, even if later groups were needed to recognise it. All
     /// groups before it are confirmed, except for those that were
-    /// [settling](PairingMonitor::SETTLING_GROUPS).
+    /// [settling](PairingMonitor::settling_groups).
     pub groups: Vec<GroupEvidence>,
     /// Frames that this fault proves to be missing, by camera. A lag proves them
     /// only if it began with more than three quarters of a period and is within a
@@ -186,21 +190,21 @@ impl PairingFault {
 /// A camera that skips a pulse is behind by a whole period in that group and in
 /// every later one. A delay ends, and until then every frame comes closer to its
 /// pulse. So a camera may be late as long as each late frame is at least one
-/// twentieth of a period closer than all before it, but in no more than
-/// [`LONGEST_DELAY`](Self::LONGEST_DELAY) groups in a row. Otherwise it is a
-/// fault, reported from the first late group. All cameras are measured against
-/// the same time and not against each other, so skips of several cameras cannot
-/// hide one another.
+/// twentieth of a period closer than all before it, but in no more groups in a
+/// row than [`longest_delay`](Self::longest_delay). Otherwise it is a fault,
+/// reported from the first late group. All cameras are measured against the same
+/// time and not against each other, so skips of several cameras cannot hide one
+/// another.
 ///
 /// One frame on time proves that its camera skipped nothing before it. Hence a
 /// group is confirmed as soon as every camera was on time in it or in a later
 /// group. Normally that is the group itself. After a late frame it takes until
-/// the camera is on time again, at most `LONGEST_DELAY` groups.
+/// the camera is on time again, at most `longest_delay` groups.
 ///
 /// # Settling
 ///
 /// The expected time is not known at the start, because the first frames may be
-/// delayed themselves. The first [`SETTLING_GROUPS`](Self::SETTLING_GROUPS) are
+/// delayed themselves. The first [`settling_groups`](Self::settling_groups) are
 /// never confirmed and must not become part of a recording. One more than the
 /// longest delay is needed: then every camera has delivered at least one frame
 /// without delay, whatever happened at the start. A skip that shows during the
@@ -210,33 +214,37 @@ impl PairingFault {
 ///
 /// Let every frame deviate from its pulse by between `-a` and `+b`, except for
 /// delays as described above that bring it back within `b` after at most
-/// `LONGEST_DELAY` groups. Let the generator differ from the applied rate by at
-/// most the tolerance `s`.
+/// `longest_delay` groups. Let the generator differ from the applied rate by at
+/// most the tolerance `s`. Let `n` be the number of settling groups.
 ///
 /// The expected time is never earlier than the true time by more than `a`. After
-/// settling it is never later by more than `b + 34s`: at most 17 groups pass
-/// since a frame within `b` corrected it, and in each it can gain `s` by moving
-/// forward and `s` by a generator that runs fast. Therefore
+/// settling it is never later by more than `b + 2 * n * s`: at most `n` groups
+/// pass since a frame within `b` corrected it, and in each it can gain `s` by
+/// moving forward and `s` by a generator that runs fast. Therefore
 ///
 /// - a frame within the bounds lags by at most `a + b`, and
 /// - a frame after a skipped pulse lags by at least one period minus
-///   `a + b + 34s`.
+///   `a + b + 2 * n * s`.
 ///
 /// Both fall on the correct side of half a period when `a + b` is below half a
-/// period minus `34s`, which is [`jitter_bound_ns`](Self::jitter_bound_ns). Up
-/// to that spread jitter is never reported, and a skipped pulse is always
-/// reported and its group never confirmed. At 200 Hz the bound is 2.466 ms.
-/// Undisturbed cameras stayed within 0.51 ms. Under load a camera was delayed by
-/// 5.97 ms and stayed above 0.5 ms for nine more groups.
+/// period minus `2 * n * s`, which is
+/// [`jitter_bound_ns`](Self::jitter_bound_ns). Up to that spread jitter is never
+/// reported, and a skipped pulse is always reported and its group never
+/// confirmed. At 200 Hz the bound is 2.466 ms. Undisturbed cameras stayed within
+/// 0.51 ms. Under load a camera was delayed by 5.97 ms and stayed above 0.5 ms
+/// for nine more groups.
 ///
 /// Timestamps cannot show a pulse that all cameras skip while settling. The
 /// groups after it are paired correctly, but pulses and frames differ, which the
 /// [pulse audit](crate::PulseAudit) reports. A camera that is delayed for longer
-/// than `LONGEST_DELAY` from the start on can hide a skip of another camera.
-/// The audit reports that as well.
+/// than `longest_delay` from the start on can hide a skip of another camera.
+/// The audit reports that as well, unless a later fault happens to account for
+/// the same number of missing frames of the same camera.
 pub struct PairingMonitor {
     offsets: TransferOffsets,
     period_ns: i64,
+    longest_delay: u64,
+    settling_groups: u64,
     received: u64,
     confirmed_end: u64,
     /// Last delivery of each camera.
@@ -254,10 +262,18 @@ pub struct PairingMonitor {
 impl PairingMonitor {
     /// Largest number of groups in a row in which a camera may be late, and so
     /// the largest number that can wait for confirmation.
-    pub const LONGEST_DELAY: u64 = 16;
+    ///
+    /// These are the periods in 80 ms, rounded up, but at least 4 and at most 16.
+    pub const fn longest_delay(rate: FrameRate) -> u64 {
+        let periods = (rate.hz() * LONGEST_DELAY_MS / 1000.0).ceil();
+        periods.clamp(4.0, 16.0) as u64
+    }
 
     /// Number of groups after a start that only establish the expected time.
-    pub const SETTLING_GROUPS: u64 = Self::LONGEST_DELAY + 1;
+    /// Recording can begin with the group after them.
+    pub const fn settling_groups(rate: FrameRate) -> u64 {
+        Self::longest_delay(rate) + 1
+    }
 
     /// # Panics
     ///
@@ -267,11 +283,14 @@ impl PairingMonitor {
             !cameras.is_empty(),
             "a camera group has at least one camera"
         );
+        let settling_groups = Self::settling_groups(rate);
         Self {
             offsets: TransferOffsets::new(cameras),
             period_ns: rate.period_ns(),
+            longest_delay: Self::longest_delay(rate),
+            settling_groups,
             received: 0,
-            confirmed_end: Self::SETTLING_GROUPS,
+            confirmed_end: settling_groups,
             last: vec![None; cameras.len()],
             expected_ns: None,
             settled_ns: VecDeque::new(),
@@ -283,7 +302,7 @@ impl PairingMonitor {
     /// Spread of the transfer times, from the earliest to the latest deviation,
     /// below which every skip is found and no jitter is reported.
     pub const fn jitter_bound_ns(rate: FrameRate) -> i64 {
-        let drift = 2 * Self::SETTLING_GROUPS as i64 * clock_tolerance_ns(rate.period_ns());
+        let drift = 2 * Self::settling_groups(rate) as i64 * clock_tolerance_ns(rate.period_ns());
         rate.period_ns() / 2 - drift
     }
 
@@ -303,7 +322,7 @@ impl PairingMonitor {
     /// This is what the timestamps say. Whether a recording may be published also
     /// depends on the pulse audit, see [`judge_segment`](crate::judge_segment).
     pub const fn confirmed(&self) -> Range<u64> {
-        Self::SETTLING_GROUPS..self.confirmed_end
+        self.settling_groups..self.confirmed_end
     }
 
     pub const fn fault(&self) -> Option<&PairingFault> {
@@ -369,7 +388,7 @@ impl PairingMonitor {
             (Some(before), _) => Some(before),
             (None, earliest) => earliest,
         };
-        if index < Self::SETTLING_GROUPS {
+        if index < self.settling_groups {
             // The groups received so far can now be measured more precisely.
             for group in &mut self.open {
                 group.expected_ns = group.expected_ns.min(expected_ns);
@@ -397,23 +416,23 @@ impl PairingMonitor {
                 cause,
                 period_ns: self.period_ns,
                 groups: groups
-                    .map(|g| g.evidence(!too_early && g.index >= Self::SETTLING_GROUPS))
+                    .map(|g| g.evidence(!too_early && g.index >= self.settling_groups))
                     .collect(),
                 missing,
             });
         }
 
         let resolved = first_open.unwrap_or(index + 1);
-        if index + 1 >= Self::SETTLING_GROUPS {
+        if index + 1 >= self.settling_groups {
             self.confirmed_end = self.confirmed_end.max(resolved);
             self.settled_ns.extend(expected_ns);
-            if self.settled_ns.len() as u64 > Self::SETTLING_GROUPS {
+            if self.settled_ns.len() as u64 > self.settling_groups {
                 self.settled_ns.pop_front();
             }
         }
         self.expected_ns = expected_ns;
         let late = self.open.back().map(Group::late_frames).unwrap_or_default();
-        if index + 1 >= Self::SETTLING_GROUPS {
+        if index + 1 >= self.settling_groups {
             self.open.retain(|group| group.index >= resolved);
         }
         Ok(GroupStatus {
@@ -446,7 +465,7 @@ impl PairingMonitor {
         LateRun {
             first_group: run.last().map_or(self.received, |&(group, _)| group),
             groups: run.len() as u64,
-            is_skip: !recovers || run.len() as u64 > Self::LONGEST_DELAY,
+            is_skip: !recovers || run.len() as u64 > self.longest_delay,
             began_with_jump: first_lag_ns
                 .is_some_and(|lag_ns| 4 * lag_ns > 3 * i128::from(self.period_ns)),
         }

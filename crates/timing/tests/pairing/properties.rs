@@ -10,8 +10,21 @@ use proptest::prelude::*;
 
 use crate::simulator::{Camera, Rig};
 
-const START: usize = PairingMonitor::SETTLING_GROUPS as usize;
-const LONGEST_DELAY: usize = PairingMonitor::LONGEST_DELAY as usize;
+/// Largest value of `longest_delay` at any rate.
+const MOST_LATE: usize = 16;
+
+fn longest_delay(rate: FrameRate) -> usize {
+    PairingMonitor::longest_delay(rate) as usize
+}
+
+fn settling_groups(rate: FrameRate) -> usize {
+    PairingMonitor::settling_groups(rate) as usize
+}
+
+/// Rates with every number of settling groups, slow ones as often as fast ones.
+fn rates() -> impl Strategy<Value = f64> {
+    prop_oneof![1.0..50.0_f64, 50.0..200.0_f64, 200.0..700.0_f64]
+}
 
 /// What happens to the frames of a camera, one item after the other.
 #[derive(Clone, Debug)]
@@ -24,8 +37,8 @@ enum Stretch {
     Delay { last: f64, steps: Vec<f64> },
 }
 
-fn stretch() -> impl Strategy<Value = Stretch> {
-    let steps = prop::collection::vec(0.0..1.0_f64, 0..LONGEST_DELAY);
+fn stretch(longest_delay: usize) -> impl Strategy<Value = Stretch> {
+    let steps = prop::collection::vec(0.0..1.0_f64, 0..longest_delay);
     prop_oneof![
         9 => (0.0..=1.0_f64).prop_map(Stretch::Regular),
         1 => (0.0..1.0_f64, steps).prop_map(|(last, steps)| Stretch::Delay { last, steps }),
@@ -39,7 +52,7 @@ fn deviations(
     spread: f64,
     period: f64,
 ) -> Vec<i64> {
-    let mut deviations = Vec::with_capacity(pulses + LONGEST_DELAY);
+    let mut deviations = Vec::with_capacity(pulses + MOST_LATE);
     let mut delayed = false;
     for stretch in stretches {
         match stretch {
@@ -72,16 +85,17 @@ fn deviations(
 /// A group of 2 to 4 cameras without skips. All regular deviations of a run lie
 /// within a window as wide as the bound, and delays last up to the longest one.
 fn jittering_rig() -> impl Strategy<Value = Rig> {
-    let shape = (2_usize..=4, START + 1..90, 60.0..700.0_f64);
-    shape.prop_flat_map(|(cameras, pulses, rate_hz)| {
+    let shape = (2_usize..=4, 1_usize..73, rates());
+    shape.prop_flat_map(|(cameras, recorded, rate_hz)| {
         let rate = FrameRate::from_hz(rate_hz).unwrap();
+        let pulses = settling_groups(rate) + recorded;
         // Rounding of the simulated timestamps takes up to 2 ns.
         let spread = (PairingMonitor::jitter_bound_ns(rate) - 2) as f64;
         let period = rate.period_ns() as f64;
         let camera = (
             100.0..5000.0_f64,
             500.0..7000.0_f64,
-            prop::collection::vec(stretch(), pulses),
+            prop::collection::vec(stretch(longest_delay(rate)), pulses),
         );
         (
             // Part of the window that lies before the expected time.
@@ -112,11 +126,13 @@ fn jittering_rig() -> impl Strategy<Value = Rig> {
 /// called on time. Returns the monitor and the group at which it stopped.
 fn check_claims(rig: &Rig) -> Result<(PairingMonitor, Option<usize>), TestCaseError> {
     let mut monitor = rig.monitor();
-    let mut resolved = START;
+    let start = settling_groups(rig.rate());
+    let longest_delay = longest_delay(rig.rate());
+    let mut resolved = start;
     for (index, group) in rig.groups().iter().enumerate() {
         let result = monitor.observe(group);
         let confirmed = monitor.confirmed();
-        prop_assert_eq!(confirmed.start as usize, START);
+        prop_assert_eq!(confirmed.start as usize, start);
         let end = confirmed.end as usize;
         for group in resolved..end {
             prop_assert!(!rig.is_torn(group), "confirmed torn group {}", group);
@@ -126,14 +142,14 @@ fn check_claims(rig: &Rig) -> Result<(PairingMonitor, Option<usize>), TestCaseEr
         match result {
             Ok(status) => {
                 prop_assert_eq!(&status.confirmed, &confirmed);
-                prop_assert!(index < end + LONGEST_DELAY);
-                if index >= START {
+                prop_assert!(index < end + longest_delay);
+                if index >= start {
                     prop_assert_eq!(end > index, status.late.is_empty());
                 }
             }
             Err(fault) => {
                 prop_assert!(fault.first_group() as usize >= end || confirmed.is_empty());
-                prop_assert!(fault.groups.len() <= LONGEST_DELAY + 1);
+                prop_assert!(fault.groups.len() <= longest_delay + 1);
                 for evidence in &fault.groups {
                     let group = evidence.group as usize;
                     let frames = evidence.frames.iter().enumerate();
@@ -169,15 +185,17 @@ proptest! {
         let pulse = pulse.index(rig.cameras[camera].deviations.len());
         rig.cameras[camera].skipped.insert(pulse);
         let groups = rig.groups().len();
+        let start = settling_groups(rig.rate());
+        let longest_delay = longest_delay(rig.rate());
         let (monitor, stopped) = check_claims(&rig)?;
-        prop_assert!(monitor.confirmed().end as usize <= pulse.max(START));
-        let latest = pulse.max(START) + LONGEST_DELAY;
+        prop_assert!(monitor.confirmed().end as usize <= pulse.max(start));
+        let latest = pulse.max(start) + longest_delay;
         if latest < groups {
             prop_assert!(stopped.is_some_and(|group| group <= latest));
         }
         if let Some(fault) = monitor.fault() {
-            prop_assert!(fault.first_group() as usize <= pulse.max(START));
-            prop_assert!(fault.first_group() as usize + LONGEST_DELAY >= pulse);
+            prop_assert!(fault.first_group() as usize <= pulse.max(start));
+            prop_assert!(fault.first_group() as usize + longest_delay >= pulse);
             prop_assert_eq!(
                 &fault.cause,
                 &PairingFaultCause::DifferentFrameTriggers { cameras: vec![camera] }
@@ -198,22 +216,60 @@ proptest! {
             camera.skipped.insert(pulse);
         }
         let groups = rig.groups().len();
+        let start = settling_groups(rig.rate());
+        let longest_delay = longest_delay(rig.rate());
         let (monitor, stopped) = check_claims(&rig)?;
-        let torn = (START..groups).find(|&group| rig.is_torn(group));
-        if let Some(torn) = torn && torn + LONGEST_DELAY < groups {
-            prop_assert!(stopped.is_some_and(|group| group <= torn + LONGEST_DELAY));
+        let torn = (start..groups).find(|&group| rig.is_torn(group));
+        if let Some(torn) = torn && torn + longest_delay < groups {
+            prop_assert!(stopped.is_some_and(|group| group <= torn + longest_delay));
         }
         // With the audit nothing torn is ever published.
         let audit = rig.audit();
-        for group in START..monitor.received_groups() as usize {
+        for group in start..monitor.received_groups() as usize {
             let proof = judge_segment(group as u64..group as u64 + 1, &monitor, Some(&audit));
             prop_assert!(proof != Ok(SegmentProof::Proven) || !rig.is_torn(group));
         }
     }
 
+    /// The hardest start: every camera may begin with a delay of any tolerated
+    /// length, and up to two pulses are skipped before or shortly after it ends.
+    #[test]
+    fn a_delayed_start_is_tolerated_and_hides_no_skip_at_any_rate(
+        rate_hz in rates(),
+        delays in prop::collection::vec(
+            (prop_oneof![Just(1.0), 0.0..=1.0_f64], 0.051..0.5_f64, 0.0..0.95_f64), 2..=4),
+        skips in prop::collection::vec(
+            (any::<prop::sample::Index>(), any::<prop::sample::Index>()), 0..=2),
+    ) {
+        let rate = FrameRate::from_hz(rate_hz).unwrap();
+        let period = rate.period_ns() as f64;
+        let start = settling_groups(rate);
+        let longest_delay = longest_delay(rate);
+        let pulses = start + 2 * longest_delay + 4;
+        let mut cameras: Vec<Camera> = delays
+            .into_iter()
+            .map(|(length, step, last)| {
+                let frames = (length * longest_delay as f64).round() as usize;
+                let delay = (0..frames).rev().map(|n| ((last + n as f64 * step) * period) as i64);
+                Camera::steady(pulses).delayed(0, delay)
+            })
+            .collect();
+        let count = cameras.len();
+        for (camera, pulse) in &skips {
+            cameras[camera.index(count)].skipped.insert(pulse.index(start + 2));
+        }
+        let rig = Rig::at(rate_hz, cameras);
+        let (_, stopped) = check_claims(&rig)?;
+        // Cameras that skip equally many pulses while settling belong together
+        // again afterwards. Only the audit sees that.
+        let torn = (start..rig.groups().len()).any(|group| rig.is_torn(group));
+        prop_assert!(!torn || stopped.is_some());
+        prop_assert!(!skips.is_empty() || stopped.is_none());
+    }
+
     #[test]
     fn a_skip_without_delays_is_reported_one_group_later(
-        rate_hz in 60.0..700.0_f64,
+        rate_hz in rates(),
         cameras in 2_usize..=4,
         skip in 0_usize..40,
         noise in prop::collection::vec(0.0..1.0_f64, 4 * 60),
@@ -240,6 +296,7 @@ proptest! {
 fn the_bound_leaves_room_for_the_measured_jitter() {
     let bound = |hz| PairingMonitor::jitter_bound_ns(FrameRate::from_hz(hz).unwrap());
     assert_eq!(bound(200.0), 2_465_966);
+    assert_eq!(bound(50.0), 9_959_990);
     assert!(bound(700.0) > 700_000);
 }
 

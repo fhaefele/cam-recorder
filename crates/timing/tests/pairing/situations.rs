@@ -11,9 +11,10 @@ use crate::simulator::{Camera, Deviation, Rig};
 
 const MS: i64 = 1_000_000;
 
-/// First group that can be confirmed.
-const START: usize = PairingMonitor::SETTLING_GROUPS as usize;
-const LONGEST_DELAY: usize = PairingMonitor::LONGEST_DELAY as usize;
+/// First group that can be confirmed at 200 Hz.
+const START: usize = 17;
+/// Longest tolerated delay at 200 Hz.
+const LONGEST_DELAY: usize = 16;
 
 fn run(rig: &Rig) -> (PairingMonitor, Vec<GroupStatus>, Option<PairingFault>) {
     let mut monitor = rig.monitor();
@@ -244,6 +245,31 @@ fn a_delay_that_does_not_shrink_enough_is_a_fault() {
             ],
         );
         assert_eq!(run(&rig).2.is_none(), tolerated, "{step}");
+    }
+}
+
+#[test]
+fn settling_and_tolerated_delays_follow_time_and_not_a_number_of_groups() {
+    let groups = |hz| {
+        let rate = FrameRate::from_hz(hz).unwrap();
+        (
+            PairingMonitor::longest_delay(rate),
+            PairingMonitor::settling_groups(rate),
+        )
+    };
+    for (hz, expected) in [
+        (700.0, (16, 17)),
+        (200.0, (16, 17)),
+        (100.0, (8, 9)),
+        (75.0, (6, 7)),
+        (60.0, (5, 6)),
+        (50.0, (4, 5)),
+        (10.0, (4, 5)),
+        (1.0, (4, 5)),
+    ] {
+        assert_eq!(groups(hz), expected, "{hz} Hz");
+        let monitor = Rig::at(hz, vec![Camera::steady(1)]).monitor();
+        assert_eq!(monitor.confirmed(), expected.1..expected.1, "{hz} Hz");
     }
 }
 
