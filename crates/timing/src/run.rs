@@ -132,7 +132,7 @@ impl std::error::Error for WrongBaseline {}
 /// - The time between two pulses differs from the applied period by at most 200 ppm of
 ///   the rate, until the generator stops.
 /// - No frame ends sooner after its pulse than exposure plus readout less 0.2 ms. On the
-///   hardware the least was 0.07 ms less.
+///   hardware no frame ended more than 0.1 ms sooner.
 /// - The clock of the host is off by at most an eighth between receiving a group and a
 ///   reading, also while it is being set. `began` is not after the reading and `received`
 ///   not before the program had the last frame of the group. An earlier `began` or a later

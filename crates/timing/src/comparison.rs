@@ -6,9 +6,14 @@ use crate::{CameraTiming, FrameRate};
 /// showed its pulse. This covers the read-back values, the way of the pulse to the
 /// camera and the width of the pulse, if the counter counts its end.
 ///
-/// It is a bound that measurements support. With two cameras on the hardware at 20, 60,
-/// 100, 200, 210, 400 and 700 Hz and three exposures each, no frame ended more than
-/// 0.069 ms sooner than this moment. That was at 700 Hz.
+/// It also covers a frame after which no exposure starts: the last one of a run and the
+/// one before a pulse that the camera skips. On the hardware such a frame ends about
+/// 0.1 ms, at most 0.17 ms, sooner than the frames around it. A smaller limit could take
+/// it for a frame of an earlier pulse.
+///
+/// It is a bound that measurements support. With two cameras on the hardware at 20 to
+/// 700 Hz and exposures from 0.1 ms to nearly the whole period, no frame ended more than
+/// 0.1 ms sooner than exposure and readout after its pulse.
 const EARLIEST_END_NS: i128 = 200_000;
 
 /// The clock of the host may be off by one part in this many while it measures the
