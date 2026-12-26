@@ -262,11 +262,10 @@ fn check_claims(rig: &Rig) -> Result<(Run, Option<usize>), TestCaseError> {
                 for evidence in &fault.groups {
                     let group = evidence.group as usize;
                     let frames = evidence.frames.iter().enumerate();
-                    let shown: BTreeSet<usize> = frames
-                        .filter(|(_, frame)| frame.on_time)
-                        .map(|(camera, _)| rig.pulse(camera, group))
-                        .collect();
-                    prop_assert!(shown.len() <= 1, "group {} shows {:?}", group, shown);
+                    let on_time = frames.filter(|(_, frame)| frame.on_time);
+                    for (camera, _) in on_time {
+                        prop_assert_eq!(rig.pulse(camera, group), group);
+                    }
                 }
                 return Ok((run, Some(index)));
             }
@@ -508,6 +507,56 @@ proptest! {
         }
     }
 
+    /// One camera is delayed again and again, for as long as is permitted. If a reading just
+    /// before a pulse is sharp, every group is proven within the stated time.
+    #[test]
+    fn no_segment_waits_longer_than_stated(
+        rate_hz in 1.0..=500.0_f64,
+        slow_ppm in slow_ppm(),
+        delays in prop::collection::vec((0..6_usize, 0..=MOST_LATE, part()), 1..6),
+        jitter in prop::collection::vec(part(), 200),
+        first in part(),
+        latency in part(),
+    ) {
+        let limits = limits(rate_hz);
+        let pulses = 8 * limits.start;
+        let quiet = |phase: usize| {
+            let jitter = jitter.iter().cycle().skip(phase * 7);
+            jitter.map(|&part| within(0..=limits.period / 5, part)).take(pulses)
+        };
+        let mut late: Vec<_> = quiet(0).collect();
+        let mut from = 0;
+        for (pause, length, last) in delays {
+            from += pause;
+            let length = length.min(limits.longest_delay);
+            let last = within(0..=limits.before_next, last);
+            for n in (0..length as i64).rev() {
+                if let Some(deviation) = late.get_mut(from) {
+                    *deviation = last + n * limits.least_step;
+                }
+                from += 1;
+            }
+            from += 1;
+        }
+        let cameras = vec![
+            Camera::steady(pulses).delayed(0, late),
+            Camera::steady(pulses).delayed(0, quiet(1)),
+        ];
+        let mut rig = Rig { slow_ppm, ..Rig::at(rate_hz, cameras) };
+        let interval = PulseRun::reading_interval(rig.rate()).as_nanos() as i64;
+        let end = rig.pulses_ns().last().unwrap();
+        let readings = (0..).map(|n| within(0..=interval, first) + n * (interval + 20_000));
+        rig.host.readings = Some(readings.take_while(|&ns| ns < end).map(Reading::at).collect());
+        rig.host.latencies_ns = vec![within(100_000..=500_000, latency)];
+        let wait = PulseRun::longest_wait(rig.rate()).as_secs_f64() * rate_hz;
+        let mut run = rig.begin();
+        for (index, group) in rig.groups().iter().enumerate() {
+            prop_assert!(run.observe(group).is_ok());
+            let waiting = (index as u64 + 1).saturating_sub(run.compared_groups());
+            prop_assert!(waiting as f64 <= wait, "{} groups wait after {}", waiting, index);
+        }
+    }
+
     /// Every regular frame is as early or as late as allowed, which moves the
     /// expected time as far as possible.
     #[test]
@@ -570,7 +619,7 @@ proptest! {
         prop_assert!(stopped.is_some());
         let segment = limits.start as u64..skip as u64;
         // Beyond the rates in use a period can be too short to compare the counts.
-        let expected = if rate_hz <= 700.0 { SegmentProof::Proven } else { SegmentProof::Open };
+        let expected = if rate_hz <= 700.0 { SegmentProof::Proven } else { SegmentProof::Refuted };
         for proof in [run.judge(segment.clone()), { rig.stop(&mut run); run.judge(segment) }] {
             prop_assert!([Ok(expected), Ok(SegmentProof::Proven)].contains(&proof));
         }

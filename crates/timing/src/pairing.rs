@@ -81,7 +81,7 @@ pub struct FrameEvidence {
     /// Distance from the expected transfer time. Positive is late.
     pub lag_ns: Option<i64>,
     /// The frame is known to show the pulse of its group. `false` also covers frames
-    /// about which nothing is known. In a fault from [`PulseRun`](crate::PulseRun) this
+    /// about which nothing is known, which are all while settling. In a fault from [`PulseRun`](crate::PulseRun) this
     /// needs the comparison with the pulse counter for all earlier frames of the camera.
     pub on_time: bool,
 }
@@ -477,9 +477,10 @@ impl PairingMonitor {
                 self.confirmed_end = self.confirmed_end.max(first);
             }
             let groups = self.open.iter().filter(|group| group.index >= first);
+            let trusted = |group: &Group| !too_early && group.index >= self.settling_groups;
             return Err(PairingFault {
                 period_ns: self.rate.period_ns(),
-                groups: groups.map(|group| group.evidence(!too_early)).collect(),
+                groups: groups.map(|group| group.evidence(trusted(group))).collect(),
                 cause,
             });
         }
