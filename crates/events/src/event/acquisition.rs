@@ -1,0 +1,326 @@
+//! The health of acquisition, its faults and the recovery from them.
+
+use super::{
+    AcknowledgementOutput, ErrorType, FrameIdSource, FrameSource, FrameStatus, PerCamera,
+    SegmentRef, StopReason,
+};
+use crate::{DeviceNanos, Diagnostic, Event, clock::seconds, json::Fields};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, Error},
+};
+use serde_json::Value;
+use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
+
+/// Counters of the CoaXPress transport of one camera. `None` means that a
+/// counter could not be read, which is not the same as zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportCounters {
+    pub trigger_input_count: Option<u64>,
+    pub camera_trigger_output_count: Option<u64>,
+    pub overflow_count: Option<u64>,
+    pub camera_frame_lost_count: Option<u64>,
+    pub camera_frame_corrupt_count: Option<u64>,
+    pub trigger_ack_missing_count: Option<u64>,
+    pub period_limit_violations: Option<u64>,
+    pub frame_trigger_missed_count: Option<u64>,
+    pub missing_camera_response_count: Option<u64>,
+    /// Why a counter could not be read, by its key.
+    pub unavailable_reasons: BTreeMap<String, String>,
+    /// Values that were read but prove nothing, by their key.
+    pub raw_diagnostics: BTreeMap<String, Option<i64>>,
+}
+
+/// A reading of the transport counters, at most once per second.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntegrityCounters {
+    pub error: Option<String>,
+    /// The keys of the counters without a value.
+    pub unavailable: PerCamera<Vec<String>>,
+    pub unavailable_reasons: PerCamera<BTreeMap<String, String>>,
+    pub raw_diagnostics: PerCamera<BTreeMap<String, Option<i64>>>,
+}
+
+/// The regularity of the frames of one camera. This is a diagnostic. No value
+/// makes a segment invalid.
+///
+/// JSON has no number for a result that is not finite. It is written as `null`
+/// and reads back as unknown.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrameTiming {
+    pub configured_rate_hz: Option<f64>,
+    /// Over the last 64 frames, by the clock in `clock_source`.
+    pub observed_rate_hz: Option<f64>,
+    /// Over the last 64 frames, by the host clock.
+    pub receive_rate_hz: Option<f64>,
+    pub clock_source: String,
+    pub observed_frames: u64,
+    pub frame_id_gaps: u64,
+    pub nonmonotonic_timestamps: u64,
+    pub longest_interval_ns: u64,
+    pub drift_ns: i64,
+    /// Over the whole acquisition, despite the name.
+    pub segment_rate_hz: Option<f64>,
+    pub interval_stddev_ns: Option<f64>,
+    /// Intervals longer than the capture timeout.
+    pub stall_count: u64,
+    pub drift_ppm: Option<f64>,
+    pub sustained_drift: bool,
+}
+
+pub type CameraTimings = PerCamera<FrameTiming>;
+
+/// Written at most once per second.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraTiming {
+    pub cameras: CameraTimings,
+}
+
+/// Evidence that frames were lost, damaged or assigned to the wrong Frame
+/// Trigger.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fault {
+    pub reason: String,
+    #[serde(flatten)]
+    pub evidence: FaultEvidence,
+}
+
+/// The key `kind` and the facts of that kind.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", try_from = "Fields")]
+pub enum FaultEvidence {
+    /// A transport counter that counts faults has increased.
+    Transport(Box<TransportFault>),
+    /// A frame arrived with a status other than accepted.
+    FailedObservation(ObservationFault),
+    /// The identifier of a frame does not follow the one before it.
+    DeliveryIdDiscontinuity(ObservationFault),
+    /// Frames of one group belong to different Frame Triggers.
+    FrameTriggerCorrespondence(CorrespondenceFault),
+    AcquisitionError {
+        error_type: ErrorType,
+    },
+    InvalidObservation {},
+    MissingGroupMember {
+        expected: Vec<String>,
+        observed: Vec<String>,
+    },
+    /// A kind of a later version with its facts, so that the event around it
+    /// stays readable. The recorder itself never writes it.
+    #[serde(untagged)]
+    Other {
+        kind: String,
+        #[serde(flatten)]
+        facts: Fields,
+    },
+}
+
+impl TryFrom<Fields> for FaultEvidence {
+    type Error = serde_json::Error;
+
+    fn try_from(mut facts: Fields) -> Result<Self, Self::Error> {
+        fn take<T: DeserializeOwned>(
+            facts: &mut Fields,
+            key: &'static str,
+        ) -> Result<T, serde_json::Error> {
+            let value = facts.remove(key).ok_or_else(|| Error::missing_field(key))?;
+            serde_json::from_value(value)
+        }
+        fn all<T: DeserializeOwned>(facts: Fields) -> Result<T, serde_json::Error> {
+            serde_json::from_value(Value::Object(facts))
+        }
+
+        let kind: String = take(&mut facts, "kind")?;
+        Ok(match &*kind {
+            "transport" => Self::Transport(all(facts)?),
+            "failed-observation" => Self::FailedObservation(all(facts)?),
+            "delivery-id-discontinuity" => Self::DeliveryIdDiscontinuity(all(facts)?),
+            "frame-trigger-correspondence" => Self::FrameTriggerCorrespondence(all(facts)?),
+            "acquisition-error" => Self::AcquisitionError {
+                error_type: take(&mut facts, "error_type")?,
+            },
+            "invalid-observation" => Self::InvalidObservation {},
+            "missing-group-member" => Self::MissingGroupMember {
+                expected: take(&mut facts, "expected")?,
+                observed: take(&mut facts, "observed")?,
+            },
+            _ => Self::Other { kind, facts },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransportFault {
+    pub camera_id: String,
+    /// By the key of the counter.
+    pub increments: BTreeMap<String, u64>,
+    pub before: TransportCounters,
+    pub after: TransportCounters,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObservationFault {
+    pub camera_id: String,
+    pub previous_frame_id: Option<u64>,
+    pub frame_id: Option<u64>,
+    pub source: FrameSource,
+    pub frame_id_source: FrameIdSource,
+    pub status: FrameStatus,
+    pub error_code: Option<i64>,
+    pub error_description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CorrespondenceFault {
+    pub frame_intervals_ns: PerCamera<i64>,
+    pub frame_period_ns: u64,
+    pub frame_ids: PerCamera<Option<u64>>,
+    pub frame_timestamps_ns: PerCamera<DeviceNanos>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Fields")]
+pub struct IntegrityFault {
+    /// The segment that was being captured.
+    #[serde(flatten)]
+    pub segment: Option<SegmentRef>,
+    #[serde(flatten)]
+    pub fault: Fault,
+}
+
+impl TryFrom<Fields> for IntegrityFault {
+    type Error = serde_json::Error;
+
+    /// A flattened `Option` would read a damaged segment as none at all.
+    fn try_from(mut fields: Fields) -> Result<Self, Self::Error> {
+        const IDENTITY: [&str; 2] = ["event_id", "capture_acquisition_index"];
+        let has_segment = IDENTITY.iter().any(|&key| fields.contains_key(key));
+        let segment = has_segment
+            .then(|| SegmentRef::deserialize(&fields))
+            .transpose()?;
+        // What is left are the facts of the fault, also those of a later version.
+        fields.retain(|key, _| !Event::KEYS.contains(&&**key) && !IDENTITY.contains(&&**key));
+        Ok(Self {
+            segment,
+            fault: Fault::deserialize(Value::Object(fields))?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcquisitionStopped {
+    /// `None` if the Frame Triggers could not be stopped for certain.
+    pub frame_triggers_stopped: Option<bool>,
+    pub preallocated_image_bytes: u64,
+    pub camera_timing: CameraTimings,
+    pub capture_timeout_ms: u64,
+    pub frame_ids: PerCamera<u64>,
+    pub frame_id_sources: PerCamera<FrameIdSource>,
+    pub trigger_eligible: bool,
+    pub observed_counts: PerCamera<u64>,
+    pub observation_losses: u64,
+    pub outstanding_segments: u64,
+    pub transport_counters: Option<PerCamera<TransportCounters>>,
+    pub transport_counter_error: Option<String>,
+    pub integrity_faults: Vec<Fault>,
+    pub preview_failure_message: Option<String>,
+    pub ready_frame_counts: Option<PerCamera<u64>>,
+    pub ready_frame_count_error: Option<String>,
+    #[serde(flatten)]
+    pub resources: ProcessResources,
+}
+
+/// The recorder and its child processes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProcessResources {
+    pub processes: Vec<ProcessUsage>,
+    /// The sum over all processes, which counts shared memory more than once.
+    pub resident_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProcessUsage {
+    pub pid: u32,
+    pub resident_bytes: u64,
+    #[serde(with = "seconds")]
+    pub cpu_seconds: Duration,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
+/// Written while the session waits for its last recordings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PublicationMonitor {
+    pub outstanding_segments: u64,
+    #[serde(flatten)]
+    pub resources: ProcessResources,
+}
+
+/// The state in which cameras and outputs were left.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stopped {
+    pub acknowledgement_output: AcknowledgementOutput,
+    /// `None` if they never started or could not be stopped for certain.
+    pub frame_triggers_stopped: Option<bool>,
+    pub outstanding_segments: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryStarted {
+    pub fault: Fault,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryRestarting {
+    pub next_acquisition_index: NonZeroU64,
+}
+
+/// The attempts since the first fault that has not been recovered from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryEpisode {
+    pub fault: Fault,
+    pub episode_attempts: u64,
+    pub elapsed_ns: u64,
+}
+
+/// The cameras could not be opened yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryRetry {
+    pub reason: String,
+    #[serde(flatten)]
+    pub episode: RecoveryEpisode,
+}
+
+/// The pre-trigger window is full again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryHistoryReady {
+    pub pre_trigger_frames: u64,
+    pub outstanding_segments: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryComplete {
+    pub pre_trigger_frames: u64,
+    pub outstanding_segments: u64,
+    /// False if the session continues in camera tuning.
+    pub trigger_gate_open: bool,
+    pub trigger_eligible: bool,
+    #[serde(flatten)]
+    pub episode: RecoveryEpisode,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryCancelled {
+    pub reason: StopReason,
+    #[serde(flatten)]
+    pub episode: RecoveryEpisode,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryFailed {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<Diagnostic>,
+    #[serde(flatten)]
+    pub episode: RecoveryEpisode,
+}
