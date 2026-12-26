@@ -20,7 +20,6 @@ undocumented_unsafe_blocks = "deny"
 [workspace.dependencies]
 cam-recorder-camera-process = { path = "crates/camera-process" }
 cam-recorder-camera-protocol = { path = "crates/camera-protocol" }
-cam-recorder-camera-simulation = { path = "crates/camera-simulation" }
 cam-recorder-config = { path = "crates/config" }
 cam-recorder-images = { path = "crates/images" }
 cam-recorder-model = { path = "crates/model" }
