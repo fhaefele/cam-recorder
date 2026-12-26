@@ -3,9 +3,11 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use cam_recorder_timing::{
-    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, Delivery, FrameRate,
-    PairingMonitor, PulseAudit, QuietBoundary,
+    BoundaryReading, CameraDeliveries, CameraTiming, Delivery, FrameRate, PulseRun, QuietBoundary,
 };
+
+/// Time of the first pulse on the clock of the frame grabber.
+pub const FIRST_PULSE_NS: u64 = 10_000_000_000_000;
 
 /// Transfer end of a frame, relative to its pulse, beyond the expected time.
 pub type Deviation = i64;
@@ -63,7 +65,7 @@ impl Camera {
 #[derive(Clone, Debug)]
 pub struct Rig {
     pub rate_hz: f64,
-    /// How much slower the generator runs than its rate says.
+    /// By how much the rate of the generator is lower than the applied one.
     pub slow_ppm: f64,
     pub cameras: Vec<Camera>,
 }
@@ -81,16 +83,20 @@ impl Rig {
         FrameRate::from_hz(self.rate_hz).unwrap()
     }
 
-    pub fn monitor(&self) -> PairingMonitor {
+    pub fn begin(&self) -> PulseRun {
         let timings: Vec<_> = self.cameras.iter().map(Camera::timing).collect();
-        PairingMonitor::new(self.rate(), &timings)
+        let nothing = vec![0; self.cameras.len()];
+        PulseRun::begin(self.rate(), &timings, boundary(0, &nothing))
     }
 
+    /// Rounded down, so a frame comes up to 1 ns earlier than its deviation says.
     fn transfer_ns(&self, camera: &Camera, pulse: usize) -> u64 {
-        let period_ns = 1e9 / self.rate_hz * (1.0 + self.slow_ppm / 1e6);
-        let frame_ns = (camera.exposure_us + camera.readout_us) * 1000.0;
-        let ideal = 7_000_000_000.0 + pulse as f64 * period_ns + frame_ns;
-        (ideal.round() as i64 + camera.deviations[pulse])
+        // The generator is off by a part of its rate, not of its period.
+        let real_hz = self.rate_hz * (1.0 - self.slow_ppm / 1e6);
+        let pulse_ns = pulse as i128 * (1e15 / real_hz) as i128 / 1_000_000;
+        // The settings are rounded to 1 ns as well.
+        let frame_ns = ((camera.exposure_us + camera.readout_us) * 1000.0).round() as i128;
+        (i128::from(FIRST_PULSE_NS) + pulse_ns + frame_ns + i128::from(camera.deviations[pulse]))
             .try_into()
             .unwrap()
     }
@@ -125,23 +131,29 @@ impl Rig {
         (0..self.cameras.len()).any(|camera| self.pulse(camera, group) != self.pulse(0, group))
     }
 
-    /// Audits the whole run with a counter that wraps on the way.
-    pub fn audit(&self) -> AuditDecision {
-        let boundary = |pulses: usize, received: Vec<usize>| {
-            let cameras = received.into_iter().map(|received| CameraDeliveries {
-                received: received as u64,
-                queued: 0,
-            });
-            let reading = BoundaryReading {
-                pulse_count: (65_530 + pulses as u64) % 65_536,
-                cameras: cameras.collect(),
-            };
-            QuietBoundary::settled(&reading, reading.clone()).unwrap()
-        };
-        let pulses = self.cameras[0].deviations.len();
-        let received = self.cameras.iter().map(|c| c.answered().len()).collect();
-        let duration = Duration::from_secs_f64(pulses as f64 / self.rate_hz);
-        PulseAudit::begin(self.rate(), boundary(0, vec![0; self.cameras.len()]))
-            .finish(Ok(boundary(pulses, received)), duration)
+    /// Compares pulses and frames of the whole run.
+    pub fn stop(&self, run: &mut PulseRun) {
+        let received: Vec<_> = self.cameras.iter().map(|c| c.answered().len()).collect();
+        self.stop_with(run, &received);
     }
+
+    /// The same if this many frames were received.
+    pub fn stop_with(&self, run: &mut PulseRun, received: &[usize]) {
+        let pulses = self.cameras[0].deviations.len();
+        let duration = Duration::from_secs_f64(pulses as f64 / self.rate_hz);
+        run.stop(Ok(boundary(pulses, received)), duration);
+    }
+}
+
+/// Readings of a counter that wraps on the way.
+fn boundary(pulses: usize, received: &[usize]) -> QuietBoundary {
+    let cameras = received.iter().map(|&received| CameraDeliveries {
+        received: received as u64,
+        queued: 0,
+    });
+    let reading = BoundaryReading {
+        pulse_count: (65_530 + pulses as u64) % 65_536,
+        cameras: cameras.collect(),
+    };
+    QuietBoundary::settled(&reading, reading.clone()).unwrap()
 }

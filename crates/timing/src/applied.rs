@@ -1,6 +1,12 @@
 use std::{fmt, time::Duration};
 
+use crate::PairingMonitor;
+
 const LONGEST_US: f64 = 3_600_000_000.0;
+
+/// The real rate of the generator differs from the applied one by at most one part
+/// in this many, 200 ppm. Everything that follows a generator derives from this.
+const RATE_TOLERANCE: i64 = 5000;
 
 /// A setting read back from the hardware that cannot describe a capture.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +64,16 @@ impl FrameRate {
     pub const fn period_ns(self) -> i64 {
         self.period_ns
     }
+
+    /// Most by which the real time between two pulses is longer or shorter than
+    /// [`period_ns`](Self::period_ns), rounded up.
+    ///
+    /// A period is the reciprocal of a rate. The lowest rate, `1 - 1 / 5000` of the
+    /// applied one, therefore has the period `5000 / 4999` of the applied one. That
+    /// in turn is up to half a nanosecond longer than its rounded value.
+    pub(crate) const fn drift_ns(self) -> i64 {
+        (self.period_ns + RATE_TOLERANCE / 2) / (RATE_TOLERANCE - 1) + 1
+    }
 }
 
 /// Exposure and sensor readout time of one camera as read back.
@@ -96,17 +112,28 @@ pub struct TransferOffsets {
 
 impl TransferOffsets {
     pub fn new(cameras: &[CameraTiming]) -> Self {
-        Self::from_frame_ends_ns(cameras.iter().map(|c| c.frame_end_ns()).collect())
+        let ends = cameras.iter().map(|camera| camera.frame_end_ns());
+        let first = ends.clone().min().unwrap_or_default();
+        Self {
+            // A frame ends at most two hours after its pulse.
+            behind_first_ns: ends.map(|end| end - first).collect(),
+        }
     }
 
     /// Builds the offsets from the time between pulse and end of the frame per
     /// camera, for example from a session log. A constant that all cameras share
-    /// makes no difference.
-    pub fn from_frame_ends_ns(ends: Vec<i64>) -> Self {
+    /// makes no difference. Offsets that do not fit into 64 bits are refused.
+    pub fn from_frame_ends_ns(ends: &[i64]) -> Result<Self, InvalidTiming> {
         let first = ends.iter().min().copied().unwrap_or_default();
-        Self {
-            behind_first_ns: ends.into_iter().map(|end| end - first).collect(),
-        }
+        let behind_first = ends.iter().map(|&end| {
+            end.checked_sub(first).ok_or(InvalidTiming {
+                setting: "end of a frame in ns",
+                value: end as f64,
+            })
+        });
+        Ok(Self {
+            behind_first_ns: behind_first.collect::<Result<_, _>>()?,
+        })
     }
 
     pub fn camera_count(&self) -> usize {
@@ -131,15 +158,28 @@ impl TransferOffsets {
     }
 }
 
-/// How long to wait for the next group: three periods for readout and
-/// transfer, the longest exposure and 25 ms for scheduling.
+/// How long to wait for the next group, or for the first one after the start of the
+/// pulses. A camera that needs longer is missing.
+///
+/// It has to outlast every delay that the pairing tolerates. The frames of a camera
+/// arrive in order, and the last late one arrives before a frame on time, so a late
+/// frame lags by less than [`longest_delay`](PairingMonitor::longest_delay) periods
+/// and the jitter. To these come the period up to the next pulse, half a period for
+/// jitter, exposure and readout of the slowest camera and 25 ms for scheduling.
+///
+/// With 4 ms exposure and 4.68 ms readout that is 5534 ms at 1 Hz, 584 ms at 10 Hz,
+/// 144 ms at 50 Hz, 129 ms at 100 Hz and 122 ms at 200 Hz.
 ///
 /// It follows from the applied settings only. A rate measured while frames are
 /// late must not extend it.
 pub fn capture_deadline(rate: FrameRate, cameras: &[CameraTiming]) -> Duration {
-    let exposure_us = cameras.iter().map(|c| c.exposure_us).fold(0.0, f64::max);
-    let milliseconds = (3000.0 / rate.hz + exposure_us / 1000.0 + 25.0).ceil();
-    Duration::from_millis(milliseconds as u64)
+    let periods = PairingMonitor::longest_delay(rate) as f64 + 1.5;
+    let frame_us = cameras
+        .iter()
+        .map(|camera| camera.exposure_us + camera.readout_us)
+        .fold(0.0, f64::max);
+    let milliseconds = periods * 1000.0 / rate.hz + frame_us / 1000.0 + 25.0;
+    Duration::from_millis(milliseconds.ceil() as u64)
 }
 
 #[cfg(test)]
@@ -179,22 +219,57 @@ mod tests {
 
     #[test]
     fn offsets_can_be_built_from_plain_numbers() {
-        let ends = vec![9_680_000, 5_611_000];
         assert_eq!(
-            TransferOffsets::from_frame_ends_ns(ends),
-            TransferOffsets::new(&[camera(5000.0, 4680.0), camera(3000.0, 2611.0)])
+            TransferOffsets::from_frame_ends_ns(&[9_680_000, 5_611_000]),
+            Ok(TransferOffsets::new(&[
+                camera(5000.0, 4680.0),
+                camera(3000.0, 2611.0)
+            ]))
         );
+        assert!(TransferOffsets::from_frame_ends_ns(&[i64::MAX, 0]).is_ok());
+        assert!(TransferOffsets::from_frame_ends_ns(&[-1, i64::MAX]).is_err());
     }
 
     #[test]
-    fn deadline_follows_the_rate_and_the_longest_exposure() {
+    fn deadline_follows_the_longest_delay_and_the_slowest_camera() {
         let deadline = |hz, exposures: &[f64]| {
             let cameras: Vec<_> = exposures.iter().map(|&e| camera(e, 4680.0)).collect();
             capture_deadline(FrameRate::from_hz(hz).unwrap(), &cameras).as_millis()
         };
-        assert_eq!(deadline(60.0, &[4000.0]), 79);
-        assert_eq!(deadline(200.0, &[500.0, 3000.0, 1000.0]), 43);
-        assert_eq!(deadline(200.0, &[3000.5]), 44);
+        for (hz, expected) in [
+            (1.0, 5534),
+            (10.0, 584),
+            (50.0, 144),
+            (100.0, 129),
+            (200.0, 122),
+        ] {
+            assert_eq!(deadline(hz, &[4000.0]), expected, "{hz} Hz");
+        }
+        assert_eq!(deadline(200.0, &[500.0, 9000.0, 1000.0]), 127);
+        assert_eq!(deadline(200.0, &[2820.0]), 120);
+        assert_eq!(deadline(200.0, &[2820.5]), 121);
+    }
+
+    #[test]
+    fn the_drift_covers_every_rate_within_the_tolerance() {
+        for hz in [
+            1e6,
+            700.0,
+            333.333,
+            200.0,
+            187.500_02,
+            10.0,
+            1.0,
+            1.0 / 3600.0,
+        ] {
+            let rate = FrameRate::from_hz(hz).unwrap();
+            let period = rate.period_ns() as f64;
+            let slowest = 1e9 / (hz * (1.0 - 200e-6)) - period;
+            let fastest = period - 1e9 / (hz * (1.0 + 200e-6));
+            let drift = rate.drift_ns() as f64;
+            assert!(drift >= slowest.max(fastest), "{hz} Hz");
+            assert!(drift < slowest + 2.0, "{hz} Hz");
+        }
     }
 
     #[test]

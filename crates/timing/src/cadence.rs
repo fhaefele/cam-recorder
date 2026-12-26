@@ -1,11 +1,12 @@
 use std::{collections::VecDeque, time::Duration};
 
-use crate::FrameRate;
+use crate::{FrameRate, pairing::saturate};
 
 const WINDOW: usize = 64;
 const DRIFT_BLOCK: usize = 8;
 const DRIFT_INTERVALS: usize = 31;
-const DRIFT_LIMIT: f64 = 0.01;
+/// One part in this many of a period.
+const DRIFT_LIMIT: f64 = 100.0;
 
 /// Timing of one camera for the operator and the event log. It is diagnostic
 /// and never decides whether a recording is valid.
@@ -77,7 +78,7 @@ impl CameraCadence {
         self.frames += 1;
         match self.last_number.replace(number) {
             Some(last) if number <= last => self.transfers = TransferClock::default(),
-            Some(last) => self.gaps += number - last - 1,
+            Some(last) => self.gaps = self.gaps.saturating_add(number - last - 1),
             None => {}
         }
         if let Some(transferred_ns) = transferred_ns.filter(|&ns| ns > 0) {
@@ -126,7 +127,7 @@ impl CameraCadence {
             stall_count: self.stalls,
             longest_interval_ns: clock.longest_ns,
             interval_stddev_ns: clock.stddev_ns(),
-            drift_ns: i64::try_from(drift_ns).unwrap_or(i64::MAX),
+            drift_ns: saturate(drift_ns),
             drift_ppm: if nominal_ns > 0.0 {
                 drift_ns as f64 * 1e6 / nominal_ns
             } else {
@@ -158,7 +159,7 @@ impl TransferClock {
     fn add_interval(&mut self, interval_ns: u64, pulses: u64) {
         let interval = interval_ns as f64;
         self.intervals += 1;
-        self.pulses += pulses;
+        self.pulses = self.pulses.saturating_add(pulses);
         self.longest_ns = self.longest_ns.max(interval_ns);
         push(&mut self.recent_periods_ns, interval / pulses as f64);
         // Welford's method keeps the deviation of a long session in one number.
@@ -201,7 +202,9 @@ impl TransferClock {
         } else {
             means[middle]
         };
-        (median * rate.hz() / 1e9 - 1.0).abs() > DRIFT_LIMIT
+        let period = 1e9 / rate.hz();
+        // Exact for whole periods, as neither side is divided.
+        (median - period).abs() * DRIFT_LIMIT > period
     }
 }
 
@@ -259,6 +262,10 @@ mod tests {
     fn drift_must_exceed_one_percent_over_enough_intervals() {
         for (interval_ns, count, expected) in [
             (PERIOD_NS + 40_000, 64, false),
+            (PERIOD_NS + 50_000, 64, false),
+            (PERIOD_NS + 50_001, 64, true),
+            (PERIOD_NS - 50_000, 64, false),
+            (PERIOD_NS - 50_001, 64, true),
             (PERIOD_NS + 60_000, 64, true),
             (PERIOD_NS - 60_000, 64, true),
             (PERIOD_NS + 60_000, 30, false),
@@ -310,6 +317,28 @@ mod tests {
         assert_eq!(statistics.longest_interval_ns, 2 * PERIOD_NS);
         assert_eq!((statistics.stall_count, statistics.drift_ns), (0, 0));
         assert_eq!(statistics.receive_rate_hz, Some(200.0));
+    }
+
+    #[test]
+    fn totals_beyond_their_range_stay_at_its_end() {
+        let mut cadence = cadence();
+        cadence.observe(0, None, 1);
+        cadence.observe(u64::MAX, None, 2);
+        cadence.restart();
+        cadence.observe(0, None, 3);
+        cadence.observe(3, None, 4);
+        assert_eq!(cadence.statistics().frame_id_gaps, u64::MAX);
+
+        for (number, transferred_ns, drift_ns) in
+            [(2_000_000_000_000, 2, i64::MIN), (1, u64::MAX, i64::MAX)]
+        {
+            let mut cadence = self::cadence();
+            cadence.observe(0, Some(1), 1);
+            cadence.observe(number, Some(transferred_ns), 2);
+            let statistics = cadence.statistics();
+            assert_eq!(statistics.drift_ns, drift_ns);
+            assert_eq!(statistics.drift_ppm < 0.0, drift_ns < 0);
+        }
     }
 
     #[test]
