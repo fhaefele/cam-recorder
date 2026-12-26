@@ -797,26 +797,107 @@ fn a_fault_that_is_not_understood_makes_recordings_doubtful() {
     assert!(reason(&report, 0).contains("cannot be read"));
 }
 
-/// The transport counters are read once per second.
+/// Reads the transport counters. The cameras lack the given counters.
+fn read_counters(run: &mut Run, error: Value, missing: &[(&str, &str)]) {
+    let mut unavailable = json!({"SYN-A": [], "SYN-C": []});
+    for (camera, counter) in missing {
+        let counters = unavailable[*camera].as_array_mut().unwrap();
+        counters.push(json!(counter));
+    }
+    run.wait(SECOND_NS);
+    run.event(
+        "integrity-counters",
+        json!({"error": error, "unavailable": unavailable, "unavailable_reasons": {},
+            "raw_diagnostics": {}}),
+    );
+}
+
+/// The recorder compares a counter with its last known value, however old that
+/// is. A rise can be about every recording since then.
 #[test]
-fn a_transport_fault_affects_the_recordings_of_the_last_two_seconds() {
-    for (wait_ns, state) in [(0, Doubtful), (SECOND_NS, Doubtful), (3 * SECOND_NS, Valid)] {
+fn a_transport_fault_affects_the_recordings_since_the_last_reading() {
+    type Then = fn(&mut Run);
+    let cases: [(&str, Then, _); 8] = [
+        ("nothing", |_| {}, Doubtful),
+        ("time", |run| run.wait(60 * SECOND_NS), Doubtful),
+        (
+            "failed readings",
+            |run| {
+                for _ in 0..5 {
+                    read_counters(run, json!("read failed"), &[]);
+                }
+            },
+            Doubtful,
+        ),
+        (
+            "readings without this counter",
+            |run| {
+                for _ in 0..4 {
+                    read_counters(run, Value::Null, &[("SYN-A", "overflow_count")]);
+                }
+            },
+            Doubtful,
+        ),
+        (
+            "a reading without another counter",
+            |run| read_counters(run, Value::Null, &[("SYN-A", "period_limit_violations")]),
+            Valid,
+        ),
+        (
+            "a reading without the counter of another camera",
+            |run| read_counters(run, Value::Null, &[("SYN-C", "overflow_count")]),
+            Valid,
+        ),
+        (
+            "a reading",
+            |run| read_counters(run, Value::Null, &[]),
+            Valid,
+        ),
+        (
+            "a reading and then failed ones",
+            |run| {
+                read_counters(run, Value::Null, &[]);
+                read_counters(run, json!("read failed"), &[]);
+            },
+            Valid,
+        ),
+    ];
+    for (what, then, state) in cases {
         let mut run = Run::start();
-        run.record("long-ago", End::Valid);
-        run.wait(5 * SECOND_NS);
+        run.record("before", End::Valid);
+        read_counters(&mut run, Value::Null, &[]);
         run.record("one", End::Valid);
-        run.wait(wait_ns);
+        then(&mut run);
         run.event("integrity-fault", transport(2));
+        // The recorder writes this line after what it found in the counters.
+        read_counters(&mut run, Value::Null, &[]);
+        run.record("after", End::Valid);
         run.recover();
-        run.record("two", End::Valid);
+        run.record("restarted", End::Valid);
         run.stop();
         let report = run.report();
         assert_eq!(
             states(&report),
-            [("long-ago", Valid), ("one", state), ("two", Valid)],
-            "{wait_ns}"
+            [
+                ("before", Valid),
+                ("one", state),
+                ("after", Doubtful),
+                ("restarted", Valid)
+            ],
+            "{what}"
         );
+        if state == Doubtful {
+            assert!(reason(&report, 1).contains("no reading of the counters showed"));
+        }
     }
+    // Without any reading each recording of the acquisition can be affected.
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.record("two", End::Valid);
+    run.event("integrity-fault", transport(2));
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful), ("two", Doubtful)]);
     // A new start clears the counters.
     let mut run = Run::start();
     run.record("one", End::Valid);
@@ -824,6 +905,92 @@ fn a_transport_fault_affects_the_recordings_of_the_last_two_seconds() {
     run.event("integrity-fault", transport(2));
     run.stop();
     assert_eq!(states(&run.report()), [("one", Valid)]);
+}
+
+/// Several counters can rise at once. The one that was not read for the
+/// longest time decides.
+#[test]
+fn the_oldest_reading_of_a_risen_counter_decides() {
+    let mut run = Run::start();
+    read_counters(&mut run, Value::Null, &[]);
+    run.record("one", End::Valid);
+    read_counters(
+        &mut run,
+        Value::Null,
+        &[("SYN-A", "camera_frame_lost_count")],
+    );
+    run.record("two", End::Valid);
+    let mut fault = transport(2);
+    fault["increments"]["camera_frame_lost_count"] = json!(1);
+    run.event("integrity-fault", fault);
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful), ("two", Doubtful)]);
+}
+
+/// The recorder writes a fault for such a rise, so its line is missing here.
+#[test]
+fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
+    let counters = |overflows: Value| {
+        let camera = |overflows| {
+            json!({"trigger_input_count": 0, "camera_trigger_output_count": 9,
+                "overflow_count": overflows, "camera_frame_lost_count": 0,
+                "camera_frame_corrupt_count": 0, "trigger_ack_missing_count": 0,
+                "period_limit_violations": 0, "frame_trigger_missed_count": 0,
+                "missing_camera_response_count": 0, "unavailable_reasons": {},
+                "raw_diagnostics": {}})
+        };
+        json!({"SYN-A": camera(json!(7)), "SYN-C": camera(overflows)})
+    };
+    for (before, after, state, outcome) in [
+        (json!(3), json!(3), Valid, Outcome::Complete),
+        (Value::Null, Value::Null, Valid, Outcome::Complete),
+        (json!(0), json!(999_999), Doubtful, Outcome::Inconsistent),
+        // Nobody knows whether it rose, but no fault says so.
+        (json!(3), Value::Null, Valid, Outcome::Explained),
+    ] {
+        let mut run = Run::start();
+        run.record("before", End::Valid);
+        read_counters(&mut run, Value::Null, &[]);
+        run.record("one", End::Valid);
+        run.about(
+            "one",
+            "publication-continuity",
+            json!({"frame_ids_before": {}, "frame_id_sources": {}, "frame_ids_after": {},
+                "transport_counters_before": counters(before.clone()),
+                "transport_counters_after": counters(after.clone()), "recorder_state": "armed",
+                "transport_counter_errors": {"before": null, "after": null}}),
+        );
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [("before", Valid), ("one", state)],
+            "{before} {after}"
+        );
+        assert_eq!(report.outcome(), outcome, "{before} {after}");
+    }
+}
+
+/// The interval is measured, so it is never exactly two periods.
+#[test]
+fn a_skip_is_located_although_the_interval_is_a_little_short() {
+    for (interval, missing, state) in [
+        (14_990_000, 1, Doubtful),
+        (15_000_000, 1, Valid),
+        (19_990_000, 1, Valid),
+        (24_990_000, 2, Doubtful),
+        (25_000_000, 2, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let mut fault = correspondence(41);
+        fault["frame_intervals_ns"]["SYN-C"] = json!(interval);
+        run.event("integrity-fault", fault);
+        skipped(&mut run, "SYN-C", missing);
+        run.stop();
+        assert_eq!(states(&run.report()), [("one", state)], "{interval}");
+    }
 }
 
 /// The log is whole for its reader, but it lacks an event that every stored

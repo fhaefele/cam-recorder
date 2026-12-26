@@ -3,21 +3,16 @@
 //! A fault is only harmless for a recording if it is known that it happened
 //! after the frames of that recording. Everything else raises doubt.
 
+use crate::{clock::Position, counters};
 use cam_recorder_events::{
-    EventBody, Fault, FaultEvidence, FrameLoss, HostNanos, Record, SkippedFrameTriggers,
+    EventBody, Fault, FaultEvidence, FrameLoss, IntegrityCounters, Record, SkippedFrameTriggers,
 };
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet},
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU64,
 };
-
-/// The recorder reads the transport counters once per second. A fault that it
-/// finds there can be about frames from before the reading, and the reading and
-/// the lines of the log need some time as well. A recording that was judged this
-/// long before such a fault can therefore be affected.
-const COUNTER_DELAY_NS: u64 = 2_000_000_000;
 
 /// Distinct faults that are remembered to recognise a repeated one.
 const MAX_KNOWN: usize = 4096;
@@ -40,26 +35,26 @@ pub(crate) enum Place {
 /// Why a single recording that is called valid can be wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Doubt {
-    /// It was judged after this line with a fault of the same acquisition. All
-    /// groups of frames can be shifted from then on.
-    AfterFault { line: u64 },
-    /// This line with a transport fault came shortly after it was judged.
-    BeforeCounters { line: u64 },
+    /// It was judged after this fault of the same acquisition. All groups of
+    /// frames can be shifted from then on.
+    AfterFault(Position),
+    /// A transport counter rose, and it was not read between the end of the
+    /// recording and this line. The rise can be older than the recording.
+    BeforeReading(Position),
 }
 
 impl fmt::Display for Doubt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AfterFault { line } => write!(
+            Self::AfterFault(at) => write!(
                 f,
-                "it was called valid after the fault in line {line}, and the cameras were not \
-                 started again between them"
+                "it was called valid after the fault in {at}, and the cameras were not started \
+                 again between them"
             ),
-            Self::BeforeCounters { line } => write!(
+            Self::BeforeReading(at) => write!(
                 f,
-                "line {line} tells of a transport fault less than {} seconds after it was called \
-                 valid, and the counters are not read more often",
-                COUNTER_DELAY_NS / 1_000_000_000
+                "{at} tells of a transport fault, and after the recording was called valid no \
+                 reading of the counters showed that they were still the same"
             ),
         }
     }
@@ -78,12 +73,15 @@ pub(crate) struct Faults {
 struct Acquisition {
     /// Why no recording of the acquisition is beyond doubt.
     everywhere: Option<String>,
-    /// The line of the first fault.
-    first: Option<u64>,
+    first: Option<Position>,
     /// How many Frame Triggers each camera skipped in known groups of frames.
     located: BTreeMap<String, u64>,
-    /// The recordings that were judged a short time ago.
-    judged: VecDeque<(usize, HostNanos)>,
+    /// The recordings that were judged before the first fault, in this order.
+    judged: Vec<usize>,
+    /// How many of them each counter of each camera covers with its last
+    /// reading. What it counts later is about later frames, because the
+    /// recorder reads the counters and judges the recordings one after the other.
+    covered: BTreeMap<String, BTreeMap<&'static str, usize>>,
 }
 
 /// All faults that an event tells of.
@@ -120,27 +118,63 @@ impl Faults {
 
     /// Notes that a recording was judged. Its index comes back from
     /// [`observe`](Self::observe) if a later line raises doubt.
-    pub(crate) fn judged(
-        &mut self,
-        recording: usize,
-        acquisition: NonZeroU64,
-        now: HostNanos,
-    ) -> Option<Doubt> {
+    pub(crate) fn judged(&mut self, recording: usize, acquisition: NonZeroU64) -> Option<Doubt> {
         let acquisition = self.acquisition(acquisition)?;
-        let is_old = |then: HostNanos| now.0.saturating_sub(then.0) > COUNTER_DELAY_NS;
-        while acquisition.judged.front().is_some_and(|one| is_old(one.1)) {
-            acquisition.judged.pop_front();
+        if acquisition.first.is_none() {
+            acquisition.judged.push(recording);
         }
-        acquisition.judged.push_back((recording, now));
-        acquisition.first.map(|line| Doubt::AfterFault { line })
+        acquisition.first.map(Doubt::AfterFault)
+    }
+
+    /// Notes which counters were read. The recorder tells of a fault that it
+    /// finds in them before.
+    pub(crate) fn read(&mut self, record: &Record, reading: &IntegrityCounters) {
+        let Some(acquisition) = self.acquisition(record.acquisition_index) else {
+            return;
+        };
+        let count = acquisition.judged.len();
+        for (camera, counter) in counters::read(reading) {
+            let is_known = acquisition.covered.contains_key(camera);
+            // Without an entry more recordings are in doubt.
+            if !is_known
+                && (acquisition.covered.len() == MAX_CAMERAS || camera.len() > MAX_ID_BYTES)
+            {
+                continue;
+            }
+            let covered = acquisition.covered.entry(camera.into()).or_default();
+            covered.insert(counter, count);
+        }
+    }
+
+    /// Notes that counters of a camera rose. Returns the recordings that this
+    /// can be about although they were judged before.
+    pub(crate) fn rose<'a>(
+        &mut self,
+        at: Position,
+        record: &Record,
+        camera: &str,
+        counters: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(usize, Doubt)> {
+        let Some(acquisition) = self.acquisition(record.acquisition_index) else {
+            return Vec::new();
+        };
+        acquisition.first.get_or_insert(at);
+        let covered = acquisition.covered.get(camera);
+        let covered = |counter| covered.and_then(|all| all.get(counter)).copied();
+        let from = counters.into_iter().map(covered).min().flatten();
+        let from = from.unwrap_or(0).min(acquisition.judged.len());
+        let affected = acquisition.judged.drain(from..);
+        affected
+            .map(|recording| (recording, Doubt::BeforeReading(at)))
+            .collect()
     }
 
     /// Notes a frame that did not arrive intact.
-    pub(crate) fn lost_frame(&mut self, line: u64, record: &Record, body: &EventBody) {
+    pub(crate) fn lost_frame(&mut self, at: Position, record: &Record, body: &EventBody) {
         if matches!(body, EventBody::FrameLoss(FrameLoss::Observed(_)))
             && let Some(acquisition) = self.acquisition(record.acquisition_index)
         {
-            acquisition.first.get_or_insert(line);
+            acquisition.first.get_or_insert(at);
         }
     }
 
@@ -148,7 +182,7 @@ impl Faults {
     /// be about although they were judged before.
     pub(crate) fn observe(
         &mut self,
-        line: u64,
+        at: Position,
         record: &Record,
         fault: &Fault,
         place: Place,
@@ -159,7 +193,7 @@ impl Faults {
             // The same facts again can only be the same fault.
             return (false, Vec::new());
         }
-        let hidden = format!("line {line} tells of a fault that has no line of its own");
+        let hidden = format!("{at} tells of a fault that has no line of its own");
         if place == Place::Session {
             self.doubt_everything(hidden);
             return (true, Vec::new());
@@ -167,18 +201,14 @@ impl Faults {
         let Some(acquisition) = self.acquisition(index) else {
             return (true, Vec::new());
         };
-        acquisition.first.get_or_insert(line);
+        acquisition.first.get_or_insert(at);
         if place == Place::Acquisition {
             acquisition.everywhere.get_or_insert(hidden);
         }
-        let mut before = Vec::new();
         match &fault.evidence {
-            FaultEvidence::Transport(_) => {
-                let now = record.monotonic_ns.0;
-                let recent = acquisition.judged.drain(..);
-                let recent =
-                    recent.filter(|(_, then)| now.saturating_sub(then.0) <= COUNTER_DELAY_NS);
-                before.extend(recent.map(|(one, _)| (one, Doubt::BeforeCounters { line })));
+            FaultEvidence::Transport(fault) => {
+                let counters = fault.increments.keys().map(String::as_str);
+                return (true, self.rose(at, record, &fault.camera_id, counters));
             }
             // They are found in the frames that they are about.
             FaultEvidence::FailedObservation(_)
@@ -193,17 +223,17 @@ impl Faults {
                 ));
             }
             FaultEvidence::SkippedFrameTriggers(counts) => {
-                acquisition.count(line, index, counts);
+                acquisition.count(at, index, counts);
             }
             FaultEvidence::Other { kind, .. } => {
                 let doubt = format!(
-                    "line {line} tells of a fault that this version does not know: {}",
+                    "{at} tells of a fault that this version does not know: {}",
                     crate::problems::shortened(kind.clone())
                 );
                 acquisition.everywhere.get_or_insert(doubt);
             }
         }
-        (true, before)
+        (true, Vec::new())
     }
 
     fn doubt_everything(&mut self, reason: String) {
@@ -258,7 +288,7 @@ impl Acquisition {
 
     /// A count covers the time since the start of the acquisition. It only
     /// spares the recordings before it if every skip was located by then.
-    fn count(&mut self, line: u64, index: NonZeroU64, counts: &SkippedFrameTriggers) {
+    fn count(&mut self, at: Position, index: NonZeroU64, counts: &SkippedFrameTriggers) {
         let camera = &counts.camera_id;
         let missing = counts
             .generated_frame_triggers
@@ -267,12 +297,12 @@ impl Acquisition {
         let doubt = match missing {
             // It contradicts the fault itself, which is no reason for trust.
             None | Some(0) => format!(
-                "line {line} says that camera {camera} skipped Frame Triggers in acquisition \
+                "{at} says that camera {camera} skipped Frame Triggers in acquisition \
                  {index}, but its counts do not show it"
             ),
             Some(missing) if missing > located => format!(
                 "camera {camera} skipped {missing} Frame Triggers in acquisition {index} \
-                 (line {line}), and nothing tells for each of them which recordings it affects"
+                 by {at}, and nothing tells for each of them which recordings it affects"
             ),
             Some(_) => return,
         };

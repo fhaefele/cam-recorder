@@ -26,6 +26,8 @@
 //! images are not read either.
 
 mod accounting;
+mod clock;
+mod counters;
 mod directory;
 mod excerpt;
 mod facts;
@@ -40,6 +42,7 @@ mod tally;
 mod text;
 
 pub use accounting::{FileRole, RequestState};
+pub use clock::SinceStart;
 pub use excerpt::Excerpt;
 pub use facts::{Condition, Facts, StoredCamera};
 pub use incidents::{Incident, Incidents};

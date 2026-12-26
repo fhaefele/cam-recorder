@@ -497,8 +497,8 @@ impl Judge<'_> {
 
     /// The state if the log and the file call the recording valid.
     fn valid(&self) -> (RequestState, Option<String>) {
-        if let Some(line) = self.request.named_by_fault {
-            let reason = format!("line {line} of the log tells of a fault in this recording");
+        if let Some(at) = self.request.named_by_fault {
+            let reason = format!("{at} of the log tells of a fault in this recording");
             return (RequestState::Contradictory, Some(reason));
         }
         let segment = self.request.recording.segment();

@@ -4,11 +4,12 @@
 //! lists, a word of a later version and a kind of event that is added here
 //! without a decision, for which this module does not even compile.
 
+use crate::counters;
 use cam_recorder_events::{
     Acknowledgement, AcknowledgementOutput, AcknowledgementPhase, AcknowledgementRoute,
     AcquisitionStopped, CameraTimings, CounterErrors, Decision, DrainReason, EventBody, FrameLoss,
-    Handoff, IntegrityCounters, Lifecycle, LifecycleState, RejectionLimit, RejectionReason,
-    Request, RequestGate, RequestRoute, RequestSource, StopReason, Stopped,
+    Handoff, IntegrityCounters, Lifecycle, LifecycleState, PublicationContinuity, RejectionLimit,
+    RejectionReason, Request, RequestGate, RequestRoute, RequestSource, StopReason, Stopped,
 };
 
 /// Cameras that count nothing say so in these words. It is no failed reading.
@@ -86,7 +87,8 @@ impl Meaning {
                         (after, "the transport counters after it are missing".into()),
                     ]
                     .into_iter()
-                    .chain(handoff(&event.handoff)),
+                    .chain(handoff(&event.handoff))
+                    .chain(changed_counters(event)),
                 )
             }
             EventBody::PublicationDrained(event) => {
@@ -319,6 +321,21 @@ fn handoff(handoff: &Handoff) -> impl Iterator<Item = (bool, String)> + use<> {
         "the transport counters before it are missing".into(),
     );
     errors.into_iter().chain([missing])
+}
+
+/// Without a fault they stay the same.
+fn changed_counters(event: &PublicationContinuity) -> impl Iterator<Item = (bool, String)> {
+    let shown = |value: Option<u64>| value.map_or("unknown".into(), |value| value.to_string());
+    counters::changes(event).into_iter().map(move |change| {
+        let text = format!(
+            "{} of camera {} was {} before and {} after it",
+            change.counter,
+            change.camera,
+            shown(change.before),
+            shown(change.after)
+        );
+        (false, text)
+    })
 }
 
 /// Each number counts something that does not happen with sound cameras.

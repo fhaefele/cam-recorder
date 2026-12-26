@@ -2,6 +2,8 @@
 
 use crate::{
     Excerpt, Incidents, Tally,
+    clock::{Position, SinceStart},
+    counters,
     faults::{self, Doubt, Faults},
     harmless::Meaning,
     problems::{Problems, shortened},
@@ -67,7 +69,7 @@ pub(crate) struct LoggedRequest {
     pub(crate) frame_counts: Option<PerCamera<u64>>,
     pub(crate) steps: Steps,
     /// The line with a fault that names exactly this recording.
-    pub(crate) named_by_fault: Option<u64>,
+    pub(crate) named_by_fault: Option<Position>,
     pub(crate) doubt: Option<Doubt>,
     pub(crate) conflict: Option<LoggedConflict>,
 }
@@ -267,7 +269,8 @@ impl History {
         *self.events.entry(body.name()).or_default() += 1;
         let meaning = Meaning::of(body, self.has_started());
         self.incidents.observe(line, record, body, meaning);
-        self.faults(line, record, body);
+        let at = self.position(line, record);
+        self.faults(at, record, body);
         let revision = record.configuration_revision;
         match body {
             EventBody::Request(request) => self.request(line, request),
@@ -297,7 +300,7 @@ impl History {
             EventBody::ShutdownComplete(shutdown) => self.shutdown = Some(shutdown.clone()),
             _ => {
                 if let Some(segment) = body.segment() {
-                    self.recording(line, record.monotonic_ns, segment, body);
+                    self.recording(at, segment, body);
                 }
             }
         }
@@ -308,15 +311,40 @@ impl History {
         self.events.contains_key("startup")
     }
 
-    fn faults(&mut self, line: u64, record: &Record, body: &EventBody) {
-        self.faults.lost_frame(line, record, body);
-        for (fault, place) in faults::in_event(body) {
-            let (is_new, affected) = self.faults.observe(line, record, fault, place);
-            self.incidents
-                .fault(line, record, body, (fault, place, is_new));
-            for (index, doubt) in affected {
-                self.requests[index].doubt.get_or_insert(doubt);
+    fn position(&self, line: u64, record: &Record) -> Position {
+        let start = self.first_ns.unwrap_or(record.monotonic_ns);
+        Position {
+            line,
+            time: SinceStart::of(record.monotonic_ns, start),
+        }
+    }
+
+    fn faults(&mut self, at: Position, record: &Record, body: &EventBody) {
+        self.faults.lost_frame(at, record, body);
+        match body {
+            EventBody::IntegrityCounters(reading) => self.faults.read(record, reading),
+            EventBody::PublicationContinuity(event) => {
+                let has_risen =
+                    |change: &counters::Change| change.before.and(change.after).is_some();
+                for change in counters::changes(event).into_iter().filter(has_risen) {
+                    let counters = [change.counter];
+                    let affected = self.faults.rose(at, record, change.camera, counters);
+                    self.doubt(affected);
+                }
             }
+            _ => {}
+        }
+        for (fault, place) in faults::in_event(body) {
+            let (is_new, affected) = self.faults.observe(at, record, fault, place);
+            self.incidents
+                .fault(at.line, record, body, (fault, place, is_new));
+            self.doubt(affected);
+        }
+    }
+
+    fn doubt(&mut self, recordings: Vec<(usize, Doubt)>) {
+        for (index, doubt) in recordings {
+            self.requests[index].doubt.get_or_insert(doubt);
         }
     }
 
@@ -349,7 +377,8 @@ impl History {
         self.held_bytes += held;
     }
 
-    fn recording(&mut self, line: u64, now: HostNanos, segment: &SegmentRef, body: &EventBody) {
+    fn recording(&mut self, at: Position, segment: &SegmentRef, body: &EventBody) {
+        let line = at.line;
         let has_damage = self.unreadable_lines > 0;
         let Some(request) = self.about(line, segment) else {
             return;
@@ -376,13 +405,13 @@ impl History {
                 request.frame_counts = plausible(&complete.frame_counts);
             }
             EventBody::IntegrityFault(_) => {
-                request.named_by_fault.get_or_insert(line);
+                request.named_by_fault.get_or_insert(at);
                 return;
             }
             EventBody::FrameLoss(FrameLoss::SegmentSummary(_)) => {
                 let index = self.by_id[&segment.event_id];
                 let acquisition = segment.capture_acquisition_index;
-                if let Some(doubt) = self.faults.judged(index, acquisition, now) {
+                if let Some(doubt) = self.faults.judged(index, acquisition) {
                     self.requests[index].doubt.get_or_insert(doubt);
                 }
                 return;
