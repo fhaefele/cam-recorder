@@ -80,16 +80,16 @@ fn shutdown_cannot_turn_the_results_of_recordings_into_others() {
     };
     assert!(matches!(summary(1, 1, 1, 1), SessionEnd::Stopped(_)));
     for (summary, conflict) in [
-        (summary(4, 0, 0, 0), count("valid recordings", 4, 1)),
-        (summary(1, 2, 0, 1), count("invalid recordings", 2, 1)),
-        (summary(1, 1, 0, 2), count("incomplete recordings", 0, 1)),
+        (summary(4, 0, 0, 0), count("valid recording", 4, 1)),
+        (summary(1, 2, 0, 1), count("invalid recording", 2, 1)),
+        (summary(1, 1, 0, 2), count("incomplete recording", 0, 1)),
     ] {
         assert_eq!(summary, contradiction(shutdown, conflict));
     }
     let mut events = example();
     events[shutdown - 1]["summary"] = json!({"accepted": 3, "saved_valid": 1,
         "saved_invalid": 1, "incomplete": 1, "publication_failures": 0, "rejected": 2});
-    let conflict = count("publication failures", 0, 1);
+    let conflict = count("publication failure", 0, 1);
     assert_eq!(end_of_events(&events), contradiction(shutdown, conflict));
 }
 
@@ -214,6 +214,74 @@ fn a_wrong_fact_is_noticed_by_a_later_event_that_repeats_it() {
         json!(false),
         written,
         Conflict::Verdict,
+    );
+}
+
+/// Also if the summary agrees with the later event.
+#[test]
+fn a_stored_recording_cannot_get_another_verdict_or_result() {
+    let last = line_of("shutdown-complete/0");
+    let stored = &example()[line_of("writer-complete/0")];
+    let end_with = |place: &str, counted_as: &str| {
+        let mut events = example();
+        let mut later = events[line_of(place)].clone();
+        for key in [
+            "event_id",
+            "capture_acquisition_index",
+            "configuration_revision",
+        ] {
+            later[key] = stored[key].clone();
+        }
+        later["acquisition_index"] = events[last]["acquisition_index"].clone();
+        if place == "frame-loss/0" {
+            later["valid"] = json!(false);
+        }
+        let summary = &mut events[last]["summary"];
+        for (key, more) in [("saved_valid", -1), (counted_as, 1)] {
+            summary[key] = (summary[key].as_i64().unwrap() + more).into();
+        }
+        events.insert(last, later);
+        end_of_events(&events)
+    };
+    for (place, counted_as, conflict) in [
+        ("frame-loss/0", "saved_invalid", Conflict::Verdict),
+        ("segment-incomplete/0", "incomplete", Conflict::Result),
+        ("writer-failure/0", "publication_failures", Conflict::Result),
+    ] {
+        let end = end_with(place, counted_as);
+        assert_eq!(end, contradiction(last + 1, conflict), "{place}");
+    }
+}
+
+/// The recorder can store what is left after a failed attempt.
+#[test]
+fn a_recording_can_get_a_result_after_a_failure() {
+    let mut events = example();
+    let result = line_of("segment-incomplete/0");
+    let mut failure = events[line_of("writer-failure/0")].clone();
+    for key in [
+        "event_id",
+        "capture_acquisition_index",
+        "configuration_revision",
+        "acquisition_index",
+    ] {
+        failure[key] = events[result][key].clone();
+    }
+    events.insert(result, failure);
+    let end = end_of_events(&events);
+    assert!(matches!(end, SessionEnd::Stopped(_)), "{end:?}");
+}
+
+#[test]
+fn a_count_of_one_is_in_the_singular() {
+    let text = |summary| count("rejected request", summary, 2).to_string();
+    assert_eq!(
+        text(1),
+        "counts 1 rejected request, but the lines before it have 2"
+    );
+    assert_eq!(
+        text(0),
+        "counts 0 rejected requests, but the lines before it have 2"
     );
 }
 

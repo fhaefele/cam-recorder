@@ -24,7 +24,8 @@ pub enum SessionEnd {
     /// - Every recording was accepted once, before any other event about it.
     ///   Those events repeat its acquisition index and settings revision.
     /// - A finished recording has the path that was reserved for it and is
-    ///   valid exactly if its capture was.
+    ///   valid exactly if its capture was. No event changes that verdict, or
+    ///   the result of a recording that has a file.
     /// - The summary has the counts that follow from the events. An accepted
     ///   recording without a result counts as a publication failure.
     ///
@@ -33,9 +34,9 @@ pub enum SessionEnd {
     ///
     /// Damage that leaves a plausible and consistent log cannot be found. A
     /// changed value that no other event repeats, such as a frame count or the
-    /// text of a fault, stays unnoticed. So does the changed name of an event
-    /// that no other one depends on, because it looks like one of a later
-    /// version.
+    /// text of a fault, stays unnoticed. So does an event that is missing or
+    /// has another name if no other one depends on it. A `failure` is such an
+    /// event, so this outcome does not prove that a session had no error.
     Stopped(RecordingSummary),
     Unknown(UnknownEnd),
 }
@@ -104,9 +105,10 @@ pub enum Conflict {
     Acceptance,
     RecordingPath,
     Verdict,
+    Result,
     /// The summary has another count than the events.
     Count {
-        /// What is counted, in the words of a sentence.
+        /// What is counted, in the singular.
         what: &'static str,
         summary: u64,
         events: u64,
@@ -132,14 +134,16 @@ impl fmt::Display for Conflict {
             }
             Self::RecordingPath => "has another path than the accepted request",
             Self::Verdict => "does not repeat whether the capture of the recording was valid",
+            Self::Result => "changes the result of a recording that was already stored",
             Self::Count {
                 what,
                 summary,
                 events,
             } => {
+                let plural = if *summary == 1 { "" } else { "s" };
                 return write!(
                     f,
-                    "counts {summary} {what}, but the lines before it have {events}"
+                    "counts {summary} {what}{plural}, but the lines before it have {events}"
                 );
             }
         })
@@ -223,7 +227,7 @@ struct Recording {
     segment: SegmentRef,
     /// Whether the capture was valid, as soon as that was decided.
     capture_valid: Option<bool>,
-    /// The last one counts.
+    /// The recorder can try again after a failure, so the last one counts.
     result: Option<RecordingResult>,
 }
 
@@ -378,26 +382,26 @@ impl Run {
         let without_file = results(Some(RecordingResult::Failed)) + results(None);
         for (what, summary, events) in [
             (
-                "valid recordings",
+                "valid recording",
                 summary.saved_valid,
                 results(Some(RecordingResult::Valid)),
             ),
             (
-                "invalid recordings",
+                "invalid recording",
                 summary.saved_invalid,
                 results(Some(RecordingResult::Invalid)),
             ),
             (
-                "incomplete recordings",
+                "incomplete recording",
                 summary.incomplete,
                 results(Some(RecordingResult::Incomplete)),
             ),
             (
-                "publication failures",
+                "publication failure",
                 summary.publication_failures,
                 without_file,
             ),
-            ("rejected requests", summary.rejected, self.rejected),
+            ("rejected request", summary.rejected, self.rejected),
         ] {
             agree(
                 summary == events,
@@ -419,7 +423,8 @@ impl Recording {
         let beside = |path: &str| Path::new(path).parent() == Path::new(reserved).parent();
         match body {
             EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) => {
-                self.capture_valid = Some(summary.valid);
+                let verdict = self.capture_valid.get_or_insert(summary.valid);
+                agree(*verdict == summary.valid, Conflict::Verdict)?;
             }
             EventBody::WriterStart(start) => {
                 agree(start.path == reserved, Conflict::RecordingPath)?;
@@ -428,22 +433,29 @@ impl Recording {
                 agree(complete.path == reserved, Conflict::RecordingPath)?;
                 let valid = complete.validity == Validity::Valid;
                 agree(self.capture_valid == Some(valid), Conflict::Verdict)?;
-                self.result = Some(if valid {
+                self.settle(if valid {
                     RecordingResult::Valid
                 } else {
                     RecordingResult::Invalid
-                });
+                })?;
             }
-            EventBody::WriterFailure(_) => self.result = Some(RecordingResult::Failed),
+            EventBody::WriterFailure(_) => self.settle(RecordingResult::Failed)?,
             EventBody::SegmentIncompleteQueued(queued) => {
                 agree(beside(&queued.path), Conflict::RecordingPath)?;
             }
             EventBody::SegmentIncomplete(incomplete) => {
                 agree(beside(&incomplete.path), Conflict::RecordingPath)?;
-                self.result = Some(RecordingResult::Incomplete);
+                self.settle(RecordingResult::Incomplete)?;
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn settle(&mut self, result: RecordingResult) -> Result<(), Conflict> {
+        let may_change = matches!(self.result, None | Some(RecordingResult::Failed));
+        agree(may_change || self.result == Some(result), Conflict::Result)?;
+        self.result = Some(result);
         Ok(())
     }
 }
