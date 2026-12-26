@@ -12,7 +12,7 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CompletedGroup, CounterReport, ExitReason, Frame, FromCameras,
-    InputSample, MessageReader, MessageTooLong, MonotonicNanos, OpenRequest, Opened,
+    InputSample, MessageReader, MessageTooLong, MonotonicNanos, OpenRequest, Opened, PulseReading,
     QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, Switched, ToCameras,
     encode, send_all,
 };
@@ -46,6 +46,7 @@ pub enum Event {
     AcknowledgementLowered(Result<Switched, CameraError>),
     Group(Group),
     Counters(CounterReport),
+    Pulses(PulseReading),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
@@ -586,6 +587,7 @@ impl<'a> CameraProcess<'a> {
                 Event::Group(self.accept(group, at)?)
             }
             FromCameras::Counters(report) => Event::Counters(report),
+            FromCameras::Pulses(reading) => Event::Pulses(reading),
             FromCameras::Input(samples) => Event::Input(samples),
             FromCameras::InputPaused { from, to } => Event::InputPaused { from, to },
             FromCameras::InputFailed(error) => Event::InputFailed(error),

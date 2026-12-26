@@ -20,8 +20,8 @@ pub enum ToCameras {
     /// Slots that may be filled. Those that arrive while the process has no pool
     /// are discarded.
     Grants(Vec<Grant>),
-    /// Answered by [`FromCameras::Started`] when the pulses run. The first groups
-    /// can arrive before that.
+    /// Answered by [`FromCameras::Started`] when the pulses run and the cameras have
+    /// answered the first ones. The first groups can arrive before that.
     Start(StartCapture),
     /// Answered by [`FromCameras::Stopped`], after all groups.
     Stop(StopCapture),
@@ -58,6 +58,7 @@ pub enum FromCameras {
 
     Group(CompletedGroup),
     Counters(CounterReport),
+    Pulses(PulseReading),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
@@ -68,7 +69,7 @@ pub enum FromCameras {
     /// The front input is not read any more.
     InputFailed(CameraError),
     /// No further group arrives until the next start. The pulses still run. A
-    /// capture that fails before they do is an error of the start instead.
+    /// capture that fails before [`Self::Started`] is an error of the start instead.
     Fault(CameraError),
 
     /// The only message of a cleanup process.
@@ -132,6 +133,8 @@ pub struct Opened {
     pub cameras: BTreeMap<CameraName, CameraFacts>,
     /// The camera whose channel generates the Frame Triggers for all.
     pub generator: CameraName,
+    /// What the operator should know, although the cameras work.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,7 +144,7 @@ pub struct CameraFacts {
     pub connector: u8,
     /// Needed to compare the transfer times of different cameras.
     pub sensor_readout_us: f64,
-    /// The highest rate that sensor and link allow with the applied settings.
+    /// See [`CameraLimits::highest_rate_hz`](crate::CameraLimits::highest_rate_hz).
     pub highest_frame_rate_hz: f64,
 }
 
@@ -153,6 +156,8 @@ pub struct StartCapture {
     pub group_limit: Duration,
     /// Time between the two readings of [`QuietBoundaries`].
     pub quiet: Duration,
+    /// Time between two [`FromCameras::Pulses`].
+    pub pulse_reading_interval: Duration,
     /// Whether to read the front input during the capture.
     pub watch_front_input: bool,
 }
@@ -244,6 +249,16 @@ pub struct FrameFacts {
     pub lost: u64,
 }
 
+/// The counter of the generator while a capture runs, for a comparison of the
+/// clocks of board and host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PulseReading {
+    /// When the reading began, so every pulse before that is counted.
+    pub before: MonotonicNanos,
+    /// See [`BoundaryReading::pulse_count`]. `None` if it could not be read.
+    pub count: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CounterReport {
     pub at: MonotonicNanos,
@@ -252,6 +267,10 @@ pub struct CounterReport {
 
 /// Counters of the board for one camera, as read. They start at any value and
 /// some wrap, so only differences mean something.
+///
+/// `pulses_out`, `missed_triggers` and `missing_response` belong to a generator. They
+/// are [`CounterReading::Unavailable`] for a camera that listens to the generator of
+/// another one, because the board compares its images with its own idle generator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CameraCounters {
     pub packet_buffer_overflows: CounterReading,
@@ -402,6 +421,7 @@ wire_enum!(FromCameras {
     13 => InputFailed(error),
     14 => Fault(error),
     15 => CleanedUp(report),
+    16 => Pulses(reading),
 });
 wire_struct!(OpenRequest {
     hardware,
@@ -417,6 +437,7 @@ wire_struct!(Opened {
     applied,
     cameras,
     generator,
+    warnings,
 });
 wire_struct!(CameraFacts {
     model,
@@ -427,6 +448,7 @@ wire_struct!(CameraFacts {
 wire_struct!(StartCapture {
     group_limit,
     quiet,
+    pulse_reading_interval,
     watch_front_input,
 });
 wire_struct!(StopCapture { quiet, limit });
@@ -455,6 +477,7 @@ wire_struct!(FrameFacts {
     missing_before,
     lost,
 });
+wire_struct!(PulseReading { before, count });
 wire_struct!(CounterReport { at, cameras });
 wire_struct!(CameraCounters {
     packet_buffer_overflows,

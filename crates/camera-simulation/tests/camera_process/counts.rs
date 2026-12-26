@@ -14,10 +14,10 @@ use cam_recorder_camera_simulation::{
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
 
 use crate::{
-    facts, numbers,
-    recorder::Recorder,
+    facts,
+    recorder::{Recorder, accept},
     stop,
-    support::{START, STOP, request},
+    support::{Bench, START, STOP, request},
 };
 
 /// The pulses between the start and the end of a capture. The counter starts at
@@ -66,27 +66,85 @@ fn lost_images_are_in_the_counts_at_the_end() {
     );
 }
 
+/// They allow a comparison of the clocks of board and host.
+#[test]
+fn the_pulses_are_read_regularly_with_the_time_before_each_reading() {
+    let begin = MonotonicNanos::now();
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        ..Script::default()
+    });
+    let _pool = recorder.default_capture(&request(2));
+    let mut readings = Vec::new();
+    while readings.len() < 14 {
+        if let FromCameras::Pulses(reading) = recorder.receive().unwrap() {
+            let count = reading.count.unwrap() as u16;
+            let pulses = count.wrapping_sub(FIRST_PULSE_COUNT as u16);
+            readings.push((reading.before, f64::from(pulses)));
+        }
+    }
+    let regular = 13 * START.pulse_reading_interval;
+    assert!(readings[13].0.since(begin) >= regular);
+
+    // Each count belongs to a moment between its own time and the next one.
+    readings.retain(|&(_, pulses)| pulses > 0.0);
+    let expected = |from: usize, to: usize| {
+        let (from, to) = (readings[from].0, readings[to].0);
+        200.0 * to.since(from).as_secs_f64()
+    };
+    let last = readings.len() - 2;
+    let pulses = readings[last].1 - readings[0].1;
+    assert!(pulses >= expected(1, last) - 1.0, "{readings:?}");
+    assert!(pulses <= expected(0, last + 1) + 1.0, "{readings:?}");
+}
+
 /// Real cameras do this silently if they make more images than the link carries.
 #[test]
-fn a_camera_that_answers_every_second_pulse_shows_only_in_the_counts() {
+fn cameras_that_answer_every_second_pulse_are_an_error_of_the_start() {
+    for pace in [Pace::WhenTaken, Pace::RealTime] {
+        let bench = Bench::new();
+        let mut recorder = Recorder::start(Script {
+            pace,
+            incidents: vec![Incident::HalfRate],
+            ..bench.script()
+        });
+        recorder.default_capture(&request(2));
+        let error = loop {
+            match recorder.next() {
+                FromCameras::Group(_) => {}
+                FromCameras::Started(Err(error)) => break error,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let text = error.to_string();
+        assert!(
+            text.starts_with("camera1 answers only every second pulse"),
+            "{text}"
+        );
+        assert!(!bench.board().pulses_running);
+    }
+}
+
+/// Not even a slow capture goes on with such cameras.
+#[test]
+fn cameras_that_answer_every_second_slow_pulse_are_a_fault() {
     let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
         incidents: vec![Incident::HalfRate],
         ..Script::default()
     });
-    let pool = recorder.default_capture(&request(2));
-    for number in 1..=20 {
-        let (group, _) = recorder.group(&pool);
-        assert_eq!(numbers(&group.frames), [number; 2]);
-        for frame in group.frames.values() {
-            let facts = facts(frame);
-            assert_eq!((facts.missing_before, facts.lost), (0, 0));
+    let mut request = request(2);
+    request.hardware.frame_rate_hz = 3.0;
+    recorder.default_capture(&request);
+    loop {
+        match recorder.next() {
+            FromCameras::Group(_) | FromCameras::Started(Ok(_)) => {}
+            FromCameras::Fault(error) => {
+                assert!(error.to_string().contains("every second pulse"), "{error}");
+                return;
+            }
+            other => panic!("unexpected {other:?}"),
         }
-    }
-    let (_, end) = stop(&mut recorder, &pool);
-    assert!(end.boundaries.settled());
-    assert!(end.lost.values().all(|&lost| lost == 0));
-    for camera in end.boundaries.later.cameras.values() {
-        assert_eq!(camera.received, pulses(&end).div_ceil(2));
     }
 }
 
@@ -170,7 +228,8 @@ fn the_readings_at_a_start_and_a_stop_are_the_quiet_time_apart() {
 
 #[test]
 fn an_image_that_cannot_be_copied_or_given_back_ends_the_groups() {
-    let (camera, pulse) = (Camera2, 3);
+    // There is no slot for it before the test takes images.
+    let (camera, pulse) = (Camera2, 8);
     let short = Script {
         incidents: vec![Incident::ShortImage { camera, pulse }],
         ..Script::default()
@@ -185,7 +244,16 @@ fn an_image_that_cannot_be_copied_or_given_back_ends_the_groups() {
     for (script, is_usable) in [(short, false), (held, true)] {
         let mut recorder = Recorder::start(script);
         let pool = recorder.default_capture(&request(2));
-        for _ in 0..2 {
+        let mut before = 0;
+        loop {
+            match recorder.next() {
+                FromCameras::Group(group) => drop(accept(&pool, group)),
+                FromCameras::Started(Ok(_)) => break,
+                other => panic!("unexpected {other:?}"),
+            }
+            before += 1;
+        }
+        for _ in before..7 {
             recorder.group(&pool);
         }
         let (group, images) = recorder.group(&pool);
@@ -209,6 +277,6 @@ fn an_image_that_cannot_be_copied_or_given_back_ends_the_groups() {
         let (groups, end) = stop(&mut recorder, &pool);
         assert_eq!(groups, 0);
         let received = end.boundaries.later.cameras[&camera].received;
-        assert_eq!(received, if is_usable { 3 } else { 2 });
+        assert_eq!(received, if is_usable { 8 } else { 7 });
     }
 }

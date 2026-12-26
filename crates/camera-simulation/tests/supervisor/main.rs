@@ -297,7 +297,7 @@ fn a_stopped_process_is_noticed_and_killed() {
     let mut supervisor = bench.supervisor(simulated(bench.script()), short_limits());
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 4, START).unwrap();
-    group(&mut process).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
     stop(&process);
     let failure = loop {
         if let Err(failure) = next(&mut process) {
@@ -380,7 +380,7 @@ fn a_pulse_ends_once_and_only_then_the_next_one_begins() {
     assert!(
         end.events
             .iter()
-            .all(|event| matches!(event, Event::Counters(_)))
+            .all(|event| matches!(event, Event::Counters(_) | Event::Pulses(_)))
     );
     assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
 }
@@ -392,7 +392,12 @@ fn the_cameras_end_themselves_if_the_recorder_hangs() {
     let bench = Bench::new();
     let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
     let mut process = supervisor.start().unwrap();
-    capture(&mut process, &request(2), 4, START).unwrap();
+    let start = StartCapture {
+        // Few enough messages that the last one still fits into the socket.
+        pulse_reading_interval: Duration::from_secs(1),
+        ..START
+    };
+    capture(&mut process, &request(2), 4, start).unwrap();
     process.pulse_acknowledgement(FOREVER).unwrap();
     bench.wait_for_board("a high output", |board| board.acknowledgement_high);
     // From here on the recorder does nothing.
@@ -505,14 +510,18 @@ fn leases_that_hold_all_slots_are_not_a_failure() {
     };
     let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
     let mut process = supervisor.start().unwrap();
-    capture(&mut process, &request(2), 2, START).unwrap();
+    let start = StartCapture {
+        group_limit: Duration::from_millis(100),
+        ..START
+    };
+    capture(&mut process, &request(2), 2, start).unwrap();
     let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
     let until = Instant::now() + Duration::from_millis(700);
     while Instant::now() < until {
         let event = process.next(until).unwrap();
         assert!(matches!(
             event,
-            None | Some(Event::Counters(_) | Event::Started(_))
+            None | Some(Event::Counters(_) | Event::Pulses(_) | Event::Started(_))
         ));
     }
     // Also if the recorder itself was busy for that long.
@@ -793,6 +802,20 @@ fn a_process_that_survives_its_kill_is_cleaned_up_once_it_has_ended() {
         assert_eq!(clean_ups(), 2);
         assert!(bench.board().is_safe());
     }
+}
+
+#[test]
+fn the_result_of_a_cleanup_is_not_that_of_the_next_process() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    drop(process);
+    assert_cleaned_up(&bench, &mut supervisor);
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+    assert_eq!(supervisor.settle(), None);
 }
 
 /// Neither the cleanup nor the process before it may still have the board.

@@ -50,6 +50,10 @@ fn a_recorder_that_pauses_does_not_blame_the_process() {
         process
             .pulse_acknowledgement(Duration::from_millis(1500))
             .unwrap();
+        while !matches!(
+            next(&mut process).unwrap(),
+            Event::AcknowledgementRaised(Ok(_))
+        ) {}
         thread::sleep(Duration::from_secs(5));
         while !matches!(
             next(&mut process).unwrap(),

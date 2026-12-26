@@ -255,7 +255,6 @@ struct Camera {
 #[derive(Debug, Default)]
 struct State {
     acquiring: bool,
-    starts: u64,
     stopped_at: Option<Instant>,
     capture_began: Option<Instant>,
     generator: Generator,
@@ -342,6 +341,7 @@ fn set_up(
         },
         cameras: facts,
         generator: generator.ok_or_else(|| CameraError::failed("no camera was requested"))?,
+        warnings: Vec::new(),
     };
     Ok((opened, cameras))
 }
@@ -536,7 +536,6 @@ impl Cameras for SimulatedCameras {
                 ));
             }
             state.acquiring = true;
-            state.starts += 1;
             state.capture_began = Some(Instant::now());
             let sent = state.generator.sent;
             for (&camera, stream) in &mut state.streams {
@@ -680,21 +679,21 @@ impl Cameras for SimulatedCameras {
             let state = self.state();
             let count = CounterReading::Value;
             let stream = state.streams.get(&camera);
-            let is_generator = camera == self.generator;
-            Ok(CameraCounters {
+            let mut counters = CameraCounters {
                 packet_buffer_overflows: count(0),
                 frames_lost: count(stream.map_or(0, |stream| stream.lost_on_board)),
                 frames_corrupt: count(0),
                 trigger_acks_missing: count(0),
                 period_limit_exceeded: count(0),
                 pulses_in: count(0),
-                pulses_out: pulses,
-                missed_triggers: count(0),
-                // A real board reports one with each start for the cameras that
-                // listen to the generator of another one, although no image is
-                // missing.
-                missing_response: count(if is_generator { 0 } else { state.starts }),
-            })
+                ..CameraCounters::default()
+            };
+            if camera == self.generator {
+                counters.pulses_out = pulses;
+                counters.missed_triggers = count(0);
+                counters.missing_response = count(0);
+            }
+            Ok(counters)
         });
         counters.unwrap_or_default()
     }

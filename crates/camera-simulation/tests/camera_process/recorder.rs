@@ -78,12 +78,11 @@ impl Recorder {
         self.reader.read(&self.socket).unwrap()
     }
 
-    /// The next message that is not a report of the counters, which come at any
-    /// time.
+    /// The next message that is not a reading of counters, which come at any time.
     pub fn next(&mut self) -> FromCameras {
         loop {
             match self.receive() {
-                Some(FromCameras::Counters(_)) => {}
+                Some(FromCameras::Counters(_) | FromCameras::Pulses(_)) => {}
                 Some(message) => return message,
                 None => panic!("the camera process ended"),
             }
