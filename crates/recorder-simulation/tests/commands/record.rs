@@ -1,6 +1,7 @@
 //! `record` and readers that are slow, gone or never there.
 
 use super::*;
+use std::os::unix::process::ExitStatusExt;
 
 #[test]
 fn a_recording_is_the_same_whoever_reads_its_output() {
@@ -187,6 +188,46 @@ fn a_panic_that_ends_the_process_is_still_reported() {
     let errors = text(&output.stderr);
     let report = ": a synthetic fault in a callback\n";
     assert_eq!(errors.matches(report).count(), 1, "{errors}");
+}
+
+/// The file is on a disk that does not answer.
+#[test]
+fn a_command_that_waits_for_its_session_file_can_be_ended() {
+    const LIBRARY: &str = r#"
+        #include <string.h>
+        #include <unistd.h>
+        int open64(const char *path, int flags, ...) {
+            const char *name = strrchr(path, '/');
+            if (name && !strcmp(name, "/session.toml")) {
+                write(1, "waiting", 7);
+                for (;;) pause();
+            }
+            return openat(-100, path, flags, 0666);
+        }
+    "#;
+    let session = Session::new();
+    let source = session.directory.path().join("stalled.c");
+    let library = source.with_extension("so");
+    let declared = "int openat(int, const char *, int, ...);";
+    fs::write(&source, format!("{declared}{LIBRARY}")).unwrap();
+    // Rust needs the same program to link this test.
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-w", "-o"])
+        .args([&library, &source])
+        .status();
+    assert!(built.unwrap().success());
+    for end in [Signal::INT, Signal::TERM] {
+        let (mut reader, stdout) = pipe().unwrap();
+        let child = start("", &session)
+            .env("LD_PRELOAD", &library)
+            .stdout(stdout)
+            .spawn()
+            .unwrap();
+        reader.read_exact(&mut [0; 7]).unwrap();
+        signal(&child, end);
+        assert_eq!(end_of(child).signal(), Some(end.as_raw()));
+        assert!(!session.directory.path().join("recordings").exists());
+    }
 }
 
 #[test]
