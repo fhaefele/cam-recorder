@@ -1,11 +1,11 @@
 //! Numbers that no working hardware delivers. They must neither end the process nor
 //! turn into proof.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cam_recorder_timing::{
-    BoundaryReading, CameraCadence, CameraDeliveries, CameraTiming, Delivery, FrameRate, PulseRun,
-    QuietBoundary, SegmentProof, capture_deadline,
+    BoundaryReading, CameraCadence, CameraDeliveries, CameraTiming, Delivery, FrameRate,
+    PulseReading, PulseRun, QuietBoundary, SegmentProof, capture_deadline,
 };
 use proptest::prelude::*;
 
@@ -39,7 +39,7 @@ proptest! {
     fn no_sequence_of_numbers_ends_the_process(
         rate_hz in prop_oneof![Just(1e6), Just(200.0), Just(1.0 / 3600.0)],
         frames in prop::collection::vec(prop::array::uniform2((number(), number())), 1..30),
-        counts in prop::collection::vec((number(), number()), 1..5),
+        readings in prop::collection::vec((number(), number(), number()), 1..30),
         baseline in (number(), [number(), number()]),
         end in (number(), [number(), number()]),
     ) {
@@ -49,20 +49,24 @@ proptest! {
             CameraTiming::new(3.6e9, 3.6e9).unwrap(),
         ];
         let deadline = capture_deadline(rate, &cameras);
-        let mut run = PulseRun::begin(rate, &cameras, boundary(baseline.0, baseline.1));
+        let now = Instant::now();
+        let time = |seconds| now.checked_add(Duration::from_secs(seconds)).unwrap_or(now);
+        let mut readings = readings.into_iter();
+        let mut run = PulseRun::begin(rate, &cameras, boundary(baseline.0, baseline.1), now);
         let mut cadence = CameraCadence::new(rate, deadline);
         for group in frames {
             let _ = run.observe(&group.map(|(number, ns)| Some(Delivery {
                 number,
                 timestamp_ns: Some(ns),
-            })));
+            })), time(group[1].0));
+            if let Some((pulse_count, began, ended)) = readings.next() {
+                let (began, ended) = (time(began), time(ended));
+                let _ = run.read_pulses(PulseReading { pulse_count, began, ended });
+            }
             cadence.observe(group[0].0, Some(group[0].1), group[1].1);
             let _ = cadence.statistics();
         }
-        for (count, seconds) in counts {
-            let _ = run.sample_pulses(count, Duration::from_secs(seconds));
-        }
-        run.stop(Ok(boundary(end.0, end.1)), Duration::from_secs(1));
+        run.stop(Ok(boundary(end.0, end.1)), now);
         for group in 0..run.pairing().received_groups() {
             let _ = run.judge(group..group + 1);
         }

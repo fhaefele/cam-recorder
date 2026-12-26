@@ -1,21 +1,21 @@
 //! Named situations. The bounds are covered by the property tests.
 
-use std::{ops::Range, time::Duration};
+use std::ops::Range;
 
 use cam_recorder_timing::{
     AuditDecision, CameraTiming, Delivery, FrameRate, GroupStatus, Inconclusive, InvalidSegment,
-    MissingFrames, PairingFault, PairingFaultCause, PairingMonitor, PulseRun, SegmentProof,
-    Unsettled, capture_deadline,
+    MissingFrames, PairingFault, PairingFaultCause, PairingMonitor, SegmentProof, Unsettled,
+    capture_deadline,
 };
 
-use crate::simulator::{Camera, Deviation, Rig};
+use crate::simulator::{Camera, Deviation, Rig, Run};
 
 const MS: i64 = 1_000_000;
 
 /// First group that can be confirmed at 200 Hz.
 const START: usize = 17;
 
-fn play(rig: &Rig) -> (PulseRun, Vec<GroupStatus>, Option<PairingFault>) {
+fn play(rig: &Rig) -> (Run, Vec<GroupStatus>, Option<PairingFault>) {
     let mut run = rig.begin();
     let mut seen = Vec::new();
     for group in rig.groups() {
@@ -31,7 +31,7 @@ fn fault(rig: &Rig) -> PairingFault {
     play(rig).2.expect("a fault")
 }
 
-fn confirmed(run: &PulseRun) -> Range<usize> {
+fn confirmed(run: &Run) -> Range<usize> {
     let groups = run.pairing().confirmed();
     groups.start as usize..groups.end as usize
 }
@@ -73,11 +73,11 @@ fn at_least(camera: usize, at_least: u64) -> MissingFrames {
     }
 }
 
-fn judge(groups: Range<usize>, run: &PulseRun) -> SegmentProof {
+fn judge(groups: Range<usize>, run: &Run) -> SegmentProof {
     run.judge(groups.start as u64..groups.end as u64).unwrap()
 }
 
-fn judge_after_the_stop(groups: Range<usize>, run: &mut PulseRun, rig: &Rig) -> SegmentProof {
+fn judge_after_the_stop(groups: Range<usize>, run: &mut Run, rig: &Rig) -> SegmentProof {
     rig.stop(run);
     judge(groups, run)
 }
@@ -85,7 +85,7 @@ fn judge_after_the_stop(groups: Range<usize>, run: &mut PulseRun, rig: &Rig) -> 
 /// Judges groups after a stop at which nothing could be compared.
 fn judge_without_counts(groups: Range<usize>, rig: &Rig) -> SegmentProof {
     let (mut run, _, _) = play(rig);
-    let _ = run.stop(Err(Unsettled::CountsChanged), Duration::from_secs(1));
+    run.stop(Err(Unsettled::CountsChanged));
     judge(groups, &run)
 }
 
@@ -97,7 +97,7 @@ fn judge_with_counts(groups: Range<usize>, rig: &Rig, received: &[usize]) -> Seg
 }
 
 /// Two steady cameras at 200 Hz up to the given group, and a frame of each.
-fn settled(groups: usize) -> (PulseRun, [Delivery; 2]) {
+fn settled(groups: usize) -> (Run, [Delivery; 2]) {
     let rig = Rig::at(200.0, vec![Camera::steady(groups + 1); 2]);
     let mut run = rig.begin();
     let all = rig.groups();
@@ -352,7 +352,7 @@ fn settling_groups_are_never_confirmed_and_still_audited() {
 }
 
 #[test]
-fn a_skip_that_only_the_audit_can_see_while_settling_refutes_the_run() {
+fn a_pulse_that_all_cameras_skip_while_settling_is_only_seen_in_the_counts() {
     // Both cameras miss the same pulse before the time is known. The groups are
     // paired correctly, but the count proves that something was lost.
     let camera = Camera::steady(START + 20).skipping(&[0]);
@@ -360,7 +360,9 @@ fn a_skip_that_only_the_audit_can_see_while_settling_refutes_the_run() {
     let (mut run, _, fault) = play(&rig);
     assert_eq!(fault, None);
     let segment = START..START + 9;
-    assert_eq!(judge(segment.clone(), &run), SegmentProof::Proven);
+    assert_eq!(confirmed(&run), START..START + 19);
+    assert_eq!(run.compared_groups(), 0);
+    assert_eq!(judge(segment.clone(), &run), SegmentProof::Open);
     rig.stop(&mut run);
     assert!(run.has_contradiction());
     assert_eq!(judge(segment, &run), SegmentProof::Refuted);
@@ -375,7 +377,8 @@ fn different_pulses_skipped_while_settling_need_the_counts() {
     assert_eq!(fault, None);
     assert!(rig.is_torn(0));
     assert!(!confirmed(&run).any(|group| rig.is_torn(group)));
-    assert_eq!(judge(5..9, &run), SegmentProof::Proven);
+    assert_eq!(confirmed(&run), 5..29);
+    assert_eq!(judge(5..9, &run), SegmentProof::Open);
     assert_eq!(
         judge_after_the_stop(5..9, &mut run, &rig),
         SegmentProof::Refuted
@@ -400,7 +403,7 @@ fn delays_that_leave_no_time_for_a_skipped_frame_can_hide_skips_while_settling()
             run.observe(group).unwrap();
         }
         assert!(rig.is_torn(5) && confirmed(&run) == (5..6));
-        assert_eq!(judge(5..6, &run), SegmentProof::Proven);
+        assert_eq!(judge(5..6, &run), SegmentProof::Open);
         run
     };
     // The next frame of camera 0 is on time and takes the proof away.
@@ -412,12 +415,14 @@ fn delays_that_leave_no_time_for_a_skipped_frame_can_hide_skips_while_settling()
         judge_after_the_stop(5..6, &mut run, &rig),
         SegmentProof::Refuted
     );
-    // If both cameras stop delivering first, not even the counts show it.
+    // If both cameras stop delivering first, the counts at the stop do not show it.
     let mut run = begin();
     let _ = run.observe(&[None, None]);
-    assert_eq!(judge(5..6, &run), SegmentProof::Proven);
+    assert_eq!(confirmed(&run), 5..6);
+    assert_eq!(judge(5..6, &run), SegmentProof::Open);
     rig.stop_with(&mut run, &[6, 6]);
-    assert_eq!(judge(5..6, &run), SegmentProof::Proven);
+    assert!(!run.has_contradiction());
+    assert_eq!(judge(5..6, &run), SegmentProof::Open);
 }
 
 #[test]

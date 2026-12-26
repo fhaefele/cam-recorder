@@ -93,7 +93,7 @@ impl CameraTiming {
 
     /// Time from the pulse to the end of the frame, without the constant part
     /// that all cameras share.
-    fn frame_end_ns(self) -> i64 {
+    pub(crate) fn frame_end_ns(self) -> i64 {
         ((self.exposure_us + self.readout_us) * 1000.0).round() as i64
     }
 }

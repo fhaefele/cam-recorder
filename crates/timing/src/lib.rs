@@ -14,6 +14,7 @@
 
 mod applied;
 mod cadence;
+mod comparison;
 mod pairing;
 mod pulses;
 mod run;
@@ -29,7 +30,7 @@ pub use pulses::{
     AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, Inconclusive, PulseCountError,
     QuietBoundary, Unsettled,
 };
-pub use run::{InvalidSegment, PulseRun, SegmentProof};
+pub use run::{InvalidSegment, PulseReading, PulseRun, SegmentProof};
 pub use transport::{
     CounterIncrease, CounterReading, CounterSample, EventCount, PulseRole, TransportCounter,
     TransportFault, TransportMonitor, TransportReport, Unobservable, UnobservableReason,

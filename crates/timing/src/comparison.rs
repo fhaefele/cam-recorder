@@ -1,0 +1,153 @@
+use std::time::{Duration, Instant};
+
+use crate::{CameraTiming, FrameRate};
+
+/// A frame may end this much sooner than exposure and readout after the counter
+/// showed its pulse. This covers the read-back values, the way of the pulse to the
+/// camera and the width of the pulse, if the counter counts its end.
+///
+/// It is a bound and no measured value. It is large enough if no frame ends sooner
+/// when many readings are taken on the hardware at different rates and exposures.
+const EARLIEST_END_NS: i128 = 100_000;
+
+/// The clock of the host may be off by one part in this many while it measures the
+/// time from a frame to a reading. Adjusting a clock changes its rate by at most
+/// 500 ppm.
+const HOST_CLOCK_TOLERANCE: i128 = 1000;
+
+/// Part of a period by which readings move from pulse to pulse. The golden ratio
+/// spreads any number of them evenly, so that some come just before a pulse.
+const READING_STEP: f64 = 0.618_034;
+
+/// More frequent readings add nothing.
+const SHORTEST_READING_INTERVAL_MS: f64 = 2.0;
+
+/// Shows while pulses run that no camera has skipped one.
+///
+/// See [`PulseRun`](crate::PulseRun#comparison-while-pulses-run) for the reasoning.
+#[derive(Debug)]
+pub(crate) struct RunningComparison {
+    period_ns: i128,
+    /// Most by which the time between two pulses differs from the period.
+    drift_ns: i128,
+    /// Exposure and readout of each camera.
+    frame_ends_ns: Vec<i64>,
+    latest: Option<Transfers>,
+    next_pulse: Option<NextPulse>,
+    /// Number of first frames of each camera that show one pulse after the other.
+    shown: Vec<u64>,
+    contradicted: bool,
+}
+
+/// The last complete group.
+#[derive(Debug)]
+struct Transfers {
+    group: u64,
+    ended_ns: Vec<u64>,
+    /// When the program had all frames.
+    received: Instant,
+}
+
+/// A pulse that had not come yet at a time on the clock of the transfers.
+#[derive(Clone, Copy, Debug)]
+struct NextPulse {
+    number: u64,
+    not_before_ns: i128,
+}
+
+impl RunningComparison {
+    pub fn new(rate: FrameRate, cameras: &[CameraTiming]) -> Self {
+        Self {
+            period_ns: rate.period_ns().into(),
+            drift_ns: rate.drift_ns().into(),
+            frame_ends_ns: cameras.iter().map(|camera| camera.frame_end_ns()).collect(),
+            latest: None,
+            next_pulse: None,
+            shown: vec![0; cameras.len()],
+            contradicted: false,
+        }
+    }
+
+    pub fn reading_interval(rate: FrameRate) -> Duration {
+        let period_ms = 1000.0 / rate.hz();
+        let whole = (SHORTEST_READING_INTERVAL_MS / period_ms - READING_STEP).ceil();
+        Duration::from_secs_f64((whole.max(0.0) + READING_STEP) * period_ms / 1000.0)
+    }
+
+    /// Groups from the first one in which every camera shows its own pulse.
+    pub fn groups(&self) -> u64 {
+        self.shown.iter().copied().min().unwrap_or_default()
+    }
+
+    /// Whether a frame ended before its pulse can have caused it. Then the count, the
+    /// rate or a setting of a camera is not what it seems, and nothing is shown.
+    pub const fn is_contradicted(&self) -> bool {
+        self.contradicted
+    }
+
+    /// Adds a group without a fault. `ended_ns` holds the transfer timestamps.
+    pub fn observe(&mut self, group: u64, ended_ns: Vec<u64>, received: Instant) {
+        self.latest = Some(Transfers {
+            group,
+            ended_ns,
+            received,
+        });
+        self.compare();
+    }
+
+    /// Adds a reading that began at `began` and found that many `pulses`.
+    pub fn read(&mut self, pulses: u64, began: Instant) {
+        let Some(latest) = &self.latest else {
+            return;
+        };
+        let Some(&ended_ns) = latest.ended_ns.iter().max() else {
+            return;
+        };
+        // All transfers of the group had ended when the program had its frames.
+        let since_ns = signed_ns(began, latest.received);
+        // Both times and the tolerance are rounded to 1 ns.
+        let since_ns = since_ns - since_ns.abs() / HOST_CLOCK_TOLERANCE - 2;
+        let not_before_ns = i128::from(ended_ns) + since_ns;
+        let known_ns = self.not_before_ns(pulses);
+        self.next_pulse = Some(NextPulse {
+            number: pulses,
+            not_before_ns: known_ns.map_or(not_before_ns, |known| known.max(not_before_ns)),
+        });
+        self.compare();
+    }
+
+    fn not_before_ns(&self, pulse: u64) -> Option<i128> {
+        let next = self.next_pulse?;
+        let pulses = i128::from(pulse) - i128::from(next.number);
+        let shift_ns = pulses * self.period_ns - pulses.abs() * self.drift_ns;
+        Some(next.not_before_ns + shift_ns)
+    }
+
+    fn compare(&mut self) {
+        let Some(latest) = &self.latest else {
+            return;
+        };
+        // Frames come in the order of their pulses, so a frame shows the pulse of its
+        // group or, if its camera has skipped any, at least the next one.
+        let (Some(own_ns), Some(next_ns)) = (
+            self.not_before_ns(latest.group),
+            self.not_before_ns(latest.group + 1),
+        ) else {
+            return;
+        };
+        let cameras = latest.ended_ns.iter().zip(&self.frame_ends_ns);
+        for (shown, (&ended_ns, &frame_end_ns)) in self.shown.iter_mut().zip(cameras) {
+            let latest_pulse_ns = i128::from(ended_ns) - i128::from(frame_end_ns) + EARLIEST_END_NS;
+            if latest_pulse_ns < own_ns {
+                self.contradicted = true;
+            } else if latest_pulse_ns < next_ns {
+                *shown = latest.group + 1;
+            }
+        }
+    }
+}
+
+fn signed_ns(time: Instant, reference: Instant) -> i128 {
+    let ns = |later: Instant, earlier| later.saturating_duration_since(earlier).as_nanos() as i128;
+    ns(time, reference) - ns(reference, time)
+}
