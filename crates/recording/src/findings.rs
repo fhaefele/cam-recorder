@@ -11,7 +11,8 @@ const MAX_CHARACTERS: usize = 2048;
 pub enum Impact {
     /// Something could not be checked. Nothing contradicts the recording.
     Note,
-    /// The file is damaged or contradicts itself, but not about its images.
+    /// The file is damaged or contradicts itself, but every image that can be
+    /// read is the right one.
     Evidence,
     /// It is not certain which images these are, so they must not be shown.
     Images,

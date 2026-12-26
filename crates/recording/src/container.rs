@@ -503,7 +503,7 @@ impl Container {
     }
 
     /// Finds every chunk of a dataset. See [`Index::list`].
-    pub(crate) fn chunks(&self, dataset: &Dataset, left: &mut u64) -> Result<Vec<Chunk>> {
+    pub(crate) fn chunks(&self, dataset: &Dataset, left: &mut u64) -> Result<Vec<Option<Chunk>>> {
         let Storage::Chunked { shape, index, .. } = &dataset.storage else {
             return Err("the values are not stored in chunks".into());
         };
@@ -511,7 +511,7 @@ impl Container {
     }
 
     pub(crate) fn read_chunk(&self, chunk: Chunk) -> Result<Vec<u8>> {
-        Ok(self.file.read(chunk.address, chunk.bytes.into())?)
+        Ok(self.file.read(chunk.address, chunk.bytes.get().into())?)
     }
 }
 
@@ -635,11 +635,12 @@ mod tests {
                 };
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
-                let chunks = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
-                assert_eq!(chunks.len(), 2 * usize::from(rows));
+                let mut left = 2 * u64::from(rows);
+                let chunks = container.chunks(dataset, &mut left).unwrap();
+                assert_eq!((chunks.len(), left), (2 * usize::from(rows), 0));
                 for (row, pair) in chunks.as_chunks::<2>().0.iter().enumerate() {
                     // Four bytes of checksum follow the values.
-                    let read = |chunk| container.read_chunk(chunk).unwrap();
+                    let read = |chunk| container.read_chunk(Option::unwrap(chunk)).unwrap();
                     assert_eq!(read(pair[0])[..3], [row as u8, 1, 2]);
                     assert_eq!(read(pair[1])[..2], [3, 4]);
                 }
@@ -650,21 +651,36 @@ mod tests {
         }
     }
 
+    /// The chunk after a missing one keeps its place, also after a whole page or
+    /// block of the index that does not exist.
     #[test]
-    fn missing_chunks_are_named_in_every_version() {
+    fn missing_chunks_leave_their_place_empty_in_every_version() {
+        let cases = [
+            (1, 0..1),
+            (3, 0..3),
+            (3, 1..2),
+            (3, 2..3),
+            (2500, 900..2100),
+        ];
         for version in VERSIONS {
-            for (rows, written) in [(1_u64, 0), (3, 0), (3, 2), (2500, 1500)] {
+            for (rows, missing) in cases.clone() {
                 let write = |file: &H5File| {
                     let dataset = checked_bytes(file, "values", [rows, 3], [1, 3]);
-                    for row in (0..rows).filter(|&row| row != written) {
-                        dataset.write_chunk_at(&[row, 0], &[1, 2, 3]).unwrap();
+                    for row in (0..rows).filter(|row| !missing.contains(row)) {
+                        dataset
+                            .write_chunk_at(&[row, 0], &[row as u8, 2, 3])
+                            .unwrap();
                     }
                 };
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
-                let missing = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap_err();
-                let problem = format!("image {written} or a part of it was never written");
-                assert_eq!(missing.0, problem, "{version:?} {rows}");
+                let chunks = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
+                assert_eq!(chunks.len() as u64, rows);
+                for (row, chunk) in (0..rows).zip(chunks) {
+                    let first = chunk.map(|chunk| container.read_chunk(chunk).unwrap()[0]);
+                    let expected = (!missing.contains(&row)).then_some(row as u8);
+                    assert_eq!(first, expected, "{version:?} {rows} {row}");
+                }
             }
         }
     }
@@ -705,6 +721,7 @@ mod tests {
             assert!(problem.0.contains("checksum"), "{problem}");
         }
     }
+
     /// They need much more memory than the few bytes in the file.
     #[test]
     fn attributes_are_charged_with_the_memory_that_they_need() {

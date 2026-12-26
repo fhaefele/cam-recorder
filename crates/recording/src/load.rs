@@ -471,6 +471,10 @@ impl Loader<'_> {
         };
         let images = Images::find(self.container, dataset, chunks_left);
         let images = self.note(Impact::Images, &path, images);
+        if let Some(problem) = images.as_ref().and_then(Images::missing) {
+            // The others can still be shown.
+            self.findings.add(Impact::Evidence, &path, problem);
+        }
         let [count, height, width] = dataset.shape[..] else {
             return (None, None);
         };

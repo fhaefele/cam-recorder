@@ -8,7 +8,7 @@ use crate::container::{
 };
 use cam_recorder_model::PixelFormat;
 use flate2::bufread::ZlibDecoder;
-use std::{fmt, io::Read, sync::Arc};
+use std::{fmt, io::Read, ops::Range, sync::Arc};
 
 pub(crate) const MAX_FRAME_BYTES: u64 = 32 << 20;
 /// Work for one frame, which can be much more than the frame if it shares its
@@ -16,6 +16,8 @@ pub(crate) const MAX_FRAME_BYTES: u64 = 32 << 20;
 const MAX_DECODED_BYTES: u64 = 64 << 20;
 const MAX_CHUNKS_PER_FRAME: u64 = 4096;
 const CHECKSUM_BYTES: usize = 4;
+/// Of images one after the other that are missing.
+const MAX_NAMED_RUNS: usize = 16;
 
 /// The samples of one image, row by row from the top left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,8 +53,9 @@ impl From<&str> for FrameError {
 
 /// Images that can be read one at a time within fixed limits.
 ///
-/// This exists only if every chunk is in the file exactly once, with all of its
-/// filters. What is inside the chunks shows when an image is read.
+/// This exists only if every chunk that was written is in the file exactly once,
+/// with all of its filters. What is inside the chunks shows when an image is
+/// read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Images {
     pub(crate) rows: u64,
@@ -63,8 +66,8 @@ pub(crate) struct Images {
     /// Rows, height and width of a chunk.
     chunk: [u64; 3],
     filters: Vec<Filter>,
-    /// By image, then down, then across.
-    chunks: Arc<Vec<Chunk>>,
+    /// By image, then down, then across. `None` was never written.
+    chunks: Arc<Vec<Option<Chunk>>>,
 }
 
 impl Images {
@@ -87,8 +90,23 @@ impl Images {
         Ok(images)
     }
 
-    pub(crate) fn chunks(&self) -> impl Iterator<Item = Chunk> {
-        self.chunks.iter().copied()
+    fn chunks(&self) -> impl Iterator<Item = Chunk> {
+        self.chunks.iter().copied().flatten()
+    }
+
+    /// Says which images cannot be read because they were never written.
+    pub(crate) fn missing(&self) -> Option<String> {
+        let [rows, ..] = self.chunk;
+        let layers = self.chunks.chunks(self.chunks_per_layer() as usize);
+        let layers = (0..).step_by(rows as usize).zip(layers);
+        let missing = layers.filter(|(_, chunks)| chunks.contains(&None));
+        name_missing(missing.map(|(start, _)| start..(start + rows).min(self.rows)))
+    }
+
+    /// A layer is as many images as a chunk is deep.
+    fn chunks_per_layer(&self) -> u64 {
+        let [_, height, width] = self.chunk;
+        self.height.div_ceil(height) * self.width.div_ceil(width)
     }
 
     /// The images as described in the file, before their chunks are known.
@@ -191,11 +209,12 @@ impl Images {
         let line_bytes = self.width as usize * sample_bytes;
         let plane_bytes = (height * width) as usize * sample_bytes;
         let (down, across) = (self.height.div_ceil(height), self.width.div_ceil(width));
-        let of_image = (row / rows * down * across) as usize;
+        let of_image = (row / rows * self.chunks_per_layer()) as usize;
         let mut chunks = self.chunks[of_image..].iter();
         let mut frame = vec![0; self.height as usize * line_bytes];
         for down in 0..down {
             for (across, &chunk) in (0..across).zip(&mut chunks) {
+                let chunk = chunk.ok_or_else(|| FrameError(never_written(row)))?;
                 let stored = container.read_chunk(chunk)?;
                 let chunk = undo_filters(stored, &self.filters, self.chunk_bytes() as usize)?;
                 let tile = Tile {
@@ -224,6 +243,40 @@ impl Images {
         }
         Ok(Samples::Sixteen(samples))
     }
+}
+
+fn never_written(row: u64) -> String {
+    format!("image {row} or a part of it was never written")
+}
+
+/// Names images that are missing, which are in order.
+fn name_missing(images: impl Iterator<Item = Range<u64>>) -> Option<String> {
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    let mut and_others = "";
+    for next in images {
+        if let Some(run) = runs.last_mut()
+            && run.end == next.start
+        {
+            run.end = next.end;
+        } else if runs.len() < MAX_NAMED_RUNS {
+            runs.push(next);
+        } else {
+            and_others = " and others";
+            break;
+        }
+    }
+    if let [Range { start, end }] = runs[..]
+        && end - start == 1
+    {
+        return Some(never_written(start));
+    }
+    let names = runs.iter().map(|run| match run.end - 1 {
+        last if last == run.start => last.to_string(),
+        last => format!("{}-{last}", run.start),
+    });
+    let names = names.collect::<Vec<_>>().join(", ");
+    (!names.is_empty())
+        .then(|| format!("images {names}{and_others} or parts of them were never written"))
 }
 
 /// No part of the file can belong to two places. Then a wrong address in an
@@ -451,6 +504,19 @@ mod tests {
                 index: Index::Nowhere,
             },
         }
+    }
+
+    #[test]
+    fn missing_images_are_named_once_and_not_without_end() {
+        let missing = |rows: &[u64]| name_missing(rows.iter().map(|&row| row..row + 1));
+        assert_eq!(missing(&[]), None);
+        let text = missing(&[0, 2, 3, 4, 6, 7]).unwrap();
+        let expected = "images 0, 2-4, 6-7 or parts of them were never written";
+        assert_eq!(text, expected);
+        let every_second: Vec<_> = (0..100).map(|index| 2 * index).collect();
+        let text = missing(&every_second).unwrap();
+        let end = "28, 30 and others or parts of them were never written";
+        assert!(text.ends_with(end), "{text}");
     }
 
     #[test]

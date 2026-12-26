@@ -37,7 +37,8 @@ pub struct Recording {
 /// Whether the images can be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Playback {
-    /// All images have a known position.
+    /// All images have a known position. Single ones can still be unreadable,
+    /// which [`Recording::read_image`] says for each.
     Ready(Timeline),
     /// The recorder did not publish the file, or not yet.
     Unpublished(&'static str),
