@@ -93,9 +93,20 @@ impl Available {
 
 /// Frees `old` and allocates a pool with another layout.
 ///
-/// The cameras must have stopped, and the camera process must have dropped its
-/// side of the old pool. While images are in use, nothing is freed and the old
-/// pool comes back in the error. After any other error it is gone.
+/// Before this call
+/// 1. the cameras must have stopped,
+/// 2. the camera process must have confirmed that it dropped its side of the old
+///    pool, or have ended, and
+/// 3. the recorder must have [accepted](ImagePool::accept) all messages that the
+///    process sent before that. The new pool refuses them, although the process
+///    did nothing wrong, and their images are lost.
+///
+/// While images are in use, nothing is freed and the old pool comes back in
+/// [`ReplaceError::ImagesInUse`]. The caller can try again when the images are
+/// released. To continue with the old pool instead, it calls
+/// [`ImagePool::reclaim_granted`], which the second condition allows, then
+/// [`ImagePool::send_to`], and then issues new grants. After any other error the
+/// old pool is gone.
 pub fn replace_pool(
     system: &impl System,
     old: ImagePool,
@@ -112,7 +123,8 @@ pub fn replace_pool(
 /// There is no pool with the new layout.
 #[derive(Debug)]
 pub enum ReplaceError {
-    /// The old pool, which still holds images that somebody uses.
+    /// The old pool, which still holds images that somebody uses. See
+    /// [`replace_pool`] for how to use it again.
     ImagesInUse(ImagePool),
     Measure(MeasureError),
     Allocate(AllocateError),

@@ -182,12 +182,19 @@ impl ImagePool {
 
     /// Takes back all slots that the camera process holds.
     ///
-    /// First [accept](Self::accept) every message that is still in the socket.
-    /// Those groups are complete, but after this call their messages are refused.
+    /// Call this only when the process can no longer write to the slots:
     ///
-    /// Call this only after the process has ended, which waiting for it proves.
-    /// Until then it could still write to these slots after they were granted
-    /// again. Children that it forked do not have the slots.
+    /// - after it has ended, which waiting for it proves, or
+    /// - after it has confirmed that it dropped its
+    ///   [`CameraPool`](crate::CameraPool). It may continue to run and get this
+    ///   pool or another one.
+    ///
+    /// Before that it could still write to slots that were granted again.
+    /// Children that it forked do not have the slots.
+    ///
+    /// First [accept](Self::accept) every message that the process sent before
+    /// its end or its confirmation. Those groups are complete, but after this
+    /// call their messages are refused.
     pub fn reclaim_granted(&self) {
         self.ledger.lock().reclaim_granted();
     }

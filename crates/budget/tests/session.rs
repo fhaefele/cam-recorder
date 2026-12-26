@@ -378,6 +378,51 @@ fn a_pool_with_images_in_use_is_not_replaced() {
 }
 
 #[test]
+fn a_pool_that_was_not_replaced_can_be_used_again_with_all_slots() {
+    let mut session = BusySession::start();
+    session.capture().unwrap();
+    // The camera process stops and drops its side. Its last message is accepted
+    // before the replacement.
+    let evicted = session.accept();
+    let BusySession {
+        pool,
+        camera_side,
+        segment,
+        history,
+        ..
+    } = session;
+    drop(camera_side);
+    let larger = two_cameras(1296);
+    let layout = slot_layout(&larger).unwrap();
+    let slots = budget(&larger).pool_slots().unwrap();
+    let machine = Machine {
+        memory: Ok(1 << 24),
+        disk: Ok(0),
+    };
+    let error = replace_pool(&machine, pool, layout, slots).unwrap_err();
+    let ReplaceError::ImagesInUse(pool) = error else {
+        panic!("{error:?}");
+    };
+
+    // The slots that the camera process held are not forgotten.
+    let (recorder, camera) = UnixStream::pair().unwrap();
+    assert!(pool.send_to(&recorder).is_err());
+    pool.reclaim_granted();
+    pool.send_to(&recorder).unwrap();
+    let camera_side = CameraPool::receive_from(&camera).unwrap();
+    drop((evicted, segment));
+    let retained = history.len() as u32;
+    let mut refilled = Vec::new();
+    while let Some(grant) = pool.grant() {
+        camera_side.add_grant(grant).unwrap();
+        let filled = camera_side.begin().unwrap().finish().unwrap();
+        refilled.push(pool.accept(filled).unwrap());
+    }
+    assert_eq!(refilled.len() as u32, pool.slots() - retained);
+    assert_eq!(Vec::from_iter(history.iter().map(group_of)), [9, 10, 11]);
+}
+
+#[test]
 fn swapped_pages_of_a_pool_are_not_counted_twice() {
     let pool = allocate(&two_cameras(1280));
     let machine = Machine {

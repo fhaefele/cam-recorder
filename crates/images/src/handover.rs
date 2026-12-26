@@ -49,18 +49,19 @@ impl ImagePool {
     /// Gives the camera process access to the slots.
     ///
     /// The other end has to call [`CameraPool::receive_from`] at this point of
-    /// the conversation. A new camera process can get the same pool again after
-    /// the previous one ended. This grants no slot yet.
+    /// the conversation. The same pool can be sent again, to a new camera process
+    /// after the previous one ended or to the same one after it confirmed that it
+    /// dropped its [`CameraPool`]. This grants no slot yet.
     ///
-    /// Grants issued before this call are void for the new camera process. It
+    /// Grants issued before this call are void for the new [`CameraPool`]. It
     /// refuses them, because their slots may hold images by now. Grants issued
     /// from here on are valid, even if the pool has not arrived yet. Send them
     /// after the pool.
     ///
-    /// A slot that is still granted would be lost, because the new process does
-    /// not know about it. If there is one, nothing is sent and the call fails
+    /// A slot that is still granted would be lost, because the new `CameraPool`
+    /// does not know about it. If there is one, nothing is sent and the call fails
     /// with [`SendError::SlotsGranted`]. [Reclaim](Self::reclaim_granted) the
-    /// slots of the previous process first.
+    /// slots of the previous [`CameraPool`] first.
     pub fn send_to(&self, socket: &UnixStream) -> Result<(), SendError> {
         let next_number = self
             .first_number_for_new_process()
