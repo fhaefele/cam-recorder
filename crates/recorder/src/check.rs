@@ -102,7 +102,7 @@ fn check<'a>(
         .compare(session, camera_output)
         .map_err(|error| error.into_failure(INTERRUPTED))?;
     let directory = session.session.directory();
-    let (output, existing) = try_output(directory)?;
+    let (output, existing) = try_output(directory);
     let settings = session.session.settings();
     Ok(Report {
         session,
@@ -113,37 +113,35 @@ fn check<'a>(
 }
 
 /// Tries to store a file and also returns the closest directory that exists.
-fn try_output(directory: &Path) -> Result<(Output, PathBuf), Failure> {
-    match check_output(directory) {
+fn try_output(directory: &Path) -> (Output, PathBuf) {
+    let error = match check_output(directory) {
         Ok(access) => {
             let output = Output {
                 will_create: access.will_create,
                 problem: None,
                 retained: None,
             };
-            Ok((output, access.probed))
+            return (output, access.probed);
         }
-        Err(OutputError::Probe(error)) => {
+        Err(error) => error,
+    };
+    let cause = error_text(&error);
+    let (problem, retained) = match error {
+        OutputError::Probe(error) => {
             let retained = error.retained().find_map(|retained| match retained {
                 Retained::At(path) => Some(path.display().to_string()),
                 Retained::Unknown => None,
             });
-            let output = Output {
-                will_create: false,
-                problem: Some(format!(
-                    "Cannot prepare {}: {}",
-                    directory.display(),
-                    error_text(&error)
-                )),
-                retained,
-            };
-            let existing = directory.ancestors().find(|path| path.is_dir());
-            Ok((output, existing.unwrap_or(directory).to_owned()))
+            let problem = format!("Cannot prepare {}: {cause}", directory.display());
+            (problem, retained)
         }
-        Err(error @ (OutputError::Access { .. } | OutputError::Run { .. })) => Err(Failure::new(
-            Outcome::ResourcesUnavailable,
-            "Configuration check failed",
-            error_text(&error),
-        )),
-    }
+        OutputError::Access { .. } | OutputError::Run { .. } => (cause, None),
+    };
+    let output = Output {
+        will_create: false,
+        problem: Some(problem),
+        retained,
+    };
+    let existing = directory.ancestors().find(|path| path.is_dir());
+    (output, existing.unwrap_or(directory).to_owned())
 }

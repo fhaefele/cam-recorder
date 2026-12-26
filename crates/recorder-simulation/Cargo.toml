@@ -18,10 +18,11 @@ cam-recorder-config.workspace = true
 cam-recorder-events.workspace = true
 cam-recorder-model.workspace = true
 cam-recorder-output.workspace = true
+cam-recorder-requests.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-rustix = { workspace = true, features = ["pty", "termios"] }
+rustix = { workspace = true, features = ["pipe", "process", "pty", "termios"] }
 tempfile.workspace = true
 
 [lints]

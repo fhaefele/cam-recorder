@@ -54,10 +54,17 @@ fn text(path: &Path) -> String {
     path.display().to_string()
 }
 
+pub(crate) struct Plan {
+    pub segments: u64,
+    pub last_is_invalid: bool,
+    /// Whether the session ends with the event that has them.
+    pub has_totals: bool,
+}
+
 pub(crate) fn record(
     loaded: &LoadedSession,
-    segments: u64,
-    last_is_invalid: bool,
+    plan: &Plan,
+    wait_for_stop: impl FnOnce(),
     status: &mut RecordStatus,
 ) -> Result<FinishedSession, Box<dyn Error>> {
     let session = &loaded.session;
@@ -87,8 +94,8 @@ pub(crate) fn record(
 
     let mut recordings = Vec::new();
     let mut summary = RecordingSummary::default();
-    for number in 1..=segments {
-        let is_valid = !(last_is_invalid && number == segments);
+    for number in 1..=plan.segments {
+        let is_valid = !(plan.last_is_invalid && number == plan.segments);
         let number = NonZeroU64::new(number).ok_or("recordings count from 1")?;
         let stem = session.recording_stem(SystemTime::now(), number, run_id)?;
         let file = run.reserve(&stem)?.create()?;
@@ -110,23 +117,25 @@ pub(crate) fn record(
         }
     }
 
+    wait_for_stop();
     reporter.emit(EventBody::ShutdownRequested(ShutdownRequested {
         reason: StopReason::CtrlC,
     }))?;
-    reporter.emit(EventBody::ShutdownComplete(ShutdownComplete {
-        summary,
-        stopped: Stopped {
-            acknowledgement_output: AcknowledgementOutput::Low,
-            frame_triggers_stopped: Some(true),
-            outstanding_segments: 0,
-        },
-    }))?;
+    if plan.has_totals {
+        reporter.emit(EventBody::ShutdownComplete(ShutdownComplete {
+            summary,
+            stopped: Stopped {
+                acknowledgement_output: AcknowledgementOutput::Low,
+                frame_triggers_stopped: Some(true),
+                outstanding_segments: 0,
+            },
+        }))?;
+    }
     let report = reporter.log.close(LOG_TIMEOUT);
     if let Some(failure) = report.failure {
         return Err(format!("{failure:?}").into());
     }
     Ok(FinishedSession {
-        summary,
         // The recorder removes the directory of such a run. That is not a matter
         // of its commands, so it stays here.
         run_directory: (!recordings.is_empty()).then_some(run_directory),

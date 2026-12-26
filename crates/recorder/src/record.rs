@@ -1,14 +1,20 @@
 //! `record`: a recording session and its display.
 
 use crate::{
-    Cameras, FinishedSession,
+    Cameras, Controls, FinishedSession, RecordError, RecordProblem,
     session::{invalid, load_session},
 };
 use cam_recorder_cli::{ColorArgument, console, path};
 use cam_recorder_events::{EventRenderer, Failure, RecordStatus, StatusStream, Style};
-use cam_recorder_requests::Keyboard;
+use cam_recorder_requests::{Keyboard, StopSignals};
 use clap::Args;
-use std::{io, path::PathBuf, process::ExitCode};
+use std::{
+    any::Any,
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 /// Record segments with the cameras and settings of a session TOML
 ///
@@ -42,6 +48,8 @@ Output with --json:
   `run_directory` is null if nothing was requested, because the directory is then removed.";
 
 pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode {
+    // Threads that start later inherit how they treat signals from this one.
+    let stop = StopSignals::install();
     let (output, errors) = (StatusStream::stdout(), StatusStream::stderr());
     let mut status = if arguments.json {
         RecordStatus::json(output, errors)
@@ -51,21 +59,50 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
         let error_style = Style::for_stream(color.into(), &io::stderr());
         RecordStatus::text(output, errors, renderer, error_style)
     };
-    let outcome = match record(arguments, cameras, &mut status) {
-        Ok(session) => status.finished(
-            session.summary,
-            session.run_directory.as_deref(),
-            &session.recordings,
-        ),
+    let panics = status.report_panics();
+    let (signals, result) = match stop {
+        Ok((signals, inputs)) => {
+            let controls = Controls {
+                signals: &signals,
+                inputs,
+            };
+            // Nothing that a panic left half done is used again, except the
+            // status, which still has to say how the session ended.
+            let work = AssertUnwindSafe(|| record(arguments, cameras, controls, &mut status));
+            let result = catch_unwind(work).unwrap_or_else(|panic| Err(panicked(&*panic)));
+            (Some(signals), result)
+        }
+        Err(error) => {
+            let reason = format!("could not receive signals: {error}");
+            (None, Err(failed(reason)))
+        }
+    };
+    let outcome = match result {
+        Ok(session) => status.finished(session.run_directory.as_deref(), &session.recordings),
         Err(failure) => status.failed(&failure),
     };
     status.close();
+    drop(panics);
+    // Before this, Ctrl+C would have cut off the last line.
+    drop(signals);
     outcome.into()
+}
+
+fn failed(reason: String) -> Failure {
+    RecordError::new(RecordProblem::Other, reason).into()
+}
+
+fn panicked(panic: &(dyn Any + Send)) -> Failure {
+    let text = panic.downcast_ref::<&str>().copied();
+    let message = text.or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    let message = message.unwrap_or("no message");
+    failed(format!("internal error: {message}"))
 }
 
 fn record(
     arguments: &Arguments,
     cameras: &mut impl Cameras,
+    controls: Controls<'_>,
     status: &mut RecordStatus,
 ) -> Result<FinishedSession, Failure> {
     let session = load_session(&arguments.config)?;
@@ -73,5 +110,5 @@ fn record(
         // Better now than after the cameras were opened.
         Keyboard::check(io::stdin()).map_err(|error| invalid(error, None))?;
     }
-    Ok(cameras.record(session, status)?)
+    Ok(cameras.record(session, controls, status)?)
 }

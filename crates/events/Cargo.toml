@@ -15,7 +15,8 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "net", "pipe"] }
+libc.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "net", "pipe"] }
 
 [dev-dependencies]
 proptest.workspace = true

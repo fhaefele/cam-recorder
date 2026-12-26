@@ -2,7 +2,9 @@
 
 use crate::{HardwareFindings, Inventory};
 use cam_recorder_config::LoadedSession;
-use cam_recorder_events::{Diagnostic, Failure, Outcome, RecordStatus, RecordingSummary};
+use cam_recorder_events::{Diagnostic, Failure, Outcome, RecordStatus};
+use cam_recorder_requests::{Input, StopSignals};
+use std::sync::mpsc::Receiver;
 
 /// What the commands need from the cameras.
 ///
@@ -30,18 +32,39 @@ pub trait Cameras {
     /// the keyboard, standard input is a terminal.
     ///
     /// The status is only a display. It never waits for its reader and reports
-    /// no failure.
+    /// no failure. The last event must be `shutdown-complete`, whose totals
+    /// decide the outcome of a session that did not fail.
+    ///
+    /// `controls` can already contain a stop, because Ctrl+C counts from the
+    /// start of the command. If a keyboard was opened, close it before this
+    /// returns. A terminal that cannot be restored, for example because it has
+    /// stalled, is no reason to call the recordings failed.
+    ///
+    /// A panic in here becomes a failure, after everything on the stack was
+    /// dropped. One in another thread is only reported on stderr, so a thread
+    /// that was joined must be checked for it.
     fn record(
         &mut self,
         session: LoadedSession,
+        controls: Controls<'_>,
         status: &mut RecordStatus,
     ) -> Result<FinishedSession, RecordError>;
+}
+
+/// How the operator controls a session.
+///
+/// The command keeps the signals until the last line is delivered, so that
+/// Ctrl+C pressed twice does not cut off the outcome.
+pub struct Controls<'a> {
+    /// For [`Keyboard::open`](cam_recorder_requests::Keyboard::open).
+    pub signals: &'a StopSignals,
+    /// What the signals and a keyboard send.
+    pub inputs: Receiver<Input>,
 }
 
 /// A session that stopped without an error. Its recordings can still be invalid.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FinishedSession {
-    pub summary: RecordingSummary,
     /// Nothing if the directory was removed because nothing was requested.
     pub run_directory: Option<String>,
     /// The valid and invalid recordings in the order of their acceptance.

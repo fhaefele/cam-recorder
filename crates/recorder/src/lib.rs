@@ -21,7 +21,7 @@ mod list;
 mod record;
 mod session;
 
-pub use cameras::{Cameras, DiscoveryError, FinishedSession, RecordError, RecordProblem};
+pub use cameras::{Cameras, Controls, DiscoveryError, FinishedSession, RecordError, RecordProblem};
 pub use check::{Comparison, HardwareFindings};
 pub use inventory::{
     Board, Camera, Capabilities, FrameTriggerCapabilities, GpioRouting, Inventory, NumericRange,

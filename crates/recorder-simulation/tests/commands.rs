@@ -4,15 +4,18 @@
 use cam_recorder_events::{LogReader, RecordingSummary, SessionEnd};
 use rustix::{
     fs::{Mode, OFlags, open},
+    process::{Pid, Signal, kill_process},
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
     termios::{Winsize, tcsetwinsize},
 };
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write, pipe},
+    io::{self, PipeReader, PipeWriter, Read, Write, pipe},
     path::PathBuf,
-    process::{Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -20,9 +23,11 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_cam-recorder-simulated");
 /// The longest line that a pipe takes in one piece, with its end.
 const PIPE_BUF: usize = 4096;
 
+/// A command that is ended with exit code 137 if it hangs.
 fn command(scenario: &str, arguments: &[&str]) -> Command {
-    let mut command = Command::new(PROGRAM);
+    let mut command = Command::new("timeout");
     command
+        .args(["--foreground", "--signal=KILL", "60", PROGRAM])
         .args(arguments)
         .env("SIMULATION", scenario)
         .env_remove("NO_COLOR")
@@ -215,6 +220,197 @@ fn a_reader_that_stops_reading_neither_blocks_the_recording_nor_gets_a_hole() {
             assert_eq!(line[key], expected[key]);
         }
     }
+}
+
+/// A pipe that holds one page and is full already.
+fn full_pipe() -> (PipeReader, PipeWriter) {
+    let (reader, mut writer) = pipe().unwrap();
+    rustix::pipe::fcntl_setpipe_size(&writer, PIPE_BUF).unwrap();
+    writer.write_all(&[b'z'; PIPE_BUF]).unwrap();
+    (reader, writer)
+}
+
+#[test]
+fn a_stalled_stderr_holds_up_nothing() {
+    for (scenario, code) in [
+        ("segments=50 camera-lines=3000", 0),
+        ("segments=50 camera-lines=3000 cameras-lost", 1),
+        ("segments=50 worker-panics=100", 0),
+        ("segments=50 panics", 1),
+    ] {
+        let session = Session::new();
+        let (_reader, stderr) = full_pipe();
+        let output = command(scenario, &["record", "--config", &session.config, "--json"])
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{scenario}");
+        let (recordings, _, summary) = session.recorded();
+        assert_eq!((recordings.len(), summary.saved_valid), (50, 50));
+        assert_eq!(lines(&output.stdout).pop().unwrap()["exit_code"], code);
+    }
+}
+
+#[test]
+fn a_panic_is_a_failure_with_a_reason() {
+    let session = Session::new();
+    let arguments = ["record", "--config", &session.config, "--json"];
+    let output = run("segments=2 panics", &arguments);
+    assert_eq!(output.status.code(), Some(1));
+    let last = lines(&output.stdout).pop().unwrap();
+    assert_eq!(last["event"], "error");
+    assert_eq!(last["code"], "recording_failed");
+    assert_eq!(last["summary"]["saved_valid"], 2);
+    let message = "Recording failed: internal error: a synthetic fault";
+    assert_eq!(last["message"], message);
+    let errors = text(&output.stderr);
+    let mut errors = errors.lines().rev();
+    assert_eq!(errors.next(), Some(message));
+    let report = errors.next().unwrap();
+    assert!(
+        report.starts_with("Internal error in thread main at crates/"),
+        "{report}"
+    );
+    assert!(report.ends_with(": a synthetic fault"));
+
+    // The session goes on if it does not depend on the thread.
+    let output = run("worker-panics=12", &arguments);
+    assert_eq!(output.status.code(), Some(0));
+    let errors = text(&output.stderr);
+    let report = "Internal error in thread worker at ";
+    assert_eq!(errors.matches(report).count(), 10);
+    assert!(errors.contains(": a synthetic\\n\\u{1b}[2Jfault\n"));
+    assert!(errors.ends_with("(2 lines left out here)\n"));
+}
+
+#[test]
+fn a_session_without_its_totals_is_no_success() {
+    let session = Session::new();
+    let arguments = ["record", "--config", &session.config, "--json"];
+    let output = run("no-totals", &arguments);
+    assert_eq!(output.status.code(), Some(1));
+    let last = lines(&output.stdout).pop().unwrap();
+    assert_eq!(last["code"], "recording_failed");
+}
+
+/// Waits until the session log has the event.
+fn wait_for(session: &Session, event: &str) {
+    let started = Instant::now();
+    loop {
+        let recordings = session.directory.path().join("recordings");
+        let run = fs::read_dir(recordings)
+            .ok()
+            .and_then(|mut runs| runs.next());
+        let log = run.map(|run| run.unwrap().path().join("runtime.jsonl"));
+        let log = log.and_then(|log| fs::read_to_string(log).ok());
+        if log.is_some_and(|log| log.contains(&format!("\"event\":\"{event}\""))) {
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "no {event}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Starts the program itself, so that signals reach it directly.
+fn start(scenario: &str, session: &Session) -> Command {
+    let mut command = Command::new(PROGRAM);
+    command
+        .args(["record", "--config", &session.config, "--json"])
+        .env("SIMULATION", scenario)
+        .stdin(Stdio::null());
+    command
+}
+
+fn end_of(mut child: Child) -> ExitStatus {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            child.kill().unwrap();
+            panic!("it hangs");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn signal(child: &Child, signal: Signal) {
+    kill_process(Pid::from_child(child), signal).unwrap();
+}
+
+#[test]
+fn a_reader_that_is_a_little_late_still_gets_the_verdict() {
+    let session = Session::new();
+    let (mut reader, stdout) = full_pipe();
+    let child = start("segments=3", &session)
+        .stdout(stdout)
+        .spawn()
+        .unwrap();
+    wait_for(&session, "shutdown-complete");
+    thread::sleep(Duration::from_millis(100));
+    let mut received = Vec::new();
+    reader.read_to_end(&mut received).unwrap();
+    assert_eq!(end_of(child).code(), Some(0));
+    let last = lines(&received[PIPE_BUF..]).pop().unwrap();
+    assert_eq!(last["event"], "finished");
+}
+
+#[test]
+fn a_stop_that_is_asked_for_again_does_not_cut_off_the_end() {
+    for repeated in [Signal::INT, Signal::TERM, Signal::HUP] {
+        let session = Session::new();
+        let (_stalled, stdout) = full_pipe();
+        let scenario = "segments=3 last-invalid until-stop";
+        let child = start(scenario, &session).stdout(stdout).spawn().unwrap();
+        wait_for(&session, "startup");
+        signal(&child, Signal::INT);
+        wait_for(&session, "shutdown-complete");
+        // The program now waits for its reader for a quarter of a second.
+        thread::sleep(Duration::from_millis(50));
+        signal(&child, repeated);
+        assert_eq!(end_of(child).code(), Some(1), "{repeated:?}");
+        assert_eq!(session.recorded().0.len(), 3);
+    }
+}
+
+/// A parent process can leave signals blocked. A crash in a thread for which
+/// that is still so would not restore the terminal.
+#[test]
+fn every_thread_starts_after_the_signals_are_set_up() {
+    let session = Session::new();
+    let mut command = Command::new("env");
+    let child = command
+        .args(["--block-signal=SEGV", PROGRAM, "record", "--config"])
+        .arg(&session.config)
+        .env("SIMULATION", "until-stop")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&session, "startup");
+    let threads = fs::read_dir(format!("/proc/{}/task", child.id())).unwrap();
+    let mut names = Vec::new();
+    for thread in threads {
+        let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+        let field = |name| {
+            let mut lines = status.lines();
+            lines
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap()
+                .trim()
+        };
+        let blocked = u64::from_str_radix(field("SigBlk:"), 16).unwrap();
+        let segv = 1 << (Signal::SEGV.as_raw() - 1);
+        assert_eq!(blocked & segv, 0, "{}", field("Name:"));
+        names.push(field("Name:").to_owned());
+    }
+    signal(&child, Signal::TERM);
+    assert_eq!(end_of(child).code(), Some(0));
+    assert_eq!(
+        names.iter().filter(|name| *name == "status-output").count(),
+        2
+    );
 }
 
 #[test]
@@ -533,12 +729,25 @@ fn a_check_says_what_is_missing_and_prefers_the_hardware_as_the_outcome() {
     assert_eq!(reasons(&document).len(), 3);
 
     let session = Session::with("session.toml/below-a-file", 1);
-    let (code, document) = check(&session, "");
-    assert_eq!(code, Some(1));
-    assert_eq!(document["code"], "resources_unavailable");
-    let message = document["error"]["message"].as_str().unwrap();
-    let expected = "Configuration check failed: Cannot access recording directory ";
-    assert!(message.starts_with(expected), "{message}");
+    for (scenario, code, name, count) in [
+        ("", 1, "resources_unavailable", 1),
+        ("camera-missing", 3, "hardware_unavailable", 2),
+    ] {
+        let (exit_code, document) = check(&session, scenario);
+        assert_eq!((exit_code, &document["code"]), (Some(code), &json!(name)));
+        assert_eq!(
+            document["hardware_comparisons"].as_array().unwrap().len(),
+            2
+        );
+        let reasons = reasons(&document);
+        assert_eq!(reasons.len(), count);
+        let expected = "Cannot access recording directory ";
+        assert!(reasons[count - 1].starts_with(expected), "{reasons:?}");
+        assert_eq!(
+            document["output_access"]["reasons"],
+            json!([reasons[count - 1]])
+        );
+    }
 }
 
 /// Uses the image of a program that the system has mounted read-only.

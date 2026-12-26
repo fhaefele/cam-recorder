@@ -10,11 +10,9 @@
 
 use cam_recorder_events::{
     ColorChoice, Failure, Outcome, Style, camera_output, deliver_failure, deliver_report,
+    write_text,
 };
-use std::{
-    io::{self, Write},
-    process::ExitCode,
-};
+use std::{io, process::ExitCode};
 
 pub fn report(outcome: Outcome, text: &str) -> ExitCode {
     let (mut output, mut errors) = (io::stdout(), io::stderr());
@@ -42,7 +40,11 @@ pub fn style(color: impl Into<ColorChoice>) -> Style {
 /// Shows on stderr what the camera program printed, line by line.
 pub fn show_camera_output(text: &str) {
     if let Some(lines) = camera_output(text) {
-        // These lines are a help for people and decide nothing.
-        let _ = writeln!(io::stderr(), "{lines}");
+        tell(&lines);
     }
+}
+
+/// Prints a line on stderr that is a help for people and decides nothing.
+pub(crate) fn tell(line: &str) {
+    let _ = write_text(&mut io::stderr(), format!("{line}\n").as_bytes());
 }

@@ -1,14 +1,17 @@
 use super::shorten::shorten;
 use crate::{
+    camera_output::left_out,
     json,
     queue::{Limits, LineQueue, Sink},
+    report::write,
 };
 use serde::Serialize;
 use std::{
     fs::File,
-    io::{self, ErrorKind, Write},
+    io, mem,
+    sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_WAITING_LINES: usize = 64;
@@ -23,6 +26,9 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 /// a word: the reader has got an unbroken beginning, and the session log has
 /// everything. [`close`](Self::close) waits at most 0.25 seconds.
 ///
+/// Extra lines, which nothing depends on, never use up the room of the others.
+/// If the reader is slow, they are left out, and a note says how many.
+///
 /// A pipe or socket gets each JSON line in one piece or not at all, also if the
 /// process ends while the reader is stalled. For this a line is limited to the
 /// size that the system writes atomically. A longer event is shortened, keeps
@@ -30,7 +36,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 /// A missing key means nothing then.
 pub struct StatusStream {
     /// Nothing if the stream could not be opened.
-    lines: Option<LineQueue>,
+    lines: Option<Arc<LineQueue>>,
     line_limit: Option<usize>,
 }
 
@@ -61,8 +67,14 @@ impl StatusStream {
             lines: MAX_WAITING_LINES,
             bytes: MAX_WAITING_BYTES,
         };
+        let destination = Destination {
+            file,
+            left_out: 0,
+            is_stalled: false,
+        };
+        let queue = LineQueue::start("status-output", limits, destination);
         Self {
-            lines: LineQueue::start("status-output", limits, Destination(file)).ok(),
+            lines: queue.map(Arc::new).ok(),
             line_limit,
         }
     }
@@ -97,6 +109,27 @@ impl StatusStream {
         }
     }
 
+    pub(super) fn send_extra(&self, mut line: String) {
+        line.push('\n');
+        if let Some(lines) = &self.lines {
+            lines.offer_extra(line.into_bytes());
+        }
+    }
+
+    pub(super) fn leave_out(&self, count: u64) {
+        if let Some(lines) = &self.lines {
+            lines.leave_out(count);
+        }
+    }
+
+    /// The same stream for another thread. Closing one of them closes both.
+    pub(super) fn share(&self) -> Self {
+        Self {
+            lines: self.lines.clone(),
+            line_limit: self.line_limit,
+        }
+    }
+
     pub fn close(self) {
         if let Some(lines) = self.lines {
             lines.close(CLOSE_TIMEOUT);
@@ -104,24 +137,107 @@ impl StatusStream {
     }
 }
 
-struct Destination(File);
+struct Destination {
+    file: File,
+    left_out: u64,
+    /// The last extra line found no room, however long it waited.
+    is_stalled: bool,
+}
+
+impl Destination {
+    /// How long an extra line waits for a reader that was in time until now.
+    /// The queue has more time than this when it is closed.
+    const PATIENCE: Duration = Duration::from_millis(100);
+
+    fn tell_left_out(&mut self) -> io::Result<()> {
+        match mem::take(&mut self.left_out) {
+            0 => Ok(()),
+            lines => write(&mut self.file, (left_out(lines) + "\n").as_bytes()),
+        }
+    }
+
+    fn waits_for_room(&mut self, bytes: usize) -> bool {
+        let started = Instant::now();
+        loop {
+            if has_spare_room(&self.file, bytes) {
+                self.is_stalled = false;
+                return true;
+            }
+            if self.is_stalled || started.elapsed() >= Self::PATIENCE {
+                self.is_stalled = true;
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
 
 impl Sink for Destination {
-    fn write_line(&mut self, mut line: &[u8]) -> io::Result<()> {
-        while !line.is_empty() {
-            match self.0.write(line) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(written) => line = &line[written..],
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                // Another process that shares the stream made it non-blocking.
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error),
-            }
+    #[cfg(unix)]
+    fn start(&mut self) {
+        // A terminal with `stty tostop` would suspend a recorder in the
+        // background, and with it the recording.
+        // SAFETY: The set is valid after `sigemptyset`, and only this thread
+        // changes its mask.
+        unsafe {
+            let mut signals = mem::zeroed();
+            libc::sigemptyset(&mut signals);
+            libc::sigaddset(&mut signals, libc::SIGTTOU);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
         }
-        Ok(())
     }
+
+    fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+        self.tell_left_out()?;
+        write(&mut self.file, line)
+    }
+
+    fn write_extra(&mut self, line: &[u8], is_late: bool) -> io::Result<()> {
+        // The note about missing lines takes room as well.
+        const NOTE: usize = 64;
+        if is_late || !self.waits_for_room(line.len() + NOTE) {
+            self.left_out += 1;
+            return Ok(());
+        }
+        self.write_line(line)
+    }
+
+    fn leave_out(&mut self, lines: u64) {
+        self.left_out += lines;
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.tell_left_out()
+    }
+}
+
+/// Whether the reader is so far in time that something unimportant can be
+/// written without waiting.
+///
+/// A pipe keeps half of its pages for the lines that matter. They then arrive
+/// even if the reader begins after the end of the process. A page is not always
+/// full, so a quarter of the bytes can take the other half.
+#[cfg(unix)]
+fn has_spare_room(file: &File, bytes: usize) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    #[cfg(target_os = "linux")]
+    if let Ok(capacity) = rustix::pipe::fcntl_getpipe_size(file)
+        && let Ok(unread) = rustix::io::ioctl_fionread(file)
+        && unread.saturating_add(bytes as u64) > capacity as u64 / 4
+    {
+        return false;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = bytes;
+    let mut writable = [PollFd::new(file, PollFlags::OUT)];
+    // After an error, writing gives a better answer.
+    !matches!(poll(&mut writable, Some(&Timespec::default())), Ok(0))
+}
+
+#[cfg(not(unix))]
+fn has_spare_room(_: &File, _: usize) -> bool {
+    true
 }
 
 /// The longest line, with its end, that is never split. Regular files and
