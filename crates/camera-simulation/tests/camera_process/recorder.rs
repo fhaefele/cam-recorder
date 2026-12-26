@@ -7,12 +7,17 @@ use std::{
         unix::{net::UnixStream, process::CommandExt},
     },
     process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+    },
+    thread,
     time::Duration,
 };
 
 use cam_recorder_camera_protocol::{
-    CompletedGroup, ExitReason, FromCameras, Hello, MessageReader, OpenRequest, Opened, Role,
-    StartCapture, ToCameras, encode,
+    CaptureFault, CompletedGroup, ExitReason, FromCameras, Hello, MessageReader, OpenRequest,
+    Opened, Role, StartCapture, ToCameras, encode,
 };
 use cam_recorder_camera_simulation::Script;
 use cam_recorder_images::{ImageLease, ImagePool};
@@ -21,10 +26,44 @@ use rustix::process::{Pid, Signal, kill_process};
 
 use crate::support::{Bench, PATIENCE, PROGRAM, START, eventually, pool};
 
+/// Much more often than needed, so that a busy machine does not matter.
+const ALIVE_INTERVAL: Duration = Duration::from_millis(100);
+
 pub struct Recorder {
     pub process: Child,
     pub socket: UnixStream,
     reader: MessageReader,
+    life: Arc<Life>,
+}
+
+/// What the thread needs that gives the sign of life. It ends when the recorder
+/// drops this.
+struct Life {
+    socket: UnixStream,
+    /// How many messages the recorder has read.
+    read: AtomicU64,
+    /// No other message may come between the parts of one.
+    writing: Mutex<()>,
+    is_frozen: AtomicBool,
+}
+
+impl Life {
+    fn new(socket: &UnixStream) -> Arc<Self> {
+        Arc::new(Self {
+            socket: socket.try_clone().unwrap(),
+            read: AtomicU64::new(0),
+            writing: Mutex::new(()),
+            is_frozen: AtomicBool::new(false),
+        })
+    }
+
+    /// Returns false if nobody listens any more.
+    fn show(&self) -> bool {
+        let _writing = self.writing.lock().unwrap();
+        let read = self.read.load(SeqCst);
+        let alive = encode(ToCameras::Alive { read }).unwrap();
+        self.is_frozen.load(SeqCst) || (&self.socket).write_all(&alive).is_ok()
+    }
 }
 
 impl Drop for Recorder {
@@ -55,6 +94,7 @@ impl Recorder {
             .unwrap();
         Self {
             process,
+            life: Life::new(&socket),
             socket,
             reader: MessageReader::new(),
         }
@@ -67,10 +107,24 @@ impl Recorder {
         recorder.socket.read_exact(&mut hello).unwrap();
         let hello = Hello::from_bytes(&hello).unwrap();
         assert_eq!(hello.process_id, recorder.process.id());
+        let life = Arc::downgrade(&recorder.life);
+        thread::spawn(move || {
+            while life.upgrade().is_some_and(|life| life.show()) {
+                thread::sleep(ALIVE_INTERVAL);
+            }
+        });
         recorder
     }
 
+    /// From now on it does nothing by itself, like a program that was stopped.
+    pub fn freeze(&self) {
+        self.life.is_frozen.store(true, SeqCst);
+        // One that was under way is complete now.
+        drop(self.life.writing.lock().unwrap());
+    }
+
     pub fn write(&mut self, bytes: &[u8]) {
+        let _writing = self.life.writing.lock().unwrap();
         self.socket.write_all(bytes).unwrap();
     }
 
@@ -80,7 +134,14 @@ impl Recorder {
 
     /// The next message, or `None` after the last one.
     pub fn receive(&mut self) -> Option<FromCameras> {
-        self.reader.read(&self.socket).unwrap()
+        let message = self.reader.read(&self.socket).unwrap();
+        self.count(message)
+    }
+
+    fn count(&self, message: Option<FromCameras>) -> Option<FromCameras> {
+        message.inspect(|_| {
+            self.life.read.fetch_add(1, SeqCst);
+        })
     }
 
     /// The next message that is not a reading of counters, which come at any time.
@@ -103,8 +164,12 @@ impl Recorder {
     }
 
     pub fn hand_over(&mut self, pool: &ImagePool) {
-        self.send(ToCameras::TakePool);
-        pool.send_to(&self.socket).unwrap();
+        {
+            let _writing = self.life.writing.lock().unwrap();
+            let take = encode(ToCameras::TakePool).unwrap();
+            self.socket.write_all(&take).unwrap();
+            pool.send_to(&self.socket).unwrap();
+        }
         assert_eq!(self.next(), FromCameras::PoolTaken);
     }
 
@@ -140,6 +205,18 @@ impl Recorder {
         }
     }
 
+    /// The next message, which has to be a fault. The answer to the start may still come
+    /// before it.
+    pub fn fault(&mut self) -> CaptureFault {
+        loop {
+            match self.next() {
+                FromCameras::Fault(fault) => return fault,
+                FromCameras::Started(Ok(_)) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
     /// Everything that the process sent before it handled this call. The counters
     /// are left out. A capture has to run.
     pub fn until_now(&mut self) -> Vec<FromCameras> {
@@ -161,7 +238,8 @@ impl Recorder {
     /// As [`Self::receive`], for a process that may end without reading everything,
     /// which resets the connection.
     pub fn receive_if_any(&mut self) -> Option<FromCameras> {
-        self.reader.read(&self.socket).ok().flatten()
+        let message = self.reader.read(&self.socket).ok().flatten();
+        self.count(message)
     }
 
     pub fn raise_acknowledgement(&mut self, length: Duration) {
@@ -187,6 +265,7 @@ impl Recorder {
     /// Ends the recorder's side as its death would.
     pub fn die(&mut self) {
         let (other, _) = UnixStream::pair().unwrap();
+        self.life = Life::new(&other);
         self.socket = other;
     }
 }

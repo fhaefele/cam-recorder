@@ -8,7 +8,9 @@ use crate::{MonotonicNanos, wire_enum, wire_struct};
 
 /// What the recorder sends.
 ///
-/// Each kind of request has at most one answer outstanding. `Grants` has none.
+/// Each kind of request has at most one answer outstanding. Another one of the same
+/// kind before the answer ends the process. `Grants`, `LowerAcknowledgement` and
+/// `Alive` have none.
 #[derive(Debug, PartialEq)]
 pub enum ToCameras {
     /// Answered by [`FromCameras::Opened`]. A process can do this once.
@@ -24,7 +26,9 @@ pub enum ToCameras {
     /// answered the first ones. The first groups can arrive before that.
     Start(StartCapture),
     /// Stops the pulses, and later the acquisition. Answered by
-    /// [`FromCameras::Stopped`], after all groups.
+    /// [`FromCameras::Stopped`], after all groups. The acknowledgement is not a part of
+    /// the capture: one for its last recording may be raised after this answer. It ends
+    /// after its length, or at `Close`.
     Stop(StopCapture),
     /// Asks for the pool while no capture runs. Answered by
     /// [`FromCameras::PoolReturned`].
@@ -40,6 +44,14 @@ pub enum ToCameras {
     LowerAcknowledgement,
     /// Ends everything. Answered by [`FromCameras::Closed`], the last message.
     Close,
+    /// The sign of life of the recorder, at least once per second from the
+    /// [`Hello`](crate::Hello) to the last message, whatever else it does. The process
+    /// ends after about 10 s without any message, or if `read` stays the same for as
+    /// long while there is more to read.
+    Alive {
+        /// How many messages the recorder has read.
+        read: u64,
+    },
 }
 
 /// What the camera process sends.
@@ -72,7 +84,8 @@ pub enum FromCameras {
     },
     /// The front input is not read any more.
     InputFailed(CameraError),
-    /// No further group arrives until the next start. The pulses still run. A
+    /// No further group arrives until the next start. The process stops the pulses
+    /// right after this message, and the end of the capture still has all counts. A
     /// capture that fails before [`Self::Started`] is an error of the start instead.
     Fault(CaptureFault),
 
@@ -208,18 +221,24 @@ pub struct StopCapture {
     pub limit: Duration,
 }
 
-/// Two readings with stopped pulses. If they are equal and nothing is queued,
-/// every pulse before has been answered or never will be.
+/// Two readings with stopped pulses. If they are [settled](Self::settled), every
+/// pulse before has been answered or never will be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuietBoundaries {
     /// `None` if the process had to end before it could read again.
     pub earlier: Option<BoundaryReading>,
     pub later: BoundaryReading,
+    /// Whether every image that the driver has given away is in the later reading.
+    /// At a stop it comes after the last group was sent. `false` if the capture still
+    /// had an image in hand when the time was over, and then the counts are not final.
+    pub is_complete: bool,
 }
 
 impl QuietBoundaries {
+    /// Whether the readings are complete and equal, and no image waits.
     pub fn settled(&self) -> bool {
-        self.earlier.as_ref() == Some(&self.later)
+        self.is_complete
+            && self.earlier.as_ref() == Some(&self.later)
             && self.later.pulse_count.is_ok()
             && self
                 .later
@@ -247,7 +266,7 @@ pub struct BoundaryReading {
 pub struct Deliveries {
     /// Images in groups that were sent since the start.
     pub received: u64,
-    /// Images that wait in the driver or for a slot.
+    /// Images that wait in the driver, or that the process has taken and not sent.
     pub queued: Result<u64, CameraError>,
 }
 
@@ -260,6 +279,8 @@ pub struct CaptureEnd {
     pub boundaries: QuietBoundaries,
     /// Images since the start that the driver discarded, read after the last one.
     pub lost: BTreeMap<CameraName, Result<u64, CameraError>>,
+    /// An error also if the capture could not be ended in time. It counts as running
+    /// then, and another request to stop tries again.
     pub acquisition_stopped: Result<(), CameraError>,
 }
 
@@ -329,6 +350,8 @@ pub enum CaptureFault {
     Image {
         camera: CameraName,
         image: FailedImage,
+        /// More images for the same group that cannot be used, of other cameras.
+        others: BTreeMap<CameraName, FailedImage>,
     },
     Other(CameraError),
 }
@@ -339,6 +362,22 @@ impl CaptureFault {
             Self::Image { image, .. } => &image.error,
             Self::Other(error) => error,
         }
+    }
+
+    /// Every image that cannot be used, once.
+    pub fn images(&self) -> impl Iterator<Item = (CameraName, &FailedImage)> {
+        let (first, others) = match self {
+            Self::Image {
+                camera,
+                image,
+                others,
+            } => (Some((*camera, image)), Some(others)),
+            Self::Other(_) => (None, None),
+        };
+        let others = others.into_iter().flatten();
+        first
+            .into_iter()
+            .chain(others.map(|(&camera, image)| (camera, image)))
     }
 }
 
@@ -474,7 +513,9 @@ fn one_line(text: impl fmt::Display, longest: usize) -> String {
 /// most about one message per millisecond, however often the level changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputSample {
-    /// When the level was read.
+    /// When the reading of a new level had ended, and when a later one of the same
+    /// level began. So no level looks longer than it was seen, however slow the
+    /// readings are.
     pub at: MonotonicNanos,
     pub high: bool,
 }
@@ -573,6 +614,7 @@ wire_enum!(ToCameras {
     7 => PulseAcknowledgement { length },
     8 => LowerAcknowledgement,
     9 => Close,
+    10 => Alive { read },
 });
 wire_enum!(FromCameras {
     1 => Opened(result),
@@ -623,7 +665,11 @@ wire_struct!(StartCapture {
     watch_front_input,
 });
 wire_struct!(StopCapture { limit });
-wire_struct!(QuietBoundaries { earlier, later });
+wire_struct!(QuietBoundaries {
+    earlier,
+    later,
+    is_complete,
+});
 wire_struct!(BoundaryReading {
     pulse_count,
     cameras,
@@ -658,7 +704,7 @@ wire_enum!(ImageStatus {
     3 => FailedBuffer,
 });
 wire_enum!(CaptureFault {
-    1 => Image { camera, image },
+    1 => Image { camera, image, others },
     2 => Other(error),
 });
 wire_struct!(FrameFacts {

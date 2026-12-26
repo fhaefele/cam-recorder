@@ -41,7 +41,7 @@ mod program;
 mod time;
 mod wire;
 
-pub use buffers::driver_buffers;
+pub use buffers::{MOST_IMAGE_BYTES, driver_buffers};
 pub use capacity::{
     BoardConnection, CameraLimits, PciLink, RATE_MARGIN, TooMuchData, check_camera_link,
 };

@@ -23,7 +23,8 @@ pub const LONGEST_WAIT: Duration = Duration::from_millis(100);
 ///   unread. Afterwards there is time to read it.
 #[derive(Debug)]
 pub struct Expectations {
-    /// In the order of the requests.
+    /// In the order of the requests. An operation that was asked for again is in here
+    /// twice, and its shorter time counts.
     waiting: Vec<Expectation>,
     looked: Instant,
 }
@@ -94,15 +95,21 @@ impl Expectations {
     }
 
     /// Leaves an operation at most this much time, from when the process can read a
-    /// new request.
+    /// new request. The time that it had goes on as well, because it also ends without
+    /// this request.
     pub fn ask_again(&mut self, operation: Operation, limit: Duration, now: Instant) {
         // The time until now was not a part of this limit.
         self.look(Duration::ZERO, now);
-        let mut waiting = self.waiting.iter();
-        if let Some(index) = waiting.position(|expected| expected.operation == operation) {
-            let mut expected = self.waiting.remove(index);
-            expected.left = expected.left.min(limit);
-            self.waiting.push(expected);
+        let of_this = |expected: &&mut Expectation| expected.operation == operation;
+        let mut times = self.waiting.iter_mut().filter(of_this);
+        match (times.next(), times.next()) {
+            (None, _) => {}
+            (Some(_), None) => self.waiting.push(Expectation {
+                operation,
+                left: limit,
+            }),
+            // It was asked for before.
+            (Some(_), Some(again)) => again.left = again.left.min(limit),
         }
     }
 
@@ -147,7 +154,8 @@ impl Expectations {
         let operation = |index: usize| self.waiting[index].operation;
         let holds_up = |before: usize, index: usize| {
             operation(before) == Operation::TakePool
-                || worker(operation(before)) == worker(operation(index))
+                || (operation(before) != operation(index)
+                    && worker(operation(before)) == worker(operation(index)))
         };
         let is_first = |&index: &usize| !(0..index).any(|before| holds_up(before, index));
         (0..self.waiting.len()).filter(is_first).collect()
@@ -245,6 +253,23 @@ mod tests {
         clock.expected.end(Operation::TakePool);
         clock.pass(400);
         assert_eq!(clock.next(), Some((Operation::LowerAcknowledgement, 600)));
+    }
+
+    /// The pulse ends by itself, so a hang shows without the request.
+    #[test]
+    fn a_request_during_a_handover_does_not_stop_the_time_that_runs() {
+        let mut clock = Clock::new();
+        clock.expect(Operation::LowerAcknowledgement, 1200);
+        clock.expect(Operation::TakePool, 9000);
+        for _ in 0..3 {
+            clock.pass(300);
+            clock.ask_again(Operation::LowerAcknowledgement, 1000);
+        }
+        assert_eq!(clock.next(), Some((Operation::LowerAcknowledgement, 300)));
+        clock.pass(300);
+        assert_eq!(clock.next(), Some((Operation::LowerAcknowledgement, 0)));
+        assert!(clock.expected.end(Operation::LowerAcknowledgement));
+        assert!(!clock.expected.has(Operation::LowerAcknowledgement));
     }
 
     #[test]

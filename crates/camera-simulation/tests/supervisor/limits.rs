@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cam_recorder_camera_process::READING_LIMIT;
 use cam_recorder_camera_protocol::{Frame, StartCapture, StopCapture};
 use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_camera_supervisor::{CameraProcess, Event, Failure, Limits, Operation, Outputs};
@@ -31,6 +32,50 @@ fn with(script: impl FnOnce(Script) -> Script, test: impl FnOnce(CameraProcess<'
 fn assert_ends_well(process: CameraProcess<'_>) {
     let end = process.finish();
     assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+}
+
+/// The recorder may write and verify files for minutes. An answer that arrives
+/// meanwhile, or the counters after a fault, must not look as if it hangs.
+#[test]
+fn a_recorder_that_is_busy_long_after_a_capture_is_alive() {
+    let busy = READING_LIMIT + Duration::from_secs(3);
+    let after_a_stop = move || {
+        with(std::convert::identity, |mut process| {
+            capture(&mut process, &request(2), 4, START).unwrap();
+            group(&mut process).unwrap();
+            process.stop_capture(STOP).unwrap();
+            while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+            process
+                .pulse_acknowledgement(Duration::from_millis(500))
+                .unwrap();
+            thread::sleep(busy);
+            let raised = next(&mut process).unwrap();
+            assert!(matches!(raised, Event::AcknowledgementRaised(Ok(_))));
+            let lowered = next(&mut process).unwrap();
+            assert!(matches!(lowered, Event::AcknowledgementLowered(Ok(_))));
+            assert_ends_well(process);
+        });
+    };
+    let after_a_fault = move || {
+        let silent = |script| Script {
+            incidents: vec![Incident::Silent {
+                camera: Camera2,
+                from_pulse: 2,
+            }],
+            ..script
+        };
+        with(silent, |mut process| {
+            capture(&mut process, &request(2), 4, START).unwrap();
+            while !matches!(next(&mut process).unwrap(), Event::Fault(_)) {}
+            thread::sleep(busy);
+            process.stop_capture(STOP).unwrap();
+            while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+            assert_ends_well(process);
+        });
+    };
+    let other = thread::spawn(after_a_fault);
+    after_a_stop();
+    other.join().unwrap();
 }
 
 /// The answer waits behind samples that nobody has read.

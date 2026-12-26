@@ -1,20 +1,19 @@
 use std::{
     collections::VecDeque,
-    io, mem,
+    io,
     os::unix::net::UnixStream,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{RecvTimeoutError, SyncSender, sync_channel},
     },
     time::{Duration, Instant},
 };
 
 use cam_recorder_camera_protocol::{ExitReason, FromCameras, encode, send_all};
-use rustix::io::Errno;
 
-use crate::{alarm::Alarm, spawn};
+use crate::{alarm::Alarm, contact::Contact, spawn};
 
-/// How long the recorder may leave messages unread.
+/// How long the recorder may be silent or leave messages unread.
 ///
 /// It has to be longer than an honest pause. A disk can stall for some seconds
 /// when it frees space or wakes up, and so can a computer that runs out of
@@ -22,19 +21,21 @@ use crate::{alarm::Alarm, spawn};
 /// the buffers of the driver are full. But the recorder can still end the session
 /// itself then. After the limit the hardware runs for nobody.
 pub const READING_LIMIT: Duration = Duration::from_secs(10);
-/// Bounds the memory if the recorder sends requests and does not read the
-/// answers. The cameras cannot send so many within the time limit.
+/// Bounds the memory. The cameras cannot send so many within the time limit.
 const MOST_WAITING: usize = 1 << 16;
+/// How often a wait for the last messages looks whether the process has to end.
+const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 /// Messages that wait are sent together up to this size.
 const BATCH_BYTES: usize = 64 * 1024;
 
 /// Sends messages without ever waiting for the recorder.
 ///
 /// The threads that serve the hardware must not stop because the recorder is
-/// slow. The watch ends the process if [`Reading::has_stopped`].
+/// slow. The watch ends the process if [`Self::has_stopped`].
 #[derive(Clone, Debug)]
 pub struct Outbox {
     queue: Arc<Queue>,
+    contact: Arc<Mutex<Contact>>,
     alarm: Arc<Alarm>,
 }
 
@@ -92,6 +93,7 @@ impl Outbox {
     pub fn start(socket: UnixStream, alarm: Arc<Alarm>) -> io::Result<Self> {
         let out = Self {
             queue: Arc::default(),
+            contact: Arc::new(Mutex::new(Contact::new(Instant::now()))),
             alarm,
         };
         let sender = out.clone();
@@ -111,7 +113,13 @@ impl Outbox {
         Ok(out)
     }
 
+    pub fn contact(&self) -> MutexGuard<'_, Contact> {
+        // Every change is complete before anything can panic.
+        self.contact.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn send(&self, message: FromCameras) {
+        self.contact().sending(&message, Instant::now());
         match encode(message) {
             Ok(bytes) => self.put(Content::Message(bytes)),
             Err(error) => self.alarm.raise_with(ExitReason::Panicked, error),
@@ -132,11 +140,28 @@ impl Outbox {
     }
 
     /// Waits until everything was handed to the system, which delivers it even if
-    /// this process ends.
-    pub fn flush(&self, limit: Duration) {
+    /// this process ends. Returns whether that happened.
+    ///
+    /// Without a `limit` it waits until the alarm, which the watch raises if the
+    /// recorder does not read.
+    pub fn flush(&self, limit: Option<Duration>) -> bool {
         let (done, is_done) = sync_channel(1);
         self.put(Content::Flush(done));
-        let _ = is_done.recv_timeout(limit);
+        if let Some(limit) = limit {
+            return is_done.recv_timeout(limit).is_ok();
+        }
+        loop {
+            match is_done.recv_timeout(CHECK_INTERVAL) {
+                Ok(()) => return true,
+                Err(RecvTimeoutError::Timeout) if self.alarm.raised().is_none() => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Whether the recorder does not live or does not read any more.
+    pub fn has_stopped(&self) -> bool {
+        self.contact().has_stopped(Instant::now()) || self.oldest() > READING_LIMIT
     }
 
     /// The age of the oldest message that the system has not taken yet.
@@ -145,53 +170,5 @@ impl Outbox {
         let first = waiting.items.front().map(|item| item.added);
         let oldest = waiting.sending_since.or(first);
         oldest.map_or(Duration::ZERO, |added| added.elapsed())
-    }
-}
-
-/// Notices a recorder that lives but does not read.
-///
-/// The system takes messages for the recorder until its buffer is full, which can
-/// last many minutes when few are sent. So what it still holds counts as well: if
-/// that has not become less for [`READING_LIMIT`], the oldest part is at least as
-/// old.
-#[derive(Debug)]
-pub struct Reading {
-    unread: usize,
-    read_at: Instant,
-}
-
-impl Default for Reading {
-    fn default() -> Self {
-        Self {
-            unread: 0,
-            read_at: Instant::now(),
-        }
-    }
-}
-
-impl Reading {
-    /// Has to be called several times per second.
-    pub fn has_stopped(&mut self, socket: &UnixStream, out: &Outbox) -> bool {
-        // If the system does not tell, the messages here are enough to judge.
-        let unread = unread(socket).unwrap_or(0);
-        let before = mem::replace(&mut self.unread, unread);
-        if unread == 0 || unread < before {
-            self.read_at = Instant::now();
-        }
-        self.read_at.elapsed() > READING_LIMIT || out.oldest() > READING_LIMIT
-    }
-}
-
-/// What the other end has not read, in bytes including those of the system.
-fn unread(socket: &UnixStream) -> Result<usize, Errno> {
-    use std::os::fd::AsRawFd;
-    let mut bytes: libc::c_int = 0;
-    // SAFETY: The descriptor is open, and the call writes one number to the
-    // pointer.
-    let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) };
-    if result == 0 {
-        Ok(bytes.unsigned_abs() as usize)
-    } else {
-        Err(Errno::NOTTY)
     }
 }
