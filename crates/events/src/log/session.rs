@@ -75,6 +75,9 @@ pub enum UnknownEnd {
     Truncated,
     /// The log was not read to its end.
     NotRead,
+    /// More recordings were accepted than this program keeps in memory. No
+    /// recorder writes that many.
+    TooManyRecordings,
 }
 
 impl fmt::Display for UnknownEnd {
@@ -92,6 +95,7 @@ impl fmt::Display for UnknownEnd {
             Self::LinesAfterShutdown => "the log goes on after the end of the session",
             Self::Truncated => "the last line of the log is cut off",
             Self::NotRead => "the log was not read to its end",
+            Self::TooManyRecordings => "the log accepts more recordings than can be checked",
         };
         f.write_str(reason)
     }
@@ -201,6 +205,9 @@ impl Session {
             (State::Running(run), Some(record)) => match &record.body {
                 Decoded::Event(EventBody::SessionStart(_)) => Err(UnknownEnd::SeveralStarts),
                 _ => match run.observe(record) {
+                    Ok(None) if run.held_bytes > MAX_HELD_BYTES => {
+                        Err(UnknownEnd::TooManyRecordings)
+                    }
                     Ok(None) => return,
                     Ok(Some(summary)) => Ok(State::Stopped(summary)),
                     Err(conflict) => Err(contradiction(conflict)),
@@ -220,8 +227,11 @@ impl Session {
     }
 }
 
-/// What the lines so far say about a running session. It is not larger than
-/// the lines themselves.
+/// The limit for what is remembered about all recordings of a log together. It
+/// is enough for more than 100,000 with paths of usual length.
+const MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the lines so far say about a running session.
 struct Run {
     started_ns: HostNanos,
     configuration_path: String,
@@ -236,6 +246,8 @@ struct Run {
     /// The directory of the recordings, exactly as the first one spells it.
     recordings_directory: Option<String>,
     accepted: HashMap<EventId, LoggedRecording>,
+    /// About how much memory `accepted` needs.
+    held_bytes: usize,
 }
 
 /// What a log says about one accepted recording, line by line.
@@ -282,6 +294,7 @@ impl Run {
             rejected: 0,
             recordings_directory: None,
             accepted: HashMap::new(),
+            held_bytes: 0,
         };
         run.follow(record)?;
         Ok(run)
@@ -394,6 +407,8 @@ impl Run {
             Conflict::Acquisition,
         )?;
         let recording = LoggedRecording::new(segment.clone());
+        // The path is in the key and in the value.
+        self.held_bytes += 2 * segment.event_id.as_str().len() + size_of::<LoggedRecording>();
         let before = self.accepted.insert(segment.event_id.clone(), recording);
         agree(before.is_none(), Conflict::RepeatedAcceptance)
     }

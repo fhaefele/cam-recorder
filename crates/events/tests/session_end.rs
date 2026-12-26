@@ -832,3 +832,18 @@ fn a_capture_with_an_integrity_fault_is_not_valid() {
     // The capture was over.
     assert!(matches!(fault("writer-start/0"), SessionEnd::Stopped(_)));
 }
+
+#[test]
+fn a_flood_of_recordings_is_refused_before_it_fills_the_memory() {
+    let request = &example()[line_of("request/0")];
+    let mut log = text(&example()[..=line_of("request/0")]);
+    for number in 0..40 {
+        let mut request = request.clone();
+        let id = request["event_id"].as_str().unwrap();
+        let long = format!("{}{number}.h5", "x".repeat(900_000));
+        request["event_id"] = json!(id.replace("clip-000001.h5", &long));
+        log += &text(&[request]);
+    }
+    let end = SessionEnd::Unknown(UnknownEnd::TooManyRecordings);
+    assert_eq!(end_of(log), end);
+}
