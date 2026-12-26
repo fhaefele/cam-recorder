@@ -23,8 +23,8 @@
 //!
 //! # End
 //!
-//! The process ends itself if the recorder ends, does not read for
-//! [`READING_LIMIT`] or sends something wrong, if a signal asks for it, if an
+//! The process ends itself if the recorder ends, gives no sign of life or does not
+//! read for [`READING_LIMIT`], or sends something wrong, if a signal asks for it, if an
 //! output cannot be switched off, or if a thread panics. The guards then stop the
 //! pulses and lower the acknowledgement at once, and the main thread gives the
 //! board back. After [`ENDING_LIMIT`] the process ends in any case, also if every
@@ -35,6 +35,7 @@ mod acknowledgement;
 mod alarm;
 mod cameras;
 mod capture;
+mod contact;
 mod copying;
 mod front_input;
 mod outbox;

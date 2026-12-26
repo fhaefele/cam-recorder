@@ -11,7 +11,6 @@ mod support;
 
 use std::{collections::BTreeMap, io::Write, os::unix::process::ExitStatusExt, time::Duration};
 
-use cam_recorder_camera_process::READING_LIMIT;
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, Deliveries, ExitReason, Frame, FrameFacts, FromCameras, Hello,
     InputSample, Role, StartCapture, ToCameras, VERSION, encode,
@@ -563,20 +562,20 @@ fn another_version_ends_the_process_before_a_camera_is_opened() {
     assert_eq!(bench.board().log, [""; 0]);
 }
 
+/// Such requests would fill the memory while a call to the cameras hangs.
 #[test]
-fn a_recorder_that_does_not_read_ends_the_process() {
+fn a_request_that_comes_again_before_its_answer_is_wrong() {
     let bench = Bench::new();
-    let mut recorder = Recorder::start(bench.script());
-    recorder.open(&request(2));
-    // Nobody reads the answers. Writing fails when the process has ended, which
-    // must happen before they fill the memory.
-    let begin = std::time::Instant::now();
-    let request = encode(ToCameras::ReturnPool).unwrap();
-    while recorder.socket.write_all(&request).is_ok() {}
-    assert!(begin.elapsed() < READING_LIMIT);
-    let code = recorder.wait().code();
-    assert_eq!(code, Some(ExitReason::RecorderNotReading.code()));
-    assert!(!bench.board().acknowledgement_high);
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Hang)],
+        ..bench.script()
+    });
+    recorder.send(ToCameras::Open(request(2)));
+    bench.wait_for_board("the opening", |board| board.has_begun(Step::Open));
+    recorder.send(ToCameras::Open(request(2)));
+    assert_eq!(recorder.until_end(), []);
+    // The board was being opened.
+    assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
 }
 
 #[test]
@@ -603,7 +602,7 @@ fn lost_images_are_counted_when_nobody_takes_them() {
 
 /// Messages of a recorder in any order, with a part of them destroyed.
 fn conversation() -> impl Strategy<Value = Vec<u8>> {
-    let valid = (0..8_u8).prop_map(|kind| {
+    let valid = (0..9_u8).prop_map(|kind| {
         let message = match kind {
             0 => ToCameras::Open(request(2)),
             1 => ToCameras::Start(START),
@@ -612,6 +611,7 @@ fn conversation() -> impl Strategy<Value = Vec<u8>> {
             4 => ToCameras::PulseAcknowledgement { length: QUIET },
             5 => ToCameras::LowerAcknowledgement,
             6 => ToCameras::TakePool,
+            7 => ToCameras::Alive { read: 0 },
             _ => ToCameras::Grants(vec![]),
         };
         encode(message).unwrap()

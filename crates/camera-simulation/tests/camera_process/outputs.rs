@@ -215,17 +215,18 @@ fn a_failed_lowering_is_tried_again_before_the_next_pulse() {
     let mut recorder = with_faults(&bench, [fail(Step::LowerAcknowledgement, "busy").times(2)]);
     recorder.open(&request(2));
     recorder.raise_acknowledgement(Duration::from_millis(5));
-    recorder.raise_acknowledgement(FOREVER);
     let first = recorder.next();
     assert!(matches!(first, FromCameras::AcknowledgementRaised(Ok(_))));
-    // The second request arrived during the pulse or after its end. In both cases
+    // The next request can arrive during the pulse or after its end. In both cases
     // the output does not go from high to high.
-    let mut raised = 1;
-    while !bench.board().acknowledgement_high || raised == 1 {
+    recorder.raise_acknowledgement(FOREVER);
+    loop {
         match recorder.next() {
-            FromCameras::AcknowledgementLowered(Ok(_)) => recorder.raise_acknowledgement(FOREVER),
-            FromCameras::AcknowledgementRaised(Ok(_)) => raised += 1,
-            FromCameras::AcknowledgementRaised(Err(CameraError::NotPossibleNow(_))) => {}
+            FromCameras::AcknowledgementLowered(Ok(_)) => {}
+            FromCameras::AcknowledgementRaised(Ok(_)) => break,
+            FromCameras::AcknowledgementRaised(Err(CameraError::NotPossibleNow(_))) => {
+                recorder.raise_acknowledgement(FOREVER);
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -300,10 +301,13 @@ fn every_pulse_is_lowered_once_and_by_its_own_end() {
     recorder.send(ToCameras::LowerAcknowledgement);
     recorder.raise_acknowledgement(Duration::from_millis(1));
     thread::sleep(Duration::from_millis(50));
+    note(recorder.until_now());
     recorder.send(ToCameras::LowerAcknowledgement);
     // The end of this one is forgotten when it is lowered early.
     recorder.raise_acknowledgement(Duration::from_millis(80));
     recorder.send(ToCameras::LowerAcknowledgement);
+    thread::sleep(Duration::from_millis(20));
+    note(recorder.until_now());
     recorder.raise_acknowledgement(FOREVER);
     thread::sleep(Duration::from_millis(200));
     note(recorder.until_now());

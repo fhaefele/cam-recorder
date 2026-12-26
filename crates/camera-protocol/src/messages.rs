@@ -8,7 +8,9 @@ use crate::{MonotonicNanos, wire_enum, wire_struct};
 
 /// What the recorder sends.
 ///
-/// Each kind of request has at most one answer outstanding. `Grants` has none.
+/// Each kind of request has at most one answer outstanding. Another one of the same
+/// kind before the answer ends the process. `Grants`, `LowerAcknowledgement` and
+/// `Alive` have none.
 #[derive(Debug, PartialEq)]
 pub enum ToCameras {
     /// Answered by [`FromCameras::Opened`]. A process can do this once.
@@ -24,7 +26,9 @@ pub enum ToCameras {
     /// can arrive before that.
     Start(StartCapture),
     /// Stops the pulses, and later the acquisition. Answered by
-    /// [`FromCameras::Stopped`], after all groups.
+    /// [`FromCameras::Stopped`], after all groups. The acknowledgement is not a part of
+    /// the capture: one for its last recording may be raised after this answer. It ends
+    /// after its length, or at `Close`.
     Stop(StopCapture),
     /// Asks for the pool while no capture runs. Answered by
     /// [`FromCameras::PoolReturned`].
@@ -40,6 +44,14 @@ pub enum ToCameras {
     LowerAcknowledgement,
     /// Ends everything. Answered by [`FromCameras::Closed`], the last message.
     Close,
+    /// The sign of life of the recorder, at least once per second from the
+    /// [`Hello`](crate::Hello) to the last message, whatever else it does. The process
+    /// ends after about 10 s without any message, or if `read` stays the same for as
+    /// long while there is more to read.
+    Alive {
+        /// How many messages the recorder has read.
+        read: u64,
+    },
 }
 
 /// What the camera process sends.
@@ -570,6 +582,7 @@ wire_enum!(ToCameras {
     7 => PulseAcknowledgement { length },
     8 => LowerAcknowledgement,
     9 => Close,
+    10 => Alive { read },
 });
 wire_enum!(FromCameras {
     1 => Opened(result),

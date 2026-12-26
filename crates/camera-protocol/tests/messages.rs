@@ -77,6 +77,7 @@ fn to_cameras() -> Vec<ToCameras> {
         },
         ToCameras::LowerAcknowledgement,
         ToCameras::Close,
+        ToCameras::Alive { read: 1 << 40 },
     ]
 }
 
@@ -292,7 +293,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (5, 4_755_000_266_327_951_437, 17_094_490_474_899_540_969),
+        (5, 7_964_334_772_041_065_070, 2_406_951_262_715_794_119),
         "{structure}"
     );
 }

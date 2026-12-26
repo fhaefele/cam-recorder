@@ -6,7 +6,7 @@ use std::{
         mpsc::{Receiver, Sender},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cam_recorder_camera_protocol::{
@@ -25,7 +25,7 @@ use crate::{
     slots::Slots,
 };
 
-/// How long the last messages may take to reach the system.
+/// How long the last messages may take to reach the system after an alarm.
 const FLUSH_LIMIT: Duration = Duration::from_secs(1);
 /// How long images may still arrive before the pulses of a capture start.
 const BASELINE_LIMIT: Duration = Duration::from_secs(1);
@@ -83,7 +83,15 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
         shared.alarm.raise_with(ExitReason::WrongMessage, text);
     };
     loop {
-        let request = match reader.read(socket) {
+        let message = reader.read(socket);
+        if let Ok(Some(message)) = &message {
+            match shared.out.contact().received(message, Instant::now()) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(text) => return wrong(&text),
+            }
+        }
+        let request = match message {
             Ok(Some(ToCameras::Open(request))) => Work::Open(request),
             Ok(Some(ToCameras::Start(request))) => Work::Start(request),
             Ok(Some(ToCameras::Stop(request))) => Work::Stop(request),
@@ -112,9 +120,12 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
                     Ok(pool) => shared.slots.set(pool),
                     Err(error) => return wrong(&error),
                 }
+                shared.out.contact().received_pool(Instant::now());
                 shared.out.send(FromCameras::PoolTaken);
                 continue;
             }
+            // It has told the contact everything that it says.
+            Ok(Some(ToCameras::Alive { .. })) => continue,
             Ok(None) | Err(ReadError::CutOff | ReadError::Io(_)) => {
                 return shared.alarm.raise(ExitReason::RecorderGone);
             }
@@ -178,10 +189,17 @@ impl<D: CameraDriver> Session<D> {
         }
         let report = self.release();
         self.shared.out.send(FromCameras::Closed(report));
-        let reason = self.shared.alarm.raised().unwrap_or(ExitReason::Finished);
-        if reason != ExitReason::RecorderGone {
-            self.shared.out.flush(FLUSH_LIMIT);
-        }
+        let Shared { alarm, out, .. } = &*self.shared;
+        let reason = match alarm.raised() {
+            // It has finished only if the recorder gets every message.
+            None if out.flush(None) => ExitReason::Finished,
+            None => alarm.raised().unwrap_or(ExitReason::RecorderNotReading),
+            Some(ExitReason::RecorderGone) => ExitReason::RecorderGone,
+            Some(reason) => {
+                out.flush(Some(FLUSH_LIMIT));
+                reason
+            }
+        };
         self.shared.outputs.exit(reason)
     }
 

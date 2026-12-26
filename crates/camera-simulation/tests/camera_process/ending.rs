@@ -81,9 +81,45 @@ fn a_dead_recorder_leads_to_an_orderly_end() {
     assert!(bench.board().is_safe() && bench.board().closed);
 }
 
-/// Only counters are sent, which would take minutes to fill any buffer.
+/// The system still takes everything for a recorder that was stopped as a whole, and
+/// without a capture nothing is sent. In the middle of a message it is the same.
 #[test]
-fn a_frozen_recorder_ends_the_process() {
+fn a_recorder_without_a_sign_of_life_ends_the_process() {
+    at_once(
+        [(false, None), (true, None), (true, Some([9, 0, 0, 0, 5]))],
+        |(captures, part)| {
+            let bench = Bench::new();
+            let mut recorder = Recorder::start(bench.script());
+            let mut pool = None;
+            if captures {
+                pool = Some(recorder.default_capture(&request(2)));
+            } else {
+                recorder.open(&request(2));
+            }
+            recorder.raise_acknowledgement(FOREVER);
+            bench.wait_for_board("a high acknowledgement", |board| board.acknowledgement_high);
+            recorder.freeze();
+            let begin = Instant::now();
+            if let Some(part) = part {
+                recorder.write(&part);
+            }
+            // Its reading goes on.
+            let messages = recorder.until_end();
+            assert!(matches!(
+                messages.last(),
+                Some(FromCameras::Closed(Some(_)))
+            ));
+            assert_eq!(recorder.reason(), Some(ExitReason::RecorderNotReading));
+            assert!(begin.elapsed() + Duration::from_secs(1) >= READING_LIMIT);
+            assert!(bench.board().is_safe() && bench.board().closed);
+            drop(pool);
+        },
+    );
+}
+
+/// Another thread of the recorder shows that it lives.
+#[test]
+fn a_recorder_that_lives_and_does_not_read_ends_the_process() {
     let bench = Bench::new();
     let mut recorder = all_on(&bench, bench.script());
     let begin = Instant::now();
@@ -108,12 +144,47 @@ fn a_recorder_that_reads_too_slowly_ends_the_process() {
     let _pool = recorder.capture(&request(2), 1, start);
     let begin = Instant::now();
     // About a fifth of what arrives.
-    while recorder.receive_if_any().is_some() {
+    while recorder.process.try_wait().unwrap().is_none() {
+        recorder.receive_if_any();
         assert!(begin.elapsed() < READING_LIMIT + PATIENCE);
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(recorder.reason(), Some(ExitReason::RecorderNotReading));
     assert!(bench.board().is_safe());
+}
+
+/// Starts a capture that sends more than the system takes for the recorder.
+fn full_socket() -> Recorder {
+    let mut recorder = Recorder::start(Script {
+        front_input_flutter: Some(Duration::from_micros(200)),
+        ..Script::default()
+    });
+    let start = StartCapture {
+        watch_front_input: true,
+        ..START
+    };
+    recorder.capture(&request(2), 1, start);
+    thread::sleep(Duration::from_secs(1));
+    recorder
+}
+
+#[test]
+fn a_process_has_finished_only_if_every_message_can_be_read() {
+    at_once([true, false], |reads| {
+        let mut recorder = full_socket();
+        recorder.send(ToCameras::Close);
+        if reads {
+            thread::sleep(Duration::from_secs(3));
+            let last = recorder.until_end().pop();
+            assert!(
+                matches!(last, Some(FromCameras::Closed(Some(_)))),
+                "{last:?}"
+            );
+            assert_eq!(recorder.reason(), Some(ExitReason::Finished));
+        } else {
+            assert_eq!(recorder.reason(), Some(ExitReason::RecorderNotReading));
+        }
+    });
 }
 
 /// The input changes as fast as it is read, which gives the most messages.
