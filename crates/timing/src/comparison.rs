@@ -79,8 +79,9 @@ impl RunningComparison {
         self.shown.iter().copied().min().unwrap_or_default()
     }
 
-    /// Whether a frame ended before its pulse can have caused it. Then the count, the
-    /// rate or a setting of a camera is not what it seems, and nothing is shown.
+    /// Whether there were fewer pulses than groups, or a frame ended before its pulse can
+    /// have caused it. Then the count, the rate or a setting of a camera is not what it
+    /// seems, and nothing is shown.
     pub const fn is_contradicted(&self) -> bool {
         self.contradicted
     }
@@ -105,6 +106,10 @@ impl RunningComparison {
         };
         // All transfers of the group had ended when the program had its frames.
         let since_ns = signed_ns(began, latest.received);
+        if since_ns >= 0 && pulses <= latest.group {
+            // Each of these groups needed a pulse of its own.
+            self.contradicted = true;
+        }
         // Both times and the tolerance are rounded to 1 ns.
         let since_ns = since_ns - since_ns.abs() / HOST_CLOCK_TOLERANCE - 2;
         let not_before_ns = i128::from(ended_ns) + since_ns;

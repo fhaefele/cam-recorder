@@ -8,7 +8,7 @@ use cam_recorder_timing::{
     PairingMonitor, PulseRun, QuietBoundary, SegmentProof, Unsettled, capture_deadline,
 };
 
-use crate::simulator::{Camera, Deviation, Rig, Run};
+use crate::simulator::{Camera, Deviation, Reading, Rig, Run};
 
 const MS: i64 = 1_000_000;
 
@@ -915,6 +915,53 @@ fn frames_that_were_lost_or_not_observed_do_not_refute_the_run() {
     rig.stop_with(&mut run, &[all, all - 1]);
     assert!(!run.has_contradiction());
     assert_eq!(judge(segment, &run), SegmentProof::Proven);
+}
+
+#[test]
+fn without_readings_only_the_stop_proves_a_segment() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(START + 9); 2]);
+    rig.host.readings = Some(vec![]);
+    let (mut run, _, _) = play(&rig);
+    assert_eq!(confirmed(&run), START..START + 9);
+    assert_eq!(judge(START..START + 9, &run), SegmentProof::Open);
+    assert_eq!(
+        judge_after_the_stop(START..START + 9, &mut run, &rig),
+        SegmentProof::Proven
+    );
+}
+
+#[test]
+fn one_reading_serves_later_groups_until_the_rate_is_too_uncertain() {
+    // It comes 1 us before a pulse and the frames end with the readout, which leaves
+    // one period and 0.1 ms less 1 us. Every group takes 1001 ns of that.
+    let pulse = 3;
+    let reading = Reading::at(pulse as i64 * 5 * MS - 1000);
+    let groups = pulse + 5100;
+    let mut rig = Rig::at(200.0, vec![Camera::steady(groups); 2]);
+    rig.host.readings = Some(vec![reading]);
+    let (run, _, _) = play(&rig);
+    let compared = run.compared_groups() as usize;
+    assert!((4850..4900).contains(&compared), "{compared}");
+    assert_eq!(judge(START..compared, &run), SegmentProof::Proven);
+    assert_eq!(judge(START..compared + 1, &run), SegmentProof::Open);
+}
+
+#[test]
+fn a_counter_that_stands_still_refutes_the_run() {
+    // Exposure and readout of the second case are too short to show it by their end.
+    for exposure_us in [4000.0, 1.0] {
+        let mut camera = Camera::steady(START + 9);
+        (camera.exposure_us, camera.readout_us) = (exposure_us, 1.0);
+        let mut rig = Rig::at(200.0, vec![camera; 2]);
+        let stuck = |pulse: i64| Reading {
+            counted: 12 * MS,
+            ..Reading::at(pulse * 5 * MS - 1000)
+        };
+        rig.host.readings = Some((1..START as i64 + 9).map(stuck).collect());
+        let (run, _, _) = play(&rig);
+        assert!(run.has_contradiction());
+        assert_eq!(judge(START..START + 9, &run), SegmentProof::Refuted);
+    }
 }
 
 #[test]
