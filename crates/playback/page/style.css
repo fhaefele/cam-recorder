@@ -180,6 +180,12 @@ main { grid-area: main; position: relative; min-width: 0; overflow: auto; paddin
 .caption .rate { font-size: 11px; }
 .caption p { padding: 0 8px 6px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 
+/* Beside a large camera there is room for the image and the name only. */
+@container (max-width: 200px) {
+  .caption .rate { display: none; }
+  .gap { padding: 3px 8px; font-size: 11px; }
+}
+
 footer {
   grid-area: footer;
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px;
