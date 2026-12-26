@@ -1,15 +1,11 @@
-use crate::edit::{CAMERA_1, CONFIGURATION, Copy, Edit, RECORDING, TRIGGER};
-use cam_recorder_recording::{Impact, Playback, Recording};
-use rust_hdf5::H5Group;
-
-fn open(copy: &Copy) -> Recording {
-    Recording::open(&copy.path).unwrap()
-}
+use crate::edit::{CAMERA_1, CAMERA_3, CONFIGURATION, Copy, Edit, Images, RECORDING, TRIGGER};
+use cam_recorder_recording::{Impact, Playback, StoredJson};
+use rust_hdf5::{H5Group, types::HBool};
 
 /// Changes a valid recording and returns its problems with their impact.
 fn findings(change: impl FnOnce(&H5Group)) -> Vec<(Impact, String)> {
     let copy = Copy::of("valid.h5").edit(change);
-    let recording = open(&copy);
+    let recording = copy.open();
     recording
         .findings()
         .iter()
@@ -20,7 +16,7 @@ fn findings(change: impl FnOnce(&H5Group)) -> Vec<(Impact, String)> {
 #[test]
 fn contradictions_about_the_images_prevent_playback() {
     type Case = (fn(&H5Group), &'static str);
-    let cases: [Case; 17] = [
+    let cases: [Case; 34] = [
         (
             |root| root.at(RECORDING).text("completion_state", "published"),
             "recording: completion_state is not a known publication state",
@@ -103,10 +99,127 @@ fn contradictions_about_the_images_prevent_playback() {
             |root| root.at(RECORDING).delete_link("evidence").unwrap(),
             "/Video/recording/evidence: missing required dataset evidence",
         ),
+        (
+            |root| root.at(RECORDING).texts("losses", &["anything"]),
+            "recording: valid cannot be true with stored losses or failure evidence",
+        ),
+        (
+            |root| root.at(RECORDING).boolean("capture_complete", false),
+            "recording: valid cannot be true when capture_complete is false",
+        ),
+        (
+            |root| root.at(RECORDING).boolean("capture_complete", false),
+            "recording: capture_complete must be true for complete publication",
+        ),
+        (
+            |root| root.at(CONFIGURATION).number("fps", -100),
+            "configuration/fps: expected a positive configured rate",
+        ),
+        (
+            |root| {
+                let configuration = r#"{"schema_version": 3}"#;
+                root.at(CONFIGURATION)
+                    .text("resolved_configuration_json", configuration)
+            },
+            "configuration/resolved_configuration_json: unsupported resolved configuration schema",
+        ),
+        (
+            |root| {
+                let configuration = r#"{"schema_version": 2,
+                    "camera1": {"hardware_id": "SYN-A", "orientation_degrees": 45}}"#;
+                root.at(CONFIGURATION)
+                    .text("resolved_configuration_json", configuration)
+            },
+            "Camera_1: unsupported Camera Orientation",
+        ),
+        (
+            |root| root.at(CAMERA_1).text("id", &"X".repeat(513)),
+            "/Video/Camera_1: invalid camera hardware identity",
+        ),
+        (
+            |root| {
+                let settings = root.at(CAMERA_1).at("settings");
+                settings
+                    .set_attr_array_numeric("image_shape", &[7_i64, 5])
+                    .unwrap();
+            },
+            "Camera_1: image shape/pixel format contradict camera settings",
+        ),
+        (
+            |root| {
+                let settings = root.at(CAMERA_3).at("settings");
+                let region = [16_i64, 8, 300, 4];
+                settings.set_attr_array_numeric("roi", &region).unwrap();
+            },
+            "Camera_3: image shape/pixel format contradict camera settings",
+        ),
+        (
+            |root| root.at(CAMERA_3).at("settings").number("bit_depth", 10),
+            "Camera_3: image shape/pixel format contradict camera settings",
+        ),
+        (
+            |root| {
+                let accounting = root.at(CAMERA_3).at("accounting");
+                accounting.number("generated_camera_triggers", 6)
+            },
+            "Camera_3: accounting/generated_camera_triggers must be within 0 of 5",
+        ),
+        (
+            |root| {
+                let ids = [1000_u64, 1001, 1002, 1003, 1005];
+                root.at(CAMERA_1)
+                    .at("observations")
+                    .column("frame_id", &ids)
+            },
+            "/Video/Camera_1/observations: \
+             accepted observations/frame_id does not match image frame_id",
+        ),
+        (
+            |root| {
+                let available = [true, true, false, true, true].map(HBool::from);
+                let observations = root.at(CAMERA_1).at("observations");
+                observations.column("frame_id_available", &available)
+            },
+            "/Video/Camera_1/observations: accepted observations require an available frame_id",
+        ),
+        (
+            |root| {
+                let observations = root.at(CAMERA_1).at("observations");
+                observations.column("raw_ticks", &[0_u64; 4])
+            },
+            "/Video/Camera_1/observations/raw_ticks: row count does not match status",
+        ),
+        (
+            |root| {
+                let observations = root.at(CAMERA_1).at("observations");
+                observations.dictionary("source", &[0, 0, 0, 0, 1], &["framegrabber_sdk"])
+            },
+            "/Video/Camera_1/observations/source: source: invalid dictionary code",
+        ),
+        (
+            |root| {
+                let camera = root.at(CAMERA_1);
+                camera.delete_link("timestamp_ns").unwrap();
+                let times = camera.new_dataset::<i64>().shape([5]).chunk(&[5]);
+                times.create("timestamp_ns").unwrap();
+            },
+            "/Video/Camera_1/timestamp_ns: \
+             timestamp_ns: unsupported or excessive metadata vector",
+        ),
+        (
+            // Other readers show a column of zeros, which is "accepted".
+            |root| {
+                let observations = root.at(CAMERA_1).at("observations");
+                observations.delete_link("status").unwrap();
+                let status = observations.new_dataset::<u32>().shape([5]);
+                status.create("status").unwrap();
+            },
+            "/Video/Camera_1/observations/status: status: was never written",
+        ),
     ];
     for (change, problem) in cases {
         let copy = Copy::of("valid.h5").edit(change);
-        let recording = open(&copy);
+        let recording = copy.open();
         let found: Vec<_> = recording
             .findings()
             .iter()
@@ -128,7 +241,7 @@ fn damage_beside_the_images_is_an_error_but_leaves_them_playable() {
         root.at(CONFIGURATION).text("configuration_sha256", &digest);
         root.at(RECORDING).delete_link("rejected_triggers").unwrap();
     });
-    let recording = open(&copy);
+    let recording = copy.open();
     let found: Vec<_> = recording
         .findings()
         .errors()
@@ -153,7 +266,7 @@ fn unexplained_losses_leave_the_positions_unknown() {
         let cameras = "/Video/recording/recording_trigger/boundary_camera_id";
         recording.link("losses", cameras).unwrap();
     });
-    let recording = open(&copy);
+    let recording = copy.open();
     let problem = "unexplained or contradictory recording losses";
     assert_eq!(
         recording.playback(),
@@ -209,7 +322,7 @@ fn a_damaged_value_is_named_even_if_its_column_is_sound() {
     let reason = bytes.windows(11).position(|text| text == b"writer_busy");
     bytes[reason.unwrap()] = 0xff;
     std::fs::write(&copy.path, bytes).unwrap();
-    let recording = open(&copy);
+    let recording = copy.open();
     let found: Vec<_> = recording
         .findings()
         .iter()
@@ -220,4 +333,179 @@ fn a_damaged_value_is_named_even_if_its_column_is_sound() {
         "/Video/recording/rejected_triggers/reason: text that is not UTF-8"
     );
     assert_eq!(recording.contents().rejections.by_reason, None);
+}
+
+/// The recorder writes a gap in the frame IDs as evidence, so a recording with
+/// one cannot be valid. Which images these are is still certain.
+#[test]
+fn a_valid_recording_has_no_jump_in_its_frame_numbers() {
+    let with_ids = |ids: [u64; 5], source: &str| {
+        Copy::of("valid.h5").edit(|root| {
+            let camera = root.at(CAMERA_1);
+            camera.at("observations").column("frame_id", &ids);
+            camera.column("frame_id", &ids);
+            let datatype = rust_hdf5::DatatypeMessage::FixedString {
+                size: source.len() as u32,
+                padding: 1,
+                charset: 1,
+            };
+            let column = camera.dataset_writer("frame_id").unwrap();
+            column
+                .set_attr_typed("source", datatype, source.into())
+                .unwrap();
+        })
+    };
+    let jump = "frame identifier sequence contradicts ordinal positions";
+    let warning = format!("Frame positions are unknown: {jump}");
+    let error = format!("Camera_1: {jump}");
+    for source in ["sdk-dma-number", "gentl-delivery-counter", "cxp-source-tag"] {
+        for ids in [
+            [1000, 1001, 1002, 1004, 1005],
+            [1000, 1001, 1001, 1002, 1003],
+            [1000, 1001, 1002, 1003, 7],
+        ] {
+            let copy = with_ids(ids, source);
+            assert_eq!(copy.problems(), [&*error, &*warning], "{source} {ids:?}");
+            let playback = Playback::PositionsUnknown(jump.into());
+            assert_eq!(copy.open().playback(), &playback);
+        }
+    }
+    // The recorder does not look for gaps in this one.
+    let pylon = with_ids([1000, 1001, 1002, 1004, 1005], "pylon-image-number");
+    assert_eq!(pylon.problems(), [warning]);
+    // The tags of CoaXPress start again after 65535.
+    let wrapped = with_ids([65534, 65535, 0, 1, 2], "cxp-source-tag");
+    let boundary = "last pre-trigger boundary contradicts ordinal positions";
+    assert_eq!(
+        wrapped.problems(),
+        [
+            format!("Camera_1: {boundary}"),
+            format!("Frame positions are unknown: {boundary}")
+        ]
+    );
+}
+
+#[test]
+fn a_boundary_that_is_not_the_last_frame_before_the_trigger_is_an_error() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        root.at(TRIGGER)
+            .column("boundary_frame_id", &[1001_u64, 2002]);
+    });
+    let problem = "last pre-trigger boundary contradicts ordinal positions";
+    assert_eq!(
+        copy.problems(),
+        [
+            format!("Camera_3: {problem}"),
+            format!("Frame positions are unknown: {problem}")
+        ]
+    );
+}
+
+/// The recorder refuses such frames.
+#[test]
+fn the_times_of_the_frames_must_increase() {
+    type Case = (&'static str, [i64; 5]);
+    let cases: [Case; 4] = [
+        ("Camera_1", [5, 4, 3, 2, 1]),
+        ("Camera_3", [1, 2, 2, 3, 4]),
+        ("Camera_1/observations", [0; 5]),
+        ("Camera_3/observations", [1, 2, 3, 4, i64::MIN]),
+    ];
+    for (group, times) in cases {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            root.at(&format!("Video/{group}"))
+                .column("timestamp_ns", &times);
+        });
+        let problem = "the times of the frames do not increase";
+        let problem = format!("/Video/{group}/timestamp_ns: {problem}");
+        assert_eq!(copy.problems(), [problem]);
+        assert!(matches!(copy.open().playback(), Playback::Ready(_)));
+    }
+}
+
+#[test]
+fn a_recording_with_losses_cannot_call_itself_valid() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        root.at(RECORDING).boolean("valid", true);
+    });
+    let problem = "/Video/Camera_3/observations: valid cannot be true with failed observations";
+    assert!(copy.problems().iter().any(|p| p == problem));
+}
+
+#[test]
+fn counters_that_contradict_the_losses_leave_the_positions_unknown() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let accounting = root.at(CAMERA_3).at("accounting");
+        accounting.number("transport_events", 2);
+    });
+    let problem = "camera3: accounting/transport_events must be 1";
+    assert_eq!(
+        copy.open().playback(),
+        &Playback::PositionsUnknown(problem.into())
+    );
+}
+
+#[test]
+fn an_unknown_member_makes_the_list_of_cameras_incomplete() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        root.at("Video").create_group("Camera_x").unwrap();
+    });
+    assert!(!copy.open().contents().camera_list_complete);
+    assert!(Copy::of("valid.h5").open().contents().camera_list_complete);
+}
+
+/// One image of every camera is in memory at the same time.
+#[test]
+fn the_images_of_all_cameras_together_are_limited() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let mut layout = Images::new([1, 4096, 6000], [1, 4096, 6000], false);
+        layout.filters.remove(0);
+        let images = root.at(CAMERA_1).images(&layout);
+        images.write_raw_bytes(&vec![0; 4096 * 6000]).unwrap();
+        for camera in ["Camera_4", "Camera_5"] {
+            let camera = root.at("Video").create_group(camera).unwrap();
+            camera.link("images", "/Video/Camera_1/images").unwrap();
+        }
+    });
+    let problems = copy.problems();
+    for problem in [
+        "/Video: one image of every camera takes more than 64 MiB",
+        "/Video: two images share a part of the file",
+    ] {
+        assert!(problems.iter().any(|p| p == problem), "{problems:#?}");
+    }
+}
+
+#[test]
+fn damaged_settings_are_kept_apart_from_missing_ones() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let configuration = root.at(CONFIGURATION);
+        configuration.text("resolved_configuration_json", "{");
+    });
+    let recording = copy.open();
+    let configuration = &recording.contents().configuration;
+    assert_eq!(configuration.applied, StoredJson::Unreadable);
+    assert!(matches!(configuration.requested, StoredJson::Object(_)));
+}
+
+/// Small columns can be a part of the header of their dataset.
+#[test]
+fn a_column_must_have_the_size_that_it_declares() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let camera = root.at(CAMERA_1);
+        camera.delete_link("timestamp_ns").unwrap();
+        let times = camera.new_dataset::<i64>().shape([77]).compact();
+        let times = times.create("timestamp_ns").unwrap();
+        times
+            .write_raw(&(1000..1077).collect::<Vec<i64>>())
+            .unwrap();
+    });
+    let copy = copy.patch(|bytes| {
+        let rows = 77_u64.to_le_bytes();
+        let shape = bytes.windows(8).position(|part| part == rows);
+        bytes[shape.unwrap()] = 5;
+    });
+    let problem = "the stored value does not have its declared size";
+    let problem = format!("/Video/Camera_1/timestamp_ns: {problem}");
+    assert_eq!(copy.problems(), [problem]);
 }

@@ -59,24 +59,23 @@ fn shown(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::json;
+
+    fn parse(text: &str) -> Object {
+        serde_json::from_str(text).unwrap()
+    }
 
     #[test]
     fn descriptions_name_every_known_detail_in_a_fixed_order() {
-        let entry = json::object(
+        let entry = parse(
             r#"{"camera_id": "SYN-C", "reported_by_transport": false, "frame_id": 12,
                 "source": "pylon_adapter", "expected_position": 4, "kind": "dropped_frame",
                 "expected_frame_id": null, "error_description": "späť", "other": 1}"#,
-        )
-        .unwrap();
+        );
         assert_eq!(
             describe(&entry).unwrap(),
             "kind=dropped_frame; source=pylon_adapter; camera=SYN-C; expected_position=4; \
              frame_id=12; error_description=späť; reported_by_transport=False"
         );
-        assert_eq!(
-            describe(&json::object(r#"{"kind": "dropped_frame"}"#).unwrap()),
-            None
-        );
+        assert_eq!(describe(&parse(r#"{"kind": "dropped_frame"}"#)), None);
     }
 }

@@ -1,7 +1,7 @@
 //! The report as text for people.
 
 use super::Report;
-use crate::{Attributes, Camera, Contents, Counts, Value};
+use crate::{Attributes, Camera, CompletionState, Contents, Counts, Recording, Value};
 use std::fmt::Write;
 
 const UNAVAILABLE: &str = "unavailable";
@@ -12,7 +12,7 @@ pub(super) fn lines(report: &Report) -> Vec<String> {
         safe(&report.path.display().to_string())
     )];
     match &report.opened {
-        Ok(recording) => describe(recording.contents(), recording.file_bytes(), &mut lines),
+        Ok(recording) => describe(recording, &mut lines),
         Err(error) => lines.push(format!("  File size: {} bytes", optional(error.file_bytes))),
     }
     let mut diagnostics = |label: &str, texts: Vec<String>, omitted| {
@@ -42,12 +42,20 @@ pub(super) fn lines(report: &Report) -> Vec<String> {
     lines
 }
 
-fn describe(contents: &Contents, file_bytes: u64, lines: &mut Vec<String>) {
+fn describe(recording: &Recording, lines: &mut Vec<String>) {
+    let contents = recording.contents();
+    let is_complete = contents.completion_state() == Some(CompletionState::Complete);
+    let publication = if is_complete && !recording.is_published() {
+        " (not published)"
+    } else {
+        ""
+    };
+    let file_bytes = recording.file_bytes();
     let recording = &contents.recording;
     let configuration = &contents.configuration.attributes;
     let mut line = |text: String| lines.push(format!("  {text}"));
     line(format!(
-        "publication={}; capture complete={}; valid={}",
+        "publication={}{publication}; capture complete={}; valid={}",
         one(recording, "completion_state"),
         one(recording, "capture_complete"),
         one(recording, "valid")
@@ -122,7 +130,7 @@ fn describe(contents: &Contents, file_bytes: u64, lines: &mut Vec<String>) {
     let kinds = evidence.map(|entries| super::count_values(entries, "kind"));
     line(format!(
         "Integrity evidence: {} entries; kinds {}",
-        optional(evidence.map(<[_]>::len)),
+        optional(contents.evidence_count()),
         counted(kinds.as_ref())
     ));
     for camera in &contents.cameras {
@@ -274,8 +282,9 @@ fn counted(counts: Option<&Counts>) -> String {
     }))
 }
 
-/// Text from a file must not control the terminal or reorder what it shows.
-fn safe(text: &str) -> String {
+/// Escapes what would control a terminal or reorder what it shows. Text and
+/// names from a file can contain that.
+pub fn safe(text: &str) -> String {
     let mut safe = String::with_capacity(text.len());
     for character in text.chars() {
         if character.is_control() || is_invisible_format(character) {

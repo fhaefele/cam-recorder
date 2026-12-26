@@ -1,16 +1,17 @@
 use crate::{
-    container::{Container, Element, Owner, Unreadable},
+    budget::MetadataUse,
+    container::{Container, Element, Unreadable},
     contents::{CompletionState, Contents},
     file::PinnedFile,
     findings::{Findings, Impact},
     images::{FrameError, Samples},
     load::load,
-    loader::{Loader, MetadataUse},
+    loader::{self, Loader},
     observed::{self, ObservedFrame},
     timeline::Timeline,
     value::Value,
 };
-use std::{fmt, fs::Metadata, io, path::Path, thread};
+use std::{fmt, fs::Metadata, io, path::Path, sync::Arc, thread};
 use toml::de::{DeTable, DeValue};
 
 /// The layout version that this program reads and writes.
@@ -25,11 +26,12 @@ const LOADING_STACK_BYTES: usize = 16 << 20;
 ///
 /// It stays the file that was opened even if another one takes its name.
 pub struct Recording {
-    file: PinnedFile,
+    file: Arc<PinnedFile>,
     container: Container,
     contents: Contents,
     findings: Findings,
     metadata: MetadataUse,
+    is_published: bool,
     playback: Playback,
 }
 
@@ -124,17 +126,20 @@ struct Loaded {
 impl Recording {
     /// Reads and checks everything but the images.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
-        let opened = PinnedFile::open(path, |path| on_large_stack(|| read(path)));
-        let (file, loaded) = opened.map_err(|error| OpenError {
+        let file = PinnedFile::open(path).map_err(|error| OpenError {
             file_bytes: None,
             problem: OpenProblem::File(error),
         })?;
+        Self::of_file(path, Arc::new(file))
+    }
+
+    fn of_file(path: &Path, file: Arc<PinnedFile>) -> Result<Self, OpenError> {
         let Loaded {
             container,
             contents,
             mut findings,
             metadata,
-        } = loaded.map_err(|problem| OpenError {
+        } = on_large_stack(|| read(&file)).map_err(|problem| OpenError {
             file_bytes: Some(file.bytes()),
             problem,
         })?;
@@ -142,10 +147,15 @@ impl Recording {
             let problem = "artifact changed during inspection; evidence may be partial";
             findings.add(Impact::Images, "", problem);
         }
-        let playback = playback(path, &contents, &findings);
-        if let Playback::PositionsUnknown(problem) = &playback
-            && findings.errors().next().is_none()
-        {
+        let is_complete = contents.completion_state() == Some(CompletionState::Complete);
+        let is_unfinished = has_unfinished_name(path);
+        if is_complete && is_unfinished {
+            let problem = "The recording is complete, but it was not published: \
+                           its file still has the name of an unfinished one";
+            findings.add(Impact::Note, "", problem);
+        }
+        let playback = playback(is_unfinished, &contents, &findings);
+        if let Playback::PositionsUnknown(problem) = &playback {
             let problem = format!("Frame positions are unknown: {problem}");
             findings.add(Impact::Note, "", problem);
         }
@@ -155,8 +165,15 @@ impl Recording {
             contents,
             findings,
             metadata,
+            is_published: is_complete && !is_unfinished,
             playback,
         })
+    }
+
+    /// Whether the recorder verified the file and then gave it its final name.
+    /// This says nothing about losses.
+    pub fn is_published(&self) -> bool {
+        self.is_published
     }
 
     pub fn contents(&self) -> &Contents {
@@ -190,7 +207,9 @@ impl Recording {
         let camera = camera.ok_or(FrameError::from("there is no such camera"))?;
         let images = camera.images.as_ref();
         let images = images.ok_or(FrameError::from("the images of this camera are unreadable"))?;
-        let samples = images.read(&self.container, image)?;
+        let format = camera.pixel_format();
+        let format = format.ok_or(FrameError::from("the pixel format is unknown"))?;
+        let samples = images.read(&self.container, image, format)?;
         if self.file.is_unchanged() {
             Ok(samples)
         } else {
@@ -208,8 +227,12 @@ impl Recording {
         let camera = self.contents.cameras.get(camera);
         let camera = camera.ok_or("there is no such camera")?;
         let group = format!("/Video/{}/observations", camera.group);
-        let frames = observed::read(&mut Loader::new(&self.container), &group, clock)
-            .map_err(|error| error.to_string())?;
+        let frames = observed::read(
+            &mut Loader::new(&self.container, MetadataUse::default()),
+            &group,
+            clock,
+        )
+        .map_err(|error| error.to_string())?;
         let images = frames.iter().filter(|frame| frame.image.is_some()).count() as u64;
         if camera.stored_images.as_ref().map(|images| images.count) != Some(images) {
             return Err("the observations do not cover every stored image".into());
@@ -232,14 +255,23 @@ impl Recording {
         if !self.container.contains(EFFECTIVE_TOML) {
             return Err("recording has no embedded effective-session.toml".into());
         }
-        let text = Loader::new(&self.container)
+        let text = Loader::new(&self.container, MetadataUse::default())
             .text(EFFECTIVE_TOML)
             .map_err(|error| format!("invalid embedded effective-session.toml: {error}"))?;
         if text.is_empty() || text.contains('\0') {
             return Err("invalid embedded effective-session.toml".into());
         }
-        let table = DeTable::parse(&text)
-            .map_err(|error| format!("invalid embedded effective-session.toml: {error}"))?;
+        let table = DeTable::parse(&text).map_err(|error| {
+            // Without a copy of the line, which can be long.
+            let start = error.span().map_or(0, |span| span.start);
+            let line = 1 + text
+                .bytes()
+                .take(start)
+                .filter(|&byte| byte == b'\n')
+                .count();
+            let problem = error.message();
+            format!("invalid embedded effective-session.toml: line {line}: {problem}")
+        })?;
         let version = table.get_ref().get("schema_version");
         if version.and_then(|version| integer(version.get_ref())) != Some(2) {
             return Err("unsupported effective-session.toml schema".into());
@@ -255,12 +287,17 @@ fn integer(value: &DeValue) -> Option<i64> {
     i64::from_str_radix(integer.as_str(), integer.radix()).ok()
 }
 
-fn playback(path: &Path, contents: &Contents, findings: &Findings) -> Playback {
+/// The recorder writes under such a name and changes it at the very end.
+fn has_unfinished_name(path: &Path) -> bool {
     let is_unfinished = |path: &Path| {
-        let stem = path.file_stem().unwrap_or_default();
-        stem.to_string_lossy().contains(".incomplete")
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        stem.to_ascii_lowercase().contains(".incomplete")
     };
-    if is_unfinished(path) || path.canonicalize().is_ok_and(|path| is_unfinished(&path)) {
+    is_unfinished(path) || path.canonicalize().is_ok_and(|path| is_unfinished(&path))
+}
+
+fn playback(is_unfinished: bool, contents: &Contents, findings: &Findings) -> Playback {
+    if is_unfinished {
         return Playback::Unpublished("unfinished publication (.incomplete file)");
     }
     match contents.completion_state() {
@@ -295,14 +332,14 @@ fn on_large_stack<T: Send>(
     })
 }
 
-fn read(path: &Path) -> Result<Loaded, OpenProblem> {
-    let mut container = Container::open(path)?;
-    // Another layout may contain things that `index` refuses.
-    if let Some(found) = other_layout(&container)? {
+fn read(file: &Arc<PinnedFile>) -> Result<Loaded, OpenProblem> {
+    let mut used = MetadataUse::default();
+    let mut container = Container::open(file, &mut used)?;
+    if let Some(found) = other_layout(&mut container, &mut used)? {
         return Err(OpenProblem::UnsupportedLayout(found));
     }
-    container.index()?;
-    let (contents, loader) = load(&container);
+    container.index(&mut used)?;
+    let (contents, loader) = load(&container, used);
     let (findings, metadata) = (loader.findings, loader.used);
     Ok(Loaded {
         container,
@@ -312,9 +349,11 @@ fn read(path: &Path) -> Result<Loaded, OpenProblem> {
     })
 }
 
-fn other_layout(container: &Container) -> Result<Option<FoundLayout>, OpenProblem> {
-    let names = container.root_names()?;
-    let has = |name: &str| names.iter().any(|stored| stored == name);
+fn other_layout(
+    container: &mut Container,
+    used: &mut MetadataUse,
+) -> Result<Option<FoundLayout>, OpenProblem> {
+    let has = |name| container.has_root(name);
     if !has("Video") {
         return Ok(Some(if has("recording") && has("cameras") {
             FoundLayout::BeforeVersions
@@ -322,6 +361,7 @@ fn other_layout(container: &Container) -> Result<Option<FoundLayout>, OpenProble
             FoundLayout::Foreign
         }));
     }
+    container.enter("Video", used)?;
     let marker = |name| marker(container, name);
     let (source, version) = (marker("source"), marker("cam_recorder_schema_version"));
     let expected = (
@@ -345,8 +385,7 @@ fn other_layout(container: &Container) -> Result<Option<FoundLayout>, OpenProble
 
 /// A short text or an integer that identifies the layout.
 fn marker(container: &Container, name: &str) -> Result<Value, &'static str> {
-    let owner = Owner::Group("/Video");
-    let attribute = container.attribute(owner, name).map_err(|_| "missing")?;
+    let attribute = container.attribute("/Video", name).map_err(|_| "missing")?;
     let short = matches!(
         attribute.element,
         Element::Text { bytes: ..=128, .. } | Element::Unsigned { .. } | Element::Signed { .. }
@@ -354,6 +393,24 @@ fn marker(container: &Container, name: &str) -> Result<Value, &'static str> {
     if !short || !attribute.shape.is_empty() {
         return Err("of another type");
     }
-    let value = Loader::new(container).attribute(owner, name);
-    value.map_err(|_| "unreadable")
+    loader::attribute(container, "/Video", name).map_err(|_| "unreadable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_while_the_file_is_read_makes_the_images_uncertain() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/valid.h5");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.h5");
+        std::fs::write(&path, std::fs::read(fixture).unwrap()).unwrap();
+        let file = Arc::new(PinnedFile::open(&path).unwrap());
+        let writer = std::fs::File::options().write(true).open(&path).unwrap();
+        writer.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let recording = Recording::of_file(&path, file).unwrap();
+        let problem = "artifact changed during inspection; evidence may be partial";
+        assert_eq!(recording.playback(), &Playback::Refused(problem.into()),);
+    }
 }

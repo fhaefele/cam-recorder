@@ -1,0 +1,33 @@
+  publication=complete; capture complete=yes; valid=no
+  Configuration: revision 6; configured FPS 100.0; pre/post 2/3 frames
+  File size: 54169 bytes
+  Applied SHA-256: 689685c98501b6359c79e181cac19d4a2f830d8d71184af03e2e4253ddda14da
+  Requested SHA-256: 73eaa6a4b653af65c71d8213e727066a177d4bacd9881b875cf5eb206df4d1ca
+  Trigger: logical position 2; request source keyboard; input Ctrl+R
+  Host timing (ns): request=7015000100; boundary committed=7015000102
+  Acknowledgement command brackets (host ns): high=[7015000103, 7015000104]; low=[7015000105, 7015000106]; startup route validated=yes
+  Last pre-boundary frame IDs: hardware ["SYN-A", "SYN-C"]; frames [1001, 2001]
+  Rejected requests attached to artifact: 2; reasons not_armed=1, writer_busy=1
+  Integrity evidence: 1 entries; kinds dropped_frame=1
+  Camera_1 (hardware SYN-A): 5 stored frames; shape [H,W] [5, 7]; Mono8 (8 meaningful bits, uint8)
+    Settings: ROI [16, 8, 7, 5]; exposure 1000.0 us; gain 1.5 dB; black level 0.25; gamma 1.0
+    Reversal: horizontal=no, vertical=no; orientation 0 degrees
+    Retained observations: pre=2; post=3; expected total=5
+    Observations: 5; statuses accepted=5
+    FPS: configured=100.0; observed=unavailable; receive=unavailable; segment=unavailable; clock=sdk-dma-transfer
+    Frame ID source: sdk-dma-number
+    Device clocks: sdk-dma-transfer=5
+    Observation clocks: host-monotonic=5
+    Accounting: accepted_frames=5, camera_dropped_frame_count=0, camera_frame_corrupt_count=0, expected_input_pulses=5, generated_camera_triggers=5, incomplete_frame_count=0, source=framegrabber_sdk, transport_events=0, trigger_count_tolerance=0
+  Camera_3 (hardware SYN-C): 4 stored frames; shape [H,W] [300, 4]; Mono12 (12 meaningful bits, uint16)
+    Settings: ROI [16, 8, 4, 300]; exposure 1001.0 us; gain 1.5 dB; black level 0.25; gamma 1.0
+    Reversal: horizontal=yes, vertical=no; orientation 270 degrees
+    Retained observations: pre=2; post=3; expected total=5
+    Observations: 5; statuses accepted=4, dropped=1
+    FPS: configured=100.0; observed=unavailable; receive=unavailable; segment=unavailable; clock=sdk-dma-transfer
+    Frame ID source: sdk-dma-number
+    Device clocks: sdk-dma-transfer=5
+    Observation clocks: host-monotonic=5
+    Accounting: accepted_frames=4, camera_dropped_frame_count=1, camera_frame_corrupt_count=0, expected_input_pulses=5, generated_camera_triggers=5, incomplete_frame_count=0, source=framegrabber_sdk, transport_events=1, trigger_count_tolerance=0
+  Loss: kind=dropped_frame; source=framegrabber_sdk; camera=SYN-C; expected_position=3; frame_id=2003; reported_by_transport=True
+Metadata inspection only; image payloads/checksums and physical exposure alignment were not verified.

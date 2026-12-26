@@ -44,6 +44,22 @@ fn without_arguments_it_explains_itself() {
     assert!(output.stderr.is_empty());
 }
 
+/// Scripts depend on what the exit code does not say.
+#[test]
+fn the_help_of_inspect_says_what_the_exit_code_means() {
+    let output = viewer(&["inspect", "--help"]);
+    assert!(output.status.success());
+    let help = text(&output.stdout).split_whitespace();
+    let help = help.collect::<Vec<_>>().join(" ");
+    for statement in [
+        "The exit code is 1 if the file cannot be read, is damaged or contradicts itself.",
+        "It is 0 for a recording that lost frames, that is unfinished or that was not published.",
+        "Read `published`, `recording.capture_complete` and `recording.valid` in the JSON report",
+    ] {
+        assert!(help.contains(statement), "{statement}\n{help}");
+    }
+}
+
 #[test]
 fn unknown_options_are_a_usage_error() {
     let output = viewer(&["--no-such-option"]);
@@ -119,6 +135,42 @@ fn the_embedded_session_file_is_printed_alone_or_not_at_all() {
         assert!(output.stdout.is_empty());
         assert!(text(&output.stderr).starts_with("cam-recorder-viewer: "));
     }
+}
+
+/// The recorder left the file before its last step.
+#[test]
+fn unfinished_and_unpublished_recordings_are_no_failure_but_named() {
+    let directory = tempfile::tempdir().unwrap();
+    let unpublished = directory.path().join("clip.incomplete.h5");
+    std::fs::copy(recording("valid.h5"), &unpublished).unwrap();
+    let unpublished = unpublished.to_str().unwrap();
+    let unfinished = recording("unfinished.incomplete.h5");
+    for (path, complete) in [(unpublished, true), (&unfinished, false)] {
+        let output = viewer(&["inspect", path, "--json"]);
+        assert_eq!(output.status.code(), Some(0));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["published"], false);
+        assert_eq!(report["recording"]["capture_complete"], complete);
+    }
+}
+
+/// The parser of TOML repeats a part of the text in its message.
+#[test]
+fn a_damaged_session_file_cannot_control_the_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip\u{202e}.h5");
+    let mut bytes = std::fs::read(recording("valid.h5")).unwrap();
+    let stored = b"schema_version = 2\n# m";
+    let start = bytes.windows(stored.len()).position(|b| b == stored);
+    let start = start.unwrap();
+    bytes[start..][..stored.len()].copy_from_slice(b"schema_version = \x1b[2J=");
+    std::fs::write(&path, bytes).unwrap();
+    let output = viewer(&["inspect", path.to_str().unwrap(), "--effective-toml"]);
+    assert_eq!(output.status.code(), Some(1));
+    let message = text(&output.stderr).trim_end();
+    assert!(message.contains("line 1: "), "{message:?}");
+    assert!(message.contains("clip\\u{202e}.h5"), "{message:?}");
+    assert!(!message.contains(char::is_control), "{message:?}");
 }
 
 #[test]

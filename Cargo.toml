@@ -39,7 +39,8 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 rust-hdf5 = { version = "=0.8.7", default-features = false, features = ["threadsafe"] }
 rustix = { version = "1.1", features = ["fs"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Without this feature the parser changes the last digit of some numbers.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.11"
 tempfile = "3"
 toml = { version = "1.2", default-features = false, features = ["parse", "std"] }

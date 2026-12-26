@@ -17,6 +17,7 @@ pub struct Contents {
     pub losses: Option<Vec<String>>,
     /// The entries that could be read.
     pub evidence: Option<Vec<Object>>,
+    pub unreadable_evidence: u64,
     pub rejections: Rejections,
     pub trigger: Option<Trigger>,
     pub cameras: Vec<Camera>,
@@ -35,6 +36,12 @@ pub enum CompletionState {
 }
 
 impl Contents {
+    /// The readable entries and the others.
+    pub fn evidence_count(&self) -> Option<u64> {
+        let readable = self.evidence.as_ref()?.len() as u64;
+        Some(readable + self.unreadable_evidence)
+    }
+
     pub fn completion_state(&self) -> Option<CompletionState> {
         match self.recording.text("completion_state")? {
             "complete" => Some(CompletionState::Complete),

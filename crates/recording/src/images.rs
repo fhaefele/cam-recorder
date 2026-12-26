@@ -4,10 +4,11 @@
 //! proves that a recording was written correctly.
 
 use crate::container::{
-    ByteOrder, Container, Dataset, Element, Filter, Storage, Unreadable, product,
+    ByteOrder, Chunk, Container, Dataset, Element, Filter, Storage, Unreadable, product,
 };
+use cam_recorder_model::PixelFormat;
 use flate2::bufread::ZlibDecoder;
-use std::{fmt, io::Read};
+use std::{fmt, io::Read, sync::Arc};
 
 pub(crate) const MAX_FRAME_BYTES: u64 = 32 << 20;
 /// Work for one frame, which can be much more than the frame if it shares its
@@ -49,9 +50,11 @@ impl From<&str> for FrameError {
 }
 
 /// Images that can be read one at a time within fixed limits.
+///
+/// This exists only if every chunk is in the file exactly once, with all of its
+/// filters. What is inside the chunks shows when an image is read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Images {
-    dataset: Dataset,
     pub(crate) rows: u64,
     pub(crate) height: u64,
     pub(crate) width: u64,
@@ -60,10 +63,36 @@ pub(crate) struct Images {
     /// Rows, height and width of a chunk.
     chunk: [u64; 3],
     filters: Vec<Filter>,
+    /// By image, then down, then across.
+    chunks: Arc<Vec<Chunk>>,
 }
 
 impl Images {
-    pub(crate) fn new(dataset: &Dataset) -> Result<Self, String> {
+    /// `limit` is the number of chunks that may be listed.
+    pub(crate) fn find(
+        container: &Container,
+        dataset: &Dataset,
+        limit: u64,
+    ) -> Result<Self, Unreadable> {
+        let mut images = Self::describe(dataset).map_err(Unreadable)?;
+        images.chunks = Arc::new(container.chunks(dataset, limit)?);
+        // Even data that does not get smaller only grows by a few bytes.
+        let largest = images.chunk_bytes() + images.chunk_bytes() / 64 + 1024;
+        if images.chunks().any(|chunk| {
+            let range = chunk.range();
+            range.end - range.start > largest
+        }) {
+            return Err("a stored chunk is much larger than its content".into());
+        }
+        Ok(images)
+    }
+
+    pub(crate) fn chunks(&self) -> impl ExactSizeIterator<Item = Chunk> {
+        self.chunks.iter().copied()
+    }
+
+    /// The images as described in the file, before their chunks are known.
+    fn describe(dataset: &Dataset) -> Result<Self, String> {
         let [rows, height, width] = dataset.shape[..] else {
             return Err("expected rank-3 images dataset".into());
         };
@@ -77,13 +106,10 @@ impl Images {
         if height == 0 || width == 0 {
             return Err("the images have no pixels".into());
         }
-        let Storage::Chunked { shape, filters } = &dataset.storage else {
-            // The library reads a block that was never written as zeros, which
-            // would look like black images. The recorder always writes chunks.
+        let Storage::Chunked { shape, filters, .. } = &dataset.storage else {
             return Err("images that are not stored in chunks are not supported".into());
         };
         let images = Self {
-            dataset: dataset.clone(),
             rows,
             height,
             width,
@@ -93,6 +119,7 @@ impl Images {
                 .try_into()
                 .map_err(|_| "the image chunks do not have three dimensions")?,
             filters: filters.clone(),
+            chunks: Arc::default(),
         };
         if images.frame_bytes().is_none_or(|b| b > MAX_FRAME_BYTES) {
             return Err("an image is larger than 32 MiB".into());
@@ -103,6 +130,11 @@ impl Images {
 
     pub(crate) fn frame_bytes(&self) -> Option<u64> {
         product(&[self.height, self.width, self.sample_bytes.into()])
+    }
+
+    /// Uncompressed. The limits of [`Self::check_chunks`] keep this small.
+    fn chunk_bytes(&self) -> u64 {
+        self.chunk.iter().product::<u64>() * u64::from(self.sample_bytes)
     }
 
     fn check_chunks(&self) -> Result<(), String> {
@@ -134,25 +166,38 @@ impl Images {
                 return Err("the images use the same filter twice".into());
             }
         }
+        // Every recorder writes it, and without it damage would not show.
+        if !self.filters.contains(&Filter::Fletcher32) {
+            return Err("images without checksums are not supported".into());
+        }
         Ok(())
     }
 
     /// Reads one image and nothing of the others except what shares its chunks.
-    pub(crate) fn read(&self, container: &Container, row: u64) -> Result<Samples, FrameError> {
+    pub(crate) fn read(
+        &self,
+        container: &Container,
+        row: u64,
+        format: PixelFormat,
+    ) -> Result<Samples, FrameError> {
         if row >= self.rows {
             return Err("there is no such image".into());
+        }
+        if format.bytes_per_sample() != usize::from(self.sample_bytes) {
+            return Err("the pixel format does not match the stored samples".into());
         }
         let [rows, height, width] = self.chunk;
         let sample_bytes = usize::from(self.sample_bytes);
         let line_bytes = self.width as usize * sample_bytes;
         let plane_bytes = (height * width) as usize * sample_bytes;
-        let chunk_bytes = rows as usize * plane_bytes;
+        let (down, across) = (self.height.div_ceil(height), self.width.div_ceil(width));
+        let of_image = (row / rows * down * across) as usize;
+        let mut chunks = self.chunks[of_image..].iter();
         let mut frame = vec![0; self.height as usize * line_bytes];
-        for down in 0..self.height.div_ceil(height) {
-            for across in 0..self.width.div_ceil(width) {
-                let place = [row / rows, down, across];
-                let (stored, skipped) = container.read_chunk(&self.dataset, &place)?;
-                let chunk = undo_filters(stored, &self.filters, skipped, chunk_bytes)?;
+        for down in 0..down {
+            for (across, &chunk) in (0..across).zip(&mut chunks) {
+                let stored = container.read_chunk(chunk)?;
+                let chunk = undo_filters(stored, &self.filters, self.chunk_bytes() as usize)?;
                 let tile = Tile {
                     top: (down * height) as usize,
                     left: (across * width) as usize * sample_bytes,
@@ -162,16 +207,31 @@ impl Images {
                 tile.copy_visible(plane, &mut frame, line_bytes);
             }
         }
-        Ok(if sample_bytes == 1 {
-            Samples::Eight(frame)
-        } else {
-            let join = match self.order {
-                ByteOrder::Little => u16::from_le_bytes,
-                ByteOrder::Big => u16::from_be_bytes,
-            };
-            Samples::Sixteen(frame.as_chunks().0.iter().map(|&pair| join(pair)).collect())
-        })
+        if sample_bytes == 1 {
+            return Ok(Samples::Eight(frame));
+        }
+        let join = match self.order {
+            ByteOrder::Little => u16::from_le_bytes,
+            ByteOrder::Big => u16::from_be_bytes,
+        };
+        let samples: Vec<_> = frame.as_chunks().0.iter().map(|&pair| join(pair)).collect();
+        // Swapped bytes and other mistakes of a writer show here.
+        if samples.iter().fold(0, |all, sample| all | sample) > format.max_sample() {
+            return Err(FrameError(format!(
+                "the image has samples with more than {} bits",
+                format.significant_bits()
+            )));
+        }
+        Ok(Samples::Sixteen(samples))
     }
+}
+
+/// No part of the file can belong to two places. Then a wrong address in an
+/// index shows even if a sound chunk lies there.
+pub(crate) fn are_separate<'a>(images: impl Iterator<Item = &'a Images>) -> bool {
+    let mut ranges: Vec<_> = images.flat_map(Images::chunks).map(Chunk::range).collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.windows(2).all(|pair| pair[0].end <= pair[1].start)
 }
 
 /// Where a chunk lies in the image. Distances along a line are in bytes.
@@ -192,18 +252,13 @@ impl Tile {
     }
 }
 
-/// Undoes the filters from the last to the first. Bit `i` of `skipped` is set if
-/// filter `i` was not applied to this chunk.
+/// Undoes the filters from the last to the first.
 fn undo_filters(
     mut data: Vec<u8>,
     filters: &[Filter],
-    skipped: u32,
     chunk_bytes: usize,
 ) -> Result<Vec<u8>, FrameError> {
-    for (index, filter) in filters.iter().enumerate().rev() {
-        if skipped.checked_shr(index as u32).unwrap_or(0) & 1 == 1 {
-            continue;
-        }
+    for filter in filters.iter().rev() {
         data = match filter {
             // A checksum of the uncompressed samples may still follow them.
             Filter::Deflate { .. } => inflate(&data, chunk_bytes + CHECKSUM_BYTES)?,
@@ -295,6 +350,7 @@ fn fold(sum: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::Index;
     use flate2::{Compression, write::ZlibEncoder};
     use proptest::prelude::*;
     use std::io::Write;
@@ -342,55 +398,37 @@ mod tests {
     }
 
     #[test]
-    fn filters_are_undone_in_reverse_unless_they_were_skipped() {
+    fn filters_are_undone_in_reverse() {
         let samples = [1, 2, 3, 4, 5, 6];
-        let shuffled = [1, 3, 5, 2, 4, 6];
-        let undo = |stored, skipped| undo_filters(stored, &ALL, skipped, samples.len());
-
-        assert_eq!(undo(with_checksum(deflate(&shuffled)), 0).unwrap(), samples);
-        assert_eq!(
-            undo(with_checksum(shuffled.into()), 0b010).unwrap(),
-            samples
-        );
-        assert_eq!(
-            undo(with_checksum(deflate(&samples)), 0b001).unwrap(),
-            samples
-        );
-        assert_eq!(undo(samples.into(), 0b111).unwrap(), samples);
+        let stored = with_checksum(deflate(&[1, 3, 5, 2, 4, 6]));
+        assert_eq!(undo_filters(stored, &ALL, 6).unwrap(), samples);
 
         let checksum_first = [Filter::Fletcher32, Filter::Deflate { level: None }];
         let stored = deflate(&with_checksum(samples.into()));
-        assert_eq!(
-            undo_filters(stored, &checksum_first, 0, 6).unwrap(),
-            samples
-        );
+        assert_eq!(undo_filters(stored, &checksum_first, 6).unwrap(), samples);
     }
 
     #[test]
     fn damaged_chunks_are_never_shown() {
-        let undo = |stored, skipped| undo_filters(stored, &ALL, skipped, 6);
+        let undo = |stored| undo_filters(stored, &ALL, 6);
         let good = with_checksum(deflate(&[1, 3, 5, 2, 4, 6]));
         for position in 0..good.len() {
             let mut damaged = good.clone();
             damaged[position] ^= 0x10;
-            assert!(undo(damaged, 0).is_err(), "byte {position}");
+            assert!(undo(damaged).is_err(), "byte {position}");
         }
-        assert!(undo(vec![1, 2, 3], 0).is_err(), "shorter than a checksum");
-        assert!(
-            undo(with_checksum(deflate(&[1; 5])), 0).is_err(),
-            "too short"
-        );
-        assert!(
-            undo(with_checksum(deflate(&[1; 7])), 0).is_err(),
-            "too long"
-        );
+        assert!(undo(vec![1, 2, 3]).is_err(), "shorter than a checksum");
+        assert!(undo(with_checksum(deflate(&[1; 5]))).is_err(), "too short");
+        assert!(undo(with_checksum(deflate(&[1; 7]))).is_err(), "too long");
         let mut trailing = deflate(&[1; 6]);
         trailing.push(0);
         assert!(
-            undo(with_checksum(trailing), 0).is_err(),
+            undo(with_checksum(trailing)).is_err(),
             "more than one stream"
         );
-        assert!(undo(vec![1; 7], 0b111).is_err(), "unfiltered and too long");
+        let unfiltered = with_checksum(vec![1; 7]);
+        let checksum = [Filter::Fletcher32];
+        assert!(undo_filters(unfiltered, &checksum, 6).is_err(), "too long");
     }
 
     #[test]
@@ -402,7 +440,6 @@ mod tests {
 
     fn dataset(shape: [u64; 3], chunk: [u64; 3], filters: &[Filter]) -> Dataset {
         Dataset {
-            path: "/images".into(),
             element: Element::Unsigned {
                 bytes: 2,
                 order: ByteOrder::Little,
@@ -411,6 +448,7 @@ mod tests {
             storage: Storage::Chunked {
                 shape: chunk.into(),
                 filters: filters.into(),
+                index: Index::Nowhere,
             },
         }
     }
@@ -418,7 +456,7 @@ mod tests {
     #[test]
     fn images_that_cost_too_much_or_cannot_be_decoded_are_refused_beforehand() {
         let refused = |shape, chunk, filters: &[Filter]| {
-            Images::new(&dataset(shape, chunk, filters)).is_err()
+            Images::describe(&dataset(shape, chunk, filters)).is_err()
         };
         assert!(!refused([3, 300, 4], [1, 256, 4], &ALL));
         assert!(!refused([u64::MAX, 4096, 4096], [1, 4096, 4096], &ALL));
@@ -431,11 +469,13 @@ mod tests {
         );
         assert!(refused([3, 100, 100], [1, 1, 1], &ALL), "too many chunks");
         for filters in [
-            vec![Filter::Lzf],
-            vec![Filter::Other(32001)],
-            vec![Filter::Shuffle { element_bytes: 4 }],
-            vec![Filter::Shuffle { element_bytes: 0 }],
+            vec![Filter::Lzf, Filter::Fletcher32],
+            vec![Filter::Other(32001), Filter::Fletcher32],
+            vec![Filter::Shuffle { element_bytes: 4 }, Filter::Fletcher32],
+            vec![Filter::Shuffle { element_bytes: 0 }, Filter::Fletcher32],
             vec![Filter::Fletcher32, Filter::Fletcher32],
+            vec![],
+            ALL[..2].to_vec(),
         ] {
             assert!(refused([3, 4, 4], [1, 4, 4], &filters), "{filters:?}");
         }
