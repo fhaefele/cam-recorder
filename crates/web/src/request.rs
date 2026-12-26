@@ -1,0 +1,223 @@
+use crate::access;
+use std::{
+    borrow::Cow,
+    io::{self, ErrorKind, Read},
+    net::TcpStream,
+    time::{Duration, Instant},
+};
+
+const MAX_HEAD_BYTES: usize = 16 << 10;
+const MAX_TARGET_BYTES: usize = 4096;
+const MAX_HEADERS: usize = 64;
+const MAX_FIELDS: usize = 8;
+/// For the whole request, so that one byte at a time does not keep a connection.
+const READ_TIME: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+    /// Not supported by any route.
+    Other,
+}
+
+/// A request without a body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub method: Method,
+    /// As sent. Nothing in it is decoded.
+    pub path: String,
+    pub query: Query,
+}
+
+/// The decoded fields after the `?`. No name occurs twice.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query(Vec<(String, String)>);
+
+impl Query {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        let field = self.0.iter().find(|(field, _)| field == name);
+        field.map(|(_, value)| value.as_str())
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut query = Self::default();
+        for field in text.split('&').filter(|field| !field.is_empty()) {
+            let (name, value) = field.split_once('=').unwrap_or((field, ""));
+            let (name, value) = (decode(name)?, decode(value)?);
+            if query.get(&name).is_some() || query.0.len() == MAX_FIELDS {
+                return None;
+            }
+            query.0.push((name, value));
+        }
+        Some(query)
+    }
+}
+
+fn decode(text: &str) -> Option<String> {
+    let mut bytes = text.bytes();
+    let mut decoded = Vec::with_capacity(text.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(match byte {
+            b'+' => b' ',
+            b'%' => {
+                let mut digit = || char::from(bytes.next()?).to_digit(16);
+                (digit()? * 16 + digit()?) as u8
+            }
+            byte => byte,
+        });
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Why a request is not answered by its route.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// There is nobody to tell, or nobody who waits for an answer.
+    Silent,
+    Status(u16, &'static str),
+}
+
+const MALFORMED: Refusal = Refusal::Status(400, "malformed request");
+
+pub(crate) fn read(stream: &mut TcpStream) -> Result<Request, Refusal> {
+    let end = Instant::now() + READ_TIME;
+    let mut head = Vec::new();
+    loop {
+        let remaining = end.saturating_duration_since(Instant::now());
+        // A timeout of zero would mean to wait without end.
+        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            return Err(Refusal::Silent);
+        }
+        let mut block = [0; 4096];
+        let count = match stream.read(&mut block) {
+            Ok(0) => return Err(Refusal::Silent),
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(Refusal::Silent),
+        };
+        head.extend_from_slice(&block[..count]);
+        if let Some(request) = parse(&head)? {
+            return Ok(request);
+        }
+        if head.len() > MAX_HEAD_BYTES {
+            return Err(Refusal::Status(431, "request is too long"));
+        }
+    }
+}
+
+/// Nothing if the request is not complete yet.
+fn parse(head: &[u8]) -> Result<Option<Request>, Refusal> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut parsed = httparse::Request::new(&mut headers);
+    let status = parsed.parse(head).map_err(|error| match error {
+        httparse::Error::TooManyHeaders => Refusal::Status(431, "request is too long"),
+        _ => MALFORMED,
+    })?;
+    if parsed
+        .path
+        .is_some_and(|path| path.len() > MAX_TARGET_BYTES)
+    {
+        return Err(Refusal::Status(414, "address is too long"));
+    }
+    if status.is_partial() {
+        return Ok(None);
+    }
+    let header = |name: &str| -> Result<Option<&str>, Refusal> {
+        let mut values = parsed.headers.iter();
+        let mut values = values
+            .by_ref()
+            .filter(|h| h.name.eq_ignore_ascii_case(name));
+        let value = values.next().map(|header| header.value);
+        if values.next().is_some() {
+            return Err(MALFORMED);
+        }
+        let text = value.map(|value| std::str::from_utf8(value).map_err(|_| MALFORMED));
+        text.transpose()
+    };
+    let host = header("host")?.ok_or(MALFORMED)?;
+    if !access::is_allowed(host, header("origin")?) {
+        return Err(Refusal::Status(
+            403,
+            "only pages from this machine may use the viewer",
+        ));
+    }
+    let has_body = header("content-length")?.is_some_and(|length| length != "0");
+    if has_body || header("transfer-encoding")?.is_some() {
+        return Err(Refusal::Status(
+            413,
+            "requests with a body are not accepted",
+        ));
+    }
+    let target = parsed.path.unwrap_or_default();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    Ok(Some(Request {
+        method: match parsed.method {
+            Some("GET") => Method::Get,
+            Some("POST") => Method::Post,
+            _ => Method::Other,
+        },
+        path: path.to_owned(),
+        query: Query::parse(query).ok_or(Refusal::Status(400, "malformed address"))?,
+    }))
+}
+
+/// Closing a connection with unread data can discard the answer on its way.
+pub(crate) fn discard_rest(stream: &mut TcpStream) -> io::Result<()> {
+    stream.shutdown(std::net::Shutdown::Write)?;
+    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let mut block = [0; 4096];
+    for _ in 0..16 {
+        if stream.read(&mut block)? == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) type Piece = Cow<'static, [u8]>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(target: &str, headers: &str) -> Result<Option<Request>, Refusal> {
+        let head = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:80\r\n{headers}\r\n");
+        parse(head.as_bytes())
+    }
+
+    fn status(result: Result<Option<Request>, Refusal>) -> u16 {
+        match result {
+            Err(Refusal::Status(status, _)) => status,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn fields_are_decoded_and_paths_are_not() {
+        let request = get("/a%2Fb?name=%7B%22x%22%3A1%7D+%C3%A5&empty&last=1", "");
+        let request = request.unwrap().unwrap();
+        assert_eq!(request.method, Method::Get);
+        assert_eq!(request.path, "/a%2Fb");
+        assert_eq!(request.query.get("name"), Some("{\"x\":1} å"));
+        assert_eq!(request.query.get("empty"), Some(""));
+        assert_eq!(request.query.get("other"), None);
+        for query in ["a=%4", "a=%zz", "a=%ff", "a=1&a=2", "a&b&c&d&e&f&g&h&i"] {
+            assert_eq!(status(get(&format!("/?{query}"), "")), 400, "{query}");
+        }
+    }
+
+    #[test]
+    fn requests_that_the_server_does_not_expect_are_refused() {
+        assert_eq!(status(get("/", "Host: 127.0.0.1:80\r\n")), 400);
+        assert_eq!(status(get("/", "Origin: http://example.org\r\n")), 403);
+        assert_eq!(status(get("/", "Content-Length: 5\r\n")), 413);
+        assert_eq!(status(get("/", "Transfer-Encoding: chunked\r\n")), 413);
+        assert_eq!(status(get(&"/a".repeat(3000), "")), 414);
+        assert_eq!(status(get("/", &"A: b\r\n".repeat(70))), 431);
+        assert_eq!(status(parse(b"GET / HTTP/1.1\r\n\r\n")), 400);
+        assert_eq!(status(parse(b"\x16\x03\x01\x02\x00\x01\x00")), 400);
+        assert!(get("/", "Content-Length: 0\r\n").unwrap().is_some());
+        assert_eq!(parse(b"GET / HTTP/1.1\r\nHost: 127").unwrap(), None);
+    }
+}
