@@ -355,6 +355,38 @@ fn a_vendor_text_fits_a_message_and_a_line() {
     assert!(text.len() <= 2000 && text.starts_with("ä [2J ä"));
 }
 
+/// A recording is complete only if this is true, so each doubt has to count.
+#[test]
+fn only_two_equal_readings_without_waiting_images_are_settled() {
+    let reading = |pulse_count, received, queued| BoundaryReading {
+        pulse_count,
+        cameras: BTreeMap::from([
+            (
+                CameraName::Camera1,
+                Deliveries {
+                    received: 8,
+                    queued: Ok(0),
+                },
+            ),
+            (CameraName::Camera2, Deliveries { received, queued }),
+        ]),
+    };
+    let settled = |earlier, later| QuietBoundaries { earlier, later }.settled();
+    let twice = |reading: BoundaryReading| settled(Some(reading.clone()), reading);
+    let error = || CameraError::Failed("unreadable".to_owned());
+
+    let quiet = reading(Ok(40), 9, Ok(0));
+    assert!(twice(quiet.clone()));
+    assert!(!settled(None, quiet.clone()));
+    for later in [reading(Ok(41), 9, Ok(0)), reading(Ok(40), 10, Ok(0))] {
+        assert!(!settled(Some(quiet.clone()), later));
+    }
+    // Equal readings are not enough.
+    assert!(!twice(reading(Ok(40), 9, Ok(1))));
+    assert!(!twice(reading(Ok(40), 9, Err(error()))));
+    assert!(!twice(reading(Err(error()), 9, Ok(0))));
+}
+
 /// Changes a few bytes of a valid message, or takes any bytes.
 fn disturbed(messages: Vec<Vec<u8>>) -> impl Strategy<Value = Vec<u8>> {
     let changes = prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..4);
