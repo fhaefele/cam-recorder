@@ -20,11 +20,11 @@ const PANELS = {adjustments: $('adjust'), session: $('about')};
 let recording = null;
 /** Ends a change of the order that is not finished. */
 let change = null;
-/** The reduction of the images that were asked for last. */
-let reduction = 1;
+/** The reductions of the images that were asked for last. */
+let reductions = [];
 
 const stage = new Stage($('stage'), () => {
-  if (stage.reduction() < reduction) playhead.refresh();
+  if (stage.reductions().some((needed, camera) => needed < reductions[camera])) playhead.refresh();
 });
 const playhead = new Playhead({
   draw: frame => stage.draw(frame, playhead.source.order),
@@ -62,8 +62,8 @@ function source(order) {
     count: positions.position_count,
     first: positions.first_trigger_relative,
     load(position, signal) {
-      reduction = stage.reduction();
-      const settings = JSON.stringify(adjustments());
+      reductions = stage.reductions();
+      const [settings, reduction] = [JSON.stringify(adjustments()), reductions.join()];
       return getFrame({collection_id, recording_id, position, alignment: order, reduction, settings}, signal);
     },
   };

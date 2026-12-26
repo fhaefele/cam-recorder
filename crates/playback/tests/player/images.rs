@@ -97,7 +97,9 @@ fn deep_samples_are_exact_and_settings_only_change_what_is_shown() {
             .unwrap_err()
             .contains("unknown field")
     );
-    assert!(picture(&[("reduction", "3")]).is_err());
+    for unknown in ["3", "", "1,1"] {
+        assert!(picture(&[("reduction", unknown)]).is_err(), "{unknown}");
+    }
 }
 
 #[test]

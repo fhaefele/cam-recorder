@@ -423,6 +423,8 @@ fn native_pixels_are_not_scaled_and_each_camera_keeps_its_place() {
     let view = |place: &str| format!("document.querySelector('[data-selected] .view').{place}");
     let width = "document.querySelector('canvas').getBoundingClientRect().width";
     assert_eq!(browser.run(width), 2400);
+    let other = "document.querySelectorAll('canvas')[1].width";
+    assert_eq!(browser.run(other), 600);
     let left = browser.run(&view("scrollLeft")).as_f64().unwrap();
     browser.drag([700.0, 400.0], [600.0, 370.0]);
     browser.wait_for(&format!("{} === {}", view("scrollLeft"), left + 100.0));

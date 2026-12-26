@@ -151,12 +151,6 @@ impl Player {
         let order = order.ok_or("unknown playback alignment")?;
         let settings = query.get("settings").map(Settings::from_json);
         let settings = settings.transpose().map_err(|error| error.to_string())?;
-        let reduction = match query.get("reduction") {
-            None | Some("1") => Reduction::None,
-            Some("2") => Reduction::Half,
-            Some("4") => Reduction::Quarter,
-            Some(_) => return Err("unknown reduction".into()),
-        };
 
         let turn = self.turns.take().ok_or(Problem::Busy)?;
         let clip = self.collection.clip(id)?;
@@ -165,7 +159,8 @@ impl Player {
             .map(|camera| positions.cell(camera, position))
             .collect();
         let cells = cells.ok_or("frame position outside recording")?;
-        let images = render::images(&clip, &cells, &settings.unwrap_or_default(), reduction)
+        let reductions = reductions(query.get("reduction"), cells.len())?;
+        let images = render::images(&clip, &cells, &settings.unwrap_or_default(), &reductions)
             .map_err(|problem| format!("corrupt or unreadable frame: {problem}"))?;
 
         let mut files = Vec::new();
@@ -245,6 +240,23 @@ fn recording_id(query: &Query, name: &str) -> Result<Option<RecordingId>> {
     let id = query.get(name).map(str::parse);
     let id = id.transpose().map_err(|_| "unknown recording selection")?;
     Ok(id.map(RecordingId))
+}
+
+/// `1`, `2` or `4` for each camera, separated by commas. Without them all images
+/// have their full size.
+fn reductions(list: Option<&str>, cameras: usize) -> Result<Vec<Reduction>> {
+    let Some(list) = list else {
+        return Ok(vec![Reduction::None; cameras]);
+    };
+    let known = list.split(',').map(|factor| match factor {
+        "1" => Some(Reduction::None),
+        "2" => Some(Reduction::Half),
+        "4" => Some(Reduction::Quarter),
+        _ => None,
+    });
+    let known: Option<Vec<_>> = known.collect();
+    let known = known.filter(|known| known.len() == cameras);
+    known.ok_or("the request needs a known reduction for each camera".into())
 }
 
 /// Written without [`serde_json::Value`], which cannot hold every number that a

@@ -16,18 +16,20 @@ const MAX_ANSWERS: usize = 4;
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
 /// The images of all cameras at one position as PNG files, or nothing if one of
-/// them cannot be read. Each camera has its own thread.
+/// them cannot be read. `reductions` has one for each camera. Each camera has its
+/// own thread.
 pub(crate) fn images(
     clip: &Clip,
     cells: &[Cell],
     settings: &Settings,
-    reduction: Reduction,
+    reductions: &[Reduction],
 ) -> Result<Vec<Option<Vec<u8>>>, String> {
     let render = |(camera, cell): (usize, &Cell)| {
         let Cell::Image(image) = *cell else {
             return Ok(None);
         };
         let samples = clip.read_image(camera, image)?;
+        let reduction = reductions[camera];
         let camera = &clip.cameras()[camera];
         let image = Image {
             width: camera.width as usize,

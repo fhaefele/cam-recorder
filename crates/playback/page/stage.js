@@ -48,10 +48,9 @@ export class Stage {
     this.changed();
   }
 
-  /** How much smaller the images can be without losing detail on the screen. */
-  reduction() {
-    const enough = factor => this.cards.every(card => card.isEnough(factor));
-    return [4, 2].find(enough) ?? 1;
+  /** How much smaller each image can be without losing detail on the screen. */
+  reductions() {
+    return this.cards.map(card => [4, 2].find(factor => card.isEnough(factor)) ?? 1);
   }
 
   /** Puts all images on the screen at once. */
