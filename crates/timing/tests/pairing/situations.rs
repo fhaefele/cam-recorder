@@ -1318,6 +1318,56 @@ fn groups_resolved_by_the_group_of_a_skip_are_confirmed() {
 }
 
 #[test]
+fn an_unusable_clock_keeps_the_losses_that_earlier_frames_have_proven() {
+    // No delay is as long as the pause of camera 1, but only one frame shows it.
+    let first = START + 3;
+    for (skips, proven) in [(16, 0), (17, 1), (20, 4)] {
+        let skipped: Vec<_> = (first..first + skips).collect();
+        let all = first + skips + 2;
+        let camera = Camera::steady(all).skipping(&skipped);
+        let rig = Rig::at(200.0, vec![Camera::steady(all), camera]);
+        for clock in unusable_clocks() {
+            let mut groups = rig.groups();
+            let before = groups[first][1].unwrap().timestamp_ns;
+            groups[first + 1][1].as_mut().unwrap().timestamp_ns = clock(before);
+            // The driver has lost a frame just then as well.
+            for lost in [0, 1] {
+                groups[first + 1][1].as_mut().unwrap().number += lost;
+                let mut run = rig.begin();
+                for group in &groups[..=first] {
+                    run.observe(group).unwrap();
+                }
+                let fault = run.observe(&groups[first + 1]).unwrap_err();
+                let expected = missing(1, proven + lost);
+                let expected = [expected].into_iter().filter(|_| proven + lost > 0);
+                assert_eq!(fault.missing, Vec::from_iter(expected), "{skips}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_pause_is_counted_with_the_exact_rate() {
+    // The rounded period is 0.01 % too long, and the generator may be 0.02 % off.
+    let skips = 5000;
+    let skipped: Vec<_> = (START..START + skips).collect();
+    let mut camera = Camera::steady(START + skips + 2);
+    (camera.exposure_us, camera.readout_us) = (1.0, 1.0);
+    let mut rig = Rig::at(250_030.0, vec![camera.clone(), camera.skipping(&skipped)]);
+    for slow_ppm in [0.0, 200.0, -200.0] {
+        rig.slow_ppm = slow_ppm;
+        let fault = fault(&rig);
+        let [loss] = fault.missing[..] else {
+            panic!("{fault:?}")
+        };
+        let skips = skips as u64;
+        let most = loss.at_most.unwrap();
+        assert!(loss.at_least <= skips && skips <= most, "{loss:?}");
+        assert!(loss.at_least >= skips - 20 && most <= skips + 3, "{loss:?}");
+    }
+}
+
+#[test]
 fn a_missing_timestamp_excuses_no_mismatch() {
     let rig = Rig::at(
         200.0,
