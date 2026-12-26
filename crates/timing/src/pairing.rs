@@ -106,12 +106,12 @@ pub struct GroupEvidence {
 pub struct MissingFrames {
     pub camera: usize,
     pub at_least: u64,
-    /// `None` if the frames set no limit: the camera stopped delivering, the driver
-    /// lost frames and the next one has no usable timestamp, or the confirmed
-    /// groups [lost their proof](PairingFault::keeps_confirmed).
+    /// `None` if nothing sets a limit: the last group has no frame of the camera with a
+    /// usable timestamp, or the expected time is not established, was wrong or may have
+    /// been wrong.
     ///
-    /// If one frame is very late and the next one early, the number can be too low.
-    /// The verdict is then stricter than necessary.
+    /// The number can be too low if all cameras were late from the start on. The verdict
+    /// is then stricter than necessary.
     pub at_most: Option<u64>,
 }
 
@@ -129,14 +129,13 @@ pub struct PairingFault {
     pub groups: Vec<GroupEvidence>,
     /// What the frames say about the number of missing ones, for every camera
     /// that can miss any. All other cameras have delivered a frame for every
-    /// pulse, unless [`keeps_confirmed`](Self::keeps_confirmed) is false. Empty if
-    /// the clock or the expected time was wrong, because then the lags prove
-    /// nothing. See [`PairingMonitor`] for the reasoning.
+    /// pulse. See [`PairingMonitor`] for the reasoning.
     pub missing: Vec<MissingFrames>,
     /// Whether the groups confirmed before the fault keep their proof. If not,
     /// the expected time was wrong or may have been wrong when they were
     /// confirmed. Then only counts that agree about the whole run can prove them,
     /// and only if [`missing`](Self::missing) does not say that a frame is missing.
+    /// What may be missing is no excuse for counts that differ.
     pub keeps_confirmed: bool,
 }
 
@@ -317,15 +316,18 @@ impl PairingFault {
 /// early by more than about 0.15 periods. It costs good groups but proves no
 /// wrong one.
 ///
-/// If they keep it, every camera was on time until the first doubtful group and
-/// has missed nothing before it. A frame never comes before its pulse, so a camera
-/// has skipped at most as many pulses as there are periods in its lag, and in its
-/// pause, each rounded. A part of both may be a delay, so it can be fewer: at
-/// least one if the lag does not end like a delay, and possibly none if that is
-/// not known yet.
+/// How many frames each camera misses is a range, and one rule gives it for every
+/// fault:
 ///
-/// Frames that the driver counted and lost are missing too. They are the least
-/// number, and the time since the last frame gives the largest one.
+/// - *At least* the frames that the driver counted and lost before the last one, and
+///   one more if the lag of the camera does not end like a delay.
+/// - *At most* as many as there are periods in the lag of its last frame, rounded,
+///   because a frame never comes before its pulse. A part of the lag may be a delay.
+///
+/// A source that fails only removes the limit that it would have set. Without a
+/// timestamp, or with one that did not advance, one camera has no upper limit. While
+/// settling, or if the confirmed groups lose their proof, no camera has one, because the
+/// expected time may still be too late. The least number always stays.
 ///
 /// As long as all deviations lie within 0.14 periods, a skip costs none of the
 /// groups before it. Within 0.045 periods it is reported one group later.
@@ -540,12 +542,7 @@ impl PairingMonitor {
                 groups: groups
                     .map(|g| g.evidence(keeps_confirmed && g.index >= self.settling_groups))
                     .collect(),
-                missing: match cause {
-                    PairingFaultCause::MissingTimestamp { .. }
-                    | PairingFaultCause::ClockWentBack { .. }
-                    | PairingFaultCause::WrongTimeBase => Vec::new(),
-                    _ => self.missing_frames(&runs, keeps_confirmed),
-                },
+                missing: self.missing_frames(&runs, too_early, keeps_confirmed),
                 cause,
                 keeps_confirmed,
             });
@@ -680,30 +677,33 @@ impl PairingMonitor {
         })
     }
 
-    /// What the frames up to a fault say about missing ones. An upper number needs
-    /// that every camera was on time before its late frames.
-    fn missing_frames(&self, runs: &[LateRun], was_on_time: bool) -> Vec<MissingFrames> {
-        let frames = self.open.back().map_or(&[][..], |group| &group.frames);
-        let cameras = runs.iter().zip(frames).enumerate();
+    /// How many frames each camera may miss, see [`PairingMonitor`]. Every source of
+    /// evidence stands for itself: without it the range is wider and never narrower.
+    fn missing_frames(
+        &self,
+        runs: &[LateRun],
+        too_early: bool,
+        keeps_confirmed: bool,
+    ) -> Vec<MissingFrames> {
+        let Some(group) = self.open.back() else {
+            return Vec::new();
+        };
+        let has_time = !self.settled_ns.is_empty() && !too_early && keeps_confirmed;
+        let expected_ns = group.expected_ns.filter(|_| has_time);
+        let cameras = runs.iter().zip(&group.frames).enumerate();
         cameras
             .map(|(camera, (run, frame))| {
-                let at_least = frame.lost_deliveries().saturating_add(run.is_skip.into());
-                let is_open = match frame.phase_ns {
-                    Err(Defect::Missing) => true,
-                    Err(Defect::DeliveryNumber) => frame.time_ns.is_none(),
-                    _ => false,
-                };
+                let skipped = u64::from(run.is_skip && !too_early);
+                let at_least = frame.lost_deliveries().saturating_add(skipped);
+                let lag_ns = frame.time_ns.zip(expected_ns).map(|(now, then)| now - then);
                 MissingFrames {
                     camera,
                     at_least,
-                    // The time since the last frame covers lost deliveries too.
-                    at_most: (was_on_time && !is_open).then_some(run.pulses_behind.max(at_least)),
+                    at_most: lag_ns
+                        .map(|lag_ns| whole_periods(lag_ns, group.period_ns).max(at_least)),
                 }
             })
-            .filter(|missing| match missing.at_most {
-                Some(most) => most > 0,
-                None => was_on_time || missing.at_least > 0,
-            })
+            .filter(|missing| missing.at_most != Some(0))
             .collect()
     }
 }
@@ -758,7 +758,7 @@ struct Frame {
     /// Transfer time without the expected offset of the camera and without the
     /// periods since the first group. It stays constant while nothing is skipped.
     phase_ns: Result<i128, Defect>,
-    /// The same whatever the delivery number is, if the clock did not go back.
+    /// The same whatever the delivery number is, if the clock advanced.
     time_ns: Option<i128>,
 }
 
@@ -776,7 +776,7 @@ impl Frame {
             before.is_none_or(|b| b.number.checked_add(1) == Some(delivery.number))
         };
         let time_ns = time(delivery)
-            .filter(|_| interval_ns.is_none_or(|ns| ns >= 0))
+            .filter(|_| interval_ns.is_none_or(|ns| ns > 0))
             .map(&phase_ns);
         let phase_ns = match (delivery, time(delivery)) {
             (None, _) => Err(Defect::Missing),

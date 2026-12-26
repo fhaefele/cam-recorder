@@ -5,8 +5,9 @@ use std::{
 };
 
 use crate::{
-    AuditDecision, CameraTiming, Delivery, FrameRate, GroupStatus, PairingFault, PairingMonitor,
-    PulseCountError, QuietBoundary, Unsettled, comparison::RunningComparison, pulses::PulseAudit,
+    AuditDecision, CameraTiming, CaptureId, Delivery, FrameRate, GroupStatus, Inconclusive,
+    OtherCapture, PairingFault, PairingMonitor, PulseCountError, QuietBoundary, Refused, Unsettled,
+    comparison::RunningComparison, pulses::PulseAudit,
 };
 
 /// What is known now about the pairing of a recorded segment.
@@ -51,6 +52,8 @@ impl std::error::Error for InvalidSegment {}
 /// One reading of the pulse counter while pulses are generated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PulseReading {
+    /// The capture whose pulses were counted.
+    pub capture: CaptureId,
     /// Raw pulse count of the camera that owns the generator.
     pub pulse_count: u64,
     /// A time before the counter was read.
@@ -59,24 +62,30 @@ pub struct PulseReading {
     pub ended: Instant,
 }
 
-/// The baseline does not count the frames of exactly the cameras of the run, so
-/// their frames could never be compared with the pulses.
+/// The baseline cannot be the one of this run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WrongBaseline {
-    pub counted_cameras: usize,
-    pub cameras: usize,
+pub enum WrongBaseline {
+    OtherCapture(OtherCapture),
+    /// It does not count the frames of exactly the cameras of the run, so their frames
+    /// could never be compared with the pulses.
+    OtherCameras {
+        counted_cameras: usize,
+        cameras: usize,
+    },
 }
 
 impl fmt::Display for WrongBaseline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            counted_cameras,
-            cameras,
-        } = self;
-        write!(
-            f,
-            "the frame counts before the start are for {counted_cameras} cameras, not for {cameras}"
-        )
+        match self {
+            Self::OtherCapture(other) => other.fmt(f),
+            Self::OtherCameras {
+                counted_cameras,
+                cameras,
+            } => write!(
+                f,
+                "the frame counts before the start are for {counted_cameras} cameras, not for {cameras}"
+            ),
+        }
     }
 }
 
@@ -85,10 +94,13 @@ impl std::error::Error for WrongBaseline {}
 /// Everything that is known about the frames between one start of the pulses and
 /// their stop.
 ///
-/// It owns the [`PairingMonitor`] and the comparison of pulses and frames, so that
-/// the evidence of two runs cannot be mixed. It is the only place that decides
-/// whether the pairing of a recorded segment may be called valid. Begin a new run
-/// for every start.
+/// It owns the [`PairingMonitor`] and the comparison of pulses and frames. It is the
+/// only place that decides whether the pairing of a recorded segment may be called
+/// valid. Begin a new run for every start.
+///
+/// Evidence of two runs cannot be mixed: every group and every reading names the
+/// [`CaptureId`] of the start that it belongs to. Anything that names another one is
+/// refused and changes nothing, so a caller can drop it and go on.
 ///
 /// # Comparison while pulses run
 ///
@@ -156,15 +168,16 @@ impl std::error::Error for WrongBaseline {}
 /// two readings must not be further apart than 32766 periods.
 ///
 /// ```compile_fail,E0382
-/// # use cam_recorder_timing::{CameraTiming, FrameRate, PulseRun, QuietBoundary};
+/// # use cam_recorder_timing::{CameraTiming, CaptureId, FrameRate, PulseRun, QuietBoundary};
 /// # use std::time::Instant;
 /// # fn reuse(rate: FrameRate, cameras: &[CameraTiming], mut run: PulseRun, end: QuietBoundary) {
 /// run.stop(Ok(end), Instant::now());
 /// // The previous end does not know the pulses that were generated since.
-/// let next = PulseRun::begin(rate, cameras, end, Instant::now());
+/// let next = PulseRun::begin(CaptureId(2), rate, cameras, end, Instant::now());
 /// # }
 /// ```
 pub struct PulseRun {
+    capture: CaptureId,
     pairing: PairingMonitor,
     pulses: PulseAudit,
     audit: Option<AuditDecision>,
@@ -176,7 +189,7 @@ pub struct PulseRun {
 }
 
 impl PulseRun {
-    /// Call it directly before the pulses start. `baseline` is read after the
+    /// Call it for the start that `capture` names, directly before the pulses start. `baseline` is read after the
     /// driver was opened, because opening it generates pulses that no camera
     /// answers. `read` is a time before its later reading.
     ///
@@ -184,6 +197,7 @@ impl PulseRun {
     ///
     /// If `cameras` is empty.
     pub fn begin(
+        capture: CaptureId,
         rate: FrameRate,
         cameras: &[CameraTiming],
         baseline: QuietBoundary,
@@ -192,13 +206,16 @@ impl PulseRun {
         let pairing = PairingMonitor::new(rate, cameras);
         let running = RunningComparison::new(rate, cameras);
         let (counted_cameras, cameras) = (baseline.camera_count(), cameras.len());
+        let own = capture.accept(baseline.capture());
+        own.map_err(WrongBaseline::OtherCapture)?;
         if counted_cameras != cameras {
-            return Err(WrongBaseline {
+            return Err(WrongBaseline::OtherCameras {
                 counted_cameras,
                 cameras,
             });
         }
         Ok(Self {
+            capture,
             pairing,
             pulses: PulseAudit::begin(rate, baseline),
             audit: None,
@@ -216,14 +233,16 @@ impl PulseRun {
     /// If `deliveries` does not have one entry per camera.
     pub fn observe(
         &mut self,
+        capture: CaptureId,
         deliveries: &[Option<Delivery>],
         received: Instant,
-    ) -> Result<GroupStatus, PairingFault> {
+    ) -> Result<GroupStatus, Refused<PairingFault>> {
+        self.capture.accept(capture)?;
         let status = self.pairing.observe(deliveries);
         for (observed, delivery) in self.observed.iter_mut().zip(deliveries) {
             *observed += u64::from(delivery.is_some());
         }
-        let status = status?;
+        let status = status.map_err(Refused::Failed)?;
         // A group without a fault has a timestamp for every camera.
         let ended = deliveries.iter().map(|frame| frame.as_ref()?.timestamp_ns);
         if let Some(ended_ns) = ended.collect() {
@@ -242,10 +261,12 @@ impl PulseRun {
     ///
     /// Returns the pulses since the baseline. After an error no later reading counts,
     /// and the comparison at the stop can only be inconclusive.
-    pub fn read_pulses(&mut self, reading: PulseReading) -> Result<u64, PulseCountError> {
+    pub fn read_pulses(&mut self, reading: PulseReading) -> Result<u64, Refused<PulseCountError>> {
+        self.capture.accept(reading.capture)?;
         let elapsed = reading.ended.saturating_duration_since(self.last_read);
         self.last_read = reading.began;
-        let pulses = self.pulses.sample(reading.pulse_count, elapsed)?;
+        let pulses = self.pulses.sample(reading.pulse_count, elapsed);
+        let pulses = pulses.map_err(Refused::Failed)?;
         self.running.read(pulses, reading.began);
         Ok(pulses)
     }
@@ -262,13 +283,27 @@ impl PulseRun {
     /// Compares pulses and frames at the stop. `read` is a time after the end
     /// boundary was read.
     ///
-    /// The first call decides and a second one changes nothing. So if
+    /// The first boundary decides and a second one changes nothing. If
     /// [`QuietBoundary::settled`] fails, read again and repeat it until the program
-    /// gives up. Only then pass its error on.
-    pub fn stop(&mut self, end: Result<QuietBoundary, Unsettled>, read: Instant) -> &AuditDecision {
+    /// gives up, and only then pass its error on. A boundary that is reached after all
+    /// still decides.
+    pub fn stop(
+        &mut self,
+        end: Result<QuietBoundary, Unsettled>,
+        read: Instant,
+    ) -> Result<&AuditDecision, OtherCapture> {
+        if let Ok(end) = &end {
+            self.capture.accept(end.capture())?;
+        }
         let elapsed = read.saturating_duration_since(self.last_read);
-        self.audit
-            .get_or_insert_with(|| self.pulses.finish(end, elapsed))
+        let decided = self.audit.take().filter(|audit| {
+            !matches!(
+                audit,
+                AuditDecision::Inconclusive(Inconclusive::Unsettled(_))
+            )
+        });
+        let audit = decided.unwrap_or_else(|| self.pulses.finish(end, elapsed));
+        Ok(self.audit.insert(audit))
     }
 
     /// What the timestamps say.
@@ -287,16 +322,26 @@ impl PulseRun {
         self.audit.as_ref()
     }
 
-    /// Whether the counts contradict what the timestamps say. That is an integrity
-    /// fault of its own. It also casts doubt on segments of this run that are
-    /// already published. See [`AuditDecision`] for what contradicts. It is also a
-    /// contradiction if the readings at the baseline and at the stop count fewer
-    /// frames of a camera than the run has observed.
+    /// Whether the counts at the stop contradict what the frames say. That is an
+    /// integrity fault of its own. It also casts doubt on segments of this run that are
+    /// already published.
+    ///
+    /// It is a contradiction if
+    ///
+    /// - the readings at the baseline and at the stop count fewer frames of a camera than
+    ///   the run has observed, or
+    /// - no number of pulses fits the frames of all cameras. Each camera may miss as many
+    ///   frames as the fault states in [`missing`](PairingFault::missing), and without a
+    ///   range there or without a fault none.
+    ///
+    /// If the counter may have [wrapped unnoticed](PulseCountError::AmbiguousGap), every
+    /// number of wraps is tried. If a fault has taken the proof of confirmed groups away,
+    /// no frame may be missing, because the skip may have come before them.
     pub fn has_contradiction(&self) -> bool {
-        let audit = self.audit.as_ref();
-        self.running.is_contradicted()
-            || audit.is_some_and(|audit| audit.contradicts(self.pairing.fault()))
-            || self.pulses.misses_observed_frames(&self.observed)
+        let fault = self.pairing.fault();
+        let lost_proof = fault.is_some_and(|fault| !fault.keeps_confirmed);
+        let must_agree = lost_proof && !self.pairing.confirmed().is_empty();
+        self.running.is_contradicted() || self.pulses.contradicts(&self.observed, fault, must_agree)
     }
 
     /// Decides about the segment with these groups, counted from the start of the

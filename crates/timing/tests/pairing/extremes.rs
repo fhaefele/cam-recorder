@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use cam_recorder_timing::{
-    BoundaryReading, CameraCadence, CameraDeliveries, CameraTiming, Delivery, FrameRate,
+    BoundaryReading, CameraCadence, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
     PulseReading, PulseRun, QuietBoundary, SegmentProof, capture_deadline,
 };
 use proptest::prelude::*;
@@ -20,12 +20,15 @@ fn number() -> impl Strategy<Value = u64> {
     ]
 }
 
+const CAPTURE: CaptureId = CaptureId(3);
+
 fn boundary(pulse_count: u64, received: [u64; 2]) -> QuietBoundary {
     let cameras = received.map(|received| CameraDeliveries {
         received,
         queued: 0,
     });
     let reading = BoundaryReading {
+        capture: CAPTURE,
         pulse_count,
         cameras: cameras.to_vec(),
     };
@@ -52,21 +55,22 @@ proptest! {
         let now = Instant::now();
         let time = |seconds| now.checked_add(Duration::from_secs(seconds)).unwrap_or(now);
         let mut readings = readings.into_iter();
-        let mut run = PulseRun::begin(rate, &cameras, boundary(baseline.0, baseline.1), now).unwrap();
+        let baseline = boundary(baseline.0, baseline.1);
+        let mut run = PulseRun::begin(CAPTURE, rate, &cameras, baseline, now).unwrap();
         let mut cadence = CameraCadence::new(rate, deadline);
         for group in frames {
-            let _ = run.observe(&group.map(|(number, ns)| Some(Delivery {
+            let _ = run.observe(CAPTURE, &group.map(|(number, ns)| Some(Delivery {
                 number,
                 timestamp_ns: Some(ns),
             })), time(group[1].0));
             if let Some((pulse_count, began, ended)) = readings.next() {
                 let (began, ended) = (time(began), time(ended));
-                let _ = run.read_pulses(PulseReading { pulse_count, began, ended });
+                let _ = run.read_pulses(PulseReading { capture: CAPTURE, pulse_count, began, ended });
             }
             cadence.observe(group[0].0, Some(group[0].1), group[1].1);
             let _ = cadence.statistics();
         }
-        run.stop(Ok(boundary(end.0, end.1)), now);
+        run.stop(Ok(boundary(end.0, end.1)), now).unwrap();
         for group in 0..run.pairing().received_groups() {
             let _ = run.judge(group..group + 1);
         }
