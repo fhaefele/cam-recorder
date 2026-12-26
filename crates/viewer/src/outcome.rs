@@ -12,6 +12,7 @@ const COMMAND_VERSION: u32 = 1;
 pub(crate) enum Outcome {
     Ok,
     InspectionFailed,
+    PlaybackFailed,
     UsageError,
 }
 
@@ -20,6 +21,7 @@ impl Outcome {
         match self {
             Self::Ok => "ok",
             Self::InspectionFailed => "inspection_failed",
+            Self::PlaybackFailed => "playback_failed",
             Self::UsageError => "usage_error",
         }
     }
@@ -27,7 +29,7 @@ impl Outcome {
     fn exit_code(self) -> u8 {
         match self {
             Self::Ok => 0,
-            Self::InspectionFailed => 1,
+            Self::InspectionFailed | Self::PlaybackFailed => 1,
             Self::UsageError => 2,
         }
     }

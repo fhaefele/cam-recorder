@@ -1,0 +1,339 @@
+use crate::{
+    browser::Browser,
+    synthetic::{Camera, Recording},
+};
+use cam_recorder_playback::{Directory, Sources};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Which recording the shown image belongs to.
+fn shade(browser: &Browser, id: &str) -> Result<u16, String> {
+    let shown = browser.frame(id, 3, "recorded")?;
+    let picture = shown.picture(0).unwrap();
+    let camera = Camera::new(1, 0..10);
+    let shade = (0..100).find(|&shade| camera.samples(shade, 3) == picture.samples);
+    Ok(shade.unwrap())
+}
+
+#[track_caller]
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !condition() {
+        assert!(Instant::now() < end, "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A new file always has another time of modification than the old one.
+fn replace(path: &Path, shade: u16) {
+    let new = path.with_extension("new");
+    Recording::simple(shade).write(&new);
+    fs::rename(new, path).unwrap();
+}
+
+#[test]
+fn files_come_before_the_directory_and_nothing_is_listed_twice() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    for (name, shade) in [("clip10.h5", 1), ("clip2.h5", 2), ("b.h5", 3)] {
+        Recording::simple(shade).write(&path(name));
+    }
+    fs::write(path("broken.h5"), "no recording").unwrap();
+    let browser = Browser::open(Sources {
+        files: vec![path("missing.h5"), path("clip10.h5"), path("clip10.h5")],
+        directory: Some(Directory {
+            path: directory.path().into(),
+            recursive: false,
+        }),
+        watch: false,
+    })
+    .unwrap();
+    wait_until("all files are checked", || {
+        browser.names().iter().all(|(_, state)| state != "pending")
+    });
+    let names = browser.names();
+    let expected = [
+        ("missing.h5", "failed"),
+        ("clip10.h5", "ready"),
+        ("b.h5", "ready"),
+        ("broken.h5", "failed"),
+        ("clip2.h5", "ready"),
+    ];
+    assert_eq!(
+        names,
+        expected.map(|(name, state)| (name.to_owned(), state.to_owned()))
+    );
+    // The first one that opens is shown.
+    assert_eq!(browser.recording()["filename"], "clip10.h5");
+}
+
+#[test]
+fn nothing_to_show_is_an_error_with_all_reasons() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let mut unfinished = Recording::simple(0);
+    unfinished.completion_state = "incomplete";
+    unfinished.write(&path("unfinished.h5"));
+    Recording::simple(0).write(&path("a.incomplete.h5"));
+    let sources = |files: &[&str]| Sources {
+        files: files.iter().map(|name| path(name)).collect(),
+        ..Sources::default()
+    };
+    let error = Browser::open(sources(&["unfinished.h5", "a.incomplete.h5", "missing.h5"]));
+    let error = error.err().unwrap();
+    for part in [
+        "publication is not complete",
+        "(.incomplete file)",
+        "missing.h5: cannot read",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+
+    let empty = tempfile::tempdir().unwrap();
+    let error = Browser::open(Sources {
+        directory: Some(Directory {
+            path: empty.path().into(),
+            recursive: true,
+        }),
+        ..Sources::default()
+    });
+    assert_eq!(error.err().unwrap(), "no completed HDF5 recordings found");
+}
+
+/// Copies a file piece by piece while the browser asks for it.
+#[test]
+fn a_file_that_is_being_copied_is_never_shown_and_then_becomes_ready() {
+    let (source, watched) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let path = source.path().join("clip.h5");
+    Recording::simple(7).write(&path);
+    let content = fs::read(&path).unwrap();
+
+    let browser = Browser::watching(watched.path());
+    assert!(browser.recording().is_null());
+    let copy = watched.path().join("clip.h5");
+    let pieces = 30;
+    for piece in 1..=pieces {
+        fs::write(&copy, &content[..content.len() * piece / pieces]).unwrap();
+        browser.list();
+        for id in browser.ids("clip.h5") {
+            match browser.select(&id) {
+                Ok(_) => assert_eq!((piece, shade(&browser, &id)), (pieces, Ok(7))),
+                Err(problem) => assert!(!problem.is_empty()),
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    wait_until("the file is complete", || {
+        browser.names() == [("clip.h5".to_owned(), "ready".to_owned())]
+    });
+    let id = browser.ids("clip.h5").remove(0);
+    browser.select(&id).unwrap();
+    assert_eq!(shade(&browser, &id), Ok(7));
+}
+
+#[test]
+fn a_replaced_recording_goes_on_while_it_is_open_and_the_new_one_has_its_own_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.h5");
+    Recording::simple(1).write(&path);
+    let browser = Browser::watching(directory.path());
+    let old = browser.recording()["recording_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    replace(&path, 2);
+    wait_until("the new file is ready", || {
+        assert_eq!(shade(&browser, &old), Ok(1));
+        let ready = ("a.h5".to_owned(), "ready".to_owned());
+        browser.names() == [("a.h5".to_owned(), "gone".to_owned()), ready]
+    });
+    // Nobody but the operator changes what is shown.
+    assert_eq!(browser.recording()["recording_id"], *old);
+    let new = browser.ids("a.h5").remove(1);
+    assert_eq!(shade(&browser, &new), Ok(2));
+    assert_eq!(shade(&browser, &old), Ok(1));
+
+    // The old one closes when two others are used.
+    browser.select(&new).unwrap();
+    Recording::simple(3).write(&directory.path().join("b.h5"));
+    wait_until("another file is ready", || browser.ids("b.h5").len() == 1);
+    let other = browser.ids("b.h5").remove(0);
+    assert_eq!(shade(&browser, &other), Ok(3));
+    assert_eq!(
+        shade(&browser, &old),
+        Err("unknown recording selection".into())
+    );
+    assert_eq!(browser.ids("a.h5"), [new]);
+}
+
+#[test]
+fn a_replaced_recording_that_is_closed_is_refused_even_without_watching() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = ["a.h5", "b.h5", "c.h5"].map(|name| directory.path().join(name));
+    for (shade, path) in (1..).zip(&paths) {
+        Recording::simple(shade).write(path);
+    }
+    let browser = Browser::of_files(&[&paths[0], &paths[1], &paths[2]]);
+    let ids = ["a.h5", "b.h5", "c.h5"].map(|name| browser.ids(name).remove(0));
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
+    assert_eq!(shade(&browser, &ids[2]), Ok(3));
+
+    replace(&paths[1], 9);
+    let error = shade(&browser, &ids[1]).unwrap_err();
+    assert!(error.contains("replaced"), "{error}");
+    assert_eq!(shade(&browser, &browser.ids("b.h5")[0]), Ok(9));
+    assert_ne!(browser.ids("b.h5")[0], ids[1]);
+}
+
+#[test]
+fn a_deleted_recording_goes_on_while_it_is_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.h5");
+    Recording::simple(1).write(&path);
+    let browser = Browser::watching(directory.path());
+    let id = browser.ids("a.h5").remove(0);
+    fs::remove_file(&path).unwrap();
+    wait_until("the deletion is noticed", || browser.names()[0].1 == "gone");
+    assert_eq!(shade(&browser, &id), Ok(1));
+}
+
+/// The recorder never does this, but a copy over an existing file does.
+#[test]
+fn a_recording_that_is_overwritten_while_it_is_open_is_not_shown_any_more() {
+    let directory = tempfile::tempdir().unwrap();
+    let (path, other) = (directory.path().join("a.h5"), directory.path().join("b"));
+    Recording::simple(1).write(&path);
+    Recording::simple(2).write(&other);
+    let browser = Browser::of_files(&[&path]);
+    let id = browser.ids("a.h5").remove(0);
+    assert_eq!(shade(&browser, &id), Ok(1));
+
+    // Clocks of file systems can stand still for some milliseconds.
+    thread::sleep(Duration::from_millis(30));
+    let content = fs::read(&other).unwrap();
+    assert_eq!(content.len() as u64, fs::metadata(&path).unwrap().len());
+    fs::write(&path, content).unwrap();
+    assert!(shade(&browser, &id).is_err());
+    assert_eq!(shade(&browser, &browser.ids("a.h5")[0]), Ok(2));
+}
+
+/// Two files are replaced and overwritten all the time while the browser shows
+/// whatever is listed.
+#[test]
+fn an_id_never_shows_two_recordings() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = ["a.h5", "b.h5"].map(|name| directory.path().join(name));
+    let sources: Vec<_> = (0..30)
+        .map(|shade| {
+            let path = directory.path().join(format!("{shade}.source"));
+            Recording::simple(shade).write(&path);
+            fs::read(path).unwrap()
+        })
+        .collect();
+    fs::write(&paths[0], &sources[0]).unwrap();
+    let browser = Browser::watching(directory.path());
+    let mut known: HashMap<String, u16> = HashMap::new();
+    let mut refused = 0;
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for round in 1..120 {
+                let (path, content) = (&paths[round % 2], &sources[round % 30]);
+                if round % 3 == 0 {
+                    fs::write(path, content).unwrap();
+                } else {
+                    let new = path.with_extension("new");
+                    fs::write(&new, content).unwrap();
+                    fs::rename(new, path).unwrap();
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        });
+        while !writer.is_finished() {
+            for id in [browser.ids("a.h5"), browser.ids("b.h5")].concat() {
+                match shade(&browser, &id) {
+                    Ok(shade) => assert_eq!(*known.entry(id).or_insert(shade), shade),
+                    Err(_) => refused += 1,
+                }
+            }
+        }
+    });
+    assert!(
+        known.len() > 1 && refused > 0,
+        "{known:?}, {refused} refused"
+    );
+    for (path, content) in paths.iter().zip([&sources[118 % 30], &sources[119 % 30]]) {
+        assert_eq!(&fs::read(path).unwrap(), content);
+    }
+    wait_until("the last files are listed", || {
+        let shades = |name| {
+            let ids = browser.ids(name);
+            ids.last().map(|id| shade(&browser, id))
+        };
+        (shades("a.h5"), shades("b.h5")) == (Some(Ok(28)), Some(Ok(29)))
+    });
+}
+
+#[test]
+fn a_selection_that_fails_leaves_the_old_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    Recording::simple(1).write(&path("a.h5"));
+    fs::write(path("b.h5"), "no recording").unwrap();
+    let browser = Browser::of_files(&[&path("a.h5"), &path("b.h5")]);
+    let bad = browser.ids("b.h5").remove(0);
+    let problem = browser.select(&bad).unwrap_err();
+    assert_eq!(browser.recording()["filename"], "a.h5");
+    let list = browser.list();
+    assert_eq!(list["entries"][1]["error"], problem);
+    assert_eq!(list["selected_id"], list["entries"][0]["id"]);
+
+    // After a repair it can be selected under the same ID.
+    Recording::simple(2).write(&path("b.h5"));
+    browser.select(&bad).unwrap();
+    assert_eq!(shade(&browser, &bad), Ok(2));
+}
+
+#[test]
+fn many_broken_files_are_counted_and_do_not_block_the_images() {
+    let directory = tempfile::tempdir().unwrap();
+    Recording::simple(1).write(&directory.path().join("good.h5"));
+    let browser = Browser::watching(directory.path());
+    let id = browser.ids("good.h5").remove(0);
+    for number in 0..1500 {
+        fs::write(directory.path().join(format!("{number}.h5")), "broken").unwrap();
+    }
+    let mut slowest = Duration::ZERO;
+    wait_until("all files are checked", || {
+        let start = Instant::now();
+        assert_eq!(shade(&browser, &id), Ok(1));
+        slowest = slowest.max(start.elapsed());
+        let list = browser.list();
+        list["omitted_failures"] == 1500 - 512
+    });
+    assert_eq!(browser.names().len(), 513);
+    assert!(slowest < Duration::from_secs(2), "{slowest:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_does_not_block() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pipe.h5");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let sources = Sources {
+        files: vec![path],
+        ..Sources::default()
+    };
+    let error = Browser::open(sources).err().unwrap();
+    assert!(error.contains("regular file"), "{error}");
+}

@@ -9,8 +9,11 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+cam-recorder-playback.workspace = true
 cam-recorder-recording.workspace = true
+cam-recorder-web.workspace = true
 clap.workspace = true
+ctrlc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

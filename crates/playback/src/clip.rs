@@ -1,0 +1,251 @@
+//! An open recording as it is shown.
+
+use crate::{
+    alignment::{Alignment, Cell, align},
+    file_state::FileState,
+    transfer_times,
+};
+use cam_recorder_model::{Orientation, PixelFormat};
+use cam_recorder_recording::{Camera, Contents, Playback, Recording, Samples, Timeline};
+use std::{fmt, path::Path};
+
+/// An answer has one image of each camera.
+pub(crate) const MAX_CAMERAS: usize = 8;
+/// Samples of all cameras at one position.
+const MAX_GROUP_BYTES: u64 = 96 << 20;
+
+/// By what the images of several cameras are put side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// By the pulse that caused them, found from their transfer times.
+    Timestamps,
+    /// By their number in the recording. The same number can mean different
+    /// pulses.
+    Recorded,
+}
+
+impl Order {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Timestamps => "timestamps",
+            Self::Recorded => "recorded",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let all = [Self::Timestamps, Self::Recorded];
+        all.into_iter().find(|order| order.name() == name)
+    }
+}
+
+impl fmt::Display for Order {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The positions of a recording in one order.
+#[derive(Debug)]
+pub enum Positions {
+    Timestamps(Alignment),
+    Recorded(Timeline),
+}
+
+impl Positions {
+    pub fn count(&self) -> u64 {
+        match self {
+            Self::Timestamps(alignment) => alignment.len(),
+            Self::Recorded(timeline) => timeline.len(),
+        }
+    }
+
+    /// The number of the first position relative to the trigger, which has 0.
+    pub fn first_trigger_relative(&self) -> i64 {
+        match self {
+            Self::Timestamps(alignment) => alignment.first_trigger_relative(),
+            Self::Recorded(timeline) => timeline.first_trigger_relative(),
+        }
+    }
+
+    /// Nothing outside of the recording.
+    pub fn cell(&self, camera: usize, position: u64) -> Option<Cell> {
+        match self {
+            Self::Timestamps(alignment) => alignment.cell(camera, position),
+            Self::Recorded(timeline) => (position < timeline.len()).then(|| {
+                let image = timeline.image(camera, position);
+                image.map_or(Cell::Missing, Cell::Image)
+            }),
+        }
+    }
+}
+
+/// What the browser has to know to show the images of a camera.
+#[derive(Clone, Debug)]
+pub struct ClipCamera {
+    /// The hardware ID if the recording does not know its configuration.
+    pub name: String,
+    pub width: u64,
+    pub height: u64,
+    pub format: PixelFormat,
+    /// How far the stored image is turned counter-clockwise. Turning it back
+    /// shows it upright.
+    pub orientation: Orientation,
+}
+
+/// A recording whose images can be shown.
+pub struct Clip {
+    recording: Recording,
+    file: FileState,
+    cameras: Vec<ClipCamera>,
+    timestamps: Result<Positions, String>,
+    recorded: Result<Positions, String>,
+}
+
+/// An open recording that is known to have images to show.
+pub(crate) struct Checked {
+    recording: Recording,
+    pub(crate) file: FileState,
+}
+
+/// Opens a recording and refuses it if its images must not be shown.
+pub(crate) fn check(path: &Path) -> Result<Checked, String> {
+    let recording =
+        Recording::open(path).map_err(|error| format!("cannot read recording: {error}"))?;
+    let file = recording.file_metadata();
+    let file = file.map_err(|error| format!("cannot read recording: {error}"))?;
+    let file = FileState::of(&file);
+    match recording.playback() {
+        Playback::Unpublished(problem) => Err((*problem).into()),
+        Playback::Refused(problem) => Err(format!("the images are not certain: {problem}")),
+        Playback::Ready(_) | Playback::PositionsUnknown(_) => {
+            cameras(recording.contents())?;
+            Ok(Checked { recording, file })
+        }
+    }
+}
+
+impl Clip {
+    /// `path` is where the recording was found, because the log of its session
+    /// lies beside it.
+    pub(crate) fn new(checked: Checked, path: &Path) -> Result<Self, String> {
+        let Checked { recording, file } = checked;
+        let cameras = cameras(recording.contents())?;
+        let recorded = match recording.playback() {
+            Playback::Ready(timeline) => Ok(Positions::Recorded(timeline.clone())),
+            Playback::PositionsUnknown(problem) | Playback::Refused(problem) => {
+                Err(problem.clone())
+            }
+            Playback::Unpublished(problem) => Err((*problem).into()),
+        };
+        let timestamps = if cameras.len() < 2 {
+            Err("one camera needs no alignment".into())
+        } else {
+            align_cameras(&recording, path)
+        };
+        Ok(Self {
+            recording,
+            file,
+            cameras,
+            timestamps: timestamps.map(Positions::Timestamps),
+            recorded,
+        })
+    }
+
+    pub fn cameras(&self) -> &[ClipCamera] {
+        &self.cameras
+    }
+
+    pub fn contents(&self) -> &Contents {
+        self.recording.contents()
+    }
+
+    /// What contradicts itself in the file, apart from its images.
+    pub fn problems(&self) -> Vec<String> {
+        let errors = self.recording.findings().errors();
+        errors.map(ToString::to_string).collect()
+    }
+
+    /// The positions in an order, or why it is not available.
+    pub fn positions(&self, order: Order) -> Result<&Positions, &str> {
+        let positions = match order {
+            Order::Timestamps => &self.timestamps,
+            Order::Recorded => &self.recorded,
+        };
+        positions.as_ref().map_err(String::as_str)
+    }
+
+    /// What to show unless somebody asks for something else. Several cameras are
+    /// never shown side by side without an alignment just like that.
+    pub fn usual_order(&self) -> Option<Order> {
+        let order = if self.cameras.len() < 2 {
+            Order::Recorded
+        } else {
+            Order::Timestamps
+        };
+        self.positions(order).is_ok().then_some(order)
+    }
+
+    pub(crate) fn file(&self) -> FileState {
+        self.file
+    }
+
+    /// Nobody has written to the open file. It can have another name by now.
+    pub(crate) fn is_unchanged(&self) -> bool {
+        let metadata = self.recording.file_metadata();
+        metadata.is_ok_and(|metadata| FileState::of(&metadata) == self.file)
+    }
+
+    /// Fails rather than return samples of another file or damaged ones.
+    pub(crate) fn read_image(&self, camera: usize, image: u64) -> Result<Samples, String> {
+        self.recording
+            .read_image(camera, image)
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn align_cameras(recording: &Recording, path: &Path) -> Result<Alignment, String> {
+    let cameras = transfer_times::comparable(recording, path)?;
+    let rate = recording.contents().configuration.frame_rate();
+    let rate = rate.ok_or("the frame rate is unknown")?;
+    align(rate, &cameras).map_err(|error| error.to_string())
+}
+
+fn cameras(contents: &Contents) -> Result<Vec<ClipCamera>, String> {
+    if contents.cameras.is_empty() || contents.cameras.len() > MAX_CAMERAS {
+        let count = contents.cameras.len();
+        return Err(format!("recordings of {count} cameras cannot be shown"));
+    }
+    let mut bytes = contents.cameras.iter().map(|camera| {
+        let images = camera.stored_images.as_ref()?;
+        let sample_bytes = camera.pixel_format()?.bytes_per_sample() as u64;
+        images
+            .width
+            .checked_mul(images.height)?
+            .checked_mul(sample_bytes)
+    });
+    let total = bytes.try_fold(0_u64, |total, bytes| total.checked_add(bytes?));
+    if total.is_none_or(|total| total > MAX_GROUP_BYTES) {
+        return Err("the images of all cameras are too large to be shown together".into());
+    }
+    contents.cameras.iter().map(camera).collect()
+}
+
+fn camera(camera: &Camera) -> Result<ClipCamera, String> {
+    let unknown = |what: &str| format!("{}: the {what} is unknown", camera.name);
+    let images = camera.stored_images.as_ref();
+    let images = images.ok_or_else(|| unknown("image size"))?;
+    let hardware_id = camera.hardware_id.as_ref();
+    let is_configured = camera.name != camera.group;
+    Ok(ClipCamera {
+        name: hardware_id
+            .filter(|_| !is_configured)
+            .unwrap_or(&camera.name)
+            .clone(),
+        width: images.width,
+        height: images.height,
+        format: camera
+            .pixel_format()
+            .ok_or_else(|| unknown("pixel format"))?,
+        orientation: camera.orientation.ok_or_else(|| unknown("orientation"))?,
+    })
+}

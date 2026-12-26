@@ -19,13 +19,20 @@ undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
 cam-recorder-config = { path = "crates/config" }
+cam-recorder-display = { path = "crates/display" }
+cam-recorder-events = { path = "crates/events" }
 cam-recorder-images = { path = "crates/images" }
 cam-recorder-model = { path = "crates/model" }
+cam-recorder-playback = { path = "crates/playback" }
 cam-recorder-recording = { path = "crates/recording" }
+cam-recorder-web = { path = "crates/web" }
 clap = { version = "4.5", features = ["derive"] }
+ctrlc = { version = "3.5", features = ["termination"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+httparse = "1.10"
 libc = "0.2"
 num-bigint = "0.5"
+png = "0.18"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 # Young and by one author, so an upgrade counts as a change of the file reader:
 # compare all recordings of the test data before raising the version.

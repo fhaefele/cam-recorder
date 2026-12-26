@@ -32,6 +32,7 @@ mod images;
 mod json;
 mod load;
 mod loader;
+mod observed;
 mod recording;
 pub mod report;
 mod timeline;
@@ -45,6 +46,7 @@ pub use contents::{
 pub use findings::{Finding, Findings, Impact};
 pub use images::{FrameError, Samples};
 pub use json::Object;
+pub use observed::ObservedFrame;
 pub use recording::{FoundLayout, OpenError, OpenProblem, Playback, Recording, SCHEMA_VERSION};
 pub use timeline::Timeline;
 pub use value::{Attributes, Value};

@@ -1,7 +1,9 @@
 use serde_json::Value;
 use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
 };
 
 fn command(args: &[&str]) -> Command {
@@ -199,4 +201,115 @@ fn output_that_cannot_be_written_is_a_failure() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output.stderr).contains("cannot write the output"));
+}
+
+/// A viewer that serves until the test ends.
+struct Serving {
+    process: Child,
+    port: u16,
+}
+
+impl Serving {
+    fn start(args: &[&str]) -> Self {
+        let mut process = command(args).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        let output = process.stdout.take().unwrap();
+        BufReader::new(output).read_line(&mut line).unwrap();
+        let port = line.strip_prefix("http://127.0.0.1:").unwrap();
+        let port = port.trim_end().strip_suffix('/').unwrap().parse().unwrap();
+        Self { process, port }
+    }
+
+    fn request(&self, line: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let request = format!("{line} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n", self.port);
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[test]
+fn recordings_are_served_at_the_printed_address() {
+    let serving = Serving::start(&[&recording("missing.h5"), &recording("valid.h5")]);
+    let list = serving.request("GET /api/collection");
+    assert!(list.starts_with("HTTP/1.1 200 "), "{list}");
+    assert!(list.contains("\"filename\":\"missing.h5\"") && list.contains("valid.h5"));
+    let described = serving.request("GET /api/recording");
+    assert!(
+        described.contains("\"filename\":\"valid.h5\""),
+        "{described}"
+    );
+    // There is no log beside it, so nothing is paired without being asked.
+    assert!(described.contains("runtime.jsonl"), "{described}");
+    assert!(serving.request("GET /other").starts_with("HTTP/1.1 404 "));
+}
+
+#[test]
+fn an_empty_directory_is_served_only_if_recordings_are_awaited() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    let output = viewer(&["--directory", path]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let expected = "cam-recorder-viewer: no completed HDF5 recordings found\n";
+    assert_eq!(text(&output.stderr), expected);
+
+    let serving = Serving::start(&["--directory", path, "--watch"]);
+    assert!(
+        serving
+            .request("GET /api/recording")
+            .ends_with("\r\n\r\nnull")
+    );
+}
+
+#[test]
+fn a_port_in_use_is_named() {
+    let taken = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let output = viewer(&[&recording("valid.h5"), "--port", &port]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains(&format!("port {port}: ")));
+}
+
+#[test]
+fn impossible_ways_to_play_are_usage_errors() {
+    let (file, directory) = (recording("valid.h5"), recording(""));
+    for (args, expected) in [
+        (vec!["--watch", &file], "--directory"),
+        (vec!["--recursive", &file], "--directory"),
+        (vec!["--port", "99999", &file], "99999"),
+        (vec!["--port", "0x", &file], "0x"),
+        (vec!["--port", "0"], "--directory"),
+        (vec![&directory], "use --directory"),
+    ] {
+        let output = viewer(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(text(&output.stderr).contains(expected), "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn being_stopped_is_a_normal_end() {
+    for signal in ["INT", "TERM"] {
+        let mut serving = Serving::start(&[&recording("valid.h5")]);
+        let id = serving.process.id().to_string();
+        let kill = Command::new("kill")
+            .args(["-s", signal, &id])
+            .status()
+            .unwrap();
+        assert!(kill.success());
+        assert_eq!(serving.process.wait().unwrap().code(), Some(0), "{signal}");
+    }
 }

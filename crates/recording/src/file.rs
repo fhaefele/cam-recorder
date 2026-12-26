@@ -51,9 +51,12 @@ impl PinnedFile {
         self.state.bytes
     }
 
+    pub(crate) fn metadata(&self) -> io::Result<Metadata> {
+        self.file.metadata()
+    }
+
     pub(crate) fn is_unchanged(&self) -> bool {
-        self.file
-            .metadata()
+        self.metadata()
             .is_ok_and(|metadata| FileState::of(&metadata) == self.state)
     }
 

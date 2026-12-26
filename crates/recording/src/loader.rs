@@ -168,6 +168,12 @@ impl<'a> Loader<'a> {
         Ok(numbers(&self.stored(dataset)?, 8, order, |bits| bits))
     }
 
+    pub(crate) fn floats(&mut self, group: &str, name: &str) -> Result<Vec<f64>> {
+        let dataset = self.column(group, name, Column::F64)?;
+        let order = byte_order(&dataset.element);
+        Ok(numbers(&self.stored(dataset)?, 8, order, f64::from_bits))
+    }
+
     pub(crate) fn signed(&mut self, group: &str, name: &str) -> Result<Vec<i64>> {
         let dataset = self.column(group, name, Column::I64)?;
         let order = byte_order(&dataset.element);

@@ -131,6 +131,22 @@ fn images_are_not_read_from_a_file_that_changed() {
 }
 
 #[test]
+fn observed_frames_say_when_each_image_arrived_and_which_one_was_lost() {
+    let recording = Recording::open(&fixture("dropped-frame.h5")).unwrap();
+    let frames = recording.observed_frames(1, "sdk-dma-transfer").unwrap();
+    let images: Vec<_> = frames.iter().map(|frame| frame.image).collect();
+    assert_eq!(images, [Some(0), Some(1), Some(2), None, Some(3)]);
+    for (position, frame) in (0..).zip(&frames) {
+        assert_eq!(frame.frame_id, Some(2000 + position));
+        let arrival = 7_000_000_340 + position * 10_000_000;
+        assert_eq!(frame.device_timestamp_ns, Some(arrival));
+    }
+    let frames = recording.observed_frames(1, "another-clock").unwrap();
+    assert!(frames.iter().all(|f| f.device_timestamp_ns.is_none()));
+    assert!(recording.observed_frames(2, "sdk-dma-transfer").is_err());
+}
+
+#[test]
 fn a_recording_can_be_shared_between_threads() {
     let recording = Recording::open(&fixture("valid.h5")).unwrap();
     std::thread::scope(|scope| {
