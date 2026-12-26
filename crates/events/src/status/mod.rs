@@ -246,11 +246,13 @@ impl RecordStatus {
             known => known == self.session.run_directory(),
         };
         if !is_known {
-            let named = run_directory.unwrap_or("no");
-            return Err(format!(
-                "the session names {named} as its run directory, but its events have {}",
-                self.session.run_directory().unwrap_or("none")
-            ));
+            return Err(match run_directory {
+                Some(named) => format!(
+                    "the session names {named} as its run directory, but its events have {}",
+                    self.session.run_directory().unwrap_or("none")
+                ),
+                None => "the session names no run directory for its recordings".into(),
+            });
         }
         let recordings = self.session.recordings().into_iter();
         let mut saved = recordings

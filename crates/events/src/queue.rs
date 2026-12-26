@@ -130,6 +130,7 @@ impl Closed {
             (Some(Stop::Failed(error)), _) | (None, Some(Err(error))) => error.to_string(),
             (Some(Stop::Full), _) => "the reader was too slow".into(),
             (Some(Stop::Refused), _) => "a line was too long".into(),
+            (None, None) if self.written == self.offered => return None,
             (None, None) => "the reader did not take the rest in time".into(),
             (None, Some(Ok(()))) => return None,
         };

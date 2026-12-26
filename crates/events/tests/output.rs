@@ -2,7 +2,8 @@ mod common;
 
 use cam_recorder_events::{
     ColorChoice, Diagnostic, Event, EventBody, EventRenderer, Failure, Outcome, RecordStatus,
-    RecordingSummary, StatusStream, Style, deliver_failure, deliver_report, usage_error_event,
+    RecordingSummary, StatusStream, StatusTarget, Style, deliver_failure, deliver_report,
+    usage_error_event,
 };
 use common::{SESSION, event, events};
 use serde_json::{Value, json};
@@ -140,13 +141,80 @@ fn show(
     (output, errors)
 }
 
-fn stopped_with(summary: RecordingSummary) -> Event {
-    let mut stopped = event("shutdown-complete");
-    let EventBody::ShutdownComplete(facts) = &mut stopped.body else {
-        unreachable!()
+/// The run directory of the example session.
+const RUN: &str = "/data/record-20300102T030405.000006Z";
+
+fn clip(number: usize) -> String {
+    format!("{RUN}/clip-{number:06}.h5")
+}
+
+/// A whole session with one recording for every result, which is "valid",
+/// "invalid", "incomplete", "not stored" or something else if nothing is known.
+/// All events agree with each other.
+fn log_with(results: &[&str]) -> String {
+    let example: Vec<_> = SESSION.lines().collect();
+    let line = |name: &str, clip: &str| {
+        let name = format!("{{\"event\":\"{name}\"");
+        let mut lines = example.iter();
+        // A refused request can name a clip too.
+        let is_refused = |line: &str| name.contains("request") && !line.contains("\"accepted\"");
+        let line =
+            lines.find(|line| line.starts_with(&name) && line.contains(clip) && !is_refused(line));
+        serde_json::from_str::<Value>(line.unwrap()).unwrap()
     };
-    facts.summary = summary;
-    stopped
+    let mut lines: Vec<Value> = example[..12]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut summary = json!({"saved_valid": 0, "saved_invalid": 0, "incomplete": 0,
+        "publication_failures": 0, "rejected": 0});
+    for (result, number) in results.iter().zip(1..) {
+        let (template, names, count): (_, &[&str], _) = match *result {
+            "valid" => (
+                "clip-000001",
+                &["frame-loss", "writer-complete"],
+                "saved_valid",
+            ),
+            "invalid" => (
+                "clip-000002",
+                &["frame-loss", "writer-complete"],
+                "saved_invalid",
+            ),
+            "incomplete" => ("clip-000003", &["segment-incomplete"], "incomplete"),
+            "not stored" => ("clip-000004", &["writer-failure"], "publication_failures"),
+            _ => ("clip-000001", &[], "publication_failures"),
+        };
+        for name in [&["request"], names].concat() {
+            let text = line(name, template).to_string();
+            let text = text.replace(template, &format!("clip-{number:06}"));
+            lines.push(serde_json::from_str(&text).unwrap());
+        }
+        summary[count] = json!(summary[count].as_u64().unwrap() + 1);
+    }
+    summary["accepted"] = json!(results.len());
+    let mut stopped = line("shutdown-complete", "");
+    stopped["summary"] = summary;
+    lines.push(stopped);
+    let mut log = String::new();
+    for mut line in lines {
+        line["acquisition_index"] = json!(1);
+        line["configuration_revision"] = json!(0);
+        if line.get("capture_acquisition_index").is_some() {
+            line["capture_acquisition_index"] = json!(1);
+        }
+        log += &format!("{line}\n");
+    }
+    log
+}
+
+fn session_with(results: &[&str]) -> Vec<Event> {
+    events(&log_with(results))
+}
+
+fn show_all(status: &mut RecordStatus, events: &[Event]) {
+    for event in events {
+        status.event(event);
+    }
 }
 
 fn text_status(output: StatusStream, errors: StatusStream) -> RecordStatus {
@@ -162,23 +230,22 @@ fn json_lines(text: &str) -> Vec<Value> {
 
 #[test]
 fn a_client_gets_the_documented_events_and_one_final_verdict() {
-    let summary = RecordingSummary {
-        saved_valid: 1,
-        saved_invalid: 1,
-        rejected: 2,
-        ..Default::default()
-    };
-    let paths = ["/data/run/a.h5".to_owned(), "/data/run/b.h5".to_owned()];
+    let paths = [clip(1), clip(2)];
+    let mut session = events(SESSION);
+    session.retain(|event| event.body.name() != "failure");
     let (output, errors) = show(RecordStatus::json, |status| {
-        for event in events(SESSION) {
-            status.event(&event);
-        }
-        status.event(&stopped_with(summary));
-        let outcome = status.finished(Some("/data/run"), &paths);
-        assert_eq!(outcome, Outcome::CaptureInvalid);
+        show_all(status, &session);
+        let outcome = status.finished(Some(RUN), &paths);
+        assert_eq!(outcome, Outcome::PublicationFailed);
     });
-    let verdict = "Not every recording is valid: 1 invalid, 0 incomplete\n";
-    assert_eq!(errors, verdict);
+    assert_eq!(
+        errors,
+        format!(
+            "Not every recording is valid: 3 of 4 in {RUN}\n  \
+             clip-000002.h5: invalid\n  clip-000003.h5: incomplete\n  \
+             clip-000004.h5: not stored\n"
+        )
+    );
     let lines = json_lines(&output);
     let names: Vec<_> = lines
         .iter()
@@ -191,7 +258,6 @@ fn a_client_gets_the_documented_events_and_one_final_verdict() {
         "writer-start",
         "acquisition-stopped",
         "tuning-unlocked",
-        "failure",
     ] {
         assert!(!names.contains(&hidden), "{hidden}");
     }
@@ -204,10 +270,10 @@ fn a_client_gets_the_documented_events_and_one_final_verdict() {
         lines[lines.len() - 1],
         json!({
             "event": "finished", "event_version": 2, "command_version": 1,
-            "code": "capture_invalid", "severity": "error", "exit_code": 1,
-            "run_directory": "/data/run", "artifact_paths": paths,
-            "summary": {"accepted": 2, "saved_valid": 1, "saved_invalid": 1, "incomplete": 0,
-                "publication_failures": 0, "rejected": 2},
+            "code": "publication_failed", "severity": "error", "exit_code": 1,
+            "run_directory": RUN, "artifact_paths": paths,
+            "summary": {"accepted": 4, "saved_valid": 1, "saved_invalid": 1, "incomplete": 1,
+                "publication_failures": 1, "rejected": 2},
         })
     );
 }
@@ -236,25 +302,30 @@ fn readiness_is_only_told_if_something_can_be_requested() {
 #[test]
 fn an_error_ends_both_streams_with_the_totals_if_there_are_any() {
     let failure = Failure::new(Outcome::PublicationFailed, "Recording failed", "disk full");
+    // The session failed before it could tell its totals itself.
+    let mut events = session_with(&["valid", "not stored", "?"]);
+    events.pop();
     let session = |status: &mut RecordStatus| {
-        status.event(&event("shutdown-complete"));
+        show_all(status, &events);
         assert_eq!(status.failed(&failure), Outcome::PublicationFailed);
     };
+    let account = format!(
+        "Recording failed: disk full\nNot every recording is valid: 2 of 3 in {RUN}\n  \
+         clip-000002.h5: not stored\n  clip-000003.h5: without a known result\n"
+    );
     let (output, errors) = show(RecordStatus::json, session);
-    assert_eq!(errors, "Recording failed: disk full\n");
-    let last = &json_lines(&output)[1];
+    assert_eq!(errors, account);
+    let last = json_lines(&output).pop().unwrap();
     assert_eq!(last["event"], "error");
     assert_eq!(last["code"], "publication_failed");
     assert_eq!(last["message"], "Recording failed: disk full");
-    assert_eq!(last["summary"]["accepted"], 4);
+    assert_eq!(last["summary"]["accepted"], 3);
 
     let (output, errors) = show(text_status, session);
-    assert_eq!(errors, "Recording failed: disk full\n");
-    assert_eq!(
-        output,
-        "Session stopped  4 accepted, 1 saved valid, 1 saved invalid, 1 incomplete, \
-         1 publication failures, 2 rejected\n"
-    );
+    assert_eq!(errors, account);
+    let totals = "Session stopped  3 accepted, 1 saved valid, 0 saved invalid, 0 incomplete, \
+                  2 publication failures, 0 rejected\n";
+    assert!(output.ends_with(totals), "{output}");
 
     let (output, _) = show(RecordStatus::json, |status| {
         status.failed(&failure);
@@ -265,11 +336,7 @@ fn an_error_ends_both_streams_with_the_totals_if_there_are_any() {
 #[test]
 fn an_operator_can_follow_a_session() {
     let (output, _) = show(text_status, |status| {
-        for event in events(SESSION) {
-            status.event(&event);
-        }
-        status.event(&stopped_with(RecordingSummary::default()));
-        status.finished(None, &[]);
+        show_all(status, &events(SESSION));
     });
     let expected = "\
 Recording session
@@ -310,23 +377,126 @@ Saved invalid Recording Segment  /data/record-20300102T030405.000006Z/clip-00000
     ] {
         assert!(output.contains(line), "{line}{output}");
     }
+    let (output, errors) = show(text_status, |status| {
+        show_all(status, &session_with(&[]));
+        assert_eq!(status.finished(None, &[]), Outcome::Ok);
+    });
     assert!(output.ends_with("0 rejected\nNo run directory retained.\n"));
+    assert_eq!(errors, "");
 }
 
-/// The totals of the outcome are those that the session log has.
+/// Nothing that a session returns is a success if its events do not prove it.
 #[test]
-fn a_session_without_its_totals_has_failed() {
-    for status in [RecordStatus::json, text_status] {
-        let (output, errors) = show(status, |status| {
-            status.event(&event("startup"));
-            let outcome = status.finished(Some("/data/run"), &["/data/run/a.h5".into()]);
-            assert_eq!(outcome, Outcome::RecordingFailed);
+fn a_session_that_its_events_do_not_confirm_has_failed() {
+    let whole = || session_with(&["valid", "invalid"]);
+    let without = |name: &str| {
+        let mut events = whole();
+        events.retain(|event| event.body.name() != name);
+        events
+    };
+    let with = |place: usize, event: Event| {
+        let mut events = whole();
+        let place = events.len() - place;
+        events.insert(place, event);
+        events
+    };
+    let last = || whole().pop().unwrap();
+    let mut wrong_total = whole();
+    let EventBody::ShutdownComplete(facts) = &mut wrong_total.last_mut().unwrap().body else {
+        unreachable!()
+    };
+    facts.summary = RecordingSummary {
+        saved_valid: 2,
+        ..Default::default()
+    };
+    let mut failure = event("failure");
+    (failure.acquisition_index, failure.configuration_revision) =
+        (last().acquisition_index, last().configuration_revision);
+
+    let (first, second) = (clip(1), clip(2));
+    let both = [first.as_str(), &second];
+    let (run, other) = (Some(RUN), Some("/data/other"));
+    let cases: [(Vec<Event>, _, &[&str], &str); 13] = [
+        (vec![], None, &[], "without its totals"),
+        (
+            without("shutdown-complete"),
+            run,
+            &both,
+            "without its totals",
+        ),
+        (
+            without("session-start"),
+            run,
+            &both,
+            "does not begin with the start",
+        ),
+        (without("request"), run, &both, "no line before it accepted"),
+        (
+            without("writer-complete"),
+            run,
+            &both,
+            "counts 1 valid recording",
+        ),
+        (wrong_total, run, &both, "counts 2 valid recordings"),
+        (with(0, last()), run, &both, "goes on after the end"),
+        (
+            with(0, event("lifecycle")),
+            run,
+            &both,
+            "goes on after the end",
+        ),
+        (
+            with(1, failure),
+            run,
+            &both,
+            "ended with an error: HDF5 publication failed",
+        ),
+        (
+            whole(),
+            other,
+            &both,
+            "names /data/other as its run directory",
+        ),
+        (whole(), None, &both, "names no run directory"),
+        (whole(), run, &both[..1], "clip-000002.h5"),
+        (whole(), run, &[&second, &first], "clip-000001.h5"),
+    ];
+    for (events, directory, paths, reason) in cases {
+        for status in [RecordStatus::json, text_status] {
+            let (output, errors) = show(status, |status| {
+                show_all(status, &events);
+                let paths: Vec<_> = paths.iter().map(|&path| path.into()).collect();
+                assert_eq!(status.finished(directory, &paths), Outcome::RecordingFailed);
+            });
+            let line = errors.lines().next().unwrap();
+            assert!(line.starts_with("Recording failed: the session "), "{line}");
+            assert!(line.contains(reason), "{line}");
+            assert!(!output.contains("\"finished\""));
+        }
+    }
+    show(RecordStatus::json, |status| {
+        show_all(status, &whole());
+        let paths = [first.clone(), second.clone()];
+        assert_eq!(status.finished(run, &paths), Outcome::CaptureInvalid);
+    });
+}
+
+/// "Interrupted" says that nothing was recorded.
+#[test]
+fn a_session_with_recordings_was_not_interrupted_before_it_started() {
+    let interrupted = Failure::new(Outcome::Interrupted, "Interrupted", "before startup");
+    for (results, expected) in [
+        (&[][..], Outcome::Interrupted),
+        (&["valid"], Outcome::RecordingFailed),
+    ] {
+        let (_, errors) = show(RecordStatus::json, |status| {
+            show_all(status, &session_with(results));
+            assert_eq!(status.failed(&interrupted), expected);
         });
         assert_eq!(
-            errors,
-            "Recording failed: the session ended without its totals\n"
+            errors.contains("after it had accepted"),
+            !results.is_empty()
         );
-        assert!(!output.contains("finished"));
     }
 }
 
@@ -350,12 +520,11 @@ fn stop_with(output: StatusStream) -> Duration {
     let mut status = RecordStatus::json(output, StatusStream::disabled());
     let session = events(SESSION);
     for _ in 0..50 {
-        for event in &session {
-            status.event(event);
-        }
+        show_all(&mut status, &session);
     }
+    // That is not one session.
     let outcome = status.finished(None, &[]);
-    assert_eq!(outcome, Outcome::PublicationFailed);
+    assert_eq!(outcome, Outcome::RecordingFailed);
     let started = Instant::now();
     status.close();
     started.elapsed()
@@ -400,9 +569,7 @@ fn a_stalled_client_gets_an_unbroken_beginning_and_delays_the_end_by_a_quarter_s
         let mut received = String::new();
         reader.read_to_string(&mut received).unwrap();
         let (complete, _) = show(RecordStatus::json, |status| {
-            for event in events(SESSION) {
-                status.event(&event);
-            }
+            show_all(status, &events(SESSION));
         });
         let complete = json_lines(&complete);
         let received = json_lines(&received);
@@ -483,10 +650,13 @@ fn what_the_camera_program_prints_stays_out_of_the_event_stream() {
     for status in [RecordStatus::json, text_status] {
         let (output, errors) = show(status, |status| {
             status.camera_output(printed);
-            status.event(&stopped_with(RecordingSummary::default()));
-            status.finished(Some("/data/run"), &[]);
+            show_all(status, &session_with(&[]));
+            status.finished(Some(RUN), &[]);
         });
-        assert!(output.lines().count() <= 2);
+        assert_eq!(
+            output.matches("finished").count(),
+            usize::from(output.starts_with('{'))
+        );
         assert!(!output.contains("NOTICE"));
         assert_eq!(
             errors,
@@ -665,33 +835,98 @@ fn a_line_of_any_length_neither_delays_the_recording_nor_hides_the_failure() {
 }
 
 #[test]
-fn stderr_names_what_is_wrong_with_a_session_that_stopped() {
-    let summary = |saved_invalid, incomplete, publication_failures| RecordingSummary {
-        saved_valid: 5,
-        saved_invalid,
-        incomplete,
-        publication_failures,
-        ..Default::default()
+fn stderr_names_the_recordings_that_are_not_valid() {
+    let account = |events: &[Event], paths: &[String]| {
+        let shown = [RecordStatus::json, text_status].map(|status| {
+            let session = |status: &mut RecordStatus| {
+                show_all(status, events);
+                status.finished(Some(RUN), paths);
+            };
+            show(status, session).1
+        });
+        assert_eq!(shown[0], shown[1]);
+        shown[0].clone()
     };
-    for (summary, expected) in [
-        (summary(0, 0, 0), ""),
-        (
-            summary(0, 2, 0),
-            "Not every recording is valid: 0 invalid, 2 incomplete\n",
-        ),
-        (
-            summary(1, 0, 3),
-            "Not every recording is valid: 3 not stored, 1 invalid, 0 incomplete\n",
-        ),
-    ] {
-        for status in [RecordStatus::json, text_status] {
-            let (_, errors) = show(status, |status| {
-                status.event(&stopped_with(summary));
-                status.finished(Some("/data/run"), &[]);
-            });
-            assert_eq!(errors, expected);
-        }
-    }
+    assert_eq!(
+        account(&session_with(&["valid"; 5]), &[1, 2, 3, 4, 5].map(clip)),
+        ""
+    );
+
+    // However many there are, the text stays short.
+    let mut results = vec!["incomplete"; 13];
+    results[0] = "valid";
+    let errors = account(&session_with(&results), &[clip(1)]);
+    let lines: Vec<_> = errors.lines().collect();
+    assert_eq!(lines.len(), 12);
+    assert_eq!(
+        lines[0],
+        format!("Not every recording is valid: 12 of 13 in {RUN}")
+    );
+    assert_eq!(lines[1], "  clip-000002.h5: incomplete");
+    assert_eq!(lines[11], "  and 2 more");
+
+    // A name cannot control the terminal or fill the output.
+    let name = format!("a\n\u{1b}[2J{}", "x".repeat(100_000));
+    let escaped = json!(name).to_string();
+    let session = log_with(&["not stored"]).replace("clip-000001", escaped.trim_matches('"'));
+    let errors = account(&events(&session), &[]);
+    assert_eq!(errors.lines().count(), 2, "{errors}");
+    assert!(errors.contains("\n  a\\n\\u{1b}[2Jxxx") && errors.len() < 20_000);
+}
+
+/// Without a reader of stdout, only stderr can tell.
+#[cfg(target_os = "linux")]
+#[test]
+fn stderr_says_that_output_was_lost() {
+    let account = |output: StatusStream| {
+        let mut errors = tempfile::tempfile().unwrap();
+        let status = RecordStatus::json;
+        let mut status = status(output, StatusStream::new(errors.try_clone().unwrap()));
+        show_all(&mut status, &session_with(&["valid"; 20]));
+        let paths: Vec<_> = (1..=20).map(clip).collect();
+        assert_eq!(status.finished(Some(RUN), &paths), Outcome::Ok);
+        status.close();
+        let mut text = String::new();
+        errors.rewind().unwrap();
+        errors.read_to_string(&mut text).unwrap();
+        text
+    };
+    in_time(move || {
+        let (reader, output) = pipe();
+        drop(reader);
+        let errors = account(output);
+        assert!(
+            errors.starts_with("The output is not complete, "),
+            "{errors}"
+        );
+        assert!(
+            errors.contains(" messages are missing: Broken pipe"),
+            "{errors}"
+        );
+        assert_eq!(errors.lines().count(), 1);
+
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        assert!(account(StatusStream::new(full)).contains(": No space left on device"));
+
+        let (stalled, output) = pipe();
+        rustix::pipe::fcntl_setpipe_size(&stalled, 4096).unwrap();
+        let errors = account(output);
+        assert!(
+            errors.contains("the reader did not take the rest in time"),
+            "{errors}"
+        );
+
+        let errors = account(StatusTarget::stalled().start());
+        let expected = "The output is not complete, nothing was shown: it does not answer\n";
+        assert_eq!(errors, expected);
+
+        // Nobody expects these.
+        assert_eq!(account(StatusStream::disabled()), "");
+        assert_eq!(
+            account(StatusStream::new(tempfile::tempfile().unwrap())),
+            ""
+        );
+    });
 }
 
 /// Another process that shares the output can make it non-blocking.
