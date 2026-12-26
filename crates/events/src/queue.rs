@@ -123,6 +123,24 @@ pub(crate) struct Closed {
     pub finished: Option<Result<(), Arc<io::Error>>>,
 }
 
+impl Closed {
+    /// How many lines did not arrive and why, or nothing if all of them did.
+    pub fn loss(&self) -> Option<String> {
+        let reason = match (&self.stop, &self.finished) {
+            (Some(Stop::Failed(error)), _) | (None, Some(Err(error))) => error.to_string(),
+            (Some(Stop::Full), _) => "the reader was too slow".into(),
+            (Some(Stop::Refused), _) => "a line was too long".into(),
+            (None, None) => "the reader did not take the rest in time".into(),
+            (None, Some(Ok(()))) => return None,
+        };
+        let missing = self.offered - self.written;
+        Some(format!(
+            "{missing} of {} messages are missing: {reason}",
+            self.offered
+        ))
+    }
+}
+
 impl State {
     fn leave_out(&mut self, lines: u64) {
         match self.waiting.back_mut() {

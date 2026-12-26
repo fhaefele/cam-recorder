@@ -24,7 +24,8 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 /// the reader. Up to 64 lines wait for a slow reader. When there are more, or
 /// when the reader closes the stream or its disk is full, delivery ends without
 /// a word: the reader has got an unbroken beginning, and the session log has
-/// everything. [`close`](Self::close) waits at most 0.25 seconds.
+/// everything. [`close`](Self::close) waits at most 0.25 seconds and tells what
+/// is missing.
 ///
 /// Extra lines, which nothing depends on, never use up the room of the others.
 /// If the reader is slow, they are left out, and a note says how many.
@@ -35,12 +36,21 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 /// its identity and first cause, and has the key `details_omitted`.
 /// A missing key means nothing then.
 pub struct StatusStream {
-    /// Nothing if the stream could not be opened.
-    lines: Option<Arc<LineQueue>>,
+    /// Or why there is no stream. Without a reason, nobody expects one.
+    lines: Result<Arc<LineQueue>, Option<String>>,
     line_limit: Option<usize>,
 }
 
-impl StatusStream {
+/// Where a [`StatusStream`] leads.
+///
+/// Finding out what is behind a stream can take as long as its disk or terminal
+/// wants. After that, nothing makes the caller wait.
+pub struct StatusTarget {
+    file: Result<File, String>,
+    line_limit: Option<usize>,
+}
+
+impl StatusTarget {
     pub fn stdout() -> Self {
         Self::duplicate(&io::stdout())
     }
@@ -51,38 +61,60 @@ impl StatusStream {
 
     #[cfg(unix)]
     fn duplicate(stream: &impl std::os::fd::AsFd) -> Self {
-        let owned = stream.as_fd().try_clone_to_owned();
-        owned.map_or_else(|_| Self::disabled(), |fd| Self::new(fd.into()))
+        Self::of(stream.as_fd().try_clone_to_owned().map(File::from))
     }
 
     #[cfg(windows)]
     fn duplicate(stream: &impl std::os::windows::io::AsHandle) -> Self {
-        let owned = stream.as_handle().try_clone_to_owned();
-        owned.map_or_else(|_| Self::disabled(), |handle| Self::new(handle.into()))
+        Self::of(stream.as_handle().try_clone_to_owned().map(File::from))
     }
 
-    pub fn new(file: File) -> Self {
-        let line_limit = atomic_line_limit(&file);
+    fn of(file: io::Result<File>) -> Self {
+        Self {
+            line_limit: file.as_ref().ok().and_then(atomic_line_limit),
+            file: file.map_err(|error| error.to_string()),
+        }
+    }
+
+    /// For a stream about which the system did not answer in time.
+    pub fn stalled() -> Self {
+        Self {
+            file: Err("it does not answer".into()),
+            line_limit: None,
+        }
+    }
+
+    pub fn start(self) -> StatusStream {
         let limits = Limits {
             lines: MAX_WAITING_LINES,
             bytes: MAX_WAITING_BYTES,
         };
-        let destination = Destination {
-            file,
-            left_out: 0,
-            is_stalled: false,
-        };
-        let queue = LineQueue::start("status-output", limits, destination);
-        Self {
-            lines: queue.map(Arc::new).ok(),
-            line_limit,
+        let queue = self.file.and_then(|file| {
+            let destination = Destination {
+                file,
+                left_out: 0,
+                is_stalled: false,
+            };
+            LineQueue::start("status-output", limits, destination)
+                .map_err(|error| error.to_string())
+        });
+        StatusStream {
+            lines: queue.map(Arc::new).map_err(Some),
+            line_limit: self.line_limit,
         }
+    }
+}
+
+impl StatusStream {
+    /// Waits until the system tells what kind of file this is.
+    pub fn new(file: File) -> Self {
+        StatusTarget::of(Ok(file)).start()
     }
 
     /// A stream that drops everything.
     pub fn disabled() -> Self {
         Self {
-            lines: None,
+            lines: Err(None),
             line_limit: None,
         }
     }
@@ -103,21 +135,21 @@ impl StatusStream {
     /// Sends one or more lines without the last line end.
     pub(super) fn send_text(&self, mut text: String) {
         text.push('\n');
-        if let Some(lines) = &self.lines {
-            // The session goes on without a reader.
+        if let Ok(lines) = &self.lines {
+            // The session goes on without a reader. `close` reports it.
             let _ = lines.offer(text.into_bytes());
         }
     }
 
     pub(super) fn send_extra(&self, mut line: String) {
         line.push('\n');
-        if let Some(lines) = &self.lines {
+        if let Ok(lines) = &self.lines {
             lines.offer_extra(line.into_bytes());
         }
     }
 
     pub(super) fn leave_out(&self, count: u64) {
-        if let Some(lines) = &self.lines {
+        if let Ok(lines) = &self.lines {
             lines.leave_out(count);
         }
     }
@@ -125,7 +157,7 @@ impl StatusStream {
     /// Waits at most `timeout` until the reader has got every line that must not
     /// be left out, and returns whether that is so.
     pub(super) fn wait(&self, timeout: Duration) -> bool {
-        self.lines.as_ref().is_none_or(|lines| lines.wait(timeout))
+        self.lines.as_ref().is_ok_and(|lines| lines.wait(timeout))
     }
 
     /// The same stream for another thread. Closing one of them closes both.
@@ -136,9 +168,12 @@ impl StatusStream {
         }
     }
 
-    pub fn close(self) {
-        if let Some(lines) = self.lines {
-            lines.close(CLOSE_TIMEOUT);
+    /// Tells what the reader has not got, or nothing if that is not so. Extra
+    /// lines do not count.
+    pub fn close(self) -> Option<String> {
+        match self.lines {
+            Ok(lines) => lines.close(CLOSE_TIMEOUT).loss(),
+            Err(reason) => reason.map(|reason| format!("nothing was shown: {reason}")),
         }
     }
 }
