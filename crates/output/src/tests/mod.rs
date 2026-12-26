@@ -152,6 +152,7 @@ struct Session {
     created: Option<Result<(), OutputError>>,
     log: Option<Result<(), RunFileError>>,
     settings: Vec<Result<PathBuf, RunFileError>>,
+    /// `None` if the name was refused.
     finished: Option<Stored>,
     unfinished: Option<Stored>,
 }
@@ -179,18 +180,17 @@ fn record(recordings: &Path, gate: &Gate, written: impl Fn()) -> Session {
         session.settings.push(saved.map(|saved| saved.path));
     }
     let create = |run: &mut RunDirectory, stem, content: &[u8]| {
-        let segment = run.reserve(stem).unwrap().create()?;
-        segment.file().write_all(content).unwrap();
-        Ok(segment)
+        let created = run.reserve(stem).ok()?.create();
+        Some(created.inspect(|segment| segment.file().write_all(content).unwrap()))
     };
-    session.finished = Some(create(&mut run, "finished", FINISHED).map(|segment| {
-        written();
-        assert_stored(segment.publish(), FINISHED)
-    }));
-    session.unfinished = Some(
-        create(&mut run, "unfinished", UNFINISHED)
-            .map(|segment| assert_stored(segment.keep_incomplete(), UNFINISHED)),
-    );
+    session.finished = create(&mut run, "finished", FINISHED).map(|created| {
+        created.map(|segment| {
+            written();
+            assert_stored(segment.publish(), FINISHED)
+        })
+    });
+    session.unfinished = create(&mut run, "unfinished", UNFINISHED)
+        .map(|created| created.map(|segment| assert_stored(segment.keep_incomplete(), UNFINISHED)));
     session
 }
 

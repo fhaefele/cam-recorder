@@ -62,6 +62,12 @@ impl SegmentNames {
                 .iter()
                 .any(|key| self.taken.contains(key) || existing.contains(key))
             {
+                reservation
+                    .check_creatable()
+                    .map_err(|source| ReserveError::Unavailable {
+                        path: reservation.path(),
+                        source,
+                    })?;
                 self.taken.extend(keys);
                 return Ok(reservation);
             }
@@ -113,8 +119,16 @@ pub enum ReserveError {
     Exhausted,
     /// The text cannot be the name of a recording.
     Unusable(String),
+    /// The run directory cannot be listed.
     Read {
         directory: PathBuf,
+        source: io::Error,
+    },
+    /// The file could not be created, for example because the run directory was
+    /// deleted or the file system does not allow such a long name.
+    Unavailable {
+        /// The path that the finished recording would have.
+        path: PathBuf,
         source: io::Error,
     },
 }
@@ -126,6 +140,13 @@ impl fmt::Display for ReserveError {
             Self::Unusable(stem) => write!(f, "{stem:?} cannot be the name of a recording"),
             Self::Read { directory, source } => {
                 write!(f, "cannot list {}: {source}", directory.display())
+            }
+            Self::Unavailable { path, source } => {
+                write!(
+                    f,
+                    "cannot create the recording {}: {source}",
+                    path.display()
+                )
             }
         }
     }
@@ -179,6 +200,14 @@ impl SegmentReservation {
                 retained: leftover.map(|leftover| leftover.path),
             }),
         }
+    }
+
+    /// Whether the file could be created now, as far as the system tells
+    /// without trying it.
+    fn check_creatable(&self) -> io::Result<()> {
+        self.directory.check_writable()?;
+        // The longer name is the first one that a file system refuses.
+        self.directory.check_name(&self.names.incomplete)
     }
 
     fn keys(&self) -> [String; 2] {

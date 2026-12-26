@@ -230,7 +230,11 @@ impl RunDirectory {
     ///
     /// A name is taken if the finished or the unfinished recording of an
     /// earlier reservation or any entry of the directory has it, also in other
-    /// letter case. This lists the directory, about 0.3 ms per 1000 files if
+    /// letter case. A request is refused if the run directory was deleted or
+    /// became read-only, or if the name is too long for the file system. A full
+    /// disk is only noticed when the file is created.
+    ///
+    /// This lists the directory, about 0.3 ms per 1000 files if
     /// they are cached, and can wait for the disk. Do it outside of code with
     /// a deadline.
     pub fn reserve(&mut self, stem: &str) -> Result<SegmentReservation, ReserveError> {

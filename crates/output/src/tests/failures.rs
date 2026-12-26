@@ -7,7 +7,9 @@ use rustix::io::Errno;
 
 use super::*;
 use crate::{
-    Durability, KeptReason, NameState, PublishStep, Removal, check_output, probe::check_with,
+    Durability, KeptReason, NameState, PublishStep, Removal, ReserveError, check_output,
+    directory::{Directory, open_gate},
+    probe::check_with,
 };
 
 fn no_space() -> io::Error {
@@ -229,6 +231,30 @@ fn a_link_that_exists_despite_an_error_counts() {
     });
     segment(&scene, &gate).publish().unwrap();
     assert_eq!(names(&scene.run()), ["s.h5".to_owned()].into());
+}
+
+/// Some file systems, for example encrypted ones, allow fewer than 255 bytes.
+#[test]
+fn a_name_that_is_too_long_for_the_file_system_is_refused() {
+    const LIMIT: usize = 143;
+    let scene = Scene::new();
+    let gate: Gate = Arc::new(|step, name| match step {
+        Step::TryName | Step::CreateFile if name.len() > LIMIT => Err(Errno::NAMETOOLONG.into()),
+        _ => Ok(()),
+    });
+    let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
+    let longest = LIMIT - ".incomplete.h5".len();
+    run.reserve(&"n".repeat(longest)).unwrap().create().unwrap();
+    // The final name of this one would still fit.
+    let error = run.reserve(&"m".repeat(longest + 1)).err().unwrap();
+    assert!(matches!(error, ReserveError::Unavailable { .. }), "{error}");
+    // Here the number makes the name too long.
+    assert!(run.reserve(&"n".repeat(longest)).is_err());
+
+    // The system is really asked.
+    let (directory, _) = Directory::open_nearest(&scene.root(), &open_gate()).unwrap();
+    let error = directory.check_name(&"n".repeat(256)).unwrap_err();
+    assert_eq!(Errno::from_io_error(&error), Some(Errno::NAMETOOLONG));
 }
 
 #[test]

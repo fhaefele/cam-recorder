@@ -13,15 +13,17 @@ use std::{
 };
 
 use rustix::{
-    fs::{self, AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat},
+    fs::{self, Access, AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat},
     io::{Errno, retry_on_intr},
 };
 
-/// A system call that is about to change the disk or to open something new.
+/// A system call that is about to change the disk, to open something new or to
+/// try a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     CreateDirectory,
     OpenDirectory,
+    TryName,
     CreateFile,
     Write,
     SyncFile,
@@ -372,6 +374,25 @@ impl Directory {
             path: self.current_path().join(name),
             source,
         })
+    }
+
+    /// Whether files can be created and removed in here, as far as the system
+    /// tells without trying it.
+    pub fn check_writable(&self) -> io::Result<()> {
+        if self.is_deleted() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the directory was deleted",
+            ));
+        }
+        let access = Access::WRITE_OK | Access::EXEC_OK;
+        Ok(fs::accessat(&self.handle, ".", access, AtFlags::EACCESS)?)
+    }
+
+    /// Fails if the file system cannot store the name. Nothing is created.
+    pub fn check_name(&self, name: &str) -> io::Result<()> {
+        self.pass(Step::TryName, OsStr::new(name))?;
+        self.lookup(OsStr::new(name)).map(drop)
     }
 
     /// Whether the name is taken, also by a link that leads nowhere.

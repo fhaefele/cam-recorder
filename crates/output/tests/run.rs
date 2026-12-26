@@ -2,9 +2,9 @@
 
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
+    fs::{self, File, Permissions},
     io::{Read as _, Write as _},
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -13,6 +13,7 @@ use cam_recorder_output::{
     DataLocation, KeptReason, NameState, PublishError, PublishStep, Removal, ReserveError,
     RunDirectory, SegmentFile,
 };
+use rustix::process::geteuid;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
@@ -149,6 +150,38 @@ fn stems_cannot_leave_the_directory_or_look_unfinished() {
     let longest = &too_long[1..];
     drop(run.reserve(longest).unwrap());
     write_segment(&mut run, longest, b"").publish().unwrap();
+}
+
+#[test]
+fn a_name_is_only_given_if_its_file_can_be_created() {
+    let refusal = |run: &mut RunDirectory| {
+        let error = run.reserve("s").err().unwrap();
+        assert!(matches!(error, ReserveError::Unavailable { .. }), "{error}");
+        let path = run.path().join("s.h5");
+        let text = error.to_string();
+        let start = format!("cannot create the recording {}: ", path.display());
+        assert!(text.starts_with(&start), "{text}");
+        text
+    };
+    let (_guard, mut run) = new_run();
+    fs::remove_dir(run.path()).unwrap();
+    assert!(refusal(&mut run).ends_with("the directory was deleted"));
+    // Another directory at the same path does not help, because the run does
+    // not write into it.
+    fs::create_dir(run.path()).unwrap();
+    refusal(&mut run);
+
+    if geteuid().is_root() {
+        return;
+    }
+    let (_guard, mut run) = new_run();
+    let set_mode = |mode| fs::set_permissions(run.path(), Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    refusal(&mut run);
+    let path = run.path().to_owned();
+    fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+    // The refused name is still free.
+    assert_eq!(reserved(&mut run, "s"), "s.h5");
 }
 
 #[test]
