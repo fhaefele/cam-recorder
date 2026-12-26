@@ -255,6 +255,54 @@ fn the_data_is_synced_before_a_problem_with_its_name_is_reported() {
     }
 }
 
+#[test]
+fn a_failed_sync_says_what_a_power_failure_can_do() {
+    let scene = Scene::new();
+    let (run, error) = (scene.run(), io::Error::from(Errno::IO));
+    let (published, incomplete) = (run.join("s.h5"), run.join("s.incomplete.h5"));
+    let (published, incomplete) = (published.display(), incomplete.display());
+    let written = (Step::SyncFile, "s.incomplete.h5");
+    for (after, step, durability, text) in [
+        (
+            written,
+            PublishStep::SyncTemporaryName,
+            Durability::NotSynced,
+            format!(
+                "cannot store the recording {published}: {error}. Its data is in {incomplete}. \
+                 It may be lost in a power failure"
+            ),
+        ),
+        (
+            LINKED,
+            PublishStep::SyncFinalName,
+            Durability::Synced,
+            format!(
+                "recording published to {published}, but this name may not survive a power \
+                 failure: {error}"
+            ),
+        ),
+        (
+            REMOVED,
+            PublishStep::SyncRemoval,
+            Durability::Synced,
+            format!(
+                "recording published to {published}, but incomplete link {incomplete} may return \
+                 after a power failure: {error}"
+            ),
+        ),
+    ] {
+        let gate = gate_after(after, Step::SyncDirectory, || Err(Errno::IO.into()));
+        let error = segment(&scene, &gate).publish().unwrap_err();
+        assert_eq!((error.step, error.state.durability), (step, durability));
+        assert_eq!(error.to_string(), text);
+        assert_eq!(
+            error.into_unpublished().is_some(),
+            step == PublishStep::SyncTemporaryName
+        );
+        fs::remove_dir_all(&run).unwrap();
+    }
+}
+
 /// Keeps this process from entering the directories above the run while
 /// `finish` stores the segment.
 fn finish_unreachable(

@@ -272,6 +272,14 @@ fn a_moved_run_directory_keeps_its_files_together_and_is_reported() {
 
     assert_eq!(segment.publish().unwrap(), moved.join("s.h5"));
     run.create_log().unwrap();
+    for (revision, name) in [
+        (0, "effective-session.toml"),
+        (1, "effective-session-0001.toml"),
+    ] {
+        let saved = run.save_settings(revision, TOML).unwrap();
+        assert_eq!(saved.path, moved.join(name));
+        fs::remove_file(saved.path).unwrap();
+    }
     assert_eq!(names(&moved), set(["runtime.jsonl", "s.h5"]));
     assert_eq!(names(run.path()), set([]));
     let error = run.check_location().unwrap_err();
