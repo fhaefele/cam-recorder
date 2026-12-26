@@ -76,14 +76,21 @@ impl Available {
     /// the changed or unchanged session contains a pool as well. It does not
     /// matter whether images are in use at this time. [`replace_pool`] frees the
     /// memory after the cameras have stopped, and it measures again.
+    ///
+    /// The answer describes a moment. Other programs can take or release memory
+    /// at any time, also during the measurement. A page of the pool that is
+    /// swapped in or out once in that time is not counted twice.
     pub fn measure_as_if_freed(
         system: &impl System,
         directory: &Path,
         pool: &ImagePool,
     ) -> Result<Self, MeasureError> {
+        // The available memory already contains the pages that were swapped out
+        // when it was measured. Counting before and after finds those that moved.
+        let resident_bytes = || pool.resident_bytes().map_err(MeasureError::Pool);
+        let before = resident_bytes()?;
         let now = Self::measure(system, directory)?;
-        // Pages that were swapped out are part of the measurement already.
-        let pool_bytes = pool.resident_bytes().map_err(MeasureError::Pool)?;
+        let pool_bytes = before.min(resident_bytes()?);
         Ok(Self {
             memory_bytes: now.memory_bytes.saturating_add(pool_bytes),
             ..now

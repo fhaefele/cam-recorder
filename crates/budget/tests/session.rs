@@ -19,6 +19,7 @@ use cam_recorder_images::{
 use cam_recorder_model::CameraName;
 use rustix::{
     fs::{FallocateFlags, fallocate},
+    io::pwrite,
     net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg},
 };
 
@@ -440,6 +441,42 @@ fn swapped_pages_of_a_pool_are_not_counted_twice() {
     let hole = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
     fallocate(memory_of(&pool), hole, 0, 3 * 4096).unwrap();
     assert_eq!(measure(), 1000 + pool.bytes() - 3 * 4096);
+}
+
+#[test]
+fn pages_that_move_during_the_measurement_are_not_counted_twice() {
+    /// Lets the system move a page after it has said how much memory there is.
+    struct Moving<F>(F);
+
+    impl<F: Fn()> System for Moving<F> {
+        fn available_memory_bytes(&self) -> io::Result<u64> {
+            Ok(1000)
+        }
+
+        fn free_disk_bytes(&self, _: &Path) -> io::Result<u64> {
+            (self.0)();
+            Ok(7)
+        }
+    }
+
+    let pool = allocate(&two_cameras(64));
+    let memory = memory_of(&pool);
+    let take_out = || {
+        let hole = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+        fallocate(&memory, hole, 4096, 4096).unwrap();
+    };
+    let bring_back = || assert_eq!(pwrite(&memory, &[1], 4096), Ok(1));
+    let expected = 1000 + pool.bytes() - 4096;
+
+    take_out();
+    let measured =
+        Available::measure_as_if_freed(&Moving(bring_back), Path::new("/srv"), &pool).unwrap();
+    assert_eq!(pool.resident_bytes().unwrap(), pool.bytes());
+    assert_eq!(measured.memory_bytes, expected);
+
+    let measured =
+        Available::measure_as_if_freed(&Moving(take_out), Path::new("/srv"), &pool).unwrap();
+    assert_eq!(measured.memory_bytes, expected);
 }
 
 /// The memory of a pool, as the camera process gets it.
