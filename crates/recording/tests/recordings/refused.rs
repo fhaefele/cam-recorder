@@ -172,6 +172,30 @@ fn structures_that_no_recorder_writes_are_refused() {
     assert!(problem.ends_with(too_large), "{problem}");
 }
 
+/// Nothing else shows damage to a name in the files of the Python recorder.
+#[test]
+fn members_that_are_not_in_order_are_refused() {
+    let copy = Copy::of("dropped-frame.h5").patch(|bytes| {
+        let name = bytes.windows(10).position(|part| part == b"accounting");
+        bytes[name.unwrap()] ^= b'a' ^ b'i';
+    });
+    let problem = error(&copy.path).to_string();
+    let expected = "the members of an HDF5 group are not in order";
+    assert!(problem.ends_with(expected), "{problem}");
+
+    let twice = Copy::of("valid.h5")
+        .edit(|root| {
+            root.create_group("Same").unwrap();
+            root.create_group("Some").unwrap();
+        })
+        .patch(|bytes| {
+            let name = bytes.windows(5).rposition(|part| part == b"Some\0");
+            bytes[name.unwrap() + 1] = b'a';
+        });
+    let problem = error(&twice.path).to_string();
+    assert!(problem.ends_with(expected), "{problem}");
+}
+
 #[test]
 fn a_header_that_contains_itself_is_refused() {
     let copy = Copy::of("valid.h5").patch(|bytes| {

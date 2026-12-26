@@ -316,7 +316,12 @@ impl Reader<'_> {
                         SymbolTableCache::SoftLink { .. } => Link::Elsewhere,
                         _ => Link::Object(entry.obj_header_addr),
                     };
-                    links.push((object_name(name)?, link));
+                    let name = object_name(name)?;
+                    // Nothing else shows damage to a name in these files.
+                    if links.last().is_some_and(|(before, _)| *before >= name) {
+                        return Err("the members of an HDF5 group are not in order".into());
+                    }
+                    links.push((name, link));
                     if links.len() > super::MAX_MEMBERS {
                         return Err("the HDF5 structure is too large for a recording".into());
                     }
