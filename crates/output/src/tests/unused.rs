@@ -203,6 +203,42 @@ fn a_file_that_changes_during_the_removal_is_kept() {
     assert_eq!(fs::read(log).unwrap(), b"written late");
 }
 
+/// Somebody else is at work in the directory.
+#[test]
+fn a_file_that_disappears_during_the_removal_keeps_the_rest() {
+    let scene = Scene::new();
+    let (settings, saved) = (
+        scene.run().join("effective-session.toml"),
+        scene.root().join("saved"),
+    );
+    let gate: Gate = Arc::new(move |step, name| {
+        if step == Step::RemoveFile && name == "effective-session.toml" {
+            fs::rename(&settings, &saved)?;
+        }
+        Ok(())
+    });
+    let removal = remove(unused_run(&scene, &gate));
+    assert!(
+        matches!(removal, Ok(Removal::Kept(KeptReason::Failed(_)))),
+        "{removal:?}"
+    );
+    assert_eq!(names(&scene.run()), ["runtime.jsonl".to_owned()].into());
+
+    let scene = Scene::new();
+    let (log, saved) = (
+        scene.run().join("runtime.jsonl"),
+        scene.root().join("saved"),
+    );
+    let gate: Gate = Arc::new(move |step, name| {
+        if step == Step::RemoveFile && name == "runtime.jsonl" {
+            fs::rename(&log, &saved)?;
+        }
+        Ok(())
+    });
+    assert!(remove(unused_run(&scene, &gate)).is_err());
+    assert!(scene.run().is_dir());
+}
+
 /// The size is the same, so only the time tells.
 #[test]
 fn settings_that_are_edited_during_the_removal_keep_the_whole_run() {

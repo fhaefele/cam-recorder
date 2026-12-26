@@ -471,13 +471,14 @@ impl Directory {
     }
 
     /// Like [`remove_file`](Self::remove_file) for a file that was closed.
+    /// Fails if the name is gone, because somebody else must have removed it.
     ///
     /// A network file system keeps a file whose name is removed while it is
     /// open under a hidden name, and with it the directory.
     pub fn remove_closed_file(&self, name: &str, expected: Fingerprint) -> io::Result<()> {
         match self.remove_checked(name, |found| Ok(Fingerprint::from(found) == expected)) {
             Ok(true) => Ok(()),
-            Ok(false) => Ok(()),
+            Ok(false) => Err(replaced(name)),
             Err(error) => Err(error),
         }
     }
