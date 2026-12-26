@@ -275,7 +275,14 @@ fn two_recordings_cannot_have_the_same_file() {
     ] {
         check(other_spelling, Conflict::RunDirectory);
     }
-    for unusual in ["clip-000003.incomplete.h5", "clip.incomplete", ".h5"] {
+    for unusual in [
+        "clip-000003.incomplete.h5",
+        "clip.incomplete",
+        ".h5",
+        "..",
+        "effective-session.toml",
+        "clip\\u0000.h5",
+    ] {
         check(format!("{run}/{unusual}"), Conflict::RecordingPath);
     }
 
@@ -324,6 +331,20 @@ fn a_capture_is_not_valid_if_its_acknowledgement_failed() {
         end_of_events(&events),
         contradiction(verdict + 2, Conflict::Verdict)
     );
+}
+
+#[test]
+fn a_capture_with_losses_is_not_valid() {
+    let line = line_of("frame-loss/0");
+    for (key, value) in [
+        ("losses", json!(["kind=corrupt_frame; camera=SYN-LEFT"])),
+        ("losses_omitted", json!(1)),
+    ] {
+        let mut events = example();
+        events[line][key] = value;
+        let end = end_of_events(&events);
+        assert_eq!(end, contradiction(line + 1, Conflict::Verdict), "{key}");
+    }
 }
 
 /// The recorder can store what is left after a failed attempt.

@@ -26,7 +26,8 @@ pub enum SessionEnd {
     /// - The paths of all recordings begin with the same directory in the same
     ///   words, and no two have the same name. An incomplete recording has the
     ///   reserved path with `.incomplete` before the extension, which no
-    ///   reserved path has. A capture whose acknowledgement failed is not valid.
+    ///   reserved path has. A capture is not valid if it has losses or if its
+    ///   acknowledgement failed.
     /// - A finished recording has the path that was reserved for it and is
     ///   valid exactly if its capture was. No event changes that verdict, or
     ///   the result of a recording that has a file.
@@ -369,8 +370,9 @@ impl Run {
             .recordings_directory
             .get_or_insert_with(|| directory.to_owned());
         agree(first == directory, Conflict::RunDirectory)?;
-        let (stem, _) = split_extension(name);
-        let is_usual = !stem.is_empty() && !name.contains(INCOMPLETE);
+        let is_usual = matches!(split_extension(name), (stem, ".h5") if !stem.is_empty())
+            && !name.contains(INCOMPLETE)
+            && !name.contains('\0');
         agree(is_usual, Conflict::RecordingPath)?;
         agree(
             segment.capture_acquisition_index == self.acquisition,
@@ -455,6 +457,8 @@ impl Recording {
             EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) => {
                 let verdict = self.capture_valid.get_or_insert(summary.valid);
                 agree(*verdict == summary.valid, Conflict::Verdict)?;
+                let without_loss = summary.losses.is_empty() && summary.losses_omitted == 0;
+                agree(without_loss || !summary.valid, Conflict::Verdict)?;
                 self.acknowledgement_failed |= summary.repeated_failure;
                 self.verdict_is_possible()?;
             }
