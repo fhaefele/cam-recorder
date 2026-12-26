@@ -673,17 +673,25 @@ fn stored_settings_without_a_known_path_stay() {
 
 #[test]
 fn settings_that_lose_their_name_at_the_end_are_not_said_to_be_stored() {
-    let scene = Scene::new();
-    let (settings, moved) = (scene.run().join("effective-session.toml"), moved(&scene));
-    let to = moved.clone();
-    let removed = (Step::RemoveFile, "effective-session.toml.incomplete");
-    let gate = gate_after(removed, Step::SyncDirectory, move || {
-        fs::rename(&settings, &to)
-    });
-    let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
-    let error = run.save_settings(0, SETTINGS[0]).unwrap_err();
-    assert_eq!(error.retained, [Retained::At(moved)]);
-    assert!(!error.to_string().contains("are complete"), "{error}");
+    for inside in [false, true] {
+        let scene = Scene::new();
+        let settings = scene.run().join("effective-session.toml");
+        let moved = if inside {
+            scene.run().join(".smb-backup")
+        } else {
+            moved(&scene)
+        };
+        let to = moved.clone();
+        let removed = (Step::RemoveFile, "effective-session.toml.incomplete");
+        let gate = gate_after(removed, Step::SyncDirectory, move || {
+            fs::rename(&settings, &to)
+        });
+        let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
+        let error = run.save_settings(0, SETTINGS[0]).unwrap_err();
+        assert_eq!(error.retained, [Retained::At(moved.clone())]);
+        assert!(!error.to_string().contains("are complete"), "{error}");
+        assert_eq!(fs::read(moved).unwrap(), SETTINGS[0].as_bytes());
+    }
 }
 
 #[test]
@@ -774,7 +782,21 @@ fn a_file_of_a_failed_attempt_is_reported_wherever_it_is() {
 /// Network file systems keep a removed file that is still open.
 #[test]
 fn a_hidden_name_that_goes_with_the_open_file_is_no_leftover() {
-    for (hidden, reported) in [(".nfs0001", 0), (".fuse_hidden01", 0), (".other", 1)] {
+    for (hidden, reported) in [
+        (".nfs00000000000a1b2c0000000f", 0),
+        (".fuse_hidden0000002a00000001", 0),
+        (".__smbfile_silly1f", 0),
+        // Somebody chose these.
+        (".other", 1),
+        (".smb-backup", 1),
+        (".nfs", 1),
+        (".nfs00000000000a1b2c0000000", 1),
+        (".nfs00000000000a1b2c0000000g", 1),
+        (".nfs00000000000A1B2C0000000F", 1),
+        (".fuse_hidden0000002a00000001.h5", 1),
+        (".__smbfile_silly", 1),
+        (".__smbfile_silly123456789", 1),
+    ] {
         let scene = Scene::new();
         let nearest = Directory::open_nearest(&scene.root(), &open_gate()).unwrap();
         let file = nearest.directory.create_file("f", OFlags::RDWR).unwrap();

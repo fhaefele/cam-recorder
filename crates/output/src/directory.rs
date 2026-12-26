@@ -734,10 +734,25 @@ fn check_access(directory: impl AsFd) -> Result<(), Errno> {
 
 /// Whether a file system gave this name to a file that was removed while it was
 /// open. The file goes away once it is closed.
+///
+/// NFS, FUSE and SMB on Linux continue the name with so many lowercase
+/// hexadecimal digits. Any other name is one that somebody chose.
 fn is_hidden(name: &OsStr) -> bool {
-    [".nfs", ".fuse_hidden", ".smb"]
-        .iter()
-        .any(|prefix| name.as_bytes().starts_with(prefix.as_bytes()))
+    [
+        (".nfs", 24..=24),
+        (".fuse_hidden", 16..=16),
+        (".__smbfile_silly", 1..=8),
+    ]
+    .iter()
+    .any(|(prefix, digits)| {
+        let number = name.as_bytes().strip_prefix(prefix.as_bytes());
+        number.is_some_and(|number| {
+            digits.contains(&number.len())
+                && number
+                    .iter()
+                    .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    })
 }
 
 fn name_path(path: &Path, error: io::Error) -> io::Error {
