@@ -297,10 +297,16 @@ impl Reader {
             return;
         }
         self.settle_at = Some(Instant::now() + RETRY);
-        if !self.terminal.is_in_foreground() {
-            self.state = State::Background;
-            let _ = undo();
-            return;
+        match self.terminal.has_foreground() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.state = State::Background;
+                let _ = undo();
+                return;
+            }
+            Err(_) if self.terminal.is_closed() => return self.closed(MonotonicNanos::now()),
+            // The shell is gone, but the window is still open.
+            Err(_) => return self.fail(&"the terminal does not control the recorder any more"),
         }
         self.state = State::Reading;
         match self.mode.apply(AT_ONCE) {
@@ -378,8 +384,8 @@ pub enum KeyboardError {
     NoTerminal,
     /// The recorder runs in the background, so keys go to the shell.
     Background,
-    /// The terminal does not control the recorder, for example under `setsid` or in some
-    /// containers. Nothing then tells whether another program is using it.
+    /// The terminal does not control the recorder, for example under `setsid` and `su -c` or
+    /// in some containers. Nothing then tells whether another program is using it.
     OtherSession,
     NoAnswer,
     NoProtocol,
@@ -404,7 +410,7 @@ impl fmt::Display for KeyboardError {
             ),
             Self::OtherSession => (
                 "keyboard requests require the terminal that controls the recorder",
-                "Start it from the shell of that terminal, without setsid",
+                "Start it from the shell of that terminal, without setsid or su -c",
             ),
             Self::NoAnswer => (
                 "keyboard requests require a terminal supporting the Kitty keyboard protocol, \

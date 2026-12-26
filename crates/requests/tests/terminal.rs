@@ -246,6 +246,28 @@ fn a_program_under_nohup_ignores_a_hang_up() {
 }
 
 #[test]
+fn a_terminal_that_lost_its_shell_ends_the_session() {
+    let mut terminal = open("shell nohup");
+    terminal.signal(Signal::KILL);
+    terminal.wait_for_end();
+    terminal.press(CTRL_C);
+    terminal.wait_for(
+        "could not read the keyboard: the terminal does not control the recorder any more",
+    );
+    terminal.wait_for_normal_mode();
+}
+
+#[test]
+fn a_signal_that_kills_does_not_wait_for_changes_that_are_over() {
+    let mut terminal = open("");
+    let start = Instant::now();
+    terminal.signal(Signal::QUIT);
+    assert_eq!(ended_by(terminal.wait_for_end()), Some(Signal::QUIT));
+    // An unfinished change delays it by 1 s.
+    assert!(start.elapsed() < Duration::from_millis(800));
+}
+
+#[test]
 fn every_other_deadly_signal_restores_the_terminal_and_still_kills() {
     for signal in [
         Signal::ABORT,
@@ -517,7 +539,7 @@ fn a_terminal_of_another_session_is_refused() {
         terminal.reported,
         [
             "keyboard requests require the terminal that controls the recorder. Start it from \
-             the shell of that terminal, without setsid, or set recording.keyboard_enabled = false"
+             the shell of that terminal, without setsid or su -c, or set recording.keyboard_enabled = false"
         ]
     );
     terminal.wait_for_normal_mode();
