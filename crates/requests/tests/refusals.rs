@@ -23,5 +23,11 @@ fn the_signals_have_one_owner_at_a_time() {
     let (signals, _inputs) = StopSignals::install().unwrap();
     assert!(StopSignals::install().is_err());
     drop(signals);
-    StopSignals::install().unwrap();
+
+    let files = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = files();
+    for _ in 0..50 {
+        StopSignals::install().unwrap();
+        assert!(files() < before + 20);
+    }
 }

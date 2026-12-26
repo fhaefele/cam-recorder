@@ -109,6 +109,9 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
     } else {
         "Ctrl+R"
     };
+    if reaction == "reopen" {
+        reopen(&signals)?;
+    }
     let keyboard = Keyboard::open(io::stdin(), &binding(chord), &signals)?;
     let opened = MonotonicNanos::now();
     report("open");
@@ -155,6 +158,19 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
         }
         report("finished");
     }
+    Ok(())
+}
+
+fn reopen(signals: &StopSignals) -> Result<(), Box<dyn Error>> {
+    let files = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = files();
+    for _ in 0..3 {
+        let open = || Keyboard::open(io::stdin(), &binding("Ctrl+R"), signals);
+        let keyboard = open()?;
+        assert!(open().is_err());
+        keyboard.close()?;
+    }
+    report(format!("further files: {}", files() - before));
     Ok(())
 }
 
@@ -240,12 +256,16 @@ fn chatter() {
     }
 }
 
-/// A child process that ends without a program of its own, as in some libraries.
+/// A child process without a program of its own, as in some libraries. It gets a signal and
+/// ends.
 fn fork() {
-    // SAFETY: The child only ends. That runs what was registered for the end.
+    // SAFETY: The child only does that, which runs what was registered for the end.
     let child = unsafe {
         match libc::fork() {
-            0 => libc::exit(0),
+            0 => {
+                libc::raise(libc::SIGTERM);
+                libc::exit(0)
+            }
             child => Pid::from_raw(child).unwrap(),
         }
     };

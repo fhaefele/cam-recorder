@@ -3,7 +3,11 @@ use std::{
     fmt, io,
     os::fd::{AsFd, BorrowedFd},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, mpsc::Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -18,7 +22,7 @@ use rustix::{
 use crate::{
     Input, MonotonicNanos, RecordingRequest, RequestSource, StopCause, StopRequest, StopSignals,
     keys::{KeyAction, KeyReader},
-    signals::{Pipe, SignalPipe, without_job_control},
+    signals::{Claim, has_continued, without_job_control},
     stop::Handling,
     terminal::{AT_ONCE, Answer, KeyMode, PATIENT, REQUIRED_FEATURES, Terminal, undo},
 };
@@ -27,9 +31,9 @@ use crate::{
 /// also to say that it lacks the protocol, so only slow connections need this.
 const ANSWER_LIMIT: Duration = Duration::from_secs(1);
 
-/// How often to look for the foreground, which not every shell announces, and to repeat
-/// a change of a terminal that has stalled.
-const RETRY: Duration = Duration::from_millis(200);
+/// How often to look at everything that nothing announces: who has the foreground, whether
+/// the recorder has continued, and whether a terminal that has stalled takes output again.
+const LOOK_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Reads the keys of a terminal in a thread of its own.
 ///
@@ -66,13 +70,13 @@ const RETRY: Duration = Duration::from_millis(200);
 /// # Blocking
 ///
 /// Only the thread waits for the terminal. [`Self::open`] takes at most about 3 s and
-/// [`Self::close`] about half a second, even if the terminal has stalled.
+/// [`Self::close`] less than 1 s, even if the terminal has stalled.
 /// After that, the end of the process tries for one more second.
 #[derive(Debug)]
 pub struct Keyboard {
     thread: Option<JoinHandle<Result<(), Errno>>>,
-    /// Tells when the process was suspended and continues.
-    continued: SignalPipe,
+    is_closing: Arc<AtomicBool>,
+    _claim: Claim,
     _signals: Arc<Handling>,
 }
 
@@ -112,16 +116,18 @@ impl Keyboard {
         letter: char,
         signals: Arc<Handling>,
     ) -> Result<Self, KeyboardError> {
+        static IS_OPEN: AtomicBool = AtomicBool::new(false);
+        let claim = Claim::new(&IS_OPEN, "another keyboard is open already")
+            .map_err(KeyboardError::Failed)?;
         let terminal = open_terminal(terminal)?;
-        // First, because it fails if another keyboard is open.
-        let continued = SignalPipe::install(&[libc::SIGCONT]).map_err(KeyboardError::Failed)?;
+        let is_closing = Arc::default();
         let mut reader = Reader {
             mode: KeyMode::new(&terminal).map_err(change_failed)?,
             terminal,
             state: State::Reading,
-            settle_at: None,
+            next_look: Instant::now(),
             keys: KeyReader::new(letter),
-            pipe: continued.pipe,
+            is_closing: Arc::clone(&is_closing),
             inputs: signals.inputs.clone(),
         };
         reader.negotiate()?;
@@ -131,7 +137,8 @@ impl Keyboard {
             .map_err(KeyboardError::Failed)?;
         Ok(Self {
             thread: Some(thread),
-            continued,
+            is_closing,
+            _claim: claim,
             _signals: signals,
         })
     }
@@ -146,7 +153,7 @@ impl Keyboard {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
-        self.continued.pipe.close();
+        self.is_closing.store(true, Ordering::Release);
         match thread.join() {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(terminal_error("restore", error)),
@@ -167,17 +174,17 @@ struct Reader {
     terminal: Terminal,
     mode: KeyMode,
     state: State,
-    /// When to call [`Self::settle`] again, unless the terminal has taken everything that
-    /// changes its mode.
-    settle_at: Option<Instant>,
+    next_look: Instant,
     keys: KeyReader,
-    pipe: &'static Pipe,
+    is_closing: Arc<AtomicBool>,
     inputs: Sender<Input>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Reading,
+    /// Keys count, but the terminal has not yet taken everything that changes its mode.
+    Changing,
     /// The terminal belongs to another job, normally the shell.
     Background,
     /// The terminal is gone or failed.
@@ -233,37 +240,30 @@ impl Reader {
 
     /// Returns when the keyboard is closed.
     fn watch(&mut self) -> io::Result<()> {
-        loop {
+        while !self.is_closing.load(Ordering::Acquire) {
+            if self.next_look <= Instant::now() {
+                self.next_look = Instant::now() + LOOK_INTERVAL;
+                self.look();
+            }
+            // At most `LOOK_INTERVAL`, which a `Timespec` can hold.
+            let left = self.next_look.saturating_duration_since(Instant::now());
+            let timeout = Timespec::try_from(left).ok();
             let wanted = match self.state {
-                State::Reading => PollFlags::IN,
+                State::Reading | State::Changing => PollFlags::IN,
                 State::Background | State::Ended => PollFlags::empty(),
             };
-            // At most `RETRY`, which a `Timespec` can hold.
-            let timeout = self.settle_at.and_then(|time| {
-                Timespec::try_from(time.saturating_duration_since(Instant::now())).ok()
-            });
-            let mut ready = [
-                PollFd::from_borrowed_fd(self.pipe.as_fd(), PollFlags::IN),
-                PollFd::from_borrowed_fd(self.terminal.as_fd(), wanted),
-            ];
+            let mut terminal = [PollFd::from_borrowed_fd(self.terminal.as_fd(), wanted)];
             // A closed terminal is always ready.
-            let watched = if self.state == State::Ended { 1 } else { 2 };
-            match poll(&mut ready[..watched], timeout.as_ref()) {
-                Err(Errno::INTR) => continue,
-                result => result?,
-            };
-            let now = MonotonicNanos::now();
-            let was_continued = !ready[0].revents().is_empty();
-            if watched == 2 && !ready[1].revents().is_empty() {
-                self.read_terminal(now);
-            }
-            if was_continued && self.pipe.read(&mut [0; 16])?.is_none() {
-                return Ok(());
-            }
-            if was_continued || self.settle_at.is_some_and(|time| time <= Instant::now()) {
-                self.settle();
+            let watched = usize::from(self.state != State::Ended);
+            match poll(&mut terminal[..watched], timeout.as_ref()) {
+                Ok(0) | Err(Errno::INTR) => {}
+                result => {
+                    result?;
+                    self.read_terminal(MonotonicNanos::now());
+                }
             }
         }
+        Ok(())
     }
 
     fn read_terminal(&mut self, now: MonotonicNanos) {
@@ -283,20 +283,18 @@ impl Reader {
                 }
             }
             Arrival::Nothing => {}
-            Arrival::NotOurs => self.settle(),
+            Arrival::NotOurs => self.look(),
             Arrival::Closed => self.closed(now),
             Arrival::Failed(error) => self.fail(&io::Error::from(error)),
         }
     }
 
     /// Changes the terminal if it is ours, and undoes that if it is not. If it has
-    /// stalled, that is tried again later, and keys are still read.
-    fn settle(&mut self) {
+    /// stalled, the next look tries again, and keys are still read.
+    fn look(&mut self) {
         if self.state == State::Ended {
-            self.settle_at = None;
             return;
         }
-        self.settle_at = Some(Instant::now() + RETRY);
         match self.terminal.has_foreground() {
             Ok(true) => {}
             Ok(false) => {
@@ -308,9 +306,13 @@ impl Reader {
             // The shell is gone, but the window is still open.
             Err(_) => return self.fail(&"the terminal does not control the recorder any more"),
         }
-        self.state = State::Reading;
+        let is_changed = !has_continued() && self.mode.is_in_force();
+        if self.state == State::Reading && is_changed {
+            return;
+        }
+        self.state = State::Changing;
         match self.mode.apply(AT_ONCE) {
-            Ok(()) => self.settle_at = None,
+            Ok(()) => self.state = State::Reading,
             Err(Errno::TIMEDOUT) => {}
             Err(_) if self.terminal.is_closed() => self.closed(MonotonicNanos::now()),
             Err(_) if !self.terminal.is_in_foreground() => self.state = State::Background,
@@ -479,22 +481,25 @@ mod tests {
             terminal: terminal.clone(),
             mode,
             state: State::Reading,
-            settle_at: None,
+            next_look: Instant::now(),
             keys: KeyReader::new('r'),
-            pipe: Pipe::broken(),
+            is_closing: Arc::default(),
             inputs,
         };
-        assert_eq!(reader.run(), Ok(()));
-        let Ok(Input::Failed(error)) = receiver.try_recv() else {
+        // It ends when it is closed.
+        let is_closing = reader.is_closing.clone();
+        let thread = thread::spawn(|| reader.run());
+        let Ok(Input::Failed(error)) = receiver.recv() else {
             panic!("no failure");
         };
-        assert!(
-            error
-                .to_string()
-                .starts_with("could not read the keyboard: "),
-            "{error}"
+        // The terminal of this test controls nobody.
+        assert_eq!(
+            error.to_string(),
+            "could not read the keyboard: the terminal does not control the recorder any more"
         );
         assert_eq!(settings(), before);
+        is_closing.store(true, Ordering::Release);
+        assert_eq!(thread.join().unwrap(), Ok(()));
     }
 
     #[test]

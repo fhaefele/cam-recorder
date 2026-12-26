@@ -3,6 +3,7 @@ use std::{
     os::fd::{AsFd, OwnedFd},
     sync::{
         Arc,
+        atomic::AtomicBool,
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
@@ -11,8 +12,8 @@ use std::{
 use crate::{
     Input, MonotonicNanos, StopCause, StopRequest,
     signals::{
-        Handlers, Installed, Pipe, SignalPipe, accept_in_this_thread, is_ignored,
-        refuse_to_suspend, restore_terminal_in_crash,
+        Claim, Handlers, Pipe, accept_in_this_thread, forward_to_pipe, is_ignored,
+        refuse_to_suspend, restore_terminal_in_crash, watch_for_continuing,
     },
     terminal::is_closed,
 };
@@ -38,13 +39,19 @@ pub struct StopSignals {
 pub(crate) struct Handling {
     pub inputs: Sender<Input>,
     thread: Option<JoinHandle<()>>,
-    signals: SignalPipe,
-    _no_suspension: Handlers,
-    /// Here and not in the keyboard, so that they are there until the end if the
-    /// terminal could not be restored when the keyboard was closed.
-    _crash: Handlers,
-    /// Last, because fields are dropped in this order.
-    _installed: Installed,
+    pipe: &'static Pipe,
+    /// Those of a crash are here and not in the keyboard, so that they are there until the
+    /// end if the terminal could not be restored when the keyboard was closed.
+    _handlers: [Handlers; 4],
+    /// Last, because fields are dropped in this order. The next session would take the
+    /// handlers of this one for those of a library.
+    _claim: Claim,
+}
+
+static IS_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+fn claim() -> io::Result<Claim> {
+    Claim::new(&IS_INSTALLED, "the recorder already handles signals")
 }
 
 impl StopSignals {
@@ -52,7 +59,7 @@ impl StopSignals {
     /// them. Keys arrive in the order they were typed, but a signal can overtake a key
     /// from before it. A stop ends the session in either order.
     pub fn install() -> io::Result<(Self, Receiver<Input>)> {
-        let installed = Installed::claim()?;
+        let claim = claim()?;
         let mut signals = vec![libc::SIGINT, libc::SIGTERM];
         if !is_ignored(libc::SIGHUP)? {
             signals.push(libc::SIGHUP);
@@ -64,15 +71,19 @@ impl StopSignals {
             .transpose()?;
 
         let (inputs, receiver) = mpsc::channel();
+        let (pipe, stop) = forward_to_pipe(&signals)?;
         let mut handling = Handling {
             inputs: inputs.clone(),
             thread: None,
-            signals: SignalPipe::install(&signals)?,
-            _no_suspension: refuse_to_suspend()?,
-            _crash: restore_terminal_in_crash()?,
-            _installed: installed,
+            pipe,
+            _handlers: [
+                stop,
+                refuse_to_suspend()?,
+                watch_for_continuing()?,
+                restore_terminal_in_crash()?,
+            ],
+            _claim: claim,
         };
-        let pipe = handling.signals.pipe;
         let thread = thread::Builder::new()
             .name("stop-signals".into())
             .spawn(move || {
@@ -89,7 +100,7 @@ impl StopSignals {
 
 impl Drop for Handling {
     fn drop(&mut self) {
-        self.signals.pipe.close();
+        self.pipe.close();
         if let Some(thread) = self.thread.take() {
             // The thread has nothing to report.
             let _ = thread.join();
@@ -140,7 +151,7 @@ mod tests {
             assert_ne!(handler(), libc::SIG_DFL);
             thread::scope(|scope| {
                 let next = scope.spawn(|| {
-                    while Installed::claim().is_err() {}
+                    while claim().is_err() {}
                     handler()
                 });
                 drop(session);
@@ -152,7 +163,7 @@ mod tests {
     #[test]
     fn a_pipe_that_fails_is_reported() {
         let (inputs, receiver) = mpsc::channel();
-        forward(Pipe::broken(), None, &inputs);
+        forward(&Pipe::broken(), None, &inputs);
         assert!(matches!(receiver.try_recv(), Ok(Input::Failed(_))));
     }
 }

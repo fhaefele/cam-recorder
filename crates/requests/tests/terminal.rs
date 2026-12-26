@@ -251,7 +251,6 @@ fn a_terminal_that_lost_its_shell_ends_the_session() {
     let mut terminal = open("shell nohup");
     terminal.signal(Signal::KILL);
     terminal.wait_for_end();
-    terminal.press(CTRL_C);
     terminal.wait_for(
         "could not read the keyboard: the terminal does not control the recorder any more",
     );
@@ -338,6 +337,23 @@ fn a_deadly_signal_during_a_slow_end_leaves_normal_settings() {
     terminal.signal(Signal::QUIT);
     terminal.wait_for_end_without_reading();
     assert!(!terminal.is_changed());
+}
+
+#[test]
+fn many_keyboards_need_no_more_files_than_one() {
+    let mut terminal = open("reopen");
+    assert_eq!(terminal.reported, ["further files: 0", "open"]);
+    request(&mut terminal);
+}
+
+#[test]
+fn settings_that_another_program_leaves_do_not_cost_a_request() {
+    let mut terminal = open("");
+    // Such as a program that the recorder has started.
+    terminal.reset_settings();
+    terminal.features = 0;
+    terminal.wait_for_key_mode();
+    request(&mut terminal);
 }
 
 #[test]

@@ -237,6 +237,11 @@ impl Emulator {
         }
     }
 
+    pub fn reset_settings(&self) {
+        let terminal = self.program_side.as_ref().unwrap();
+        tcsetattr(terminal, OptionalActions::Now, &self.before).unwrap();
+    }
+
     /// Whether the settings of the kernel for this terminal differ from the start.
     pub fn is_changed(&self) -> bool {
         let now = tcgetattr(self.program_side.as_ref().unwrap()).unwrap();

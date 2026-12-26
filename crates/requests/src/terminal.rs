@@ -225,6 +225,11 @@ impl KeyMode {
         let _ = self.0.sequences.set(sequences);
     }
 
+    /// Whether the kernel still has the settings of the recorder.
+    pub fn is_in_force(&self) -> bool {
+        self.0.is_in_force()
+    }
+
     /// Changes the terminal, or changes it again after another program used it. Fails
     /// with [`Errno::TIMEDOUT`] if only the control sequences are missing.
     pub fn apply(&self, limit: Duration) -> Result<(), Errno> {

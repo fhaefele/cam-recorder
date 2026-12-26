@@ -4,29 +4,26 @@
 use std::{
     ffi::{c_int, c_void},
     io, mem,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::fd::OwnedFd,
     ptr,
     sync::{
-        Once,
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        Once, OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
 use rustix::{
     fs::OFlags,
+    io::ioctl_fionread,
     pipe::{PipeFlags, pipe_with},
+    process::{Pid, getpid},
 };
 
 use crate::terminal;
 
-const SIGNAL_LIMIT: usize = 65;
-
-static PIPES: [AtomicPtr<Pipe>; SIGNAL_LIMIT] =
-    [const { AtomicPtr::new(ptr::null_mut()) }; SIGNAL_LIMIT];
-
-/// Rust's handlers for faults, which run after the terminal is restored.
-static FAULT_HANDLERS: [AtomicPtr<libc::sigaction>; SIGNAL_LIMIT] =
-    [const { AtomicPtr::new(ptr::null_mut()) }; SIGNAL_LIMIT];
+/// Rust's handler for faults, which runs after the terminal is restored. It is the same one
+/// for both signals that have it.
+static FAULT_HANDLER: OnceLock<libc::sigaction> = OnceLock::new();
 
 /// Signals that this crate handles, with what happened on them before. Dropping this
 /// restores that.
@@ -40,18 +37,14 @@ impl Handlers {
         self.0.push((signal, before));
         Ok(())
     }
-
-    fn restore(&mut self) {
-        for (signal, before) in self.0.drain(..) {
-            // Setting an action that was in force before cannot fail.
-            let _ = set_action(signal, &before);
-        }
-    }
 }
 
 impl Drop for Handlers {
     fn drop(&mut self) {
-        self.restore();
+        for (signal, before) in self.0.drain(..) {
+            // Setting an action that was in force before cannot fail.
+            let _ = set_action(signal, &before);
+        }
     }
 }
 
@@ -62,64 +55,78 @@ impl std::fmt::Debug for Handlers {
     }
 }
 
-/// At most one exists. Whoever installs handlers for a session holds it until all of them
-/// are gone, or the next session would take them for those of a library.
+/// Makes sure that something exists only once in the process, until this is dropped.
 #[derive(Debug)]
-pub struct Installed(());
+pub struct Claim(&'static AtomicBool);
 
-static IS_INSTALLED: AtomicBool = AtomicBool::new(false);
-
-impl Installed {
-    pub fn claim() -> io::Result<Self> {
-        match IS_INSTALLED.swap(true, Ordering::AcqRel) {
-            true => Err(io::Error::other("the recorder already handles signals")),
-            false => Ok(Self(())),
+impl Claim {
+    pub fn new(is_claimed: &'static AtomicBool, taken: &'static str) -> io::Result<Self> {
+        match is_claimed.swap(true, Ordering::AcqRel) {
+            true => Err(io::Error::other(taken)),
+            false => Ok(Self(is_claimed)),
         }
     }
 }
 
-impl Drop for Installed {
+impl Drop for Claim {
     fn drop(&mut self) {
-        IS_INSTALLED.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
     }
 }
 
 /// Brings signals to a thread.
 ///
-/// Never freed, because a handler may still run in another thread when it is
-/// replaced, and a closed descriptor could be a recording by then.
+/// The process has one, which each session uses again. It is never closed, because a
+/// handler may still run in another thread when it is replaced, and a closed descriptor
+/// could be a recording by then.
 #[derive(Debug)]
 pub struct Pipe {
     reader: OwnedFd,
     writer: OwnedFd,
     is_closing: AtomicBool,
+    /// A child process without a program of its own has this pipe too.
+    process: Pid,
 }
 
+static PIPE: OnceLock<Pipe> = OnceLock::new();
+
+/// Whether the process has continued, perhaps after somebody else used the terminal.
+static HAS_CONTINUED: AtomicBool = AtomicBool::new(false);
+
 impl Pipe {
-    fn open() -> io::Result<&'static Self> {
-        let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
-        // A handler must not wait. If the pipe is full, the reader has enough to do.
-        rustix::fs::fcntl_setfl(&writer, OFlags::NONBLOCK)?;
-        Ok(Box::leak(Box::new(Self {
+    /// Only for whoever has claimed the signals.
+    fn for_session() -> io::Result<&'static Self> {
+        let pipe = match PIPE.get() {
+            Some(pipe) => pipe,
+            None => {
+                let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
+                // A handler must not wait. If the pipe is full, the reader has enough to do.
+                rustix::fs::fcntl_setfl(&writer, OFlags::NONBLOCK)?;
+                PIPE.get_or_init(|| Self::new(reader, writer))
+            }
+        };
+        // What the last session did not read.
+        while ioctl_fionread(&pipe.reader)? > 0 {
+            rustix::io::read(&pipe.reader, &mut [0; 64])?;
+        }
+        pipe.is_closing.store(false, Ordering::Release);
+        Ok(pipe)
+    }
+
+    fn new(reader: OwnedFd, writer: OwnedFd) -> Self {
+        Self {
             reader,
             writer,
             is_closing: AtomicBool::new(false),
-        })))
+            process: getpid(),
+        }
     }
 
-    /// Always ready to read, which then fails.
+    /// Fails when it is read.
     #[cfg(test)]
-    pub fn broken() -> &'static Self {
+    pub fn broken() -> Self {
         let open = || std::fs::OpenOptions::new().write(true).open("/dev/null");
-        Box::leak(Box::new(Self {
-            reader: open().unwrap().into(),
-            writer: open().unwrap().into(),
-            is_closing: AtomicBool::new(false),
-        }))
-    }
-
-    pub fn as_fd(&self) -> BorrowedFd<'_> {
-        self.reader.as_fd()
+        Self::new(open().unwrap().into(), open().unwrap().into())
     }
 
     /// Waits for signals and returns them in the order they arrived, or `None` after
@@ -141,53 +148,41 @@ impl Pipe {
     }
 }
 
-/// Sends signals to a [`Pipe`] until it is dropped.
-#[derive(Debug)]
-pub struct SignalPipe {
-    pub pipe: &'static Pipe,
-    handlers: Handlers,
-}
-
-impl SignalPipe {
-    /// Only one pipe can receive a signal at a time.
-    pub fn install(signals: &[c_int]) -> io::Result<Self> {
-        let mut installed = Self {
-            pipe: Pipe::open()?,
-            handlers: Handlers::default(),
-        };
-        let pipe = ptr::from_ref(installed.pipe).cast_mut();
-        for &signal in signals {
-            PIPES[signal as usize]
-                .compare_exchange(ptr::null_mut(), pipe, Ordering::AcqRel, Ordering::Acquire)
-                .map_err(|_| {
-                    io::Error::other(format!("the recorder already handles signal {signal}"))
-                })?;
-            let forward = action(forward as *const () as usize, libc::SA_RESTART);
-            installed.handlers.replace(signal, &forward)?;
-        }
-        Ok(installed)
-    }
-}
-
-impl Drop for SignalPipe {
-    fn drop(&mut self) {
-        self.handlers.restore();
-        let pipe = ptr::from_ref(self.pipe).cast_mut();
-        for slot in &PIPES {
-            // The slots of other pipes stay.
-            let _ =
-                slot.compare_exchange(pipe, ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed);
+/// Sends `signals` to the pipe.
+pub fn forward_to_pipe(signals: &[c_int]) -> io::Result<(&'static Pipe, Handlers)> {
+    extern "C" fn forward(signal: c_int) {
+        if let Some(pipe) = PIPE.get()
+            && pipe.process == getpid()
+        {
+            // rustix calls the kernel directly and leaves `errno` alone.
+            let _ = rustix::io::write(&pipe.writer, &[signal as u8]);
         }
     }
+
+    Ok((Pipe::for_session()?, handle(signals, forward)?))
 }
 
-extern "C" fn forward(signal: c_int) {
-    let pipe = PIPES[signal as usize].load(Ordering::Acquire);
-    // SAFETY: A pipe is never freed.
-    if let Some(pipe) = unsafe { pipe.as_ref() } {
-        // rustix calls the kernel directly and leaves `errno` alone.
-        let _ = rustix::io::write(&pipe.writer, &[signal as u8]);
+/// Notices when the process continues, for [`has_continued`].
+pub fn watch_for_continuing() -> io::Result<Handlers> {
+    extern "C" fn note(_signal: c_int) {
+        HAS_CONTINUED.store(true, Ordering::Release);
     }
+
+    handle(&[libc::SIGCONT], note)
+}
+
+/// Whether the process has continued since the last call.
+pub fn has_continued() -> bool {
+    HAS_CONTINUED.swap(false, Ordering::AcqRel)
+}
+
+fn handle(signals: &[c_int], handler: extern "C" fn(c_int)) -> io::Result<Handlers> {
+    let mut handlers = Handlers::default();
+    for &signal in signals {
+        let action = action(handler as *const () as usize, libc::SA_RESTART);
+        handlers.replace(signal, &action)?;
+    }
+    Ok(handlers)
 }
 
 /// Whether the process was started with `signal` turned off, as `nohup` does.
@@ -200,12 +195,10 @@ pub fn is_ignored(signal: c_int) -> io::Result<bool> {
 pub fn refuse_to_suspend() -> io::Result<Handlers> {
     extern "C" fn nothing(_signal: c_int) {}
 
-    let mut handlers = Handlers::default();
-    if !is_ignored(libc::SIGTSTP)? {
-        let nothing = action(nothing as *const () as usize, libc::SA_RESTART);
-        handlers.replace(libc::SIGTSTP, &nothing)?;
+    if is_ignored(libc::SIGTSTP)? {
+        return Ok(Handlers::default());
     }
-    Ok(handlers)
+    handle(&[libc::SIGTSTP], nothing)
 }
 
 /// Restores the terminal when a signal or `std::process::exit` ends the process
@@ -269,9 +262,7 @@ pub fn restore_terminal_in_crash() -> io::Result<Handlers> {
             if !is_rust_fault_handler(signal, &before) {
                 continue;
             }
-            // Never freed, because a handler could be about to read it.
-            FAULT_HANDLERS[signal as usize]
-                .store(Box::into_raw(Box::new(before)), Ordering::Release);
+            FAULT_HANDLER.get_or_init(|| before);
         }
         handlers.replace(signal, &crash)?;
     }
@@ -319,10 +310,9 @@ extern "C" fn crash(signal: c_int, info: *mut libc::siginfo_t, _context: *mut c_
     let happens_again = is_fault && !sent_by_a_process;
 
     let default = action(libc::SIG_DFL, 0);
-    let rust_handler = FAULT_HANDLERS[signal as usize].load(Ordering::Acquire);
-    // SAFETY: A stored action is never freed.
-    let next = match unsafe { rust_handler.as_ref() } {
-        Some(handler) if happens_again => handler,
+    let has_rust_handler = matches!(signal, libc::SIGSEGV | libc::SIGBUS);
+    let next = match FAULT_HANDLER.get() {
+        Some(handler) if happens_again && has_rust_handler => handler,
         _ => &default,
     };
     // SAFETY: Both functions may be called in a handler, and the action is the default or
