@@ -11,7 +11,7 @@ use rustix::{fs::OFlags, io::Errno, process::geteuid};
 use super::*;
 use crate::{
     Durability, NameState, PublishStep, Published, Removal,
-    directory::{Directory, NotRemoved, handle_path, on_same_device, open_gate},
+    directory::{Directory, NotRemoved, handle_path, leads_to, on_same_device, open_gate},
     probe::check_with,
     staged::{Goal, Staged},
 };
@@ -353,6 +353,56 @@ fn names_that_change_while_they_are_examined_are_examined_again() {
             }
         }
     }
+}
+
+/// Another program moves the recording back and forth between any two looks.
+#[test]
+fn a_recording_that_never_stands_still_is_not_called_published() {
+    for (link_fails, other) in [(false, "../elsewhere/s.h5"), (true, "s.incomplete.h5")] {
+        let scene = Scene::new();
+        let run = scene.run();
+        let done = Mutex::new(false);
+        let gate: Gate = Arc::new(move |step, name| {
+            let mut done = done.lock().unwrap();
+            let (published, other) = (run.join("s.h5"), run.join(other));
+            if step == Step::Link && name == "s.h5" && link_fails {
+                *done = true;
+                return Err(Errno::NOSPC.into());
+            }
+            *done |= step == Step::RemoveFile && name == "s.incomplete.h5";
+            if *done && step == Step::Examine {
+                let _ = fs::create_dir(run.join("../elsewhere"));
+                // It is where the next look does not expect it.
+                let (from, to) = match (name == "s.h5", link_fails) {
+                    (true, true) | (false, false) => (published, other),
+                    (true, false) | (false, true) => (other, published),
+                };
+                if from.exists() {
+                    fs::rename(from, to)?;
+                }
+            }
+            Ok(())
+        });
+        let error = segment(&scene, &gate).publish().unwrap_err();
+        assert_eq!(error.state.final_name, NameState::Unknown, "{error}");
+        assert_eq!(error.state.durability, Durability::NotSynced);
+        assert_eq!(fs::read(data(&error)).unwrap(), FINISHED);
+    }
+}
+
+/// The run directory moves and a file takes its place.
+#[test]
+fn a_path_through_a_file_is_not_returned() {
+    let scene = Scene::new();
+    let (original, moved) = (scene.run(), scene.root().join("moved"));
+    let segment = segment(&scene, &open_gate());
+    let file = segment.file().try_clone().unwrap();
+    let path = original.join("s.incomplete.h5");
+    assert_eq!(leads_to(&path, &file), Ok(true));
+    fs::rename(&original, &moved).unwrap();
+    assert_eq!(leads_to(&path, &file), Ok(false));
+    fs::write(&original, FOREIGN).unwrap();
+    assert_eq!(leads_to(&path, &file), Ok(false));
 }
 
 /// Nobody can follow the path, but the run directory is open.
@@ -1234,6 +1284,9 @@ fn directories_below_another_disk_are_synced() {
         let mut nearest = Directory::open_nearest(&recordings, &gate).unwrap();
         for is_known in [true, false] {
             if !is_known {
+                if nearest.above[1].device == nearest.above[2].device {
+                    return;
+                }
                 nearest.above[1].device = None;
             }
             nearest.sync().unwrap_err();

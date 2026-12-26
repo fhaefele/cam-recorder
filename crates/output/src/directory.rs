@@ -735,7 +735,7 @@ pub(crate) fn location(handle: &File) -> Option<PathBuf> {
 pub(crate) fn leads_to(path: &Path, handle: &File) -> Result<bool, Errno> {
     match fs::lstat(path) {
         Ok(found) => Ok(Identity::from(found) == fs::fstat(handle)?.into()),
-        Err(Errno::NOENT) => Ok(false),
+        Err(Errno::NOENT | Errno::NOTDIR) => Ok(false),
         Err(error) => Err(error),
     }
 }

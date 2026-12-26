@@ -287,7 +287,15 @@ impl Staged {
                 return (state, directory);
             }
         }
-        let (state, directory, _) = self.look();
+        let (mut state, directory, goes_together) = self.look();
+        if !goes_together {
+            // Nothing that was seen of the names can be relied on.
+            state.final_name = NameState::Unknown;
+            state.temporary_name = NameState::Unknown;
+            if state.durability == Durability::Synced {
+                state.durability = Durability::NotSynced;
+            }
+        }
         (state, directory)
     }
 
