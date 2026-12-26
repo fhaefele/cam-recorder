@@ -221,6 +221,8 @@ pub struct CameraProcess<'a> {
     pool: Option<ImagePool>,
     /// Whether the process gets every free slot of the pool.
     granting: bool,
+    /// Whether [`Self::end`] was called. Only a stop that still runs gets slots then.
+    is_ending: bool,
     expected: Expectations,
     failure: Option<Failure>,
     open_requested: bool,
@@ -267,6 +269,7 @@ impl<'a> CameraProcess<'a> {
             reader: Some(reader),
             pool: None,
             granting: false,
+            is_ending: false,
             expected: Expectations::new(Instant::now()),
             failure: None,
             open_requested: false,
@@ -289,8 +292,9 @@ impl<'a> CameraProcess<'a> {
         Ok(())
     }
 
-    /// Lets the process fill the slots of the pool, now and whenever one becomes
-    /// free, until the pool is requested back.
+    /// Lets the process fill the slots of the pool until it is requested back.
+    /// [`Self::next`] grants them, as soon as the process has the pool and whenever
+    /// one becomes free.
     pub fn hand_over(&mut self, pool: ImagePool) -> Result<(), HandOverRefused> {
         let reason = if self.pool.is_some() {
             Some("the camera process has image slots already")
@@ -306,13 +310,12 @@ impl<'a> CameraProcess<'a> {
         // The conditions of the errors were checked above.
         let _ = self.request(Operation::TakePool, limit, ToCameras::TakePool);
         if self.failure.is_none() {
-            match pool.send_to(&self.socket) {
-                Ok(()) => self.granting = true,
-                Err(error) => self.failure = Some(sending_failed(&error)),
-            }
+            // It gets the slots once it has taken the pool, because it reads nothing
+            // while it does that.
+            let sent = pool.send_to(&self.socket);
+            self.failure = sent.err().map(|error| sending_failed(&error));
         }
         self.pool = Some(pool);
-        self.grant();
         Ok(())
     }
 
@@ -542,6 +545,8 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::PoolTaken => {
                 self.answered(Operation::TakePool)?;
+                self.granting = !self.expected.has(Operation::ReturnPool)
+                    && (!self.is_ending || self.expected.has(Operation::Stop));
                 return Ok(None);
             }
             FromCameras::Started(result) => {
@@ -558,6 +563,7 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::Stopped(result) => {
                 self.answered(Operation::Stop)?;
+                self.granting &= !self.is_ending;
                 Event::Stopped(result)
             }
             FromCameras::PoolReturned(result) => {
@@ -643,9 +649,10 @@ impl<'a> CameraProcess<'a> {
     fn end(&mut self, ask: bool) -> End {
         let limits = self.supervisor.limits.clone();
         let mut events = Vec::new();
-        self.granting = false;
+        self.is_ending = true;
+        // The last groups before a stop can still need slots.
+        self.granting &= ask && self.expected.has(Operation::Stop);
         if ask && self.failure.is_none() {
-            // Without slots no more groups come.
             self.expected.end(Operation::DeliverGroup);
             // Nothing of this kind is outstanding, and the message is short.
             let _ = self.request(Operation::Close, limits.close, ToCameras::Close);

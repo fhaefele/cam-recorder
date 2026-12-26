@@ -393,6 +393,7 @@ fn the_cameras_end_themselves_if_the_recorder_hangs() {
     let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 4, START).unwrap();
+    let first = group(&mut process).unwrap();
     process.pulse_acknowledgement(FOREVER).unwrap();
     bench.wait_for_board("a high output", |board| board.acknowledgement_high);
     // From here on the recorder does nothing.
@@ -407,9 +408,10 @@ fn the_cameras_end_themselves_if_the_recorder_hangs() {
     assert_eq!(end.exit, Exit::Reason(ExitReason::RecorderNotReading));
     assert_eq!(end.outputs, Outputs::Safe);
     // Everything that was finished before is still there.
-    let groups: Vec<_> = groups(end.events).collect();
-    assert_eq!(groups.len(), 4);
-    for (pulse, group) in (1..).zip(&groups) {
+    assert_group(&first, 1);
+    let others: Vec<_> = groups(end.events).collect();
+    assert_eq!(others.len(), 3);
+    for (pulse, group) in (2..).zip(&others) {
         assert_group(group, pulse);
     }
 }
@@ -523,6 +525,60 @@ fn leases_that_hold_all_slots_are_not_a_failure() {
     std::thread::sleep(Duration::from_millis(700));
     drop(held);
     assert_group(&group(&mut process).unwrap(), 3);
+}
+
+/// The process reads nothing while it takes a large pool.
+#[test]
+fn a_process_that_takes_long_for_a_large_pool_is_healthy() {
+    let bench = Bench::new();
+    let limits = Limits {
+        send: Duration::from_millis(100),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
+    let mut process = supervisor.start().unwrap();
+    let request = request(2);
+    let opened = open(&mut process, &request).unwrap();
+    // Their grants do not fit into the socket.
+    let pool = pool(request.slot_layout(&opened.applied).unwrap(), 20_000);
+    signal(&process, Signal::STOP);
+    let begin = Instant::now();
+    process.hand_over(pool).unwrap();
+    process.start_capture(START).unwrap();
+    assert!(begin.elapsed() < Duration::from_millis(100));
+    let nothing = process.next(Instant::now() + Duration::from_millis(400));
+    assert!(matches!(nothing, Ok(None)), "{nothing:?}");
+    signal(&process, Signal::CONT);
+    assert_group(&group(&mut process).unwrap(), 1);
+    let end = process.finish();
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+}
+
+/// The images that wait for a slot belong to the recording as well.
+#[test]
+fn ending_during_a_stop_still_gets_all_groups() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 6, START).unwrap();
+    let held: Vec<_> = (0..6).map(|_| group(&mut process).unwrap()).collect();
+    process.stop_capture(STOP).unwrap();
+    // The process has asked for a slot in vain by now.
+    std::thread::sleep(Duration::from_millis(50));
+    drop(held);
+    let end = process.finish();
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+    let mut boundaries = None;
+    for event in &end.events {
+        if let Event::Stopped(stopped) = event {
+            boundaries = Some(stopped.as_ref().unwrap().boundaries.clone());
+        }
+    }
+    let boundaries = boundaries.unwrap();
+    assert!(boundaries.settled(), "{boundaries:?}");
+    let received = boundaries.later.cameras[&Camera1].received;
+    assert!(received > 6);
+    assert_eq!(groups(end.events).count() as u64, received - 6);
 }
 
 #[test]

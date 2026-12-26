@@ -129,10 +129,15 @@ impl Expectations {
             .map(|expected| (expected.operation, expected.left))
     }
 
-    /// The first operation of each worker.
+    /// The first operation of each worker. The one for the slots also reads all
+    /// requests, so nothing begins that was asked for while it takes a pool.
     fn running(&self) -> Vec<usize> {
-        let worker = |index: usize| worker(self.waiting[index].operation);
-        let is_first = |&index: &usize| (0..index).all(|before| worker(before) != worker(index));
+        let operation = |index: usize| self.waiting[index].operation;
+        let holds_up = |before: usize, index: usize| {
+            operation(before) == Operation::TakePool
+                || worker(operation(before)) == worker(operation(index))
+        };
+        let is_first = |&index: &usize| !(0..index).any(|before| holds_up(before, index));
         (0..self.waiting.len()).filter(is_first).collect()
     }
 }
@@ -197,6 +202,24 @@ mod tests {
         clock.pass(5000);
         assert_eq!(clock.next(), Some((Operation::Close, 0)));
         assert!(!clock.expected.end(Operation::Open));
+    }
+
+    #[test]
+    fn nothing_begins_while_the_process_takes_a_pool() {
+        let mut clock = Clock::new();
+        clock.expect(Operation::Open, 8000);
+        clock.expect(Operation::TakePool, 9000);
+        clock.expect(Operation::RaiseAcknowledgement, 1000);
+        clock.expect(Operation::Close, 5000);
+        clock.pass(6000);
+        // The opening began before.
+        assert_eq!(clock.next(), Some((Operation::Open, 2000)));
+        clock.expected.end(Operation::Open);
+        clock.pass(1000);
+        assert_eq!(clock.next(), Some((Operation::TakePool, 2000)));
+        clock.expected.end(Operation::TakePool);
+        clock.pass(500);
+        assert_eq!(clock.next(), Some((Operation::RaiseAcknowledgement, 500)));
     }
 
     #[test]
