@@ -58,13 +58,11 @@ fn in_terminal(columns: u16, command: &mut Command) -> String {
     shown
 }
 
-/// Records with the keyboard until a signal, and returns the exit code and what
+/// Records three times with the keyboard until a signal, and returns the exit code and what
 /// was shown. The terminal must be as before, whether its user has stopped the
 /// output with Ctrl+S or not.
 fn record_with_keyboard(session: &Session, scenario: &str, is_stalled: bool) -> (i32, String) {
-    let config = fs::read_to_string(&session.config).unwrap();
-    let config = config.replace("keyboard_enabled = false", "keyboard_enabled = true");
-    fs::write(&session.config, config).unwrap();
+    session.change("keyboard_enabled = false", "keyboard_enabled = true");
     let (screen, terminal) = terminal(80);
     let settings = || format!("{:?}", tcgetattr(&terminal).unwrap());
     let before = settings();
@@ -73,14 +71,14 @@ fn record_with_keyboard(session: &Session, scenario: &str, is_stalled: bool) -> 
     let child = Command::new("setsid")
         .args(["--ctty", PROGRAM, "record", "--color=never", "--config"])
         .arg(&session.config)
-        .env("SIMULATION", format!("{scenario} until-stop"))
+        .env("SIMULATION", format!("segments=3 {scenario} until-stop"))
         .stdin(end())
         .stdout(end())
         .stderr(end())
         .spawn()
         .unwrap();
     let shown = thread::spawn(move || read_screen(screen));
-    wait_for(session, "startup");
+    wait_for_all(session, "writer-complete", 3);
     assert_ne!(settings(), before, "the keyboard is not open");
     if is_stalled {
         tcflow(&terminal, Action::OOff).unwrap();
@@ -98,8 +96,7 @@ fn a_panic_gives_the_terminal_back_and_ends_the_session_as_usual() {
     for (scenario, code) in [("", 0), ("worker-panics=1", 0), ("panics", 1)] {
         for is_stalled in [false, true] {
             let session = Session::new();
-            let scenario = format!("segments=3 {scenario}");
-            let (exit_code, shown) = record_with_keyboard(&session, &scenario, is_stalled);
+            let (exit_code, shown) = record_with_keyboard(&session, scenario, is_stalled);
             assert_eq!(exit_code, code, "{scenario} {is_stalled}");
             assert_eq!(session.recorded().0.len(), 3);
             if !is_stalled {

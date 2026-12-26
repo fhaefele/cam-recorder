@@ -28,8 +28,8 @@ use std::{
 ///
 /// Showing the status never delays the recording. If nobody reads the output,
 /// the recording goes on and its exit code stays the same. At the end, stderr
-/// says what failed, which recordings are not valid, and whether output was lost. The file
-/// runtime.jsonl in the run directory has every event.
+/// says what failed, which recordings are not valid, and whether output was
+/// lost. The file runtime.jsonl in the run directory has every event.
 #[derive(Args)]
 #[command(after_long_help = JSON_OUTPUT)]
 pub(crate) struct Arguments {

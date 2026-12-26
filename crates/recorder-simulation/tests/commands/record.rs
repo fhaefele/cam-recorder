@@ -196,44 +196,270 @@ fn a_panic_that_ends_the_process_is_still_reported() {
     assert_eq!(errors.matches(report).count(), 1, "{errors}");
 }
 
-/// The file is on a disk that does not answer.
-#[test]
-fn a_command_that_waits_for_its_session_file_can_be_ended() {
-    const LIBRARY: &str = r#"
-        #include <string.h>
-        #include <unistd.h>
-        int open64(const char *path, int flags, ...) {
-            const char *name = strrchr(path, '/');
-            if (name && !strcmp(name, "/session.toml")) {
-                write(1, "waiting", 7);
-                for (;;) pause();
-            }
-            return openat(-100, path, flags, 0666);
-        }
-    "#;
-    let session = Session::new();
-    let source = session.directory.path().join("stalled.c");
-    let library = source.with_extension("so");
-    let declared = "int openat(int, const char *, int, ...);";
-    fs::write(&source, format!("{declared}{LIBRARY}")).unwrap();
-    // Rust needs the same program to link this test.
-    let built = Command::new("cc")
-        .args(["-shared", "-fPIC", "-w", "-o"])
-        .args([&library, &source])
-        .status();
-    assert!(built.unwrap().success());
-    for end in [Signal::INT, Signal::TERM] {
-        let (mut reader, stdout) = pipe().unwrap();
-        let child = start("", &session)
-            .env("LD_PRELOAD", &library)
+/// Loaded before the C library, this makes one kind of call wait forever, and
+/// creates the file `$WAITING` as soon as that happens.
+const STALLED_SYSTEM: &str = r#"
+    #define _GNU_SOURCE
+    #include <fcntl.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <sys/stat.h>
+    #include <sys/syscall.h>
+    #include <termios.h>
+    #include <unistd.h>
+    static void stall(void) {
+        close(creat(getenv("WAITING"), 0600));
+        for (;;) pause();
+    }
+    static int is_stalled(const char *what) {
+        return !strcmp(getenv("STALLED"), what);
+    }
+    static int is_stalled_file(int file) {
+        char link[64] = "/proc/self/fd/", path[4096] = "", digits[12];
+        int count = 0;
+        do digits[count++] = '0' + file % 10; while (file /= 10);
+        for (int end = strlen(link); count; ) link[end++] = digits[--count];
+        readlink(link, path, sizeof path - 1);
+        return strstr(path, "stalled-output") != 0;
+    }
+    int open64(const char *path, int flags, ...) {
+        const char *name = strrchr(path, '/');
+        if (is_stalled("session file") && name && !strcmp(name, "/session.toml")) stall();
+        return openat(AT_FDCWD, path, flags, 0666);
+    }
+    int isatty(int file) {
+        struct termios settings;
+        if (is_stalled("terminal") && file == 0) stall();
+        if (is_stalled("output terminal") && is_stalled_file(file)) stall();
+        return tcgetattr(file, &settings) == 0;
+    }
+    int statx(int file, const char *path, int flags, unsigned mask, struct statx *found) {
+        if (is_stalled("output") && !*path && is_stalled_file(file)) stall();
+        return syscall(SYS_statx, file, path, flags, mask, found);
+    }
+"#;
+
+/// Starts `record` with a part of the system that does not answer, and comes
+/// back when the program waits for it.
+struct Stalled {
+    session: Session,
+    library: PathBuf,
+}
+
+impl Stalled {
+    fn new() -> Self {
+        let session = Session::new();
+        let source = session.directory.path().join("stalled.c");
+        let library = source.with_extension("so");
+        fs::write(&source, STALLED_SYSTEM).unwrap();
+        // Rust needs the same program to link this test.
+        let built = Command::new("cc")
+            .args(["-shared", "-fPIC", "-w", "-o"])
+            .args([&library, &source])
+            .status();
+        assert!(built.unwrap().success());
+        Self { session, library }
+    }
+
+    /// `ignored` is a signal that the program ignores from its start.
+    fn start(&self, what: &str, ignored: &str, stdout: File, stderr: File) -> Child {
+        let waiting = self.session.directory.path().join("waiting");
+        let _ = fs::remove_file(&waiting);
+        // The shell and `env` keep the process, and answer themselves.
+        let script = r#"trap "" $1; shift; exec env LD_PRELOAD="$0" "$@""#;
+        let script = if ignored.is_empty() {
+            script.replace(r#"trap "" $1; "#, "")
+        } else {
+            script.into()
+        };
+        let child = Command::new("sh")
+            .args(["-c", &script])
+            .arg(&self.library)
+            .args([ignored, PROGRAM, "record", "--json", "--config"])
+            .arg(&self.session.config)
+            .env("STALLED", what)
+            .env("WAITING", &waiting)
+            .env("SIMULATION", "")
+            .stdin(Stdio::null())
             .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .unwrap();
-        reader.read_exact(&mut [0; 7]).unwrap();
-        signal(&child, end);
-        assert_eq!(end_of(child).signal(), Some(end.as_raw()));
-        assert!(!session.directory.path().join("recordings").exists());
+        let started = Instant::now();
+        while !waiting.exists() {
+            assert!(started.elapsed() < Duration::from_secs(30), "{what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+        child
     }
+
+    fn file(&self, name: &str) -> (PathBuf, File) {
+        let path = self.session.directory.path().join(name);
+        let file = File::create(&path).unwrap();
+        (path, file)
+    }
+}
+
+/// A disk or a terminal can keep a call waiting forever. A shell script that
+/// starts the program with `&` also makes it ignore Ctrl+C.
+#[test]
+fn a_command_that_waits_for_the_system_can_be_ended() {
+    let stalled = Stalled::new();
+    let keyboard = |old: &str, new: &str| {
+        let setting = |value| format!("keyboard_enabled = {value}");
+        stalled.session.change(&setting(old), &setting(new));
+    };
+    let read = |path: &PathBuf| fs::read_to_string(path).unwrap();
+    for (what, output, errors) in [
+        ("session file", "output", "errors"),
+        ("terminal", "output", "errors"),
+        ("output", "stalled-output", "errors"),
+        ("output terminal", "stalled-output", "errors"),
+        ("output", "output", "stalled-output"),
+    ] {
+        // Only with the keyboard is stdin looked at.
+        if what == "terminal" {
+            keyboard("false", "true");
+        }
+        for (end, ignored) in [
+            (Signal::INT, ""),
+            (Signal::TERM, ""),
+            (Signal::HUP, ""),
+            (Signal::INT, "INT"),
+        ] {
+            let case = format!("{what} {errors} {end:?} {ignored}");
+            let ((output, stdout), (errors, stderr)) = (stalled.file(output), stalled.file(errors));
+            let child = stalled.start(what, ignored, stdout, stderr);
+            signal(&child, end);
+            assert_eq!(end_of(child).code(), Some(130), "{case}");
+            assert!(!stalled.session.directory.path().join("recordings").exists());
+
+            let is_stalled = |path: &PathBuf| path.ends_with("stalled-output");
+            if is_stalled(&output) {
+                let loss = "The output is not complete, nothing was shown: it does not answer\n";
+                assert!(read(&errors).ends_with(loss), "{case}: {}", read(&errors));
+            } else {
+                let last = lines(read(&output).as_bytes()).pop().unwrap();
+                let told = (&last["event"], &last["code"], &last["exit_code"]);
+                assert_eq!(told, (&json!("error"), &json!("interrupted"), &json!(130)));
+            }
+            let is_told = read(&errors).contains("nterrupted");
+            assert_eq!(is_told, !is_stalled(&errors), "{case}");
+        }
+        if what == "terminal" {
+            keyboard("true", "false");
+        }
+    }
+}
+
+/// `nohup` relies on it.
+#[test]
+fn a_hang_up_that_is_ignored_from_the_start_stays_ignored() {
+    let stalled = Stalled::new();
+    let (file, null) = (
+        |name| stalled.file(name).1,
+        File::create("/dev/null").unwrap(),
+    );
+    let mut child = stalled.start("session file", "HUP", file("output"), null);
+    signal(&child, Signal::HUP);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(child.try_wait().unwrap(), None);
+    signal(&child, Signal::TERM);
+    assert_eq!(end_of(child).code(), Some(130));
+}
+
+/// Runs `record` in a shell with a limit for the size of files, in units of 512
+/// bytes. Its output continues a log that already has the largest size.
+fn record_with_limit(session: &Session, blocks: u64, redirection: &str) -> (Output, u64) {
+    let log = session.directory.path().join("service.log");
+    File::create(&log).unwrap().set_len(blocks * 512).unwrap();
+    let script = format!("ulimit -f {blocks}; exec \"$@\" {redirection}");
+    let output = Command::new("sh")
+        .args(["-c", &script, "sh", PROGRAM, "record", "--json", "--config"])
+        .arg(&session.config)
+        .env("SIMULATION", "segments=3")
+        .env("LOG", &log)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (output, fs::metadata(&log).unwrap().len())
+}
+
+/// Without a handler for the signal, the first write would end the process.
+#[test]
+fn a_limit_for_the_size_of_a_log_ends_the_log_and_not_the_recording() {
+    for redirection in [r#">>"$LOG""#, r#"2>>"$LOG""#, r#">>"$LOG" 2>&1"#] {
+        let session = Session::new();
+        let (output, size) = record_with_limit(&session, 2048, redirection);
+        assert_eq!(output.status.code(), Some(0), "{redirection}: {output:?}");
+        assert_eq!(size, 1024 * 1024);
+        assert_eq!(session.recorded().0.len(), 3);
+        if redirection.starts_with(">>") && !redirection.contains("2>") {
+            let errors = text(&output.stderr);
+            let loss = "The output is not complete, ";
+            assert!(
+                errors.contains(loss) && errors.contains(": File too large"),
+                "{errors}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_limit_for_the_size_of_files_fails_a_session_like_a_full_disk() {
+    let session = Session::new();
+    let (output, _) = record_with_limit(&session, 1, "");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let last = lines(&output.stdout).pop().unwrap();
+    assert_eq!(last["event"], "error");
+    let message = last["message"].as_str().unwrap();
+    assert!(
+        message.contains("FileTooLarge") || message.contains("File too large"),
+        "{message}"
+    );
+}
+
+/// The simulated session ends like the real one, so that tests of the commands
+/// cannot pass because it ignores a stop.
+#[test]
+fn a_stop_ends_a_session_between_two_recordings_and_is_its_reason() {
+    for (end, reason) in [
+        (Signal::INT, "ctrl-c"),
+        (Signal::TERM, "sigterm"),
+        (Signal::HUP, "sighup"),
+    ] {
+        let session = Session::new();
+        let scenario = "segments=100000 pause-ms=1 until-stop";
+        let child = start(scenario, &session)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_all(&session, "writer-complete", 2);
+        signal(&child, end);
+        assert_eq!(end_of(child).code(), Some(0));
+        let (recordings, ..) = session.recorded();
+        assert!(recordings.len() >= 2 && recordings.len() < 100_000);
+        let log = fs::read(session.run_directory().join("runtime.jsonl")).unwrap();
+        let events = lines(&log);
+        let mut stops = events
+            .iter()
+            .filter(|event| event["event"] == "shutdown-requested");
+        assert_eq!(stops.next().unwrap()["reason"], reason);
+    }
+}
+
+#[test]
+fn the_events_have_the_settings_of_the_session() {
+    let session = Session::with("recordings", 3);
+    let edge = "front_gpio_enabled = true\nfront_gpio_active_edge = \"falling\"";
+    session.change("front_gpio_enabled = true", edge);
+    let arguments = ["record", "--config", &session.config, "--json"];
+    let events = lines(&run("", &arguments).stdout);
+    let named = |name: &str| events.iter().find(|event| event["event"] == name).unwrap();
+    assert_eq!(named("startup")["recording_capacity"], 3);
+    let request = named("request");
+    let facts = ["source", "configured_input", "recording_capacity"].map(|key| &request[key]);
+    assert_eq!(facts, [&json!("front-gpi0"), &json!("falling"), &json!(3)]);
 }
 
 #[test]
@@ -270,7 +496,7 @@ fn a_stop_that_is_asked_for_again_does_not_cut_off_the_end() {
         let (_stalled, stdout) = full_pipe();
         let scenario = "segments=3 last-invalid until-stop";
         let child = start(scenario, &session).stdout(stdout).spawn().unwrap();
-        wait_for(&session, "startup");
+        wait_for_all(&session, "writer-complete", 3);
         signal(&child, Signal::INT);
         wait_for(&session, "shutdown-complete");
         // The program now waits for its reader for a quarter of a second.
@@ -340,8 +566,11 @@ fn a_client_gets_events_only_and_the_verdict_last() {
                 "publication_failures": 0, "rejected": 0}})
     );
     // Whoever has lost the events still learns why the exit code is not 0.
-    let errors = "Not every recording is valid: 1 invalid, 0 incomplete\n";
-    assert_eq!(text(&output.stderr).lines().last(), errors.lines().next());
+    let account = format!(
+        "Not every recording is valid: 1 of 2 in {}\n  clip-0002.h5: invalid\n",
+        run_directory.display()
+    );
+    assert!(text(&output.stderr).ends_with(&account));
 }
 
 #[test]
