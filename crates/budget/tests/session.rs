@@ -9,8 +9,8 @@ use std::{
 };
 
 use cam_recorder_budget::{
-    Available, Budget, CannotRecord, EstimateTooLarge, MeasureError, ReplaceError, Shortage,
-    System, replace_pool, slot_layout,
+    Available, Budget, CannotRecord, EstimateTooLarge, MeasureError, PoolTooLarge, ReplaceError,
+    Shortage, System, replace_pool, slot_layout,
 };
 use cam_recorder_config::{DeclaredSession, Settings};
 use cam_recorder_images::{
@@ -587,7 +587,48 @@ fn a_capacity_near_the_integer_limit_is_refused_with_its_size() {
     assert_eq!(budget.shared_memory_bytes, shared);
     assert!(budget.peak_memory_bytes > shared);
     assert_eq!(budget.shortages(&everything).len(), 2);
-    assert_eq!(budget.pool_slots(), Err(EstimateTooLarge));
+    assert_eq!(
+        budget.pool_slots(),
+        Err(PoolTooLarge {
+            slots: ((1_u128 << 63) - 1) * 100_000 + 50_004,
+            bytes: shared
+        })
+    );
+}
+
+#[test]
+fn a_session_with_more_slots_than_a_pool_can_have_is_refused() {
+    let everything = Available {
+        memory_bytes: u64::MAX,
+        disk_bytes: u64::MAX,
+    };
+    let require = |width: u64, height: u64, post_trigger: u32, capacity: u32| {
+        let settings = session(
+            &format!("roi = [0, 0, {width}, {height}]"),
+            &format!(
+                "pre_trigger_frames = 0\npost_trigger_frames = {post_trigger}\n\
+                 recording_capacity = {capacity}"
+            ),
+            "",
+        );
+        let budget = Budget::new(&settings, &buffers(&settings, 1)).unwrap();
+        let required = budget.require(&everything, Path::new("/srv/takes"));
+        assert_eq!(required.is_ok(), budget.pool_slots().is_ok());
+        required
+    };
+    // 2^32 - 1 slots, then one more.
+    assert_eq!(require(1, 1, 1, u32::MAX - 4), Ok(()));
+    assert_eq!(
+        require(1, 1, 1, u32::MAX - 3).unwrap_err().to_string(),
+        "the session keeps 4294967296 groups of images (17592186044416 B) at once, \
+         more than one image pool can hold"
+    );
+    // Five slots of 2^61 bytes fit into 64 bits, but not into an address space.
+    let error = require(1 << 30, 1 << 30, 1, 1).unwrap_err();
+    assert!(matches!(
+        error,
+        CannotRecord::PoolTooLarge(PoolTooLarge { slots: 5, .. })
+    ));
 }
 
 #[test]

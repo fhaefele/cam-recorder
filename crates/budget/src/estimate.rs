@@ -148,11 +148,16 @@ impl Budget {
     }
 
     /// The number of image slots to allocate.
-    pub fn pool_slots(&self) -> Result<NonZeroU32, EstimateTooLarge> {
+    pub fn pool_slots(&self) -> Result<NonZeroU32, PoolTooLarge> {
+        let addressable = isize::try_from(self.shared_memory_bytes).is_ok();
         u32::try_from(self.slots)
             .ok()
+            .filter(|_| addressable)
             .and_then(NonZeroU32::new)
-            .ok_or(EstimateTooLarge)
+            .ok_or(PoolTooLarge {
+                slots: self.slots,
+                bytes: self.shared_memory_bytes,
+            })
     }
 
     /// Everything the machine has too little of.
@@ -175,20 +180,22 @@ impl Budget {
 
     /// Refuses a session that does not fit or whose size is not fully known.
     ///
+    /// After this, [`Self::pool_slots`] succeeds.
+    ///
     /// `directory` is the one of the session, for the message.
     pub fn require(&self, available: &Available, directory: &Path) -> Result<(), CannotRecord> {
         if let Some(hardware_id) = self.unknown_buffer_counts.first() {
             return Err(CannotRecord::UnknownBufferCount(hardware_id.clone()));
         }
         let shortages = self.shortages(available);
-        if shortages.is_empty() {
-            Ok(())
-        } else {
-            Err(CannotRecord::Shortages {
+        if !shortages.is_empty() {
+            return Err(CannotRecord::Shortages {
                 directory: directory.to_owned(),
                 shortages,
-            })
+            });
         }
+        self.pool_slots().map_err(CannotRecord::PoolTooLarge)?;
+        Ok(())
     }
 }
 
@@ -265,6 +272,7 @@ pub enum CannotRecord {
         directory: PathBuf,
         shortages: Vec<Shortage>,
     },
+    PoolTooLarge(PoolTooLarge),
 }
 
 impl fmt::Display for CannotRecord {
@@ -286,11 +294,33 @@ impl fmt::Display for CannotRecord {
                 }
                 Ok(())
             }
+            Self::PoolTooLarge(error) => error.fmt(f),
         }
     }
 }
 
 impl Error for CannotRecord {}
+
+/// The session needs an image pool that no machine can have, however much memory
+/// it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolTooLarge {
+    pub slots: u128,
+    pub bytes: u128,
+}
+
+impl fmt::Display for PoolTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the session keeps {} groups of images ({} B) at once, \
+             more than one image pool can hold",
+            self.slots, self.bytes
+        )
+    }
+}
+
+impl Error for PoolTooLarge {}
 
 /// The session needs more memory than can be counted or addressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
