@@ -43,6 +43,8 @@ pub struct Emulator {
     pub features: Vec<u32>,
     pub marks_pastes: bool,
     normal: (Vec<u32>, bool),
+    /// Typed right before every answer about the kind of terminal.
+    pub typed_before_answer: &'static str,
     output: Vec<u8>,
     child: Child,
     reports: File,
@@ -103,6 +105,7 @@ impl Emulator {
             normal: (features.clone(), marks_pastes),
             features,
             marks_pastes,
+            typed_before_answer: "",
             output: Vec::new(),
             child,
             reports: reports.into(),
@@ -253,7 +256,7 @@ impl Emulator {
         };
         match sequence {
             _ if self.protocol == Protocol::Silent => {}
-            "c" => self.press("\x1b[?62;4c"),
+            "c" => self.press(&format!("{}\x1b[?62;4c", self.typed_before_answer)),
             "?2004$p" => self.press(if self.marks_pastes {
                 "\x1b[?2004;1$y"
             } else {

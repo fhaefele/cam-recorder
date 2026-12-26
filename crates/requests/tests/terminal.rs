@@ -213,15 +213,11 @@ fn a_closed_terminal_is_reported_as_such() {
 #[test]
 fn the_terminal_is_normal_while_the_recorder_is_suspended() {
     let mut terminal = open("shell ");
-    for suspend_with in [CTRL_Z, "SIGTSTP"] {
+    for _ in 0..2 {
         // Held while suspended, and released where the recorder does not see it.
         terminal.press(REQUEST);
         terminal.wait_for("request from Keyboard");
-        if suspend_with == CTRL_Z {
-            terminal.press(CTRL_Z);
-        } else {
-            terminal.signal_job(Signal::TSTP);
-        }
+        terminal.signal_job(Signal::TSTP);
         terminal.wait_for("job stopped");
         terminal.wait_for_normal_mode();
         terminal.press("fg\n");
@@ -232,6 +228,32 @@ fn the_terminal_is_normal_while_the_recorder_is_suspended() {
     terminal.wait_for("closed");
     terminal.wait_for("job ended with Some(0)");
     terminal.wait_for_normal_mode();
+}
+
+#[test]
+fn ctrl_z_during_a_session_changes_nothing() {
+    let mut terminal = open("shell ");
+    request(&mut terminal);
+    // As the protocol reports it, and as a control character, for example in a paste.
+    terminal.press(&[CTRL_Z, "\x1b[122;5:3u", "\x1a"].concat());
+    request(&mut terminal);
+    terminal.wait_for_key_mode();
+    terminal.press(CTRL_C);
+    terminal.wait_for("job ended with Some(0)");
+    terminal.wait_for_normal_mode();
+    assert!(!terminal.reported.contains(&"job stopped".to_owned()));
+}
+
+#[test]
+fn ctrl_z_while_the_terminal_is_asked_changes_nothing() {
+    let mut terminal = Emulator::start("shell ", Protocol::Complete);
+    terminal.typed_before_answer = "\x1a";
+    terminal.wait_for("open");
+    request(&mut terminal);
+    terminal.press(CTRL_C);
+    terminal.wait_for("job ended with Some(0)");
+    terminal.wait_for_normal_mode();
+    assert!(!terminal.reported.contains(&"job stopped".to_owned()));
 }
 
 #[test]
@@ -246,7 +268,7 @@ fn ctrl_z_requests_if_it_is_the_configured_key() {
 #[test]
 fn a_recorder_in_the_background_leaves_the_terminal_to_the_shell() {
     let mut terminal = open("shell ");
-    terminal.press(CTRL_Z);
+    terminal.signal_job(Signal::TSTP);
     terminal.wait_for("job stopped");
     terminal.wait_for_normal_mode();
     terminal.press("bg\n");
@@ -256,7 +278,7 @@ fn a_recorder_in_the_background_leaves_the_terminal_to_the_shell() {
     request(&mut terminal);
 
     // It can also end there.
-    terminal.press(CTRL_Z);
+    terminal.signal_job(Signal::TSTP);
     terminal.wait_for("job stopped");
     terminal.press("bg\n");
     terminal.wait_for("job in background");
@@ -268,7 +290,7 @@ fn a_recorder_in_the_background_leaves_the_terminal_to_the_shell() {
 #[test]
 fn a_window_closed_on_a_suspended_recorder_ends_it() {
     let mut terminal = open("shell ");
-    terminal.press(CTRL_Z);
+    terminal.signal_job(Signal::TSTP);
     terminal.wait_for("job stopped");
     terminal.close();
     terminal.wait_for("stop by TerminalClosed");

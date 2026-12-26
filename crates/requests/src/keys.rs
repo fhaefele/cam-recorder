@@ -26,8 +26,6 @@ pub enum KeyAction {
     Request,
     /// Ctrl+C
     Stop,
-    /// Ctrl+Z, unless it is the request key.
-    Suspend,
 }
 
 /// Finds the keys that mean something to the recorder.
@@ -99,14 +97,8 @@ impl KeyReader {
         if key.code == self.request_key {
             return self.interpret_request_key(key);
         }
-        if !key.with_ctrl || key.event != KeyEvent::Press {
-            return None;
-        }
-        match char::from_u32(key.code)? {
-            'c' => Some(KeyAction::Stop),
-            'z' => Some(KeyAction::Suspend),
-            _ => None,
-        }
+        let is_stop = key.code == u32::from('c') && key.with_ctrl && key.event == KeyEvent::Press;
+        is_stop.then_some(KeyAction::Stop)
     }
 
     fn interpret_request_key(&mut self, key: &Key) -> Option<KeyAction> {
@@ -256,9 +248,9 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_z_suspends_unless_it_requests() {
+    fn ctrl_z_means_nothing_unless_it_requests() {
         let bytes = b"\x1b[122;5u\x1b[122;5:3u";
-        assert_eq!(actions('r', bytes), [KeyAction::Suspend]);
+        assert_eq!(actions('r', bytes), []);
         assert_eq!(actions('z', bytes), [KeyAction::Request]);
     }
 

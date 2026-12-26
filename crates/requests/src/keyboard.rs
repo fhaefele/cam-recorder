@@ -12,7 +12,6 @@ use cam_recorder_config::KeyboardBinding;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
-    process::{Signal, kill_current_process_group},
     termios::isatty,
 };
 
@@ -47,8 +46,10 @@ const FOREGROUND_CHECK: Timespec = Timespec {
 /// - when this is closed or dropped, also by an error or a panic;
 /// - when a signal ends the process, except for `SIGKILL`, and when the process
 ///   calls [`std::process::exit`];
-/// - while the recorder is suspended. Ctrl+Z suspends it like any other program,
-///   unless it is the configured key. Nobody receives images in that time.
+/// - while another process has suspended the recorder with `SIGTSTP`.
+///
+/// Ctrl+Z does nothing unless it is the configured key, because nobody would receive
+/// images while the recorder is suspended.
 ///
 /// Nothing can restore the terminal after `SIGKILL`. It may then show no typed text,
 /// and it sends sequences instead of control characters until it is reset from the
@@ -291,11 +292,6 @@ impl Reader {
                     cause: StopCause::CtrlC,
                     detected,
                 })),
-                // Like a terminal without the protocol: the signal goes to the whole
-                // job, and thereby also to us.
-                KeyAction::Suspend => {
-                    let _ = kill_current_process_group(Signal::TSTP);
-                }
             }
         }
     }

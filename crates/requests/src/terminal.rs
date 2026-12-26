@@ -29,6 +29,9 @@ use crate::{
 /// How long a terminal that does not read its input may delay us.
 const WRITE_LIMIT: Duration = Duration::from_millis(250);
 
+/// Turns a special character off.
+const DISABLED: u8 = 0;
+
 /// Asks for the active features of the keyboard protocol, for the state of
 /// bracketed paste, and for the kind of terminal, which every terminal answers.
 const QUERY: &[u8] = b"\x1b[?u\x1b[?2004$p\x1b[c";
@@ -181,10 +184,11 @@ impl KeyMode {
         let before = tcgetattr(terminal.as_fd())?;
         let mut settings = before.clone();
         // Ctrl+C as a control character still makes a signal, in case the terminal
-        // falls back to it.
+        // falls back to it. Ctrl+Z must not, because it would lose a recording.
         settings.local_modes -= LocalModes::ICANON | LocalModes::ECHO;
         settings.special_codes[SpecialCodeIndex::VMIN] = 1;
         settings.special_codes[SpecialCodeIndex::VTIME] = 0;
+        settings.special_codes[SpecialCodeIndex::VSUSP] = DISABLED;
 
         let undo = Box::into_raw(Box::new(Undo {
             terminal: terminal.clone(),
