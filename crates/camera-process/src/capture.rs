@@ -1,0 +1,394 @@
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use cam_recorder_camera_protocol::{
+    BoundaryReading, CameraError, CompletedGroup, CounterReport, Deliveries, Frame, FromCameras,
+    MonotonicNanos, QuietBoundaries, StartCapture,
+};
+use cam_recorder_images::{CameraPool, SlotWriter};
+use cam_recorder_model::CameraName;
+
+use crate::{Cameras, CapturedImage, front_input, hardware::Hardware, session::Shared, spawn};
+
+/// How often a thread that waits for the next group looks whether it should stop.
+const CHECK_INTERVAL: Duration = Duration::from_millis(5);
+const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The threads between a start and a stop of the acquisition.
+///
+/// Dropping it only asks the threads to end. [`Self::end`] waits for them.
+#[derive(Debug)]
+pub struct Capture<C: Cameras> {
+    context: Arc<Context<C>>,
+    threads: Vec<JoinHandle<()>>,
+    /// Closing it ends the reading of the counters at once.
+    counters: Option<Sender<()>>,
+}
+
+#[derive(Debug)]
+struct Context<C: Cameras> {
+    hardware: Arc<Hardware<C>>,
+    shared: Arc<Shared>,
+    pool: Arc<CameraPool>,
+    ending: AtomicBool,
+    /// Images that were sent, and those that were taken from the driver and not
+    /// sent yet.
+    deliveries: Mutex<BTreeMap<CameraName, Deliveries>>,
+    /// Counts how often the capture thread began to wait with nothing in hand.
+    waits: AtomicU64,
+}
+
+impl<C: Cameras> Capture<C> {
+    /// Acquisition has started, and the pulses are stopped.
+    pub fn start(
+        hardware: &Arc<Hardware<C>>,
+        shared: &Arc<Shared>,
+        pool: Arc<CameraPool>,
+        request: StartCapture,
+    ) -> io::Result<Self> {
+        let cameras = pool.layout().shapes();
+        let deliveries = cameras.map(|(camera, _)| (camera, Deliveries::default()));
+        let context = Arc::new(Context {
+            hardware: Arc::clone(hardware),
+            shared: Arc::clone(shared),
+            deliveries: Mutex::new(deliveries.collect()),
+            pool,
+            ending: AtomicBool::new(false),
+            waits: AtomicU64::new(0),
+        });
+        let mut capture = Self {
+            context,
+            threads: Vec::new(),
+            counters: None,
+        };
+        match capture.spawn_all(request) {
+            Ok(()) => Ok(capture),
+            Err(error) => {
+                capture.end();
+                Err(error)
+            }
+        }
+    }
+
+    fn spawn_all(&mut self, request: StartCapture) -> io::Result<()> {
+        self.spawn("capture", move |context| {
+            context.deliver_groups(request.group_limit);
+        })?;
+        let (counters, closed) = channel();
+        self.counters = Some(counters);
+        self.spawn("read counters", move |context| {
+            context.report_counters(&closed);
+        })?;
+        if request.watch_front_input {
+            self.spawn("read front input", |context| {
+                let stopped = || context.ending();
+                front_input::watch(&context.hardware.cameras, stopped, &context.shared.out);
+            })?;
+        }
+        Ok(())
+    }
+
+    fn spawn(
+        &mut self,
+        name: &str,
+        work: impl FnOnce(&Context<C>) + Send + 'static,
+    ) -> io::Result<()> {
+        let context = Arc::clone(&self.context);
+        self.threads.push(spawn(name, move || work(&context))?);
+        Ok(())
+    }
+
+    /// Reads the counts until two readings agree, and at most until `limit` has
+    /// passed. The pulses must be stopped.
+    pub fn boundaries(
+        &self,
+        quiet: Duration,
+        limit: Duration,
+    ) -> Result<QuietBoundaries, CameraError> {
+        let give_up = Instant::now() + limit;
+        let capture_ended = || self.threads.first().is_none_or(JoinHandle::is_finished);
+        let mut earlier = self.context.boundary()?;
+        loop {
+            // An image that was just taken is in no count for a moment. If the
+            // capture thread begins to wait between the readings, it was not
+            // stuck in this moment during both.
+            let waits = self.context.waits.load(SeqCst);
+            self.context.sleep(quiet)?;
+            let counted = self.context.waits.load(SeqCst) != waits || capture_ended();
+            let later = self.context.boundary()?;
+            let boundaries = QuietBoundaries { earlier, later };
+            if (boundaries.settled() && counted) || Instant::now() >= give_up {
+                return Ok(boundaries);
+            }
+            earlier = boundaries.later;
+        }
+    }
+
+    /// Ends all threads. Afterwards no image is held.
+    pub fn end(mut self) {
+        self.context.ending.store(true, SeqCst);
+        self.counters = None;
+        for thread in self.threads.drain(..) {
+            // A panic has raised the alarm already.
+            let _ = thread.join();
+        }
+    }
+}
+
+impl<C: Cameras> Drop for Capture<C> {
+    fn drop(&mut self) {
+        self.context.ending.store(true, SeqCst);
+    }
+}
+
+impl<C: Cameras> Context<C> {
+    fn ending(&self) -> bool {
+        self.ending.load(SeqCst) || self.shared.alarm.raised().is_some()
+    }
+
+    /// Fails as soon as the process has to end.
+    fn sleep(&self, time: Duration) -> Result<(), CameraError> {
+        let until = Instant::now() + time;
+        while self.shared.alarm.raised().is_none() {
+            let rest = until.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(rest.min(CHECK_INTERVAL));
+        }
+        let text = "the camera process is ending";
+        Err(CameraError::NotPossibleNow(text.to_owned()))
+    }
+
+    fn deliveries(&self) -> MutexGuard<'_, BTreeMap<CameraName, Deliveries>> {
+        // Every change is complete before anything can panic.
+        self.deliveries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn boundary(&self) -> Result<BoundaryReading, CameraError> {
+        let cameras = &self.hardware.cameras;
+        // Images only move from the driver to this process, so reading in this
+        // order can count one twice but cannot leave one out.
+        let mut waiting = BTreeMap::new();
+        for (camera, _) in self.pool.layout().shapes() {
+            waiting.insert(camera, cameras.waiting_images(camera)?);
+        }
+        let mut deliveries = self.deliveries().clone();
+        for (camera, deliveries) in &mut deliveries {
+            deliveries.queued += waiting[camera];
+        }
+        Ok(BoundaryReading {
+            pulse_count: cameras.pulse_count()?,
+            cameras: deliveries,
+        })
+    }
+
+    fn deliver_groups(&self, group_limit: Duration) {
+        let mut result = Ok(true);
+        while let Ok(true) = result {
+            result = self.deliver_group(group_limit);
+        }
+        if let Err(error) = result {
+            self.shared.out.send(FromCameras::Fault(error));
+        }
+    }
+
+    /// Sends the next group. Returns false if the capture ended before that. After
+    /// an error nothing says any more which images belong together.
+    fn deliver_group(&self, limit: Duration) -> Result<bool, CameraError> {
+        // All cameras come before the first copy. A copy in between would delay
+        // the later cameras and make their driver buffers run out.
+        let Some(Received {
+            images,
+            mut frames,
+            mut result,
+        }) = self.receive_group(limit)?
+        else {
+            return Ok(false);
+        };
+        if images.is_empty() {
+            return result.map(|()| true);
+        }
+        let pulse_count = self.hardware.cameras.pulse_count().ok();
+
+        // Until a slot is free the images stay in the buffers of the driver, so a
+        // short delay of the recorder loses nothing.
+        let slot = self.shared.slots.begin(&self.pool, || self.ending());
+        let Some(mut slot) = slot.map_err(CameraError::failed)? else {
+            return Ok(false);
+        };
+        for (camera, error) in copy(&mut slot, &images) {
+            result = result.and(Err(error.clone()));
+            frames.insert(camera, Frame::Failed(error));
+        }
+        let slot = slot.finish();
+        for (_, image) in images {
+            result = result.and(image.release());
+        }
+        let delivered: Vec<_> = frames
+            .iter()
+            .filter(|(_, frame)| matches!(frame, Frame::Delivered(_)))
+            .map(|(&camera, _)| camera)
+            .collect();
+        self.shared.out.send(FromCameras::Group(CompletedGroup {
+            slot,
+            frames,
+            pulse_count,
+            finished: MonotonicNanos::now(),
+        }));
+        let mut deliveries = self.deliveries();
+        for (camera, deliveries) in &mut *deliveries {
+            deliveries.queued = 0;
+            deliveries.received += u64::from(delivered.contains(camera));
+        }
+        result.map(|()| true)
+    }
+
+    /// Takes one image of each camera, or returns `None` if the capture ends.
+    fn receive_group(
+        &self,
+        limit: Duration,
+    ) -> Result<Option<Received<C::Image<'_>>>, CameraError> {
+        let mut group = Received {
+            images: BTreeMap::new(),
+            frames: BTreeMap::new(),
+            result: Ok(()),
+        };
+        let mut deadline = None;
+        for (camera, _) in self.pool.layout().shapes() {
+            let image = loop {
+                if self.ending() {
+                    return Ok(None);
+                }
+                if group.images.is_empty() {
+                    self.waits.fetch_add(1, SeqCst);
+                }
+                let now = Instant::now();
+                let wait_until = deadline.map_or(now + CHECK_INTERVAL, |deadline: Instant| {
+                    deadline.min(now + CHECK_INTERVAL)
+                });
+                let image = self.hardware.cameras.wait_image(camera, wait_until);
+                if !matches!(image, Ok(None)) || deadline.is_some_and(|deadline| now >= deadline) {
+                    break image;
+                }
+                // Another camera may be the first one of the group.
+                if deadline.is_none() && self.other_image_waits(camera)? {
+                    deadline = Some(Instant::now() + limit);
+                }
+            };
+            deadline = deadline.or_else(|| Some(Instant::now() + limit));
+            let frame = match image {
+                Ok(Some(image)) => {
+                    let facts = image.facts().received_now();
+                    if let Some(deliveries) = self.deliveries().get_mut(&camera) {
+                        deliveries.queued = 1;
+                    }
+                    group.images.insert(camera, image);
+                    Frame::Delivered(facts)
+                }
+                Ok(None) => {
+                    let limit = limit.as_secs_f64() * 1e3;
+                    group.fail(CameraError::failed(format_args!(
+                        "{camera} delivered no image within {limit:.0} ms after the others"
+                    )));
+                    Frame::Missing
+                }
+                Err(error) => {
+                    group.fail(error.clone());
+                    Frame::Failed(error)
+                }
+            };
+            group.frames.insert(camera, frame);
+        }
+        Ok(Some(group))
+    }
+
+    fn other_image_waits(&self, camera: CameraName) -> Result<bool, CameraError> {
+        for (other, _) in self.pool.layout().shapes() {
+            if other != camera && self.hardware.cameras.waiting_images(other)? > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn report_counters(&self, closed: &Receiver<()>) {
+        let mut next = Instant::now();
+        loop {
+            let at = MonotonicNanos::now();
+            let cameras = self.pool.layout().shapes();
+            let cameras =
+                cameras.map(|(camera, _)| (camera, self.hardware.cameras.counters(camera)));
+            self.shared.out.send(FromCameras::Counters(CounterReport {
+                at,
+                cameras: cameras.collect(),
+            }));
+            next += COUNTER_INTERVAL;
+            let rest = next.saturating_duration_since(Instant::now());
+            if closed.recv_timeout(rest) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+        }
+    }
+}
+
+struct Received<I> {
+    images: BTreeMap<CameraName, I>,
+    frames: BTreeMap<CameraName, Frame>,
+    /// The first failure.
+    result: Result<(), CameraError>,
+}
+
+impl<I> Received<I> {
+    fn fail(&mut self, error: CameraError) {
+        if self.result.is_ok() {
+            self.result = Err(error);
+        }
+    }
+}
+
+/// Copies all images at once, each on its own thread, and returns those that did
+/// not fit.
+fn copy(
+    slot: &mut SlotWriter<'_>,
+    images: &BTreeMap<CameraName, impl CapturedImage>,
+) -> Vec<(CameraName, CameraError)> {
+    thread::scope(|scope| {
+        let mut copies = Vec::new();
+        let mut last = None;
+        for target in slot.images() {
+            let camera = target.camera();
+            let Some(image) = images.get(&camera) else {
+                continue;
+            };
+            let copy = move || target.fill(image.pixels());
+            if let Some((camera, copy)) = last.replace((camera, copy)) {
+                copies.push((camera, scope.spawn(copy)));
+            }
+        }
+        // This thread copies one image itself.
+        let own = last.map(|(camera, copy)| (camera, copy()));
+        let others = copies.into_iter().map(|(camera, copy)| {
+            let result = copy.join();
+            (
+                camera,
+                result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            )
+        });
+        own.into_iter()
+            .chain(others)
+            .filter_map(|(camera, result)| Some((camera, CameraError::failed(result.err()?))))
+            .collect()
+    })
+}
