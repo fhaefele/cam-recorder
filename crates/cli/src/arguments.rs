@@ -66,17 +66,23 @@ pub fn path() -> impl TypedValueParser<Value = PathBuf> {
 /// If they ask for help or the version, or if they are wrong, the answer is
 /// printed and the result is the exit code. No argument at all asks for help.
 pub fn parse<P: Parser>(arguments: &[OsString]) -> Result<P, ExitCode> {
-    let mut command = command::<P>();
+    let command = command::<P>();
     if arguments.is_empty() {
         return Err(help::<P>(&[], Color::Auto));
     }
     let wish = Wish::of(arguments, &command);
     let arguments = help_first(arguments, &command);
-    let error = match command.try_get_matches_from_mut(arguments) {
-        Ok(matches) => match P::from_arg_matches(&matches) {
-            Ok(parsed) => return Ok(parsed),
-            Err(error) => error.format(&mut command),
-        },
+    // Only an answer needs the width of the terminal, which can take long to
+    // tell it. A command that can run must not wait for that.
+    let read = |mut command: Command| {
+        let matches = command.try_get_matches_from_mut(&arguments)?;
+        P::from_arg_matches(&matches).map_err(|error| error.format(&mut command))
+    };
+    if let Ok(parsed) = read(command.clone()) {
+        return Ok(parsed);
+    }
+    let error = match read(fitted(command)) {
+        Ok(parsed) => return Ok(parsed),
         Err(error) => error,
     };
     Err(if error.use_stderr() {
@@ -95,7 +101,7 @@ pub(crate) fn command<P: CommandFactory>() -> Command {
     let command = uniform(P::command());
     // Help and usage show it, although it is not among the arguments.
     let name = command.get_name().to_owned();
-    let command = command
+    command
         .bin_name(name)
         .no_binary_name(true)
         .styles(
@@ -105,7 +111,11 @@ pub(crate) fn command<P: CommandFactory>() -> Command {
                 .literal(literal)
                 .placeholder(placeholder),
         )
-        .max_term_width(WIDEST_HELP);
+        .max_term_width(WIDEST_HELP)
+}
+
+/// Wraps the help for the terminal that shows it.
+fn fitted(command: Command) -> Command {
     if io::stdout().is_terminal() {
         command
     } else {
@@ -147,7 +157,7 @@ fn uniform(command: Command) -> Command {
 
 /// Prints the help of the program or of the command that `topic` leads to.
 pub(crate) fn help<P: CommandFactory>(topic: &[String], color: Color) -> ExitCode {
-    let mut root = command::<P>();
+    let mut root = fitted(command::<P>());
     // Tells every command its full name.
     root.build();
     let mut shown = &mut root;
@@ -213,10 +223,14 @@ impl Wish {
         let end = arguments.iter().position(|argument| argument == "--");
         let arguments = &arguments[..end.unwrap_or(arguments.len())];
         let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
-        let is_flag = |argument: &&OsString| argument.as_encoded_bytes().starts_with(b"-");
-        let streams = command.find_subcommand("record").is_some()
-            && arguments.iter().find(|argument| !is_flag(argument)) == Some(&"record".into());
-        let answer = if has("--effective-toml") {
+        let mut names = arguments.iter();
+        let command = names.find_map(|name| command.find_subcommand(name));
+        let streams = command.is_some_and(|command| command.get_name() == "record");
+        let has_toml = command.is_some_and(|command| {
+            let mut options = command.get_arguments();
+            options.any(|option| option.get_long() == Some("effective-toml"))
+        });
+        let answer = if has_toml && has("--effective-toml") {
             Answer::ErrorsOnly
         } else if !has("--json") {
             Answer::Text
@@ -315,6 +329,10 @@ mod tests {
 
     #[derive(Debug, Subcommand)]
     enum Commands {
+        Exact {
+            #[arg(long)]
+            effective_toml: bool,
+        },
         Record {
             #[arg(long, value_parser = path())]
             config: PathBuf,
@@ -352,10 +370,19 @@ mod tests {
             ("outer --json record", Color::Auto, Answer::Document),
             ("outer -- --json", Color::Auto, Answer::Text),
             (
-                "outer --json --effective-toml",
+                "exact --json --effective-toml",
                 Color::Auto,
                 Answer::ErrorsOnly,
             ),
+            // It belongs to another command.
+            ("record --json --effective-toml", Color::Auto, Answer::Event),
+            (
+                "outer --json --effective-toml",
+                Color::Auto,
+                Answer::Document,
+            ),
+            // The value of an option of the program is no command.
+            ("--port 7 record --json", Color::Auto, Answer::Event),
             (
                 "outer --color=always --color never",
                 Color::Never,

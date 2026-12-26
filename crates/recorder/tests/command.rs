@@ -156,6 +156,14 @@ fn programs_get_wrong_arguments_as_json_in_the_form_of_the_command() {
 
     // The output is reserved for a session file.
     refused(&["inspect", "--json", "--effective-toml", "x"]);
+    // These commands have no such output.
+    for (command, key) in [("record", "event"), ("list", "error"), ("check", "error")] {
+        let output = recorder(&[command, "--json", "--effective-toml"]);
+        assert_eq!(output.status.code(), Some(2));
+        let document = json_of(&output.stdout);
+        assert_eq!(document["code"], "usage_error", "{command}");
+        assert!(!document[key].is_null(), "{command}");
+    }
 }
 
 #[test]
