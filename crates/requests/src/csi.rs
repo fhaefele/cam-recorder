@@ -33,6 +33,11 @@ impl CsiReader {
         }
     }
 
+    /// Whether the last byte did not belong to a sequence that may still go on.
+    pub fn is_between_sequences(&self) -> bool {
+        self.state == State::Text
+    }
+
     /// Returns the sequence that `byte` completes.
     pub fn feed(&mut self, byte: u8) -> Option<Csi<'_>> {
         const ESCAPE: u8 = 0x1b;

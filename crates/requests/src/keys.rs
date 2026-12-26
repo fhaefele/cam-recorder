@@ -1,8 +1,9 @@
 //! Key events of the Kitty keyboard protocol.
 //!
-//! See <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>. With the two features
-//! that the recorder turns on, a key together with Ctrl arrives as
-//! `ESC [ key ; modifiers : event u`, never as a control character.
+//! See <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>. With the features that
+//! the recorder turns on, a key together with Ctrl arrives as
+//! `ESC [ key : shifted key : base key ; modifiers : event u`, never as a control
+//! character. The other two keys may be missing.
 
 use crate::{
     MonotonicNanos,
@@ -13,12 +14,16 @@ use crate::{
 /// event of that key, even if its release was never reported.
 ///
 /// A release gets lost when another window has the focus by then. Without this
-/// limit the next request would be missed. A terminal that wrongly reports a held
-/// key as many presses sends them much closer together, because the longest delay
-/// before a key repeats that desktops offer is just under 2 s.
+/// limit the next request would be missed.
+///
+/// Some terminals, such as WezTerm, report the repeats of a held key as presses. They
+/// normally come closer together, because the longest delay before a key repeats that
+/// desktops offer is just under 2 s. If the connection stalls for longer while the key
+/// is held, the next repeat counts as a new press.
 const HELD_KEY_SILENCE_NS: u64 = 2_000_000_000;
 
-/// A paste is over after this time without input, even if its end was not reported.
+/// A paste is over after this time without text, even if its end was not reported.
+/// Keys do not extend it, or pressing Ctrl+C again and again would never help.
 const PASTE_SILENCE_NS: u64 = 2_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +42,7 @@ pub struct KeyReader {
     request_key: u32,
     /// The last event of the request key while it is down.
     request_key_down: Option<MonotonicNanos>,
-    /// The last byte of a paste that is not over.
+    /// The last text of a paste that is not over.
     pasting: Option<MonotonicNanos>,
 }
 
@@ -49,6 +54,7 @@ enum KeyEvent {
 }
 
 struct Key {
+    /// The lowercase letter for a letter.
     code: u32,
     /// Ctrl and no other modifier. The two locks do not matter.
     with_ctrl: bool,
@@ -73,24 +79,31 @@ impl KeyReader {
         if byte == 0x1b {
             self.began = now;
         }
-        if let Some(last) = &mut self.pasting {
-            if now.since(*last) >= PASTE_SILENCE_NS {
-                self.pasting = None;
-            } else {
-                *last = now;
+        self.pasting = self
+            .pasting
+            .filter(|&last| now.since(last) < PASTE_SILENCE_NS);
+        let Some(sequence) = self.sequences.feed(byte) else {
+            if self.sequences.is_between_sequences() {
+                self.extend_paste(now);
             }
-        }
-        let sequence = self.sequences.feed(byte)?;
+            return None;
+        };
         match (sequence.parameters, sequence.last) {
             (b"200", b'~') => self.pasting = Some(now),
             (b"201", b'~') => self.pasting = None,
-            _ if self.pasting.is_some() => {}
-            _ => {
-                let key = Key::parse(sequence)?;
-                return self.interpret(&key).map(|action| (action, self.began));
-            }
+            _ => match Key::parse(sequence) {
+                None => self.extend_paste(now),
+                Some(_) if self.pasting.is_some() => {}
+                Some(key) => return self.interpret(&key).map(|action| (action, self.began)),
+            },
         }
         None
+    }
+
+    fn extend_paste(&mut self, now: MonotonicNanos) {
+        if let Some(last) = &mut self.pasting {
+            *last = now;
+        }
     }
 
     fn interpret(&mut self, key: &Key) -> Option<KeyAction> {
@@ -125,7 +138,7 @@ impl KeyReader {
 }
 
 impl Key {
-    /// `key[:alternatives];modifiers[:event][;text]`
+    /// `key[:shifted key[:base key]];modifiers[:event][;text]`
     fn parse(sequence: Csi<'_>) -> Option<Self> {
         const CTRL: u32 = 0b100;
         const LOCKS: u32 = 0b1100_0000;
@@ -134,7 +147,15 @@ impl Key {
             return None;
         }
         let mut fields = sequence.parameters.split(|&byte| byte == b';');
-        let code = number(fields.next()?.split(|&byte| byte == b':').next()?)?;
+        let mut keys = fields.next()?.split(|&byte| byte == b':').map(number);
+        let code = keys.next()??;
+        // On a layout without Latin letters, the key that is there on the base layout.
+        let base_code = keys.nth(1).flatten();
+        let ascii = |code: u32| u8::try_from(code).ok().filter(u8::is_ascii);
+        // Alacritty reports the capital letter with caps lock.
+        let code = ascii(code)
+            .or(base_code.and_then(ascii))
+            .map_or(code, |letter| letter.to_ascii_lowercase().into());
         let mut state = fields.next()?.split(|&byte| byte == b':');
         // The protocol adds 1 to the modifiers.
         let modifiers = number(state.next()?)?.checked_sub(1)?;
@@ -158,16 +179,16 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const SECOND: u64 = 1_000_000_000;
+    const MS: u64 = 1_000_000;
 
-    /// Feeds pieces with the second in which each arrives.
+    /// Feeds pieces with the millisecond in which each arrives.
     fn actions_at(letter: char, pieces: &[(u64, &[u8])]) -> Vec<(KeyAction, u64)> {
         let mut keys = KeyReader::new(letter);
         pieces
             .iter()
-            .flat_map(|&(second, bytes)| bytes.iter().map(move |&byte| (second, byte)))
-            .filter_map(|(second, byte)| keys.feed(byte, MonotonicNanos(second * SECOND)))
-            .map(|(action, began)| (action, began.0 / SECOND))
+            .flat_map(|&(ms, bytes)| bytes.iter().map(move |&byte| (ms, byte)))
+            .filter_map(|(ms, byte)| keys.feed(byte, MonotonicNanos(ms * MS)))
+            .map(|(action, began)| (action, began.0 / MS))
             .collect()
     }
 
@@ -192,18 +213,24 @@ mod tests {
     #[test]
     fn a_chord_held_for_long_requests_once() {
         let mut pieces = vec![(0, PRESS)];
-        pieces.extend((1..100).map(|second| (second, REPEAT)));
+        pieces.extend((1..100).map(|second| (second * 1000, REPEAT)));
         // A repeat that was labelled as a press.
-        pieces.push((100, PRESS));
+        pieces.push((100_000, PRESS));
         assert_eq!(actions_at('r', &pieces), [(KeyAction::Request, 0)]);
     }
 
     #[test]
     fn a_lost_release_does_not_cost_the_next_request() {
-        let pieces = [(0, PRESS), (1, REPEAT), (2, PRESS), (4, PRESS), (4, PRESS)];
+        let pieces = [
+            (0, PRESS),
+            (1000, REPEAT),
+            (2999, PRESS),
+            (4999, PRESS),
+            (5000, PRESS),
+        ];
         assert_eq!(
             actions_at('r', &pieces),
-            [(KeyAction::Request, 0), (KeyAction::Request, 4)]
+            [(KeyAction::Request, 0), (KeyAction::Request, 4999)]
         );
     }
 
@@ -215,6 +242,14 @@ mod tests {
             ("\x1b[114;69u", 1),            // with caps lock
             ("\x1b[114;197:1u", 1),         // with both locks
             ("\x1b[114:82:114;5:1;18u", 1), // with alternative keys and text
+            ("\x1b[82;5u", 1),              // with caps lock in Alacritty
+            ("\x1b[1082::114;5u", 1),       // Cyrillic, with the key of the base layout
+            ("\x1b[1082:1050:114;5:1u", 1),
+            ("\x1b[1082;5u", 0),
+            ("\x1b[1082:114;5u", 0),
+            ("\x1b[1082::;5u", 0),
+            ("\x1b[112::114;5u", 0), // P on another Latin layout
+            ("\x1b[82;6u", 0),
             ("\x1b[114u", 0),
             ("\x1b[114;1u", 0),
             ("\x1b[114;0u", 0),
@@ -245,6 +280,14 @@ mod tests {
     fn ctrl_c_stops_on_every_press_only() {
         let bytes = b"\x1b[99;5u\x1b[99;5:2u\x1b[99;5:3u\x1b[99;1u\x1b[99;6u";
         assert_eq!(actions('r', bytes), [KeyAction::Stop]);
+    }
+
+    #[test]
+    fn ctrl_c_stops_with_caps_lock_and_on_other_layouts() {
+        for sequence in ["\x1b[67;5u", "\x1b[1089::99;5u", "\x1b[1089:1057:99;5u"] {
+            let bytes = sequence.as_bytes();
+            assert_eq!(actions('r', bytes), [KeyAction::Stop], "{sequence:?}");
+        }
     }
 
     #[test]
@@ -279,11 +322,23 @@ mod tests {
     fn a_paste_without_an_end_does_not_block_the_keyboard() {
         let pieces: [(u64, &[u8]); 4] = [
             (0, b"\x1b[200~abc"),
-            (1, PRESS),
-            (2, b"def"),
-            (4, b"\x1b[99;5u"),
+            (1000, PRESS),
+            (1500, b"def\x1b[A"),
+            (3500, b"\x1b[99;5u"),
         ];
-        assert_eq!(actions_at('r', &pieces), [(KeyAction::Stop, 4)]);
+        assert_eq!(actions_at('r', &pieces), [(KeyAction::Stop, 3500)]);
+    }
+
+    #[test]
+    fn keys_do_not_extend_a_paste_without_an_end() {
+        const CTRL_C: &[u8] = b"\x1b[99;5u";
+        let pieces: [(u64, &[u8]); 4] = [
+            (0, b"\x1b[200~abc"),
+            (1000, CTRL_C),
+            (1900, CTRL_C),
+            (2100, CTRL_C),
+        ];
+        assert_eq!(actions_at('r', &pieces), [(KeyAction::Stop, 2100)]);
     }
 
     /// Input whose meaning is known without parsing it.
@@ -396,9 +451,9 @@ mod tests {
             bytes in prop::collection::vec(any::<u8>(), 0..400)
         ) {
             let mut pieces: Vec<(u64, &[u8])> = vec![(0, &bytes)];
-            pieces.push((10, PRESS));
+            pieces.push((10_000, PRESS));
             let actions = actions_at('r', &pieces);
-            prop_assert_eq!(actions.last(), Some(&(KeyAction::Request, 10)));
+            prop_assert_eq!(actions.last(), Some(&(KeyAction::Request, 10_000)));
         }
     }
 }
