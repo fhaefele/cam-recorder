@@ -752,6 +752,32 @@ fn a_process_that_survives_its_kill_keeps_its_slots_and_the_board() {
     assert_cleaned_up(&bench, &mut supervisor);
 }
 
+#[test]
+fn image_slots_are_asked_back_only_from_a_process_that_has_them() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    assert_eq!(process.request_pool(), Err(RequestError::NoPool));
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    // It fills them at the moment.
+    process.request_pool().unwrap();
+    loop {
+        match next(&mut process).unwrap() {
+            Event::Group(_) | Event::Started(Ok(_)) => {}
+            Event::PoolReturned(Err(CameraError::NotPossibleNow(_))) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    process.stop_capture(STOP).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    process.request_pool().unwrap();
+    assert!(process.pool().is_some(), "it still has them");
+    let event = next(&mut process).unwrap();
+    assert!(matches!(event, Event::PoolReturned(Ok(_))), "{event:?}");
+    assert_eq!(process.request_pool(), Err(RequestError::NoPool));
+}
+
 /// What a camera process can send, with wrong answers and damaged messages.
 fn messages() -> impl Strategy<Value = Vec<u8>> {
     let failed = || CameraError::Failed("synthetic".to_owned());

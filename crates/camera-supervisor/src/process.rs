@@ -141,6 +141,8 @@ impl Error for Failure {}
 pub enum RequestError {
     /// An earlier request of this kind has no answer yet.
     NotAnsweredYet(Operation),
+    /// The process has no image slots.
+    NoPool,
     TooLong(MessageTooLong),
 }
 
@@ -150,6 +152,7 @@ impl fmt::Display for RequestError {
             Self::NotAnsweredYet(operation) => {
                 write!(f, "the camera process is still {operation}")
             }
+            Self::NoPool => f.write_str("the camera process has no image slots"),
             Self::TooLong(error) => error.fmt(f),
         }
     }
@@ -283,7 +286,7 @@ impl<'a> CameraProcess<'a> {
     /// Lets the process fill the slots of the pool, now and whenever one becomes
     /// free, until the pool is requested back.
     pub fn hand_over(&mut self, pool: ImagePool) -> Result<(), HandOverRefused> {
-        let reason = if self.pool.is_some() || self.expected.has(Operation::TakePool) {
+        let reason = if self.pool.is_some() {
             Some("the camera process has image slots already")
         } else if pool.usage().granted > 0 {
             Some("another camera process has slots of this pool")
@@ -336,6 +339,9 @@ impl<'a> CameraProcess<'a> {
     /// Asks for the pool while no capture runs. Answered by
     /// [`Event::PoolReturned`].
     pub fn request_pool(&mut self) -> Result<(), RequestError> {
+        if self.pool.is_none() {
+            return Err(RequestError::NoPool);
+        }
         let limit = self.supervisor.limits.pool;
         self.request(Operation::ReturnPool, limit, ToCameras::ReturnPool)?;
         self.granting = false;
@@ -543,18 +549,16 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::PoolReturned(result) => {
                 self.answered(Operation::ReturnPool)?;
-                match (result, self.pool.take()) {
-                    (Ok(()), Some(pool)) => {
+                // It was there when it was requested, and nothing else takes it.
+                let pool = self.pool.take().ok_or("image slots that it did not have")?;
+                match result {
+                    Ok(()) => {
                         pool.reclaim_granted();
                         Event::PoolReturned(Ok(pool))
                     }
-                    (Ok(()), None) => {
-                        let text = "the camera process has no image slots".to_owned();
-                        Event::PoolReturned(Err(CameraError::NotPossibleNow(text)))
-                    }
-                    (Err(error), pool) => {
-                        self.granting = pool.is_some();
-                        self.pool = pool;
+                    Err(error) => {
+                        self.granting = true;
+                        self.pool = Some(pool);
                         Event::PoolReturned(Err(error))
                     }
                 }
