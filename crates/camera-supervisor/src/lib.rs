@@ -55,6 +55,7 @@
 
 mod child;
 mod clean_up;
+mod expectations;
 mod inbox;
 mod output;
 mod process;
@@ -86,7 +87,8 @@ pub use process::{
 /// How long the board may write after its process was killed.
 const BOARD_SETTLES: Duration = Duration::from_secs(1);
 
-/// How long the recorder waits for each step.
+/// How long the recorder waits for each step. A step begins when those before it are
+/// done, and time in which the recorder itself was late does not count.
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// From the start of the program to its version.
@@ -95,12 +97,14 @@ pub struct Limits {
     /// Taking or returning the image pool.
     pub pool: Duration,
     pub start: Duration,
-    /// Between two groups while pulses come, in addition to two frame periods.
+    /// Between two groups while pulses come, in addition to two frame periods and to
+    /// the limit for the images of one group in the request.
     pub group: Duration,
     /// In addition to the limit in the request.
     pub stop: Duration,
     /// In addition to the length of a pulse.
     pub acknowledgement: Duration,
+    /// After everything that was asked before is done.
     pub close: Duration,
     /// From the last message or the closed connection to the end of the process.
     pub exit: Duration,

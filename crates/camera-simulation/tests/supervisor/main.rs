@@ -1,5 +1,6 @@
 //! The supervisor with simulated cameras and with programs that break the rules.
 
+mod limits;
 mod recorder;
 mod session;
 #[path = "../support/mod.rs"]

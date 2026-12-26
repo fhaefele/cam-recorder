@@ -1,0 +1,255 @@
+use std::time::{Duration, Instant};
+
+use crate::Operation;
+
+/// Time between two looks at the messages, or age of a message, from which on the
+/// recorder was not up to date.
+///
+/// It is shorter than the time for which messages are read ahead, so an answer
+/// that waits unread always shows as an old message before it.
+const LATE: Duration = Duration::from_millis(500);
+/// How long a wait may last so that the time still counts.
+pub const LONGEST_WAIT: Duration = Duration::from_millis(100);
+
+/// What the camera process has to do, and how much time it has left for each.
+///
+/// One rule decides which time counts: that in which the process was busy with this
+/// request, and in which the recorder would have seen the answer.
+///
+/// - The process does requests of the same kind one after the other. So the time of
+///   a request begins when those before it are answered, and nothing else changes
+///   it.
+/// - While the recorder is late, no time counts, because the answer can wait
+///   unread. Afterwards there is time to read it.
+#[derive(Debug)]
+pub struct Expectations {
+    /// In the order of the requests.
+    waiting: Vec<Expectation>,
+    looked: Instant,
+}
+
+#[derive(Debug)]
+struct Expectation {
+    operation: Operation,
+    left: Duration,
+}
+
+/// The part of the camera process that does an operation, one at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Worker {
+    Cameras,
+    Images,
+    Slots,
+    Acknowledgement,
+}
+
+fn worker(operation: Operation) -> Worker {
+    match operation {
+        Operation::Open
+        | Operation::Start
+        | Operation::Stop
+        | Operation::ReturnPool
+        | Operation::Close => Worker::Cameras,
+        Operation::DeliverGroup => Worker::Images,
+        Operation::TakePool => Worker::Slots,
+        Operation::RaiseAcknowledgement | Operation::LowerAcknowledgement => {
+            Worker::Acknowledgement
+        }
+    }
+}
+
+impl Expectations {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            waiting: Vec::new(),
+            looked: now,
+        }
+    }
+
+    pub fn has(&self, operation: Operation) -> bool {
+        let mut waiting = self.waiting.iter();
+        waiting.any(|expected| expected.operation == operation)
+    }
+
+    /// Expects an operation, or begins its time anew.
+    pub fn expect(&mut self, operation: Operation, limit: Duration, now: Instant) {
+        // The time until now was not for this one.
+        self.look(Duration::ZERO, now);
+        let mut waiting = self.waiting.iter_mut();
+        match waiting.find(|expected| expected.operation == operation) {
+            Some(expected) => expected.left = limit,
+            None => self.waiting.push(Expectation {
+                operation,
+                left: limit,
+            }),
+        }
+    }
+
+    /// Returns whether it was expected.
+    pub fn end(&mut self, operation: Operation) -> bool {
+        let before = self.waiting.len();
+        self.waiting
+            .retain(|expected| expected.operation != operation);
+        self.waiting.len() < before
+    }
+
+    /// Leaves an operation at most this much time.
+    pub fn shorten(&mut self, operation: Operation, limit: Duration) {
+        for expected in &mut self.waiting {
+            if expected.operation == operation {
+                expected.left = expected.left.min(limit);
+            }
+        }
+    }
+
+    /// Counts the time since the last call. `age` is how long the message has waited
+    /// that the recorder has just taken, or zero if there was none.
+    pub fn look(&mut self, age: Duration, now: Instant) {
+        let passed = now.saturating_duration_since(self.looked);
+        self.looked = now;
+        let late = passed > LATE || age > LATE;
+        for index in self.running() {
+            let left = &mut self.waiting[index].left;
+            *left = if late {
+                (*left).max(LATE)
+            } else {
+                left.saturating_sub(passed)
+            };
+        }
+    }
+
+    /// The operation whose time ends first, and what is left of it.
+    pub fn next(&self) -> Option<(Operation, Duration)> {
+        let running = self.running().into_iter();
+        let running = running.map(|index| &self.waiting[index]);
+        running
+            .min_by_key(|expected| expected.left)
+            .map(|expected| (expected.operation, expected.left))
+    }
+
+    /// The first operation of each worker.
+    fn running(&self) -> Vec<usize> {
+        let worker = |index: usize| worker(self.waiting[index].operation);
+        let is_first = |&index: &usize| (0..index).all(|before| worker(before) != worker(index));
+        (0..self.waiting.len()).filter(is_first).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A recorder that always looks in time, on a clock of its own.
+    struct Clock {
+        now: Instant,
+        expected: Expectations,
+    }
+
+    impl Clock {
+        fn new() -> Self {
+            let now = Instant::now();
+            Self {
+                now,
+                expected: Expectations::new(now),
+            }
+        }
+
+        fn expect(&mut self, operation: Operation, milliseconds: u64) {
+            let limit = Duration::from_millis(milliseconds);
+            self.expected.expect(operation, limit, self.now);
+        }
+
+        /// Without a message.
+        fn pass(&mut self, milliseconds: u64) {
+            for _ in 0..milliseconds {
+                self.now += Duration::from_millis(1);
+                self.expected.look(Duration::ZERO, self.now);
+            }
+        }
+
+        fn pause(&mut self, milliseconds: u64) {
+            self.now += Duration::from_millis(milliseconds);
+            self.expected.look(Duration::ZERO, self.now);
+        }
+
+        fn next(&self) -> Option<(Operation, u128)> {
+            let next = self.expected.next();
+            next.map(|(operation, left)| (operation, left.as_millis()))
+        }
+    }
+
+    #[test]
+    fn the_time_of_a_request_begins_after_those_before_it() {
+        let mut clock = Clock::new();
+        clock.expect(Operation::Open, 8000);
+        clock.expect(Operation::Close, 5000);
+        clock.pass(7000);
+        assert_eq!(clock.next(), Some((Operation::Open, 1000)));
+        assert!(clock.expected.end(Operation::Open));
+        assert_eq!(clock.next(), Some((Operation::Close, 5000)));
+        clock.pass(5000);
+        assert_eq!(clock.next(), Some((Operation::Close, 0)));
+        assert!(!clock.expected.end(Operation::Open));
+    }
+
+    #[test]
+    fn different_parts_of_the_process_have_their_own_times() {
+        let mut clock = Clock::new();
+        clock.expect(Operation::Start, 3000);
+        clock.pass(1000);
+        clock.expect(Operation::RaiseAcknowledgement, 1500);
+        clock.expect(Operation::LowerAcknowledgement, 700);
+        clock.pass(500);
+        assert_eq!(clock.next(), Some((Operation::RaiseAcknowledgement, 1000)));
+        clock.expected.end(Operation::RaiseAcknowledgement);
+        assert_eq!(clock.next(), Some((Operation::LowerAcknowledgement, 700)));
+        clock.expected.end(Operation::LowerAcknowledgement);
+        assert_eq!(clock.next(), Some((Operation::Start, 1500)));
+    }
+
+    #[test]
+    fn time_in_which_the_recorder_was_late_does_not_count() {
+        let mut clock = Clock::new();
+        clock.expect(Operation::RaiseAcknowledgement, 1000);
+        clock.pass(400);
+        clock.pause(60_000);
+        assert_eq!(clock.next(), Some((Operation::RaiseAcknowledgement, 600)));
+        clock.pass(599);
+        // An answer can still be unread behind an old message.
+        let now = clock.now + Duration::from_millis(1);
+        clock.expected.look(Duration::from_millis(900), now);
+        let left = clock.expected.next().unwrap().1;
+        assert_eq!(left, LATE);
+        clock.now = now;
+        clock.pass(500);
+        assert_eq!(clock.next(), Some((Operation::RaiseAcknowledgement, 0)));
+    }
+
+    #[test]
+    fn a_recorder_that_only_looks_now_and_then_still_notices_a_hang() {
+        let mut clock = Clock::new();
+        clock.expect(Operation::DeliverGroup, 2000);
+        for _ in 0..5 {
+            clock.pause(400);
+        }
+        assert_eq!(clock.next(), Some((Operation::DeliverGroup, 0)));
+    }
+
+    #[test]
+    fn only_the_operation_itself_changes_its_time() {
+        let mut clock = Clock::new();
+        clock.expect(Operation::DeliverGroup, 2000);
+        clock.expect(Operation::Stop, 6000);
+        clock.pass(1000);
+        clock.expect(Operation::DeliverGroup, 2000);
+        clock
+            .expected
+            .shorten(Operation::Stop, Duration::from_millis(9000));
+        clock.expected.end(Operation::DeliverGroup);
+        assert_eq!(clock.next(), Some((Operation::Stop, 5000)));
+        clock
+            .expected
+            .shorten(Operation::Stop, Duration::from_millis(100));
+        assert_eq!(clock.next(), Some((Operation::Stop, 100)));
+    }
+}
