@@ -127,9 +127,9 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
         Err(error) => report(format!("not closed: {error}")),
     }
     if reaction == "slow end" {
-        // Until the test has sent more signals.
-        while !matches!(inputs.recv()?, Input::Stop(stop) if format!("{:?}", stop.cause) == "Sigterm")
-        {
+        // The test sends each of the three signals once more, in no certain order.
+        for _ in 0..3 {
+            inputs.recv()?;
         }
         report("finished");
     }

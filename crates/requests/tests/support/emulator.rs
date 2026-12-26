@@ -75,6 +75,7 @@ impl Emulator {
         )
         .unwrap();
         fcntl_setfl(&screen, OFlags::NONBLOCK).unwrap();
+        let before = tcgetattr(&program_side).unwrap();
 
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
@@ -96,7 +97,7 @@ impl Emulator {
         fcntl_setfl(&reports, OFlags::NONBLOCK).unwrap();
         Self {
             screen: Some(screen.into()),
-            before: tcgetattr(&program_side).unwrap(),
+            before,
             program_side: Some(program_side),
             protocol,
             normal: (features.clone(), marks_pastes),
@@ -127,8 +128,9 @@ impl Emulator {
     }
 
     pub fn signal_job(&self, signal: Signal) {
-        let job = self.reported[0].strip_prefix("job ").unwrap();
-        kill_process(Pid::from_raw(job.parse().unwrap()).unwrap(), signal).unwrap();
+        let number = |report: &String| report.strip_prefix("job ")?.parse().ok();
+        let job = self.reported.iter().find_map(number).unwrap();
+        kill_process(Pid::from_raw(job).unwrap(), signal).unwrap();
     }
 
     /// Waits for a report that comes after the last one that was waited for.
