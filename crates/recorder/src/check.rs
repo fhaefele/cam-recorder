@@ -1,9 +1,12 @@
 //! `check`: whether a session could be recorded now.
 
 mod report;
+mod required;
+
+pub use required::required_comparisons;
 
 use crate::{Cameras, session::load_session};
-use cam_recorder_budget::ThisMachine;
+use cam_recorder_budget::{MeasureError, ThisMachine};
 use cam_recorder_cli::{ColorArgument, console, path};
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::{Failure, Outcome, error_text};
@@ -14,6 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -44,6 +48,10 @@ pub(crate) struct Arguments {
 /// How the connected hardware compares with a session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HardwareFindings {
+    /// Everything that was compared, whether it fits or not. A session is ready
+    /// only if all of [`required_comparisons`] are here, because what nobody has
+    /// compared is unknown. Without a camera, its other comparisons can be left
+    /// out, and the same goes for the board and for unknown capabilities.
     pub comparisons: Vec<Comparison>,
     /// The image buffers of each camera by hardware ID, as far as known.
     pub buffer_counts: BTreeMap<String, u64>,
@@ -102,18 +110,18 @@ fn check<'a>(
         .compare(session, camera_output)
         .map_err(|error| error.into_failure(INTERRUPTED))?;
     let directory = session.session.directory();
-    let (output, existing) = try_output(directory);
+    let (output, disk) = try_output(directory);
     let settings = session.session.settings();
     Ok(Report {
         session,
-        resources: Resources::new(settings, &hardware.buffer_counts, &ThisMachine, &existing),
+        resources: Resources::new(settings, &hardware.buffer_counts, &ThisMachine, disk),
         comparisons: hardware.comparisons,
         output,
     })
 }
 
 /// Tries to store a file and also returns the closest directory that exists.
-fn try_output(directory: &Path) -> (Output, PathBuf) {
+fn try_output(directory: &Path) -> (Output, Result<PathBuf, MeasureError>) {
     let error = match check_output(directory) {
         Ok(access) => {
             let output = Output {
@@ -121,7 +129,7 @@ fn try_output(directory: &Path) -> (Output, PathBuf) {
                 problem: None,
                 retained: None,
             };
-            return (output, access.probed);
+            return (output, Ok(access.probed));
         }
         Err(error) => error,
     };
@@ -142,6 +150,30 @@ fn try_output(directory: &Path) -> (Output, PathBuf) {
         problem: Some(problem),
         retained,
     };
-    let existing = directory.ancestors().find(|path| path.is_dir());
-    (output, existing.unwrap_or(directory).to_owned())
+    let disk = nearest_existing(directory).map_err(|source| MeasureError::Disk {
+        directory: directory.to_owned(),
+        source,
+    });
+    (output, disk)
+}
+
+/// The recordings would go to the disk of this directory. Only what is certainly
+/// missing is skipped: something that cannot be reached can be a link or a mount
+/// that leads to another disk.
+fn nearest_existing(directory: &Path) -> io::Result<PathBuf> {
+    for path in directory.ancestors() {
+        match fs::metadata(path) {
+            Ok(found) if found.is_dir() => return Ok(path.to_owned()),
+            Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
+            Err(error) => {
+                let is_missing = error.kind() == io::ErrorKind::NotFound
+                    // Otherwise this is a link that leads nowhere.
+                    && fs::symlink_metadata(path).is_err();
+                if !is_missing {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
 }

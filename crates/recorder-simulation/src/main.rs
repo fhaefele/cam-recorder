@@ -11,7 +11,7 @@ mod session;
 use cam_recorder::{
     Board, Camera, Cameras, Capabilities, Comparison, Controls, DiscoveryError, FinishedSession,
     FrameTriggerCapabilities, GpioRouting, HardwareFindings, Inventory, NumericRange, RecordError,
-    RecordProblem,
+    RecordProblem, required_comparisons,
 };
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::RecordStatus;
@@ -94,23 +94,32 @@ impl Cameras for Simulated {
         camera_output: &mut String,
     ) -> Result<HardwareFindings, DiscoveryError> {
         self.discover(camera_output)?;
+        let settings = session.session.settings();
+        let is_missing =
+            |name: &str| self.scenario.has("camera-missing") && name.starts_with("camera2.");
         let mut findings = HardwareFindings::default();
-        for (name, camera) in &session.session.settings().cameras {
-            let found = !self.scenario.has("camera-missing") || name.to_string() == "camera1";
-            let actual = if found {
-                json!([camera.hardware_id])
-            } else {
-                json!([])
-            };
+        for name in required_comparisons(settings) {
+            let camera = settings.cameras.iter().find_map(|(camera, settings)| {
+                (name == format!("{camera}.hardware_id")).then_some(&settings.hardware_id)
+            });
+            let passed = !is_missing(&name);
+            if !passed && camera.is_none() {
+                continue;
+            }
+            // Everything but the serial number of a camera fits without a value.
+            let expected = camera.map_or(json!("synthetic"), |id| json!(id));
+            let actual = if passed { json!([expected]) } else { json!([]) };
             findings.comparisons.push(Comparison {
-                name: format!("{name}.hardware_id"),
-                expected: camera.hardware_id.clone().into(),
+                name,
+                expected,
                 actual,
-                passed: found,
+                passed,
                 exclusive_minimum: None,
                 unit: None,
             });
-            if found {
+        }
+        for (name, camera) in &settings.cameras {
+            if !is_missing(&format!("{name}.")) {
                 findings
                     .buffer_counts
                     .insert(camera.hardware_id.clone(), 10);

@@ -1,6 +1,7 @@
 //! `list`, `check` and what all commands have in common.
 
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 /// Every command can be asked for its output in every form.
 #[test]
@@ -170,7 +171,7 @@ fn a_check_reports_everything_and_changes_nothing() {
         json!({"record": {"status": "ready", "reasons": []}})
     );
     assert_eq!(
-        document["hardware_comparisons"][1],
+        document["hardware_comparisons"][23],
         json!({"name": "camera2.hardware_id", "expected": "cam-right", "actual": ["cam-right"],
             "passed": true})
     );
@@ -208,7 +209,7 @@ fn a_check_reports_everything_and_changes_nothing() {
     for line in [
         "Recording readiness  READY\n",
         "  Session: 2 cameras at 125.0 Hz  /  40 pre + 85 post frames\n",
-        "  Hardware checks: 2/2 passed\n",
+        "  Hardware checks: 43/43 passed\n",
         "  Timing checks: 3/3 passed\n",
         "/recordings)  record will create this directory\n",
         "  Disk per recording: 114.4 MiB estimated / ",
@@ -229,14 +230,17 @@ fn a_check_says_what_is_missing_and_prefers_the_hardware_as_the_outcome() {
     let reasons = &document["operations"]["record"]["reasons"];
     assert_eq!(
         *reasons,
-        json!(["configured hardware or camera capabilities do not support this session"])
+        json!([
+            "configured hardware or camera capabilities do not support this session",
+            "acquisition buffer count unavailable for cam-right"
+        ])
     );
     let resources = &document["recording_resources"];
     assert_eq!(resources["acquisition_buffer_bytes_complete"], false);
     let output = run("camera-missing", &["check", "--config", &session.config]);
     let shown = text(&output.stdout);
     assert!(shown.starts_with("Recording readiness  NOT READY\n"));
-    assert!(shown.contains("  Hardware checks: 1/2 passed\n"));
+    assert!(shown.contains("  Hardware checks: 23/24 passed\n"));
     assert!(shown.contains(
         "\nHardware comparisons\n  FAIL  camera2.hardware_id  (expected cam-right, found none)\n"
     ));
@@ -260,21 +264,22 @@ fn a_check_says_what_is_missing_and_prefers_the_hardware_as_the_outcome() {
     assert!(shortages[1].starts_with("record estimate exceeds free disk space ("));
     let (code, document) = check(&session, "camera-missing");
     assert_eq!(code, Some(3));
-    assert_eq!(reasons(&document).len(), 3);
+    assert_eq!(reasons(&document).len(), 4);
 
     let session = Session::with("session.toml/below-a-file", 1);
-    for (scenario, code, name, count) in [
-        ("", 1, "resources_unavailable", 1),
-        ("camera-missing", 3, "hardware_unavailable", 2),
+    for (scenario, code, name, compared, count) in [
+        ("", 1, "resources_unavailable", 43, 2),
+        ("camera-missing", 3, "hardware_unavailable", 24, 4),
     ] {
         let (exit_code, document) = check(&session, scenario);
         assert_eq!((exit_code, &document["code"]), (Some(code), &json!(name)));
         assert_eq!(
             document["hardware_comparisons"].as_array().unwrap().len(),
-            2
+            compared
         );
         let reasons = reasons(&document);
-        assert_eq!(reasons.len(), count);
+        assert_eq!(reasons.len(), count, "{reasons:?}");
+        assert!(reasons[0].starts_with("Cannot measure free disk space at "));
         let expected = "Cannot access recording directory ";
         assert!(reasons[count - 1].starts_with(expected), "{reasons:?}");
         assert_eq!(
@@ -300,7 +305,7 @@ fn a_check_on_a_read_only_disk_still_reports_everything() {
         return;
     };
     let session = Session::with(directory, 1);
-    for (scenario, code, count) in [("camera-missing", 3, 3), ("", 1, 2)] {
+    for (scenario, code, compared, count) in [("camera-missing", 3, 24, 4), ("", 1, 43, 2)] {
         let (exit_code, document) = check(&session, scenario);
         assert_eq!(exit_code, Some(code));
         let reasons = &document["operations"]["record"]["reasons"];
@@ -316,11 +321,44 @@ fn a_check_on_a_read_only_disk_still_reports_everything() {
         let probe = reasons.last().unwrap().as_str().unwrap();
         assert!(probe.starts_with("Cannot prepare ") && probe.contains("Read-only file system"));
         let comparisons = document["hardware_comparisons"].as_array().unwrap();
-        assert_eq!(comparisons.len(), 2);
+        assert_eq!(comparisons.len(), compared);
         assert_eq!(document["output_access"]["status"], "failed");
         assert_eq!(
             document["recording_resources"]["free_disk_bytes"],
             Value::Null
         );
     }
+}
+
+/// What is below it can be a link to another disk, so the free space of this one
+/// says nothing.
+#[test]
+fn a_directory_that_cannot_be_entered_leaves_the_free_space_unknown() {
+    let session = Session::with("locked/link/recordings", 1);
+    let locked = session.directory.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    std::os::unix::fs::symlink("/dev/shm", locked.join("link")).unwrap();
+    let allow = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0);
+    if fs::read_dir(&locked).is_ok() {
+        // The macros would hide this in a test that succeeds.
+        let note = b"skipped: this user can enter every directory\n";
+        io::stderr().write_all(note).unwrap();
+        return;
+    }
+    let (code, document) = check(&session, "");
+    allow(0o700);
+    assert_eq!(code, Some(1));
+    let resources = &document["recording_resources"];
+    assert_eq!(resources["free_disk_bytes"], Value::Null);
+    let reasons = document["operations"]["record"]["reasons"]
+        .as_array()
+        .unwrap();
+    assert_eq!(reasons.len(), 2);
+    let disk = reasons[0].as_str().unwrap();
+    assert!(
+        disk.starts_with("Cannot measure free disk space at "),
+        "{disk}"
+    );
+    assert!(disk.contains("Permission denied"), "{disk}");
 }
