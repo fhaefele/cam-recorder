@@ -1,15 +1,13 @@
-//! The names in a run directory. Nothing is opened here.
+//! The names in a run directory and the way from a name to its file.
 
+use cam_recorder_recording::open_regular_no_link;
 use std::{
     ffi::OsString,
-    fs::{self, FileType, Metadata},
+    fs::{self, File, FileType, Metadata},
     io,
     path::Path,
     time::SystemTime,
 };
-
-/// More than a recorder can need. The memory for each is bounded.
-pub(crate) const MAX_ENTRIES: usize = 65_536;
 
 pub(crate) const LOG_NAME: &str = "runtime.jsonl";
 
@@ -19,7 +17,7 @@ pub(crate) const LOG_NAME: &str = "runtime.jsonl";
 pub(crate) struct Listing {
     /// In the order of their names.
     pub(crate) entries: Vec<Entry>,
-    /// Whether there are more than [`MAX_ENTRIES`].
+    /// Whether there are more than the limit.
     pub(crate) is_cut: bool,
 }
 
@@ -41,6 +39,9 @@ pub(crate) enum EntryKind {
 pub(crate) struct FileState {
     pub(crate) bytes: u64,
     modified: Option<SystemTime>,
+    /// When anything about the file changed, in seconds and nanoseconds. Unlike
+    /// `modified` nobody can set it. Nothing if the system does not tell it.
+    changed: Option<(i64, i64)>,
     /// The same for two names of one file, where the system tells it.
     pub(crate) identity: Option<(u64, u64)>,
 }
@@ -57,10 +58,10 @@ pub(crate) enum Purpose {
 }
 
 impl Listing {
-    pub(crate) fn of(directory: &Path) -> io::Result<Self> {
+    pub(crate) fn of(directory: &Path, max_entries: usize) -> io::Result<Self> {
         let mut listing = Self::default();
         for entry in fs::read_dir(directory)? {
-            if listing.entries.len() == MAX_ENTRIES {
+            if listing.entries.len() == max_entries {
                 listing.is_cut = true;
                 break;
             }
@@ -78,6 +79,30 @@ impl Listing {
     }
 }
 
+impl Listing {
+    pub(crate) fn log(&self) -> Option<&FileState> {
+        let log = self.entries.iter().find(|entry| entry.name == LOG_NAME)?;
+        match &log.kind {
+            EntryKind::File(state) => Some(state),
+            _ => None,
+        }
+    }
+}
+
+/// Opens the file that was listed, or finds nothing if another one has its name.
+pub(crate) fn open_listed(path: &Path, listed: &FileState) -> io::Result<File> {
+    let gone = || io::Error::new(io::ErrorKind::NotFound, "another file took its name");
+    let is_same = |state: &FileState| state.identity == listed.identity;
+    match open_regular_no_link(path) {
+        Ok(file) if is_same(&FileState::of(&file.metadata()?)) => Ok(file),
+        Ok(_) => Err(gone()),
+        Err(error) => match EntryKind::of(path) {
+            Ok(EntryKind::File(state)) if is_same(&state) => Err(error),
+            _ => Err(gone()),
+        },
+    }
+}
+
 impl EntryKind {
     /// A link is not followed, because it can lead out of the run.
     pub(crate) fn of(path: &Path) -> io::Result<Self> {
@@ -91,10 +116,11 @@ impl EntryKind {
 }
 
 impl FileState {
-    fn of(metadata: &Metadata) -> Self {
+    pub(crate) fn of(metadata: &Metadata) -> Self {
         Self {
             bytes: metadata.len(),
             modified: metadata.modified().ok(),
+            changed: changed(metadata),
             identity: identity(metadata),
         }
     }
@@ -114,6 +140,17 @@ fn describe(kind: FileType) -> &'static str {
 fn identity(metadata: &Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(unix)]
+fn changed(metadata: &Metadata) -> Option<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.ctime(), metadata.ctime_nsec()))
+}
+
+#[cfg(not(unix))]
+fn changed(_: &Metadata) -> Option<(i64, i64)> {
+    None
 }
 
 #[cfg(not(unix))]

@@ -2,11 +2,11 @@
 
 use crate::{
     Excerpt,
+    directory::{FileState, open_listed},
     history::History,
     problems::{Problems, Severity, shortened},
 };
 use cam_recorder_config::{DeclaredSession, MAX_DOCUMENT_BYTES};
-use cam_recorder_recording::open_regular;
 use std::{
     io::{self, Read},
     path::Path,
@@ -42,7 +42,7 @@ impl SettingsState {
         }
     }
 
-    pub(crate) fn of(path: &Path, name: &str, history: &History) -> Self {
+    pub(crate) fn of(path: &Path, listed: &FileState, name: &str, history: &History) -> Self {
         let Some(&revision) = history.saved_settings.get(name) else {
             return if history.is_whole() {
                 Self::NotInLog
@@ -51,7 +51,7 @@ impl SettingsState {
             };
         };
         let applied = history.revisions.get(&revision);
-        match (sha256(path), applied) {
+        match (sha256(path, listed), applied) {
             (Err(problem), _) => Self::Unreadable(shortened(problem)),
             (Ok(None), _) => Self::ForeignPath,
             (Ok(_), None) => Self::Unexplained,
@@ -95,8 +95,8 @@ impl SettingsState {
 
 /// The hash of the settings, which does not depend on how they are written.
 /// Nothing if the recording directory is a path of another system.
-fn sha256(path: &Path) -> Result<Option<String>, String> {
-    let content = read(path).map_err(|error| error.to_string())?;
+fn sha256(path: &Path, listed: &FileState) -> Result<Option<String>, String> {
+    let content = read(path, listed).map_err(|error| error.to_string())?;
     let declared = DeclaredSession::parse(&content).map_err(|error| error.to_string())?;
     // A saved file has the absolute path of the recordings. It only counts as
     // text here and need not exist.
@@ -110,9 +110,9 @@ fn sha256(path: &Path) -> Result<Option<String>, String> {
         .map_err(|error| error.to_string())
 }
 
-fn read(path: &Path) -> io::Result<Vec<u8>> {
+fn read(path: &Path, listed: &FileState) -> io::Result<Vec<u8>> {
     let mut content = Vec::new();
-    open_regular(path)?
+    open_listed(path, listed)?
         .take(MAX_DOCUMENT_BYTES as u64 + 1)
         .read_to_end(&mut content)?;
     if content.len() > MAX_DOCUMENT_BYTES {

@@ -1,6 +1,10 @@
 //! What a recording says about itself, shortened to what is compared.
 
-use crate::{Excerpt, problems::shortened};
+use crate::{
+    Excerpt,
+    directory::{FileState, open_listed},
+    problems::shortened,
+};
 use cam_recorder_recording::{Attributes, CompletionState, OpenProblem, Recording, Value};
 use std::{io, path::Path};
 
@@ -16,7 +20,7 @@ pub enum Condition {
     Unsupported(String),
     /// The system did not let it be read, or it is no regular file.
     Unreadable(String),
-    /// It was removed or renamed while the report was made.
+    /// It was removed, renamed or replaced while the report was made.
     Vanished,
     /// The report had no room left for it.
     NotInspected,
@@ -63,13 +67,17 @@ pub struct StoredCamera {
 }
 
 impl Condition {
-    pub(crate) fn of(path: &Path) -> Self {
-        let error = match Recording::open(path) {
+    pub(crate) fn of(path: &Path, listed: &FileState) -> Self {
+        let file = match open_listed(path, listed) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Self::Vanished,
+            Err(error) => return Self::Unreadable(shortened(error.to_string())),
+        };
+        let error = match Recording::of_open_file(path, file) {
             Ok(recording) => return Self::Read(Box::new(Facts::of(&recording))),
             Err(error) => error,
         };
         match &error.problem {
-            OpenProblem::File(source) if source.kind() == io::ErrorKind::NotFound => Self::Vanished,
             OpenProblem::File(_) => Self::Unreadable(shortened(error.to_string())),
             OpenProblem::Unreadable(_) => Self::Damaged(shortened(error.to_string())),
             OpenProblem::UnsupportedLayout(_) => Self::Unsupported(shortened(error.to_string())),
@@ -90,7 +98,9 @@ impl Condition {
             Self::Damaged(problem) | Self::Unsupported(problem) | Self::Unreadable(problem) => {
                 problem.clone()
             }
-            Self::Vanished => "it was removed or renamed while the report was made".into(),
+            Self::Vanished => {
+                "it was removed, renamed or replaced while the report was made".into()
+            }
             Self::NotInspected => "the report has no room for more recordings".into(),
         })
     }
@@ -103,6 +113,12 @@ impl Condition {
         };
         size_of::<Self>() + texts
     }
+}
+
+/// Nothing if a number is not known. In a damaged file it can be anything.
+fn sum_of_images(cameras: &[StoredCamera]) -> Option<u64> {
+    let mut images = cameras.iter().map(|camera| camera.images);
+    images.try_fold(0_u64, |sum, images| sum.checked_add(images?))
 }
 
 impl Facts {
@@ -179,10 +195,7 @@ impl Facts {
 
     /// All images, or nothing if the number for one camera is unknown.
     pub fn stored_frames(&self) -> Option<u64> {
-        let images = self.cameras.iter().map(|camera| camera.images);
-        images
-            .sum::<Option<u64>>()
-            .filter(|_| self.camera_list_complete)
+        sum_of_images(&self.cameras).filter(|_| self.camera_list_complete)
     }
 
     fn held_bytes(&self) -> usize {
@@ -203,5 +216,25 @@ impl Facts {
         });
         let error = self.first_error.as_ref().map_or(0, String::len);
         size_of::<Self>() + texts.sum::<usize>() + cameras.sum::<usize>() + error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn impossible_numbers_of_images_are_no_sum() {
+        let camera = |images| StoredCamera {
+            hardware_id: None,
+            images,
+        };
+        let sum = |counts: &[Option<u64>]| {
+            let cameras: Vec<_> = counts.iter().copied().map(camera).collect();
+            sum_of_images(&cameras)
+        };
+        assert_eq!(sum(&[Some(5), Some(4)]), Some(9));
+        assert_eq!(sum(&[Some(5), None]), None);
+        assert_eq!(sum(&[Some(u64::MAX), Some(1)]), None);
     }
 }

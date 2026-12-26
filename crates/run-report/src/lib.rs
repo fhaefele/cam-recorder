@@ -46,8 +46,8 @@ pub use tally::Tally;
 
 use accounting::{Accounts, Candidate, Knowledge, account};
 use cam_recorder_events::{Event, SessionEnd, UnknownEnd};
-use cam_recorder_recording::open_regular;
-use directory::{Entry, EntryKind, LOG_NAME, Listing, MAX_ENTRIES, Purpose};
+use cam_recorder_recording::open_regular_no_link;
+use directory::{Entry, EntryKind, FileState, LOG_NAME, Listing, Purpose};
 use history::History;
 use problems::Problems;
 use std::{
@@ -56,8 +56,32 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The limit for what is kept about all recordings together.
-const MAX_FACTS_BYTES: usize = 64 * 1024 * 1024;
+/// How much of a run is kept in memory. What is beyond is named and makes the
+/// outcome unknown.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// More than a recorder can need.
+    entries: usize,
+    /// For all recordings together.
+    facts_bytes: usize,
+    /// For everything in the log together.
+    history_bytes: usize,
+}
+
+const LIMITS: Limits = Limits {
+    entries: 65_536,
+    facts_bytes: 64 * 1024 * 1024,
+    history_bytes: 64 * 1024 * 1024,
+};
+
+/// When a test can change the directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moment {
+    /// The names are known, and no file but the log was opened.
+    Listed,
+    /// Everything was read.
+    Read,
+}
 
 /// What became of the requests of a run, and what is in its directory.
 pub struct RunReport {
@@ -90,9 +114,10 @@ pub enum Outcome {
 
 /// The state of `runtime.jsonl`.
 struct Log {
-    bytes: Option<u64>,
     /// Why it could not be read at all.
     absence: Option<Absence>,
+    /// When it was opened.
+    state: Option<FileState>,
     history: History,
 }
 
@@ -140,16 +165,14 @@ pub enum OtherRole {
 impl RunReport {
     /// Reads the directory of a run, but not the directories in it.
     pub fn new(path: &Path) -> Self {
-        Self::with_pause(path, || ())
+        Self::with(path, LIMITS, |_| ())
     }
 
-    /// `pause` runs when everything was read, before the check for changes.
-    fn with_pause(path: &Path, pause: impl FnOnce()) -> Self {
+    fn with(path: &Path, limits: Limits, mut reached: impl FnMut(Moment)) -> Self {
         let mut problems = Problems::default();
-        let log_path = path.join(LOG_NAME);
-        let log_before = EntryKind::of(&log_path).ok();
-        let log = Log::read(&log_path, &mut problems);
-        let listing = Listing::of(path);
+        let log = Log::read(&path.join(LOG_NAME), limits, &mut problems);
+        let list = || Listing::of(path, limits.entries);
+        let listing = list();
         if let Err(error) = &listing {
             problems.error(format!("The directory cannot be read: {error}"));
         }
@@ -157,11 +180,14 @@ impl RunReport {
         let listing = listing.unwrap_or_default();
         if listing.is_cut {
             problems.error(format!(
-                "The directory has more than {MAX_ENTRIES} entries, the others were not read"
+                "The directory has more than {} entries, the others were not read",
+                limits.entries
             ));
         }
+        reached(Moment::Listed);
         let has_all_names = is_listed && !listing.is_cut;
-        let (candidates, bytes, other_files) = inspect(path, &listing, &log.history, &mut problems);
+        let (candidates, bytes, other_files) =
+            inspect(path, &listing, &log.history, limits, &mut problems);
         let known = Knowledge {
             log_is_whole: log.history.is_whole(),
             files_are_complete: has_all_names,
@@ -169,10 +195,14 @@ impl RunReport {
         let Accounts { requests, files } = account(&log.history, &candidates, known, &mut problems);
         check_settings(&log.history, &other_files, has_all_names, &mut problems);
 
-        pause();
-        let log_after = EntryKind::of(&log_path).ok();
-        let is_same = Listing::of(path).is_ok_and(|now| now == listing) && log_before == log_after;
-        if is_listed && !is_same {
+        reached(Moment::Read);
+        let has_vanished = |file: &Candidate| file.condition == Condition::Vanished;
+        // A directory that was never listed cannot be compared.
+        let changed = is_listed
+            && (!log.is_listed(&listing)
+                || candidates.iter().any(has_vanished)
+                || !list().is_ok_and(|now| now == listing));
+        if changed {
             problems.warning(
                 "Files changed while the report was made. The recorder can still be running",
             );
@@ -198,7 +228,7 @@ impl RunReport {
             log,
             other_files,
             has_all_names,
-            changed: !is_same,
+            changed,
             problems,
         };
         report.note_what_is_left_out();
@@ -326,19 +356,32 @@ impl Outcome {
 }
 
 impl Log {
-    fn read(path: &Path, problems: &mut Problems) -> Self {
-        let nothing = || History::read(io::empty(), &mut Problems::default());
+    /// Whether the listing has the log that was read, in the state in which it
+    /// was opened.
+    fn is_listed(&self, listing: &Listing) -> bool {
+        match self.absence {
+            Some(Absence::Unreadable) => true,
+            _ => self.state.as_ref() == listing.log(),
+        }
+    }
+
+    fn read(path: &Path, limits: Limits, problems: &mut Problems) -> Self {
+        let max_bytes = limits.history_bytes;
+        let nothing = || History::read(io::empty(), max_bytes, &mut Problems::default());
         let absent = |absence| Self {
-            bytes: None,
             absence: Some(absence),
+            state: None,
             history: nothing(),
         };
         let opened = EntryKind::of(path).and_then(|kind| match kind {
-            EntryKind::File(state) => Ok((state.bytes, open_regular(path)?)),
+            EntryKind::File(_) => {
+                let file = open_regular_no_link(path)?;
+                Ok((FileState::of(&file.metadata()?), file))
+            }
             EntryKind::NoFile(what) => Err(io::Error::other(format!("it is {what}"))),
             EntryKind::Unknown(problem) => Err(io::Error::other(problem)),
         });
-        let (bytes, file) = match opened {
+        let (state, file) = match opened {
             Ok(opened) => opened,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 problems.warning(format!(
@@ -351,7 +394,7 @@ impl Log {
                 return absent(Absence::Unreadable);
             }
         };
-        let history = History::read(BufReader::with_capacity(1 << 16, file), problems);
+        let history = History::read(BufReader::with_capacity(1 << 16, file), max_bytes, problems);
         if let Some(version) = &history.other_version {
             let version = version.as_deref().unwrap_or("missing");
             problems.error(format!(
@@ -368,8 +411,8 @@ impl Log {
             }
         }
         Self {
-            bytes: Some(bytes),
             absence: None,
+            state: Some(state),
             history,
         }
     }
@@ -380,6 +423,7 @@ fn inspect(
     directory: &Path,
     listing: &Listing,
     history: &History,
+    limits: Limits,
     problems: &mut Problems,
 ) -> (Vec<Candidate>, Vec<Option<u64>>, Vec<OtherFile>) {
     let (mut candidates, mut sizes, mut others) = (Vec::new(), Vec::new(), Vec::new());
@@ -387,21 +431,23 @@ fn inspect(
     for Entry { name, kind } in &listing.entries {
         let path = directory.join(name);
         let shown_name = name.to_string_lossy().into_owned();
-        let (bytes, identity, obstacle) = match kind {
-            EntryKind::File(state) => (Some(state.bytes), state.identity, None),
-            EntryKind::NoFile(what) => (None, None, Some(format!("it is {what}"))),
-            EntryKind::Unknown(problem) => (None, None, Some(problem.clone())),
+        let file = match kind {
+            EntryKind::File(state) => Ok(state),
+            EntryKind::NoFile(what) => Err(format!("it is {what}")),
+            EntryKind::Unknown(problem) => Err(problem.clone()),
         };
+        let bytes = file.as_ref().ok().map(|state| state.bytes);
         let purpose = match Purpose::of(&shown_name) {
             Purpose::Other if history.saved_settings.contains_key(&shown_name) => Purpose::Settings,
             purpose => purpose,
         };
         let role = match purpose {
             Purpose::Recording => {
-                let condition = match obstacle {
-                    Some(obstacle) => Condition::Unreadable(obstacle),
-                    None if held_bytes > MAX_FACTS_BYTES => Condition::NotInspected,
-                    None => Condition::of(&path),
+                let identity = file.as_ref().ok().and_then(|state| state.identity);
+                let condition = match file {
+                    Err(obstacle) => Condition::Unreadable(obstacle),
+                    Ok(_) if held_bytes > limits.facts_bytes => Condition::NotInspected,
+                    Ok(state) => Condition::of(&path, state),
                 };
                 held_bytes += condition.held_bytes();
                 candidates.push(Candidate {
@@ -415,9 +461,9 @@ fn inspect(
             }
             Purpose::Log => OtherRole::Log,
             Purpose::Settings => {
-                let state = match obstacle {
-                    Some(obstacle) => SettingsState::Unreadable(obstacle),
-                    None => SettingsState::of(&path, &shown_name, history),
+                let state = match file {
+                    Err(obstacle) => SettingsState::Unreadable(obstacle),
+                    Ok(state) => SettingsState::of(&path, state, &shown_name, history),
                 };
                 state.report(&shown_name, problems);
                 OtherRole::Settings(state)
@@ -477,36 +523,147 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// A whole session without a request.
+    const SESSION: &str = concat!(
+        r#"{"event":"session-start","event_version":2,"monotonic_ns":5,"#,
+        r#""acquisition_index":1,"configuration_revision":0,"#,
+        r#""configuration_path":"/etc/syn.toml","run_directory":"/data/syn"}"#,
+        "\n",
+        r#"{"event":"shutdown-complete","event_version":2,"monotonic_ns":9,"#,
+        r#""acquisition_index":1,"configuration_revision":0,"summary":{"accepted":0,"#,
+        r#""saved_valid":0,"saved_invalid":0,"incomplete":0,"publication_failures":0,"#,
+        r#""rejected":0},"acknowledgement_output":"not-opened","#,
+        r#""frame_triggers_stopped":null,"outstanding_segments":0}"#,
+        "\n"
+    );
+
+    fn run() -> tempfile::TempDir {
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join(LOG_NAME), SESSION).unwrap();
+        fs::write(run.path().join("notes"), "short").unwrap();
+        run
+    }
+
+    fn changed_at(moment: Moment, run: &Path, change: impl Fn(&Path)) -> RunReport {
+        RunReport::with(run, LIMITS, |reached| {
+            if reached == moment {
+                change(run);
+            }
+        })
+    }
+
     /// The recorder can write while the report is made.
     #[test]
     fn a_change_during_the_report_makes_the_outcome_unknown() {
-        let session = concat!(
-            r#"{"event":"session-start","event_version":2,"monotonic_ns":5,"#,
-            r#""acquisition_index":1,"configuration_revision":0,"#,
-            r#""configuration_path":"/etc/syn.toml","run_directory":"/data/syn"}"#,
-            "\n",
-            r#"{"event":"shutdown-complete","event_version":2,"monotonic_ns":9,"#,
-            r#""acquisition_index":1,"configuration_revision":0,"summary":{"accepted":0,"#,
-            r#""saved_valid":0,"saved_invalid":0,"incomplete":0,"publication_failures":0,"#,
-            r#""rejected":0},"acknowledgement_output":"low","frame_triggers_stopped":true,"#,
-            r#""outstanding_segments":0}"#,
-            "\n"
-        );
-        let changes: [fn(&Path); 4] = [
+        let changes: [fn(&Path); 7] = [
             |run| fs::write(run.join("clip.incomplete.h5"), "").unwrap(),
             |run| fs::write(run.join("notes"), "longer than before").unwrap(),
             |run| fs::remove_file(run.join("notes")).unwrap(),
             |run| fs::rename(run.join("notes"), run.join("other")).unwrap(),
+            |run| fs::write(run.join(LOG_NAME), SESSION.repeat(2)).unwrap(),
+            |run| fs::remove_file(run.join(LOG_NAME)).unwrap(),
+            |run| {
+                fs::write(run.join("new"), SESSION).unwrap();
+                fs::rename(run.join("new"), run.join(LOG_NAME)).unwrap();
+            },
         ];
-        for change in changes {
-            let run = tempfile::tempdir().unwrap();
-            fs::write(run.path().join(LOG_NAME), session).unwrap();
-            fs::write(run.path().join("notes"), "short").unwrap();
+        for (index, change) in changes.into_iter().enumerate() {
+            let run = run();
             let report = RunReport::new(run.path());
             assert_eq!(report.outcome(), Outcome::Complete, "{:?}", report.errors());
-            let report = RunReport::with_pause(run.path(), || change(run.path()));
-            assert_eq!(report.outcome(), Outcome::Unknown);
-            assert!(report.warnings()[0].starts_with("Files changed"));
+            let report = changed_at(Moment::Read, run.path(), change);
+            assert_eq!(report.outcome(), Outcome::Unknown, "{index}");
+            assert!(report.warnings()[0].starts_with("Files changed"), "{index}");
         }
+    }
+
+    /// Whoever sets the old time of a file still leaves the time of doing so.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_with_the_old_time_and_size_is_noticed() {
+        let run = run();
+        let report = changed_at(Moment::Read, run.path(), |run| {
+            let path = run.join("notes");
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::write(&path, "SHORT").unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(modified).unwrap();
+        });
+        assert_eq!(report.outcome(), Outcome::Unknown);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_file_that_was_listed_is_read() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.h5");
+        fs::write(&secret, "outside of the run").unwrap();
+        let exchanges: [&dyn Fn(&Path); 3] = [
+            &|clip| std::os::unix::fs::symlink(&secret, clip).unwrap(),
+            &|clip| fs::write(clip, "another file").unwrap(),
+            &|clip| fs::create_dir(clip).unwrap(),
+        ];
+        for exchange in exchanges {
+            let run = run();
+            let clip = run.path().join("clip.h5");
+            fs::write(&clip, "no recording").unwrap();
+            let report = changed_at(Moment::Listed, run.path(), |run| {
+                // The old file keeps its number, so that no other one gets it.
+                fs::rename(&clip, run.join("old")).unwrap();
+                exchange(&clip);
+            });
+            assert_eq!(report.recordings()[0].condition, Condition::Vanished);
+            assert_eq!(report.outcome(), Outcome::Unknown);
+        }
+    }
+
+    #[test]
+    fn what_is_beyond_a_limit_is_named_and_makes_the_outcome_unknown() {
+        let run = run();
+        for name in ["a.h5", "b.h5"] {
+            fs::write(run.path().join(name), "no recording").unwrap();
+        }
+        let with = |limits| RunReport::with(run.path(), limits, |_| ());
+        let report = with(Limits {
+            entries: 3,
+            ..LIMITS
+        });
+        assert_eq!(report.outcome(), Outcome::Unknown);
+        assert!(report.errors()[0].contains("more than 3 entries"));
+        let report = with(Limits {
+            facts_bytes: 0,
+            ..LIMITS
+        });
+        assert_eq!(report.outcome(), Outcome::Unknown);
+        assert_eq!(report.recordings()[1].condition, Condition::NotInspected);
+        assert_ne!(report.recordings()[0].condition, Condition::NotInspected);
+        assert_eq!(with(LIMITS).outcome(), Outcome::Inconsistent);
+    }
+
+    #[test]
+    fn requests_beyond_the_limit_are_counted_as_left_out() {
+        let run = tempfile::tempdir().unwrap();
+        let request = |number: u64| {
+            format!(
+                r#"{{"event":"request","event_version":2,"monotonic_ns":7,"acquisition_index":1,
+                "configuration_revision":0,"source":"keyboard","detected_ns":1,
+                "configured_input":"Ctrl+R","decision_timestamp_ns":2,
+                "event_id":"/data/syn/{number}.h5","capture_acquisition_index":1,
+                "decision":"accepted","recording_capacity":2,"outstanding_segments":1,
+                "rejection_reason":null,"boundary_committed_ns":3}}"#
+            )
+            .replace('\n', "")
+        };
+        let log = [request(1), request(2), request(3)].join("\n") + "\n";
+        fs::write(run.path().join(LOG_NAME), log).unwrap();
+        let limits = Limits {
+            history_bytes: 0,
+            ..LIMITS
+        };
+        let report = RunReport::with(run.path(), limits, |_| ());
+        assert_eq!(report.requests().len(), 1);
+        assert_eq!(report.outcome(), Outcome::Unknown);
+        let sentence = "2 lines were left out";
+        assert!(report.errors().iter().any(|error| error.contains(sentence)));
     }
 }

@@ -379,7 +379,7 @@ impl Judge<'_> {
                 return (RequestState::Failed, cause.map(ToString::to_string));
             }
             _ if !self.known.files_are_complete => {
-                "the directory has more files than were read, and this one is not among them"
+                "not all files of the directory are known, and this one is not among them"
             }
             Some(RecordingResult::Incomplete) => {
                 "the log says that it was stored as incomplete, but there is no file"

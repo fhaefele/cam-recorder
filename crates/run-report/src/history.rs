@@ -15,8 +15,6 @@ use std::{
     io::BufRead,
 };
 
-/// The limit for everything that is remembered about recordings and settings.
-const MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CAMERAS: usize = 16;
 const MAX_ID_BYTES: usize = 512;
 
@@ -45,6 +43,7 @@ pub(crate) struct History {
     /// Lines about recordings for which there was no room.
     pub(crate) lines_left_out: u64,
     held_bytes: usize,
+    max_held_bytes: usize,
 }
 
 /// An accepted request with everything that the log says about its recording.
@@ -107,13 +106,13 @@ impl LoggedRequest {
 impl History {
     /// Reads the log to its end, however long it is. Only each line and what is
     /// remembered are limited.
-    pub(crate) fn read(log: impl BufRead, problems: &mut Problems) -> Self {
+    pub(crate) fn read(log: impl BufRead, max_held_bytes: usize, problems: &mut Problems) -> Self {
         let limits = ReadLimits {
             total_bytes: u64::MAX,
             ..ReadLimits::default()
         };
         let mut reader = LogReader::with_limits(log, limits);
-        let mut history = Self::new();
+        let mut history = Self::new(max_held_bytes);
         // Lines of other versions before the first event: one, and how many follow.
         let mut first = None;
         let mut last_version = None;
@@ -156,7 +155,7 @@ impl History {
         history
     }
 
-    fn new() -> Self {
+    fn new(max_held_bytes: usize) -> Self {
         Self {
             requests: Vec::new(),
             by_id: HashMap::new(),
@@ -176,6 +175,7 @@ impl History {
             other_version: None,
             lines_left_out: 0,
             held_bytes: 0,
+            max_held_bytes,
         }
     }
 
@@ -320,7 +320,7 @@ impl History {
         if let Some(&index) = self.by_id.get(id) {
             return Some(&mut self.requests[index]);
         }
-        if self.held_bytes > MAX_HELD_BYTES {
+        if self.held_bytes > self.max_held_bytes {
             self.lines_left_out += 1;
             return None;
         }
@@ -363,7 +363,7 @@ impl History {
                 ));
             }
             Some(_) => {}
-            None if self.held_bytes > MAX_HELD_BYTES => {
+            None if self.held_bytes > self.max_held_bytes => {
                 self.lines_left_out += 1;
                 return;
             }

@@ -99,6 +99,11 @@ struct Summary<'a> {
     hardware_ids: BTreeSet<&'a str>,
 }
 
+/// The numbers in damaged files can be anything.
+fn checked_sum(mut numbers: impl Iterator<Item = u64>) -> Option<u64> {
+    numbers.try_fold(0_u64, |sum, number| sum.checked_add(number))
+}
+
 impl<'a> Summary<'a> {
     fn new(report: &'a RunReport) -> Self {
         let is_first = |file: &&RecordingReport| !matches!(file.role, FileRole::SecondName(_));
@@ -114,6 +119,7 @@ impl<'a> Summary<'a> {
             publication_counts.add(state.map_or("unavailable", Excerpt::as_str));
         }
         let frames = |file: &&RecordingReport| file.condition.facts()?.stored_frames();
+        let stored_frames = checked_sum(files.iter().filter_map(frames));
         let cameras = facts().flat_map(|facts| &facts.cameras);
         Self {
             accepted_count: report.log.history.accepted(),
@@ -131,9 +137,11 @@ impl<'a> Summary<'a> {
             capture_complete_count: facts()
                 .filter(|facts| facts.capture_complete == Some(true))
                 .count() as u64,
-            stored_frame_count: files.iter().filter_map(frames).sum(),
-            stored_frame_count_complete: files.iter().all(|file| frames(file).is_some()),
-            total_size_bytes: files.iter().filter_map(|file| file.bytes).sum(),
+            stored_frame_count: stored_frames.unwrap_or(u64::MAX),
+            stored_frame_count_complete: stored_frames.is_some()
+                && files.iter().all(|file| frames(file).is_some()),
+            total_size_bytes: checked_sum(files.iter().filter_map(|file| file.bytes))
+                .unwrap_or(u64::MAX),
             hardware_ids: cameras
                 .filter_map(|camera| camera.hardware_id.as_deref())
                 .collect(),
@@ -413,7 +421,7 @@ impl<'a> Runtime<'a> {
         Self {
             path: crate::directory::LOG_NAME,
             available: log.absence.is_none(),
-            size_bytes: log.bytes,
+            size_bytes: log.state.as_ref().map(|state| state.bytes),
             unsupported_event_version: version.map(|version| version.as_deref().unwrap_or("none")),
             session_end_known: matches!(history.end, SessionEnd::Stopped(_)),
             session_end_unknown_reason: match history.end {
@@ -490,5 +498,14 @@ impl Serialize for Tally {
             map.serialize_entry("others", &self.others())?;
         }
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_sum_that_is_too_large_is_no_sum() {
+        assert_eq!(super::checked_sum([3, 4].into_iter()), Some(7));
+        assert_eq!(super::checked_sum([u64::MAX, 1].into_iter()), None);
     }
 }
