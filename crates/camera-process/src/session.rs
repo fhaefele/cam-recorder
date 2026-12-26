@@ -6,14 +6,14 @@ use std::{
         mpsc::{Receiver, Sender},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, ExitReason, FromCameras, MessageReader, OpenRequest, Opened,
-    ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
+    CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, MOST_IMAGE_BYTES, MessageReader,
+    OpenRequest, Opened, ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
 };
-use cam_recorder_images::{CameraPool, SlotLayout};
+use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 
 use crate::{
     CameraDriver, Cameras, OpenFailure,
@@ -25,7 +25,7 @@ use crate::{
     slots::Slots,
 };
 
-/// How long the last messages may take to reach the system.
+/// How long the last messages may take to reach the system after an alarm.
 const FLUSH_LIMIT: Duration = Duration::from_secs(1);
 /// How long images may still arrive before the pulses of a capture start.
 const BASELINE_LIMIT: Duration = Duration::from_secs(1);
@@ -52,6 +52,23 @@ pub struct Shared {
     pub acknowledgement: Sender<Command>,
 }
 
+/// A driver reserves memory for the images before it knows whether it gets them.
+fn check_images(request: &OpenRequest) -> Result<(), CameraError> {
+    for (name, camera) in &request.cameras {
+        let region = camera.settings.readout_region;
+        let shape = ImageShape::new(region, request.pixel_format);
+        if !shape.is_ok_and(|shape| shape.bytes() <= MOST_IMAGE_BYTES) {
+            return Err(CameraError::failed(format_args!(
+                "an image of {name} with {} x {} pixels is larger than {} MiB",
+                region.width(),
+                region.height(),
+                MOST_IMAGE_BYTES >> 20
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn not_now(text: &str) -> CameraError {
     CameraError::NotPossibleNow(text.to_owned())
 }
@@ -66,7 +83,15 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
         shared.alarm.raise_with(ExitReason::WrongMessage, text);
     };
     loop {
-        let request = match reader.read(socket) {
+        let message = reader.read(socket);
+        if let Ok(Some(message)) = &message {
+            match shared.out.contact().received(message, Instant::now()) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(text) => return wrong(&text),
+            }
+        }
+        let request = match message {
             Ok(Some(ToCameras::Open(request))) => Work::Open(request),
             Ok(Some(ToCameras::Start(request))) => Work::Start(request),
             Ok(Some(ToCameras::Stop(request))) => Work::Stop(request),
@@ -95,9 +120,12 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
                     Ok(pool) => shared.slots.set(pool),
                     Err(error) => return wrong(&error),
                 }
+                shared.out.contact().received_pool(Instant::now());
                 shared.out.send(FromCameras::PoolTaken);
                 continue;
             }
+            // It has told the contact everything that it says.
+            Ok(Some(ToCameras::Alive { .. })) => continue,
             Ok(None) | Err(ReadError::CutOff | ReadError::Io(_)) => {
                 return shared.alarm.raise(ExitReason::RecorderGone);
             }
@@ -161,10 +189,17 @@ impl<D: CameraDriver> Session<D> {
         }
         let report = self.release();
         self.shared.out.send(FromCameras::Closed(report));
-        let reason = self.shared.alarm.raised().unwrap_or(ExitReason::Finished);
-        if reason != ExitReason::RecorderGone {
-            self.shared.out.flush(FLUSH_LIMIT);
-        }
+        let Shared { alarm, out, .. } = &*self.shared;
+        let reason = match alarm.raised() {
+            // It has finished only if the recorder gets every message.
+            None if out.flush(None) => ExitReason::Finished,
+            None => alarm.raised().unwrap_or(ExitReason::RecorderNotReading),
+            Some(ExitReason::RecorderGone) => ExitReason::RecorderGone,
+            Some(reason) => {
+                out.flush(Some(FLUSH_LIMIT));
+                reason
+            }
+        };
         self.shared.outputs.exit(reason)
     }
 
@@ -176,6 +211,10 @@ impl<D: CameraDriver> Session<D> {
                 return Err(not_now("the cameras were opened before"));
             }
         };
+        if let Err(error) = check_images(request) {
+            self.state = State::Unopened(driver);
+            return Err(error);
+        }
         let outputs = &self.shared.outputs;
         outputs.opening();
         match driver.open(request) {
@@ -193,8 +232,7 @@ impl<D: CameraDriver> Session<D> {
             }
             Err(OpenFailure { error, released }) => {
                 let released = released.map(|report| *report);
-                let safe = released.as_ref();
-                outputs.not_opened(safe.is_none_or(ReleaseReport::outputs_are_safe));
+                outputs.not_opened(released.as_ref());
                 self.state = State::Released(released);
                 Err(error)
             }
@@ -250,12 +288,12 @@ impl<D: CameraDriver> Session<D> {
     fn stop(&mut self, request: StopCapture) -> Result<CaptureEnd, CameraError> {
         let outputs = Arc::clone(&self.shared.outputs);
         let open = self.opened()?;
-        let Some(capture) = &open.capture else {
+        let Some(capture) = &mut open.capture else {
             return Err(not_now("no capture is running"));
         };
         capture.expect_images(false);
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
-        let boundaries = capture.boundaries(request.limit);
+        let (boundaries, has_ended) = capture.finish(request.limit);
         // Last, because the driver can still lose an image of the last pulses.
         let layout = open.layout.iter().flat_map(SlotLayout::shapes);
         let lost = layout
@@ -265,7 +303,13 @@ impl<D: CameraDriver> Session<D> {
             triggers_stopped,
             boundaries,
             lost,
-            acquisition_stopped: open.end_capture(),
+            // It must not stop while a thread can still have an image.
+            acquisition_stopped: if has_ended {
+                open.end_capture()
+            } else {
+                let error = "a call to the cameras did not return in time";
+                Err(CameraError::failed(error))
+            },
         })
     }
 
@@ -337,7 +381,9 @@ impl<C: Cameras> Open<C> {
         let boundaries = capture.boundaries(limit);
         // It must not go on without somebody who takes the images.
         capture.check()?;
-        if !boundaries.settled() {
+        // The recorder would take an image from before the pulses for the first one.
+        let any_image = |camera: &Deliveries| camera.received != 0;
+        if !boundaries.settled() || boundaries.later.cameras.values().any(any_image) {
             let arriving = "images or pulses arrive although the generator is stopped";
             let error = boundaries.failure().cloned();
             return Err(error.unwrap_or_else(|| CameraError::failed(arriving)));

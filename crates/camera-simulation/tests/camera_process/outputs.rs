@@ -72,13 +72,16 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
         group_limit: Duration::from_millis(40),
         ..START
     };
-    for (incident, expected) in [
-        (Incident::StrayImage { camera: Camera2 }, missing),
-        (Incident::ForeignPulses, not_quiet),
+    let stray = |camera| Incident::StrayImage { camera };
+    for (incidents, expected) in [
+        (vec![stray(Camera2)], missing),
+        // Together they look like the first group.
+        (vec![stray(Camera1), stray(Camera2)], not_quiet),
+        (vec![Incident::ForeignPulses], not_quiet),
     ] {
         let bench = Bench::new();
         let mut recorder = Recorder::start(Script {
-            incidents: vec![incident],
+            incidents,
             ..bench.script()
         });
         let pool = recorder.capture(&request(2), 4, start);
@@ -96,6 +99,25 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
         close(recorder);
         assert!(!bench.board().log.contains(&"pulses on".to_owned()));
     }
+}
+
+/// The board was opened, so what an earlier process left on is off.
+#[test]
+fn a_missing_camera_does_not_leave_the_outputs_on() {
+    let bench = Bench::new();
+    bench.leave_outputs_on();
+    let mut recorder = Recorder::start(Script {
+        absent: vec!["synthetic-2".to_owned()],
+        ..bench.script()
+    });
+    recorder.send(ToCameras::Open(request(2)));
+    let missing = vec!["synthetic-2".to_owned()];
+    assert_eq!(
+        recorder.next(),
+        FromCameras::Opened(Err(CameraError::CamerasMissing { missing }))
+    );
+    close(recorder);
+    assert!(bench.board().is_safe());
 }
 
 #[test]
@@ -193,17 +215,18 @@ fn a_failed_lowering_is_tried_again_before_the_next_pulse() {
     let mut recorder = with_faults(&bench, [fail(Step::LowerAcknowledgement, "busy").times(2)]);
     recorder.open(&request(2));
     recorder.raise_acknowledgement(Duration::from_millis(5));
-    recorder.raise_acknowledgement(FOREVER);
     let first = recorder.next();
     assert!(matches!(first, FromCameras::AcknowledgementRaised(Ok(_))));
-    // The second request arrived during the pulse or after its end. In both cases
+    // The next request can arrive during the pulse or after its end. In both cases
     // the output does not go from high to high.
-    let mut raised = 1;
-    while !bench.board().acknowledgement_high || raised == 1 {
+    recorder.raise_acknowledgement(FOREVER);
+    loop {
         match recorder.next() {
-            FromCameras::AcknowledgementLowered(Ok(_)) => recorder.raise_acknowledgement(FOREVER),
-            FromCameras::AcknowledgementRaised(Ok(_)) => raised += 1,
-            FromCameras::AcknowledgementRaised(Err(CameraError::NotPossibleNow(_))) => {}
+            FromCameras::AcknowledgementLowered(Ok(_)) => {}
+            FromCameras::AcknowledgementRaised(Ok(_)) => break,
+            FromCameras::AcknowledgementRaised(Err(CameraError::NotPossibleNow(_))) => {
+                recorder.raise_acknowledgement(FOREVER);
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -278,10 +301,13 @@ fn every_pulse_is_lowered_once_and_by_its_own_end() {
     recorder.send(ToCameras::LowerAcknowledgement);
     recorder.raise_acknowledgement(Duration::from_millis(1));
     thread::sleep(Duration::from_millis(50));
+    note(recorder.until_now());
     recorder.send(ToCameras::LowerAcknowledgement);
     // The end of this one is forgotten when it is lowered early.
     recorder.raise_acknowledgement(Duration::from_millis(80));
     recorder.send(ToCameras::LowerAcknowledgement);
+    thread::sleep(Duration::from_millis(20));
+    note(recorder.until_now());
     recorder.raise_acknowledgement(FOREVER);
     thread::sleep(Duration::from_millis(200));
     note(recorder.until_now());

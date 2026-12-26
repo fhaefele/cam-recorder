@@ -7,6 +7,10 @@ const FEWEST: usize = 10;
 /// More than this is never taken for one camera, unless the fewest need it.
 const MOST_BYTES: usize = 256 << 20;
 
+/// More than any camera that this program is for delivers as one image. It keeps a
+/// wrong setting from asking for more memory than there is.
+pub const MOST_IMAGE_BYTES: usize = 32 << 20;
+
 /// Images that the driver keeps for a camera until the camera process takes them.
 ///
 /// The cameras are started with this number, and the memory for a session is

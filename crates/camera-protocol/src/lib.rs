@@ -40,7 +40,7 @@ mod program;
 mod time;
 mod wire;
 
-pub use buffers::driver_buffers;
+pub use buffers::{MOST_IMAGE_BYTES, driver_buffers};
 pub use framing::{MAX_MESSAGE_BYTES, MessageReader, MessageTooLong, ReadError, encode, send_all};
 pub use hello::{Hello, VERSION, WrongHello};
 pub use messages::{

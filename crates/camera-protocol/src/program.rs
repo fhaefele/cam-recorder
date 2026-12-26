@@ -41,7 +41,7 @@ pub enum ExitReason {
     ImageMemory,
     /// The recorder ended or closed the connection.
     RecorderGone,
-    /// The recorder did not read messages any more.
+    /// The recorder gave no sign of life or did not read messages any more.
     RecorderNotReading,
     WrongMessage,
     OtherVersion,
@@ -98,7 +98,9 @@ impl fmt::Display for ExitReason {
             Self::Finished => "it finished",
             Self::ImageMemory => "the system did not protect or free its image memory",
             Self::RecorderGone => "the recorder ended",
-            Self::RecorderNotReading => "the recorder did not read its messages",
+            Self::RecorderNotReading => {
+                "the recorder gave no sign of life or did not read its messages"
+            }
             Self::WrongMessage => "it received a message that it does not know",
             Self::OtherVersion => "the recorder has another version",
             Self::Panicked => "it found an error in itself",
