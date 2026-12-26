@@ -544,9 +544,22 @@ impl Loader<'_> {
         let clocks = texts("clock_source");
         let device_clocks = texts("device_clock_source");
 
-        self.check_times(&group);
+        // Without losses both groups have the same columns. Reading them twice
+        // would use up the memory limit of long recordings of many cameras.
+        let is_shared = |name| self.container.is_same_data(camera, &group, name);
+        let [has_shared_times, has_shared_ids] = ["timestamp_ns", "frame_id"].map(is_shared);
+        if !has_shared_times {
+            self.check_times(&group);
+        }
         let column = ("frame_id", Column::U64);
-        let frame_ids = self.values(Impact::Images, &group, column, Self::unsigned);
+        let own_ids = (!has_shared_ids)
+            .then(|| self.values(Impact::Images, &group, column, Self::unsigned))
+            .flatten();
+        let frame_ids = if has_shared_ids {
+            image_ids
+        } else {
+            own_ids.as_deref()
+        };
         let mut flags = |name| {
             self.values(
                 Impact::Images,
@@ -562,7 +575,7 @@ impl Loader<'_> {
         let with_device_timestamp = count_of(flags("device_timestamp_available"));
         let with_raw_ticks = count_of(flags("raw_ticks_available"));
         if let (Some(statuses), Some(ids), Some(available), Some(image_ids)) =
-            (&statuses, &frame_ids, &available, image_ids)
+            (&statuses, frame_ids, &available, image_ids)
         {
             let valid = valid == Some(true);
             let result = consistency::observations(statuses, ids, available, image_ids, valid);

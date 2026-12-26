@@ -1,6 +1,7 @@
-use crate::edit::{Copy, Edit, RECORDING, fixture};
+use crate::edit::{CAMERA_1, Copy, Edit, RECORDING, fixture};
 use cam_recorder_model::{Orientation, PixelFormat};
 use cam_recorder_recording::{CompletionState, Contents, Playback, Recording, Samples, Timeline};
+use rust_hdf5::H5Group;
 
 /// The formula of `make_fixtures.py`.
 pub fn sample(camera: usize, frame: usize, row: usize, column: usize, bits: u32) -> u16 {
@@ -74,6 +75,40 @@ fn assert_is_valid(recording: &Recording) {
     assert_eq!(timeline.image(2, 0), None);
     assert!(recording.read_image(0, 5).is_err());
     assert!(recording.read_image(2, 0).is_err());
+}
+
+/// Without losses, a camera and its observations are links to the same columns.
+/// Long recordings of many cameras would reach the memory limit if these were
+/// read twice.
+#[test]
+fn columns_with_two_names_are_read_once() {
+    const ROWS: u64 = 10_000;
+    let bytes_read = |name: &str, is_linked: bool| {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let write = |group: &H5Group| {
+                if name == "frame_id" {
+                    group.column(name, &(0..ROWS).collect::<Vec<_>>());
+                } else {
+                    group.column(name, &(0..ROWS as i64).collect::<Vec<_>>());
+                }
+            };
+            let camera = root.at(CAMERA_1);
+            write(&camera.at("observations"));
+            if is_linked {
+                camera.delete_link(name).unwrap();
+                let target = format!("/{CAMERA_1}/observations/{name}");
+                camera.link(name, &target).unwrap();
+            } else {
+                write(&camera);
+            }
+        });
+        copy.open().metadata_use().bytes_read
+    };
+    for name in ["timestamp_ns", "frame_id"] {
+        let saved = bytes_read(name, false) - bytes_read(name, true);
+        // Some bytes differ because the second column has a header.
+        assert!(saved.abs_diff(8 * ROWS) < 2000, "{name}: {saved}");
+    }
 }
 
 #[test]
