@@ -41,6 +41,20 @@ fn signal(process: &CameraProcess<'_>, signal: Signal) {
     kill_process(id, signal).unwrap();
 }
 
+/// Returns when no thread of the process runs any more.
+fn stop(process: &CameraProcess<'_>) {
+    signal(process, Signal::STOP);
+    let threads = format!("/proc/{}/task", process.id());
+    eventually("the stop of all threads", || {
+        let mut threads = fs::read_dir(&threads).unwrap();
+        let has_stopped = |thread: std::io::Result<fs::DirEntry>| {
+            let stat = fs::read_to_string(thread.unwrap().path().join("stat")).unwrap();
+            stat.rsplit(") ").next().unwrap().starts_with('T')
+        };
+        threads.all(has_stopped).then_some(())
+    });
+}
+
 /// Checks that the cleanup made the board safe.
 fn assert_cleaned_up(bench: &Bench, supervisor: &mut Supervisor) {
     let clean_up = supervisor.settle().unwrap();
@@ -282,7 +296,7 @@ fn a_stopped_process_is_noticed_and_killed() {
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 4, START).unwrap();
     group(&mut process).unwrap();
-    signal(&process, Signal::STOP);
+    stop(&process);
     let failure = loop {
         if let Err(failure) = next(&mut process) {
             break failure;
@@ -303,8 +317,12 @@ fn a_process_that_does_not_read_is_noticed_and_killed() {
     };
     let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
     let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    // Every request to end this pulse is a message, until it has an answer.
     process.pulse_acknowledgement(FOREVER).unwrap();
-    signal(&process, Signal::STOP);
+    let raised = next(&mut process).unwrap();
+    assert!(matches!(raised, Event::AcknowledgementRaised(Ok(_))));
+    stop(&process);
     let failure = loop {
         process.lower_acknowledgement();
         if let Err(failure) = process.next(Instant::now()) {
@@ -313,11 +331,23 @@ fn a_process_that_does_not_read_is_noticed_and_killed() {
     };
     assert_eq!(failure, Failure::NotReading);
     let end = process.finish();
-    // No camera was opened, so there is nothing to clean up.
-    assert_eq!(
-        (end.exit, end.outputs),
-        (Exit::Signal(9), Outputs::Untouched)
-    );
+    assert_eq!((end.exit, end.outputs), (Exit::Signal(9), Outputs::Unknown));
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
+#[test]
+fn a_process_that_opened_no_camera_needs_no_cleanup() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    for exit in [Exit::Reason(ExitReason::Finished), Exit::Signal(9)] {
+        let process = supervisor.start().unwrap();
+        if exit == Exit::Signal(9) {
+            signal(&process, Signal::KILL);
+        }
+        let end = process.finish();
+        assert_eq!((end.exit, end.outputs), (exit, Outputs::Untouched));
+        assert!(supervisor.settle().is_none());
+    }
 }
 
 #[test]
