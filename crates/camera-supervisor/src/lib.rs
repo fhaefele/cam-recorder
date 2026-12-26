@@ -55,6 +55,7 @@
 
 mod child;
 mod clean_up;
+mod expectations;
 mod inbox;
 mod output;
 mod process;
@@ -72,7 +73,7 @@ use std::{
 use cam_recorder_camera_protocol::{Role, WrongHello};
 
 use crate::{
-    child::{Child, GreetError},
+    child::{Child, GreetError, LAST_ATTEMPT},
     clean_up::CleanUp,
 };
 
@@ -86,7 +87,8 @@ pub use process::{
 /// How long the board may write after its process was killed.
 const BOARD_SETTLES: Duration = Duration::from_secs(1);
 
-/// How long the recorder waits for each step.
+/// How long the recorder waits for each step. A step begins when those before it are
+/// done, and time in which the recorder itself was late does not count.
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// From the start of the program to its version.
@@ -95,12 +97,14 @@ pub struct Limits {
     /// Taking or returning the image pool.
     pub pool: Duration,
     pub start: Duration,
-    /// Between two groups while pulses come, in addition to two frame periods.
+    /// Between two groups while pulses come, in addition to two frame periods and to
+    /// the limit for the images of one group in the request.
     pub group: Duration,
     /// In addition to the limit in the request.
     pub stop: Duration,
     /// In addition to the length of a pulse.
     pub acknowledgement: Duration,
+    /// After everything that was asked before is done.
     pub close: Duration,
     /// From the last message or the closed connection to the end of the process.
     pub exit: Duration,
@@ -172,16 +176,11 @@ impl Supervisor {
     /// Waits for the cleanup after the previous process first.
     pub fn start(&mut self) -> Result<CameraProcess<'_>, StartError> {
         self.settle();
-        if let Some(mut child) = self.stuck.take() {
-            if child.wait(Duration::ZERO) == Exit::StillRunning {
-                let id = child.id();
-                self.stuck = Some(child);
-                return Err(StartError::PreviousStillRuns { id });
-            }
-            self.keep_device();
-            self.begin_clean_up();
-            self.settle();
+        if let Some(child) = &self.stuck {
+            return Err(StartError::PreviousStillRuns { id: child.id() });
         }
+        // It says nothing about what the next process does.
+        self.last_clean_up = None;
 
         let started = Child::start(&self.program, Role::Serve);
         let (mut child, socket) = started.map_err(StartError::Program)?;
@@ -219,8 +218,25 @@ impl Supervisor {
         Err(error)
     }
 
-    /// Waits until a cleanup has ended, and returns what the latest one reached.
+    /// Waits until the outputs are safe or cannot be made so, and returns what the
+    /// cleanup after the latest process has reached. Without one, none was necessary.
     pub fn settle(&mut self) -> Option<&CleanUpEnd> {
+        self.wait_for_clean_up();
+        if let Some(mut child) = self.stuck.take() {
+            if child.wait(LAST_ATTEMPT) == Exit::StillRunning {
+                let error = StartError::PreviousStillRuns { id: child.id() };
+                self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
+                self.stuck = Some(child);
+            } else {
+                self.keep_device();
+                self.begin_clean_up();
+                self.wait_for_clean_up();
+            }
+        }
+        self.last_clean_up.as_ref()
+    }
+
+    fn wait_for_clean_up(&mut self) {
         if let Some(clean_up) = self.clean_up.take() {
             let (end, stuck) = clean_up.wait();
             if end.is_complete() {
@@ -231,7 +247,6 @@ impl Supervisor {
             self.last_clean_up = Some(end);
             self.stuck = stuck;
         }
-        self.last_clean_up.as_ref()
     }
 
     /// A process has ended without giving the board back.

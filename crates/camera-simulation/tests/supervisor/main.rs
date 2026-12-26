@@ -1,6 +1,8 @@
 //! The supervisor with simulated cameras and with programs that break the rules.
 
+mod limits;
 mod recorder;
+mod rule_breaker;
 mod session;
 #[path = "../support/mod.rs"]
 mod support;
@@ -749,6 +751,134 @@ fn a_process_that_survives_its_kill_keeps_its_slots_and_the_board() {
         Err(error) => panic!("{error}"),
     });
     assert_cleaned_up(&bench, &mut supervisor);
+}
+
+/// An earlier cleanup says nothing about the outputs that a later process left on.
+#[test]
+fn a_process_that_survives_its_kill_is_cleaned_up_once_it_has_ended() {
+    for dropped in [false, true] {
+        let bench = Bench::new();
+        let limits = Limits {
+            kill: Duration::ZERO,
+            ..short_limits()
+        };
+        let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
+        let mut process = supervisor.start().unwrap();
+        open(&mut process, &request(2)).unwrap();
+        signal(&process, Signal::KILL);
+        assert_eq!(process.finish().outputs, Outputs::Unknown);
+        assert_cleaned_up(&bench, &mut supervisor);
+
+        let mut process = supervisor.start().unwrap();
+        capture(&mut process, &request(2), 4, START).unwrap();
+        group(&mut process).unwrap();
+        let id = process.id().to_string();
+        // This kills it and does not wait at all.
+        drop(process);
+        let clean_ups = || {
+            let log = bench.board().log;
+            log.iter().filter(|line| line.contains("CleanUp")).count()
+        };
+        if dropped {
+            eventually("the end of the process", || has_ended(&id).then_some(()));
+            drop(supervisor);
+        } else {
+            eventually("a cleanup", || {
+                let safe = supervisor.settle().unwrap().outputs_are_safe();
+                // Never the result of the earlier one.
+                assert!(!safe || clean_ups() == 2);
+                safe.then_some(())
+            });
+        }
+        assert_eq!(clean_ups(), 2);
+        assert!(bench.board().is_safe());
+    }
+}
+
+/// Neither the cleanup nor the process before it may still have the board.
+#[test]
+fn no_process_starts_beside_a_cleanup_that_survived_its_kill() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, Fault::Hang)],
+        ..bench.script()
+    };
+    let limits = Limits {
+        kill: Duration::ZERO,
+        clean_up: Duration::from_millis(50),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    // The killed cleanup mostly still lives when the next start looks.
+    eventually("a refused start", || {
+        match supervisor.start() {
+            Ok(mut process) => open(&mut process, &request(2)).map(drop).unwrap_or(()),
+            Err(StartError::PreviousStillRuns { .. }) => return Some(()),
+            Err(error) => panic!("{error}"),
+        }
+        None
+    });
+}
+
+#[test]
+fn the_next_process_starts_after_the_cleanup() {
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(500));
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, slow)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    drop(process);
+    assert!(bench.board().pulses_running);
+    let process = supervisor.start().unwrap();
+    assert!(bench.board().is_safe());
+    drop(process);
+}
+
+#[test]
+fn the_device_file_stays_open_while_the_board_may_still_write() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::CleanUp, Fault::Crash)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    let killed = Instant::now();
+    drop(process);
+    drop(supervisor);
+    assert!(killed.elapsed() >= Duration::from_secs(1));
+}
+
+#[test]
+fn image_slots_are_asked_back_only_from_a_process_that_has_them() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    assert_eq!(process.request_pool(), Err(RequestError::NoPool));
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    // It fills them at the moment.
+    process.request_pool().unwrap();
+    loop {
+        match next(&mut process).unwrap() {
+            Event::Group(_) | Event::Started(Ok(_)) => {}
+            Event::PoolReturned(Err(CameraError::NotPossibleNow(_))) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    process.stop_capture(STOP).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    process.request_pool().unwrap();
+    assert!(process.pool().is_some(), "it still has them");
+    let event = next(&mut process).unwrap();
+    assert!(matches!(event, Event::PoolReturned(Ok(_))), "{event:?}");
+    assert_eq!(process.request_pool(), Err(RequestError::NoPool));
 }
 
 /// What a camera process can send, with wrong answers and damaged messages.

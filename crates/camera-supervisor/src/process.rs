@@ -22,6 +22,7 @@ use cam_recorder_model::CameraName;
 use crate::{
     Exit, Output, Supervisor,
     child::Child,
+    expectations::{Expectations, LONGEST_WAIT},
     inbox::{Nothing, Receiver, Sender, inbox},
 };
 
@@ -140,6 +141,8 @@ impl Error for Failure {}
 pub enum RequestError {
     /// An earlier request of this kind has no answer yet.
     NotAnsweredYet(Operation),
+    /// The process has no image slots.
+    NoPool,
     TooLong(MessageTooLong),
 }
 
@@ -149,6 +152,7 @@ impl fmt::Display for RequestError {
             Self::NotAnsweredYet(operation) => {
                 write!(f, "the camera process is still {operation}")
             }
+            Self::NoPool => f.write_str("the camera process has no image slots"),
             Self::TooLong(error) => error.fmt(f),
         }
     }
@@ -178,7 +182,8 @@ pub enum Outputs {
     Untouched,
     /// The pulses are stopped and the acknowledgement is low, which was read back.
     Safe,
-    /// A cleanup process has been started. [`Supervisor::settle`] has its result.
+    /// A cleanup process has been started, or will be once this process has ended.
+    /// [`Supervisor::settle`] has its result.
     Unknown,
 }
 
@@ -216,11 +221,15 @@ pub struct CameraProcess<'a> {
     pool: Option<ImagePool>,
     /// Whether the process gets every free slot of the pool.
     granting: bool,
-    deadlines: BTreeMap<Operation, Instant>,
+    expected: Expectations,
     failure: Option<Failure>,
     open_requested: bool,
-    /// How long the next group may take.
+    /// Two frame periods of the applied settings.
+    two_periods: Duration,
+    /// How long the next group of the running capture may take, and of the one that
+    /// was requested last.
     group_limit: Duration,
+    requested_group_limit: Duration,
     /// The last message, once it has arrived.
     closed: Option<Option<ReleaseReport>>,
 }
@@ -252,10 +261,12 @@ impl<'a> CameraProcess<'a> {
             reader: Some(reader),
             pool: None,
             granting: false,
-            deadlines: BTreeMap::new(),
+            expected: Expectations::new(Instant::now()),
             failure: None,
             open_requested: false,
+            two_periods: Duration::ZERO,
             group_limit: Duration::MAX,
+            requested_group_limit: Duration::MAX,
             closed: None,
         })
     }
@@ -276,7 +287,7 @@ impl<'a> CameraProcess<'a> {
     /// Lets the process fill the slots of the pool, now and whenever one becomes
     /// free, until the pool is requested back.
     pub fn hand_over(&mut self, pool: ImagePool) -> Result<(), HandOverRefused> {
-        let reason = if self.pool.is_some() || self.deadlines.contains_key(&Operation::TakePool) {
+        let reason = if self.pool.is_some() {
             Some("the camera process has image slots already")
         } else if pool.usage().granted > 0 {
             Some("another camera process has slots of this pool")
@@ -309,10 +320,11 @@ impl<'a> CameraProcess<'a> {
     pub fn start_capture(&mut self, capture: StartCapture) -> Result<(), RequestError> {
         let quiet = capture.quiet.saturating_mul(2);
         let limit = self.supervisor.limits.start.saturating_add(quiet);
+        // The process itself waits so long for the last camera of a group.
+        let group = self.supervisor.limits.group;
+        let group = group.saturating_add(capture.group_limit);
         self.request(Operation::Start, limit, ToCameras::Start(capture))?;
-        // Counted anew from the answer on. A stop or a fault can come before it.
-        let first_group = after(limit.saturating_add(self.group_limit));
-        self.deadlines.insert(Operation::DeliverGroup, first_group);
+        self.requested_group_limit = group.saturating_add(self.two_periods);
         Ok(())
     }
 
@@ -321,13 +333,16 @@ impl<'a> CameraProcess<'a> {
         let own = stop.limit.saturating_add(stop.quiet);
         let limit = self.supervisor.limits.stop.saturating_add(own);
         self.request(Operation::Stop, limit, ToCameras::Stop(stop))?;
-        self.deadlines.remove(&Operation::DeliverGroup);
+        self.expected.end(Operation::DeliverGroup);
         Ok(())
     }
 
     /// Asks for the pool while no capture runs. Answered by
     /// [`Event::PoolReturned`].
     pub fn request_pool(&mut self) -> Result<(), RequestError> {
+        if self.pool.is_none() {
+            return Err(RequestError::NoPool);
+        }
         let limit = self.supervisor.limits.pool;
         self.request(Operation::ReturnPool, limit, ToCameras::ReturnPool)?;
         self.granting = false;
@@ -339,15 +354,13 @@ impl<'a> CameraProcess<'a> {
     /// [`Event::AcknowledgementLowered`], and only then can the next one follow.
     pub fn pulse_acknowledgement(&mut self, length: Duration) -> Result<(), RequestError> {
         let lowering = Operation::LowerAcknowledgement;
-        if self.deadlines.contains_key(&lowering) {
+        if self.expected.has(lowering) {
             return Err(RequestError::NotAnsweredYet(lowering));
         }
         let limit = self.supervisor.limits.acknowledgement;
         let message = ToCameras::PulseAcknowledgement { length };
         self.request(Operation::RaiseAcknowledgement, limit, message)?;
-        // Raising may use up its own limit first.
-        let lowered = after(length.saturating_add(2 * limit));
-        self.deadlines.insert(lowering, lowered);
+        self.expect(lowering, length.saturating_add(limit));
         Ok(())
     }
 
@@ -355,12 +368,12 @@ impl<'a> CameraProcess<'a> {
     /// [`Event::AcknowledgementLowered`] comes sooner. Does nothing without a
     /// pulse.
     pub fn lower_acknowledgement(&mut self) {
-        // Raising may use up its own limit first.
-        let latest = after(2 * self.supervisor.limits.acknowledgement);
-        let Some(lowered) = self.deadlines.get_mut(&Operation::LowerAcknowledgement) else {
+        let lowering = Operation::LowerAcknowledgement;
+        if !self.expected.has(lowering) {
             return;
-        };
-        *lowered = latest.min(*lowered);
+        }
+        let limit = self.supervisor.limits.acknowledgement;
+        self.expected.shorten(lowering, limit);
         match encode(ToCameras::LowerAcknowledgement) {
             Ok(bytes) => self.send(&bytes),
             Err(error) => self.failure = Some(Failure::WrongMessage(error.to_string())),
@@ -374,9 +387,10 @@ impl<'a> CameraProcess<'a> {
 
     /// The next event, or `None` if there is none until then.
     ///
-    /// The recorder has to call this all the time, because it also grants the free
-    /// slots and notices requests that are not answered in time. After a failure
-    /// it returns the same one again.
+    /// The recorder has to call this all the time, at least twice per second. It also
+    /// grants the free slots, and it notices requests that are not answered in time.
+    /// Time in which the recorder is slower than that does not count for the process.
+    /// After a failure this returns the same one again.
     pub fn next(&mut self, until: Instant) -> Result<Option<Event>, Failure> {
         while let Some(arrival) = self.receive(until)? {
             if let Some(event) = self.handle(arrival) {
@@ -387,6 +401,9 @@ impl<'a> CameraProcess<'a> {
     }
 
     /// Asks the process to close, waits for its end, and kills it if necessary.
+    ///
+    /// The process first does what it was asked before, for which the usual limits
+    /// go on. While the cameras are being opened this can take long.
     pub fn finish(mut self) -> End {
         self.end(true)
     }
@@ -397,13 +414,17 @@ impl<'a> CameraProcess<'a> {
         limit: Duration,
         message: ToCameras,
     ) -> Result<(), RequestError> {
-        if self.deadlines.contains_key(&operation) {
+        if self.expected.has(operation) {
             return Err(RequestError::NotAnsweredYet(operation));
         }
         let bytes = encode(message).map_err(RequestError::TooLong)?;
-        self.deadlines.insert(operation, after(limit));
+        self.expect(operation, limit);
         self.send(&bytes);
         Ok(())
+    }
+
+    fn expect(&mut self, operation: Operation, limit: Duration) {
+        self.expected.expect(operation, limit, Instant::now());
     }
 
     /// A failure is returned by the next call of [`Self::next`].
@@ -421,7 +442,7 @@ impl<'a> CameraProcess<'a> {
     fn grant(&mut self) {
         if self.is_starved() {
             // The process cannot be late with a group for which it has no slot.
-            self.expect_group();
+            self.expect_next_group();
         }
         while self.granting
             && self.failure.is_none()
@@ -445,10 +466,10 @@ impl<'a> CameraProcess<'a> {
         self.granting && self.pool.as_ref().is_some_and(no_slot)
     }
 
-    /// Begins the time for the next group anew, if there will be one.
-    fn expect_group(&mut self) {
-        if let Some(at) = self.deadlines.get_mut(&Operation::DeliverGroup) {
-            *at = after(self.group_limit);
+    /// Begins the time for the next group anew, if one is expected.
+    fn expect_next_group(&mut self) {
+        if self.expected.has(Operation::DeliverGroup) {
+            self.expect(Operation::DeliverGroup, self.group_limit);
         }
     }
 
@@ -459,22 +480,24 @@ impl<'a> CameraProcess<'a> {
             if let Some(failure) = &self.failure {
                 return Err(failure.clone());
             }
-            let next = self.deadlines.iter().min_by_key(|(_, at)| **at);
-            let next = next.map(|(&operation, &at)| (operation, at));
-            let mut wake = next.map_or(until, |(_, at)| at.min(until));
+            let next = self.expected.next();
+            let mut wait = next.map_or(LONGEST_WAIT, |(_, left)| left.min(LONGEST_WAIT));
             if self.is_starved() {
-                wake = wake.min(Instant::now() + GRANT_INTERVAL);
+                wait = wait.min(GRANT_INTERVAL);
             }
-            match self.arrivals.receive(wake) {
+            let arrival = self.arrivals.receive(until.min(Instant::now() + wait));
+            let age = match &arrival {
+                Ok(arrival) => MonotonicNanos::now().since(arrival.at),
+                Err(_) => Duration::ZERO,
+            };
+            self.expected.look(age, Instant::now());
+            match arrival {
                 Ok(arrival) => return Ok(Some(arrival)),
                 Err(Nothing::More) => self.failure = Some(Failure::Ended),
                 Err(Nothing::Yet) => {
-                    let now = Instant::now();
-                    if let Some((operation, at)) = next
-                        && at <= now
-                    {
+                    if let Some((operation, Duration::ZERO)) = self.expected.next() {
                         self.failure = Some(Failure::TimedOut(operation));
-                    } else if until <= now {
+                    } else if until <= Instant::now() {
                         return Ok(None);
                     }
                 }
@@ -499,9 +522,9 @@ impl<'a> CameraProcess<'a> {
             FromCameras::Opened(result) => {
                 self.answered(Operation::Open)?;
                 if let Ok(opened) = &result {
-                    let periods = Duration::try_from_secs_f64(2.0 / opened.applied.frame_rate_hz)
-                        .map_err(|_| "the frame rate is not positive")?;
-                    self.group_limit = self.supervisor.limits.group.saturating_add(periods);
+                    self.two_periods =
+                        Duration::try_from_secs_f64(2.0 / opened.applied.frame_rate_hz)
+                            .map_err(|_| "the frame rate is not positive")?;
                 }
                 Event::Opened(result)
             }
@@ -511,10 +534,13 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::Started(result) => {
                 self.answered(Operation::Start)?;
-                if result.is_ok() {
-                    self.expect_group();
-                } else {
-                    self.deadlines.remove(&Operation::DeliverGroup);
+                // An error can also mean that an earlier capture goes on.
+                let is_ending = [Operation::Stop, Operation::Close]
+                    .iter()
+                    .any(|&operation| self.expected.has(operation));
+                if result.is_ok() && !is_ending {
+                    self.group_limit = self.requested_group_limit;
+                    self.expect(Operation::DeliverGroup, self.group_limit);
                 }
                 Event::Started(result)
             }
@@ -524,18 +550,16 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::PoolReturned(result) => {
                 self.answered(Operation::ReturnPool)?;
-                match (result, self.pool.take()) {
-                    (Ok(()), Some(pool)) => {
+                // It was there when it was requested, and nothing else takes it.
+                let pool = self.pool.take().ok_or("image slots that it did not have")?;
+                match result {
+                    Ok(()) => {
                         pool.reclaim_granted();
                         Event::PoolReturned(Ok(pool))
                     }
-                    (Ok(()), None) => {
-                        let text = "the camera process has no image slots".to_owned();
-                        Event::PoolReturned(Err(CameraError::NotPossibleNow(text)))
-                    }
-                    (Err(error), pool) => {
-                        self.granting = pool.is_some();
-                        self.pool = pool;
+                    Err(error) => {
+                        self.granting = true;
+                        self.pool = Some(pool);
                         Event::PoolReturned(Err(error))
                     }
                 }
@@ -543,7 +567,7 @@ impl<'a> CameraProcess<'a> {
             FromCameras::AcknowledgementRaised(result) => {
                 self.answered(Operation::RaiseAcknowledgement)?;
                 if let Err(CameraError::NotPossibleNow(_)) = result {
-                    self.deadlines.remove(&Operation::LowerAcknowledgement);
+                    self.expected.end(Operation::LowerAcknowledgement);
                 }
                 Event::AcknowledgementRaised(result)
             }
@@ -553,12 +577,12 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::Closed(report) => {
                 // It also comes without a request, if the process has to end.
-                self.deadlines.remove(&Operation::Close);
+                self.expected.end(Operation::Close);
                 self.closed = Some(report);
                 return Ok(None);
             }
             FromCameras::Group(group) => {
-                self.expect_group();
+                self.expect_next_group();
                 Event::Group(self.accept(group, at)?)
             }
             FromCameras::Counters(report) => Event::Counters(report),
@@ -566,7 +590,7 @@ impl<'a> CameraProcess<'a> {
             FromCameras::InputPaused { from, to } => Event::InputPaused { from, to },
             FromCameras::InputFailed(error) => Event::InputFailed(error),
             FromCameras::Fault(error) => {
-                self.deadlines.remove(&Operation::DeliverGroup);
+                self.expected.end(Operation::DeliverGroup);
                 Event::Fault(error)
             }
             FromCameras::CleanedUp(_) => {
@@ -576,9 +600,10 @@ impl<'a> CameraProcess<'a> {
     }
 
     fn answered(&mut self, operation: Operation) -> Result<(), String> {
-        match self.deadlines.remove(&operation) {
-            Some(_) => Ok(()),
-            None => Err(format!("an answer to {operation} that nobody asked for")),
+        if self.expected.end(operation) {
+            Ok(())
+        } else {
+            Err(format!("an answer to {operation} that nobody asked for"))
         }
     }
 
@@ -608,13 +633,13 @@ impl<'a> CameraProcess<'a> {
         let mut events = Vec::new();
         self.granting = false;
         if ask && self.failure.is_none() {
-            // Other answers may still arrive, but only this one limits the time.
-            let later = Instant::now() + 2 * limits.close;
-            self.deadlines.values_mut().for_each(|at| *at = later);
-            // Nothing is outstanding, and the message is short.
+            // Without slots no more groups come.
+            self.expected.end(Operation::DeliverGroup);
+            // Nothing of this kind is outstanding, and the message is short.
             let _ = self.request(Operation::Close, limits.close, ToCameras::Close);
+            // The requests limit the time.
             while self.closed.is_none()
-                && let Ok(Some(arrival)) = self.receive(later)
+                && let Ok(Some(arrival)) = self.receive(after(Duration::MAX))
             {
                 events.extend(self.handle(arrival));
             }
