@@ -47,6 +47,11 @@ impl Board {
         Ok(board)
     }
 
+    /// Whether pulses and acknowledgement are off.
+    pub fn is_safe(&self) -> bool {
+        !self.pulses_running && !self.acknowledgement_high
+    }
+
     /// Whether this step was begun, by its name in [`Step`].
     pub fn has_begun(&self, step: Step) -> bool {
         self.log.contains(&begun(step))

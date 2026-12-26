@@ -29,12 +29,13 @@ pub enum ToCameras {
     /// [`FromCameras::PoolReturned`].
     ReturnPool,
     /// Raises the acknowledgement output and lowers it after `length`. Answered
-    /// by [`FromCameras::AcknowledgementRaised`] and later
-    /// [`FromCameras::AcknowledgementLowered`], also if raising failed. If the
-    /// output is still high from an earlier pulse, only the first answer comes.
+    /// by [`FromCameras::AcknowledgementRaised`] and later exactly one
+    /// [`FromCameras::AcknowledgementLowered`], also if raising failed. If nothing
+    /// was tried, because the output is still high or no camera is open, the first
+    /// answer is [`CameraError::NotPossibleNow`] and the second one does not come.
     PulseAcknowledgement { length: Duration },
-    /// Lowers the output at once, whatever its state is. Answered by
-    /// [`FromCameras::AcknowledgementLowered`].
+    /// Ends the current pulse early. It has no answer of its own, and does nothing
+    /// if the pulse has ended in the meantime.
     LowerAcknowledgement,
     /// Ends everything. Answered by [`FromCameras::Closed`], the last message.
     Close,
@@ -66,7 +67,8 @@ pub enum FromCameras {
     },
     /// The front input is not read any more.
     InputFailed(CameraError),
-    /// No further group arrives until the next start.
+    /// No further group arrives until the next start. The pulses still run. A
+    /// capture that fails before they do is an error of the start instead.
     Fault(CameraError),
 
     /// The only message of a cleanup process.

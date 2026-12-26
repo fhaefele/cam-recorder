@@ -1,94 +1,196 @@
 use std::{
-    io,
+    collections::VecDeque,
+    io, mem,
     os::unix::net::UnixStream,
     sync::{
-        Arc,
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        mpsc::{SyncSender, sync_channel},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cam_recorder_camera_protocol::{ExitReason, FromCameras, encode, send_all};
+use rustix::io::Errno;
 
 use crate::{alarm::Alarm, spawn};
 
-/// Messages that may wait for the recorder. With one sample of the front input per
-/// millisecond this is about four seconds.
-const WAITING_MESSAGES: usize = 4096;
+/// How long the recorder may leave messages unread.
+///
+/// It has to be longer than an honest pause. A disk can stall for some seconds
+/// when it frees space or wakes up, and so can a computer that runs out of
+/// memory. The groups of that time fit into the image pool. A recorder that is
+/// silent for longer has lost its images anyway, and the hardware runs for nobody.
+pub const READING_LIMIT: Duration = Duration::from_secs(10);
+/// Bounds the memory if the recorder sends requests and does not read the
+/// answers. The cameras cannot send so many within the time limit.
+const MOST_WAITING: usize = 1 << 16;
 /// Messages that wait are sent together up to this size.
 const BATCH_BYTES: usize = 64 * 1024;
 
 /// Sends messages without ever waiting for the recorder.
 ///
 /// The threads that serve the hardware must not stop because the recorder is
-/// slow. If it does not read for seconds, the process ends.
+/// slow. The watch ends the process if [`Reading::has_stopped`].
 #[derive(Clone, Debug)]
 pub struct Outbox {
-    queue: SyncSender<Item>,
+    queue: Arc<Queue>,
     alarm: Arc<Alarm>,
 }
 
+#[derive(Debug, Default)]
+struct Queue {
+    waiting: Mutex<Waiting>,
+    added: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Waiting {
+    items: VecDeque<Item>,
+    /// When the first message was added that the thread is sending now.
+    sending_since: Option<Instant>,
+}
+
 #[derive(Debug)]
-enum Item {
+struct Item {
+    added: Instant,
+    content: Content,
+}
+
+#[derive(Debug)]
+enum Content {
     Message(Vec<u8>),
     Flush(SyncSender<()>),
 }
 
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        // Every change is complete before anything can panic.
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for messages, and takes as many as are sent together.
+    fn take(&self, batch: &mut Vec<u8>) -> Option<SyncSender<()>> {
+        let mut waiting = self.lock();
+        waiting.sending_since = None;
+        while waiting.items.is_empty() {
+            let woken = self.added.wait(waiting);
+            waiting = woken.unwrap_or_else(PoisonError::into_inner);
+        }
+        waiting.sending_since = waiting.items.front().map(|item| item.added);
+        while batch.len() < BATCH_BYTES {
+            match waiting.items.pop_front()?.content {
+                Content::Message(bytes) => batch.extend(bytes),
+                Content::Flush(done) => return Some(done),
+            }
+        }
+        None
+    }
+}
+
 impl Outbox {
     pub fn start(socket: UnixStream, alarm: Arc<Alarm>) -> io::Result<Self> {
-        let (queue, items) = sync_channel(WAITING_MESSAGES);
-        let on_error = Arc::clone(&alarm);
+        let out = Self {
+            queue: Arc::default(),
+            alarm,
+        };
+        let sender = out.clone();
         spawn("send messages", move || {
-            if write(&socket, &items).is_err() {
-                on_error.raise(ExitReason::RecorderGone);
+            let mut batch = Vec::new();
+            loop {
+                let flushed = sender.queue.take(&mut batch);
+                if send_all(&socket, &batch).is_err() {
+                    return sender.alarm.raise(ExitReason::RecorderGone);
+                }
+                batch.clear();
+                if let Some(done) = flushed {
+                    let _ = done.send(());
+                }
             }
         })?;
-        Ok(Self { queue, alarm })
+        Ok(out)
     }
 
     pub fn send(&self, message: FromCameras) {
         match encode(message) {
-            Ok(bytes) => self.put(Item::Message(bytes)),
+            Ok(bytes) => self.put(Content::Message(bytes)),
             Err(error) => self.alarm.raise_with(ExitReason::Panicked, error),
         }
     }
 
-    fn put(&self, item: Item) {
-        match self.queue.try_send(item) {
-            // Without the thread that writes, the alarm is already raised.
-            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-            Err(TrySendError::Full(_)) => self.alarm.raise(ExitReason::RecorderNotReading),
+    fn put(&self, content: Content) {
+        let mut waiting = self.queue.lock();
+        if waiting.items.len() >= MOST_WAITING {
+            drop(waiting);
+            return self.alarm.raise(ExitReason::RecorderNotReading);
         }
+        waiting.items.push_back(Item {
+            added: Instant::now(),
+            content,
+        });
+        self.queue.added.notify_one();
     }
 
     /// Waits until everything was handed to the system, which delivers it even if
     /// this process ends.
     pub fn flush(&self, limit: Duration) {
         let (done, is_done) = sync_channel(1);
-        self.put(Item::Flush(done));
+        self.put(Content::Flush(done));
         let _ = is_done.recv_timeout(limit);
+    }
+
+    /// The age of the oldest message that the system has not taken yet.
+    fn oldest(&self) -> Duration {
+        let waiting = self.queue.lock();
+        let first = waiting.items.front().map(|item| item.added);
+        let oldest = waiting.sending_since.or(first);
+        oldest.map_or(Duration::ZERO, |added| added.elapsed())
     }
 }
 
-fn write(socket: &UnixStream, items: &Receiver<Item>) -> io::Result<()> {
-    let mut batch = Vec::new();
-    while let Ok(first) = items.recv() {
-        batch.clear();
-        let mut next = Some(first);
-        while let Some(item) = next.take() {
-            match item {
-                Item::Message(bytes) => batch.extend(bytes),
-                Item::Flush(done) => {
-                    send_all(socket, &batch)?;
-                    batch.clear();
-                    let _ = done.send(());
-                }
-            }
-            if batch.len() < BATCH_BYTES {
-                next = items.try_recv().ok();
-            }
+/// Notices a recorder that lives but does not read.
+///
+/// The system takes messages for the recorder until its buffer is full, which can
+/// last many minutes when few are sent. So what it still holds counts as well: if
+/// that has not become less for [`READING_LIMIT`], the oldest part is at least as
+/// old.
+#[derive(Debug)]
+pub struct Reading {
+    unread: usize,
+    read_at: Instant,
+}
+
+impl Default for Reading {
+    fn default() -> Self {
+        Self {
+            unread: 0,
+            read_at: Instant::now(),
         }
-        send_all(socket, &batch)?;
     }
-    Ok(())
+}
+
+impl Reading {
+    /// Has to be called several times per second.
+    pub fn has_stopped(&mut self, socket: &UnixStream, out: &Outbox) -> bool {
+        // If the system does not tell, the messages here are enough to judge.
+        let unread = unread(socket).unwrap_or(0);
+        let before = mem::replace(&mut self.unread, unread);
+        if unread == 0 || unread < before {
+            self.read_at = Instant::now();
+        }
+        self.read_at.elapsed() > READING_LIMIT || out.oldest() > READING_LIMIT
+    }
+}
+
+/// What the other end has not read, in bytes including those of the system.
+fn unread(socket: &UnixStream) -> Result<usize, Errno> {
+    use std::os::fd::AsRawFd;
+    let mut bytes: libc::c_int = 0;
+    // SAFETY: The descriptor is open, and the call writes one number to the
+    // pointer.
+    let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) };
+    if result == 0 {
+        Ok(bytes.unsigned_abs() as usize)
+    } else {
+        Err(Errno::NOTTY)
+    }
 }

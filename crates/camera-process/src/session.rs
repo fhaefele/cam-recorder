@@ -2,8 +2,8 @@ use std::{
     mem,
     os::unix::net::UnixStream,
     sync::{
-        Arc, Mutex, PoisonError,
-        mpsc::{Receiver, Sender, channel},
+        Arc,
+        mpsc::{Receiver, Sender},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -11,19 +11,18 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, ExitReason, FromCameras, MessageReader, OpenRequest, Opened,
-    QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
+    ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_images::{CameraPool, SlotLayout};
 
 use crate::{
-    CameraDriver, Cameras,
-    acknowledgement::{self, Command},
-    alarm::{Alarm, SafeOutputs, exit},
+    CameraDriver, Cameras, OpenFailure,
+    acknowledgement::Command,
+    alarm::Alarm,
     capture::Capture,
-    hardware::Hardware,
     outbox::Outbox,
+    outputs::{NotOn, Output, Outputs},
     slots::Slots,
-    spawn,
 };
 
 /// How long the last messages may take to reach the system.
@@ -48,44 +47,9 @@ pub enum Work {
 pub struct Shared {
     pub alarm: Arc<Alarm>,
     pub out: Outbox,
+    pub outputs: Arc<Outputs>,
     pub slots: Slots,
-    /// Present while the cameras are open.
-    acknowledgement: Mutex<Option<Sender<Command>>>,
-}
-
-impl Shared {
-    pub fn new(alarm: Arc<Alarm>, out: Outbox) -> Self {
-        Self {
-            alarm,
-            out,
-            slots: Slots::default(),
-            acknowledgement: Mutex::default(),
-        }
-    }
-
-    fn set_acknowledgement(&self, commands: Option<Sender<Command>>) {
-        *self
-            .acknowledgement
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = commands;
-    }
-
-    fn acknowledge(&self, command: Command) {
-        let answer = match command {
-            Command::Pulse(_) => FromCameras::AcknowledgementRaised,
-            Command::Lower => FromCameras::AcknowledgementLowered,
-        };
-        let commands = self
-            .acknowledgement
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let sent = commands
-            .as_ref()
-            .is_some_and(|commands| commands.send(command).is_ok());
-        if !sent {
-            self.out.send(answer(Err(not_now("no camera is open"))));
-        }
-    }
+    pub acknowledgement: Sender<Command>,
 }
 
 fn not_now(text: &str) -> CameraError {
@@ -109,11 +73,12 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
             Ok(Some(ToCameras::ReturnPool)) => Work::ReturnPool,
             Ok(Some(ToCameras::Close)) => Work::Close,
             Ok(Some(ToCameras::PulseAcknowledgement { length })) => {
-                shared.acknowledge(Command::Pulse(length));
+                // Its thread ends only after a request to close.
+                let _ = shared.acknowledgement.send(Command::Pulse(length));
                 continue;
             }
             Ok(Some(ToCameras::LowerAcknowledgement)) => {
-                shared.acknowledge(Command::Lower);
+                let _ = shared.acknowledgement.send(Command::Lower);
                 continue;
             }
             Ok(Some(ToCameras::Grants(grants))) => {
@@ -146,6 +111,8 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
 /// The hardware from the first request until the end of the process.
 pub struct Session<D: CameraDriver> {
     shared: Arc<Shared>,
+    /// The thread that switches the acknowledgement, until it has ended.
+    acknowledgement: Option<JoinHandle<()>>,
     state: State<D>,
 }
 
@@ -157,46 +124,46 @@ enum State<D: CameraDriver> {
 }
 
 struct Open<C: Cameras> {
-    hardware: Arc<Hardware<C>>,
+    cameras: Arc<C>,
     /// What the applied settings need.
     layout: Option<SlotLayout>,
-    acknowledgement: JoinHandle<()>,
     capture: Option<Capture<C>>,
 }
 
 impl<D: CameraDriver> Session<D> {
-    pub fn new(driver: D, shared: Arc<Shared>) -> Self {
+    pub fn new(driver: D, shared: Arc<Shared>, acknowledgement: JoinHandle<()>) -> Self {
         Self {
             shared,
+            acknowledgement: Some(acknowledgement),
             state: State::Unopened(driver),
         }
     }
 
     /// Does all work and ends the process.
-    pub fn run(mut self, work: &Receiver<Work>) -> ! {
-        let mut closing = false;
-        while !closing
-            && self.shared.alarm.raised().is_none()
+    pub fn run(&mut self, work: &Receiver<Work>) -> ! {
+        while self.shared.alarm.raised().is_none()
             && let Ok(work) = work.recv()
         {
             let answer = match work {
                 Work::Open(request) => FromCameras::Opened(self.open(&request)),
-                Work::Start(request) => FromCameras::Started(self.start(request)),
+                Work::Start(request) => match self.start(request) {
+                    // The capture has sent the answer.
+                    Ok(()) => continue,
+                    Err(error) => FromCameras::Started(Err(error)),
+                },
                 Work::Stop(request) => FromCameras::Stopped(self.stop(request)),
                 Work::ReturnPool => FromCameras::PoolReturned(self.return_pool()),
-                Work::Close | Work::End => {
-                    closing = true;
-                    continue;
-                }
+                Work::Close | Work::End => break,
             };
             self.shared.out.send(answer);
         }
         let report = self.release();
         self.shared.out.send(FromCameras::Closed(report));
-        if self.shared.alarm.raised() != Some(ExitReason::RecorderGone) {
+        let reason = self.shared.alarm.raised().unwrap_or(ExitReason::Finished);
+        if reason != ExitReason::RecorderGone {
             self.shared.out.flush(FLUSH_LIMIT);
         }
-        exit(self.shared.alarm.raised().unwrap_or(ExitReason::Finished))
+        self.shared.outputs.exit(reason)
     }
 
     fn open(&mut self, request: &OpenRequest) -> Result<Opened, CameraError> {
@@ -207,31 +174,27 @@ impl<D: CameraDriver> Session<D> {
                 return Err(not_now("the cameras were opened before"));
             }
         };
-        let (cameras, opened) = driver.open(request).map_err(|failure| {
-            self.state = State::Released(failure.released.map(|report| *report));
-            failure.error
-        })?;
-        let hardware = Arc::new(Hardware::new(cameras));
-        let outputs: Arc<dyn SafeOutputs> = hardware.clone();
-        self.shared.alarm.protect(Arc::downgrade(&outputs));
-
-        let (commands, received) = channel();
-        let acknowledgement = {
-            let (hardware, out) = (Arc::clone(&hardware), self.shared.out.clone());
-            // Without this thread nothing works. The panic makes the outputs safe.
-            spawn("acknowledgement", move || {
-                acknowledgement::serve(&hardware, &received, &out);
-            })
-            .expect("the system has a thread for the acknowledgement")
-        };
-        self.shared.set_acknowledgement(Some(commands));
-        self.state = State::Open(Open {
-            hardware,
-            layout: request.slot_layout(&opened.applied),
-            acknowledgement,
-            capture: None,
-        });
-        Ok(opened)
+        let outputs = &self.shared.outputs;
+        outputs.opening();
+        match driver.open(request) {
+            Ok((cameras, opened)) => {
+                let cameras = Arc::new(cameras);
+                outputs.connect(Arc::clone(&cameras));
+                self.state = State::Open(Open {
+                    cameras,
+                    layout: request.slot_layout(&opened.applied),
+                    capture: None,
+                });
+                Ok(opened)
+            }
+            Err(OpenFailure { error, released }) => {
+                let released = released.map(|report| *report);
+                let safe = released.as_ref();
+                outputs.not_opened(safe.is_none_or(ReleaseReport::outputs_are_safe));
+                self.state = State::Released(released);
+                Err(error)
+            }
+        }
     }
 
     fn opened(&mut self) -> Result<&mut Open<D::Cameras>, CameraError> {
@@ -241,7 +204,7 @@ impl<D: CameraDriver> Session<D> {
         }
     }
 
-    fn start(&mut self, request: StartCapture) -> Result<QuietBoundaries, CameraError> {
+    fn start(&mut self, request: StartCapture) -> Result<(), CameraError> {
         let shared = Arc::clone(&self.shared);
         let open = self.opened()?;
         if open.capture.is_some() {
@@ -256,43 +219,25 @@ impl<D: CameraDriver> Session<D> {
                 "the image slots do not fit the applied settings",
             ));
         }
-        let started = open
-            .hardware
-            .cameras
-            .start_acquisition()
-            .and_then(|()| {
-                let capture = Capture::start(&open.hardware, &shared, pool, request);
-                let capture = open.capture.insert(capture.map_err(CameraError::failed)?);
-                capture.boundaries(request.quiet, BASELINE_LIMIT.max(2 * request.quiet))
-            })
-            .and_then(|boundaries| {
-                if !boundaries.settled() {
-                    return Err(CameraError::failed(
-                        "images or pulses arrive although the generator is stopped",
-                    ));
-                }
-                open.hardware.start_triggers()?;
-                Ok(boundaries)
-            });
-        if started.is_err() {
-            // The first error is the one to report. Closing tries this again.
-            let _ = open.hardware.cameras.stop_triggers();
-            let _ = open.end_capture();
-        }
-        started
+        let started = open.start_capture(&shared, pool, request);
+        started.map_err(|error| match open.end_capture() {
+            Ok(()) => error,
+            Err(also) => CameraError::failed(format_args!("{error}, and then {also}")),
+        })
     }
 
     fn stop(&mut self, request: StopCapture) -> Result<CaptureEnd, CameraError> {
+        let outputs = Arc::clone(&self.shared.outputs);
         let open = self.opened()?;
         let Some(capture) = &open.capture else {
             return Err(not_now("no capture is running"));
         };
-        let cameras = &open.hardware.cameras;
-        let stopped = cameras.stop_triggers();
+        let stopped = outputs.turn_off(Output::Pulses);
         let boundaries = capture.boundaries(request.quiet, request.limit);
+        // Last, because the driver can still lose an image of the last pulses.
         let layout = open.layout.iter().flat_map(SlotLayout::shapes);
         let lost = layout
-            .map(|(camera, _)| Ok((camera, cameras.lost_images(camera)?)))
+            .map(|(camera, _)| Ok((camera, open.cameras.lost_images(camera)?)))
             .collect::<Result<_, CameraError>>();
         let ended = open.end_capture();
         stopped?;
@@ -321,20 +266,24 @@ impl<D: CameraDriver> Session<D> {
             State::Released(report) => return report,
             State::Open(open) => open,
         };
-        let triggers_stopped = open.hardware.cameras.stop_triggers();
+        let outputs = &self.shared.outputs;
+        let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
         let acquisition = open.end_capture();
         // Ends its thread, which can still raise the output until then.
-        self.shared.set_acknowledgement(None);
-        let _ = open.acknowledgement.join();
-        let acknowledgement_low = open.hardware.acknowledge(false).map(drop);
-        let mut hardware = open.hardware;
-        // Only a thread that the alarm has started can still use the cameras. If it
-        // hangs, the alarm ends the process.
+        let _ = self.shared.acknowledgement.send(Command::End);
+        if let Some(thread) = self.acknowledgement.take() {
+            let _ = thread.join();
+        }
+        let acknowledgement_low = outputs.turn_off(Output::Acknowledgement).map(drop);
+        outputs.disconnect();
+        let mut shared = open.cameras;
+        // Only a guard of the outputs can still use the cameras. If it hangs, the
+        // alarm ends the process.
         let cameras = loop {
-            match Arc::try_unwrap(hardware) {
-                Ok(hardware) => break hardware.cameras,
-                Err(shared) => {
-                    hardware = shared;
+            match Arc::try_unwrap(shared) {
+                Ok(cameras) => break cameras,
+                Err(still_shared) => {
+                    shared = still_shared;
                     thread::sleep(Duration::from_millis(1));
                 }
             }
@@ -349,11 +298,47 @@ impl<D: CameraDriver> Session<D> {
 }
 
 impl<C: Cameras> Open<C> {
+    /// After an error the pulses are off, or the alarm is raised. The caller ends
+    /// the capture then.
+    fn start_capture(
+        &mut self,
+        shared: &Arc<Shared>,
+        pool: Arc<CameraPool>,
+        request: StartCapture,
+    ) -> Result<(), CameraError> {
+        self.cameras.start_acquisition()?;
+        let capture = Capture::start(&self.cameras, shared, pool, request);
+        let capture = self.capture.insert(capture.map_err(CameraError::failed)?);
+        let limit = BASELINE_LIMIT.max(2 * request.quiet);
+        let boundaries = capture.boundaries(request.quiet, limit)?;
+        // It must not go on without somebody who takes the images.
+        capture.check()?;
+        if !boundaries.settled() {
+            return Err(CameraError::failed(
+                "images or pulses arrive although the generator is stopped",
+            ));
+        }
+        let still_on = |error: CameraError, off: Result<_, CameraError>| match off {
+            Ok(_) => error,
+            Err(off) => CameraError::failed(format_args!(
+                "{error}, and the pulses may still run because {off}"
+            )),
+        };
+        match shared.outputs.turn_on(Output::Pulses) {
+            Ok(_) => {}
+            Err(NotOn::Refused(error)) => return Err(error),
+            Err(NotOn::Failed { error, off }) => return Err(still_on(error, *off)),
+        }
+        capture
+            .announce(boundaries)
+            .map_err(|error| still_on(error, shared.outputs.turn_off(Output::Pulses)))
+    }
+
     /// Ends the threads of a capture and then the acquisition.
     fn end_capture(&mut self) -> Result<(), CameraError> {
         if let Some(capture) = self.capture.take() {
             capture.end();
         }
-        self.hardware.cameras.stop_acquisition()
+        self.cameras.stop_acquisition()
     }
 }

@@ -1,18 +1,15 @@
 //! The camera process, seen from the other end of its socket.
 
 mod counts;
+mod ending;
+mod outputs;
 mod recorder;
 #[path = "../support/mod.rs"]
 mod support;
 
-use std::{
-    collections::BTreeMap,
-    io::Write,
-    os::unix::process::ExitStatusExt,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, io::Write, os::unix::process::ExitStatusExt, time::Duration};
 
-use cam_recorder_camera_process::ENDING_LIMIT;
+use cam_recorder_camera_process::READING_LIMIT;
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, Deliveries, ExitReason, Frame, FrameFacts, FromCameras, Hello,
     InputSample, Role, StartCapture, ToCameras, VERSION, encode,
@@ -507,77 +504,15 @@ fn a_recorder_that_does_not_read_ends_the_process() {
     let bench = Bench::new();
     let mut recorder = Recorder::start(bench.script());
     recorder.open(&request(2));
-    // Nobody reads the answers. Writing fails when the process has ended.
+    // Nobody reads the answers. Writing fails when the process has ended, which
+    // must happen before they fill the memory.
+    let begin = std::time::Instant::now();
     let request = encode(ToCameras::ReturnPool).unwrap();
     while recorder.socket.write_all(&request).is_ok() {}
+    assert!(begin.elapsed() < READING_LIMIT);
     let code = recorder.wait().code();
     assert_eq!(code, Some(ExitReason::RecorderNotReading.code()));
     assert!(!bench.board().acknowledgement_high);
-}
-
-const HUNG: &[Step] = &[
-    Step::StartAcquisition,
-    Step::StartTriggers,
-    Step::TakeImage {
-        camera: Camera2,
-        pulse: 3,
-    },
-    Step::StopAcquisition,
-    Step::Close,
-];
-
-/// The other calls still work, as the vendor's library allows.
-#[test]
-fn a_hanging_call_does_not_keep_the_process_or_its_outputs_alive() {
-    let tests = HUNG.iter().map(|&step| {
-        std::thread::spawn(move || {
-            let bench = Bench::new();
-            let mut recorder = Recorder::start(Script {
-                faults: vec![PlannedFault::new(step, Fault::Hang)],
-                ..bench.script()
-            });
-            let _pool = recorder.default_capture(&request(2));
-            let length = Duration::from_secs(1000);
-            recorder.send(ToCameras::PulseAcknowledgement { length });
-            bench.wait_for_board("a high acknowledgement", |board| board.acknowledgement_high);
-            if matches!(step, Step::StopAcquisition | Step::Close) {
-                recorder.send(ToCameras::Close);
-            }
-            bench.wait_for_board("the call that hangs", |board| board.has_begun(step));
-
-            let begin = Instant::now();
-            recorder.die();
-            let code = recorder.wait().code();
-            assert_eq!(code, Some(ExitReason::Hung.code()), "{step:?}");
-            assert!(begin.elapsed() >= ENDING_LIMIT, "{step:?}");
-            let board = bench.board();
-            assert!(!board.pulses_running, "{step:?}");
-            assert!(!board.acknowledgement_high, "{step:?}");
-        })
-    });
-    for test in tests.collect::<Vec<_>>() {
-        test.join().unwrap();
-    }
-}
-
-#[test]
-fn a_dead_recorder_leads_to_an_orderly_end() {
-    let bench = Bench::new();
-    let mut recorder = Recorder::start(Script {
-        pace: Pace::RealTime,
-        ..bench.script()
-    });
-    let pool = recorder.default_capture(&request(2));
-    recorder.group(&pool);
-    let length = Duration::from_secs(1000);
-    recorder.send(ToCameras::PulseAcknowledgement { length });
-    bench.wait_for_board("a high acknowledgement", |board| board.acknowledgement_high);
-    recorder.die();
-    let code = recorder.wait().code();
-    assert_eq!(code, Some(ExitReason::RecorderGone.code()));
-    let board = bench.board();
-    assert!(!board.pulses_running && !board.acknowledgement_high);
-    assert_eq!(board.log.last().unwrap(), "closed");
 }
 
 #[test]

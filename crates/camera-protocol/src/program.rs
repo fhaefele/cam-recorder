@@ -46,10 +46,17 @@ pub enum ExitReason {
     /// The process had to end for another reason, but the cameras did not return
     /// in time.
     Hung,
+    /// A signal asked the process to end.
+    Terminated,
+    /// The process could not show that the pulses are stopped and the
+    /// acknowledgement is low, whatever else made it end. A cleanup has to follow.
+    /// If the recorder is gone as well, the next one that opens the board stops
+    /// both.
+    OutputsUnknown,
 }
 
 impl ExitReason {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Finished,
         Self::ImageMemory,
         Self::RecorderGone,
@@ -58,6 +65,8 @@ impl ExitReason {
         Self::OtherVersion,
         Self::Panicked,
         Self::Hung,
+        Self::Terminated,
+        Self::OutputsUnknown,
     ];
 
     pub const fn code(self) -> i32 {
@@ -70,6 +79,8 @@ impl ExitReason {
             Self::OtherVersion => 75,
             Self::Panicked => 76,
             Self::Hung => 77,
+            Self::Terminated => 78,
+            Self::OutputsUnknown => 79,
         }
     }
 
@@ -89,6 +100,10 @@ impl fmt::Display for ExitReason {
             Self::OtherVersion => "the recorder has another version",
             Self::Panicked => "it found an error in itself",
             Self::Hung => "it had to end while the cameras did not respond",
+            Self::Terminated => "a signal asked it to end",
+            Self::OutputsUnknown => {
+                "it could not make sure that the pulses and the acknowledgement are off"
+            }
         })
     }
 }
