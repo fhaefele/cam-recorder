@@ -68,11 +68,23 @@ def configuration(pre, post):
     return json.dumps(session, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def write(path, pre=2, post=3, kept=5, dropped=None, libver="earliest"):
+def full_header(parent, name):
+    """A group whose header has every optional field: times, limits and the order of its attributes."""
+    properties = h5py.h5p.create(h5py.h5p.GROUP_CREATE)
+    properties.set_obj_track_times(True)
+    properties.set_attr_phase_change(9, 5)
+    order = h5py.h5p.CRT_ORDER_TRACKED | h5py.h5p.CRT_ORDER_INDEXED
+    properties.set_attr_creation_order(order)
+    properties.set_link_creation_order(order)
+    return h5py.Group(h5py.h5g.create(parent.id, name.encode(), gcpl=properties))
+
+
+def write(path, pre=2, post=3, kept=5, dropped=None, libver="earliest", ordered=False):
     """`dropped` is the camera index and position of a frame that the transport reported as lost.
 
     The Python recorder writes the earliest version of HDF5. The latest one stores groups, headers and the
-    index of the chunks in another way."""
+    index of the chunks in another way. `ordered` files also store in which order everything was created."""
+    h5py.get_config().track_order = ordered
     complete = kept == pre + post
     with h5py.File(path, "w", libver=libver) as file:
         video = file.create_group("Video")
@@ -139,7 +151,8 @@ def write(path, pre=2, post=3, kept=5, dropped=None, libver="earliest"):
         rejected["acknowledgement_route_startup_validated"] = np.array([True, False])
 
         for index, (slot, identity, bits, rows, columns, _, first) in enumerate(CAMERAS):
-            camera = video.create_group(f"Camera_{slot}")
+            create_group = full_header if ordered else h5py.Group.create_group
+            camera = create_group(video, f"Camera_{slot}")
             camera.attrs["id"] = text(identity)
             accepted = np.array([dropped != (index, position) for position in range(kept)], bool)
             stored = np.flatnonzero(accepted)
@@ -211,5 +224,6 @@ if __name__ == "__main__":
     here = Path(__file__).parent
     write(here / "valid.h5")
     write(here / "valid-latest.h5", libver="latest")
+    write(here / "valid-ordered.h5", libver="latest", ordered=True)
     write(here / "dropped-frame.h5", dropped=(1, 3))
     write(here / "unfinished.incomplete.h5", kept=3)

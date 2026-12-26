@@ -39,7 +39,9 @@ fn every_image_of_a_valid_recording_is_at_its_position() {
 /// The newest files have other headers, groups and indexes.
 #[test]
 fn files_in_the_latest_format_of_hdf5_read_the_same() {
-    assert_is_valid(&Recording::open(&fixture("valid-latest.h5")).unwrap());
+    for name in ["valid-latest.h5", "valid-ordered.h5"] {
+        assert_is_valid(&Recording::open(&fixture(name)).unwrap());
+    }
 }
 
 fn assert_is_valid(recording: &Recording) {

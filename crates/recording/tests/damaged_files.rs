@@ -159,7 +159,8 @@ fn random_damage_neither_crashes_nor_blocks_the_reader() {
             .parse()
             .expect("CAM_RECORDER_DAMAGED_FILES is a number")
     });
-    let valid = ["valid.h5", "valid-latest.h5"].map(|name| std::fs::read(fixture(name)).unwrap());
+    let valid = ["valid.h5", "valid-latest.h5", "valid-ordered.h5"];
+    let valid = valid.map(|name| std::fs::read(fixture(name)).unwrap());
     let directory = tempfile::tempdir().unwrap();
     // This file stays if the reader ends the process.
     let path = directory.path().join("damaged.h5");
@@ -176,7 +177,7 @@ fn random_damage_neither_crashes_nor_blocks_the_reader() {
         }
     });
     for seed in 0..count {
-        std::fs::write(&path, damage(&valid[seed as usize % 2], seed)).unwrap();
+        std::fs::write(&path, damage(&valid[seed as usize % 3], seed)).unwrap();
         files.send(path.clone()).unwrap();
         match results.recv_timeout(TIME_LIMIT) {
             Ok(true) => {}

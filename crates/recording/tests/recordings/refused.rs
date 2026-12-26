@@ -1,6 +1,6 @@
 use crate::edit::{CONFIGURATION, Copy, Edit, fixture};
 use cam_recorder_recording::{FoundLayout, OpenError, OpenProblem, Recording, report::Report};
-use rust_hdf5::{DatatypeMessage, H5File};
+use rust_hdf5::{DatatypeMessage, H5File, H5Group, H5Type};
 use std::path::Path;
 
 fn error(path: &Path) -> OpenError {
@@ -170,6 +170,49 @@ fn structures_that_no_recorder_writes_are_refused() {
     });
     let problem = error(&many.path).to_string();
     assert!(problem.ends_with(too_large), "{problem}");
+}
+
+#[test]
+fn other_forms_of_hdf5_are_refused() {
+    let cases: [(&str, &[u8]); 3] = [
+        ("addresses of four bytes", &[4, 8]),
+        ("lengths of four bytes", &[8, 4]),
+        (
+            "a start behind other data",
+            &[8, 8, 0, 4, 0, 16, 0, 0, 0, 0, 0, 0, 2],
+        ),
+    ];
+    for (case, start) in cases {
+        let copy = Copy::of("valid.h5").patch(|bytes| {
+            // The sizes, how many entries nodes have, and where the file starts.
+            assert_eq!(bytes[13..][..12], [8, 8, 0, 4, 0, 16, 0, 0, 0, 0, 0, 0]);
+            bytes[13..][..start.len()].copy_from_slice(start);
+        });
+        let expected = "cannot read this as an HDF5 file: an unusual form of HDF5";
+        assert_eq!(error(&copy.path).to_string(), expected, "{case}");
+    }
+}
+
+#[test]
+fn types_in_objects_of_their_own_are_refused() {
+    let commit = |root: &H5Group| {
+        root.commit_datatype("type", u32::hdf5_type()).unwrap();
+    };
+    let unused = Copy::of("valid.h5").edit(commit);
+    assert_eq!(
+        error(&unused.path).to_string(),
+        "/type: neither an HDF5 group nor a dataset"
+    );
+
+    let used = Copy::of("valid.h5").edit(|root| {
+        commit(root);
+        let values = root.new_dataset::<u32>().shape([2]);
+        values.committed_type("/type").create("values").unwrap();
+    });
+    assert_eq!(
+        error(&used.path).to_string(),
+        "/values: shared HDF5 types and messages are not supported"
+    );
 }
 
 /// Nothing else shows damage to a name in the files of the Python recorder.
