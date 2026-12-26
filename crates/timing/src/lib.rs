@@ -22,12 +22,12 @@ mod transport;
 pub use applied::{CameraTiming, FrameRate, InvalidTiming, TransferOffsets, capture_deadline};
 pub use cadence::{CadenceStatistics, CameraCadence};
 pub use pairing::{
-    Delivery, FrameEvidence, GroupEvidence, GroupStatus, LateFrame, PairingFault,
+    Delivery, FrameEvidence, GroupEvidence, GroupStatus, LateFrame, MissingFrames, PairingFault,
     PairingFaultCause, PairingMonitor,
 };
 pub use pulses::{
-    AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, FramesMissing, Inconclusive,
-    PulseAudit, PulseCountError, QuietBoundary, Unsettled,
+    AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, Inconclusive, PulseAudit,
+    PulseCountError, QuietBoundary, Unsettled,
 };
 pub use segment::{InvalidSegment, SegmentProof, judge_segment};
 pub use transport::{

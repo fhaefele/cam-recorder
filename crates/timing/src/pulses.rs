@@ -163,13 +163,6 @@ pub struct FrameMismatch {
     pub received: u64,
 }
 
-/// Frames of one camera that are known not to have arrived.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FramesMissing {
-    pub camera: usize,
-    pub frames: u64,
-}
-
 /// Why pulses and frames could not be compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inconclusive {
@@ -215,23 +208,33 @@ pub enum AuditDecision {
 }
 
 impl AuditDecision {
-    /// Whether this is a mismatch that `fault`, the fault of the same run, does
-    /// not account for. It is accounted for if exactly the frames are missing
-    /// that the fault proves to be missing: the same number of the same cameras.
+    /// Whether this is a mismatch that contradicts what the monitor found.
+    /// `fault` is the fault of the same run.
+    ///
+    /// It is one if a camera delivered more frames than there were pulses, or if
+    /// the number it misses is outside the range that the fault states for it in
+    /// [`missing`](PairingFault::missing). For a camera without a range that is
+    /// any missing frame, and without a fault it is every mismatch.
     pub fn is_integrity_fault(&self, fault: Option<&PairingFault>) -> bool {
         let Self::Mismatch { pulses, cameras } = self else {
             return false;
         };
-        let missing: Option<Vec<FramesMissing>> = cameras
-            .iter()
-            .map(|mismatch| {
-                Some(FramesMissing {
-                    camera: mismatch.camera,
-                    frames: pulses.checked_sub(mismatch.received)?,
-                })
-            })
-            .collect();
-        fault.is_none_or(|fault| Some(&fault.missing) != missing.as_ref())
+        let explained = fault.map_or(&[][..], |fault| &fault.missing);
+        let received = |camera| {
+            let mismatch = cameras.iter().find(|mismatch| mismatch.camera == camera);
+            mismatch.map_or(*pulses, |mismatch| mismatch.received)
+        };
+        let named = cameras.iter().map(|mismatch| mismatch.camera);
+        let mut concerned = named.chain(explained.iter().map(|missing| missing.camera));
+        concerned.any(|camera| {
+            let (least, most) = explained
+                .iter()
+                .find(|missing| missing.camera == camera)
+                .map_or((0, Some(0)), |missing| (missing.at_least, missing.at_most));
+            pulses
+                .checked_sub(received(camera))
+                .is_none_or(|missing| missing < least || most.is_some_and(|most| missing > most))
+        })
     }
 
     /// The result in one sentence. `names` holds one name per camera.

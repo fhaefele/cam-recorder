@@ -196,10 +196,17 @@ proptest! {
         if let Some(fault) = monitor.fault() {
             prop_assert!(fault.first_group() as usize <= pulse.max(start));
             prop_assert!(fault.first_group() as usize + longest_delay >= pulse);
-            prop_assert_eq!(
-                &fault.cause,
-                &PairingFaultCause::DifferentFrameTriggers { cameras: vec![camera] }
-            );
+            // If all others are late as well, they may have skipped the pulse too.
+            let late = |camera: usize| {
+                let lag_ns = fault.groups.last().and_then(|group| group.frames[camera].lag_ns);
+                lag_ns.is_some_and(|lag_ns| 2 * lag_ns >= rig.rate().period_ns())
+            };
+            if !(0..rig.cameras.len()).all(late) {
+                prop_assert_eq!(
+                    &fault.cause,
+                    &PairingFaultCause::DifferentFrameTriggers { cameras: vec![camera] }
+                );
+            }
         }
     }
 
@@ -351,6 +358,33 @@ proptest! {
         let (_, stopped) = check_claims(&rig)?;
         let torn = (start..rig.groups().len()).any(|group| rig.is_torn(group));
         prop_assert!(!torn || stopped.is_some());
+    }
+
+    #[test]
+    fn a_skip_refutes_no_group_before_it(
+        rate_hz in rates(),
+        cameras in 2_usize..=4,
+        everyone in any::<bool>(),
+        recorded in 1_usize..30,
+        noise in prop::collection::vec(0.0..1.0_f64, 4 * 90),
+    ) {
+        let width = 0.15 * 1e9 / rate_hz;
+        let start = settling_groups(FrameRate::from_hz(rate_hz).unwrap());
+        let skip = start + recorded;
+        let cameras = noise.chunks(90).take(cameras).enumerate().map(|(camera, noise)| {
+            let noise = noise.iter().map(|position| (position * width) as i64);
+            let skips: &[usize] = if everyone || camera == 1 { &[skip] } else { &[] };
+            Camera::steady(90).delayed(0, noise).skipping(skips)
+        });
+        let rig = Rig::at(rate_hz, cameras.collect());
+        let (monitor, stopped) = check_claims(&rig)?;
+        prop_assert!(stopped.is_some());
+        let segment = start as u64..skip as u64;
+        let audit = rig.audit();
+        for audit in [None, Some(&audit)] {
+            let proof = judge_segment(segment.clone(), &monitor, audit);
+            prop_assert_eq!(proof, Ok(SegmentProof::Proven));
+        }
     }
 
     #[test]
