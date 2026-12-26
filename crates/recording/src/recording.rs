@@ -1,15 +1,16 @@
 use crate::{
-    container::{Container, Element, Owner, Unreadable},
+    budget::MetadataUse,
+    container::{Container, Element, Unreadable},
     contents::{CompletionState, Contents},
     file::PinnedFile,
     findings::{Findings, Impact},
     images::{FrameError, Samples},
     load::load,
-    loader::{Loader, MetadataUse},
+    loader::{self, Loader},
     timeline::Timeline,
     value::Value,
 };
-use std::{fmt, io, path::Path, thread};
+use std::{fmt, io, path::Path, sync::Arc, thread};
 use toml::de::{DeTable, DeValue};
 
 /// The layout version that this program reads and writes.
@@ -24,7 +25,7 @@ const LOADING_STACK_BYTES: usize = 16 << 20;
 ///
 /// It stays the file that was opened even if another one takes its name.
 pub struct Recording {
-    file: PinnedFile,
+    file: Arc<PinnedFile>,
     container: Container,
     contents: Contents,
     findings: Findings,
@@ -123,17 +124,20 @@ struct Loaded {
 impl Recording {
     /// Reads and checks everything but the images.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
-        let opened = PinnedFile::open(path, |path| on_large_stack(|| read(path)));
-        let (file, loaded) = opened.map_err(|error| OpenError {
+        let file = PinnedFile::open(path).map_err(|error| OpenError {
             file_bytes: None,
             problem: OpenProblem::File(error),
         })?;
+        Self::of_file(path, Arc::new(file))
+    }
+
+    fn of_file(path: &Path, file: Arc<PinnedFile>) -> Result<Self, OpenError> {
         let Loaded {
             container,
             contents,
             mut findings,
             metadata,
-        } = loaded.map_err(|problem| OpenError {
+        } = on_large_stack(|| read(&file)).map_err(|problem| OpenError {
             file_bytes: Some(file.bytes()),
             problem,
         })?;
@@ -189,7 +193,9 @@ impl Recording {
         let camera = camera.ok_or(FrameError::from("there is no such camera"))?;
         let images = camera.images.as_ref();
         let images = images.ok_or(FrameError::from("the images of this camera are unreadable"))?;
-        let samples = images.read(&self.container, image)?;
+        let format = camera.pixel_format();
+        let format = format.ok_or(FrameError::from("the pixel format is unknown"))?;
+        let samples = images.read(&self.container, image, format)?;
         if self.file.is_unchanged() {
             Ok(samples)
         } else {
@@ -202,7 +208,7 @@ impl Recording {
         if !self.container.contains(EFFECTIVE_TOML) {
             return Err("recording has no embedded effective-session.toml".into());
         }
-        let text = Loader::new(&self.container)
+        let text = Loader::new(&self.container, MetadataUse::default())
             .text(EFFECTIVE_TOML)
             .map_err(|error| format!("invalid embedded effective-session.toml: {error}"))?;
         if text.is_empty() || text.contains('\0') {
@@ -265,14 +271,14 @@ fn on_large_stack<T: Send>(
     })
 }
 
-fn read(path: &Path) -> Result<Loaded, OpenProblem> {
-    let mut container = Container::open(path)?;
-    // Another layout may contain things that `index` refuses.
-    if let Some(found) = other_layout(&container)? {
+fn read(file: &Arc<PinnedFile>) -> Result<Loaded, OpenProblem> {
+    let mut used = MetadataUse::default();
+    let mut container = Container::open(file, &mut used)?;
+    if let Some(found) = other_layout(&mut container, &mut used)? {
         return Err(OpenProblem::UnsupportedLayout(found));
     }
-    container.index()?;
-    let (contents, loader) = load(&container);
+    container.index(&mut used)?;
+    let (contents, loader) = load(&container, used);
     let (findings, metadata) = (loader.findings, loader.used);
     Ok(Loaded {
         container,
@@ -282,9 +288,11 @@ fn read(path: &Path) -> Result<Loaded, OpenProblem> {
     })
 }
 
-fn other_layout(container: &Container) -> Result<Option<FoundLayout>, OpenProblem> {
-    let names = container.root_names()?;
-    let has = |name: &str| names.iter().any(|stored| stored == name);
+fn other_layout(
+    container: &mut Container,
+    used: &mut MetadataUse,
+) -> Result<Option<FoundLayout>, OpenProblem> {
+    let has = |name| container.has_root(name);
     if !has("Video") {
         return Ok(Some(if has("recording") && has("cameras") {
             FoundLayout::BeforeVersions
@@ -292,6 +300,7 @@ fn other_layout(container: &Container) -> Result<Option<FoundLayout>, OpenProble
             FoundLayout::Foreign
         }));
     }
+    container.enter("Video", used)?;
     let marker = |name| marker(container, name);
     let (source, version) = (marker("source"), marker("cam_recorder_schema_version"));
     let expected = (
@@ -315,8 +324,7 @@ fn other_layout(container: &Container) -> Result<Option<FoundLayout>, OpenProble
 
 /// A short text or an integer that identifies the layout.
 fn marker(container: &Container, name: &str) -> Result<Value, &'static str> {
-    let owner = Owner::Group("/Video");
-    let attribute = container.attribute(owner, name).map_err(|_| "missing")?;
+    let attribute = container.attribute("/Video", name).map_err(|_| "missing")?;
     let short = matches!(
         attribute.element,
         Element::Text { bytes: ..=128, .. } | Element::Unsigned { .. } | Element::Signed { .. }
@@ -324,6 +332,24 @@ fn marker(container: &Container, name: &str) -> Result<Value, &'static str> {
     if !short || !attribute.shape.is_empty() {
         return Err("of another type");
     }
-    let value = Loader::new(container).attribute(owner, name);
-    value.map_err(|_| "unreadable")
+    loader::attribute(container, "/Video", name).map_err(|_| "unreadable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_while_the_file_is_read_makes_the_images_uncertain() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/valid.h5");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.h5");
+        std::fs::write(&path, std::fs::read(fixture).unwrap()).unwrap();
+        let file = Arc::new(PinnedFile::open(&path).unwrap());
+        let writer = std::fs::File::options().write(true).open(&path).unwrap();
+        writer.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let recording = Recording::of_file(&path, file).unwrap();
+        let problem = "artifact changed during inspection; evidence may be partial";
+        assert_eq!(recording.playback(), &Playback::Refused(problem.into()),);
+    }
 }

@@ -1,6 +1,11 @@
 //! Synthetic recordings and changes of single parts of them.
 
-use rust_hdf5::{DatatypeMessage, H5File, H5Group, types::HBool};
+use cam_recorder_recording::Recording;
+use rust_hdf5::{
+    BitPad, ByteOrder, DatatypeMessage, Filter, FilterPipeline, H5Dataset, H5File, H5Group,
+    format::messages::filter::{FILTER_FLETCHER32, FILTER_SHUFFLE},
+    types::HBool,
+};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -8,6 +13,7 @@ pub const RECORDING: &str = "Video/recording";
 pub const CONFIGURATION: &str = "Video/recording/configuration";
 pub const TRIGGER: &str = "Video/recording/recording_trigger";
 pub const CAMERA_1: &str = "Video/Camera_1";
+pub const CAMERA_3: &str = "Video/Camera_3";
 
 pub fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -23,8 +29,12 @@ pub struct Copy {
 
 impl Copy {
     pub fn of(name: &str) -> Self {
+        Self::named(name, name)
+    }
+
+    pub fn named(name: &str, new_name: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join(name);
+        let path = directory.path().join(new_name);
         std::fs::write(&path, std::fs::read(fixture(name)).unwrap()).unwrap();
         Self {
             _directory: directory,
@@ -38,6 +48,27 @@ impl Copy {
         file.close().unwrap();
         self
     }
+
+    /// Changes bytes of the file itself.
+    pub fn patch(self, change: impl FnOnce(&mut Vec<u8>)) -> Self {
+        let mut bytes = std::fs::read(&self.path).unwrap();
+        change(&mut bytes);
+        std::fs::write(&self.path, bytes).unwrap();
+        self
+    }
+
+    pub fn open(&self) -> Recording {
+        Recording::open(&self.path).unwrap()
+    }
+
+    pub fn problems(&self) -> Vec<String> {
+        let recording = self.open();
+        recording
+            .findings()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
 }
 
 pub trait Edit {
@@ -45,6 +76,35 @@ pub trait Edit {
     fn text(&self, name: &str, value: &str);
     fn number(&self, name: &str, value: i64);
     fn boolean(&self, name: &str, value: bool);
+    fn images(&self, layout: &Images) -> H5Dataset;
+}
+
+/// How `images` stores its samples.
+#[derive(Clone)]
+pub struct Images {
+    pub shape: [u64; 3],
+    pub chunk: [u64; 3],
+    pub filters: Vec<(u16, Vec<u32>)>,
+    /// Two bytes per sample, with the high one first.
+    pub big_endian: bool,
+}
+
+impl Images {
+    /// As the recorder writes them, but not compressed, which the library
+    /// cannot do here.
+    pub fn new(shape: [u64; 3], chunk: [u64; 3], big_endian: bool) -> Self {
+        let sample_bytes = if big_endian { 2 } else { 1 };
+        let filters = [
+            (FILTER_SHUFFLE, vec![sample_bytes]),
+            (FILTER_FLETCHER32, vec![]),
+        ];
+        Self {
+            shape,
+            chunk,
+            filters: filters.into(),
+            big_endian,
+        }
+    }
 }
 
 impl Edit for H5Group {
@@ -69,5 +129,35 @@ impl Edit for H5Group {
 
     fn boolean(&self, name: &str, value: bool) {
         self.set_attr_numeric(name, &HBool::from(value)).unwrap();
+    }
+
+    fn images(&self, layout: &Images) -> H5Dataset {
+        let _ = self.delete_link("images");
+        let filters = layout.filters.iter().map(|(id, parameters)| Filter {
+            id: *id,
+            flags: 0,
+            cd_values: parameters.clone(),
+            name: None,
+        });
+        let images = self
+            .new_dataset::<u8>()
+            .datatype(DatatypeMessage::FixedPoint {
+                size: if layout.big_endian { 2 } else { 1 },
+                byte_order: if layout.big_endian {
+                    ByteOrder::BigEndian
+                } else {
+                    ByteOrder::LittleEndian
+                },
+                signed: false,
+                bit_offset: 0,
+                bit_precision: if layout.big_endian { 16 } else { 8 },
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
+            });
+        let images = images.shape(layout.shape).chunk(&layout.chunk);
+        let filters = FilterPipeline {
+            filters: filters.collect(),
+        };
+        images.filter_pipeline(filters).create("images").unwrap()
     }
 }

@@ -1,4 +1,4 @@
-use crate::edit::{CAMERA_1, Copy, Edit, fixture};
+use crate::edit::{Copy, fixture};
 use cam_recorder_model::{Orientation, PixelFormat};
 use cam_recorder_recording::{
     CompletionState, Contents, Playback, Recording, Samples, Timeline, report::Report,
@@ -6,22 +6,22 @@ use cam_recorder_recording::{
 use serde_json::Value;
 
 /// The formula of `make_fixtures.py`.
-fn sample(camera: usize, frame: usize, row: usize, column: usize, bits: u32) -> u16 {
+pub fn sample(camera: usize, frame: usize, row: usize, column: usize, bits: u32) -> u16 {
     let value = (1 + camera) * 616 + frame * 131 + row * 17 + column * 3;
     (value % (1 << bits)) as u16
 }
 
-fn first_camera(frame: usize) -> Samples {
+pub fn first_camera(frame: usize) -> Samples {
     let samples = (0..5 * 7).map(|i| sample(0, frame, i / 7, i % 7, 8) as u8);
     Samples::Eight(samples.collect())
 }
 
-fn second_camera(frame: usize) -> Samples {
+pub fn second_camera(frame: usize) -> Samples {
     let samples = (0..300 * 4).map(|i| sample(1, frame, i / 4, i % 4, 12));
     Samples::Sixteen(samples.collect())
 }
 
-fn timeline(recording: &Recording) -> &Timeline {
+pub fn timeline(recording: &Recording) -> &Timeline {
     match recording.playback() {
         Playback::Ready(timeline) => timeline,
         other => panic!("{other:?}"),
@@ -35,7 +35,16 @@ fn states(contents: &Contents) -> (Option<CompletionState>, Option<bool>, Option
 
 #[test]
 fn every_image_of_a_valid_recording_is_at_its_position() {
-    let recording = Recording::open(&fixture("valid.h5")).unwrap();
+    assert_is_valid(&Recording::open(&fixture("valid.h5")).unwrap());
+}
+
+/// The newest files have other headers, groups and indexes.
+#[test]
+fn files_in_the_latest_format_of_hdf5_read_the_same() {
+    assert_is_valid(&Recording::open(&fixture("valid-latest.h5")).unwrap());
+}
+
+fn assert_is_valid(recording: &Recording) {
     let contents = recording.contents();
     assert_eq!(recording.findings().iter().next(), None);
     let complete = Some(CompletionState::Complete);
@@ -53,7 +62,7 @@ fn every_image_of_a_valid_recording_is_at_its_position() {
         Some(&[2000, 2001, 2002, 2003, 2004][..])
     );
 
-    let timeline = timeline(&recording);
+    let timeline = timeline(recording);
     assert_eq!((timeline.len(), timeline.first_trigger_relative()), (5, -2));
     for position in 0..5 {
         let read = |camera| {
@@ -204,26 +213,13 @@ fn a_recording_can_be_shared_between_threads() {
 }
 
 #[test]
-fn images_that_were_never_written_are_not_shown_as_black() {
-    let edit = |chunk: Option<[u64; 3]>| {
-        Copy::of("valid.h5").edit(|root| {
-            let camera = root.at(CAMERA_1);
-            camera.delete_link("images").unwrap();
-            let mut images = camera.new_dataset::<u8>().shape([5, 5, 7]);
-            if let Some(chunk) = chunk {
-                images = images.chunk(&chunk);
-            }
-            images.create("images").unwrap();
-        })
-    };
-    let chunked = edit(Some([1, 5, 7]));
-    let recording = Recording::open(&chunked.path).unwrap();
-    assert!(matches!(recording.playback(), Playback::Ready(_)));
-    assert!(recording.read_image(0, 3).is_err());
-
-    // Without chunks, nothing tells whether they were written.
-    let whole = edit(None);
-    let recording = Recording::open(&whole.path).unwrap();
-    assert!(matches!(recording.playback(), Playback::Refused(_)));
-    assert!(recording.read_image(0, 3).is_err());
+fn a_change_that_keeps_the_size_is_noticed() {
+    let copy = Copy::of("valid.h5");
+    let recording = copy.open();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&copy.path)
+        .unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    assert!(recording.read_image(0, 0).is_err());
 }

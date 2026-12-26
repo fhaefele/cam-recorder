@@ -5,7 +5,7 @@ use super::Report;
 use crate::{
     Attributes, Camera, Compression, Contents, Counts, Object, Observations, Rejections,
     StoredImages, StoredJson, Value,
-    loader::{MAX_METADATA_BYTES, RefusedValue},
+    budget::{MAX_METADATA_BYTES, RefusedValue},
 };
 use serde::{Serialize, Serializer, ser::SerializeMap};
 

@@ -1,8 +1,8 @@
 //! Whatever is in a file, reading it ends soon, without a crash and without
 //! asking for much memory.
 
-use cam_recorder_recording::{Impact, Playback, Recording, report::Report};
-use rust_hdf5::H5File;
+use cam_recorder_recording::{Impact, OpenError, Playback, Recording, report::Report};
+use rust_hdf5::{DatatypeMessage, H5File};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     path::{Path, PathBuf},
@@ -62,8 +62,9 @@ fn alone() -> MutexGuard<'static, ()> {
     guard
 }
 
-fn valid() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/valid.h5")
+fn fixture(name: &str) -> PathBuf {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    data.join(name)
 }
 
 /// Does everything that a reader can do with a file.
@@ -158,7 +159,7 @@ fn random_damage_neither_crashes_nor_blocks_the_reader() {
             .parse()
             .expect("CAM_RECORDER_DAMAGED_FILES is a number")
     });
-    let valid = std::fs::read(valid()).unwrap();
+    let valid = ["valid.h5", "valid-latest.h5"].map(|name| std::fs::read(fixture(name)).unwrap());
     let directory = tempfile::tempdir().unwrap();
     // This file stays if the reader ends the process.
     let path = directory.path().join("damaged.h5");
@@ -175,7 +176,7 @@ fn random_damage_neither_crashes_nor_blocks_the_reader() {
         }
     });
     for seed in 0..count {
-        std::fs::write(&path, damage(&valid, seed)).unwrap();
+        std::fs::write(&path, damage(&valid[seed as usize % 2], seed)).unwrap();
         files.send(path.clone()).unwrap();
         match results.recv_timeout(TIME_LIMIT) {
             Ok(true) => {}
@@ -190,7 +191,7 @@ fn absurd_dimensions_are_refused_without_allocating_them() {
     let _alone = alone();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("huge.h5");
-    std::fs::copy(valid(), &path).unwrap();
+    std::fs::copy(fixture("valid.h5"), &path).unwrap();
     let file = H5File::open_rw(&path).unwrap();
     let root = file.root_group();
     let camera = root.group("Video/Camera_1").unwrap();
@@ -231,4 +232,100 @@ fn absurd_dimensions_are_refused_without_allocating_them() {
         "{problems:#?}"
     );
     assert!(matches!(recording.playback(), Playback::Refused(_)));
+}
+
+/// Opens a file and says how much memory that took.
+fn opened(path: &Path) -> (Result<Recording, OpenError>, usize) {
+    let before = IN_USE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let recording = Recording::open(path);
+    (recording, PEAK.load(Relaxed) - before)
+}
+
+/// Copies the valid recording, changes its bytes and makes it as large as they
+/// say. The added part takes no space on most disks.
+fn enlarged(directory: &Path, change: impl FnOnce(&mut [u8])) -> PathBuf {
+    let path = directory.join("sparse.h5");
+    let mut bytes = std::fs::read(fixture("valid.h5")).unwrap();
+    change(&mut bytes);
+    // Where the file says how long it is.
+    bytes[40..48].copy_from_slice(&FILE_BYTES.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(FILE_BYTES).unwrap();
+    path
+}
+
+const FILE_BYTES: u64 = 1 << 30;
+
+#[test]
+fn a_size_inside_the_structure_is_checked_before_it_is_read() {
+    let _alone = alone();
+    let directory = tempfile::tempdir().unwrap();
+    // The names of the members of a group.
+    let names = enlarged(directory.path(), |bytes| {
+        let heap = bytes.windows(4).position(|b| b == b"HEAP").unwrap();
+        bytes[heap + 8..][..8].copy_from_slice(&(FILE_BYTES / 2).to_le_bytes());
+    });
+    let (recording, peak) = opened(&names);
+    let problem = recording.err().unwrap().to_string();
+    let expected = "metadata value exceeds bounded inspection size";
+    assert!(problem.ends_with(expected), "{problem}");
+    assert!(peak < 8 << 20, "{peak}");
+
+    // The header of an object.
+    let header = enlarged(directory.path(), |bytes| {
+        let root = u64::from_le_bytes(bytes[64..72].try_into().unwrap()) as usize;
+        bytes[root + 8..][..4].copy_from_slice(&(FILE_BYTES as u32 / 2).to_le_bytes());
+    });
+    let (recording, peak) = opened(&header);
+    let problem = recording.err().unwrap().to_string();
+    assert!(problem.ends_with(expected), "{problem}");
+    assert!(peak < 8 << 20, "{peak}");
+}
+
+#[test]
+fn a_stored_chunk_cannot_be_much_larger_than_an_image() {
+    let _alone = alone();
+    let directory = tempfile::tempdir().unwrap();
+    let path = enlarged(directory.path(), |bytes| {
+        let index = bytes.windows(5).position(|b| b == b"TREE\x01").unwrap();
+        bytes[index + 24..][..4].copy_from_slice(&(FILE_BYTES as u32 / 2).to_le_bytes());
+    });
+    let (recording, _) = opened(&path);
+    let recording = recording.unwrap();
+    let problem = "a stored chunk is much larger than its content";
+    let mut errors = recording.findings().errors();
+    assert!(errors.any(|error| error.problem == problem));
+    let before = IN_USE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    assert!(recording.read_image(0, 0).is_err() || recording.read_image(1, 0).is_err());
+    assert!(PEAK.load(Relaxed) - before < 1 << 20);
+}
+
+/// The text of a report is not much longer than what was read, and the parsed
+/// values do not need much more memory than the limit for them.
+#[test]
+fn many_small_values_in_stored_text_are_limited() {
+    let _alone = alone();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("values.h5");
+    std::fs::copy(fixture("valid.h5"), &path).unwrap();
+    let entry = format!("{{\"a\":[{{}}{}]}}", ",{}".repeat(1_000_000));
+    let file = H5File::open_rw(&path).unwrap();
+    let recording = file.root_group().group("Video/recording").unwrap();
+    recording.delete_link("evidence").unwrap();
+    let evidence = recording.new_dataset::<u8>().shape([1]);
+    let evidence = evidence.datatype(DatatypeMessage::FixedString {
+        size: entry.len() as u32,
+        padding: 1,
+        charset: 1,
+    });
+    let evidence = evidence.create("evidence").unwrap();
+    evidence.write_raw_bytes(entry.as_bytes()).unwrap();
+    file.close().unwrap();
+    drop(entry);
+    let (recording, peak) = opened(&path);
+    assert!(recording.unwrap().metadata_use().exhausted);
+    assert!(peak < 32 << 20, "{peak}");
 }

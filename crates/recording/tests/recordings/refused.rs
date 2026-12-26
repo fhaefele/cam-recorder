@@ -1,6 +1,6 @@
-use crate::edit::{Copy, Edit, fixture};
+use crate::edit::{CONFIGURATION, Copy, Edit, fixture};
 use cam_recorder_recording::{FoundLayout, OpenError, OpenProblem, Recording, report::Report};
-use rust_hdf5::H5File;
+use rust_hdf5::{DatatypeMessage, H5File};
 use std::path::Path;
 
 fn error(path: &Path) -> OpenError {
@@ -97,6 +97,121 @@ fn links_that_lead_elsewhere_are_refused() {
             .to_string()
             .contains("links are not supported")
     );
+}
+
+/// Not even the attributes of the other file are looked at.
+#[test]
+fn a_link_named_like_a_recording_is_not_followed() {
+    let other = Copy::named("valid.h5", "other.h5").edit(|root| {
+        root.at("Video").number("cam_recorder_schema_version", 3);
+    });
+    let path = other.path.with_file_name("link.h5");
+    let file = H5File::create(&path).unwrap();
+    let root = file.root_group();
+    root.create_external_link("Video", "other.h5", "/Video")
+        .unwrap();
+    file.close().unwrap();
+    assert_eq!(
+        error(&path).to_string(),
+        "soft and external HDF5 links are not supported"
+    );
+}
+
+#[test]
+fn values_in_other_files_are_refused() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let external = root.new_dataset::<u8>().shape([5]);
+        let external = external.external(&[("other.raw", 0, 5)]);
+        external.create("outside").unwrap();
+    });
+    assert_eq!(
+        error(&copy.path).to_string(),
+        "/outside: external and virtual HDF5 datasets are not supported"
+    );
+}
+
+#[test]
+fn structures_that_no_recorder_writes_are_refused() {
+    let large_chunk = Copy::of("valid.h5").edit(|root| {
+        let large = root.new_dataset::<u8>().shape([(64 << 20) + 1]);
+        large.chunk(&[(64 << 20) + 1]).create("large").unwrap();
+    });
+    assert_eq!(
+        error(&large_chunk.path).to_string(),
+        "/large: an HDF5 chunk is larger than 64 MiB"
+    );
+
+    let too_large = "the HDF5 structure is too large for a recording";
+    let nested = |depth: usize| {
+        Copy::of("valid.h5").edit(|root| {
+            let mut group = root.create_group("d").unwrap();
+            for _ in 1..depth {
+                group = group.create_group("d").unwrap();
+            }
+        })
+    };
+    assert!(Recording::open(&nested(16).path).is_ok());
+    let problem = error(&nested(17).path).to_string();
+    assert!(problem.ends_with(too_large), "{problem}");
+
+    let contains_itself = Copy::of("valid.h5").edit(|root| {
+        root.at("Video").link("loop", "/Video").unwrap();
+    });
+    let problem = error(&contains_itself.path).to_string();
+    assert!(problem.ends_with(too_large), "{problem}");
+
+    let many = Copy::of("valid.h5").edit(|root| {
+        let first = root.create_group("many").unwrap();
+        for number in 0..4100 {
+            first
+                .link(&number.to_string(), "/Video/recording/losses")
+                .unwrap();
+        }
+    });
+    let problem = error(&many.path).to_string();
+    assert!(problem.ends_with(too_large), "{problem}");
+}
+
+#[test]
+fn a_header_that_contains_itself_is_refused() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        // A message that names another block with more messages.
+        const NEXT: [u8; 8] = [0x10, 0, 0x10, 0, 0, 0, 0, 0];
+        const BYTES: [u8; 8] = 24_u64.to_le_bytes();
+        let next = bytes.windows(8).position(|part| part == NEXT).unwrap();
+        bytes[next + 16..][..8].copy_from_slice(&BYTES);
+        let address: [u8; 8] = bytes[next + 8..][..8].try_into().unwrap();
+        let block = u64::from_le_bytes(address) as usize;
+        bytes[block..][..24].copy_from_slice(&[NEXT, address, BYTES].concat());
+    });
+    let problem = error(&copy.path).to_string();
+    let expected = "the header of an object contains itself";
+    assert!(problem.ends_with(expected), "{problem}");
+}
+
+#[test]
+fn a_damaged_session_file_is_not_returned() {
+    let with = |text: &str| {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let configuration = root.at(CONFIGURATION);
+            let name = "effective-session.toml";
+            configuration.delete_link(name).unwrap();
+            let datatype = DatatypeMessage::FixedString {
+                size: text.len() as u32,
+                padding: 1,
+                charset: 1,
+            };
+            let file = configuration.new_dataset::<u8>().datatype(datatype);
+            let file = file.scalar().create(name).unwrap();
+            file.write_raw_bytes(text.as_bytes()).unwrap();
+        });
+        copy.open().effective_toml()
+    };
+    assert!(with("schema_version = 0x2\n").is_ok());
+    for text in ["schema_version = 3", "schema_version = \"2\"", "x = 2"] {
+        let problem = "unsupported effective-session.toml schema";
+        assert_eq!(with(text).unwrap_err(), problem);
+    }
 }
 
 #[test]

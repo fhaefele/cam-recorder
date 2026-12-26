@@ -1,56 +1,20 @@
 //! Reading values with the size known before the value.
 
 use crate::{
-    container::{ByteOrder, Container, Dataset, Element, Owner, Storage, Unreadable, product},
+    budget::{MAX_VALUE_BYTES, MetadataUse},
+    container::{ByteOrder, Container, Dataset, Element, Place, Storage, Unreadable, product},
+    contents::Counts,
     findings::{Findings, Impact},
     value::{Attributes, Value, booleans, decode, numbers, texts, unsupported},
 };
 
 /// Rows of a column, and frames of a recording window.
 pub(crate) const MAX_ROWS: u64 = 100_000;
-/// One text, column or attribute.
-pub(crate) const MAX_VALUE_BYTES: u64 = 4 << 20;
-/// Everything that is read to describe one file.
-pub(crate) const MAX_METADATA_BYTES: u64 = 64 << 20;
 const MAX_ATTRIBUTES: usize = 128;
 const MAX_ATTRIBUTE_ELEMENTS: u64 = 1024;
 const MAX_STATUS_BYTES: usize = 64;
 
 type Result<T> = std::result::Result<T, Unreadable>;
-
-/// How much was read, and the first value that was too large.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MetadataUse {
-    pub bytes_read: u64,
-    pub exhausted: bool,
-    pub first_refusal: Option<RefusedValue>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RefusedValue {
-    pub requested_bytes: u64,
-    pub available_bytes: u64,
-}
-
-impl MetadataUse {
-    fn reserve(&mut self, bytes: u64) -> Result<()> {
-        let remaining = MAX_METADATA_BYTES - self.bytes_read;
-        let available_bytes = remaining.min(MAX_VALUE_BYTES);
-        if bytes <= available_bytes {
-            self.bytes_read += bytes;
-            return Ok(());
-        }
-        self.first_refusal.get_or_insert(RefusedValue {
-            requested_bytes: bytes,
-            available_bytes,
-        });
-        if bytes > MAX_VALUE_BYTES {
-            return Err("metadata value exceeds bounded inspection size".into());
-        }
-        self.exhausted = true;
-        Err("metadata exceeds bounded inspection budget".into())
-    }
-}
 
 /// The type of a column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,11 +63,12 @@ pub(crate) struct Loader<'a> {
 }
 
 impl<'a> Loader<'a> {
-    pub(crate) fn new(container: &'a Container) -> Self {
+    /// `used` is what finding the objects took.
+    pub(crate) fn new(container: &'a Container, used: MetadataUse) -> Self {
         Self {
             container,
             findings: Findings::default(),
-            used: MetadataUse::default(),
+            used,
         }
     }
 
@@ -134,10 +99,9 @@ impl<'a> Loader<'a> {
         None
     }
 
-    pub(crate) fn attributes(&mut self, owner: Owner, required: &[&str]) -> Attributes {
+    pub(crate) fn attributes(&mut self, place: &str, required: &[&str]) -> Attributes {
         let mut attributes = Attributes::default();
-        let (Owner::Group(place) | Owner::Dataset(place)) = owner;
-        let names = self.container.attribute_names(owner);
+        let names = self.container.attribute_names(place);
         let Some(mut names) = self.note(Impact::Evidence, place, names) else {
             return attributes;
         };
@@ -147,7 +111,7 @@ impl<'a> Loader<'a> {
             self.findings.add(Impact::Evidence, place, problem);
         }
         for name in names {
-            let value = self.attribute(owner, &name);
+            let value = attribute(self.container, place, &name);
             let place = format!("{place}/@{name}");
             attributes.insert(name, self.note(Impact::Evidence, &place, value));
         }
@@ -160,27 +124,8 @@ impl<'a> Loader<'a> {
         attributes
     }
 
-    pub(crate) fn attribute(&mut self, owner: Owner, name: &str) -> Result<Value> {
-        let attribute = self.container.attribute(owner, name)?;
-        let count = product(&attribute.shape).unwrap_or(u64::MAX);
-        if attribute.shape.len() > 1 || count > MAX_ATTRIBUTE_ELEMENTS {
-            return Err("excessive recording attribute array".into());
-        }
-        let bytes = self.reserve_values(&attribute.element, count)?;
-        let stored = attribute.read()?;
-        let mut values = decode(&attribute.element, exactly(&stored, bytes)?)?;
-        if !attribute.shape.is_empty() {
-            return Ok(Value::List(values));
-        }
-        values.pop().ok_or("an attribute without a value".into())
-    }
-
     fn reserve_values(&mut self, element: &Element, count: u64) -> Result<u64> {
-        let width = match element {
-            Element::Unsupported(what) => return Err(unsupported(what)),
-            element => element.bytes().unwrap_or(u64::MAX),
-        };
-        let bytes = width.saturating_mul(count);
+        let bytes = width(element)?.saturating_mul(count);
         self.used.reserve(bytes)?;
         Ok(bytes)
     }
@@ -196,16 +141,23 @@ impl<'a> Loader<'a> {
             .filter(|dataset| {
                 dataset.shape.len() == 1
                     && dataset.shape[0] <= column.max_rows()
-                    && dataset.storage == Storage::Whole
+                    && matches!(dataset.storage, Storage::Whole(_))
                     && column.matches(&dataset.element)
             })
             .ok_or_else(|| Unreadable(format!("{name}: unsupported or excessive metadata vector")))
+            .and_then(|dataset| {
+                // Other readers see zeros here, which can look like real values.
+                if dataset.storage == Storage::Whole(Place::Nowhere) && dataset.shape[0] > 0 {
+                    return Err(Unreadable(format!("{name}: was never written")));
+                }
+                Ok(dataset)
+            })
     }
 
     fn stored(&mut self, dataset: &Dataset) -> Result<Vec<u8>> {
         let count = product(&dataset.shape).unwrap_or(u64::MAX);
         let bytes = self.reserve_values(&dataset.element, count)?;
-        let stored = self.container.read(dataset)?;
+        let stored = self.container.read(dataset, bytes)?;
         exactly(&stored, bytes)?;
         Ok(stored)
     }
@@ -234,7 +186,7 @@ impl<'a> Loader<'a> {
         let dataset = self
             .container
             .dataset(path)
-            .filter(|dataset| dataset.shape.is_empty() && dataset.storage == Storage::Whole);
+            .filter(|dataset| dataset.shape.is_empty());
         let Some(
             dataset @ Dataset {
                 element: Element::Text { bytes, padding },
@@ -265,6 +217,28 @@ impl<'a> Loader<'a> {
             return Err(Unreadable(format!("{name}: invalid dictionary code")));
         }
         Ok(DictionaryColumn { codes, entries })
+    }
+}
+
+pub(crate) fn attribute(container: &Container, owner: &str, name: &str) -> Result<Value> {
+    let attribute = container.attribute(owner, name)?;
+    let count = product(&attribute.shape).unwrap_or(u64::MAX);
+    if attribute.shape.len() > 1 || count > MAX_ATTRIBUTE_ELEMENTS {
+        return Err("excessive recording attribute array".into());
+    }
+    let width = width(&attribute.element)?;
+    let bytes = exactly(attribute.bytes, width.saturating_mul(count))?;
+    let mut values = decode(&attribute.element, bytes)?;
+    if !attribute.shape.is_empty() {
+        return Ok(Value::List(values));
+    }
+    values.pop().ok_or("an attribute without a value".into())
+}
+
+fn width(element: &Element) -> Result<u64> {
+    match element {
+        Element::Unsupported(what) => Err(unsupported(what)),
+        element => Ok(element.bytes().unwrap_or(u64::MAX)),
     }
 }
 
@@ -300,6 +274,22 @@ impl DictionaryColumn {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
         self.codes.iter().map(|&code| self.entries[code].as_str())
     }
+
+    /// How many rows have each text. Many rows can share one long text, so the
+    /// texts are not looked at row by row.
+    pub(crate) fn counts(&self) -> Counts {
+        let mut of_code = vec![0; self.entries.len()];
+        for &code in &self.codes {
+            of_code[code] += 1;
+        }
+        let mut counts = Counts::new();
+        for (entry, count) in self.entries.iter().zip(of_code) {
+            if count > 0 {
+                *counts.entry(entry.clone()).or_default() += count;
+            }
+        }
+        counts
+    }
 }
 
 /// Entries are a length in four little-endian bytes and that much UTF-8.
@@ -326,28 +316,6 @@ fn unpack(mut packed: &[u8], rows: usize, longest: usize) -> Result<Vec<String>>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_value_that_is_too_large_costs_nothing_and_is_remembered() {
-        let mut used = MetadataUse::default();
-        assert!(used.reserve(MAX_VALUE_BYTES + 1).is_err());
-        assert!(!used.exhausted);
-        for _ in 0..16 {
-            used.reserve(MAX_VALUE_BYTES).unwrap();
-        }
-        assert!(used.reserve(1).is_err());
-        assert_eq!(
-            used,
-            MetadataUse {
-                bytes_read: MAX_METADATA_BYTES,
-                exhausted: true,
-                first_refusal: Some(RefusedValue {
-                    requested_bytes: MAX_VALUE_BYTES + 1,
-                    available_bytes: MAX_VALUE_BYTES,
-                }),
-            }
-        );
-    }
 
     #[test]
     fn dictionaries_are_refused_unless_they_fit_exactly() {

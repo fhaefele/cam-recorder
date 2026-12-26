@@ -68,10 +68,13 @@ def configuration(pre, post):
     return json.dumps(session, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def write(path, pre=2, post=3, kept=5, dropped=None):
-    """`dropped` is the camera index and position of a frame that the transport reported as lost."""
+def write(path, pre=2, post=3, kept=5, dropped=None, libver="earliest"):
+    """`dropped` is the camera index and position of a frame that the transport reported as lost.
+
+    The Python recorder writes the earliest version of HDF5. The latest one stores groups, headers and the
+    index of the chunks in another way."""
     complete = kept == pre + post
-    with h5py.File(path, "w", libver="earliest") as file:
+    with h5py.File(path, "w", libver=libver) as file:
         video = file.create_group("Video")
         video.attrs["source"] = text("cam-recorder")
         video.attrs["cam_recorder_schema_version"] = 4
@@ -207,5 +210,6 @@ def write(path, pre=2, post=3, kept=5, dropped=None):
 if __name__ == "__main__":
     here = Path(__file__).parent
     write(here / "valid.h5")
+    write(here / "valid-latest.h5", libver="latest")
     write(here / "dropped-frame.h5", dropped=(1, 3))
     write(here / "unfinished.incomplete.h5", kept=3)
