@@ -97,6 +97,8 @@ pub struct Limits {
     /// Taking or returning the image pool.
     pub pool: Duration,
     pub start: Duration,
+    /// For each camera of the pool, in addition to `start`.
+    pub start_camera: Duration,
     /// Between two groups while pulses come, in addition to two frame periods and to
     /// the limit for the images of one group in the request.
     pub group: Duration,
@@ -121,7 +123,9 @@ impl Default for Limits {
             hello: Duration::from_secs(5),
             open: Duration::from_secs(30),
             pool: Duration::from_secs(10),
-            start: Duration::from_secs(10),
+            start: Duration::from_secs(5),
+            // The first start after opening took 1.2 s for each camera.
+            start_camera: Duration::from_secs(2),
             group: Duration::from_secs(2),
             stop: Duration::from_secs(5),
             acknowledgement: Duration::from_secs(1),

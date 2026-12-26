@@ -323,7 +323,11 @@ impl<'a> CameraProcess<'a> {
     /// Answered by [`Event::Started`].
     pub fn start_capture(&mut self, capture: StartCapture) -> Result<(), RequestError> {
         let quiet = capture.quiet.saturating_mul(2);
-        let limit = self.supervisor.limits.start.saturating_add(quiet);
+        let limits = &self.supervisor.limits;
+        // They start one after the other.
+        let cameras = self.pool().map_or(0, |pool| pool.layout().shapes().count());
+        let cameras = limits.start_camera.saturating_mul(cameras as u32);
+        let limit = limits.start.saturating_add(cameras).saturating_add(quiet);
         // The process itself waits so long for the last camera of a group.
         let group = self.supervisor.limits.group;
         let group = group.saturating_add(capture.group_limit);
