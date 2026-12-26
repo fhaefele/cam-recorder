@@ -50,6 +50,13 @@ fn timing(changes: &Value) -> Value {
     json!({"SYN-A": timing})
 }
 
+fn route(validated: bool, high: bool) -> Value {
+    json!({"validated": validated, "details": {"adapter": "synthetic",
+        "signal_mode": "single-ended", "input_bias": "pull-up",
+        "output_inversion": "not-inverted", "front_gpi1_high": high,
+        "front_gpo1_source": "GND"}})
+}
+
 fn change(event: &mut Value, changes: &Value) {
     let changes = changes.as_object().unwrap().clone();
     event.as_object_mut().unwrap().extend(changes);
@@ -136,12 +143,6 @@ fn a_session_is_only_complete_if_it_stopped_as_it_should() {
 
 #[test]
 fn every_event_that_is_not_known_to_be_harmless_counts() {
-    let route = |validated, high| {
-        json!({"validated": validated, "details": {"adapter": "synthetic",
-            "signal_mode": "single-ended", "input_bias": "pull-up",
-            "output_inversion": "not-inverted", "front_gpi1_high": high,
-            "front_gpo1_source": "GND"}})
-    };
     let counters = |error: Value, unavailable: Value| {
         json!({"error": error, "unavailable": unavailable, "unavailable_reasons": {},
             "raw_diagnostics": {}})
@@ -226,6 +227,187 @@ fn every_event_that_is_not_known_to_be_harmless_counts() {
     }
 }
 
+/// These events are about a recording, but they tell of the recorder.
+#[test]
+fn an_unusual_event_about_a_recording_counts() {
+    let continued = json!({"frame_ids_before": {}, "frame_id_sources": {"SYN-A": "synthetic"},
+        "transport_counters_before": {}, "recorder_state": "armed", "frame_ids_after": {},
+        "transport_counter_errors": {"before": null, "after": null},
+        "transport_counters_after": {}});
+    let drained = json!({"frame_ids_before": {}, "frame_id_sources": {},
+        "transport_counters_before": null, "reason": "shutdown", "rearm_expected": false,
+        "transport_counter_errors": {"before": NO_COUNTERS, "after": null}});
+    let acknowledged = json!({"phase": "completed", "failure": null, "repeated_failure": false,
+        "high_started_ns": 1, "high_completed_ns": 2, "low_started_ns": 3,
+        "low_completed_ns": 4});
+    let errors =
+        |before, after| json!({"transport_counter_errors": {"before": before, "after": after}});
+    let (failed, none) = (json!("read failed"), Value::Null);
+    let (continuity, drain) = ("publication-continuity", "publication-drained");
+    for (event, usual, changes, outcome) in [
+        (continuity, &continued, json!({}), Outcome::Complete),
+        (
+            continuity,
+            &continued,
+            errors(&none, &json!(NO_COUNTERS)),
+            Outcome::Complete,
+        ),
+        (
+            continuity,
+            &continued,
+            json!({"recorder_state": "melting"}),
+            Outcome::Explained,
+        ),
+        (
+            continuity,
+            &continued,
+            errors(&failed, &none),
+            Outcome::Explained,
+        ),
+        (
+            continuity,
+            &continued,
+            errors(&none, &failed),
+            Outcome::Explained,
+        ),
+        (
+            continuity,
+            &continued,
+            json!({"transport_counters_before": null}),
+            Outcome::Explained,
+        ),
+        (
+            continuity,
+            &continued,
+            json!({"transport_counters_after": null}),
+            Outcome::Explained,
+        ),
+        (drain, &drained, json!({}), Outcome::Complete),
+        (
+            drain,
+            &drained,
+            json!({"reason": "recovery"}),
+            Outcome::Complete,
+        ),
+        (
+            drain,
+            &drained,
+            json!({"reason": "tuning"}),
+            Outcome::Complete,
+        ),
+        (
+            drain,
+            &drained,
+            json!({"reason": "writer-failure"}),
+            Outcome::Complete,
+        ),
+        (
+            drain,
+            &drained,
+            json!({"reason": "earthquake"}),
+            Outcome::Explained,
+        ),
+        (
+            drain,
+            &drained,
+            json!({"rearm_expected": true}),
+            Outcome::Explained,
+        ),
+        (
+            "acknowledgement",
+            &acknowledged,
+            json!({}),
+            Outcome::Complete,
+        ),
+        (
+            "acknowledgement",
+            &acknowledged,
+            json!({"phase": "stuck"}),
+            Outcome::Explained,
+        ),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        change(run.about("one", event, usual.clone()), &changes);
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Valid)], "{event} {changes}");
+        assert_eq!(
+            report.outcome(),
+            outcome,
+            "{event} {changes}: {}",
+            report.text()
+        );
+    }
+}
+
+/// The recorder calls a recording invalid if its request was not acknowledged.
+#[test]
+fn a_failed_acknowledgement_contradicts_a_valid_recording() {
+    for (key, value, told) in [
+        ("failure", json!("no line"), "no line"),
+        ("repeated_failure", json!(true), "no reason given"),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.stop();
+        let mut events = run.events.iter_mut();
+        let output = events.rfind(|one| one["event"] == "acknowledgement");
+        output.unwrap()[key] = value;
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Contradictory)], "{key}");
+        let mut incidents = report.incidents().iter();
+        assert!(incidents.any(|one| one.description == told), "{key}");
+    }
+}
+
+/// The output only tells that a request was accepted if its route is sound.
+#[test]
+fn a_request_with_an_unusual_origin_or_route_counts() {
+    let changed = "acknowledgement_route_startup";
+    for (changes, state, outcome) in [
+        (
+            json!({changed: route(true, true)}),
+            Valid,
+            Outcome::Complete,
+        ),
+        (
+            json!({changed: route(false, true)}),
+            Valid,
+            Outcome::Explained,
+        ),
+        (json!({changed: null}), Valid, Outcome::Explained),
+        // The file has another source.
+        (
+            json!({"source": "telepathy"}),
+            Contradictory,
+            Outcome::Inconsistent,
+        ),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.stop();
+        let mut events = run.events.iter_mut();
+        change(
+            events.find(|one| one["event"] == "request").unwrap(),
+            &changes,
+        );
+        let report = run.report();
+        assert_eq!(states(&report), [("one", state)], "{changes}");
+        assert_eq!(report.outcome(), outcome, "{changes}");
+    }
+    for changes in [
+        json!({"source": "telepathy"}),
+        json!({"rejection_limit": "patience"}),
+    ] {
+        let mut run = Run::start();
+        run.reject("writer_busy");
+        change(run.events.last_mut().unwrap(), &changes);
+        run.stop();
+        assert_eq!(run.report().outcome(), Outcome::Explained, "{changes}");
+    }
+}
+
 /// A false alarm costs trust in the others.
 #[test]
 fn a_sound_session_raises_no_doubt() {
@@ -269,6 +451,8 @@ fn a_sound_session_raises_no_doubt() {
             json!({"recording_capacity": 2, "outstanding_segments": 0}),
         ),
         ("shutdown-requested", json!({"reason": "ctrl-c"})),
+        ("shutdown-requested", json!({"reason": "sigterm"})),
+        ("shutdown-requested", json!({"reason": "sighup"})),
         ("shutdown-requested", json!({"reason": "terminal-closed"})),
     ]);
     assert_eq!(report.outcome(), Outcome::Complete, "{}", report.text());
