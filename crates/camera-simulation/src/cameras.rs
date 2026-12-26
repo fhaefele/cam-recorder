@@ -145,7 +145,9 @@ impl Hardware {
         step: Step,
         effect: impl FnOnce() -> Result<T, CameraError>,
     ) -> Result<T, CameraError> {
-        drop(self.library.lock().unwrap_or_else(PoisonError::into_inner));
+        // Whoever sees that a call has begun can rely on the lock of one that hangs
+        // with it.
+        let library = self.library();
         let frequent = matches!(
             step,
             Step::WaitImage { .. }
@@ -158,13 +160,23 @@ impl Hardware {
         if !frequent || self.script.faults.iter().any(|fault| fault.step == step) {
             self.board.note(&begun(step));
         }
-        self.fault(step, Moment::BeforeEffect)?;
+        self.fault(step, Moment::BeforeEffect, library)?;
         let result = effect()?;
-        self.fault(step, Moment::AfterEffect)?;
+        self.fault(step, Moment::AfterEffect, self.library())?;
         Ok(result)
     }
 
-    fn fault(&self, step: Step, moment: Moment) -> Result<(), CameraError> {
+    fn library(&self) -> MutexGuard<'_, ()> {
+        self.library.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn fault(
+        &self,
+        step: Step,
+        moment: Moment,
+        library: MutexGuard<'_, ()>,
+    ) -> Result<(), CameraError> {
+        let mut library = Some(library);
         for (planned, happened) in self.script.faults.iter().zip(&self.happened) {
             if (planned.step, planned.moment) != (step, moment)
                 || planned
@@ -173,12 +185,11 @@ impl Hardware {
             {
                 continue;
             }
+            if planned.fault != Fault::HangWithLock {
+                library = None;
+            }
             match &planned.fault {
-                Fault::Hang => hang(),
-                Fault::HangWithLock => {
-                    let _library = self.library.lock();
-                    hang()
-                }
+                Fault::Hang | Fault::HangWithLock => hang(),
                 Fault::Panic => panic!("the script asked for this"),
                 Fault::Crash => crash(),
                 Fault::Fail(text) => return Err(CameraError::failed(text)),
@@ -186,6 +197,7 @@ impl Hardware {
                 Fault::Print(bytes) => print(*bytes),
             }
         }
+        drop(library);
         Ok(())
     }
 
