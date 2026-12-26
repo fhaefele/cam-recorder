@@ -128,6 +128,7 @@ struct Open<C: Cameras> {
     /// What the applied settings need.
     layout: Option<SlotLayout>,
     shortest_quiet: Duration,
+    shortest_group_limit: Duration,
     capture: Option<Capture<C>>,
 }
 
@@ -185,6 +186,7 @@ impl<D: CameraDriver> Session<D> {
                     cameras,
                     layout: request.slot_layout(&opened.applied),
                     shortest_quiet: opened.shortest_quiet(),
+                    shortest_group_limit: opened.shortest_group_limit(),
                     capture: None,
                 });
                 Ok(opened)
@@ -221,14 +223,20 @@ impl<D: CameraDriver> Session<D> {
                 "the image slots do not fit the applied settings",
             ));
         }
-        for (name, time) in [
-            ("a quiet time", request.quiet),
-            ("a limit for a group", request.group_limit),
+        let (quiet, limit) = (request.quiet, request.group_limit);
+        for (name, time, shortest, periods) in [
+            ("a quiet time", quiet, open.shortest_quiet, "one period"),
+            (
+                "a limit for a group",
+                limit,
+                open.shortest_group_limit,
+                "two periods",
+            ),
         ] {
-            if time < open.shortest_quiet {
+            if time < shortest {
                 return Err(CameraError::failed(format_args!(
-                    "{name} of {time:?} is too short, exposure, readout and one period take {:?}",
-                    open.shortest_quiet
+                    "{name} of {time:?} is too short, exposure, readout and {periods} take \
+                     {shortest:?}"
                 )));
             }
         }
@@ -280,6 +288,9 @@ impl<D: CameraDriver> Session<D> {
             State::Open(open) => open,
         };
         let outputs = &self.shared.outputs;
+        if let Some(capture) = &open.capture {
+            capture.expect_images(false);
+        }
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
         let acquisition = open.end_capture();
         // Ends its thread, which can still raise the output until then.
