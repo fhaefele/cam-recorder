@@ -745,6 +745,30 @@ fn a_skip_at_the_edge_of_the_bound_is_found() {
 }
 
 #[test]
+fn a_fast_generator_and_a_long_delay_do_not_look_like_a_wrong_time_base() {
+    // All cameras use the bound in full. The expected time moves forward during
+    // the delay while the pulses come earlier and earlier. The first frame
+    // without any deviation arrives when that time is just still remembered.
+    for hz in [200.0, 100.0, 50.0] {
+        let rate = FrameRate::from_hz(hz).unwrap();
+        let delay = PairingMonitor::longest_delay(rate) as usize;
+        let settling = PairingMonitor::settling_groups(rate) as usize;
+        let spread = PairingMonitor::jitter_bound_ns(rate) - 2;
+        let first = settling + 2;
+        let early = first + delay - 1 + settling;
+        let step = rate.period_ns() / 16;
+        let camera = Camera::steady(early + 3)
+            .delayed(0, vec![spread; early])
+            .delayed(first, (1..=delay as i64).rev().map(|n| spread + n * step));
+        let mut rig = Rig::at(hz, vec![camera.clone(), camera]);
+        rig.slow_ppm = -200.0;
+        let (monitor, _, fault) = run(&rig);
+        assert_eq!(fault, None, "{hz} Hz");
+        assert_eq!(confirmed(&monitor), settling..early + 3, "{hz} Hz");
+    }
+}
+
+#[test]
 fn frames_before_a_clock_failure_keep_what_was_known_about_them() {
     let late = START + 3;
     let rig = Rig::at(

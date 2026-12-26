@@ -234,6 +234,11 @@ impl PairingFault {
 /// 0.51 ms. Under load a camera was delayed by 5.97 ms and stayed above 0.5 ms
 /// for nine more groups.
 ///
+/// A frame that is early by half a period, compared with the time of any of the
+/// last `n` groups, shows that this time was wrong. A fast generator moves the
+/// pulses by `s` per group, which is allowed for. So this cannot happen within
+/// the bound either.
+///
 /// Timestamps cannot show a pulse that all cameras skip while settling. The
 /// groups after it are paired correctly, but pulses and frames differ, which the
 /// [pulse audit](crate::PulseAudit) reports. A camera that is delayed for longer
@@ -375,14 +380,15 @@ impl PairingMonitor {
         self.last.copy_from_slice(deliveries);
         let earliest = frames.iter().filter_map(|f| f.phase_ns.ok()).min();
 
-        // Once the time is established it cannot be half a period too late.
-        let too_early = self
-            .settled_ns
-            .iter()
+        let tolerance = i128::from(clock_tolerance_ns(self.period_ns));
+        // Once the time is established it cannot be half a period too late. A
+        // generator that runs fast may have moved the pulses since then.
+        let too_early = (1..)
+            .zip(self.settled_ns.iter().rev())
+            .map(|(age, &settled_ns)| settled_ns - age * tolerance)
             .max()
             .zip(earliest)
             .is_some_and(|(latest, earliest)| 2 * (latest - earliest) >= period);
-        let tolerance = i128::from(clock_tolerance_ns(self.period_ns));
         let expected_ns = match (self.expected_ns, earliest) {
             (Some(before), Some(earliest)) if !too_early => Some(earliest.min(before + tolerance)),
             (Some(before), _) => Some(before),
