@@ -3,7 +3,7 @@ mod session;
 mod writer;
 
 pub use reader::{Decoded, Entry, LineProblem, LogReader, ReadLimits, Record};
-pub use session::{Conflict, SessionEnd, UnknownEnd};
+pub use session::{Conflict, LoggedRecording, RecordingResult, SessionEnd, UnknownEnd};
 pub use writer::{LogFailure, LogReport, LogStorage, SessionLog};
 
 /// The largest line including its line end. Inspectors do not read a longer one.

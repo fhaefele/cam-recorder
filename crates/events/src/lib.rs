@@ -34,7 +34,7 @@ pub use diagnostic::{Diagnostic, Scalar};
 pub use event::*;
 pub use log::{
     Conflict, Decoded, Entry, LineProblem, LogFailure, LogReader, LogReport, LogStorage,
-    ReadLimits, Record, SessionEnd, SessionLog, UnknownEnd,
+    LoggedRecording, ReadLimits, Record, RecordingResult, SessionEnd, SessionLog, UnknownEnd,
 };
 pub use outcome::{Failure, Outcome, Severity};
 pub use report::{deliver_failure, deliver_report};
