@@ -1255,6 +1255,117 @@ fn groups_resolved_by_the_group_of_a_skip_are_confirmed() {
     );
 }
 
+/// After group 5 one camera shows pulse 11 and the other pulse 6. No permitted delay lasts
+/// for five periods at 50 Hz.
+#[test]
+fn counts_that_agree_do_not_prove_a_group_with_a_lag_that_no_delay_explains() {
+    let first = Camera::steady(12).skipping(&[7, 8, 9, 10, 11]);
+    let second = Camera::steady(12).skipping(&[6, 7, 8, 9, 10]);
+    let rig = without_readings(Rig::at(50.0, vec![first, second]));
+    let (mut run, _, _) = play(&rig);
+    assert!(rig.is_torn(6));
+    run.stop_counted(7, &[7, 7], false);
+    assert_eq!(judge(6..7, &run), SegmentProof::Refuted);
+    // It is the last group, so nothing that comes later shows it.
+    assert_eq!(run.pairing().received_groups(), 7);
+}
+
+/// Camera 1 skips pulse 6, and its next frames come 46, 42, 38 and 34 ms after those of
+/// their groups. A delay ends with the fifth frame at the latest. That frame has to come at
+/// most 20 ms after its group, so no delay leaves the fourth one 34 ms behind.
+#[test]
+fn a_skip_is_found_as_soon_as_no_delay_can_end_in_time() {
+    let second = Camera::steady(12)
+        .skipping(&[6])
+        .delayed(7, [26 * MS, 22 * MS, 18 * MS, 14 * MS]);
+    let fault = fault(&Rig::at(50.0, vec![Camera::steady(12), second]));
+    assert_eq!(fault.cause, different(&[1]));
+    assert_eq!((fault.first_group(), fault.groups.len()), (6, 4));
+}
+
+/// What ends the frames of a camera twice before the pulses stop.
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    /// The driver loses a frame, which the next number shows.
+    Gap,
+    Silence,
+}
+
+#[test]
+fn a_second_loss_before_the_stop_is_no_contradiction() {
+    let all = START + 30;
+    let [first, second] = [START + 10, START + 20];
+    for losses in [
+        [(0, Loss::Gap), (1, Loss::Gap)],
+        [(0, Loss::Gap), (0, Loss::Gap)],
+        [(0, Loss::Silence), (1, Loss::Gap)],
+        [(0, Loss::Gap), (1, Loss::Silence)],
+    ] {
+        let lost = |camera| {
+            let gaps = losses.iter().zip([first, second]);
+            let gaps = gaps.filter(|((of, loss), _)| *of == camera && matches!(loss, Loss::Gap));
+            gaps.map(|(_, pulse)| pulse).collect::<Vec<_>>()
+        };
+        let cameras = [0, 1].map(|camera| Camera::steady(all).skipping(&lost(camera)));
+        let rig = Rig::at(200.0, cameras.to_vec());
+        let mut received = cameras.map(|camera| camera.answered().len());
+        let mut groups = rig.groups();
+        for ((camera, loss), from) in losses.into_iter().zip([first, second]) {
+            match loss {
+                Loss::Gap => {
+                    for group in &mut groups[from..] {
+                        group[camera].as_mut().unwrap().number += 1;
+                    }
+                }
+                Loss::Silence => {
+                    received[camera] = from;
+                    for group in &mut groups[from..] {
+                        group[camera] = None;
+                    }
+                }
+            }
+        }
+        let play = |rig: &Rig| {
+            let mut run = rig.begin();
+            for group in &groups {
+                let _ = run.observe(group);
+            }
+            run
+        };
+        for (rig, before) in [
+            (rig.clone(), SegmentProof::Proven),
+            (without_readings(rig.clone()), SegmentProof::Refuted),
+        ] {
+            let mut run = play(&rig);
+            let fault = run.pairing().fault().unwrap();
+            assert_eq!(fault.first_group() as usize, first);
+            for stop in [false, true] {
+                if stop {
+                    run.stop_counted(all, &received, false);
+                }
+                assert!(!run.has_contradiction(), "{losses:?}");
+                assert_eq!(judge(START..first, &run), before);
+                assert_eq!(judge(START..first + 1, &run), SegmentProof::Refuted);
+            }
+        }
+        // More frames than pulses still cannot be true.
+        let mut run = play(&rig);
+        received[1] = all + 1;
+        run.stop_counted(all, &received, false);
+        assert!(run.has_contradiction(), "{losses:?}");
+        assert_eq!(judge(START..first, &run), SegmentProof::Refuted);
+    }
+}
+
+#[test]
+fn cameras_that_may_have_skipped_equally_many_pulses_are_not_called_different() {
+    // Both skip ten. The second frame after them is so late that it could be eleven.
+    let camera = Camera::steady(33).skipping(&Vec::from_iter(20..30));
+    let deviating = camera.clone().deviating(31, 2_495_000);
+    let fault = fault(&Rig::at(200.0, vec![camera, deviating]));
+    assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+}
+
 #[test]
 fn a_range_that_is_no_segment_is_an_error() {
     let (run, _) = settled(START + 5);
