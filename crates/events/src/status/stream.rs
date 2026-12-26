@@ -27,6 +27,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 /// process ends while the reader is stalled. For this a line is limited to the
 /// size that the system writes atomically. A longer event is shortened, keeps
 /// its identity and first cause, and has the key `details_omitted`.
+/// A missing key means nothing then.
 pub struct StatusStream {
     /// Nothing if the stream could not be opened.
     lines: Option<LineQueue>,

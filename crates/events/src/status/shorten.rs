@@ -53,8 +53,9 @@ const WORD_BYTES: usize = 40;
 
 /// Leaves out details of an event until its JSON line has at most `limit` bytes.
 ///
-/// The result says `"details_omitted":true`. What is more important gets its
-/// room first:
+/// The result says `"details_omitted":true`. A key that is missing then means
+/// nothing, also where its absence has a meaning in a complete event. What is
+/// more important gets its room first:
 ///
 /// 1. the name of the event, its times and indices, and its outcome or summary
 /// 2. the identity of the segment, at least its end and its digest
