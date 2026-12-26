@@ -142,6 +142,48 @@ fn a_long_limit_for_a_group_ends_in_a_report_of_the_process() {
     });
 }
 
+/// The process is healthy, so it stays alive and its counts tell what happened.
+#[test]
+fn silence_of_all_cameras_is_a_report_of_the_process() {
+    let bench = Bench::new();
+    let silent = [Camera1, Camera2].map(|camera| Incident::Silent {
+        camera,
+        from_pulse: 3,
+    });
+    let script = Script {
+        incidents: silent.into(),
+        ..bench.script()
+    };
+    let limits = Limits {
+        group: Duration::ZERO,
+        ..Limits::default()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    let mut process = supervisor.start().unwrap();
+    let start = StartCapture {
+        group_limit: Duration::from_millis(400),
+        ..START
+    };
+    capture(&mut process, &request(2), 4, start).unwrap();
+    group(&mut process).unwrap();
+    group(&mut process).unwrap();
+    let event = next(&mut process).unwrap();
+    let Event::Fault(fault) = event else {
+        panic!("unexpected {event:?}");
+    };
+    assert_eq!(
+        fault.error().to_string(),
+        "no camera delivered an image within 400 ms"
+    );
+    process.stop_capture(STOP).unwrap();
+    let event = next(&mut process).unwrap();
+    let Event::Stopped(Ok(end)) = event else {
+        panic!("unexpected {event:?}");
+    };
+    assert_eq!(end.boundaries.later.cameras[&Camera2].received, 2);
+    assert_ends_well(process);
+}
+
 #[test]
 fn a_hang_is_noticed_after_a_start_that_was_refused() {
     let hang = |script| Script {

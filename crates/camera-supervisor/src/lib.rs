@@ -97,8 +97,8 @@ pub struct Limits {
     /// Taking or returning the image pool.
     pub pool: Duration,
     pub start: Duration,
-    /// Between two groups while pulses come, in addition to two frame periods and to
-    /// the limit for the images of one group in the request.
+    /// Between two groups while pulses come, in addition to the time after which the
+    /// process itself reports that the images do not come.
     pub group: Duration,
     /// In addition to the limit in the request.
     pub stop: Duration,

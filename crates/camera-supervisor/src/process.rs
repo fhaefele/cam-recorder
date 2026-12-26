@@ -224,8 +224,6 @@ pub struct CameraProcess<'a> {
     expected: Expectations,
     failure: Option<Failure>,
     open_requested: bool,
-    /// Two frame periods of the applied settings.
-    two_periods: Duration,
     /// The times of the capture that runs, and of the one that was requested last.
     running: CaptureTimes,
     requested: CaptureTimes,
@@ -236,7 +234,7 @@ pub struct CameraProcess<'a> {
 /// The times that a request to start a capture contains.
 #[derive(Clone, Copy, Debug, Default)]
 struct CaptureTimes {
-    /// For all images of one group.
+    /// For the first image of a group, and then for the others.
     group: Duration,
     /// Between the readings of the counts.
     quiet: Duration,
@@ -272,7 +270,6 @@ impl<'a> CameraProcess<'a> {
             expected: Expectations::new(Instant::now()),
             failure: None,
             open_requested: false,
-            two_periods: Duration::ZERO,
             running: CaptureTimes::default(),
             requested: CaptureTimes::default(),
             closed: None,
@@ -487,8 +484,9 @@ impl<'a> CameraProcess<'a> {
 
     /// How long the next group of the running capture may take.
     fn group_limit(&self) -> Duration {
-        // The process itself waits so long for the last camera of a group.
-        let own = self.running.group.saturating_add(self.two_periods);
+        // The process itself waits so long for the first image of a group, and once
+        // more for the others. Then it reports a fault.
+        let own = self.running.group.saturating_mul(2);
         own.saturating_add(self.supervisor.limits.group)
     }
 
@@ -540,11 +538,6 @@ impl<'a> CameraProcess<'a> {
         Ok(Some(match message {
             FromCameras::Opened(result) => {
                 self.answered(Operation::Open)?;
-                if let Ok(opened) = &result {
-                    self.two_periods =
-                        Duration::try_from_secs_f64(2.0 / opened.applied.frame_rate_hz)
-                            .map_err(|_| "the frame rate is not positive")?;
-                }
                 Event::Opened(result)
             }
             FromCameras::PoolTaken => {
