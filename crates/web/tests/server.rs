@@ -36,6 +36,7 @@ fn start(gate: &Arc<Gate>, held: &Arc<()>) -> u16 {
                     let body = vec![vec![7; LARGE_BYTES].into()];
                     Response::new("application/octet-stream", body).holding(Arc::clone(&held))
                 }
+                (Method::Get, "/panic") => panic!("expected by a test"),
                 (Method::Post, _) => Response::json(&request.query.get("a")),
                 _ => Response::error(404, "nothing here"),
             },
@@ -79,6 +80,8 @@ fn answers_carry_their_status_length_and_protection() {
     let text = answer(get(port, "/other"));
     assert!(text.starts_with("HTTP/1.1 404 "));
     assert!(text.ends_with("{\"error\":\"nothing here\"}"));
+
+    assert!(answer(get(port, "/panic")).starts_with("HTTP/1.1 500 "));
 
     let text = answer(send(
         port,

@@ -5,6 +5,7 @@ use crate::{
 use std::{
     io,
     net::{Ipv4Addr, TcpListener, TcpStream},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -45,7 +46,8 @@ impl Server {
         format!("http://127.0.0.1:{}/", self.port)
     }
 
-    /// Answers requests until the process ends.
+    /// Answers requests until the process ends. A panic of `answer` ends only its
+    /// request.
     pub fn serve(self, answer: impl Fn(&Request) -> Response + Send + Sync + 'static) -> ! {
         let answer = Arc::new(answer);
         let connections = Arc::new(AtomicUsize::new(0));
@@ -75,8 +77,14 @@ impl Server {
 fn serve_connection(mut stream: TcpStream, answer: &dyn Fn(&Request) -> Response) {
     let _ = stream.set_nodelay(true);
     match request::read(&mut stream) {
-        // A browser that does not wait for its answer misses nothing.
-        Ok(request) => drop(answer(&request).send(&mut stream)),
+        Ok(request) => {
+            // Nothing of the connection is used after a panic, and what `answer`
+            // shares between requests must be sound after one.
+            let result = catch_unwind(AssertUnwindSafe(|| answer(&request)));
+            let result = result.unwrap_or_else(|_| Response::error(500, "the request failed"));
+            // A browser that does not wait for its answer misses nothing.
+            let _ = result.send(&mut stream);
+        }
         Err(Refusal::Silent) => {}
         Err(Refusal::Status(status, problem)) => {
             if Response::error(status, problem).send(&mut stream).is_ok() {
