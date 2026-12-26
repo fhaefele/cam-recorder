@@ -26,6 +26,11 @@ const MAX_WAITING_BYTES: usize = 8 * 1024 * 1024;
 /// event time is taken by the caller, so times of different threads can be
 /// slightly out of order.
 ///
+/// A reader checks some of the order, see
+/// [`SessionEnd::Stopped`](super::SessionEnd::Stopped): an accepted request
+/// comes before every other event of its recording, and no event of an
+/// acquisition comes after the `recovery-restarting` that ends it.
+///
 /// # Failures
 ///
 /// The first event that cannot be stored ends the log. The file then holds an

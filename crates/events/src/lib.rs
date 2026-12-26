@@ -33,8 +33,8 @@ pub use clock::{DeviceNanos, HostNanos};
 pub use diagnostic::{Diagnostic, Scalar};
 pub use event::*;
 pub use log::{
-    Decoded, Entry, LineProblem, LogFailure, LogReader, LogReport, LogStorage, ReadLimits, Record,
-    SessionEnd, SessionLog, UnknownEnd,
+    Conflict, Decoded, Entry, LineProblem, LogFailure, LogReader, LogReport, LogStorage,
+    ReadLimits, Record, SessionEnd, SessionLog, UnknownEnd,
 };
 pub use outcome::{Failure, Outcome, Severity};
 pub use report::{deliver_failure, deliver_report};

@@ -1,6 +1,9 @@
-use super::MAX_LINE_BYTES;
+use super::{
+    MAX_LINE_BYTES,
+    session::{Session, SessionEnd, UnknownEnd},
+};
 use crate::{
-    Event, EventBody, HostNanos, RecordingSummary,
+    Event, EventBody, HostNanos,
     json::{self, Fields},
     style::one_line,
 };
@@ -72,47 +75,6 @@ impl LogVersion {
     }
 }
 
-/// What the lines so far say about the session.
-#[derive(Clone, Copy)]
-enum Session {
-    /// There was no line yet.
-    Empty,
-    Running,
-    /// The last line was `shutdown-complete`.
-    Stopped(RecordingSummary),
-    /// The lines are not those of one whole session.
-    Unclear(UnknownEnd),
-}
-
-/// What a line says about the session.
-enum Sign<'a> {
-    Event(&'a EventBody),
-    /// An intact event that this version does not know.
-    UnknownEvent,
-    /// Nobody knows what the line said. It can have been a loss, a fault or the
-    /// start of another session.
-    Unreadable,
-}
-
-impl Session {
-    fn after(self, sign: Sign, line: u64) -> Self {
-        match (self, sign) {
-            (Self::Unclear(_), _) => self,
-            (Self::Stopped(_), _) => Self::Unclear(UnknownEnd::LinesAfterShutdown),
-            (_, Sign::Unreadable) => Self::Unclear(UnknownEnd::Unreadable { line }),
-            (Self::Empty, Sign::Event(EventBody::SessionStart(_))) => Self::Running,
-            (Self::Empty, _) => Self::Unclear(UnknownEnd::NoStart),
-            (Self::Running, Sign::Event(EventBody::SessionStart(_))) => {
-                Self::Unclear(UnknownEnd::SeveralStarts)
-            }
-            (Self::Running, Sign::Event(EventBody::ShutdownComplete(shutdown))) => {
-                Self::Stopped(shutdown.summary)
-            }
-            (Self::Running, _) => Self::Running,
-        }
-    }
-}
-
 /// Bounds the memory and the time for reading a log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadLimits {
@@ -155,8 +117,9 @@ pub enum Decoded {
     Event(EventBody),
     /// This version knows no event of that name.
     Unknown,
-    /// The facts of a known event are missing or wrong. The reason is one
-    /// line without control characters.
+    /// The facts of a known event are missing or wrong, or the event says
+    /// itself that some were left out. The reason is one line without control
+    /// characters.
     Invalid(String),
 }
 
@@ -210,59 +173,6 @@ impl fmt::Display for LineProblem {
     }
 }
 
-/// How a session ended, as far as its log can prove.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SessionEnd {
-    /// The log has one session from `session-start` in the first line to
-    /// `shutdown-complete` in the last, and every line between them is intact.
-    /// [`Decoded::Unknown`] events are intact. If damage changed only the name
-    /// of an event, it looks like one of those, also if it was `session-start`.
-    Stopped(RecordingSummary),
-    Unknown(UnknownEnd),
-}
-
-/// Why a log does not prove how its session ended.
-///
-/// If the end of the log is cut off or was not read, that is the reason.
-/// Otherwise it is the first one in the log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnknownEnd {
-    /// The first line is intact but not a `session-start` event.
-    NoStart,
-    /// This line, counted from 1, is damaged, too long or of another version,
-    /// or its event is [`Decoded::Invalid`]. It comes before
-    /// `shutdown-complete`, or it is where that event should be.
-    Unreadable { line: u64 },
-    /// There is a second `session-start` before the session ended.
-    SeveralStarts,
-    /// The log ends without a `shutdown-complete` event.
-    NoShutdown,
-    /// `shutdown-complete` is not the last line. It does not matter whether the
-    /// lines after it can be read.
-    LinesAfterShutdown,
-    /// The last line was cut off.
-    Truncated,
-    /// The log was not read to its end.
-    NotRead,
-}
-
-impl fmt::Display for UnknownEnd {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let reason = match self {
-            Self::NoStart => "the log does not begin with the start of a session",
-            Self::Unreadable { line } => {
-                return write!(f, "line {line} of the log cannot be read");
-            }
-            Self::SeveralStarts => "a second session starts before the first one ended",
-            Self::NoShutdown => "the log ends before the session does",
-            Self::LinesAfterShutdown => "the log goes on after the end of the session",
-            Self::Truncated => "the last line of the log is cut off",
-            Self::NotRead => "the log was not read to its end",
-        };
-        f.write_str(reason)
-    }
-}
-
 impl<R: BufRead> LogReader<R> {
     pub fn new(input: R) -> Self {
         Self::with_limits(input, ReadLimits::default())
@@ -276,18 +186,16 @@ impl<R: BufRead> LogReader<R> {
             bytes: 0,
             position: Position::Reading,
             version: LogVersion::NoEvent,
-            session: Session::Empty,
+            session: Session::default(),
         }
     }
 
     pub fn session_end(&self) -> SessionEnd {
-        SessionEnd::Unknown(match (self.position, self.session) {
-            (Position::Reading | Position::Abandoned, _) => UnknownEnd::NotRead,
-            (Position::Truncated, _) => UnknownEnd::Truncated,
-            (Position::End, Session::Stopped(summary)) => return SessionEnd::Stopped(summary),
-            (Position::End, Session::Empty | Session::Running) => UnknownEnd::NoShutdown,
-            (Position::End, Session::Unclear(reason)) => reason,
-        })
+        match self.position {
+            Position::Reading | Position::Abandoned => SessionEnd::Unknown(UnknownEnd::NotRead),
+            Position::Truncated => SessionEnd::Unknown(UnknownEnd::Truncated),
+            Position::End => self.session.end(),
+        }
     }
 
     /// Nothing at the end of the input.
@@ -394,17 +302,18 @@ impl Record {
             configuration_revision: u64,
         }
         let common = Common::deserialize(&fields)?;
-        let body = match EventBody::from_fields(&common.event, &fields) {
-            // Only a client that cannot take the whole event gets a shorter one.
-            Some(_) if fields.contains_key("details_omitted") => {
-                Decoded::Invalid("the event is not complete (details_omitted)".into())
+        // Only a client that cannot take the whole event gets a shorter one.
+        let body = if fields.contains_key("details_omitted") {
+            Decoded::Invalid("the event is not complete (details_omitted)".into())
+        } else {
+            match EventBody::from_fields(&common.event, &fields) {
+                Some(Ok(body)) => match json::confirm(&body, &fields) {
+                    Ok(()) => Decoded::Event(body),
+                    Err(reason) => Decoded::Invalid(one_line(&reason).into()),
+                },
+                Some(Err(error)) => Decoded::Invalid(one_line(&error.to_string()).into()),
+                None => Decoded::Unknown,
             }
-            Some(Ok(body)) => match json::confirm(&body, &fields) {
-                Ok(()) => Decoded::Event(body),
-                Err(reason) => Decoded::Invalid(one_line(&reason).into()),
-            },
-            Some(Err(error)) => Decoded::Invalid(one_line(&error.to_string()).into()),
-            None => Decoded::Unknown,
         };
         Ok(Self {
             name: common.event,
@@ -449,15 +358,11 @@ impl<R: BufRead> Iterator for LogReader<R> {
             return None;
         }
         self.lines += 1;
-        let sign = match content.as_ref().map(|record| &record.body) {
-            Ok(Decoded::Event(body)) => Sign::Event(body),
-            Ok(Decoded::Unknown) => Sign::UnknownEvent,
-            Ok(Decoded::Invalid(_)) | Err(_) => Sign::Unreadable,
-        };
-        self.session = self.session.after(sign, self.lines);
-        Some(Entry {
+        let entry = Entry {
             line: self.lines,
             content,
-        })
+        };
+        self.session.observe(&entry);
+        Some(entry)
     }
 }
