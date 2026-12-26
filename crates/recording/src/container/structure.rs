@@ -59,6 +59,17 @@ impl Link {
     }
 }
 
+/// Everything else in the header of an object depends on its kind. An attribute
+/// with another number would otherwise be gone without a trace.
+const IN_EVERY_HEADER: [u16; 6] = [
+    messages::MSG_NULL,
+    messages::MSG_ATTRIBUTE,
+    messages::MSG_ATTR_INFO,
+    messages::MSG_MOD_TIME,
+    messages::MSG_OBJ_HEADER_CONTINUATION,
+    messages::MSG_OBJ_REF_COUNT,
+];
+
 /// The names stay known if a value cannot be read.
 pub(super) type Attributes = Result<Vec<(String, Result<AttributeMessage>)>>;
 
@@ -177,13 +188,27 @@ impl Reader<'_> {
 
     fn content(&mut self, messages: &[Message]) -> Result<Content> {
         let find = |kind| messages.iter().find(|message| message.kind == kind);
+        let only = |kinds: &[u16]| {
+            let is_known = |kind| IN_EVERY_HEADER.contains(kind) || kinds.contains(kind);
+            if messages.iter().all(|message| is_known(&message.kind)) {
+                Ok(())
+            } else {
+                Err("an unusual entry in the header of an object")
+            }
+        };
         if let Some(table) = find(messages::MSG_SYMBOL_TABLE) {
+            only(&[messages::MSG_SYMBOL_TABLE])?;
             let body = table.body()?;
             return Ok(Content::Group(
                 self.symbol_table(u64_at(body, 0)?, u64_at(body, 8)?)?,
             ));
         }
         if let Some(info) = find(messages::MSG_LINK_INFO) {
+            only(&[
+                messages::MSG_LINK_INFO,
+                messages::MSG_LINK,
+                messages::MSG_GROUP_INFO,
+            ])?;
             let (info, _) = LinkInfoMessage::decode(info.body()?, &SIZES)?;
             let mut links = Vec::new();
             for message in messages {
@@ -206,6 +231,14 @@ impl Reader<'_> {
         if find(messages::MSG_EXTERNAL_FILE_LIST).is_some() {
             return Err("external and virtual HDF5 datasets are not supported".into());
         }
+        only(&[
+            messages::MSG_DATASPACE,
+            messages::MSG_DATATYPE,
+            messages::MSG_FILL_VALUE_OLD,
+            messages::MSG_FILL_VALUE,
+            messages::MSG_DATA_LAYOUT,
+            messages::MSG_FILTER_PIPELINE,
+        ])?;
         let filters = match find(messages::MSG_FILTER_PIPELINE) {
             Some(filters) => FilterPipeline::decode(filters.body()?)?.0.filters,
             None => Vec::new(),
@@ -283,8 +316,9 @@ impl Reader<'_> {
                 form.messages(&block, &mut messages)?;
             }
         }
-        if version == 1 && messages.len() > usize::from(u16_at(&start, 2)?) {
-            return Err("the header of an object has too many messages".into());
+        // A damaged size can hide the messages that follow.
+        if version == 1 && messages.len() != usize::from(u16_at(&start, 2)?) {
+            return Err("the header of an object has another number of messages".into());
         }
         Ok(messages)
     }

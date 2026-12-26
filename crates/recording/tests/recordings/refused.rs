@@ -320,3 +320,53 @@ fn pipes_and_devices_are_refused_without_waiting() {
         assert_eq!(problem.unwrap(), "a recording must be a regular file");
     }
 }
+
+fn problem_when_opened(path: &Path, bytes: &[u8]) -> Option<String> {
+    std::fs::write(path, bytes).unwrap();
+    Recording::open(path).err().map(|error| error.to_string())
+}
+
+/// The recorder's counters are optional, so nothing else would miss them.
+#[test]
+fn no_entry_can_disappear_from_the_header_of_an_object() {
+    let copy = Copy::of("valid.h5");
+    let valid = std::fs::read(&copy.path).unwrap();
+    let u16_at = |at: usize| u16::from_le_bytes([valid[at], valid[at + 1]]);
+
+    let name = b"accepted_frames\0";
+    let name = valid.windows(name.len()).position(|part| part == name);
+    let entry = name.unwrap() - 16;
+    assert_eq!(u16_at(entry), 0x0c);
+    let mut of_another_kind = valid.clone();
+    of_another_kind[entry] = 0x0d;
+    let problem = problem_when_opened(&copy.path, &of_another_kind).unwrap();
+    let unusual = "an unusual entry in the header of an object";
+    assert!(problem.ends_with(unusual), "{problem}");
+
+    // Version 1, one entry or more, one link to the object, and a gap.
+    let is_header = |at: &usize| {
+        let bytes = &valid[*at..at + 16];
+        bytes[..2] == [1, 0]
+            && u16_at(at + 2) > 0
+            && bytes[4..8] == [1, 0, 0, 0]
+            && bytes[8..12] != [0; 4]
+            && bytes[12..] == [0; 4]
+    };
+    let headers: Vec<_> = (0..valid.len() - 16).step_by(8).filter(is_header).collect();
+    let mut found = 0;
+    for header in headers {
+        for count in [u16_at(header + 2) - 1, u16_at(header + 2) + 1] {
+            let mut bytes = valid.clone();
+            bytes[header + 2..header + 4].copy_from_slice(&count.to_le_bytes());
+            let problem = problem_when_opened(&copy.path, &bytes);
+            let expected = "the header of an object has another number of messages";
+            let is_expected = |problem: &String| problem.ends_with(expected);
+            assert!(
+                problem.as_ref().is_some_and(is_expected),
+                "{header} {problem:?}"
+            );
+            found += 1;
+        }
+    }
+    assert!(found > 40, "{found}");
+}
