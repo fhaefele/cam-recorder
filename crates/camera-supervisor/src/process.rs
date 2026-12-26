@@ -219,9 +219,7 @@ pub struct CameraProcess<'a> {
     reader: Option<JoinHandle<()>>,
     /// Present while the process can write to it.
     pool: Option<ImagePool>,
-    /// Whether the process gets every free slot of the pool.
-    granting: bool,
-    /// Whether [`Self::end`] was called. Only a stop that still runs gets slots then.
+    /// Whether [`Self::end`] was called.
     is_ending: bool,
     expected: Expectations,
     failure: Option<Failure>,
@@ -268,7 +266,6 @@ impl<'a> CameraProcess<'a> {
             arrivals,
             reader: Some(reader),
             pool: None,
-            granting: false,
             is_ending: false,
             expected: Expectations::new(Instant::now()),
             failure: None,
@@ -293,8 +290,7 @@ impl<'a> CameraProcess<'a> {
     }
 
     /// Lets the process fill the slots of the pool until it is requested back.
-    /// [`Self::next`] grants them, as soon as the process has the pool and whenever
-    /// one becomes free.
+    /// [`Self::start_capture`] and [`Self::next`] grant those that are free.
     pub fn hand_over(&mut self, pool: ImagePool) -> Result<(), HandOverRefused> {
         let reason = if self.pool.is_some() {
             Some("the camera process has image slots already")
@@ -310,8 +306,6 @@ impl<'a> CameraProcess<'a> {
         // The conditions of the errors were checked above.
         let _ = self.request(Operation::TakePool, limit, ToCameras::TakePool);
         if self.failure.is_none() {
-            // It gets the slots once it has taken the pool, because it reads nothing
-            // while it does that.
             let sent = pool.send_to(&self.socket);
             self.failure = sent.err().map(|error| sending_failed(&error));
         }
@@ -324,8 +318,18 @@ impl<'a> CameraProcess<'a> {
         self.pool.as_ref()
     }
 
-    /// Answered by [`Event::Started`].
+    /// Answered by [`Event::Started`]. The process has the free slots before the
+    /// first pulse, even if [`Self::next`] is called only later. The images of the
+    /// pulses are lost while leases hold all slots.
     pub fn start_capture(&mut self, capture: StartCapture) -> Result<(), RequestError> {
+        if self.pool.is_none() {
+            return Err(RequestError::NoPool);
+        }
+        if !self.expected.has(Operation::ReturnPool) {
+            // The process reads this before the start. It may still be taking the pool
+            // and read nothing, so more than one message could hold up the recorder.
+            self.grant_some();
+        }
         let quiet = capture.quiet.saturating_mul(2);
         let limit = self.supervisor.limits.start.saturating_add(quiet);
         let requested = CaptureTimes {
@@ -356,9 +360,7 @@ impl<'a> CameraProcess<'a> {
             return Err(RequestError::NoPool);
         }
         let limit = self.supervisor.limits.pool;
-        self.request(Operation::ReturnPool, limit, ToCameras::ReturnPool)?;
-        self.granting = false;
-        Ok(())
+        self.request(Operation::ReturnPool, limit, ToCameras::ReturnPool)
     }
 
     /// Raises the acknowledgement for this long. The camera process lowers it by
@@ -456,26 +458,34 @@ impl<'a> CameraProcess<'a> {
             // The process cannot be late with a group for which it has no slot.
             self.expect_next_group();
         }
-        while self.granting
-            && self.failure.is_none()
-            && let Some(pool) = &self.pool
-        {
-            let grants = std::iter::from_fn(|| pool.grant());
-            let grants: Vec<_> = grants.take(GRANTS_PER_MESSAGE).collect();
-            if grants.is_empty() {
-                return;
-            }
-            match encode(ToCameras::Grants(grants)) {
-                Ok(bytes) => self.send(&bytes),
-                Err(error) => self.failure = Some(Failure::WrongMessage(error.to_string())),
-            }
+        while self.expected.want_slots(self.is_ending) && self.grant_some() {}
+    }
+
+    /// Grants as many free slots as fit into one message. Returns whether there were
+    /// any.
+    fn grant_some(&mut self) -> bool {
+        let Some(pool) = &self.pool else {
+            return false;
+        };
+        if self.failure.is_some() {
+            return false;
         }
+        let grants = std::iter::from_fn(|| pool.grant());
+        let grants: Vec<_> = grants.take(GRANTS_PER_MESSAGE).collect();
+        if grants.is_empty() {
+            return false;
+        }
+        match encode(ToCameras::Grants(grants)) {
+            Ok(bytes) => self.send(&bytes),
+            Err(error) => self.failure = Some(Failure::WrongMessage(error.to_string())),
+        }
+        true
     }
 
     /// Whether the process waits for slots that the recorder has.
     fn is_starved(&self) -> bool {
         let no_slot = |pool: &ImagePool| pool.usage().granted == 0;
-        self.granting && self.pool.as_ref().is_some_and(no_slot)
+        self.expected.want_slots(self.is_ending) && self.pool.as_ref().is_some_and(no_slot)
     }
 
     /// Begins the time for the next group anew, if one is expected.
@@ -545,8 +555,6 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::PoolTaken => {
                 self.answered(Operation::TakePool)?;
-                self.granting = !self.expected.has(Operation::ReturnPool)
-                    && (!self.is_ending || self.expected.has(Operation::Stop));
                 return Ok(None);
             }
             FromCameras::Started(result) => {
@@ -563,7 +571,6 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::Stopped(result) => {
                 self.answered(Operation::Stop)?;
-                self.granting &= !self.is_ending;
                 Event::Stopped(result)
             }
             FromCameras::PoolReturned(result) => {
@@ -576,7 +583,6 @@ impl<'a> CameraProcess<'a> {
                         Event::PoolReturned(Ok(pool))
                     }
                     Err(error) => {
-                        self.granting = true;
                         self.pool = Some(pool);
                         Event::PoolReturned(Err(error))
                     }
@@ -650,8 +656,6 @@ impl<'a> CameraProcess<'a> {
         let limits = self.supervisor.limits.clone();
         let mut events = Vec::new();
         self.is_ending = true;
-        // The last groups before a stop can still need slots.
-        self.granting &= ask && self.expected.has(Operation::Stop);
         if ask && self.failure.is_none() {
             self.expected.end(Operation::DeliverGroup);
             // Nothing of this kind is outstanding, and the message is short.

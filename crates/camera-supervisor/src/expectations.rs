@@ -104,6 +104,16 @@ impl Expectations {
         }
     }
 
+    /// Whether the process should get every slot that is free now.
+    ///
+    /// While it takes a pool it reads nothing, and after a request for the pool it
+    /// needs none. At the end only a capture that is being stopped still does.
+    pub fn want_slots(&self, is_ending: bool) -> bool {
+        !self.has(Operation::TakePool)
+            && !self.has(Operation::ReturnPool)
+            && (!is_ending || self.has(Operation::Stop))
+    }
+
     /// Counts the time since the last call. `age` is how long the message has waited
     /// that the recorder has just taken, or zero if there was none.
     pub fn look(&mut self, age: Duration, now: Instant) {
@@ -220,6 +230,27 @@ mod tests {
         clock.expected.end(Operation::TakePool);
         clock.pass(500);
         assert_eq!(clock.next(), Some((Operation::RaiseAcknowledgement, 500)));
+    }
+
+    #[test]
+    fn slots_are_wanted_while_a_capture_can_fill_them() {
+        for (waiting, before_the_end, at_the_end) in [
+            (vec![], true, false),
+            (vec![Operation::Start, Operation::DeliverGroup], true, false),
+            (vec![Operation::Stop], true, true),
+            (vec![Operation::Stop, Operation::Close], true, true),
+            (vec![Operation::TakePool], false, false),
+            (vec![Operation::TakePool, Operation::Stop], false, false),
+            (vec![Operation::ReturnPool], false, false),
+            (vec![Operation::Stop, Operation::ReturnPool], false, false),
+        ] {
+            let mut clock = Clock::new();
+            for &operation in &waiting {
+                clock.expect(operation, 1000);
+            }
+            let wanted = [false, true].map(|is_ending| clock.expected.want_slots(is_ending));
+            assert_eq!(wanted, [before_the_end, at_the_end], "{waiting:?}");
+        }
     }
 
     #[test]
