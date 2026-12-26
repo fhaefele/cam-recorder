@@ -128,6 +128,8 @@ fn uniform(command: Command) -> Command {
         // Equal numbers mean the order of the alphabet.
         .display_order(0)
         .mut_args(|argument| argument.display_order(0))
+        // An alias can set an option that the operator then sets differently.
+        .args_override_self(true)
         // Otherwise a missing command would print the whole help as an error.
         .arg_required_else_help(false)
         .disable_help_flag(true)

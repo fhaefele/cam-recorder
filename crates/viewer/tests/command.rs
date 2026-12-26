@@ -93,6 +93,18 @@ fn commands_without_their_work_fail_and_say_so() {
             "a.h5: this version cannot read recordings yet",
         ),
         (&["self", "update"], "there is no release source yet"),
+        // The last one of a repeated option counts.
+        (
+            &[
+                "--port=7",
+                "--port=8",
+                "--directory=a",
+                "--directory=b",
+                "--watch",
+                "--watch",
+            ],
+            "this version cannot play",
+        ),
         (&["update"], "there is no release source yet"),
     ] {
         let output = viewer(arguments);
