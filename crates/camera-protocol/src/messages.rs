@@ -58,6 +58,7 @@ pub enum FromCameras {
 
     Group(CompletedGroup),
     Counters(CounterReport),
+    Pulses(PulseReading),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
@@ -153,6 +154,8 @@ pub struct StartCapture {
     pub group_limit: Duration,
     /// Time between the two readings of [`QuietBoundaries`].
     pub quiet: Duration,
+    /// Time between two [`FromCameras::Pulses`].
+    pub pulse_reading_interval: Duration,
     /// Whether to read the front input during the capture.
     pub watch_front_input: bool,
 }
@@ -242,6 +245,16 @@ pub struct FrameFacts {
     /// Images since the start that the driver discarded because all buffers were
     /// occupied.
     pub lost: u64,
+}
+
+/// The counter of the generator while a capture runs, for a comparison of the
+/// clocks of board and host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PulseReading {
+    /// When the reading began, so every pulse before that is counted.
+    pub before: MonotonicNanos,
+    /// See [`BoundaryReading::pulse_count`]. `None` if it could not be read.
+    pub count: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -406,6 +419,7 @@ wire_enum!(FromCameras {
     13 => InputFailed(error),
     14 => Fault(error),
     15 => CleanedUp(report),
+    16 => Pulses(reading),
 });
 wire_struct!(OpenRequest {
     hardware,
@@ -431,6 +445,7 @@ wire_struct!(CameraFacts {
 wire_struct!(StartCapture {
     group_limit,
     quiet,
+    pulse_reading_interval,
     watch_front_input,
 });
 wire_struct!(StopCapture { quiet, limit });
@@ -459,6 +474,7 @@ wire_struct!(FrameFacts {
     missing_before,
     lost,
 });
+wire_struct!(PulseReading { before, count });
 wire_struct!(CounterReport { at, cameras });
 wire_struct!(CameraCounters {
     packet_buffer_overflows,

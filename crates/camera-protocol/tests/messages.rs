@@ -4,8 +4,8 @@ use cam_recorder_camera_protocol::{
     BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CompletedGroup,
     CounterReading, CounterReport, Deliveries, Frame, FrameFacts, FromCameras, Hello, Input,
     InputSample, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened,
-    QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, StartCapture, StopCapture,
-    Switched, ToCameras, VERSION, Wire, WrongHello, encode,
+    PulseReading, QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, StartCapture,
+    StopCapture, Switched, ToCameras, VERSION, Wire, WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant};
@@ -63,6 +63,7 @@ fn to_cameras() -> Vec<ToCameras> {
         ToCameras::Start(StartCapture {
             group_limit: Duration::from_millis(43),
             quiet: Duration::from_millis(20),
+            pulse_reading_interval: Duration::from_millis(37),
             watch_front_input: true,
         }),
         ToCameras::Stop(StopCapture {
@@ -164,6 +165,14 @@ fn from_cameras() -> Vec<FromCameras> {
             pulse_count: Some(65_535),
             finished: MonotonicNanos(u64::MAX),
         }),
+        FromCameras::Pulses(PulseReading {
+            before: MonotonicNanos(81),
+            count: Some(65_535),
+        }),
+        FromCameras::Pulses(PulseReading {
+            before: MonotonicNanos(82),
+            count: None,
+        }),
         FromCameras::Counters(CounterReport {
             at: MonotonicNanos(11),
             cameras: [(
@@ -229,7 +238,7 @@ fn changed_messages_need_a_new_version() {
     let fingerprint = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
-    assert_eq!((VERSION, fingerprint), (1, 8_961_300_493_796_645_149));
+    assert_eq!((VERSION, fingerprint), (2, 900_797_470_959_998_034));
 }
 
 #[test]
@@ -277,8 +286,8 @@ fn only_the_same_version_is_accepted() {
     };
     assert_eq!(Hello::from_bytes(&hello.into_bytes()), Ok(hello));
     // Written out, because later versions have to understand it.
-    let next = b"CRCAMERA\x02\0\0\0\x04\x03\x02\x01";
-    assert_eq!(Hello::from_bytes(next), Err(WrongHello::OtherVersion(2)));
+    let next = b"CRCAMERA\x03\0\0\0\x04\x03\x02\x01";
+    assert_eq!(Hello::from_bytes(next), Err(WrongHello::OtherVersion(3)));
     assert_eq!(
         Hello::from_bytes(b"/bin/sh: 1: not "),
         Err(WrongHello::NotThisProtocol)

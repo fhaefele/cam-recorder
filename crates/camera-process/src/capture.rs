@@ -4,7 +4,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        mpsc::{RecvTimeoutError, Sender, channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -12,7 +12,7 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     BoundaryReading, CameraError, CompletedGroup, CounterReport, Deliveries, Frame, FromCameras,
-    MonotonicNanos, QuietBoundaries, StartCapture,
+    MonotonicNanos, PulseReading, QuietBoundaries, StartCapture,
 };
 use cam_recorder_images::{CameraPool, SlotWriter};
 use cam_recorder_model::CameraName;
@@ -30,8 +30,8 @@ const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
 pub struct Capture<C: Cameras> {
     context: Arc<Context<C>>,
     threads: Vec<JoinHandle<()>>,
-    /// Closing it ends the reading of the counters at once.
-    counters: Option<Sender<()>>,
+    /// Dropping them ends the threads that read counters at once.
+    readings: Vec<Sender<()>>,
 }
 
 #[derive(Debug)]
@@ -80,7 +80,7 @@ impl<C: Cameras> Capture<C> {
         let mut capture = Self {
             context,
             threads: Vec::new(),
-            counters: None,
+            readings: Vec::new(),
         };
         match capture.spawn_all(request) {
             Ok(()) => Ok(capture),
@@ -95,11 +95,12 @@ impl<C: Cameras> Capture<C> {
         self.spawn("capture", move |context| {
             context.deliver_groups(request.group_limit);
         })?;
-        let (counters, closed) = channel();
-        self.counters = Some(counters);
-        self.spawn("read counters", move |context| {
-            context.report_counters(&closed);
-        })?;
+        self.spawn_reading("read counters", COUNTER_INTERVAL, Context::report_counters)?;
+        self.spawn_reading(
+            "read pulses",
+            request.pulse_reading_interval,
+            Context::report_pulses,
+        )?;
         if request.watch_front_input {
             self.spawn("read front input", |context| {
                 let stopped = || context.ending();
@@ -107,6 +108,29 @@ impl<C: Cameras> Capture<C> {
             })?;
         }
         Ok(())
+    }
+
+    /// Calls `read` in this interval until the end.
+    fn spawn_reading(
+        &mut self,
+        name: &str,
+        interval: Duration,
+        read: fn(&Context<C>),
+    ) -> io::Result<()> {
+        let (end, ended) = channel::<()>();
+        self.readings.push(end);
+        self.spawn(name, move |context| {
+            let mut next = Instant::now();
+            loop {
+                read(context);
+                // A reading that took too long is not made up for.
+                next = (next + interval).max(Instant::now());
+                let rest = next.saturating_duration_since(Instant::now());
+                if ended.recv_timeout(rest) != Err(RecvTimeoutError::Timeout) {
+                    return;
+                }
+            }
+        })
     }
 
     fn spawn(
@@ -171,7 +195,7 @@ impl<C: Cameras> Capture<C> {
     /// Ends all threads. Afterwards no image is held.
     pub fn end(mut self) {
         self.context.ending.store(true, SeqCst);
-        self.counters = None;
+        self.readings.clear();
         for thread in self.threads.drain(..) {
             // A panic has raised the alarm already.
             let _ = thread.join();
@@ -373,22 +397,21 @@ impl<C: Cameras> Context<C> {
         Ok(false)
     }
 
-    fn report_counters(&self, closed: &Receiver<()>) {
-        let mut next = Instant::now();
-        loop {
-            let at = MonotonicNanos::now();
-            let cameras = self.pool.layout().shapes();
-            let cameras = cameras.map(|(camera, _)| (camera, self.cameras.counters(camera)));
-            self.shared.out.send(FromCameras::Counters(CounterReport {
-                at,
-                cameras: cameras.collect(),
-            }));
-            next += COUNTER_INTERVAL;
-            let rest = next.saturating_duration_since(Instant::now());
-            if closed.recv_timeout(rest) != Err(RecvTimeoutError::Timeout) {
-                return;
-            }
-        }
+    fn report_counters(&self) {
+        let at = MonotonicNanos::now();
+        let cameras = self.pool.layout().shapes();
+        let cameras = cameras.map(|(camera, _)| (camera, self.cameras.counters(camera)));
+        self.shared.out.send(FromCameras::Counters(CounterReport {
+            at,
+            cameras: cameras.collect(),
+        }));
+    }
+
+    fn report_pulses(&self) {
+        let before = MonotonicNanos::now();
+        let count = self.cameras.pulse_count().ok();
+        let reading = PulseReading { before, count };
+        self.shared.out.send(FromCameras::Pulses(reading));
     }
 }
 

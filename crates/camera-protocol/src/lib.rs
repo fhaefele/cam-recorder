@@ -44,8 +44,8 @@ pub use hello::{Hello, VERSION, WrongHello};
 pub use messages::{
     BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CompletedGroup,
     CounterReading, CounterReport, Deliveries, Frame, FrameFacts, FromCameras, InputSample,
-    OpenRequest, Opened, QuietBoundaries, ReleaseReport, RequestedCamera, StartCapture,
-    StopCapture, Switched, ToCameras,
+    OpenRequest, Opened, PulseReading, QuietBoundaries, ReleaseReport, RequestedCamera,
+    StartCapture, StopCapture, Switched, ToCameras,
 };
 pub use program::{ExitReason, Role};
 pub use time::MonotonicNanos;

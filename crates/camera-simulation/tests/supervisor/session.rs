@@ -74,12 +74,12 @@ impl Bench {
     }
 }
 
-/// The next event that is not a report of the counters.
+/// The next event that is not a reading of counters, which come at any time.
 pub fn next(process: &mut CameraProcess<'_>) -> Result<Event, Failure> {
     let give_up = Instant::now() + PATIENCE;
     loop {
         match process.next(give_up)? {
-            Some(Event::Counters(_)) => {}
+            Some(Event::Counters(_) | Event::Pulses(_)) => {}
             Some(event) => return Ok(event),
             None => panic!("nothing arrived"),
         }

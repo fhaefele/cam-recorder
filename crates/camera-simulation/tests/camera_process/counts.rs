@@ -66,6 +66,38 @@ fn lost_images_are_in_the_counts_at_the_end() {
     );
 }
 
+/// They allow a comparison of the clocks of board and host.
+#[test]
+fn the_pulses_are_read_regularly_with_the_time_before_each_reading() {
+    let begin = MonotonicNanos::now();
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        ..Script::default()
+    });
+    let _pool = recorder.default_capture(&request(2));
+    let mut readings = Vec::new();
+    while readings.len() < 14 {
+        if let FromCameras::Pulses(reading) = recorder.receive().unwrap() {
+            let count = reading.count.unwrap() as u16;
+            let pulses = count.wrapping_sub(FIRST_PULSE_COUNT as u16);
+            readings.push((reading.before, f64::from(pulses)));
+        }
+    }
+    let regular = 13 * START.pulse_reading_interval;
+    assert!(readings[13].0.since(begin) >= regular);
+
+    // Each count belongs to a moment between its own time and the next one.
+    readings.retain(|&(_, pulses)| pulses > 0.0);
+    let expected = |from: usize, to: usize| {
+        let (from, to) = (readings[from].0, readings[to].0);
+        200.0 * to.since(from).as_secs_f64()
+    };
+    let last = readings.len() - 2;
+    let pulses = readings[last].1 - readings[0].1;
+    assert!(pulses >= expected(1, last) - 1.0, "{readings:?}");
+    assert!(pulses <= expected(0, last + 1) + 1.0, "{readings:?}");
+}
+
 /// Real cameras do this silently if they make more images than the link carries.
 #[test]
 fn a_camera_that_answers_every_second_pulse_shows_only_in_the_counts() {
