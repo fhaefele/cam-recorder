@@ -278,6 +278,7 @@ impl AuditDecision {
 pub(crate) struct PulseAudit {
     baseline: QuietBoundary,
     pulses: PulseCounter,
+    end: Option<QuietBoundary>,
 }
 
 impl PulseAudit {
@@ -285,6 +286,7 @@ impl PulseAudit {
         Self {
             pulses: PulseCounter::new(rate, baseline.0.pulse_count),
             baseline,
+            end: None,
         }
     }
 
@@ -297,15 +299,14 @@ impl PulseAudit {
     }
 
     /// Decides at the stop. `elapsed` counts from the last sample to the end
-    /// boundary. `cameras` is the number of cameras of the run.
+    /// boundary.
     pub fn finish(
         &mut self,
         end: Result<QuietBoundary, Unsettled>,
         elapsed: Duration,
-        cameras: usize,
     ) -> AuditDecision {
-        let end = match end {
-            Ok(QuietBoundary(end)) => end,
+        let QuietBoundary(end) = match end {
+            Ok(end) => self.end.insert(end),
             Err(reason) => return AuditDecision::Inconclusive(Inconclusive::Unsettled(reason)),
         };
         let pulses = match self.pulses.advance(end.pulse_count, elapsed) {
@@ -313,7 +314,7 @@ impl PulseAudit {
             Err(error) => return AuditDecision::Inconclusive(Inconclusive::PulseCount(error)),
         };
         let start = &self.baseline.0.cameras;
-        let received: Option<Vec<u64>> = (start.len() == cameras && end.cameras.len() == cameras)
+        let received: Option<Vec<u64>> = (start.len() == end.cameras.len())
             .then(|| {
                 let pairs = start.iter().zip(&end.cameras);
                 pairs
@@ -340,6 +341,18 @@ impl PulseAudit {
                 cameras: mismatches,
             }
         }
+    }
+
+    /// Whether the readings count fewer frames of a camera than were `observed`. An
+    /// observed frame was taken from the driver between them, so a reading is wrong.
+    /// Frames that the driver lost are in neither number.
+    pub fn misses_observed_frames(&self, observed: &[u64]) -> bool {
+        self.end.as_ref().is_some_and(|QuietBoundary(end)| {
+            let counts = self.baseline.0.cameras.iter().zip(&end.cameras);
+            counts.zip(observed).any(|((start, end), &observed)| {
+                end.received.saturating_sub(start.received) < observed
+            })
+        })
     }
 }
 
@@ -379,7 +392,7 @@ mod tests {
             );
         }
         assert_eq!(
-            audit.finish(Ok(quiet(31_749, &[1017, 1039, 1000])), SECOND, 3),
+            audit.finish(Ok(quiet(31_749, &[1017, 1039, 1000])), SECOND),
             AuditDecision::Mismatch {
                 pulses: 1000,
                 cameras: vec![FrameMismatch {
@@ -394,11 +407,7 @@ mod tests {
     fn pulses_are_counted_across_a_wrap() {
         let mut audit = PulseAudit::begin(rate(700.0), quiet(37_475, &[0, 0]));
         assert_eq!(
-            audit.finish(
-                Ok(quiet(1940, &[30_001, 30_001])),
-                Duration::from_secs(43),
-                2
-            ),
+            audit.finish(Ok(quiet(1940, &[30_001, 30_001])), Duration::from_secs(43)),
             AuditDecision::Agreed { pulses: 30_001 }
         );
     }
@@ -412,7 +421,7 @@ mod tests {
         }
         let end = (65_000 + 120_000) % 65_536;
         assert_eq!(
-            audit.finish(Ok(quiet(end, &[120_005])), SECOND, 1),
+            audit.finish(Ok(quiet(end, &[120_005])), SECOND),
             AuditDecision::Agreed { pulses: 120_000 }
         );
     }
@@ -428,7 +437,7 @@ mod tests {
         assert_eq!(audit.sample(32_800, gap), Err(ambiguous));
         assert_eq!(audit.sample(33_000, SECOND), Err(ambiguous));
         assert_eq!(
-            audit.finish(Ok(quiet(33_000, &[33_000])), SECOND, 1),
+            audit.finish(Ok(quiet(33_000, &[33_000])), SECOND),
             AuditDecision::Inconclusive(Inconclusive::PulseCount(ambiguous))
         );
     }
@@ -470,12 +479,12 @@ mod tests {
     fn a_stop_without_comparable_counts_is_inconclusive() {
         let begin = || PulseAudit::begin(rate(200.0), quiet(100, &[50, 50]));
         assert_eq!(
-            begin().finish(Err(Unsettled::CountsChanged), SECOND, 2),
+            begin().finish(Err(Unsettled::CountsChanged), SECOND),
             AuditDecision::Inconclusive(Inconclusive::Unsettled(Unsettled::CountsChanged))
         );
         for received in [&[10, 250][..], &[250]] {
             assert_eq!(
-                begin().finish(Ok(quiet(300, received)), SECOND, 2),
+                begin().finish(Ok(quiet(300, received)), SECOND),
                 AuditDecision::Inconclusive(Inconclusive::FramesNotComparable)
             );
         }
@@ -486,7 +495,7 @@ mod tests {
         // The previous run ended at 14120. Opening added two pulses.
         let mut audit = PulseAudit::begin(rate(200.0), quiet(14_122, &[0, 0]));
         assert_eq!(
-            audit.finish(Ok(quiet(15_953, &[1831, 1831])), Duration::from_secs(10), 2),
+            audit.finish(Ok(quiet(15_953, &[1831, 1831])), Duration::from_secs(10)),
             AuditDecision::Agreed { pulses: 1831 }
         );
     }
@@ -495,12 +504,12 @@ mod tests {
     fn an_audit_without_pulses_or_cameras_does_not_agree() {
         let mut audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
         assert_eq!(
-            audit.finish(Ok(quiet(9, &[4])), SECOND, 1),
+            audit.finish(Ok(quiet(9, &[4])), SECOND),
             AuditDecision::Inconclusive(Inconclusive::NothingToAudit)
         );
         // Frames without a pulse are a contradiction, not an empty run.
         let mut audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
-        let decision = audit.finish(Ok(quiet(9, &[5])), SECOND, 1);
+        let decision = audit.finish(Ok(quiet(9, &[5])), SECOND);
         assert!(decision.contradicts(None));
         assert_eq!(
             QuietBoundary::settled(&reading(9, &[]), reading(9, &[])),
@@ -513,7 +522,7 @@ mod tests {
         let names = ["left", "right"];
         let run = |end| {
             PulseAudit::begin(rate(200.0), quiet(0, &[0, 0]))
-                .finish(end, SECOND, 2)
+                .finish(end, SECOND)
                 .summary(&names)
         };
         assert_eq!(

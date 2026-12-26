@@ -65,6 +65,8 @@ pub struct PulseRun {
     pairing: PairingMonitor,
     pulses: PulseAudit,
     audit: Option<AuditDecision>,
+    /// Frames of each camera that were passed on, also after a fault.
+    observed: Vec<u64>,
 }
 
 impl PulseRun {
@@ -80,6 +82,7 @@ impl PulseRun {
             pairing: PairingMonitor::new(rate, cameras),
             pulses: PulseAudit::begin(rate, baseline),
             audit: None,
+            observed: vec![0; cameras.len()],
         }
     }
 
@@ -92,7 +95,11 @@ impl PulseRun {
         &mut self,
         deliveries: &[Option<Delivery>],
     ) -> Result<GroupStatus, PairingFault> {
-        self.pairing.observe(deliveries)
+        let status = self.pairing.observe(deliveries);
+        for (observed, delivery) in self.observed.iter_mut().zip(deliveries) {
+            *observed += u64::from(delivery.is_some());
+        }
+        status
     }
 
     /// Follows the pulse counter while pulses are generated, so that no wrap is
@@ -110,15 +117,15 @@ impl PulseRun {
     }
 
     /// Compares pulses and frames at the stop. `elapsed` counts from the last
-    /// sample to the end boundary. A second call changes nothing.
+    /// sample to the end boundary.
+    /// A second call changes nothing.
     pub fn stop(
         &mut self,
         end: Result<QuietBoundary, Unsettled>,
         elapsed: Duration,
     ) -> &AuditDecision {
-        let cameras = self.pairing.camera_count();
         self.audit
-            .get_or_insert_with(|| self.pulses.finish(end, elapsed, cameras))
+            .get_or_insert_with(|| self.pulses.finish(end, elapsed))
     }
 
     /// What the timestamps say.
@@ -133,11 +140,13 @@ impl PulseRun {
 
     /// Whether the counts contradict what the timestamps say. That is an integrity
     /// fault of its own. It also casts doubt on segments of this run that are
-    /// already published. See [`AuditDecision`] for what contradicts.
+    /// already published. See [`AuditDecision`] for what contradicts. It is also a
+    /// contradiction if the readings at the baseline and at the stop count fewer
+    /// frames of a camera than the run has observed.
     pub fn has_contradiction(&self) -> bool {
-        self.audit
-            .as_ref()
-            .is_some_and(|audit| audit.contradicts(self.pairing.fault()))
+        let audit = self.audit.as_ref();
+        audit.is_some_and(|audit| audit.contradicts(self.pairing.fault()))
+            || self.pulses.misses_observed_frames(&self.observed)
     }
 
     /// Decides about the segment with these groups, counted from the start of the

@@ -766,7 +766,9 @@ fn a_silent_camera_accounts_for_its_own_missing_frames_only() {
     ] {
         let mut run = rig.begin();
         let mut groups = rig.groups();
-        groups[silent_from][1] = None;
+        for group in &mut groups[silent_from..] {
+            group[1] = None;
+        }
         for group in &groups {
             let _ = run.observe(group);
         }
@@ -838,7 +840,7 @@ fn counts_that_do_not_belong_to_the_groups_prove_nothing() {
     let shorter = Rig::at(200.0, vec![Camera::steady(last); 2]);
     let (mut run, _, _) = play(&rig);
     shorter.stop(&mut run);
-    assert_eq!(judge(START..last + 1, &run), SegmentProof::Open);
+    assert_eq!(judge(START..last + 1, &run), SegmentProof::Refuted);
 
     let more_cameras = Rig::at(200.0, vec![Camera::steady(last + 1); 3]);
     let (mut run, _, _) = play(&rig);
@@ -850,6 +852,63 @@ fn counts_that_do_not_belong_to_the_groups_prove_nothing() {
         ))
     );
     assert_eq!(judge(START..last + 1, &run), SegmentProof::Open);
+}
+
+#[test]
+fn readings_that_count_fewer_frames_than_were_observed_refute_the_run() {
+    let rig = Rig::at(200.0, vec![Camera::steady(40); 2]);
+    let shorter = Rig::at(200.0, vec![Camera::steady(30); 2]);
+    let (mut run, _, _) = play(&rig);
+    shorter.stop(&mut run);
+    assert_eq!(run.audit(), Some(&AuditDecision::Agreed { pulses: 30 }));
+    assert!(run.has_contradiction());
+    assert_eq!(judge(START..40, &run), SegmentProof::Refuted);
+
+    // One frame of one camera is enough, also if it is only observed after the stop.
+    let groups = rig.groups();
+    let mut run = rig.begin();
+    for group in &groups[..30] {
+        run.observe(group).unwrap();
+    }
+    shorter.stop(&mut run);
+    assert_eq!(judge(START..30, &run), SegmentProof::Proven);
+    let _ = run.observe(&[None, groups[30][1]]);
+    assert!(run.has_contradiction());
+    assert_eq!(judge(START..30, &run), SegmentProof::Refuted);
+}
+
+#[test]
+fn frames_that_were_lost_or_not_observed_do_not_refute_the_run() {
+    let segment = START..START + 10;
+    let all = START + 20;
+    let rig = Rig::at(200.0, vec![Camera::steady(all); 2]);
+    // The program took the last frames from the driver but stopped before it had
+    // observed them.
+    let mut run = rig.begin();
+    for group in &rig.groups()[..all - 5] {
+        run.observe(group).unwrap();
+    }
+    rig.stop(&mut run);
+    assert!(!run.has_contradiction());
+    assert_eq!(judge(segment.clone(), &run), SegmentProof::Proven);
+
+    // The driver lost a frame of camera 1, and later groups are still observed.
+    let lost = START + 12;
+    let mut groups = Rig::at(
+        200.0,
+        vec![Camera::steady(all), Camera::steady(all).skipping(&[lost])],
+    )
+    .groups();
+    for group in &mut groups[lost..] {
+        group[1].as_mut().unwrap().number += 1;
+    }
+    let mut run = rig.begin();
+    for group in &groups {
+        let _ = run.observe(group);
+    }
+    rig.stop_with(&mut run, &[all, all - 1]);
+    assert!(!run.has_contradiction());
+    assert_eq!(judge(segment, &run), SegmentProof::Proven);
 }
 
 #[test]
