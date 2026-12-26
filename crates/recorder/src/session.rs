@@ -2,6 +2,7 @@
 
 use cam_recorder_config::{Actual, ConfigError, LoadProblem, LoadedSession, load};
 use cam_recorder_events::{Diagnostic, Failure, Outcome, Scalar};
+use num_bigint::BigInt;
 use std::path::Path;
 
 /// Loads a session that cameras can be started with.
@@ -56,15 +57,31 @@ fn diagnostic(problem: &ConfigError) -> Option<Diagnostic> {
     if let Some(bound) = bounds.exclusive_maximum {
         diagnostic = diagnostic.with("exclusive_maximum", Scalar::Real(bound));
     }
-    if let Actual::WideInteger { bits } = facts.actual {
+    if let Some(bits) = unprintable_bits(&facts.actual) {
         diagnostic = diagnostic.with("actual_bits", bits);
     }
     Some(diagnostic)
 }
 
-/// A number that JSON readers would round is given as text with every digit.
+/// The size of an integer that is too long for a diagnostic.
+fn unprintable_bits(actual: &Actual) -> Option<u64> {
+    match actual {
+        Actual::WideInteger { bits } => Some(*bits),
+        Actual::Integer(digits) if !fits(digits) => Some(digits.parse::<BigInt>().ok()?.bits()),
+        _ => None,
+    }
+}
+
+/// A diagnostic cuts longer text, which would make it another number.
+fn fits(digits: &str) -> bool {
+    digits.len() <= Diagnostic::MAX_TEXT_CHARS
+}
+
+/// A number that JSON readers would round is given as text with every digit, and
+/// one with too many digits is left out.
 fn scalar(actual: &Actual) -> Scalar {
     match actual {
+        Actual::Integer(digits) | Actual::Decimal(digits) if !fits(digits) => Scalar::Unavailable,
         Actual::Unusable | Actual::WideInteger { .. } => Scalar::Unavailable,
         Actual::Integer(digits) => match digits.parse() {
             Ok(number) => Scalar::Signed(number),
@@ -74,5 +91,43 @@ fn scalar(actual: &Actual) -> Scalar {
         },
         Actual::Float(number) => Scalar::Real(*number),
         Actual::Decimal(digits) => digits.clone().into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_is_exact_or_left_out() {
+        let digits = |count: usize| format!("-1{}", "0".repeat(count - 2));
+        for (actual, value, bits) in [
+            (Actual::Integer("-7".into()), Scalar::Signed(-7), None),
+            (
+                Actual::Integer(u64::MAX.to_string()),
+                Scalar::Unsigned(u64::MAX),
+                None,
+            ),
+            (
+                Actual::Integer(digits(256)),
+                Scalar::Text(digits(256)),
+                None,
+            ),
+            // 10 to the power of 255 has 848 bits.
+            (Actual::Integer(digits(257)), Scalar::Unavailable, Some(848)),
+            (
+                Actual::Decimal("0.1".repeat(100)),
+                Scalar::Unavailable,
+                None,
+            ),
+            (
+                Actual::WideInteger { bits: 2400 },
+                Scalar::Unavailable,
+                Some(2400),
+            ),
+        ] {
+            assert_eq!(scalar(&actual), value);
+            assert_eq!(unprintable_bits(&actual), bits);
+        }
     }
 }

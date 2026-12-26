@@ -85,6 +85,7 @@ dependencies = [
  "cam-recorder-output",
  "cam-recorder-requests",
  "clap",
+ "num-bigint",
  "serde",
  "serde_json",
  "tempfile",

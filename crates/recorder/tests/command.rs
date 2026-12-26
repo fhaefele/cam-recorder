@@ -122,6 +122,8 @@ fn wrong_arguments_end_with_exit_code_2_and_one_message() {
     // Part of an option is not enough.
     assert!(refused(&["check", "--conf", "x"]).contains("'--conf'"));
     assert!(refused(&["list", "--verb"]).contains("'--verb'"));
+    // One path is not a repeated option.
+    assert!(refused(&["inspect", "a.h5", "b.h5"]).contains("'b.h5'"));
     let usage = recorder(&["check"]).stderr;
     assert!(text(&usage).starts_with("Usage: cam-recorder check --config <PATH>\n\nError: "));
 }
@@ -194,6 +196,62 @@ fn a_session_file_that_cannot_be_used_is_refused_before_the_cameras() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     assert_eq!(text(&output.stderr), format!("{expected}\n"));
+}
+
+#[test]
+fn a_number_with_too_many_digits_is_described_by_its_size() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = session(directory.path(), WITHOUT_KEYBOARD, "");
+    let digits = "9".repeat(300);
+    let content = fs::read_to_string(&path).unwrap();
+    let content = content.replace(
+        "post_trigger_frames = 85",
+        &format!("post_trigger_frames = {digits}"),
+    );
+    fs::write(&path, content).unwrap();
+    let output = recorder(&["check", "--config", &path, "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let error = &json_of(&output.stdout)["error"];
+    assert_eq!(
+        error["diagnostic"]["field"],
+        "recording.post_trigger_frames"
+    );
+    assert_eq!(error["diagnostic"]["actual"], Value::Null);
+    assert_eq!(error["diagnostic"]["actual_bits"], 997);
+    assert!(error["message"].as_str().unwrap().contains(&digits));
+}
+
+/// An alias can contain an option that the operator then gives again.
+#[test]
+fn the_last_one_of_a_repeated_option_counts() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = session(directory.path(), WITHOUT_KEYBOARD, "");
+    let discovery = Some(3);
+    for arguments in [
+        &["list", "--json", "--json"][..],
+        &["list", "--color", "always", "--color", "never", "-v", "-v"],
+        &["check", "--config", "/no/such/file", "--config", &path],
+        &["record", "--json", "--config", &path, "--json"],
+    ] {
+        let output = recorder(arguments);
+        assert_eq!(output.status.code(), discovery, "{arguments:?}");
+        assert!(!output.stderr.contains(&0x1b));
+    }
+    let inspect = &[
+        "inspect",
+        "a.h5",
+        "--json",
+        "--json",
+        "--color=never",
+        "--color=never",
+    ];
+    assert_eq!(recorder(inspect).status.code(), Some(1));
+    let help = ["help", "--color", "always", "--color", "never", "list"];
+    assert_eq!(
+        recorder(&help).stdout,
+        recorder(&["list", "-h", "-h"]).stdout
+    );
+    assert!(refused(&["check", "--config", &path, "--config"]).contains("--config <PATH>"));
 }
 
 #[test]

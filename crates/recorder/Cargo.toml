@@ -17,6 +17,7 @@ cam-recorder-model.workspace = true
 cam-recorder-output.workspace = true
 cam-recorder-requests.workspace = true
 clap.workspace = true
+num-bigint.workspace = true
 serde.workspace = true
 # The fast parser of serde_json changes the last digit of some numbers.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
