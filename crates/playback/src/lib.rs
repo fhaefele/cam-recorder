@@ -1,7 +1,7 @@
 //! Shows recordings in a browser.
 //!
 //! A [`Collection`] knows the recordings and opens them, [`Clip`] says which
-//! images belong together, and [`Player`] answers the requests of a browser.
+//! images belong together, and [`Player`] answers the requests of the [`page`].
 //!
 //! # Which images are shown together
 //!
@@ -21,6 +21,7 @@ mod clip;
 mod collection;
 mod file_state;
 mod listing;
+mod page;
 mod player;
 mod render;
 mod session_log;
@@ -29,4 +30,5 @@ mod transfer_times;
 pub use clip::{Clip, ClipCamera, Order, Positions};
 pub use collection::{Collection, EntryState, Listed, Overview, RecordingId, Sources};
 pub use listing::Directory;
+pub use page::page;
 pub use player::Player;

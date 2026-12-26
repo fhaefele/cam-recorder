@@ -1,0 +1,215 @@
+// The cameras side by side, or one of them large.
+
+const GAPS = {
+  recorded: {missing: 'known missing position'},
+  timestamps: {missing: 'no frame at this timestamp', uncertain: 'timestamp alignment uncertain'},
+};
+/** Over which time the shown rate is measured. */
+const RATE_SPAN_MS = 2000;
+
+export class Stage {
+  /** `changed()` is called when other images may be needed for the same view. */
+  constructor(element, changed) {
+    this.element = element;
+    this.changed = changed;
+    this.cards = [];
+    this.selected = null;
+    this.isLarge = false;
+    this.isNative = false;
+    new ResizeObserver(changed).observe(element);
+  }
+
+  open(cameras) {
+    this.cards = cameras.map(camera => new Card(camera, () => this.select(camera.name)));
+    this.element.replaceChildren(...this.cards.map(card => card.element));
+    this.element.style.setProperty('--others', Math.max(1, cameras.length - 1));
+    this.element.dataset.count = cameras.length;
+    this.select(cameras[0]?.name ?? null);
+  }
+
+  select(name) {
+    const isOther = this.selected !== name;
+    this.selected = name;
+    this.arrange();
+    if (isOther && this.isLarge) this.element.parentElement.scrollTo({top: 0});
+  }
+
+  setLayout({isLarge = this.isLarge, isNative = this.isNative}) {
+    Object.assign(this, {isLarge, isNative});
+    this.arrange();
+  }
+
+  arrange() {
+    this.element.dataset.layout = this.isLarge ? 'large' : 'grid';
+    for (const card of this.cards) {
+      const isSelected = card.camera.name === this.selected;
+      card.arrange({isSelected, isNative: isSelected && this.isNative});
+    }
+    this.changed();
+  }
+
+  /** How much smaller the images can be without losing detail on the screen. */
+  reduction() {
+    const enough = factor => this.cards.every(card => card.isEnough(factor));
+    return [4, 2].find(enough) ?? 1;
+  }
+
+  /** Puts all images on the screen at once. */
+  draw(frame, alignment) {
+    this.cards.forEach((card, index) => card.draw(frame.cameras[index], GAPS[alignment]));
+  }
+
+  showRates(target, isPlaying) {
+    for (const card of this.cards) card.showRate(target, isPlaying);
+  }
+}
+
+/** A camera with its image and what is known about it. */
+class Card {
+  constructor(camera, select) {
+    this.camera = camera;
+    const isTurned = camera.turn_clockwise % 180 !== 0;
+    this.width = isTurned ? camera.height : camera.width;
+    this.height = isTurned ? camera.width : camera.height;
+    this.isNative = false;
+    this.offset = null;
+    this.times = [];
+
+    this.canvas = create('canvas');
+    this.context = this.canvas.getContext('2d', {alpha: false});
+    this.canvas.hidden = true;
+    this.view = create('div', {className: 'view', tabIndex: 0, role: 'button', ariaLabel: `Select ${camera.name}`});
+    this.view.append(this.canvas);
+    this.gap = create('p', {className: 'gap', hidden: true});
+    this.rate = create('span', {className: 'rate'});
+    this.element = create('section', {className: 'card', ariaLabel: camera.name});
+    this.element.append(this.view, this.gap, this.caption());
+    this.listen(select);
+  }
+
+  caption() {
+    const {name, hardware_id: id, turn_clockwise: turn} = this.camera;
+    const known = [id === name ? null : id, `${this.width} × ${this.height}`, `orientation ${turn}°`];
+    const summary = create('summary', {title: 'Camera information'});
+    const title = create('span');
+    title.append(create('strong', {textContent: name}), known.filter(Boolean).map(text => ` · ${text}`).join(''));
+    summary.append(title, this.rate);
+    const caption = create('details', {className: 'caption'});
+    caption.append(summary, ...details(this.camera).map(textContent => create('p', {textContent})));
+    return caption;
+  }
+
+  listen(select) {
+    this.view.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      select();
+      if (this.isNative && event.target === this.canvas) this.drag(event);
+    });
+    this.view.addEventListener('click', select);
+    this.view.addEventListener('keydown', event => {
+      const isSelected = this.view.ariaPressed === 'true';
+      // On the selected camera the space bar plays, as everywhere else.
+      if (event.key !== 'Enter' && (event.key !== ' ' || isSelected)) return;
+      event.preventDefault();
+      select();
+    });
+    this.view.addEventListener('scroll', () => {
+      if (this.isNative) this.offset = [this.view.scrollLeft, this.view.scrollTop];
+    });
+  }
+
+  drag(start) {
+    const {scrollLeft, scrollTop} = this.view;
+    const move = event => this.view.scrollTo(
+      scrollLeft + start.clientX - event.clientX, scrollTop + start.clientY - event.clientY);
+    const end = new AbortController();
+    this.canvas.setPointerCapture(start.pointerId);
+    this.canvas.addEventListener('pointermove', move, end);
+    for (const name of ['pointerup', 'pointercancel']) {
+      this.canvas.addEventListener(name, () => end.abort(), end);
+    }
+  }
+
+  arrange({isSelected, isNative}) {
+    this.element.toggleAttribute('data-selected', isSelected);
+    this.view.ariaPressed = String(isSelected);
+    const starts = isNative && !this.isNative;
+    this.isNative = isNative;
+    this.view.toggleAttribute('data-native', isNative);
+    // One sensor pixel on one pixel of the screen, whatever the system scales.
+    const scale = window.devicePixelRatio;
+    this.canvas.style.width = isNative ? `${this.width / scale}px` : '';
+    this.canvas.style.height = isNative ? `${this.height / scale}px` : '';
+    if (starts) {
+      const {scrollWidth, clientWidth, scrollHeight, clientHeight} = this.view;
+      const [left, top] = this.offset ?? [(scrollWidth - clientWidth) / 2, (scrollHeight - clientHeight) / 2];
+      this.view.scrollTo(left, top);
+    }
+  }
+
+  isEnough(factor) {
+    if (this.isNative) return false;
+    const {clientWidth, clientHeight} = this.view;
+    const scale = Math.min(clientWidth / this.width, clientHeight / this.height) * window.devicePixelRatio;
+    return scale * factor <= 1;
+  }
+
+  draw({state, bitmap}, gaps) {
+    this.canvas.hidden = !bitmap;
+    this.gap.hidden = Boolean(bitmap);
+    if (!bitmap) {
+      this.gap.textContent = `Frame unavailable · ${gaps[state] ?? state}`;
+      return;
+    }
+    const {canvas, context} = this;
+    const turn = this.camera.turn_clockwise;
+    const [width, height] = turn % 180 ? [bitmap.height, bitmap.width] : [bitmap.width, bitmap.height];
+    if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, {width, height});
+    // Clockwise around the origin, and then back into the canvas.
+    const [a, b, c, d, x, y] = {
+      0: [1, 0, 0, 1, 0, 0],
+      90: [0, 1, -1, 0, width, 0],
+      180: [-1, 0, 0, -1, width, height],
+      270: [0, -1, 1, 0, 0, height],
+    }[turn];
+    context.imageSmoothingEnabled = false;
+    context.setTransform(a, b, c, d, x, y);
+    context.drawImage(bitmap, 0, 0);
+    this.times.push(performance.now());
+  }
+
+  showRate(target, isPlaying) {
+    const now = performance.now();
+    this.times = isPlaying ? this.times.filter(time => now - time <= RATE_SPAN_MS) : [];
+    const span = this.times.at(-1) - this.times[0];
+    const rate = span > 0 ? (this.times.length - 1) * 1000 / span : 0;
+    this.rate.textContent = `Target ${target.toFixed(1)} fps · Viewing ${rate.toFixed(1)} fps`;
+  }
+}
+
+function create(tag, properties = {}) {
+  return Object.assign(document.createElement(tag), properties);
+}
+
+/** The settings and the timing of a camera, in two lines. */
+function details({settings, timing, pixel_format: format}) {
+  const flag = value => ({true: 'on', false: 'off'})[value] ?? 'unavailable';
+  const line = (values, entries) => entries.map(([label, name, unit = '', scale = 1]) => {
+    const value = values?.[name] ?? null;
+    if (value === null) return `${label} unavailable`;
+    if (Array.isArray(value)) return `${label} [${value.join(', ')}]`;
+    return `${label} ${scale === 1 ? value : Number((Number(value) * scale).toPrecision(4))}${unit}`;
+  }).join(' · ');
+  return [
+    `${format} · ` + line(settings, [
+      ['Exposure', 'exposure_time_us', ' µs'], ['Gain', 'gain_db', ' dB'], ['ROI', 'roi'],
+      ['Black', 'black_level'], ['Gamma', 'gamma'],
+    ]) + ` · Reverse H/V ${flag(settings?.reverse_horizontal)}/${flag(settings?.reverse_vertical)}`,
+    line(timing, [
+      ['Configured', 'configured_rate_hz', ' Hz'], ['Observed frames', 'observed_frames'],
+      ['Gaps', 'frame_id_gaps'], ['Stalls', 'stall_count'],
+      ['Longest interval', 'longest_interval_ns', ' ms', 1e-6],
+      ['Interval jitter', 'interval_stddev_ns', ' ms', 1e-6], ['Drift', 'drift_ns', ' ms', 1e-6],
+    ]),
+  ];
+}

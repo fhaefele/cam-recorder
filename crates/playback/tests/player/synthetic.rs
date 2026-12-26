@@ -120,6 +120,17 @@ impl Recording {
         fs::write(path.with_file_name("runtime.jsonl"), self.log(path)).unwrap();
     }
 
+    /// Changes a sample of a stored image of 8 bits, but not its checksum.
+    pub fn damage(&self, path: &Path, camera: usize, frame: usize) {
+        let samples = self.cameras[camera].samples(self.shade, frame);
+        let samples: Vec<_> = samples.iter().map(|&sample| sample as u8).collect();
+        let mut content = fs::read(path).unwrap();
+        let mut places = content.windows(samples.len());
+        let place = places.position(|bytes| bytes == samples).unwrap();
+        content[place] ^= 1;
+        fs::write(path, content).unwrap();
+    }
+
     pub fn log(&self, path: &Path) -> String {
         let hardware = json!({
             "board": {}, "camera_ids": self.ids(), "ports": {}, "grab_strategy": "one-by-one",

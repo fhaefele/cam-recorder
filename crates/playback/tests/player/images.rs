@@ -2,7 +2,6 @@ use crate::{
     browser::{Browser, Picture},
     synthetic::{Camera, Recording},
 };
-use std::fs;
 
 fn browser(recording: &Recording) -> (tempfile::TempDir, Browser) {
     let directory = tempfile::tempdir().unwrap();
@@ -107,17 +106,7 @@ fn a_damaged_image_withholds_its_whole_position_and_no_other() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("clip.h5");
     recording.write_with_log(&path);
-    let samples: Vec<_> = recording.cameras[1]
-        .samples(5, 4)
-        .iter()
-        .map(|&s| s as u8)
-        .collect();
-    let mut content = fs::read(&path).unwrap();
-    let place = content
-        .windows(samples.len())
-        .position(|bytes| bytes == samples);
-    content[place.unwrap()] ^= 1;
-    fs::write(&path, content).unwrap();
+    recording.damage(&path, 1, 4);
 
     let browser = Browser::of_files(&[&path]);
     let id = browser.recording()["recording_id"]
@@ -125,7 +114,7 @@ fn a_damaged_image_withholds_its_whole_position_and_no_other() {
         .unwrap()
         .to_owned();
     let error = browser.frame(&id, 4, "timestamps").err().unwrap();
-    assert!(error.contains("position 4: camera2: "), "{error}");
+    assert!(error.contains("unreadable frame: camera2: "), "{error}");
     for position in [3, 5] {
         let shown = browser.frame(&id, position, "timestamps").unwrap();
         assert!(shown.picture(1).is_ok(), "{position}");
