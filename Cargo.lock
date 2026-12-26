@@ -145,6 +145,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-timing"
+version = "1.0.0-dev"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "cam-recorder-viewer"
 version = "1.0.0-dev"
 dependencies = [
