@@ -2,15 +2,15 @@
 
 use std::{
     collections::{BTreeSet, VecDeque},
-    ops::{Deref, DerefMut},
+    ops::{Deref, DerefMut, Range},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
 use cam_recorder_timing::{
-    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
-    GroupStatus, OtherCapture, PairingFault, PulseReading, PulseRun, QuietBoundary, Refused,
-    StoppedRun, Unsettled,
+    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureGroups, CaptureId,
+    Delivery, FrameRate, GroupStatus, InvalidSegment, PairingFault, PulseReading, PulseRun,
+    QuietBoundary, Refused, SegmentProof, StoppedRun, Unsettled, UnsettledReason, WrongBoundary,
 };
 
 /// Time of the first pulse on the clock of the frame grabber.
@@ -129,6 +129,8 @@ pub struct Run {
     /// With the number of pulses.
     readings: VecDeque<(Reading, usize)>,
     now: i64,
+    /// What the run has handed out for each group.
+    groups: Vec<CaptureGroups>,
 }
 
 impl Deref for Run {
@@ -161,17 +163,78 @@ impl Run {
         self.now = ends.fold(self.now, i64::max) + latency.copied().unwrap_or(0);
         self.pass_readings();
         let (capture, received) = (self.capture, self.host_time(self.now));
-        let status = PulseRun::observe(self, capture, deliveries, received);
-        status.map_err(|refused| match refused {
-            Refused::Failed(fault) => fault,
-            Refused::OtherCapture(other) => panic!("{other}"),
-        })
+        let received = PulseRun::observe(self, capture, deliveries, received).unwrap();
+        self.groups.push(received.group);
+        received.status
+    }
+
+    /// Groups that this run has received.
+    pub fn segment(&self, groups: Range<u64>) -> CaptureGroups {
+        let group = |number: u64| &self.groups[number as usize];
+        let first = group(groups.start).clone();
+        if groups.is_empty() {
+            return first.before(groups.start);
+        }
+        first.through(group(groups.end - 1)).unwrap()
+    }
+
+    pub fn judge(&self, groups: Range<u64>) -> Result<SegmentProof, InvalidSegment> {
+        PulseRun::judge(self, &self.segment(groups))
+    }
+
+    /// The same for groups of any run.
+    pub fn judge_segment(&self, segment: &CaptureGroups) -> Result<SegmentProof, InvalidSegment> {
+        PulseRun::judge(self, segment)
+    }
+
+    /// Everything that another run could pass on by mistake while pulses run.
+    pub fn refuse_evidence_of(&mut self, other: &Self, group: Option<&Vec<Option<Delivery>>>) {
+        let now = self.host_time(self.now);
+        if let Some(group) = group {
+            let cameras = self.pairing().camera_count();
+            let mut group = group.clone();
+            group.resize(cameras, None);
+            PulseRun::observe(self, other.capture, &group, now).unwrap_err();
+        }
+        let reading = PulseReading {
+            capture: other.capture,
+            pulse_count: 7,
+            began: now,
+            ended: now,
+        };
+        let refused = self.read_pulses(reading);
+        assert!(matches!(refused, Err(Refused::OtherCapture(_))));
+    }
+
+    /// The same at the stop.
+    pub fn refuse_boundaries_of(&mut self, other: &Self) {
+        let received = vec![self.groups.len(); self.pairing().camera_count()];
+        self.stop_of(other.capture, self.groups.len(), &received, false)
+            .unwrap_err();
+        self.give_up_of(other.capture).unwrap_err();
     }
 
     /// The counts do not settle.
     pub fn stop_unsettled(&mut self) {
+        self.give_up_of(self.capture).unwrap();
+    }
+
+    fn give_up_of(&mut self, capture: CaptureId) -> Result<(), WrongBoundary> {
+        let reason = UnsettledReason::CountsChanged;
+        self.give_up(Unsettled { capture, reason })
+    }
+
+    /// The program stops waiting for quiet counts.
+    pub fn give_up(&mut self, unsettled: Unsettled) -> Result<(), WrongBoundary> {
         let read = self.stop_generator();
-        let _ = self.stopped().stop(Err(Unsettled::CountsChanged), read);
+        let stopped = self.stopped().stop(Err(unsettled), read);
+        stopped.map(drop)
+    }
+
+    /// Counts of this capture that may not be for its cameras.
+    pub fn try_to_stop(&mut self, pulses: usize, received: &[usize]) -> Result<(), WrongBoundary> {
+        let stopped = self.stop_of(self.capture, pulses, received, false);
+        stopped.map(drop)
     }
 
     /// `unwatched` if so much time passed since the last reading that the counter may
@@ -183,7 +246,9 @@ impl Run {
 
     pub fn stop_of_another_capture(&mut self, pulses: usize, received: &[usize], unwatched: bool) {
         let another = CaptureId(self.capture.0 ^ 1 << 40);
-        let _ = self.stop_of(another, pulses, received, unwatched);
+        self.give_up_of(another).unwrap_err();
+        let refused = self.stop_of(another, pulses, received, unwatched);
+        refused.unwrap_err();
     }
 
     fn stop_of(
@@ -192,7 +257,7 @@ impl Run {
         pulses: usize,
         received: &[usize],
         unwatched: bool,
-    ) -> Result<&AuditDecision, OtherCapture> {
+    ) -> Result<&AuditDecision, WrongBoundary> {
         let mut read = self.stop_generator();
         if unwatched {
             read = self.wait(40_000.0);
@@ -202,7 +267,7 @@ impl Run {
     }
 
     /// Returns a time after which the program has every reading.
-    fn stop_generator(&mut self) -> Instant {
+    pub fn stop_generator(&mut self) -> Instant {
         let began = self.host_time(self.now);
         if let Some(run) = self.running.take() {
             self.stopped = Some(run.stop_generator(began, || ()).0);
@@ -290,6 +355,7 @@ impl Rig {
                 .map(|reading| (*reading, count(reading)))
                 .collect(),
             now: 0,
+            groups: Vec::new(),
         }
     }
 

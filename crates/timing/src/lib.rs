@@ -24,16 +24,18 @@ mod transport;
 
 pub use applied::{CameraTiming, FrameRate, InvalidTiming, TransferOffsets, capture_deadline};
 pub use cadence::{CadenceStatistics, CameraCadence};
-pub use capture::{CaptureId, OtherCapture, Refused};
+pub use capture::{CaptureGroups, CaptureId, OtherCapture, Refused};
 pub use pairing::{
     Delivery, FrameEvidence, GroupEvidence, GroupStatus, LateFrame, MissingFrames, PairingFault,
     PairingFaultCause, PairingMonitor,
 };
 pub use pulses::{
     AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, Inconclusive, PulseCountError,
-    QuietBoundary, Unsettled,
+    QuietBoundary, Unsettled, UnsettledReason,
 };
-pub use run::{InvalidSegment, PulseReading, PulseRun, SegmentProof, StoppedRun, WrongBaseline};
+pub use run::{
+    InvalidSegment, PulseReading, PulseRun, ReceivedGroup, SegmentProof, StoppedRun, WrongBoundary,
+};
 pub use transport::{
     CounterIncrease, CounterReading, CounterSample, EventCount, PulseRole, TransportCounter,
     TransportFault, TransportMonitor, TransportReport, Unobservable, UnobservableReason,

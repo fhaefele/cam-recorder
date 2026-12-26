@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, ops::Range};
 
 /// Tells one start of the pulses from every other.
 ///
@@ -48,6 +48,59 @@ impl CaptureId {
                 expected: self,
                 received,
             })
+        }
+    }
+}
+
+/// Groups in a row that one run has received.
+///
+/// Group numbers start again with every capture. So [`PulseRun::judge`] takes these groups
+/// and no plain numbers, and refuses the ones of another capture. Only
+/// [`PulseRun::observe`] hands them out, for one group at a time. Keep them with the images,
+/// and join the first and the last ones of a segment with [`through`](Self::through).
+///
+/// [`PulseRun::judge`]: crate::PulseRun::judge
+/// [`PulseRun::observe`]: crate::PulseRun::observe
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureGroups {
+    capture: CaptureId,
+    numbers: Range<u64>,
+}
+
+impl CaptureGroups {
+    pub(crate) const fn one(capture: CaptureId, number: u64) -> Self {
+        Self {
+            capture,
+            numbers: number..number + 1,
+        }
+    }
+
+    pub const fn capture(&self) -> CaptureId {
+        self.capture
+    }
+
+    /// Positions of the groups since the start of the pulses, from 0.
+    pub const fn numbers(&self) -> Range<u64> {
+        self.numbers.start..self.numbers.end
+    }
+
+    /// From the first of these groups to the last of the others. Without any group if
+    /// the others end before these begin.
+    pub fn through(self, last: &Self) -> Result<Self, OtherCapture> {
+        self.capture.accept(last.capture)?;
+        Ok(Self {
+            numbers: self.numbers.start..last.numbers.end,
+            ..self
+        })
+    }
+
+    /// Those of the groups that come before the one with this number, for example before
+    /// the [first doubtful one](crate::PairingFault::first_group).
+    #[must_use]
+    pub fn before(self, number: u64) -> Self {
+        Self {
+            numbers: self.numbers.start..self.numbers.end.min(number),
+            ..self
         }
     }
 }

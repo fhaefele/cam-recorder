@@ -6,7 +6,8 @@
 use std::collections::BTreeSet;
 
 use cam_recorder_timing::{
-    AuditDecision, Delivery, Inconclusive, MissingFrames, PairingFault, SegmentProof,
+    AuditDecision, Delivery, Inconclusive, InvalidSegment, MissingFrames, PairingFault,
+    PairingMonitor, SegmentProof,
 };
 use proptest::{prelude::*, sample::Index};
 
@@ -104,18 +105,28 @@ impl Trouble {
     /// The readings of the pulse counter end with the pulses of the observed groups,
     /// because the generator stops there.
     fn play(&self) -> (Run, Option<PairingFault>) {
+        self.play_with(|_, _| {})
+    }
+
+    /// Calls `before` with the number of every group before it is received.
+    fn play_with(&self, before: impl FnMut(&mut Run, usize)) -> (Run, Option<PairingFault>) {
         let mut rig = self.rig.clone();
         rig.host.readings = Some(vec![]);
-        let (run, _) = self.play_on(&rig);
+        let (run, _) = self.play_on(&rig, |_, _| {});
         let pulses = self.truth(run.pairing().received_groups() as usize).pulses;
         let before_pulses = rig.pulses_ns().take(pulses);
         rig.host.readings = Some(before_pulses.map(|ns| Reading::at(ns - 1000)).collect());
-        self.play_on(&rig)
+        self.play_on(&rig, before)
     }
 
-    fn play_on(&self, rig: &Rig) -> (Run, Option<PairingFault>) {
+    fn play_on(
+        &self,
+        rig: &Rig,
+        mut before: impl FnMut(&mut Run, usize),
+    ) -> (Run, Option<PairingFault>) {
         let mut run = rig.begin();
-        for group in self.deliveries() {
+        for (index, group) in self.deliveries().into_iter().enumerate() {
+            before(&mut run, index);
             if let Err(fault) = run.observe(&group) {
                 return (run, Some(fault));
             }
@@ -173,6 +184,23 @@ impl Trouble {
             .is_some_and(|frame| !has_time(frame) || !went_on)
     }
 
+    /// Frames that must be missing, because two usable timestamps in a row are further
+    /// apart than any delay and jitter explain.
+    fn proven_by_a_pause(&self, camera: usize, observed: usize) -> u64 {
+        let period = 1e9 / self.rig.rate_hz * (1.0 + 201e-6);
+        let delay = PairingMonitor::longest_delay(self.rig.rate()) as f64;
+        let deliveries = self.deliveries();
+        let times = deliveries[..observed]
+            .iter()
+            .map(|group| group[camera]?.timestamp_ns);
+        let times: Vec<_> = times.map(|ns| ns.unwrap_or(0)).collect();
+        let pauses = times
+            .windows(2)
+            .filter(|pair| pair[0] > 0 && pair[1] > pair[0]);
+        let proven = pauses.map(|pair| (pair[1] - pair[0]) as f64 / period - 1.5 - delay);
+        proven.fold(0.0, f64::max).ceil() as u64
+    }
+
     fn is_torn(&self, group: usize) -> bool {
         let shown: BTreeSet<_> = (0..self.lost.len())
             .map(|camera| self.frames(camera)[group].0)
@@ -193,9 +221,11 @@ fn clock() -> impl Strategy<Value = Clock> {
 /// Failures come at most a few groups apart, so that several often meet in one group.
 fn trouble() -> impl Strategy<Value = Trouble> {
     let near = || prop_oneof![3 => 0..2_usize, 1 => 0..8_usize];
+    // Consecutive skips, also more than the longest delay has periods.
+    let burst = prop_oneof![3 => Just(1_usize), 1 => 1..40_usize];
     (
         (rig(2..=4, 24, 2), any::<Index>(), any::<bool>()),
-        prop::collection::vec((any::<Index>(), near()), 0..4),
+        prop::collection::vec((any::<Index>(), near(), burst), 0..4),
         prop::collection::vec((any::<Index>(), near()), 0..3),
         prop::collection::vec((any::<Index>(), near(), clock()), 0..3),
         prop::option::weighted(0.2, (any::<Index>(), near())),
@@ -211,9 +241,15 @@ fn trouble() -> impl Strategy<Value = Trouble> {
                 } else {
                     place.index(pulses)
                 };
-                for (camera, after) in skips {
+                let longest = skips.iter().map(|&(.., burst)| burst).sum::<usize>();
+                for camera in &mut rig.cameras {
+                    // Frames without a deviation, so that some come after the skips.
+                    camera.deviations.resize(pulses + longest, 0);
+                }
+                for (camera, after, burst) in skips {
                     let camera = &mut rig.cameras[1 + camera.index(cameras - 1)];
-                    camera.skipped.insert(place + after);
+                    let first = place + after;
+                    camera.skipped.extend(first..first + burst);
                 }
                 let mut lost = vec![BTreeSet::new(); cameras];
                 for (camera, after) in losses {
@@ -305,6 +341,8 @@ proptest! {
         for (camera, &missing) in truth.missing.iter().enumerate() {
             let range = range(&fault, camera);
             prop_assert!(range.at_least >= truth.lost[camera] as u64, "{range:?}, {fault:?}");
+            let proven = trouble.proven_by_a_pause(camera, observed);
+            prop_assert!(range.at_least >= proven, "{range:?}, not {proven}, {fault:?}");
             prop_assert!(range.at_least <= missing as u64, "{range:?}, not {missing}, {fault:?}");
             let hidden = trouble.hides_a_part(&fault, camera, observed);
             let most = range.at_most.is_none_or(|most| most + u64::from(hidden) >= missing as u64);
@@ -399,6 +437,36 @@ proptest! {
         if let Some(torn) = torn {
             prop_assert!(run.has_contradiction(), "{fault:?}");
             prop_assert_eq!(run.judge(torn..torn + 1), Ok(SegmentProof::Refuted));
+        }
+    }
+
+    #[test]
+    fn two_runs_cannot_exchange_any_evidence(one in trouble(), other in trouble()) {
+        let (alone, fault) = one.play();
+        let (mut other_run, _) = other.play();
+        other.stop_truthfully(&mut other_run);
+        let foreign = other.deliveries();
+        let (mut mixed, mixed_fault) = one.play_with(|run, group| {
+            run.refuse_evidence_of(&other_run, foreign.get(group));
+        });
+        mixed.refuse_evidence_of(&other_run, foreign.last());
+        prop_assert_eq!(mixed_fault, fault);
+        let received = mixed.pairing().received_groups();
+        prop_assert_eq!(received, alone.pairing().received_groups());
+        prop_assert_eq!(mixed.compared_groups(), alone.compared_groups());
+        let judged = |run: &Run| -> Vec<_> {
+            (0..received).map(|group| run.judge(group..group + 1)).collect()
+        };
+        prop_assert_eq!(judged(&mixed), judged(&alone));
+        mixed.stop_generator();
+        let before = judged(&mixed);
+        mixed.refuse_boundaries_of(&other_run);
+        prop_assert_eq!(mixed.audit(), None);
+        prop_assert_eq!(judged(&mixed), before);
+        for group in 0..other_run.pairing().received_groups() {
+            let segment = other_run.segment(group..group + 1);
+            let judged = mixed.judge_segment(&segment);
+            prop_assert!(matches!(judged, Err(InvalidSegment::OtherCapture(_))));
         }
     }
 

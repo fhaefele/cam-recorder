@@ -1,4 +1,4 @@
-use std::{fmt, time::Duration};
+use std::{fmt, ops::RangeInclusive, time::Duration};
 
 use crate::PairingMonitor;
 
@@ -73,6 +73,34 @@ impl FrameRate {
     /// in turn is up to half a nanosecond longer than its rounded value.
     pub(crate) const fn drift_ns(self) -> i64 {
         (self.period_ns + RATE_TOLERANCE / 2) / (RATE_TOLERANCE - 1) + 1
+    }
+
+    /// How many periods this time is, rounded to whole ones. The first number is for the
+    /// slowest rate that the generator may really have, the last one for the fastest.
+    pub(crate) fn periods_in(self, ns: i128) -> RangeInclusive<u64> {
+        let (numerator, denominator) = self.exact_period_ns();
+        let nearest = |ns: i128| {
+            let periods = (2 * ns * denominator + numerator).div_euclid(2 * numerator);
+            u64::try_from(periods).unwrap_or(0)
+        };
+        let tolerance = ns.abs() / i128::from(RATE_TOLERANCE) + 1;
+        nearest(ns - tolerance)..=nearest(ns + tolerance)
+    }
+
+    /// The period without any rounding, as numerator and denominator.
+    ///
+    /// The rate is a number of 53 bits, divided by a power of two between 2^33 and 2^64
+    /// for all rates that are accepted. So products with twice the time between any two
+    /// timestamps fit into 128 bits.
+    const fn exact_period_ns(self) -> (i128, i128) {
+        const FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
+        let bits = self.hz.to_bits();
+        let fraction = bits & ((1 << FRACTION_BITS) - 1);
+        let power = 1075 - (bits >> FRACTION_BITS);
+        (
+            1_000_000_000 << power,
+            (fraction | 1 << FRACTION_BITS) as i128,
+        )
     }
 }
 
@@ -270,6 +298,39 @@ mod tests {
             assert!(drift >= slowest.max(fastest), "{hz} Hz");
             assert!(drift < slowest + 2.0, "{hz} Hz");
         }
+    }
+
+    #[test]
+    fn long_times_are_counted_with_the_exact_rate() {
+        for hz in [250_030.0, 700.0, 333.333, 1.0, 1.0 / 3600.0, 1e6] {
+            let rate = FrameRate::from_hz(hz).unwrap();
+            // The rounded period is up to half a ns off, which adds up over a day.
+            let pulses = (86_400.0 * hz) as u64;
+            for (real_hz, is_least) in [
+                (hz, None),
+                (hz * 0.9998, Some(true)),
+                (hz * 1.0002, Some(false)),
+            ] {
+                let ns = (pulses as f64 / real_hz * 1e9).round() as i128;
+                let periods = rate.periods_in(ns);
+                assert!(periods.contains(&pulses), "{hz} Hz");
+                match is_least {
+                    None => assert!(periods.end() - periods.start() <= pulses / 2500 + 2),
+                    Some(true) => assert!(pulses - periods.start() <= 1, "{hz} Hz"),
+                    Some(false) => assert!(periods.end() - pulses <= 1, "{hz} Hz"),
+                }
+            }
+        }
+        let rate = FrameRate::from_hz(200.0).unwrap();
+        assert_eq!(rate.periods_in(-3 * 5_000_000), 0..=0);
+        assert_eq!(rate.periods_in(7_400_000), 1..=1);
+        // The longest time between two timestamps.
+        let fastest = FrameRate::from_hz(1e6).unwrap();
+        assert!(
+            fastest
+                .periods_in(u64::MAX.into())
+                .contains(&(u64::MAX / 1000))
+        );
     }
 
     #[test]

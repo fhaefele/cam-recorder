@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use cam_recorder_timing::{
     BoundaryReading, CameraCadence, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
-    PulseReading, PulseRun, QuietBoundary, SegmentProof, capture_deadline,
+    InvalidSegment, PulseReading, PulseRun, QuietBoundary, capture_deadline,
 };
 use proptest::prelude::*;
 
@@ -58,11 +58,13 @@ proptest! {
         let baseline = boundary(baseline.0, baseline.1);
         let mut run = PulseRun::begin(CAPTURE, rate, &cameras, baseline, now).unwrap();
         let mut cadence = CameraCadence::new(rate, deadline);
+        let mut groups = Vec::new();
         for group in frames {
-            let _ = run.observe(CAPTURE, &group.map(|(number, ns)| Some(Delivery {
+            let received = run.observe(CAPTURE, &group.map(|(number, ns)| Some(Delivery {
                 number,
                 timestamp_ns: Some(ns),
             })), time(group[1].0));
+            groups.push(received.unwrap().group);
             if let Some((pulse_count, began, ended)) = readings.next() {
                 let (began, ended) = (time(began), time(ended));
                 let _ = run.read_pulses(PulseReading { capture: CAPTURE, pulse_count, began, ended });
@@ -72,8 +74,8 @@ proptest! {
         }
         let (mut run, ()) = run.stop_generator(now, || ());
         run.stop(Ok(boundary(end.0, end.1)), now).unwrap();
-        for group in 0..run.pairing().received_groups() {
-            let _ = run.judge(group..group + 1);
+        for group in &groups {
+            let _ = run.judge(group);
         }
     }
 }
@@ -98,5 +100,5 @@ fn a_loss_beyond_the_range_of_a_counter_stays_a_loss() {
     assert!(missing.at_most.is_none_or(|most| most >= missing.at_least));
     rig.stop(&mut run);
     assert!(run.has_contradiction());
-    assert_ne!(run.judge(5..6), Ok(SegmentProof::Proven));
+    assert_eq!(run.judge(0..3), Err(InvalidSegment::Settling));
 }
