@@ -11,16 +11,16 @@ use crate::{
 
 /// What is known now about the pairing of a recorded segment.
 ///
-/// The answer can change. The comparison at the stop may refute a segment that
-/// its timestamps had proven, so ask again immediately before publishing. The
+/// The answer can change. A later contradiction may refute a segment that was
+/// proven, so ask again immediately before publishing. The
 /// verdict is final only for a segment that has been published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum SegmentProof {
     /// Nothing speaks against publishing the segment as valid at this moment.
     Proven,
-    /// Neither proven nor refuted. Wait for the next group or for the audit at
-    /// the stop. If neither comes, the segment is not valid.
+    /// Neither proven nor refuted. Wait for the next group, the next reading of the
+    /// pulse counter or the audit at the stop. If neither comes, the segment is not valid.
     Open,
     /// The segment must not be published as valid.
     Refuted,
@@ -66,6 +66,71 @@ pub struct PulseReading {
 /// the evidence of two runs cannot be mixed. It is the only place that decides
 /// whether the pairing of a recorded segment may be called valid. Begin a new run
 /// for every start.
+///
+/// # Comparison while pulses run
+///
+/// Timestamps alone [cannot show every skip](PairingMonitor#what-timestamps-cannot-show),
+/// so the frames are also compared with the pulse counter.
+///
+/// A reading that finds `n` pulses shows that pulse `n`, counted from 0, had not come
+/// when the reading began. The last group received ties that moment to the clock of the
+/// transfers: its transfers had ended when the program had its frames. From there the
+/// earliest time of any other pulse follows, because the pulses are regular.
+///
+/// A camera that has skipped a pulse shows a later pulse than its group from then on.
+/// So if its frame of group `g` ended before a frame of pulse `g + 1` could have, the
+/// camera has skipped none up to group `g`. A delay makes frames later and never
+/// sooner, so it can postpone this proof but not fake it, however long it lasts.
+///
+/// A segment is proven while pulses run if every camera has shown this in the last
+/// group of the segment or a later one, and the timestamps confirm the segment too. If
+/// a frame ended before its own pulse could have caused it, or a reading finds fewer
+/// pulses than groups received before it, that is a
+/// [contradiction](Self::has_contradiction).
+///
+/// This needs the following, and nothing about delays or jitter:
+///
+/// - The counter counts every pulse of the generator, and a camera sends at most one
+///   frame per pulse, in the order of the pulses.
+/// - From the first pulse until the generator is told to stop, the time between two
+///   pulses differs from the applied period by at most 200 ppm of the rate. No reading
+///   began later.
+/// - No frame ends sooner after its pulse than exposure plus readout less 0.1 ms. The
+///   0.1 ms are a bound and no measured value.
+/// - The clock of the host is off by at most 0.1 % between receiving a group and a
+///   reading. `began` is not after the reading and `received` not before the program had
+///   the last frame of the group. An earlier `began` or a later `received` only makes the
+///   proof weaker.
+///
+/// ## When a segment is proven
+///
+/// A reading is sharp enough if a period is longer than the sum of
+///
+/// - the time from exposure plus readout to the end of the transfer,
+/// - the time until the program had the frames of the group before the reading,
+/// - the time from the reading to the next pulse, and
+/// - 0.1 ms and the tolerances of both clocks.
+///
+/// Readings at [`reading_interval`](Self::reading_interval) move from pulse to pulse, so
+/// that some come just before one. One sharp reading also serves later groups. Each group
+/// takes up to 200 ppm of a period from what it had to spare, so a reading with a tenth of
+/// a period to spare serves 500 groups.
+///
+/// - **Normally a segment does not wait.** The first sharp reading comes while the
+///   pairing is [settling](PairingMonitor::settling_groups), and every group is compared
+///   when it is received.
+/// - **A delayed camera** has to catch up first. This takes at most
+///   [`longest_delay`](PairingMonitor::longest_delay) groups, for which the
+///   timestamps wait as well: 4 s at 1 Hz, 80 ms at 50, 100 and 200 Hz, 23 ms at 700 Hz.
+/// - **If the transfer takes most of the period,** the first proof can take many groups or
+///   never come. Limit the time for which a segment may wait.
+///
+/// ## Missing readings
+///
+/// A reading that fails, comes late or is left out makes nothing wrong. It only adds
+/// nothing. Without any, or if a camera has skipped a pulse that the timestamps did not
+/// show, segments stay [open](SegmentProof::Open) until the stop. The counter wraps, so
+/// two readings must not be further apart than 32766 periods.
 ///
 /// ```compile_fail,E0382
 /// # use cam_recorder_timing::{CameraTiming, FrameRate, PulseRun, QuietBoundary};
@@ -158,7 +223,11 @@ impl PulseRun {
         Ok(pulses)
     }
 
-    /// How long to wait between two readings.
+    /// How long to wait between the beginnings of two readings.
+    ///
+    /// 0.618 periods, and above 309 Hz one or more periods longer so that it is at least
+    /// 2 ms: 618 ms at 1 Hz, 6.2 ms at 100 Hz, 3.1 ms at 200 Hz and 2.3 ms at 700 Hz. A
+    /// loop that takes a little longer each time does no harm.
     pub fn reading_interval(rate: FrameRate) -> Duration {
         RunningComparison::reading_interval(rate)
     }
@@ -209,8 +278,9 @@ impl PulseRun {
     /// - A fault inside the segment or before it refutes it.
     /// - A [contradiction](Self::has_contradiction) between counts and timestamps
     ///   refutes it, even if its groups are confirmed.
-    /// - A comparison that agrees about the whole run proves all other groups.
-    /// - Confirmed groups are proven, unless a later fault
+    /// - A comparison at the stop that agrees about the whole run proves all other groups.
+    /// - Confirmed groups are proven if the [comparison while pulses
+    ///   run](Self#comparison-while-pulses-run) covers them, unless a later fault
     ///   [takes their proof away](PairingFault::keeps_confirmed).
     pub fn judge(&self, groups: Range<u64>) -> Result<SegmentProof, InvalidSegment> {
         let pairing = &self.pairing;

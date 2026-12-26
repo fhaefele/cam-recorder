@@ -347,10 +347,12 @@ impl PairingFault {
 /// - **A camera that is delayed for longer than `longest_delay` from the start on.**
 ///   It can hide a skip of another camera.
 ///
-/// In all these cases the numbers of pulses and frames differ, which the [comparison at the
-/// stop](crate::AuditDecision) reports, unless a later fault accounts for the
-/// missing frames of the same cameras. A camera that stops delivering accounts for
-/// any number, so its silence can cover its own earlier skip.
+/// In all these cases a camera has fewer frames than there were pulses. The [comparison
+/// while pulses run](crate::PulseRun#comparison-while-pulses-run) does not cover it from
+/// then on, so nothing is proven that these cases could make wrong. The [comparison at the
+/// stop](crate::AuditDecision) reports the difference, unless a later fault accounts for
+/// the missing frames of the same cameras. A camera that stops delivering accounts for
+/// any number.
 pub struct PairingMonitor {
     offsets: TransferOffsets,
     period_ns: i64,
@@ -434,7 +436,7 @@ impl PairingMonitor {
     /// starts after the settling groups and is empty until one is confirmed. No
     /// group ever leaves it.
     ///
-    /// This is what the timestamps say. A fault can take the proof away again, see
+    /// This is only what the timestamps say. A fault can take it back, see
     /// [`PairingFault::keeps_confirmed`]. Whether a recording may be published also
     /// depends on the counts, see [`PulseRun::judge`](crate::PulseRun::judge).
     pub const fn confirmed(&self) -> Range<u64> {

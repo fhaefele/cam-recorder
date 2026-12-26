@@ -3,8 +3,9 @@
 //!
 //! A camera can skip a pulse while the numbers of its delivered frames stay
 //! consecutive, so equal numbers prove nothing. This crate judges the transfer
-//! timestamps while capturing ([`PairingMonitor`]) and compares generated
-//! pulses with delivered frames once the pulses are stopped ([`AuditDecision`]).
+//! timestamps while capturing ([`PairingMonitor`]) and compares generated pulses with
+//! delivered frames, while capturing and once more after the pulses are stopped
+//! ([`AuditDecision`]).
 //! [`PulseRun`] combines both for one start of the pulses and is the only place
 //! that decides whether the pairing of a recording may be called valid.
 //!
