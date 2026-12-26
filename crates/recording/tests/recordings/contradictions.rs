@@ -344,6 +344,15 @@ fn a_valid_recording_has_no_jump_in_its_frame_numbers() {
             let camera = root.at(CAMERA_1);
             camera.at("observations").column("frame_id", &ids);
             camera.column("frame_id", &ids);
+            let evidence_source = match source {
+                "gentl-delivery-counter" => "cxp_framegrabber",
+                "cxp-source-tag" => "deterministic_cxp_fixture",
+                "pylon-image-number" => "pylon_adapter",
+                _ => "framegrabber_sdk",
+            };
+            camera.at("accounting").text("source", evidence_source);
+            let observations = camera.at("observations");
+            observations.dictionary("source", &[0; 5], &[evidence_source]);
             let datatype = rust_hdf5::DatatypeMessage::FixedString {
                 size: source.len() as u32,
                 padding: 1,
@@ -358,7 +367,12 @@ fn a_valid_recording_has_no_jump_in_its_frame_numbers() {
     let jump = "frame identifier sequence contradicts ordinal positions";
     let warning = format!("Frame positions are unknown: {jump}");
     let error = format!("Camera_1: {jump}");
-    for source in ["sdk-dma-number", "gentl-delivery-counter", "cxp-source-tag"] {
+    for source in [
+        "sdk-dma-number",
+        "gentl-delivery-counter",
+        "cxp-source-tag",
+        "unknown",
+    ] {
         for ids in [
             [1000, 1001, 1002, 1004, 1005],
             [1000, 1001, 1001, 1002, 1003],
@@ -408,17 +422,20 @@ fn the_times_of_the_frames_must_increase() {
     let cases: [Case; 4] = [
         ("Camera_1", [5, 4, 3, 2, 1]),
         ("Camera_3", [1, 2, 2, 3, 4]),
-        ("Camera_1/observations", [0; 5]),
-        ("Camera_3/observations", [1, 2, 3, 4, i64::MIN]),
+        ("Camera_1", [0; 5]),
+        ("Camera_3", [1, 2, 3, 4, i64::MIN]),
     ];
-    for (group, times) in cases {
+    for (camera, times) in cases {
+        let groups = [camera.to_owned(), format!("{camera}/observations")];
         let copy = Copy::of("valid.h5").edit(|root| {
-            root.at(&format!("Video/{group}"))
-                .column("timestamp_ns", &times);
+            for group in &groups {
+                root.at(&format!("Video/{group}"))
+                    .column("timestamp_ns", &times);
+            }
         });
         let problem = "the times of the frames do not increase";
-        let problem = format!("/Video/{group}/timestamp_ns: {problem}");
-        assert_eq!(copy.problems(), [problem]);
+        let problems = groups.map(|group| format!("/Video/{group}/timestamp_ns: {problem}"));
+        assert_eq!(copy.problems(), problems);
         assert!(matches!(copy.open().playback(), Playback::Ready(_)));
     }
 }
@@ -508,4 +525,207 @@ fn a_column_must_have_the_size_that_it_declares() {
     let problem = "the stored value does not have its declared size";
     let problem = format!("/Video/Camera_1/timestamp_ns: {problem}");
     assert_eq!(copy.problems(), [problem]);
+}
+
+/// Two places of a file say the same thing, and one of them is wrong.
+#[test]
+fn every_pair_of_statements_is_compared() {
+    type Case = (fn(&H5Group), &'static str);
+    let cases: [Case; 12] = [
+        (
+            |root| {
+                let settings = root.at(CAMERA_1).at("settings");
+                let region = [0_i64, 8, 7, 5];
+                settings.set_attr_array_numeric("roi", &region).unwrap();
+            },
+            "Camera_1: settings/roi contradicts the applied configuration",
+        ),
+        (
+            |root| {
+                let timing = root.at(CAMERA_1).at("timing");
+                timing.number("configured_rate_hz", 101);
+            },
+            "Camera_1: timing/configured_rate_hz contradicts configuration/fps",
+        ),
+        (
+            |root| root.at(CONFIGURATION).number("fps", 101),
+            "configuration/fps: contradicts the applied configuration",
+        ),
+        (
+            |root| {
+                root.at(CONFIGURATION).number("pre_trigger_frames", 3);
+                root.at(CONFIGURATION).number("post_trigger_frames", 2);
+            },
+            "configuration/pre_trigger_frames: contradicts the applied configuration",
+        ),
+        (
+            |root| {
+                let accounting = root.at(CAMERA_1).at("accounting");
+                accounting.text("source", "pylon_adapter");
+            },
+            "Camera_1: accounting/source contradicts the source of frame_id",
+        ),
+        (
+            |root| {
+                let accounting = root.at(CAMERA_1).at("accounting");
+                accounting.column("acquisition_latency_ns", &[1_i64; 4]);
+            },
+            "/Video/Camera_1/accounting/acquisition_latency_ns: \
+             row count does not match observations",
+        ),
+        (
+            |root| {
+                let observations = root.at(CAMERA_1).at("observations");
+                let entries = ["framegrabber_sdk", "pylon_adapter"];
+                observations.dictionary("source", &[0, 0, 1, 0, 0], &entries);
+            },
+            "Camera_1: observations/source contradicts the source of frame_id",
+        ),
+        (
+            |root| {
+                let times = [1_i64, 2, 3, 4, 5];
+                root.at(CAMERA_1).column("timestamp_ns", &times);
+            },
+            "/Video/Camera_1/observations/timestamp_ns: \
+             accepted observations do not have the times of their images",
+        ),
+        (
+            |root| {
+                let camera = root.at(CAMERA_1);
+                camera.delete_link("images").unwrap();
+                camera.link("images", "/Video/Camera_3/images").unwrap();
+            },
+            "/Video: two images share a part of the file",
+        ),
+        (
+            |root| {
+                let settings = root.at(CONFIGURATION);
+                settings.delete_link("effective-session.toml").unwrap();
+                settings.texts("effective-session.toml", &["schema_version = 2"]);
+            },
+            "/Video/recording/configuration/effective-session.toml: \
+             expected one text of a fixed size",
+        ),
+        (
+            |root| root.at(RECORDING).number("validated", 1),
+            "/Video/recording: unexpected attribute validated",
+        ),
+        (
+            |root| {
+                let observations = root.at(CAMERA_1).at("observations");
+                observations.column("statuses", &[0_u32; 5]);
+            },
+            "/Video/Camera_1/observations: unexpected member statuses",
+        ),
+    ];
+    for (change, problem) in cases {
+        let problems = Copy::of("valid.h5").edit(change).problems();
+        let is_found = problems.iter().any(|p| p == problem);
+        assert!(is_found, "{problem}\n{problems:#?}");
+    }
+}
+
+/// The applied configuration of the fixtures only has some of the settings.
+#[test]
+fn all_settings_of_a_camera_are_the_applied_ones() {
+    let applied = serde_json::json!({
+        "schema_version": 2,
+        "camera": {"pixel_format": "Mono8"},
+        "camera1": {
+            "hardware_id": "SYN-A", "orientation_degrees": 0, "roi": [16, 8, 7, 5],
+            "exposure_time_us": 1000, "gain_db": 1.5, "black_level": 0.25, "gamma": 1.0,
+            "reverse_horizontal": false, "reverse_vertical": false,
+        },
+    });
+    let problems = |section: &str, name: &str, value: serde_json::Value| {
+        let mut applied = applied.clone();
+        applied[section][name] = value;
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let configuration = root.at(CONFIGURATION);
+            configuration.text("resolved_configuration_json", &applied.to_string());
+        });
+        let mut problems = copy.problems();
+        problems.retain(|problem| problem.starts_with("Camera_1: settings/"));
+        problems
+    };
+    assert!(problems("camera1", "gain_db", 1.5.into()).is_empty());
+    for (section, name, value) in [
+        ("camera", "pixel_format", "Mono10".into()),
+        ("camera1", "roi", serde_json::json!([16, 8, 7, 5, 0])),
+        ("camera1", "exposure_time_us", 1000.5.into()),
+        ("camera1", "gain_db", "1.5".into()),
+        ("camera1", "black_level", 0.into()),
+        ("camera1", "gamma", true.into()),
+        ("camera1", "reverse_horizontal", true.into()),
+        ("camera1", "reverse_vertical", 0.into()),
+    ] {
+        let problem = format!("settings/{name} contradicts the applied configuration");
+        let found = problems(section, name, value);
+        assert!(found.contains(&format!("Camera_1: {problem}")), "{found:?}");
+    }
+}
+
+/// The last image would get the time of the frame that was dropped before it.
+#[test]
+fn images_have_the_times_of_their_observations() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let times = [7000000300_i64, 7010000300, 7020000300, 7030000300];
+        root.at(CAMERA_3).column("timestamp_ns", &times);
+    });
+    let problem = "accepted observations do not have the times of their images";
+    let place = "/Video/Camera_3/observations/timestamp_ns";
+    assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
+}
+
+#[test]
+fn settings_must_be_finite_numbers() {
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for name in ["gain_db", "exposure_time_us", "black_level", "gamma"] {
+            let copy = Copy::of("valid.h5").edit(|root| {
+                let settings = root.at(CAMERA_1).at("settings");
+                settings.set_attr_numeric(name, &value).unwrap();
+            });
+            let problem = format!("Camera_1: settings/{name} must be a finite number");
+            assert!(copy.problems().contains(&problem), "{name} {value}");
+            assert!(matches!(copy.open().playback(), Playback::Refused(_)));
+        }
+    }
+}
+
+#[test]
+fn reported_losses_are_the_observations_without_an_image() {
+    let cases = [
+        [("frame_id", 2002), ("expected_position", 3)],
+        [("frame_id", 2003), ("expected_position", 2)],
+    ];
+    for [(id, frame), (position, row)] in cases {
+        let copy = Copy::of("dropped-frame.h5").edit(|root| {
+            let entry = format!(
+                r#"{{"camera_id": "SYN-C", "{position}": {row}, "{id}": {frame},
+                    "kind": "dropped_frame", "reported_by_transport": true,
+                    "source": "framegrabber_sdk"}}"#
+            );
+            root.at(RECORDING).texts("evidence", &[&entry]);
+        });
+        let problem = "/Video/Camera_3/observations: \
+                       evidence contradicts the observations without an image";
+        let problems = copy.problems();
+        assert!(problems.iter().any(|p| p == problem), "{problems:#?}");
+    }
+}
+
+#[test]
+fn a_wrong_boundary_is_an_error_also_in_a_recording_with_losses() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        root.at(TRIGGER)
+            .column("boundary_frame_id", &[1001_u64, 2000]);
+    });
+    let problem = "Camera_3: last pre-trigger boundary contradicts ordinal positions";
+    let problems = copy.problems();
+    assert!(problems.iter().any(|p| p == problem), "{problems:#?}");
+    let playback = copy.open().playback().clone();
+    assert!(
+        matches!(playback, Playback::PositionsUnknown(_)),
+        "{playback:?}"
+    );
 }

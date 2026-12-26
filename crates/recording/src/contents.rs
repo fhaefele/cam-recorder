@@ -202,8 +202,11 @@ pub enum Compression {
 pub struct Observations {
     pub count: Option<u64>,
     pub by_status: Option<Counts>,
+    pub(crate) sources: Option<Counts>,
     pub clock_sources: Option<Counts>,
     pub device_clock_sources: Option<Counts>,
     pub with_device_timestamp: Option<u64>,
     pub with_raw_ticks: Option<u64>,
+    /// The ID of the last frame that was counted before the trigger.
+    pub(crate) last_before_trigger: Option<u64>,
 }

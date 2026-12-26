@@ -39,6 +39,8 @@ const MAX_MEMBERS: usize = 4096;
 const MAX_DEPTH: usize = 16;
 const MAX_CHUNK_BYTES: u64 = 64 << 20;
 
+pub(crate) const WRONG_SIZE: &str = "the stored value does not have its declared size";
+
 /// Why something in a file cannot be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Unreadable(pub(crate) String);
@@ -219,6 +221,8 @@ pub(crate) enum Place {
     At(u64),
     /// Small values can be part of the structure.
     Inside(Vec<u8>),
+    /// The stored bytes are not as many as the shape and the type say.
+    OfAnotherSize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,22 +256,31 @@ pub(crate) struct Dataset {
 impl Dataset {
     fn describe(parts: structure::DatasetParts) -> Result<Self> {
         let shape = shape(&parts.space)?;
+        let element_bytes = u64::from(parts.datatype.element_size());
+        let has_size = |stored| {
+            let declared = product(&shape).and_then(|count| count.checked_mul(element_bytes));
+            declared == Some(stored)
+        };
         let storage = match parts.layout {
-            DataLayoutMessage::Contiguous { address, .. } => Storage::Whole(match address {
+            DataLayoutMessage::Contiguous { address, size, .. } => Storage::Whole(match address {
                 UNDEF_ADDR => Place::Nowhere,
-                address => Place::At(address),
+                address if has_size(size) => Place::At(address),
+                _ => Place::OfAnotherSize,
             }),
-            DataLayoutMessage::Compact { data, .. } => Storage::Whole(Place::Inside(data)),
+            DataLayoutMessage::Compact { data, .. } => {
+                Storage::Whole(if has_size(data.len() as u64) {
+                    Place::Inside(data)
+                } else {
+                    Place::OfAnotherSize
+                })
+            }
             DataLayoutMessage::Virtual { .. } => {
                 return Err("external and virtual HDF5 datasets are not supported".into());
             }
             layout => {
                 let (index, mut chunk) = Index::of(layout)?;
                 // The last dimension is the bytes of an element.
-                let element_bytes = chunk.pop().unwrap_or(0);
-                if chunk.len() != shape.len()
-                    || element_bytes != u64::from(parts.datatype.element_size())
-                {
+                if chunk.pop() != Some(element_bytes) || chunk.len() != shape.len() {
                     return Err("the chunk shape does not match the dataset".into());
                 }
                 let bytes = product(&chunk).and_then(|count| count.checked_mul(element_bytes));
@@ -491,13 +504,14 @@ impl Container {
         node.attributes.as_deref().map_err(Clone::clone)
     }
 
-    /// The first `bytes` of a dataset as stored.
+    /// The `bytes` of a dataset as stored.
     pub(crate) fn read(&self, dataset: &Dataset, bytes: u64) -> Result<Vec<u8>> {
         match &dataset.storage {
             _ if bytes == 0 => Ok(Vec::new()),
             Storage::Whole(Place::At(address)) => Ok(self.file.read(*address, bytes)?),
             Storage::Whole(Place::Inside(stored)) => Ok(stored.clone()),
             Storage::Whole(Place::Nowhere) => Err("the values were never written".into()),
+            Storage::Whole(Place::OfAnotherSize) => Err(WRONG_SIZE.into()),
             Storage::Chunked { .. } => Err("the values are stored in chunks".into()),
         }
     }

@@ -30,6 +30,7 @@ mod file;
 mod findings;
 mod images;
 mod json;
+pub mod layout;
 mod load;
 mod loader;
 mod recording;

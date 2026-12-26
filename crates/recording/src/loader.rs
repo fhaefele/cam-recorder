@@ -2,9 +2,13 @@
 
 use crate::{
     budget::{MAX_VALUE_BYTES, MetadataUse},
-    container::{ByteOrder, Container, Dataset, Element, Place, Storage, Unreadable, product},
+    container::{
+        ByteOrder, Container, Dataset, Element, Padding, Place, Storage, Unreadable, WRONG_SIZE,
+        product,
+    },
     contents::Counts,
     findings::{Findings, Impact},
+    layout::{Column, DICTIONARY, Group},
     value::{Attributes, Value, booleans, decode, numbers, texts, unsupported},
 };
 
@@ -16,23 +20,10 @@ const MAX_STATUS_BYTES: usize = 64;
 
 type Result<T> = std::result::Result<T, Unreadable>;
 
-/// The type of a column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Column {
-    U8,
-    U32,
-    U64,
-    I64,
-    F64,
-    Boolean,
-    Text,
-}
-
 impl Column {
-    /// Bytes are dictionaries, everything else has a value per row.
     fn max_rows(self) -> u64 {
         match self {
-            Self::U8 => MAX_VALUE_BYTES,
+            Self::DictionaryTexts => MAX_VALUE_BYTES,
             _ => MAX_ROWS,
         }
     }
@@ -40,8 +31,8 @@ impl Column {
     fn matches(self, element: &Element) -> bool {
         match element {
             Element::Unsigned { bytes, .. } => match self {
-                Self::U8 => *bytes == 1,
-                Self::U32 => *bytes == 4,
+                Self::DictionaryTexts => *bytes == 1,
+                Self::Dictionary => *bytes == 4,
                 Self::U64 => *bytes == 8,
                 _ => false,
             },
@@ -124,6 +115,29 @@ impl<'a> Loader<'a> {
         attributes
     }
 
+    /// The attributes of a group with known names. An unknown name can be a known
+    /// one that was damaged, so that its part would seem to be missing.
+    pub(crate) fn known_group(&mut self, place: &str, layout: &Group) -> Attributes {
+        for name in self.container.members(place).unwrap_or_default() {
+            if !layout.has_member(name) {
+                let problem = format!("unexpected member {name}");
+                self.findings.add(Impact::Evidence, place, problem);
+            }
+        }
+        self.known_attributes(place, layout)
+    }
+
+    pub(crate) fn known_attributes(&mut self, place: &str, layout: &Group) -> Attributes {
+        let attributes = self.attributes(place, layout.required);
+        for (name, _) in attributes.iter() {
+            if !layout.has_attribute(name) {
+                let problem = format!("unexpected attribute {name}");
+                self.findings.add(Impact::Evidence, place, problem);
+            }
+        }
+        attributes
+    }
+
     fn reserve_values(&mut self, element: &Element, count: u64) -> Result<u64> {
         let bytes = width(element)?.saturating_mul(count);
         self.used.reserve(bytes)?;
@@ -145,21 +159,20 @@ impl<'a> Loader<'a> {
                     && column.matches(&dataset.element)
             })
             .ok_or_else(|| Unreadable(format!("{name}: unsupported or excessive metadata vector")))
-            .and_then(|dataset| {
+            .and_then(|dataset| match dataset.storage {
                 // Other readers see zeros here, which can look like real values.
-                if dataset.storage == Storage::Whole(Place::Nowhere) && dataset.shape[0] > 0 {
-                    return Err(Unreadable(format!("{name}: was never written")));
+                Storage::Whole(Place::Nowhere) if dataset.shape[0] > 0 => {
+                    Err(Unreadable(format!("{name}: was never written")))
                 }
-                Ok(dataset)
+                Storage::Whole(Place::OfAnotherSize) => Err(WRONG_SIZE.into()),
+                _ => Ok(dataset),
             })
     }
 
     fn stored(&mut self, dataset: &Dataset) -> Result<Vec<u8>> {
         let count = product(&dataset.shape).unwrap_or(u64::MAX);
         let bytes = self.reserve_values(&dataset.element, count)?;
-        let stored = self.container.read(dataset, bytes)?;
-        exactly(&stored, bytes)?;
-        Ok(stored)
+        self.container.read(dataset, bytes)
     }
 
     pub(crate) fn unsigned(&mut self, group: &str, name: &str) -> Result<Vec<u64>> {
@@ -191,27 +204,31 @@ impl<'a> Loader<'a> {
 
     /// One text that is the whole dataset.
     pub(crate) fn text(&mut self, path: &str) -> Result<String> {
-        let dataset = self
-            .container
-            .dataset(path)
-            .filter(|dataset| dataset.shape.is_empty());
-        let Some(
-            dataset @ Dataset {
-                element: Element::Text { bytes, padding },
-                ..
-            },
-        ) = dataset
-        else {
-            return Err("expected one text of a fixed size".into());
-        };
-        let text = texts(&self.stored(dataset)?, *bytes, *padding)?.pop();
+        let (dataset, bytes, padding) = self.text_dataset(path)?;
+        let text = texts(&self.stored(dataset)?, bytes, padding)?.pop();
         text.ok_or("the text is missing".into())
+    }
+
+    /// The place of a text, with its size and padding.
+    pub(crate) fn text_dataset(&self, path: &str) -> Result<(&'a Dataset, u32, Padding)> {
+        let dataset = self.container.dataset(path);
+        let dataset = dataset.filter(|dataset| dataset.shape.is_empty());
+        let dataset = dataset.ok_or("expected one text of a fixed size")?;
+        match (&dataset.element, &dataset.storage) {
+            (Element::Text { .. }, Storage::Whole(Place::OfAnotherSize)) => Err(WRONG_SIZE.into()),
+            (Element::Text { bytes, padding }, _) => Ok((dataset, *bytes, *padding)),
+            _ => Err("expected one text of a fixed size".into()),
+        }
     }
 
     /// Text that is stored as codes of a dictionary.
     pub(crate) fn dictionary(&mut self, group: &str, name: &str) -> Result<DictionaryColumn> {
-        let codes = self.column(group, name, Column::U32)?;
-        let dictionary = self.column(group, &format!("{name}_dictionary"), Column::U8)?;
+        let codes = self.column(group, name, Column::Dictionary)?;
+        let dictionary = self.column(
+            group,
+            &format!("{name}{DICTIONARY}"),
+            Column::DictionaryTexts,
+        )?;
         let order = byte_order(&codes.element);
         let codes = numbers(&self.stored(codes)?, 4, order, |bits| bits as usize);
         let longest = if name == "status" {
@@ -254,7 +271,7 @@ fn exactly(stored: &[u8], bytes: u64) -> Result<&[u8]> {
     if stored.len() as u64 == bytes {
         Ok(stored)
     } else {
-        Err("the stored value does not have its declared size".into())
+        Err(WRONG_SIZE.into())
     }
 }
 
