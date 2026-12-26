@@ -29,7 +29,10 @@ const stage = new Stage($('stage'), () => {
 const playhead = new Playhead({
   draw: frame => stage.draw(frame, playhead.source.order),
   changed: showPosition,
-  failed: (position, problem) => complain(`Cannot display position ${position + 1}: ${problem.message}`),
+  failed: (position, problem) => {
+    $('timeline').value = playhead.shown ?? 0;
+    complain(`Cannot display position ${position + 1}: ${problem.message}`);
+  },
 });
 const collection = new Collection({
   previous: $('previous-recording'),
@@ -154,7 +157,8 @@ function showPosition() {
   // Nobody wants to hear thirty numbers per second.
   $('status').ariaLive = isPlaying ? 'off' : 'polite';
   $('counter').textContent = shown === null ? '' : `${shown + 1} / ${source.count}`;
-  $('timeline').value = shown ?? 0;
+  // Images on their way must not pull the handle back while somebody moves it.
+  $('timeline').value = isPlaying ? shown ?? 0 : playhead.wanted;
   const validity = {true: '', false: ' · Invalid recording'}[recording.valid] ?? ' · Validity unknown';
   say((source === null ? 'Nothing is shown'
     : shown === null ? 'Opening recording…'
@@ -190,12 +194,7 @@ $('play').addEventListener('click', togglePlayback);
 for (const button of document.querySelectorAll('[data-step]')) {
   button.addEventListener('click', () => playhead.step(Number(button.dataset.step)));
 }
-$('timeline').addEventListener('input', event => {
-  const position = event.target.valueAsNumber;
-  playhead.seek(position);
-  // The images follow, but the handle stays where the operator holds it.
-  event.target.value = position;
-});
+$('timeline').addEventListener('input', event => playhead.seek(event.target.valueAsNumber));
 $('fps').addEventListener('input', event => {
   const rate = event.target.valueAsNumber;
   if (event.target.validity.valid && rate) playhead.setRate(rate);
@@ -208,7 +207,8 @@ $('adjustments').addEventListener('input', () => playhead.refresh());
 addEventListener('keydown', event => {
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
   if (event.key === 'Escape') return showPanel(null);
-  if (event.target.closest('input, select')) return;
+  // The keys can do no more than the buttons.
+  if ($('play').disabled || event.target.closest('input, select')) return;
   if (event.key === ' ') {
     // Here the space bar has a meaning already.
     if (event.target.closest('a, button, summary')) return;

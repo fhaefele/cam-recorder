@@ -237,8 +237,34 @@ fn a_damaged_image_leaves_the_one_before_and_can_be_stepped_over() {
     browser.press("ArrowLeft");
     browser.wait_for(failed);
     assert_eq!(browser.run(SHOWN), shown(5));
+    let handle = "document.querySelector('#timeline').valueAsNumber";
+    assert_eq!(browser.run(handle), 5);
     browser.press("ArrowLeft");
     status(&mut browser, "Paused · position 4 · trigger-relative 1");
+    assert_eq!(browser.run(handle), 3);
+}
+
+/// Only the newest of many wishes has to be fulfilled, and the last one is.
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_handle_stays_where_it_is_held_while_the_images_follow() {
+    let recording = Recording::new(vec![Camera::new(1, 0..40)]);
+    let (_directory, mut browser) = open(&[recording]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let handles = browser.run(
+        "(async () => {
+           const [handle, seen] = [document.querySelector('#timeline'), []];
+           for (let position = 1; position < 40; position++) {
+             handle.value = position;
+             handle.dispatchEvent(new Event('input'));
+             await new Promise(requestAnimationFrame);
+             seen.push(handle.valueAsNumber);
+           }
+           return seen;
+         })()",
+    );
+    assert_eq!(handles, json!((1..40).collect::<Vec<_>>()));
+    status(&mut browser, "Paused · position 40 · trigger-relative 37");
 }
 
 /// One camera is slower than the other, and the answers come in any order.
