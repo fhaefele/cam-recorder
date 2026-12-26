@@ -13,7 +13,9 @@ pub(crate) fn line(value: &impl Serialize) -> String {
 }
 
 /// A JSON document for people and programs, in ASCII with a final newline.
-pub(crate) fn document(value: &impl Serialize) -> String {
+///
+/// `value` must have text keys only. A number that is not finite becomes `null`.
+pub fn document(value: &impl Serialize) -> String {
     let mut text = ascii(serde_json::to_string_pretty(value).expect(SERIALISABLE));
     text.push('\n');
     text

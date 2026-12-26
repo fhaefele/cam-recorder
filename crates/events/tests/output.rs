@@ -2,7 +2,7 @@ mod common;
 
 use cam_recorder_events::{
     ColorChoice, Diagnostic, EventBody, EventRenderer, Failure, Outcome, RecordStatus,
-    RecordingSummary, StatusStream, Style, deliver_failure, deliver_report,
+    RecordingSummary, StatusStream, Style, deliver_failure, deliver_report, usage_error_event,
 };
 use common::{SESSION, event, events};
 use serde_json::{Value, json};
@@ -428,4 +428,41 @@ fn a_long_failure_label_keeps_the_reason() {
     let message = line["message"].as_str().unwrap();
     assert!(message.starts_with("Cannot open /é/"), "{message}");
     assert!(message.ends_with(": disk full"), "{message}");
+}
+
+#[test]
+fn what_the_camera_program_prints_stays_out_of_the_event_stream() {
+    let printed = "NOTICE\tboard 0\n{\"event\":\"finished\"}\n";
+    for status in [RecordStatus::json, text_status] {
+        let (output, errors) = show(status, |status| {
+            status.camera_output(printed);
+            status.finished(RecordingSummary::default(), Some("/data/run"), &[]);
+        });
+        assert_eq!(output.lines().count(), 1);
+        assert!(!output.contains("NOTICE"));
+        assert_eq!(
+            errors,
+            "Camera program: NOTICE\\tboard 0\nCamera program: {\"event\":\"finished\"}\n"
+        );
+    }
+}
+
+#[test]
+fn wrong_arguments_of_a_recording_are_a_final_event() {
+    let failure = Failure {
+        outcome: Outcome::UsageError,
+        label: "--config is missing".into(),
+        reason: None,
+        diagnostic: None,
+    };
+    let line = usage_error_event(&failure);
+    assert!(line.ends_with("}\n") && line.lines().count() == 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({
+            "event": "error", "event_version": 2, "command_version": 1, "code": "usage_error",
+            "severity": "error", "exit_code": 2, "message": "--config is missing",
+            "error": {"message": "--config is missing"},
+        })
+    );
 }

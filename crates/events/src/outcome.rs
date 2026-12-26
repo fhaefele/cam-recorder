@@ -17,6 +17,10 @@ pub enum Outcome {
     /// Every recording was written, but at least one is invalid or incomplete.
     CaptureInvalid,
     InspectionFailed,
+    /// No recording can be played.
+    PlaybackFailed,
+    /// The programs could not be updated and are unchanged.
+    UpdateFailed,
     /// Too little memory or disk space, or an output that is not writable.
     ResourcesUnavailable,
     InvalidConfiguration,
@@ -43,13 +47,15 @@ impl Severity {
 }
 
 impl Outcome {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Ok,
         Self::RecordingFailed,
         Self::AcquisitionFailed,
         Self::PublicationFailed,
         Self::CaptureInvalid,
         Self::InspectionFailed,
+        Self::PlaybackFailed,
+        Self::UpdateFailed,
         Self::ResourcesUnavailable,
         Self::InvalidConfiguration,
         Self::UsageError,
@@ -69,6 +75,8 @@ impl Outcome {
             Self::PublicationFailed => "publication_failed",
             Self::CaptureInvalid => "capture_invalid",
             Self::InspectionFailed => "inspection_failed",
+            Self::PlaybackFailed => "playback_failed",
+            Self::UpdateFailed => "update_failed",
             Self::ResourcesUnavailable => "resources_unavailable",
             Self::InvalidConfiguration => "invalid_configuration",
             Self::UsageError => "usage_error",
@@ -86,6 +94,8 @@ impl Outcome {
             | Self::PublicationFailed
             | Self::CaptureInvalid
             | Self::InspectionFailed
+            | Self::PlaybackFailed
+            | Self::UpdateFailed
             | Self::ResourcesUnavailable => 1,
             Self::InvalidConfiguration | Self::UsageError => 2,
             Self::DiscoveryFailed | Self::HardwareUnavailable => 3,
@@ -204,6 +214,8 @@ mod tests {
             ("publication_failed", 1),
             ("capture_invalid", 1),
             ("inspection_failed", 1),
+            ("playback_failed", 1),
+            ("update_failed", 1),
             ("resources_unavailable", 1),
             ("invalid_configuration", 2),
             ("usage_error", 2),

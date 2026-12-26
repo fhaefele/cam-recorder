@@ -7,7 +7,10 @@ mod stream;
 pub use render::EventRenderer;
 pub use stream::StatusStream;
 
-use crate::{Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style, report};
+use crate::{
+    Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style, camera_output, json,
+    report,
+};
 use serde::Serialize;
 
 /// Shows the events of `cam-recorder record`, either as text for people or as
@@ -59,7 +62,37 @@ enum FinalDetails<'a> {
         diagnostic: Option<&'a crate::Diagnostic>,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<RecordingSummary>,
+        /// Only for wrong arguments, which every other command reports here.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<Message>,
     },
+}
+
+#[derive(Serialize)]
+struct Message {
+    message: String,
+}
+
+/// The only line that `record --json` prints if its arguments are wrong.
+///
+/// It has the message twice: where a reader of the stream looks for it, and
+/// where the other commands have it. Nothing is recorded yet, so it may wait
+/// for its reader and is not shortened.
+pub fn usage_error_event(failure: &Failure) -> String {
+    let message = failure.to_string();
+    let mut line = json::line(&FinalEvent {
+        event: "error",
+        event_version: Event::VERSION,
+        outcome: failure.outcome,
+        details: FinalDetails::Error {
+            message: message.clone(),
+            diagnostic: failure.diagnostic.as_ref(),
+            summary: None,
+            error: Some(Message { message }),
+        },
+    });
+    line.push('\n');
+    line
 }
 
 impl RecordStatus {
@@ -163,6 +196,7 @@ impl RecordStatus {
                     message: failure.to_string(),
                     diagnostic: failure.diagnostic.as_ref(),
                     summary,
+                    error: None,
                 },
                 &failure.label,
             ),
@@ -170,6 +204,15 @@ impl RecordStatus {
         self.errors
             .send_text(report::failure_line(failure, self.error_style));
         failure.outcome
+    }
+
+    /// Shows on stderr what the camera program printed. The camera library
+    /// writes there whatever it likes, so this never reaches stdout. It is not
+    /// in the session log either, whose readers know every kind of line.
+    pub fn camera_output(&mut self, text: &str) {
+        if let Some(lines) = camera_output(text) {
+            self.errors.send_text(lines);
+        }
     }
 
     /// Gives the readers at most 0.25 seconds each to take the rest.
