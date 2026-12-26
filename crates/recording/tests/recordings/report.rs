@@ -317,6 +317,24 @@ fn json_names_what_was_too_large_to_read() {
     assert_eq!(refusal["available_bytes"], 4 << 20);
 }
 
+/// Indentation would make this a hundred times larger.
+#[test]
+fn deeply_nested_evidence_does_not_flood_the_output() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let (open, close) = ("[".repeat(100), "]".repeat(100));
+        let evidence = format!("{{\"a\":{open}0{}{close}}}", ",0".repeat(100_000));
+        root.at(RECORDING).texts("evidence", &[&evidence]);
+    });
+    let text = Report::new(&copy.path).json(&json!({}));
+    assert!(text.len() < 400_000, "{}", text.len());
+    let report: Value = serde_json::from_str(&text).unwrap();
+    let mut value = &report["evidence"]["entries"][0]["a"];
+    for _ in 0..99 {
+        value = &value[0];
+    }
+    assert_eq!(value.as_array().unwrap().len(), 100_001);
+}
+
 /// Many rows can share one long text.
 #[test]
 fn long_texts_that_many_rows_share_are_counted_quickly() {

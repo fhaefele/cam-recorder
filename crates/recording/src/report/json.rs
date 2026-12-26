@@ -8,26 +8,123 @@ use crate::{
     budget::{MAX_METADATA_BYTES, RefusedValue},
 };
 use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde_json::ser::Formatter;
+use std::io;
 
 /// Everything beyond printable ASCII is escaped, which JSON allows inside
 /// strings. The report is then readable with every encoding and harmless in a
 /// terminal.
 pub(super) fn document(report: &Report, command: &impl Serialize) -> String {
     let document = Document::new(report, command);
+    let mut json = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(&mut json, Layout::default());
     // Only maps with keys that are no text can fail.
-    let json = serde_json::to_string_pretty(&document).expect("all keys are text");
-    let mut ascii = String::with_capacity(json.len() + 1);
-    for character in json.chars() {
-        if matches!(character, ' '..='~' | '\n') {
-            ascii.push(character);
-        } else {
+    document
+        .serialize(&mut serializer)
+        .expect("all keys are text");
+    json.push(b'\n');
+    String::from_utf8(json).expect("the layout only writes ASCII")
+}
+
+/// Everything that a recorder writes has a line of its own. Deeper values share
+/// one, because their indentation can be much longer than they are.
+const DEEPEST_LINES: usize = 8;
+
+/// Pretty JSON that only grows by a fixed factor.
+#[derive(Default)]
+struct Layout {
+    depth: usize,
+    is_filled: bool,
+}
+
+impl Layout {
+    fn line<W: ?Sized + io::Write>(&self, writer: &mut W) -> io::Result<()> {
+        if self.depth > DEEPEST_LINES {
+            return Ok(());
+        }
+        let indentation = [b' '; 2 * DEEPEST_LINES];
+        writer.write_all(b"\n")?;
+        writer.write_all(&indentation[..2 * self.depth])
+    }
+
+    fn open<W: ?Sized + io::Write>(&mut self, writer: &mut W, bracket: &[u8]) -> io::Result<()> {
+        self.depth += 1;
+        self.is_filled = false;
+        writer.write_all(bracket)
+    }
+
+    fn close<W: ?Sized + io::Write>(&mut self, writer: &mut W, bracket: &[u8]) -> io::Result<()> {
+        let is_deep = self.depth > DEEPEST_LINES;
+        self.depth -= 1;
+        if self.is_filled && !is_deep {
+            self.line(writer)?;
+        }
+        self.is_filled = true;
+        writer.write_all(bracket)
+    }
+
+    fn next<W: ?Sized + io::Write>(&mut self, writer: &mut W, is_first: bool) -> io::Result<()> {
+        self.is_filled = true;
+        if !is_first {
+            writer.write_all(b",")?;
+        }
+        self.line(writer)
+    }
+}
+
+impl Formatter for Layout {
+    fn begin_array<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.open(writer, b"[")
+    }
+
+    fn end_array<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.close(writer, b"]")
+    }
+
+    fn begin_array_value<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.next(writer, first)
+    }
+
+    fn begin_object<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.open(writer, b"{")
+    }
+
+    fn end_object<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.close(writer, b"}")
+    }
+
+    fn begin_object_key<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.next(writer, first)
+    }
+
+    fn begin_object_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(b": ")
+    }
+
+    fn write_string_fragment<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        for character in fragment.chars() {
+            if matches!(character, ' '..='~') {
+                writer.write_all(&[character as u8])?;
+                continue;
+            }
             for unit in character.encode_utf16(&mut [0; 2]) {
-                ascii += &format!("\\u{unit:04x}");
+                write!(writer, "\\u{unit:04x}")?;
             }
         }
+        Ok(())
     }
-    ascii.push('\n');
-    ascii
 }
 
 #[derive(Serialize)]
