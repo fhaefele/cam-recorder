@@ -365,9 +365,12 @@ impl Directory {
             }
         });
         opened.map_err(|source| {
-            let found = self.lookup(name);
-            let is_there =
-                matches!((&created, found), (Ok(Some(own)), Ok(Some(found))) if *own == found);
+            // Only a look can prove that the name does not lead to it any more.
+            let is_elsewhere = match (&created, self.lookup(name)) {
+                (Ok(None), _) | (_, Ok(None)) => true,
+                (Ok(Some(own)), Ok(Some(found))) => *own != found,
+                (Err(_), _) | (_, Err(_)) => false,
+            };
             let removed = match created {
                 Ok(Some(created)) => self.remove_directory_entry(name, created),
                 Ok(None) => Err(replaced("the new directory")),
@@ -376,10 +379,10 @@ impl Directory {
             NotCreated {
                 source,
                 leftovers: Vec::from_iter(removed.err().map(|source| Leftover {
-                    retained: if is_there {
-                        self.retained(name)
-                    } else {
+                    retained: if is_elsewhere {
                         Retained::Unknown
+                    } else {
+                        self.retained(name)
                     },
                     source,
                 })),
