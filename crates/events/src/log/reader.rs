@@ -8,16 +8,15 @@ use std::{
     num::NonZeroU64,
 };
 
-/// The name of the event in a line that is not valid JSON.
-const SESSION_START: &[u8] = b"\"session-start\"";
-
 /// Reads `runtime.jsonl` line by line.
 ///
 /// A damaged line and an unknown event are reported in their place and reading
-/// goes on. Reading ends early only if the input fails, if it is larger than
-/// [`ReadLimits::total_bytes`], or if its first two events have the same other
-/// version than [`Event::VERSION`], because then the whole log was written by
-/// another recorder version. A single one can be a damaged line.
+/// goes on. After a damaged line the end of the session is unknown, because the
+/// line can have said anything. Reading ends early only if the input fails, if
+/// it is larger than [`ReadLimits::total_bytes`], or if its first two events
+/// have the same other version than [`Event::VERSION`], because then the whole
+/// log was written by another recorder version. A single one can be a damaged
+/// line.
 ///
 /// A line with half of a surrogate pair, such as `\udcff`, counts as damaged.
 /// The Python recorder writes one for a path that is not UTF-8, and a Rust
@@ -80,20 +79,31 @@ enum Session {
     Unclear(UnknownEnd),
 }
 
+/// What a line says about the session.
+enum Sign<'a> {
+    Event(&'a EventBody),
+    /// An intact event that this version does not know.
+    UnknownEvent,
+    /// Nobody knows what the line said. It can have been a loss, a fault or the
+    /// start of another session.
+    Unreadable,
+}
+
 impl Session {
-    /// `may_start` is true for every line that is or could hide a
-    /// `session-start`, also if it is damaged.
-    fn after(self, line: Option<&EventBody>, may_start: bool) -> Self {
-        match (self, line) {
-            (Self::Empty, Some(EventBody::SessionStart(_))) => Self::Running,
+    fn after(self, sign: Sign, line: u64) -> Self {
+        match (self, sign) {
+            (Self::Unclear(_), _) => self,
+            (Self::Stopped(_), _) => Self::Unclear(UnknownEnd::LinesAfterShutdown),
+            (_, Sign::Unreadable) => Self::Unclear(UnknownEnd::Unreadable { line }),
+            (Self::Empty, Sign::Event(EventBody::SessionStart(_))) => Self::Running,
             (Self::Empty, _) => Self::Unclear(UnknownEnd::NoStart),
-            (Self::Running, _) if may_start => Self::Unclear(UnknownEnd::SeveralStarts),
-            (Self::Running, Some(EventBody::ShutdownComplete(shutdown))) => {
+            (Self::Running, Sign::Event(EventBody::SessionStart(_))) => {
+                Self::Unclear(UnknownEnd::SeveralStarts)
+            }
+            (Self::Running, Sign::Event(EventBody::ShutdownComplete(shutdown))) => {
                 Self::Stopped(shutdown.summary)
             }
             (Self::Running, _) => Self::Running,
-            (Self::Stopped(_), _) => Self::Unclear(UnknownEnd::LinesAfterShutdown),
-            (Self::Unclear(_), _) => self,
         }
     }
 }
@@ -196,26 +206,52 @@ impl fmt::Display for LineProblem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionEnd {
     /// The log has one session from `session-start` in the first line to
-    /// `shutdown-complete` in the last.
+    /// `shutdown-complete` in the last, and every line between them is intact.
+    /// [`Decoded::Unknown`] events are intact.
     Stopped(RecordingSummary),
     Unknown(UnknownEnd),
 }
 
+/// Why a log does not prove how its session ended.
+///
+/// If the end of the log is cut off or was not read, that is the reason.
+/// Otherwise it is the first one in the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnknownEnd {
-    /// The first line is not a readable `session-start` event.
+    /// The first line is intact but not a `session-start` event.
     NoStart,
-    /// There is a second `session-start` before the session ended, or a damaged
-    /// line that could be one.
+    /// This line, counted from 1, is damaged, too long or of another version,
+    /// or its event is [`Decoded::Invalid`]. It comes before
+    /// `shutdown-complete`, or it is where that event should be.
+    Unreadable { line: u64 },
+    /// There is a second `session-start` before the session ended.
     SeveralStarts,
-    /// The log ends without a readable `shutdown-complete` event.
+    /// The log ends without a `shutdown-complete` event.
     NoShutdown,
-    /// `shutdown-complete` is not the last line.
+    /// `shutdown-complete` is not the last line. It does not matter whether the
+    /// lines after it can be read.
     LinesAfterShutdown,
     /// The last line was cut off.
     Truncated,
     /// The log was not read to its end.
     NotRead,
+}
+
+impl fmt::Display for UnknownEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = match self {
+            Self::NoStart => "the log does not begin with the start of a session",
+            Self::Unreadable { line } => {
+                return write!(f, "line {line} of the log cannot be read");
+            }
+            Self::SeveralStarts => "a second session starts before the first one ended",
+            Self::NoShutdown => "the log ends before the session does",
+            Self::LinesAfterShutdown => "the log goes on after the end of the session",
+            Self::Truncated => "the last line of the log is cut off",
+            Self::NotRead => "the log was not read to its end",
+        };
+        f.write_str(reason)
+    }
 }
 
 impl<R: BufRead> LogReader<R> {
@@ -370,26 +406,13 @@ impl<R: BufRead> Iterator for LogReader<R> {
         if self.position != Position::Reading {
             return None;
         }
-        let may_start;
         let content = match self.read_line() {
             Ok(None) => {
                 self.position = Position::End;
                 return None;
             }
-            Ok(Some(line)) => {
-                let content = self.parse(&line);
-                may_start = match &content {
-                    Ok(record) => record.name == "session-start",
-                    // The rest of a cut line can hold the next one.
-                    Err(_) => line
-                        .windows(SESSION_START.len())
-                        .any(|part| part == SESSION_START),
-                };
-                content
-            }
+            Ok(Some(line)) => self.parse(&line),
             Err(problem) => {
-                // Nobody knows what a skipped line said.
-                may_start = matches!(problem, LineProblem::TooLong { .. });
                 match problem {
                     LineProblem::Truncated => self.position = Position::Truncated,
                     LineProblem::LogTooLong { .. } | LineProblem::Read(_) => {
@@ -408,14 +431,12 @@ impl<R: BufRead> Iterator for LogReader<R> {
             return None;
         }
         self.lines += 1;
-        let event = match &content {
-            Ok(Record {
-                body: Decoded::Event(body),
-                ..
-            }) => Some(body),
-            _ => None,
+        let sign = match content.as_ref().map(|record| &record.body) {
+            Ok(Decoded::Event(body)) => Sign::Event(body),
+            Ok(Decoded::Unknown) => Sign::UnknownEvent,
+            Ok(Decoded::Invalid(_)) | Err(_) => Sign::Unreadable,
         };
-        self.session = self.session.after(event, may_start);
+        self.session = self.session.after(sign, self.lines);
         Some(Entry {
             line: self.lines,
             content,

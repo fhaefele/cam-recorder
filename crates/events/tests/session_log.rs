@@ -367,7 +367,10 @@ fn damaged_and_unknown_lines_do_not_hide_the_others() {
         &entries[10].content,
         Err(LineProblem::UnsupportedVersion(Some(version))) if version == 3
     ));
-    assert!(matches!(reader.session_end(), SessionEnd::Stopped(_)));
+    assert_eq!(
+        reader.session_end(),
+        SessionEnd::Unknown(UnknownEnd::Unreadable { line: 2 })
+    );
     // Only a decoded event can be shown again.
     let shown: Vec<_> = entries
         .into_iter()
@@ -461,30 +464,78 @@ fn only_a_final_shutdown_event_proves_the_outcome() {
     let rest = &SESSION[first.len()..];
     assert_eq!(end_of(rest), unknown(UnknownEnd::NoStart));
     assert_eq!(
-        end_of([&first[1..], rest].concat()),
-        unknown(UnknownEnd::NoStart)
+        end_of([without_last, SESSION].concat()),
+        unknown(UnknownEnd::SeveralStarts)
     );
-    // The second start counts also if the first session ended within a line, or
-    // if this version cannot read it.
-    let later = SESSION.replacen("\"event_version\":2", "\"event_version\":3", 1);
-    let incomplete = SESSION.replacen("\"run_directory\"", "\"directory\"", 1);
-    for second in [
-        SESSION,
-        &format!("{{\"event\":\"req{SESSION}"),
-        &later,
-        &incomplete,
-    ] {
-        assert_eq!(
-            end_of([without_last, second].concat()),
-            unknown(UnknownEnd::SeveralStarts)
-        );
-    }
     for repeated in [last, SESSION] {
         assert_eq!(
             end_of([SESSION, repeated].concat()),
             unknown(UnknownEnd::LinesAfterShutdown)
         );
     }
+}
+
+/// Lines that this version cannot read, each made from an intact one.
+fn unreadable(line: &str) -> [String; 6] {
+    [
+        // A torn line, also with the next one behind it.
+        line[1..].into(),
+        format!("{{\"event\":\"req{line}"),
+        // One damaged character within the name of the event.
+        line.replacen("\",\"event_version\"", "!,\"event_version\"", 1),
+        line.replacen("\"event_version\":2", "\"event_version\":3", 1),
+        // The facts of the event are not complete.
+        line.replacen('}', ",\"details_omitted\":true}", 1),
+        "x".repeat(1024 * 1024) + "\n",
+    ]
+}
+
+#[test]
+fn an_unreadable_line_makes_the_outcome_unknown_wherever_it_is() {
+    let line = |number: usize| SESSION.lines().nth(number - 1).unwrap().to_owned() + "\n";
+    let count = SESSION.lines().count();
+    let lifecycle = line(8);
+    assert!(lifecycle.contains("lifecycle"));
+    let read = |log: String| {
+        let mut reader = LogReader::new(log.as_bytes());
+        let decoded = reader
+            .by_ref()
+            .filter_map(|entry| entry.content.ok()?.into_event())
+            .count();
+        (decoded, reader.session_end())
+    };
+    let unreadable_line = |line| SessionEnd::Unknown(UnknownEnd::Unreadable { line });
+
+    for damaged in unreadable(&lifecycle) {
+        // The other events are decoded in every case.
+        let before = [&*damaged, SESSION].concat();
+        assert_eq!(read(before), (count, unreadable_line(1)), "{damaged:.80}");
+        let inside = SESSION.replacen(&lifecycle, &damaged, 1);
+        assert_eq!(read(inside), (count - 1, unreadable_line(8)));
+        let after = [SESSION, &damaged].concat();
+        let end = SessionEnd::Unknown(UnknownEnd::LinesAfterShutdown);
+        assert_eq!(read(after), (count, end));
+    }
+    // Both ends of the session, and the start of a second one.
+    let without_last = &SESSION[..SESSION.len() - line(count).len()];
+    for damaged in unreadable(&line(1)) {
+        let session = SESSION.replacen(&line(1), &damaged, 1);
+        assert_eq!(end_of(&session), unreadable_line(1));
+        let second = [without_last, &session].concat();
+        assert_eq!(end_of(second), unreadable_line(count as u64));
+    }
+    for damaged in unreadable(&line(count)) {
+        let session = [without_last, &damaged].concat();
+        assert_eq!(end_of(session), unreadable_line(count as u64));
+    }
+    let reason = UnknownEnd::Unreadable { line: 8 }.to_string();
+    assert_eq!(reason, "line 8 of the log cannot be read");
+}
+
+#[test]
+fn an_event_of_a_later_version_does_not_make_the_outcome_unknown() {
+    let log = SESSION.replacen("\"lifecycle\"", "\"lens-changed\"", 1);
+    assert!(matches!(end_of(log), SessionEnd::Stopped(_)));
 }
 
 #[test]
@@ -510,8 +561,7 @@ fn long_lines_are_skipped_and_long_logs_are_cut() {
         Err(LineProblem::TooLong { limit }) if limit == limits.line_bytes
     ));
     assert!(entries[2].content.is_ok());
-    // The skipped line could have held the start of another session.
-    assert_eq!(end, SessionEnd::Unknown(UnknownEnd::SeveralStarts));
+    assert_eq!(end, SessionEnd::Unknown(UnknownEnd::Unreadable { line: 2 }));
 
     let (entries, end) = read(&"x".repeat(1000));
     assert_eq!(entries.len(), 1);
