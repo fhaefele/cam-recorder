@@ -83,6 +83,8 @@ pub struct PulseRun {
     running: RunningComparison,
     /// Before the counter was last read.
     last_read: Instant,
+    /// Frames of each camera that were passed on, also after a fault.
+    observed: Vec<u64>,
 }
 
 impl PulseRun {
@@ -92,19 +94,25 @@ impl PulseRun {
     ///
     /// # Panics
     ///
-    /// If `cameras` is empty.
+    /// If `cameras` is empty or the baseline has another number of cameras.
     pub fn begin(
         rate: FrameRate,
         cameras: &[CameraTiming],
         baseline: QuietBoundary,
         read: Instant,
     ) -> Self {
+        assert_eq!(
+            baseline.camera_count(),
+            cameras.len(),
+            "the baseline counts the frames of every camera"
+        );
         Self {
             pairing: PairingMonitor::new(rate, cameras),
             pulses: PulseAudit::begin(rate, baseline),
             audit: None,
             running: RunningComparison::new(rate, cameras),
             last_read: read,
+            observed: vec![0; cameras.len()],
         }
     }
 
@@ -119,7 +127,11 @@ impl PulseRun {
         deliveries: &[Option<Delivery>],
         received: Instant,
     ) -> Result<GroupStatus, PairingFault> {
-        let status = self.pairing.observe(deliveries)?;
+        let status = self.pairing.observe(deliveries);
+        for (observed, delivery) in self.observed.iter_mut().zip(deliveries) {
+            *observed += u64::from(delivery.is_some());
+        }
+        let status = status?;
         // A group without a fault has a timestamp for every camera.
         let ended = deliveries.iter().map(|frame| frame.as_ref()?.timestamp_ns);
         if let Some(ended_ns) = ended.collect() {
@@ -152,12 +164,15 @@ impl PulseRun {
     }
 
     /// Compares pulses and frames at the stop. `read` is a time after the end
-    /// boundary was read. A second call changes nothing.
+    /// boundary was read.
+    ///
+    /// The first call decides and a second one changes nothing. So if
+    /// [`QuietBoundary::settled`] fails, read again and repeat it until the program
+    /// gives up. Only then pass its error on.
     pub fn stop(&mut self, end: Result<QuietBoundary, Unsettled>, read: Instant) -> &AuditDecision {
         let elapsed = read.saturating_duration_since(self.last_read);
-        let cameras = self.pairing.camera_count();
         self.audit
-            .get_or_insert_with(|| self.pulses.finish(end, elapsed, cameras))
+            .get_or_insert_with(|| self.pulses.finish(end, elapsed))
     }
 
     /// What the timestamps say.
@@ -178,11 +193,14 @@ impl PulseRun {
 
     /// Whether the counts contradict what the timestamps say. That is an integrity
     /// fault of its own. It also casts doubt on segments of this run that are
-    /// already published. See [`AuditDecision`] for what contradicts.
+    /// already published. See [`AuditDecision`] for what contradicts. It is also a
+    /// contradiction if the readings at the baseline and at the stop count fewer
+    /// frames of a camera than the run has observed.
     pub fn has_contradiction(&self) -> bool {
         let audit = self.audit.as_ref();
         self.running.is_contradicted()
             || audit.is_some_and(|audit| audit.contradicts(self.pairing.fault()))
+            || self.pulses.misses_observed_frames(&self.observed)
     }
 
     /// Decides about the segment with these groups, counted from the start of the
