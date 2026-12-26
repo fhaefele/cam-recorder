@@ -1,5 +1,8 @@
-use crate::outcome::{Failure, Outcome, deliver_failure, deliver_report};
-use cam_recorder_playback::{Collection, Directory, Player, Sources};
+use crate::{
+    browser,
+    outcome::{Failure, Outcome, deliver_failure, deliver_report},
+};
+use cam_recorder_playback::{Collection, Directory, Player, Sources, page};
 use cam_recorder_web::{Response, Server};
 use clap::Args;
 use std::{io::Write, path::PathBuf, process::ExitCode};
@@ -21,11 +24,14 @@ pub(crate) struct Arguments {
     /// Port of the address, 0 for any free one
     #[arg(long, value_name = "PORT")]
     port: Option<u16>,
+    /// Only print the address
+    #[arg(long)]
+    no_browser: bool,
 }
 
 impl Arguments {
     pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.directory.is_none() && self.port.is_none()
+        self.files.is_empty() && self.directory.is_none() && self.port.is_none() && !self.no_browser
     }
 }
 
@@ -35,14 +41,21 @@ pub(crate) fn run(
     output: &mut impl Write,
     errors: &mut impl Write,
 ) -> ExitCode {
+    let opens_browser = !arguments.no_browser;
     let (server, player) = match prepare(arguments) {
         Ok(prepared) => prepared,
         Err(failure) => return deliver_failure(&failure, false, output, errors),
     };
-    let url = server.url() + "\n";
+    let url = server.url();
     // Whoever started this may have closed the output, but can still use it.
-    let _ = deliver_report(Outcome::Ok, url.as_bytes(), output, errors);
+    let _ = deliver_report(Outcome::Ok, format!("{url}\n").as_bytes(), output, errors);
+    if opens_browser {
+        browser::open(&url);
+    }
     server.serve(move |request| {
+        if request.path == "/" {
+            return page(request);
+        }
         let answer = player.answer(request);
         answer.unwrap_or_else(|| Response::error(404, "not found"))
     })

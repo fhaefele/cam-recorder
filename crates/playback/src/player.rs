@@ -8,6 +8,8 @@
 //! | `GET /api/recording` | `recording_id` | Cameras and positions, or `null` if nothing is selected |
 //! | `GET /api/frame` | `recording_id`, `position`, `alignment`, `settings`, `reduction` | A [packet](cam_recorder_web::packet) with one PNG file per image |
 //!
+//! `/player/…` are the files of the [page](crate::page).
+//!
 //! Every request except the first can name the `collection_id` that it is about,
 //! and `/api/frame` must. Errors have a text for the operator: 422 if the
 //! request cannot be fulfilled and 503 if it can be repeated soon.
@@ -16,6 +18,8 @@ use crate::{
     alignment::Cell,
     clip::{Clip, ClipCamera, Order, Positions},
     collection::{Collection, EntryState, RecordingId},
+    labels::labels,
+    page,
     render::{self, Turns},
 };
 use cam_recorder_display::{Reduction, Settings};
@@ -67,7 +71,7 @@ impl Player {
             "/api/selection" => (Method::Post, Self::select),
             "/api/recording" => (Method::Get, Self::recording),
             "/api/frame" => (Method::Get, Self::frame),
-            _ => return None,
+            _ => return page::file_of_page(request),
         };
         if request.method != method {
             return Some(Response::error(405, "method not allowed"));
@@ -86,6 +90,7 @@ impl Player {
     fn list(&self, query: &Query) -> Result<Response> {
         self.check_collection(query)?;
         let overview = self.collection.overview();
+        let labels = labels(overview.recordings.iter().map(|listed| &*listed.path));
         let entries: Vec<_> = overview
             .recordings
             .iter()
@@ -100,6 +105,7 @@ impl Player {
                     "id": listed.id.0.to_string(),
                     "path": listed.path.to_string_lossy(),
                     "filename": listed.path.file_name().unwrap_or_default().to_string_lossy(),
+                    "label": labels[&*listed.path],
                     "state": state,
                     "error": error,
                 })
@@ -148,12 +154,6 @@ impl Player {
         let order = order.ok_or("unknown playback alignment")?;
         let settings = query.get("settings").map(Settings::from_json);
         let settings = settings.transpose().map_err(|error| error.to_string())?;
-        let reduction = match query.get("reduction") {
-            None | Some("1") => Reduction::None,
-            Some("2") => Reduction::Half,
-            Some("4") => Reduction::Quarter,
-            Some(_) => return Err("unknown reduction".into()),
-        };
 
         let turn = self.turns.take().ok_or(Problem::Busy)?;
         let clip = self.collection.clip(id)?;
@@ -162,10 +162,9 @@ impl Player {
             .map(|camera| positions.cell(camera, position))
             .collect();
         let cells = cells.ok_or("frame position outside recording")?;
-        let images = render::images(&clip, &cells, &settings.unwrap_or_default(), reduction)
-            .map_err(|problem| {
-                format!("corrupt or unreadable frame at position {position}: {problem}")
-            })?;
+        let reductions = reductions(query.get("reduction"), cells.len())?;
+        let images = render::images(&clip, &cells, &settings.unwrap_or_default(), &reductions)
+            .map_err(|problem| format!("corrupt or unreadable frame: {problem}"))?;
 
         let mut files = Vec::new();
         let cameras: Vec<_> = clip
@@ -219,6 +218,7 @@ impl Player {
             collection_id: self.collection.id(),
             recording_id: id.0.to_string(),
             filename: self.collection.file_name(id),
+            label: self.collection.label(id),
             configured_rate_hz: contents.configuration.frame_rate(),
             valid: contents.valid(),
             losses: contents.losses.as_deref(),
@@ -245,6 +245,23 @@ fn recording_id(query: &Query, name: &str) -> Result<Option<RecordingId>> {
     Ok(id.map(RecordingId))
 }
 
+/// `1`, `2` or `4` for each camera, separated by commas. Without them all images
+/// have their full size.
+fn reductions(list: Option<&str>, cameras: usize) -> Result<Vec<Reduction>> {
+    let Some(list) = list else {
+        return Ok(vec![Reduction::None; cameras]);
+    };
+    let known = list.split(',').map(|factor| match factor {
+        "1" => Some(Reduction::None),
+        "2" => Some(Reduction::Half),
+        "4" => Some(Reduction::Quarter),
+        _ => None,
+    });
+    let known: Option<Vec<_>> = known.collect();
+    let known = known.filter(|known| known.len() == cameras);
+    known.ok_or("the request needs a known reduction for each camera".into())
+}
+
 /// Written without [`serde_json::Value`], which cannot hold every number that a
 /// file can.
 #[derive(Serialize)]
@@ -252,6 +269,8 @@ struct RecordingDocument<'a> {
     collection_id: &'a str,
     recording_id: String,
     filename: Option<String>,
+    /// The name with its directory if there are several of this name.
+    label: Option<String>,
     configured_rate_hz: Option<f64>,
     valid: Option<bool>,
     losses: Option<&'a [String]>,

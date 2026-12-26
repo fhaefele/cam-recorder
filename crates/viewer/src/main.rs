@@ -1,5 +1,6 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod browser;
 mod inspect;
 mod outcome;
 mod play;
@@ -13,8 +14,8 @@ use std::{
 
 /// Inspect and play camera recordings.
 ///
-/// Recordings are played in the browser. The address is printed, and only this
-/// machine can open it.
+/// Recordings are played in the browser, which is opened. The address is also
+/// printed, and only this machine can use it.
 #[derive(Parser)]
 #[command(version, args_conflicts_with_subcommands = true)]
 struct Cli {
