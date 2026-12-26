@@ -141,6 +141,18 @@ fn a_delay_until_the_end_is_not_taken_for_a_skipped_pulse() {
     }
 }
 
+/// The second delay begins before the first one is over.
+#[test]
+fn a_camera_that_is_late_in_the_whole_of_a_short_recording_has_no_certain_image() {
+    let late = [2.31, 2.01, 1.72, 1.42, 1.12, 2.53, 2.23, 1.93, 1.64, 1.34];
+    let late = (0..).zip(late).map(|(pulse, late)| f64::from(pulse) + late);
+    let on_time = times(700.0, (0..10).map(f64::from));
+    let recorded = cameras([&on_time, &on_time, &times(700.0, late)]);
+    let alignment = align(700.0, &recorded).unwrap();
+    assert_eq!(shown(&alignment, 0), images(0, 10));
+    assert_eq!(shown(&alignment, 2), "? ? ? ? ? ? ? ? ? ?");
+}
+
 /// Measured on real cameras: the image after a skipped pulse comes 2.02 periods
 /// after the one before it, and the numbers of the frames have no gap.
 #[test]
