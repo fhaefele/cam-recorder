@@ -1,5 +1,9 @@
 use super::MAX_LINE_BYTES;
-use crate::{Event, EventBody, HostNanos, RecordingSummary, json::Fields, style::one_line};
+use crate::{
+    Event, EventBody, HostNanos, RecordingSummary,
+    json::{self, Fields},
+    style::one_line,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -20,7 +24,8 @@ use std::{
 ///
 /// A line with half of a surrogate pair, such as `\udcff`, counts as damaged.
 /// The Python recorder writes one for a path that is not UTF-8, and a Rust
-/// string cannot hold it.
+/// string cannot hold it. A line with a repeated key counts as damaged too,
+/// because its two values can contradict each other.
 ///
 /// After the last line, [`session_end`](Self::session_end) tells how the
 /// session ended.
@@ -344,7 +349,7 @@ impl<R: BufRead> LogReader<R> {
 
     fn parse(&mut self, line: &[u8]) -> Result<Record, LineProblem> {
         let malformed = |error: serde_json::Error| LineProblem::Malformed(error.to_string());
-        let fields: Fields = serde_json::from_slice(line).map_err(malformed)?;
+        let fields = json::object(line).map_err(malformed)?;
         if !matches!(fields.get("event"), Some(Value::String(_))) {
             return Err(LineProblem::Malformed("`event` is not a text".into()));
         }

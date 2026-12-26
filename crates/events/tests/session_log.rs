@@ -533,6 +533,32 @@ fn an_unreadable_line_makes_the_outcome_unknown_wherever_it_is() {
 }
 
 #[test]
+fn a_line_with_a_repeated_key_is_damaged() {
+    for (key, value) in [
+        ("\"saved_valid\":", "7"),
+        ("\"event_version\":", "1"),
+        ("\"event\":", "\"lifecycle\""),
+        // The same value twice was not written by a recorder either.
+        ("\"rejected\":", "2"),
+    ] {
+        let last = SESSION.lines().last().unwrap();
+        let repeated = last.replacen(key, &format!("{key}{value},{key}"), 1);
+        assert_ne!(repeated, last);
+        let log = SESSION.replace(last, &repeated);
+        let entry = LogReader::new(log.as_bytes()).last().unwrap();
+        assert!(
+            matches!(entry.content, Err(LineProblem::Malformed(_))),
+            "{entry:?}"
+        );
+        let line = SESSION.lines().count() as u64;
+        assert_eq!(
+            end_of(log),
+            SessionEnd::Unknown(UnknownEnd::Unreadable { line })
+        );
+    }
+}
+
+#[test]
 fn an_event_of_a_later_version_does_not_make_the_outcome_unknown() {
     let log = SESSION.replacen("\"lifecycle\"", "\"lens-changed\"", 1);
     assert!(matches!(end_of(log), SessionEnd::Stopped(_)));
