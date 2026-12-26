@@ -264,20 +264,73 @@ fn only_an_error_that_proves_it_means_that_nothing_was_linked() {
     }
 }
 
+/// A server can create the link, lose the answer and refuse the repeated
+/// request.
 #[test]
-fn a_refused_link_is_no_publication_although_the_name_leads_to_the_file() {
-    let scene = Scene::new();
-    let (temporary, published) = (incomplete(&scene), scene.run().join("s.h5"));
-    let gate: Gate = Arc::new(move |step, name| {
-        if (step, name) == (LINKED.0, OsStr::new(LINKED.1)) {
-            fs::hard_link(&temporary, &published)?;
-            return Err(Errno::NOSPC.into());
+fn the_final_name_decides_before_the_error_of_the_link() {
+    type Change = fn(&Scene) -> io::Result<()>;
+    fn give_name(scene: &Scene) -> io::Result<()> {
+        fs::hard_link(incomplete(scene), scene.run().join("s.h5"))
+    }
+    fn write_foreign(scene: &Scene) -> io::Result<()> {
+        fs::write(scene.run().join("s.h5"), FOREIGN)
+    }
+    fn give_other_name(scene: &Scene) -> io::Result<()> {
+        fs::hard_link(incomplete(scene), moved(scene))
+    }
+    fn close(scene: &Scene) -> io::Result<()> {
+        fs::set_permissions(scene.run(), Permissions::from_mode(0o000))
+    }
+    use Published::{No, Unclear, Yes};
+    // The result for an error that refuses the link, for a taken name and for
+    // any other error.
+    let mut cases: Vec<(&str, Change, [Published; 3])> = vec![
+        ("this file", give_name, [Yes, Yes, Yes]),
+        ("missing", |_| Ok(()), [No, Unclear, Unclear]),
+        ("other file", write_foreign, [No, No, Unclear]),
+        ("moved away", give_other_name, [Unclear; 3]),
+        (
+            "moved away and replaced",
+            |scene| give_other_name(scene).and_then(|()| write_foreign(scene)),
+            [Unclear; 3],
+        ),
+    ];
+    if !geteuid().is_root() {
+        cases.push(("unknown", close, [Unclear; 3]));
+    }
+    for (name, change, expected) in cases {
+        for (errno, expected) in [Errno::ROFS, Errno::EXIST, Errno::IO]
+            .into_iter()
+            .zip(expected)
+        {
+            let context = format!("{name}, {errno}");
+            let scene = Arc::new(Scene::new());
+            let changed = Arc::clone(&scene);
+            let gate: Gate = Arc::new(move |step, name| {
+                if (step, name) == (LINKED.0, OsStr::new(LINKED.1)) {
+                    change(&changed)?;
+                    return Err(errno.into());
+                }
+                Ok(())
+            });
+            let result = segment(&scene, &gate).publish();
+            fs::set_permissions(scene.run(), Permissions::from_mode(0o755)).unwrap();
+            if expected == Yes {
+                assert_eq!(result.unwrap(), scene.run().join("s.h5"), "{context}");
+                assert_eq!(names(&scene.run()), ["s.h5".to_owned()].into(), "{context}");
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert_eq!(error.step, PublishStep::Link, "{context}");
+            assert_eq!(error.state.published, expected, "{context}");
+            assert_eq!(fs::read(incomplete(&scene)).unwrap(), FINISHED, "{context}");
+            assert_eq!(
+                error.into_unpublished().is_some(),
+                expected == No,
+                "{context}"
+            );
         }
-        Ok(())
-    });
-    let error = segment(&scene, &gate).publish().unwrap_err();
-    assert_eq!(error.state.published, Published::No);
-    assert!(error.into_unpublished().is_some());
+    }
 }
 
 #[test]

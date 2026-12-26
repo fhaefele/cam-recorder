@@ -149,10 +149,10 @@ pub(crate) fn fingerprint(file: &File) -> io::Result<Fingerprint> {
 /// Why [`Directory::link`] failed.
 pub(crate) struct LinkError {
     pub source: io::Error,
-    /// The error proves that no link was created. Any other one can also mean
-    /// that the server of a network file system created it and that its answer
-    /// was lost. A taken name can be such a case too, because the request is
-    /// repeated.
+    /// The error proves that this request created no link. Any other one can
+    /// also mean that the server of a network file system created it and that
+    /// its answer was lost. A taken name can be such a case too, because the
+    /// request is repeated.
     pub refused: bool,
 }
 
