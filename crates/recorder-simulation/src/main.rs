@@ -15,10 +15,12 @@ use cam_recorder::{
 };
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::RecordStatus;
-use cam_recorder_requests::{Input, Keyboard};
+use cam_recorder_requests::Keyboard;
 use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use serde_json::json;
-use std::{collections::BTreeMap, env, ffi::OsString, io, process::ExitCode, thread};
+use std::{
+    collections::BTreeMap, env, ffi::OsString, io, process::ExitCode, thread, time::Duration,
+};
 
 /// Looks like an event, because that is the worst that a library can print.
 const VENDOR_LINES: &str = "NOTICE\u{1b}[2J board 0 opened\n{\"event\": \"finished\"}\n";
@@ -150,12 +152,10 @@ impl Cameras for Simulated {
             segments: self.scenario.number("segments").unwrap_or(1),
             last_is_invalid: self.scenario.has("last-invalid"),
             has_totals: !self.scenario.has("no-totals"),
+            waits_for_stop: self.scenario.has("until-stop"),
+            pause: Duration::from_millis(self.scenario.number("pause-ms").unwrap_or(0)),
         };
-        let wait = || {
-            // A stop that was asked for twice counts once.
-            while self.scenario.has("until-stop")
-                && !matches!(controls.inputs.recv(), Ok(Input::Stop(_)) | Err(_))
-            {}
+        let at_the_end = || {
             for _ in 0..self.scenario.number("worker-panics").unwrap_or(0) {
                 let worker = thread::Builder::new().name("worker".into());
                 let worker = worker.spawn(|| panic!("a synthetic\n\u{1b}[2Jfault"));
@@ -163,7 +163,7 @@ impl Cameras for Simulated {
                 assert!(matches!(joined, Ok(Err(_))));
             }
         };
-        let finished = session::record(&session, &plan, wait, status);
+        let finished = session::record(&session, &plan, &controls.inputs, at_the_end, status);
         let finished = finished.map_err(|error| problem(&error))?;
         assert!(!self.scenario.has("panics"), "a synthetic fault");
         // The recordings are complete, whatever the terminal says.

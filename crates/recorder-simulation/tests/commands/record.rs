@@ -419,6 +419,49 @@ fn a_limit_for_the_size_of_files_fails_a_session_like_a_full_disk() {
     );
 }
 
+/// The simulated session ends like the real one, so that tests of the commands
+/// cannot pass because it ignores a stop.
+#[test]
+fn a_stop_ends_a_session_between_two_recordings_and_is_its_reason() {
+    for (end, reason) in [
+        (Signal::INT, "ctrl-c"),
+        (Signal::TERM, "sigterm"),
+        (Signal::HUP, "sighup"),
+    ] {
+        let session = Session::new();
+        let scenario = "segments=100000 pause-ms=1 until-stop";
+        let child = start(scenario, &session)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_all(&session, "writer-complete", 2);
+        signal(&child, end);
+        assert_eq!(end_of(child).code(), Some(0));
+        let (recordings, ..) = session.recorded();
+        assert!(recordings.len() >= 2 && recordings.len() < 100_000);
+        let log = fs::read(session.run_directory().join("runtime.jsonl")).unwrap();
+        let events = lines(&log);
+        let mut stops = events
+            .iter()
+            .filter(|event| event["event"] == "shutdown-requested");
+        assert_eq!(stops.next().unwrap()["reason"], reason);
+    }
+}
+
+#[test]
+fn the_events_have_the_settings_of_the_session() {
+    let session = Session::with("recordings", 3);
+    let edge = "front_gpio_enabled = true\nfront_gpio_active_edge = \"falling\"";
+    session.change("front_gpio_enabled = true", edge);
+    let arguments = ["record", "--config", &session.config, "--json"];
+    let events = lines(&run("", &arguments).stdout);
+    let named = |name: &str| events.iter().find(|event| event["event"] == name).unwrap();
+    assert_eq!(named("startup")["recording_capacity"], 3);
+    let request = named("request");
+    let facts = ["source", "configured_input", "recording_capacity"].map(|key| &request[key]);
+    assert_eq!(facts, [&json!("front-gpi0"), &json!("falling"), &json!(3)]);
+}
+
 #[test]
 fn a_session_without_its_totals_is_no_success() {
     let session = Session::new();
