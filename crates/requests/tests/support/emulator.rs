@@ -170,6 +170,16 @@ impl Emulator {
         });
     }
 
+    /// Types something that means nothing all the time.
+    pub fn wait_for_key_mode_while_typing(&mut self) {
+        let start = Instant::now();
+        while self.features & 0b11 != 0b11 {
+            assert!(start.elapsed() < PATIENCE, "no key mode");
+            self.press("x");
+            self.exchange();
+        }
+    }
+
     pub fn wait_for_features(&mut self, features: u32) {
         self.wait_until("change of features", |this| this.features == features);
     }

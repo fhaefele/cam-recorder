@@ -5,7 +5,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, mpsc::Sender},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cam_recorder_config::KeyboardBinding;
@@ -29,10 +29,7 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(1);
 
 /// How often to look for the foreground, which not every shell announces, and to repeat
 /// a change of a terminal that has stalled.
-const RETRY: Timespec = Timespec {
-    tv_sec: 0,
-    tv_nsec: 200_000_000,
-};
+const RETRY: Duration = Duration::from_millis(200);
 
 /// Reads the keys of a terminal in a thread of its own.
 ///
@@ -120,7 +117,8 @@ impl Keyboard {
         let mut reader = Reader {
             mode: KeyMode::new(&terminal).map_err(change_failed)?,
             terminal,
-            state: State::Reading { complete: true },
+            state: State::Reading,
+            settle_at: None,
             keys: KeyReader::new(letter),
             pipe: continued.pipe,
             inputs: signals.inputs.clone(),
@@ -168,6 +166,9 @@ struct Reader {
     terminal: Terminal,
     mode: KeyMode,
     state: State,
+    /// When to call [`Self::settle`] again, unless the terminal has taken everything that
+    /// changes its mode.
+    settle_at: Option<Instant>,
     keys: KeyReader,
     pipe: &'static Pipe,
     inputs: Sender<Input>,
@@ -175,10 +176,7 @@ struct Reader {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
-    Reading {
-        /// Whether the terminal has taken everything that changes its mode.
-        complete: bool,
-    },
+    Reading,
     /// The terminal belongs to another job, normally the shell.
     Background,
     /// The terminal is gone or failed.
@@ -235,19 +233,21 @@ impl Reader {
     /// Returns when the keyboard is closed.
     fn watch(&mut self) -> io::Result<()> {
         loop {
-            let (wanted, timeout) = match self.state {
-                State::Reading { complete: true } => (PollFlags::IN, None),
-                State::Reading { complete: false } => (PollFlags::IN, Some(&RETRY)),
-                State::Background => (PollFlags::empty(), Some(&RETRY)),
-                State::Ended => (PollFlags::empty(), None),
+            let wanted = match self.state {
+                State::Reading => PollFlags::IN,
+                State::Background | State::Ended => PollFlags::empty(),
             };
+            // At most `RETRY`, which a `Timespec` can hold.
+            let timeout = self.settle_at.and_then(|time| {
+                Timespec::try_from(time.saturating_duration_since(Instant::now())).ok()
+            });
             let mut ready = [
                 PollFd::from_borrowed_fd(self.pipe.as_fd(), PollFlags::IN),
                 PollFd::from_borrowed_fd(self.terminal.as_fd(), wanted),
             ];
             // A closed terminal is always ready.
             let watched = if self.state == State::Ended { 1 } else { 2 };
-            let count = match poll(&mut ready[..watched], timeout) {
+            match poll(&mut ready[..watched], timeout.as_ref()) {
                 Err(Errno::INTR) => continue,
                 result => result?,
             };
@@ -259,7 +259,7 @@ impl Reader {
             if was_continued && self.pipe.read(&mut [0; 16])?.is_none() {
                 return Ok(());
             }
-            if was_continued || count == 0 {
+            if was_continued || self.settle_at.is_some_and(|time| time <= Instant::now()) {
                 self.settle();
             }
         }
@@ -292,20 +292,23 @@ impl Reader {
     /// stalled, that is tried again later, and keys are still read.
     fn settle(&mut self) {
         if self.state == State::Ended {
+            self.settle_at = None;
             return;
         }
+        self.settle_at = Some(Instant::now() + RETRY);
         if !self.terminal.is_in_foreground() {
             self.state = State::Background;
             let _ = undo();
             return;
         }
-        self.state = match self.mode.apply(AT_ONCE) {
-            Ok(()) => State::Reading { complete: true },
-            Err(Errno::TIMEDOUT) => State::Reading { complete: false },
-            Err(_) if self.terminal.is_closed() => return self.closed(MonotonicNanos::now()),
-            Err(_) if !self.terminal.is_in_foreground() => State::Background,
-            Err(error) => return self.fail(&io::Error::from(error)),
-        };
+        self.state = State::Reading;
+        match self.mode.apply(AT_ONCE) {
+            Ok(()) => self.settle_at = None,
+            Err(Errno::TIMEDOUT) => {}
+            Err(_) if self.terminal.is_closed() => self.closed(MonotonicNanos::now()),
+            Err(_) if !self.terminal.is_in_foreground() => self.state = State::Background,
+            Err(error) => self.fail(&io::Error::from(error)),
+        }
     }
 
     fn closed(&mut self, detected: MonotonicNanos) {
@@ -468,7 +471,8 @@ mod tests {
         let reader = Reader {
             terminal: terminal.clone(),
             mode,
-            state: State::Reading { complete: true },
+            state: State::Reading,
+            settle_at: None,
             keys: KeyReader::new('r'),
             pipe: Pipe::broken(),
             inputs,

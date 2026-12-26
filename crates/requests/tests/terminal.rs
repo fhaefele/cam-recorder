@@ -549,7 +549,7 @@ fn a_stalled_terminal_is_changed_as_soon_as_it_reads_again() {
     std::thread::sleep(Duration::from_millis(400));
     // As if another program had used the terminal.
     terminal.features = 0;
-    terminal.wait_for_key_mode();
+    terminal.wait_for_key_mode_while_typing();
     request(&mut terminal);
 }
 
