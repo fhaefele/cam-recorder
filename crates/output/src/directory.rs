@@ -222,7 +222,12 @@ impl Nearest {
                 Err(Errno::ACCESS) => continue,
                 Err(error) => return Err(name_path(path, error.into())),
             };
-            Directory::new(opened, path.clone(), &self.directory.gate)?
+            let directory = Directory::new(opened, path.clone(), &self.directory.gate)?;
+            if directory.identity.device != self.directory.identity.device {
+                // The system did not tell this earlier.
+                break;
+            }
+            directory
                 .sync()
                 .or_else(|error| match Errno::from_io_error(&error) {
                     // The probe refuses such a file system, so no recorder has
@@ -626,14 +631,13 @@ impl Directory {
     }
 
     pub fn state_of(&self, name: &str, file: &File) -> NameState {
-        let name = OsStr::new(name);
-        match self.pass(Step::Examine, name) {
-            Ok(()) => self.state_of_entry(name, file),
-            Err(_) => NameState::Unknown,
-        }
+        self.state_of_entry(OsStr::new(name), file)
     }
 
     fn state_of_entry(&self, name: &OsStr, file: &File) -> NameState {
+        if self.pass(Step::Examine, name).is_err() {
+            return NameState::Unknown;
+        }
         match (self.lookup(name), identity(file)) {
             (Ok(None), _) => NameState::Missing,
             (Ok(Some(found)), Ok(own)) if found == own => NameState::ThisFile,
@@ -718,11 +722,21 @@ const DELETED: &[u8] = b" (deleted)";
 pub(crate) fn location(handle: &File) -> Option<PathBuf> {
     let text: CString = fs::readlink(handle_path(handle), Vec::new()).ok()?;
     let path = PathBuf::from(OsStr::from_bytes(text.as_bytes()));
-    let leads_here = match fs::lstat(&path) {
-        Ok(found) => Identity::from(found) == identity(handle).ok()?,
+    let is_known = match leads_to(&path, handle) {
+        Ok(leads_here) => leads_here,
         Err(error) => error == Errno::ACCESS && !text.as_bytes().ends_with(DELETED),
     };
-    leads_here.then_some(path)
+    is_known.then_some(path)
+}
+
+/// Whether the path leads to the open file or directory. Fails if this process
+/// cannot follow it.
+pub(crate) fn leads_to(path: &Path, handle: &File) -> Result<bool, Errno> {
+    match fs::lstat(path) {
+        Ok(found) => Ok(Identity::from(found) == fs::fstat(handle)?.into()),
+        Err(Errno::NOENT) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// How many names the file has.
@@ -761,7 +775,7 @@ fn is_hidden(name: &OsStr) -> bool {
         number.is_some_and(|number| {
             length.contains(&number.len())
                 && number.iter().all(|digit| digits.contains(digit))
-                && (length.start() == length.end() || number[0] != b'0')
+                && (length.start() == length.end() || number == b"0" || number[0] != b'0')
         })
     })
 }

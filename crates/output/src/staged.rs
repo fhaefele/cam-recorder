@@ -170,7 +170,8 @@ impl Staged {
             return Err(second_name());
         }
         match &state.data {
-            DataLocation::At(path) => Ok(path.clone()),
+            DataLocation::At(path) if path.ends_with(&name.text) => Ok(path.clone()),
+            DataLocation::At(_) => Err(directory::replaced(&name.text)),
             DataLocation::Unknown | DataLocation::Lost => {
                 Err(io::Error::other("the system gives no path for it"))
             }
@@ -279,6 +280,19 @@ impl Staged {
 
     /// Finds out what is true of the file now and where its directory is.
     fn state(&self) -> (FileState, Option<PathBuf>) {
+        // Another program can move a name or the directory between two looks. The
+        // path then leads elsewhere, and only a new look tells what is true.
+        for _ in 0..3 {
+            if let (state, directory, true) = self.look() {
+                return (state, directory);
+            }
+        }
+        let (state, directory, _) = self.look();
+        (state, directory)
+    }
+
+    /// Looks at everything once. The last value tells whether it goes together.
+    fn look(&self) -> (FileState, Option<PathBuf>, bool) {
         let final_name = self.name_state(&self.final_name);
         let temporary_name = self.name_state(&self.temporary_name);
         // Asked after the names, because the directory can move meanwhile and
@@ -295,9 +309,15 @@ impl Staged {
         if self.published == Published::Yes {
             own.reverse();
         }
-        let path = own
+        let named = own
             .first()
-            .and_then(|name| Some(directory.as_ref()?.join(&name.text)))
+            .and_then(|name| Some(directory.as_ref()?.join(&name.text)));
+        // A path that this process may not follow can still be right.
+        let leads_elsewhere =
+            |path: &PathBuf| matches!(directory::leads_to(path, &self.file), Ok(false));
+        let goes_together = !named.as_ref().is_some_and(leads_elsewhere);
+        let path = named
+            .filter(|_| goes_together)
             .or_else(|| self.handles().find_map(directory::location));
         let state = FileState {
             published: self.published,
@@ -318,6 +338,6 @@ impl Staged {
                 Durability::NotSynced
             },
         };
-        (state, directory)
+        (state, directory, goes_together)
     }
 }

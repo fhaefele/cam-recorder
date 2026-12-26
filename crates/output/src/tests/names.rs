@@ -301,6 +301,60 @@ fn the_path_of_a_recording_never_leads_to_another_one() {
     assert_eq!(fs::read(path).unwrap(), FINISHED);
 }
 
+/// Another program changes the names again and again while they are examined.
+#[test]
+fn names_that_change_while_they_are_examined_are_examined_again() {
+    for repeat in [false, true] {
+        let scene = Scene::new();
+        let run = scene.run();
+        let directory = run.clone();
+        let state = Mutex::new((false, false));
+        let gate: Gate = Arc::new(move |step, name| {
+            let mut state = state.lock().unwrap();
+            let (removed, moved) = &mut *state;
+            let (published, incomplete) =
+                (directory.join("s.h5"), directory.join("s.incomplete.h5"));
+            if step == Step::RemoveFile && name == "s.incomplete.h5" {
+                *removed = true;
+            } else if step == Step::Examine && *removed && name == "s.incomplete.h5" && !*moved {
+                fs::rename(&published, &incomplete)?;
+                fs::write(&published, FOREIGN)?;
+                *moved = true;
+            } else if step == Step::Examine && *moved && repeat {
+                // The recording gets the name that is examined, and loses it before
+                // the next look.
+                let examined = directory.join(name);
+                let other = if name == "s.h5" {
+                    incomplete
+                } else {
+                    published
+                };
+                let aside = directory.join("aside");
+                if fs::read(&examined)? == FOREIGN {
+                    fs::rename(&examined, &aside)?;
+                    fs::rename(&other, &examined)?;
+                    fs::rename(&aside, &other)?;
+                }
+            }
+            Ok(())
+        });
+        match segment(&scene, &gate).publish() {
+            Ok(path) => {
+                assert!(repeat);
+                assert_eq!(path, run.join("s.h5"));
+                assert_eq!(fs::read(path).unwrap(), FINISHED);
+            }
+            Err(error) => {
+                assert_eq!(error.step, PublishStep::Confirm);
+                if !repeat {
+                    assert_eq!(error.state.final_name, NameState::OtherFile);
+                }
+                assert_names_data(&error, &run.join("s.incomplete.h5"));
+            }
+        }
+    }
+}
+
 /// The run directory was moved, so its old path leads nowhere.
 #[test]
 fn errors_name_where_things_are_after_a_move() {
@@ -889,6 +943,7 @@ fn a_hidden_name_that_goes_with_the_open_file_is_no_leftover() {
         (".nfs00000000000a1b2c0000000f", 0),
         (".fuse_hidden0000002a00000001", 0),
         (".__smb00AF", 0),
+        (".__smbfile_silly0", 0),
         (".__smbfile_silly1f", 0),
         // Somebody chose these.
         (".other", 1),
@@ -1095,4 +1150,18 @@ fn every_new_name_is_synced_at_once() {
             "{step:?} {name}"
         );
     }
+}
+
+#[test]
+fn a_directory_above_is_left_out_once_its_other_disk_is_known() {
+    let gate: Gate = Arc::new(|step, name| match step {
+        Step::SyncDirectory if name.is_empty() => Err(Errno::IO.into()),
+        _ => Ok(()),
+    });
+    // Linux mounts it apart from the root.
+    let mut nearest = Directory::open_nearest(Path::new("/dev"), &gate).unwrap();
+    let root = nearest.above.last_mut().unwrap();
+    assert_ne!(root.device, None);
+    root.device = None;
+    nearest.sync().unwrap();
 }
