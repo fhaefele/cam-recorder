@@ -189,6 +189,10 @@ impl Emulator {
         self.wait_until("change of features", |this| this.features == features);
     }
 
+    pub fn wait_for_processed_output(&mut self) {
+        self.wait_until("processed output", Self::processes_output);
+    }
+
     pub fn wait_for_changed_settings(&mut self) {
         self.wait_until("changed settings", Self::is_changed);
     }
@@ -253,6 +257,13 @@ impl Emulator {
         let terminal = self.program_side.as_ref().unwrap();
         let mut settings = tcgetattr(terminal).unwrap();
         settings.special_codes[SpecialCodeIndex::VMIN] = count;
+        tcsetattr(terminal, OptionalActions::Now, &settings).unwrap();
+    }
+
+    pub fn stop_processing_output(&self) {
+        let terminal = self.program_side.as_ref().unwrap();
+        let mut settings = tcgetattr(terminal).unwrap();
+        settings.output_modes -= OutputModes::OPOST;
         tcsetattr(terminal, OptionalActions::Now, &settings).unwrap();
     }
 

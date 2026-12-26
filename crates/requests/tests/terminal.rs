@@ -358,6 +358,20 @@ fn settings_that_another_program_leaves_do_not_cost_a_request() {
 }
 
 #[test]
+fn pastes_are_marked_again_after_another_program_ended_that() {
+    let mut terminal = Emulator::start_in("", Protocol::Complete, 0, true);
+    terminal.wait_for("open");
+    terminal.reset_settings();
+    terminal.features = 0;
+    terminal.marks_pastes = false;
+    terminal.wait_for_key_mode();
+    assert!(terminal.marks_pastes);
+    terminal.press(CTRL_C);
+    assert!(terminal.wait_for_end().success());
+    terminal.wait_for_normal_mode();
+}
+
+#[test]
 fn single_keys_arrive_after_another_program_read_in_blocks() {
     let mut terminal = open("");
     terminal.read_in_blocks(64);
@@ -540,6 +554,18 @@ fn a_recorder_in_the_background_leaves_none_of_its_own_settings() {
     terminal.signal_job(Signal::STOP);
     terminal.wait_for("job stopped");
     assert!(terminal.is_changed());
+    terminal.press("bg as it is\n");
+    terminal.wait_for("job in background");
+    terminal.wait_for_normal_mode();
+}
+
+#[test]
+fn changed_output_settings_do_not_keep_the_key_mode_in_the_background() {
+    let mut terminal = open("shell ");
+    terminal.stop_processing_output();
+    terminal.wait_for_processed_output();
+    terminal.signal_job(Signal::STOP);
+    terminal.wait_for("job stopped");
     terminal.press("bg as it is\n");
     terminal.wait_for("job in background");
     terminal.wait_for_normal_mode();

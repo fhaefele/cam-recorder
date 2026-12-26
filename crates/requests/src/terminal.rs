@@ -214,11 +214,11 @@ impl KeyMode {
     /// From now on, [`Self::apply`] turns on the protocol too, and marks pastes.
     pub fn use_protocol(&self, features_before: u32, marked_pastes: bool) {
         let mut sequences = Sequences {
-            change: format!("\x1b[={WANTED_FEATURES}u").into_bytes(),
+            // Also if pastes are marked already, because another program can end that.
+            change: format!("\x1b[={WANTED_FEATURES}u\x1b[?2004h").into_bytes(),
             undo: format!("\x1b[={features_before}u").into_bytes(),
         };
         if !marked_pastes {
-            sequences.change.extend(b"\x1b[?2004h");
             sequences.undo.extend(b"\x1b[?2004l");
         }
         // The terminal is asked once.
@@ -310,25 +310,16 @@ fn this_thread() -> i32 {
 }
 
 impl Mode {
-    /// Whether keys arrive as the recorder needs them.
-    fn is_in_force(&self) -> bool {
-        tcgetattr(self.terminal.as_fd()).is_ok_and(|now| self.reads_keys(&now))
-    }
-
-    fn reads_keys(&self, now: &Termios) -> bool {
-        let same_code = |code| now.special_codes[code] == self.settings.special_codes[code];
-        now.input_modes == self.settings.input_modes
-            && now.local_modes == self.settings.local_modes
-            && same_code(SpecialCodeIndex::VMIN)
-            && same_code(SpecialCodeIndex::VTIME)
-    }
-
     /// Whether nobody has changed the settings since the recorder did.
-    fn is_untouched(&self) -> bool {
+    fn is_in_force(&self) -> bool {
         tcgetattr(self.terminal.as_fd()).is_ok_and(|now| {
-            self.reads_keys(&now)
+            let same_code = |code| now.special_codes[code] == self.settings.special_codes[code];
+            now.input_modes == self.settings.input_modes
                 && now.output_modes == self.settings.output_modes
                 && now.control_modes == self.settings.control_modes
+                && now.local_modes == self.settings.local_modes
+                && same_code(SpecialCodeIndex::VMIN)
+                && same_code(SpecialCodeIndex::VTIME)
         })
     }
 
@@ -338,7 +329,7 @@ impl Mode {
             let is_ours = has_foreground(terminal) != Ok(false);
             // First, because it never waits. Another job sets the terminal as it needs it,
             // but nobody else needs what the recorder has set.
-            let settings = if is_ours || self.is_untouched() {
+            let settings = if is_ours || self.is_in_force() {
                 tcsetattr(terminal, OptionalActions::Now, &self.settings_before)
             } else {
                 Ok(())
