@@ -89,16 +89,18 @@ impl Available {
     /// matter whether images are in use at this time. [`replace_pool`] frees the
     /// memory after the cameras have stopped, and it measures again.
     ///
-    /// The answer describes a moment. Other programs can take or release memory
-    /// at any time, also during the measurement. A page of the pool that is
-    /// swapped in or out once in that time is not counted twice.
+    /// The memory is what the system has available now, plus the pages of the
+    /// pool that are in memory. These are counted before and after the available
+    /// memory is measured, and the lower number is used. The result is an
+    /// estimate: pages of the pool that are swapped in or out in the meantime can
+    /// make it wrong by their size, in either direction. Other programs change
+    /// the available memory at any time, too.
     pub fn measure_as_if_freed(
         system: &impl System,
         directory: &Path,
         pool: &ImagePool,
     ) -> Result<Self, MeasureError> {
-        // The available memory already contains the pages that were swapped out
-        // when it was measured. Counting before and after finds those that moved.
+        // The available memory already contains the pages that are swapped out.
         let resident_bytes = || pool.resident_bytes().map_err(MeasureError::Pool);
         let before = resident_bytes()?;
         let now = Self::measure(system, directory)?;

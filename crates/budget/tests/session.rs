@@ -475,7 +475,7 @@ fn swapped_pages_of_a_pool_are_not_counted_twice() {
 }
 
 #[test]
-fn pages_that_move_during_the_measurement_are_not_counted_twice() {
+fn a_single_page_that_moves_during_the_measurement_is_not_counted_twice() {
     /// Lets the system move a page after it has said how much memory there is.
     struct Moving<F>(F);
 
