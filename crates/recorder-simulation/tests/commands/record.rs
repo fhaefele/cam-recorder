@@ -178,14 +178,20 @@ fn a_panic_is_a_failure_with_a_reason() {
     assert!(errors.ends_with("(2 lines left out here)\n"));
 }
 
-/// The process ends while other lines still wait for the reader.
+/// The line still waits behind those of the camera library, for which the pipe
+/// has no more room, when the process ends.
 #[test]
 fn a_panic_that_ends_the_process_is_still_reported() {
     let session = Session::new();
-    let arguments = ["record", "--config", &session.config];
-    let output = run("camera-lines=300 aborts", &arguments);
-    assert!(!output.status.success());
-    let errors = text(&output.stderr);
+    let (mut reader, stderr) = pipe().unwrap();
+    let child = start("camera-lines=300 aborts", &session)
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    assert_eq!(end_of(child).signal(), Some(Signal::ABORT.as_raw()));
+    let mut errors = String::new();
+    reader.read_to_string(&mut errors).unwrap();
     let report = ": a synthetic fault in a callback\n";
     assert_eq!(errors.matches(report).count(), 1, "{errors}");
 }
