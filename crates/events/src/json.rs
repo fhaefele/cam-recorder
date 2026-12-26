@@ -63,6 +63,9 @@ pub(crate) fn object(text: &[u8]) -> Result<Fields, serde_json::Error> {
     }
 }
 
+/// Keys of events are shorter. A longer one is damage and would flood a terminal.
+const SHOWN_KEY_CHARS: usize = 80;
+
 /// A value without a repeated key.
 struct Unambiguous(Value);
 
@@ -121,7 +124,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
                     entry.insert(entries.next_value::<Unambiguous>()?.0);
                 }
                 Entry::Occupied(entry) => {
-                    let key = entry.key();
+                    let key: String = entry.key().chars().take(SHOWN_KEY_CHARS).collect();
                     return Err(Error::custom(format_args!("the key `{key}` is repeated")));
                 }
             }
@@ -161,6 +164,9 @@ mod tests {
             let error = object(text.as_bytes()).unwrap_err().to_string();
             assert!(error.contains("is repeated"), "{text}: {error}");
         }
+        let long = "k".repeat(100_000);
+        let error = object(format!(r#"{{"{long}":1,"{long}":2}}"#).as_bytes()).unwrap_err();
+        assert!(error.to_string().len() < 200);
         assert!(object(b"[1]").is_err());
         assert!(object(b"{} {}").is_err());
         assert!(object(br#"{"a":{"a":[{"a":1},{"a":2}]}}"#).is_ok());
