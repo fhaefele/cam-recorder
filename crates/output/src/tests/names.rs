@@ -711,6 +711,21 @@ fn stored_settings_without_a_known_path_stay() {
 }
 
 #[test]
+fn settings_that_lose_their_name_at_the_end_are_not_said_to_be_stored() {
+    let scene = Scene::new();
+    let (settings, moved) = (scene.run().join("effective-session.toml"), moved(&scene));
+    let to = moved.clone();
+    let removed = (Step::RemoveFile, "effective-session.toml.incomplete");
+    let gate = gate_after(removed, Step::SyncDirectory, move || {
+        fs::rename(&settings, &to)
+    });
+    let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
+    let error = run.save_settings(0, SETTINGS[0]).unwrap_err();
+    assert_eq!(error.retained, [Retained::At(moved)]);
+    assert!(!error.to_string().contains("it was stored"), "{error}");
+}
+
+#[test]
 fn a_stored_recording_without_a_known_path_is_reported() {
     for (finish, published) in FINISHES.into_iter().zip([Published::Yes, Published::No]) {
         let scene = Scene::new();
