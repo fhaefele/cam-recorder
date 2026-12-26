@@ -11,7 +11,7 @@ use cam_recorder_camera_supervisor::{CameraProcess, Event, Failure, Limits, Oper
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 
 use crate::{
-    session::{capture, group, next, simulated},
+    session::{capture, group, long_limits, next, simulated},
     support::{Bench, START, STOP, request},
 };
 
@@ -110,6 +110,30 @@ fn a_start_may_take_its_whole_time_while_leases_hold_all_slots() {
     });
 }
 
+/// The cameras start one after the other.
+#[test]
+fn a_start_may_take_longer_with_more_cameras() {
+    let limits = Limits {
+        start: Duration::ZERO,
+        start_camera: Duration::from_secs(2),
+        ..long_limits()
+    };
+    for (cameras, seconds, works) in [(2, 3, true), (1, 3, false)] {
+        let bench = Bench::new();
+        let script = Script {
+            faults: slow(Step::StartAcquisition, seconds),
+            ..bench.script()
+        };
+        let mut supervisor = bench.supervisor(simulated(script), limits.clone());
+        let mut process = supervisor.start().unwrap();
+        capture(&mut process, &request(cameras), 4, START).unwrap();
+        let first = group(&mut process);
+        assert_eq!(first.is_ok(), works, "{first:?}");
+        drop(first);
+        assert_eq!(process.finish().failure.is_none(), works);
+    }
+}
+
 /// The process waits for the last camera as long as it was asked to, and then its
 /// report names the silent one.
 #[test]
@@ -167,9 +191,12 @@ fn silence_of_all_cameras_is_a_report_of_the_process() {
     capture(&mut process, &request(2), 4, start).unwrap();
     group(&mut process).unwrap();
     group(&mut process).unwrap();
-    let event = next(&mut process).unwrap();
-    let Event::Fault(fault) = event else {
-        panic!("unexpected {event:?}");
+    let fault = loop {
+        match next(&mut process).unwrap() {
+            Event::Fault(fault) => break fault,
+            Event::Started(Ok(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
     };
     assert_eq!(
         fault.error().to_string(),

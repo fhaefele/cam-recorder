@@ -288,7 +288,10 @@ fn every_pulse_is_lowered_once_and_by_its_own_end() {
     assert!(bench.board().acknowledgement_high);
     recorder.send(ToCameras::Close);
     let mut rest = recorder.until_end();
-    rest.retain(|message| !matches!(message, FromCameras::Counters(_) | FromCameras::Closed(_)));
+    rest.retain(|message| {
+        use FromCameras::{Closed, Counters, Pulses};
+        !matches!(message, Counters(_) | Pulses(_) | Closed(_))
+    });
     note(rest);
     assert_eq!(acknowledgements, ["raised", "lowered"].repeat(3));
 }

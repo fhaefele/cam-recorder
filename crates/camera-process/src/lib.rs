@@ -12,7 +12,7 @@
 //! | main | open, start, stop, close | The recorder ends the process after its time limit. |
 //! | capture | images, one group at a time | The recorder misses groups. |
 //! | acknowledgement | the output | The recorder misses the answer. |
-//! | front input, counters | readings | The recorder misses samples. |
+//! | front input, counters, pulses | readings | The recorder misses samples. |
 //! | guards, one for each output | switching it off after the alarm | The process ends after its limit. |
 //! | copies | nothing | |
 //! | receiver, sender, watch | nothing | |
@@ -36,6 +36,7 @@ mod alarm;
 mod cameras;
 mod capture;
 mod copying;
+mod first_pulses;
 mod front_input;
 mod outbox;
 mod outputs;

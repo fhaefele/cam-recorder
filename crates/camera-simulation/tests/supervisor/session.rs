@@ -23,6 +23,7 @@ pub fn short_limits() -> Limits {
         open: limit,
         pool: limit,
         start: limit,
+        start_camera: Duration::ZERO,
         group: limit,
         stop: limit,
         acknowledgement: limit,
@@ -38,6 +39,7 @@ pub fn long_limits() -> Limits {
         open: PATIENCE,
         pool: PATIENCE,
         start: PATIENCE,
+        start_camera: PATIENCE,
         group: PATIENCE,
         stop: PATIENCE,
         acknowledgement: PATIENCE,
@@ -74,12 +76,12 @@ impl Bench {
     }
 }
 
-/// The next event that is not a report of the counters.
+/// The next event that is not a reading of counters, which come at any time.
 pub fn next(process: &mut CameraProcess<'_>) -> Result<Event, Failure> {
     let give_up = Instant::now() + PATIENCE;
     loop {
         match process.next(give_up)? {
-            Some(Event::Counters(_)) => {}
+            Some(Event::Counters(_) | Event::Pulses(_)) => {}
             Some(event) => return Ok(event),
             None => panic!("nothing arrived"),
         }

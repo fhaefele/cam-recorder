@@ -127,6 +127,8 @@ struct Open<C: Cameras> {
     cameras: Arc<C>,
     /// What the applied settings need.
     layout: Option<SlotLayout>,
+    /// As applied.
+    frame_rate_hz: f64,
     shortest_quiet: Duration,
     shortest_group_limit: Duration,
     capture: Option<Capture<C>>,
@@ -185,6 +187,7 @@ impl<D: CameraDriver> Session<D> {
                 self.state = State::Open(Open {
                     cameras,
                     layout: request.slot_layout(&opened.applied),
+                    frame_rate_hz: opened.applied.frame_rate_hz,
                     shortest_quiet: opened.shortest_quiet(),
                     shortest_group_limit: opened.shortest_group_limit(),
                     capture: None,
@@ -331,7 +334,7 @@ impl<C: Cameras> Open<C> {
         request: StartCapture,
     ) -> Result<(), CameraError> {
         self.cameras.start_acquisition()?;
-        let capture = Capture::start(&self.cameras, shared, pool, request);
+        let capture = Capture::start(&self.cameras, shared, pool, self.frame_rate_hz, request);
         let capture = self.capture.insert(capture.map_err(CameraError::failed)?);
         let limit = BASELINE_LIMIT.max(2 * request.quiet);
         let boundaries = capture.boundaries(limit);
@@ -355,7 +358,8 @@ impl<C: Cameras> Open<C> {
         }
         capture.expect_images(true);
         capture
-            .announce(boundaries)
+            .await_first_pulses()
+            .and_then(|()| capture.announce(boundaries))
             .map_err(|error| still_on(error, shared.outputs.turn_off(Output::Pulses)))
     }
 

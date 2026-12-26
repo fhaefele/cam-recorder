@@ -33,6 +33,7 @@
 //! whole computer.
 
 mod buffers;
+mod capacity;
 mod framing;
 mod hello;
 mod messages;
@@ -41,13 +42,16 @@ mod time;
 mod wire;
 
 pub use buffers::driver_buffers;
+pub use capacity::{
+    BoardConnection, CameraLimits, PciLink, RATE_MARGIN, TooMuchData, check_camera_link,
+};
 pub use framing::{MAX_MESSAGE_BYTES, MessageReader, MessageTooLong, ReadError, encode, send_all};
 pub use hello::{Hello, VERSION, WrongHello};
 pub use messages::{
     BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CaptureFault,
     CompletedGroup, CounterReading, CounterReport, Deliveries, FailedImage, Frame, FrameFacts,
-    FromCameras, ImageStatus, InputSample, OpenRequest, Opened, QuietBoundaries, ReleaseReport,
-    RequestedCamera, StartCapture, StopCapture, Switched, ToCameras,
+    FromCameras, ImageStatus, InputSample, OpenRequest, Opened, PulseReading, QuietBoundaries,
+    ReleaseReport, RequestedCamera, StartCapture, StopCapture, Switched, ToCameras,
 };
 pub use program::{ExitReason, Role};
 pub use time::MonotonicNanos;

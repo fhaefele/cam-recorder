@@ -4,7 +4,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        mpsc::{RecvTimeoutError, Sender, channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -12,7 +12,7 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     BoundaryReading, CameraError, CaptureFault, CompletedGroup, CounterReport, Deliveries, Frame,
-    FromCameras, MonotonicNanos, QuietBoundaries, StartCapture,
+    FromCameras, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture,
 };
 use cam_recorder_images::CameraPool;
 use cam_recorder_model::CameraName;
@@ -20,6 +20,7 @@ use cam_recorder_model::CameraName;
 use crate::{
     Cameras, CapturedImage,
     copying::{Copied, Copying},
+    first_pulses::FirstPulses,
     front_input,
     session::Shared,
     spawn,
@@ -28,6 +29,9 @@ use crate::{
 /// How often a thread that waits for the next group looks whether it should stop.
 const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a start waits at most until the first pulses are answered. At a rate
+/// that needs longer, a camera that skips pulses is a fault instead.
+const FIRST_PULSES_LIMIT: Duration = Duration::from_secs(1);
 
 /// The threads between a start and a stop of the acquisition.
 ///
@@ -36,8 +40,8 @@ const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
 pub struct Capture<C: Cameras> {
     context: Arc<Context<C>>,
     threads: Vec<JoinHandle<()>>,
-    /// Closing it ends the reading of the counters at once.
-    counters: Option<Sender<()>>,
+    /// Dropping them ends the threads that read counters at once.
+    readings: Vec<Sender<()>>,
 }
 
 #[derive(Debug)]
@@ -48,6 +52,9 @@ struct Context<C: Cameras> {
     /// Time between two readings of the counts.
     quiet: Duration,
     ending: AtomicBool,
+    frame_rate_hz: f64,
+    /// Whether all cameras have answered the first pulses one by one.
+    confirmed: AtomicBool,
     phase: Mutex<Phase>,
     deliveries: Mutex<BTreeMap<CameraName, Delivered>>,
     /// Counts how often the capture thread began to wait with nothing in hand.
@@ -80,6 +87,7 @@ impl<C: Cameras> Capture<C> {
         cameras: &Arc<C>,
         shared: &Arc<Shared>,
         pool: Arc<CameraPool>,
+        frame_rate_hz: f64,
         request: StartCapture,
     ) -> io::Result<Self> {
         let shapes = pool.layout().shapes();
@@ -92,13 +100,15 @@ impl<C: Cameras> Capture<C> {
             pool,
             quiet: request.quiet,
             ending: AtomicBool::new(false),
+            frame_rate_hz,
+            confirmed: AtomicBool::new(false),
             waits: AtomicU64::new(0),
             pulses_since: Mutex::new(None),
         });
         let mut capture = Self {
             context,
             threads: Vec::new(),
-            counters: None,
+            readings: Vec::new(),
         };
         match capture.spawn_all(request) {
             Ok(()) => Ok(capture),
@@ -113,12 +123,12 @@ impl<C: Cameras> Capture<C> {
         self.spawn("capture", move |context| {
             context.deliver_groups(request.group_limit);
         })?;
-        self.context.report_counters();
-        let (counters, closed) = channel();
-        self.counters = Some(counters);
-        self.spawn("read counters", move |context| {
-            context.watch_counters(&closed);
-        })?;
+        self.spawn_reading("read counters", COUNTER_INTERVAL, Context::report_counters)?;
+        self.spawn_reading(
+            "read pulses",
+            request.pulse_reading_interval,
+            Context::report_pulses,
+        )?;
         if request.watch_front_input {
             self.spawn("read front input", |context| {
                 let stopped = || context.ending();
@@ -126,6 +136,32 @@ impl<C: Cameras> Capture<C> {
             })?;
         }
         Ok(())
+    }
+
+    /// Calls `read` before anything else happens, then in this interval and once more
+    /// at the end.
+    fn spawn_reading(
+        &mut self,
+        name: &str,
+        interval: Duration,
+        read: fn(&Context<C>),
+    ) -> io::Result<()> {
+        let (end, ended) = channel::<()>();
+        self.readings.push(end);
+        read(&self.context);
+        let mut next = Instant::now();
+        self.spawn(name, move |context| {
+            loop {
+                // A reading that took too long is not made up for.
+                next = (next + interval).max(Instant::now());
+                let rest = next.saturating_duration_since(Instant::now());
+                let ended = ended.recv_timeout(rest) != Err(RecvTimeoutError::Timeout);
+                read(context);
+                if ended {
+                    return;
+                }
+            }
+        })
     }
 
     fn spawn(
@@ -181,6 +217,25 @@ impl<C: Cameras> Capture<C> {
         }
     }
 
+    /// Waits until the first pulses are answered, which are running now. An error of
+    /// the capture until then is the answer to the request to start.
+    pub fn await_first_pulses(&self) -> Result<(), CameraError> {
+        // Three images take five periods if only every second pulse is answered.
+        let limit = Duration::try_from_secs_f64(8.0 / self.context.frame_rate_hz);
+        let limit = limit.map_or(FIRST_PULSES_LIMIT, |limit| {
+            (limit + Duration::from_millis(100)).min(FIRST_PULSES_LIMIT)
+        });
+        let give_up = Instant::now() + limit;
+        while !self.context.confirmed.load(SeqCst) && Instant::now() < give_up {
+            self.check()?;
+            if !self.context.sleep(Duration::from_millis(1)) {
+                let text = "the camera process is ending";
+                return Err(CameraError::NotPossibleNow(text.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
     /// Answers the request to start, unless the capture has failed until now. A
     /// later failure is reported after this answer.
     pub fn announce(&self, boundaries: QuietBoundaries) -> Result<(), CameraError> {
@@ -199,7 +254,7 @@ impl<C: Cameras> Capture<C> {
     /// Ends all threads. Afterwards no image is held.
     pub fn end(mut self) {
         self.context.ending.store(true, SeqCst);
-        self.counters = None;
+        self.readings.clear();
         for thread in self.threads.drain(..) {
             // A panic has raised the alarm already.
             let _ = thread.join();
@@ -272,11 +327,13 @@ impl<C: Cameras> Context<C> {
     }
 
     fn deliver_groups(&self, group_limit: Duration) {
+        let cameras = self.pool.layout().shapes().map(|(camera, _)| camera);
+        let mut first = FirstPulses::new(cameras, self.frame_rate_hz);
         let copying = Copying::new(self.pool.layout());
         let result: Result<(), CaptureFault> = thread::scope(|scope| {
             let helpers = copying.start_helpers(scope);
             let _helpers = helpers.map_err(CameraError::failed)?;
-            while self.deliver_group(group_limit, &copying)? {}
+            while self.deliver_group(group_limit, &copying, &mut first)? {}
             Ok(())
         });
         if let Err(error) = result {
@@ -296,6 +353,7 @@ impl<C: Cameras> Context<C> {
         &'a self,
         limit: Duration,
         copying: &Copying<'a, C::Image<'a>>,
+        first: &mut FirstPulses,
     ) -> Result<bool, CaptureFault> {
         // All cameras come before the first copy. A copy in between would delay
         // the later cameras and make their driver buffers run out.
@@ -311,6 +369,14 @@ impl<C: Cameras> Context<C> {
             return result.map(|()| true);
         }
         let pulse_count = self.cameras.pulse_count().ok();
+        for (&camera, frame) in &frames {
+            if let Frame::Delivered(facts) = frame {
+                first.add(camera, facts)?;
+            }
+        }
+        if first.are_confirmed() {
+            self.confirmed.store(true, SeqCst);
+        }
 
         // Until a slot is free the images stay in the buffers of the driver, so a
         // short delay of the recorder loses nothing.
@@ -440,17 +506,11 @@ impl<C: Cameras> Context<C> {
         Ok(false)
     }
 
-    fn watch_counters(&self, closed: &Receiver<()>) {
-        let mut next = Instant::now();
-        loop {
-            next += COUNTER_INTERVAL;
-            let rest = next.saturating_duration_since(Instant::now());
-            let ended = closed.recv_timeout(rest) != Err(RecvTimeoutError::Timeout);
-            self.report_counters();
-            if ended {
-                return;
-            }
-        }
+    fn report_pulses(&self) {
+        let before = MonotonicNanos::now();
+        let count = self.cameras.pulse_count().ok();
+        let reading = PulseReading { before, count };
+        self.shared.out.send(FromCameras::Pulses(reading));
     }
 
     fn report_counters(&self) {

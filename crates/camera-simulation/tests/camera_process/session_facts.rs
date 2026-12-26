@@ -13,6 +13,7 @@ use cam_recorder_events::{FrameIdSource, FrameSource, FrameStatus, ObservationFa
 use cam_recorder_model::CameraName::Camera2;
 
 use crate::{
+    counts::take_seven,
     recorder::Recorder,
     support::{START, pool},
 };
@@ -96,7 +97,7 @@ fn the_messages_have_what_the_budget_and_an_event_of_a_fault_need() {
     let mut recorder = Recorder::start(Script {
         incidents: vec![Incident::CorruptImage {
             camera: Camera2,
-            pulse: 2,
+            pulse: 8,
         }],
         ..Script::default()
     });
@@ -106,21 +107,19 @@ fn the_messages_have_what_the_budget_and_an_event_of_a_fault_need() {
     // 150 ms of both cameras.
     assert_eq!(budget.acquisition_buffer_bytes, 2 * 30 * 40 * 20);
 
-    let pool = pool(request.slot_layout(&opened.applied).unwrap(), 4);
+    let pool = pool(request.slot_layout(&opened.applied).unwrap(), 6);
     recorder.hand_over(&pool);
     recorder.grant(&pool);
     recorder.send(ToCameras::Start(START));
-    let fault = loop {
-        match recorder.next() {
-            FromCameras::Fault(fault) => break fault,
-            FromCameras::Group(_) | FromCameras::Started(Ok(_)) => {}
-            other => panic!("unexpected {other:?}"),
-        }
+    take_seven(&mut recorder, &pool);
+    recorder.group(&pool);
+    let FromCameras::Fault(fault) = recorder.next() else {
+        panic!("no fault");
     };
     let expected = ObservationFault {
         camera_id: "right".to_owned(),
-        previous_frame_id: Some(1),
-        frame_id: Some(2),
+        previous_frame_id: Some(7),
+        frame_id: Some(8),
         source: FrameSource::FramegrabberSdk,
         frame_id_source: FrameIdSource::SdkDmaNumber,
         status: FrameStatus::Corrupt,
