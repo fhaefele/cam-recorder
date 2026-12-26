@@ -32,8 +32,37 @@ fn an_audit_refutes_a_segment_that_is_being_written() {
     assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
     let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
     assert_eq!(clearance.recording_number(), 1);
-    rig.selector.release(clearance.into_slot());
+    rig.selector.release(clearance).unwrap();
     assert_eq!(rig.selector.capacity().outstanding_segments, 0);
+}
+
+/// The pool has room for one window per slot, so a slot with images is in use.
+#[test]
+fn a_slot_is_free_only_without_its_images() {
+    let mut rig = Rig::new(2, 1, 1, 2);
+    for published in [true, false] {
+        rig.groups(1);
+        rig.trigger();
+        rig.groups(1);
+        let Handoff {
+            slot,
+            segment,
+            provisional_outcome: outcome,
+        } = rig.selector.hand_over().unwrap();
+        if published {
+            let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+            let StillHeld(clearance) = rig.selector.release(clearance).unwrap_err();
+            assert_eq!(rig.selector.capacity().outstanding_segments, 1);
+            drop(segment);
+            rig.selector.release(clearance).unwrap();
+        } else {
+            let StillHeld(slot) = rig.selector.abandon(slot).unwrap_err();
+            assert_eq!(rig.selector.capacity().outstanding_segments, 1);
+            drop(segment);
+            rig.selector.abandon(slot).unwrap();
+        }
+        assert_eq!(rig.selector.capacity().outstanding_segments, 0);
+    }
 }
 
 /// A frame that comes before its pulse shows that the expected time was wrong,

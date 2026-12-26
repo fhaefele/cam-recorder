@@ -105,8 +105,8 @@ fn frames_of_another_pulse_are_taken_out_of_a_finished_window() {
         let (segment, outcome) = rig.publish();
         assert_eq!(incomplete_cause(&outcome), SKIPPED);
         assert_eq!(frame_ids(&segment), [vec![1, 2], vec![1]]);
-        assert!(segment.cameras[0].accounting.missing_positions.is_empty());
-        assert_eq!(segment.cameras[1].accounting.missing_positions, [1]);
+        assert!(segment.cameras()[0].accounting.missing_positions.is_empty());
+        assert_eq!(segment.cameras()[1].accounting.missing_positions, [1]);
         drop(segment);
         assert_eq!(rig.ledger.groups(), 0);
     }
@@ -152,7 +152,7 @@ fn a_group_without_a_camera_is_never_part_of_a_segment() {
         let _ = rig.end();
         let (segment, outcome) = rig.publish();
         assert_eq!(incomplete_cause(&outcome), reason);
-        let kept = segment.cameras.iter().map(|camera| camera.frames.len());
+        let kept = segment.cameras().iter().map(|camera| camera.frames.len());
         // The other camera was on time. After a gap that is not known.
         assert_eq!(kept.collect::<Vec<_>>(), [3 - gaps, 2]);
     }
@@ -389,7 +389,7 @@ fn losses_are_listed_with_their_position() {
         ]
     );
     assert_eq!(outcome.failure_cause().unwrap(), loss_texts(&outcome)[0]);
-    let accounting = &segment.cameras[0].accounting;
+    let accounting = &segment.cameras()[0].accounting;
     assert_eq!(accounting.missing_positions, [1, 2]);
     assert_eq!(
         (
@@ -590,7 +590,7 @@ fn an_unfinished_window_is_incomplete() {
         let losses = loss_texts(&outcome);
         assert_eq!(losses.len(), 1 + usize::from(reason.is_some()));
         assert_eq!(losses.last(), Some(&format!("capture incomplete: {cause}")));
-        for camera in &segment.cameras {
+        for camera in segment.cameras() {
             assert_eq!(camera.frames.len(), 3);
             assert_eq!(camera.accounting.missing_positions, [3, 4, 5]);
         }

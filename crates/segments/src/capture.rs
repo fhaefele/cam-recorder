@@ -4,7 +4,7 @@ use crate::{
 };
 use cam_recorder_events::{HostNanos, SegmentRef};
 use cam_recorder_model::SegmentWindow;
-use std::{collections::VecDeque, ops::Range};
+use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 /// An accepted segment that still belongs to the selector.
 pub(crate) struct Capture<H> {
@@ -165,6 +165,7 @@ impl<H> Capture<H> {
                 })
                 .collect(),
             rejections,
+            in_use: Arc::new(()),
         };
         (segment, claim)
     }

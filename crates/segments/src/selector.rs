@@ -1,7 +1,8 @@
 use crate::{
     Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
     Group, Handoff, NoAcknowledgementExpected, NotCleared, NotReady, NotRecording, Obstacle,
-    OutputSwitch, Rejection, RestartRefused, SegmentOutcome, Slot, Ticket, TriggerRequest,
+    OutputSwitch, Rejection, RestartRefused, SegmentOutcome, Slot, StillHeld, Ticket,
+    TriggerRequest,
     acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
     publication::{Outstanding, Standing},
@@ -9,7 +10,7 @@ use crate::{
 };
 use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, RejectionReason};
 use cam_recorder_timing::{PulseCountError, QuietBoundary};
-use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
+use std::{collections::VecDeque, num::NonZeroU64, sync::Arc, time::Duration};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -85,7 +86,8 @@ pub enum Waiting {
 ///
 /// Every segment that was handed over is published with
 /// [`clear_for_publication`](Self::clear_for_publication) and ends with
-/// [`release`](Self::release), in any of these phases.
+/// [`release`](Self::release), in any of these phases. If it cannot be
+/// published, it ends with [`abandon`](Self::abandon).
 pub struct Selector<H> {
     camera_ids: Vec<String>,
     capacity: NonZeroU64,
@@ -532,6 +534,7 @@ impl<H> Selector<H> {
         self.handed_over.push(Outstanding {
             recording_number,
             standing: Standing::Current(claim),
+            in_use: Arc::downgrade(&segment.in_use),
         });
         Ok(Handoff {
             slot: Slot { recording_number },
@@ -568,12 +571,38 @@ impl<H> Selector<H> {
         }
     }
 
-    /// The segment is reported and its images are released.
-    pub fn release(&mut self, slot: Slot) {
-        let number = slot.recording_number;
+    /// The segment is published and reported. Its slot is free once the
+    /// [`Segment`](crate::Segment) with its images is dropped, so do that before.
+    pub fn release(&mut self, clearance: Clearance) -> Result<(), StillHeld<Clearance>> {
+        if self.free(clearance.recording_number()) {
+            Ok(())
+        } else {
+            Err(StillHeld(clearance))
+        }
+    }
+
+    /// Like [`release`](Self::release) for a segment that is not published, for
+    /// example because it could not be written.
+    pub fn abandon(&mut self, slot: Slot) -> Result<(), StillHeld<Slot>> {
+        if self.free(slot.recording_number) {
+            Ok(())
+        } else {
+            Err(StillHeld(slot))
+        }
+    }
+
+    /// Returns false while the images of the segment are held.
+    fn free(&mut self, recording_number: u64) -> bool {
+        let is_held = |segment: &Outstanding| {
+            segment.recording_number == recording_number && segment.in_use.strong_count() > 0
+        };
+        if self.handed_over.iter().any(is_held) {
+            return false;
+        }
         self.handed_over
-            .retain(|segment| segment.recording_number != number);
+            .retain(|segment| segment.recording_number != recording_number);
         self.finish_draining();
+        true
     }
 
     /// Stops accepting requests for good. An open capture goes on.

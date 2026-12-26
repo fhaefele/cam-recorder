@@ -135,6 +135,7 @@ pub struct Rig {
     pub next_group: u64,
     rate: FrameRate,
     clock: u64,
+    published: Vec<Clearance>,
 }
 
 impl Rig {
@@ -177,6 +178,7 @@ impl Rig {
             next_group: 0,
             rate,
             clock,
+            published: Vec::new(),
         }
     }
 
@@ -337,19 +339,25 @@ impl Rig {
 
     /// Accepts a request and finishes its acknowledgement.
     pub fn trigger(&mut self) {
+        for clearance in std::mem::take(&mut self.published) {
+            if let Err(StillHeld(clearance)) = self.selector.release(clearance) {
+                self.published.push(clearance);
+            }
+        }
         let request = self.key_press();
         assert_eq!(answer(&self.decide(request)), "accepted");
         self.low();
     }
 
-    /// The oldest segment with its final outcome. Its slot is free again.
+    /// The oldest segment with its final outcome. The next
+    /// [`trigger`](Self::trigger) frees its slot if it is dropped by then.
     pub fn publish(&mut self) -> (Segment<Image>, SegmentOutcome) {
         let handoff = self.selector.hand_over().unwrap();
         let written = &handoff.provisional_outcome;
         let cleared = self.selector.clear_for_publication(handoff.slot, written);
         let clearance = cleared.unwrap();
         let outcome = clearance.outcome().clone();
-        self.selector.release(clearance.into_slot());
+        self.published.push(clearance);
         (handoff.segment, outcome)
     }
 
@@ -402,7 +410,7 @@ pub fn frame_ids(segment: &Segment<Image>) -> Vec<Vec<u64>> {
         let ids = camera.frames.iter().map(|frame| frame.frame_id);
         ids.map(|id| id - SETTLED_ID).collect()
     };
-    segment.cameras.iter().map(ids).collect()
+    segment.cameras().iter().map(ids).collect()
 }
 
 pub fn loss_texts(outcome: &SegmentOutcome) -> Vec<String> {

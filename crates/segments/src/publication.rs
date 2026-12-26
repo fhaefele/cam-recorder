@@ -1,5 +1,5 @@
 use crate::{Segment, SegmentOutcome, claim::Claim};
-use std::fmt;
+use std::{fmt, sync::Weak};
 
 /// A segment for the writer.
 #[derive(Debug)]
@@ -12,10 +12,10 @@ pub struct Handoff<H> {
     pub provisional_outcome: SegmentOutcome,
 }
 
-/// The recording slot of a segment that left the selector. Give it back with
-/// [`Selector::release`](crate::Selector::release) once the outcome is reported
-/// and all images are released. Keep it away from code that can fail, because a
-/// lost slot is never free again.
+/// The recording slot of a segment that left the selector. It becomes free with
+/// [`Selector::release`](crate::Selector::release) after the publication, or with
+/// [`Selector::abandon`](crate::Selector::abandon). Keep it away from code that
+/// can fail, because a lost slot is never free again.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "a lost slot reduces the recording capacity"]
 pub struct Slot {
@@ -52,7 +52,7 @@ impl Clearance {
         &self.outcome
     }
 
-    /// Ends the clearance after the publication, or for another attempt.
+    /// Gives up the clearance, to ask again or to abandon the segment.
     pub fn into_slot(self) -> Slot {
         self.slot
     }
@@ -79,10 +79,25 @@ impl fmt::Display for NotCleared {
 
 impl std::error::Error for NotCleared {}
 
+/// The slot cannot be free yet, because the [`Segment`] with its images still
+/// exists.
+#[derive(Debug)]
+pub struct StillHeld<T>(pub T);
+
+impl<T> fmt::Display for StillHeld<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the images of the recording are still in use")
+    }
+}
+
+impl<T: fmt::Debug> std::error::Error for StillHeld<T> {}
+
 /// A segment whose slot is held outside.
 pub(crate) struct Outstanding {
     pub recording_number: u64,
     pub standing: Standing,
+    /// Dead once the segment is dropped.
+    pub in_use: Weak<()>,
 }
 
 pub(crate) enum Standing {

@@ -1,7 +1,7 @@
 use crate::{Boundary, CameraAccounting, Frame, Loss, Rejections, TriggerRequest};
 use cam_recorder_events::{HostNanos, SegmentRef};
 use cam_recorder_model::SegmentWindow;
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 /// The images of an accepted segment and how it came about.
 ///
@@ -15,9 +15,18 @@ pub struct Segment<H> {
     pub identity: SegmentRef,
     pub window: SegmentWindow,
     pub trigger: TriggerEvidence,
-    /// One entry per camera, in the order given to the selector.
-    pub cameras: Vec<CameraFrames<H>>,
     pub rejections: Rejections,
+    pub(crate) cameras: Vec<CameraFrames<H>>,
+    /// Released after the images, so that the selector can tell.
+    pub(crate) in_use: Arc<()>,
+}
+
+impl<H> Segment<H> {
+    /// One entry per camera, in the order given to the selector. The images stay
+    /// here, because the slot of the segment is free only when they are released.
+    pub fn cameras(&self) -> &[CameraFrames<H>] {
+        &self.cameras
+    }
 }
 
 #[derive(Debug)]

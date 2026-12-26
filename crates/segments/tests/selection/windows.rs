@@ -72,7 +72,7 @@ proptest! {
         prop_assert!(segment.trigger.committed_ns > newest);
         let groups: Vec<u64> =
             (committed_after - u64::from(pre)..committed_after + u64::from(post)).collect();
-        for (camera, frames) in segment.cameras.iter().enumerate() {
+        for (camera, frames) in segment.cameras().iter().enumerate() {
             let images = frames.frames.iter().map(|frame| frame.image.as_ref().unwrap().key);
             let expected = groups.iter().map(|&group| (1, group, camera));
             prop_assert!(images.eq(expected));

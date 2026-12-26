@@ -102,7 +102,7 @@ impl Script {
                 let index = if word == "release" { 0 } else { newest };
                 let (slot, outcome) = self.writers.remove(index);
                 let cleared = rig.selector.clear_for_publication(slot, &outcome);
-                return rig.selector.release(cleared.unwrap().into_slot());
+                return rig.selector.release(cleared.unwrap()).unwrap();
             }
             "error" | "fatal" | "evidence" => {
                 let after = match word {
@@ -353,7 +353,7 @@ fn a_recovery_ends_only_with_a_free_slot() {
     rig.groups(1);
     let now = rig.now();
     assert_eq!(rig.selector.reopen(now), Err(NotReady::NoFreeSlot));
-    rig.selector.release(slot);
+    rig.selector.abandon(slot).unwrap();
     rig.selector.reopen(now).unwrap();
     assert!(rig.selector.is_eligible());
 }
@@ -369,7 +369,7 @@ fn nothing_opens_again_while_the_output_is_stuck() {
     rig.selector.acknowledged_low(stuck).unwrap();
     rig.groups(1);
     let slot = rig.selector.hand_over().unwrap().slot;
-    rig.selector.release(slot);
+    rig.selector.abandon(slot).unwrap();
     rig.selector.begin_tuning().unwrap();
     for (recovery, answer) in [(false, Err(NotReady::OutputNotLow)), (true, Ok(()))] {
         if recovery {

@@ -478,7 +478,7 @@ impl Session {
         assert_eq!(rows, std::mem::take(&mut self.rejections));
 
         let total = u64::from(expected.window.total_frames());
-        for (camera, frames) in segment.cameras.iter().enumerate() {
+        for (camera, frames) in segment.cameras().iter().enumerate() {
             let mut images = Vec::new();
             for (position, frame) in (0..).zip(&frames.frames) {
                 let group = expected.first_group + position;
@@ -534,8 +534,9 @@ impl Session {
             }
         };
         self.check_outcome(&segment, clearance.outcome(), &expected);
+        let StillHeld(clearance) = self.rig.selector.release(clearance).unwrap_err();
         drop(segment);
-        self.rig.selector.release(clearance.into_slot());
+        self.rig.selector.release(clearance).unwrap();
     }
 
     fn check_outcome(
@@ -547,10 +548,10 @@ impl Session {
         let incidents = &self.incidents[expected.acquisition as usize - 1];
         let total = expected.window.total_frames() as usize;
         let end = expected.first_group + total as u64;
-        let mut sizes = segment.cameras.iter().map(|camera| camera.frames.len());
+        let mut sizes = segment.cameras().iter().map(|camera| camera.frames.len());
         let full = sizes.all(|size| size == total);
         // Whether all frames that are here come from the pulses of their positions.
-        let cameras = segment.cameras.iter().enumerate();
+        let cameras = segment.cameras().iter().enumerate();
         let mut first_pulses = cameras.flat_map(|(camera, frames)| {
             let positions = 0..frames.frames.len() as u64;
             positions.map(move |position| {
@@ -582,7 +583,7 @@ impl Session {
                 assert!(is_spotless);
                 let pre = expected.window.pre_trigger_frames() as usize;
                 for (camera, boundary) in segment
-                    .cameras
+                    .cameras()
                     .iter()
                     .zip(&segment.trigger.boundary.frame_ids)
                 {

@@ -58,7 +58,8 @@
 //! With a recording capacity of `C`, the selector and the segments that it handed
 //! over never hold more than `C * (P + Q) + P` groups: one window per slot and the
 //! history for the next one. A group that waits for its proof is part of either,
-//! so waiting needs no room of its own.
+//! so waiting needs no room of its own. A slot can only be freed after the
+//! [`Segment`] with its images was dropped.
 
 mod accounting;
 mod acquisition;
@@ -78,7 +79,7 @@ pub use accounting::{CameraAccounting, Loss};
 pub use acquisition::AcquisitionStart;
 pub use fault::AfterFault;
 pub use group::{Boundary, Damage, DamageKind, Frame, Group};
-pub use publication::{Clearance, Handoff, NotCleared, Slot};
+pub use publication::{Clearance, Handoff, NotCleared, Slot, StillHeld};
 pub use refusal::{NoAcknowledgementExpected, NotReady, NotRecording, RestartRefused};
 pub use rejection::{MAX_REJECTION_ROWS, MAX_REJECTION_TEXT_BYTES, Rejection, Rejections};
 pub use request::{Admission, Commitment, Obstacle, Route, Ticket, TriggerRequest};
