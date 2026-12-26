@@ -6,7 +6,7 @@ use crate::{
 };
 use cam_recorder_events::{Fault, FaultEvidence, HostNanos};
 use cam_recorder_model::SegmentWindow;
-use cam_recorder_timing::{CameraTiming, FrameRate, QuietBoundary};
+use cam_recorder_timing::{CameraTiming, FrameRate, QuietBoundary, WrongBaseline};
 use std::collections::VecDeque;
 
 /// What one start of the pulses depends on. The rate and the timings are those
@@ -71,13 +71,13 @@ impl<H> Acquisition<H> {
     /// # Panics
     ///
     /// If there is no camera, or not one timing per camera.
-    pub fn new(cameras: usize, start: AcquisitionStart) -> Self {
+    pub fn new(cameras: usize, start: AcquisitionStart) -> Result<Self, WrongBaseline> {
         assert_eq!(
             start.cameras.len(),
             cameras,
             "every camera has its own timing"
         );
-        Self {
+        Ok(Self {
             window: start.window,
             failed: false,
             next_group: 0,
@@ -85,11 +85,11 @@ impl<H> Acquisition<H> {
             boundary: None,
             history: VecDeque::new(),
             evidence: Evidence {
-                pairing: Pairing::begin(start),
+                pairing: Pairing::begin(start)?,
                 frame_faults: Vec::new(),
                 faults: Vec::new(),
             },
-        }
+        })
     }
 
     pub const fn next_group(&self) -> u64 {

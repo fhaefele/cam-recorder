@@ -9,7 +9,7 @@ use crate::{
     rejection::RejectionHistory,
 };
 use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, RejectionReason};
-use cam_recorder_timing::{PulseCountError, QuietBoundary};
+use cam_recorder_timing::{PulseCountError, QuietBoundary, WrongBaseline};
 use std::{collections::VecDeque, num::NonZeroU64, sync::Arc, time::Duration};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
@@ -137,9 +137,9 @@ impl<H> Selector<H> {
         auto_recovery: bool,
         now: HostNanos,
         start: AcquisitionStart,
-    ) -> Self {
-        Self {
-            acquisition: Acquisition::new(camera_ids.len(), start),
+    ) -> Result<Self, WrongBaseline> {
+        Ok(Self {
+            acquisition: Acquisition::new(camera_ids.len(), start)?,
             camera_ids,
             capacity,
             auto_recovery,
@@ -152,7 +152,7 @@ impl<H> Selector<H> {
             output: Output::Ready,
             rejections: RejectionHistory::default(),
             opened: (now, RejectionReason::NotArmed),
-        }
+        })
     }
 
     pub fn state(&self) -> State {
@@ -485,7 +485,8 @@ impl<H> Selector<H> {
     /// says why it could not be read. `elapsed` counts from the last pulse sample.
     ///
     /// Observe every group before this, because the comparison counts them. If this
-    /// is called again, the first end stays.
+    /// is called again, the first end stays, so read the counters again until they
+    /// settle or the program gives up.
     ///
     /// Returns how the numbers of pulses and frames contradict the timestamps. That
     /// is an integrity fault of its own, which also casts doubt on segments of this
@@ -653,6 +654,8 @@ impl<H> Selector<H> {
         if !self.captured.is_empty() {
             return Err(RestartRefused::SegmentPending);
         }
+        let next = Acquisition::new(self.camera_ids.len(), start)
+            .map_err(|_| RestartRefused::WrongBaseline)?;
         for segment in &mut self.handed_over {
             if let Standing::Current(claim) = &segment.standing {
                 let outcome = self.acquisition.evidence.judge(claim, &self.camera_ids);
@@ -664,7 +667,7 @@ impl<H> Selector<H> {
             // Startup proved again that the output is low.
             self.output = Output::Ready;
         }
-        self.acquisition = Acquisition::new(self.camera_ids.len(), start);
+        self.acquisition = next;
         self.rejections = RejectionHistory::default();
         Ok(())
     }

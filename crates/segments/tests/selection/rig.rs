@@ -167,7 +167,7 @@ impl Rig {
         let start = start(cameras, window, rate);
         let clock = 1000;
         Self {
-            selector: Selector::new(ids, capacity, auto_recovery, HostNanos(clock), start),
+            selector: Selector::new(ids, capacity, auto_recovery, HostNanos(clock), start).unwrap(),
             ledger: Ledger::default(),
             cameras,
             acquisition: 1,
@@ -374,7 +374,7 @@ impl Rig {
     }
 }
 
-fn start(cameras: usize, window: SegmentWindow, frame_rate: FrameRate) -> AcquisitionStart {
+pub fn start(cameras: usize, window: SegmentWindow, frame_rate: FrameRate) -> AcquisitionStart {
     let timing = CameraTiming::new(4000.0, 4680.0).unwrap();
     AcquisitionStart {
         window,
@@ -384,7 +384,7 @@ fn start(cameras: usize, window: SegmentWindow, frame_rate: FrameRate) -> Acquis
     }
 }
 
-fn boundary(pulse_count: u64, received: impl Iterator<Item = u64>) -> QuietBoundary {
+pub fn boundary(pulse_count: u64, received: impl Iterator<Item = u64>) -> QuietBoundary {
     let reading = BoundaryReading {
         pulse_count,
         cameras: received

@@ -4,6 +4,7 @@ use crate::rig::*;
 use cam_recorder_events::HostNanos;
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
+use cam_recorder_timing::FrameRate;
 
 /// Runs a script on two cameras and returns the answers to all requests and
 /// the outcomes of all segments.
@@ -356,6 +357,19 @@ fn a_recovery_ends_only_with_a_free_slot() {
     rig.selector.abandon(slot).unwrap();
     rig.selector.reopen(now).unwrap();
     assert!(rig.selector.is_eligible());
+}
+
+/// Counts of other cameras could never prove a recording.
+#[test]
+fn an_acquisition_does_not_start_with_counts_of_other_cameras() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.selector.begin_tuning().unwrap();
+    assert!(!rig.end());
+    let mut start = start(2, window(1, 1), FrameRate::from_hz(50.0).unwrap());
+    start.baseline = boundary(0, [0; 3].into_iter());
+    let refused = rig.selector.restart(start);
+    assert_eq!(refused, Err(RestartRefused::WrongBaseline));
+    rig.restart(window(1, 1)).unwrap();
 }
 
 /// Tuning does not prove the output again, a recovery during tuning does.

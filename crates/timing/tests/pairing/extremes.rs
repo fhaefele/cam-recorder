@@ -49,7 +49,7 @@ proptest! {
             CameraTiming::new(3.6e9, 3.6e9).unwrap(),
         ];
         let deadline = capture_deadline(rate, &cameras);
-        let mut run = PulseRun::begin(rate, &cameras, boundary(baseline.0, baseline.1));
+        let mut run = PulseRun::begin(rate, &cameras, boundary(baseline.0, baseline.1)).unwrap();
         let mut cadence = CameraCadence::new(rate, deadline);
         for group in frames {
             let _ = run.observe(&group.map(|(number, ns)| Some(Delivery {

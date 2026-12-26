@@ -64,6 +64,24 @@ fn the_end_decides_about_groups_that_no_later_group_proves() {
     }
 }
 
+/// Frames after a fault are not used, but they were received. Counts without them
+/// are wrong.
+#[test]
+fn every_received_frame_is_counted() {
+    for lost_by_the_reading in [0, 1] {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        rig.groups(1);
+        let mut group = rig.next();
+        group.frames[1] = None;
+        group.frames[0].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
+        assert_eq!(rig.observe_group(group).faults.len(), 2);
+        rig.groups(4);
+        // The silent camera may have missed any number of pulses.
+        rig.silent[1] += lost_by_the_reading;
+        assert_eq!(rig.end(), lost_by_the_reading > 0);
+    }
+}
+
 /// The readings while the pulses run belong to the same comparison as the end.
 #[test]
 fn a_pulse_count_that_was_lost_on_the_way_proves_nothing() {

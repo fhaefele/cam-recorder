@@ -4,7 +4,7 @@ use crate::{AcquisitionStart, Group};
 use cam_recorder_events::{CorrespondenceFault, DeviceNanos, Fault, FaultEvidence};
 use cam_recorder_timing::{
     Delivery, GroupEvidence, PairingFault, PairingFaultCause, PulseCountError, PulseRun,
-    QuietBoundary, SegmentProof,
+    QuietBoundary, SegmentProof, WrongBaseline,
 };
 use std::{ops::Range, time::Duration};
 
@@ -28,11 +28,11 @@ pub(crate) struct PairingEnd {
 }
 
 impl Pairing {
-    pub fn begin(start: AcquisitionStart) -> Self {
-        Self {
-            run: PulseRun::begin(start.frame_rate, &start.cameras, start.baseline),
+    pub fn begin(start: AcquisitionStart) -> Result<Self, WrongBaseline> {
+        Ok(Self {
+            run: PulseRun::begin(start.frame_rate, &start.cameras, start.baseline)?,
             ended: None,
-        }
+        })
     }
 
     /// The first group that may be part of a segment.

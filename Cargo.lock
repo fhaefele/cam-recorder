@@ -124,6 +124,17 @@ name = "cam-recorder-model"
 version = "1.0.0-dev"
 
 [[package]]
+name = "cam-recorder-output"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-config",
+ "cam-recorder-model",
+ "rustix",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-segments"
 version = "1.0.0-dev"
 dependencies = [
