@@ -1,7 +1,5 @@
 use crate::{Damage, DamageKind, Frame};
-use cam_recorder_events::{
-    Fault, FaultEvidence, FrameIdSource, FrameSource, FrameStatus, ObservationFault,
-};
+use cam_recorder_events::{Fault, FaultEvidence, FrameIdSource, FrameSource};
 use cam_recorder_model::SegmentWindow;
 use std::fmt;
 
@@ -222,17 +220,9 @@ pub(crate) fn is_listed(fault: &Fault, losses: &[Loss]) -> bool {
                     && Some(*next_frame_id) == gap.frame_id)
         }),
         FaultEvidence::FailedObservation(failed) => losses.iter().any(|loss| {
-            matches!(loss, Loss::Reported { camera_id, frame_id, damage, .. }
-                if *camera_id == failed.camera_id
-                    && failed.frame_id == Some(*frame_id)
-                    && describes(failed, damage))
+            matches!(loss, Loss::Reported { camera_id, frame_id, .. }
+                if *camera_id == failed.camera_id && Some(*frame_id) == failed.frame_id)
         }),
         _ => false,
     }
-}
-
-fn describes(fault: &ObservationFault, damage: &Damage) -> bool {
-    fault.status == FrameStatus::from(damage.kind)
-        && fault.error_code == damage.error_code
-        && fault.error_description == damage.error_description
 }
