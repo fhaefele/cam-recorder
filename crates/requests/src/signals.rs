@@ -205,14 +205,28 @@ pub fn refuse_to_suspend() -> io::Result<Handlers> {
     handle(&[libc::SIGTSTP], nothing)
 }
 
+/// Makes a write fail if it goes beyond the limit of the process for the size of a file, as it
+/// does on a full disk. Without a handler, the kernel ends the process with `SIGXFSZ`.
+///
+/// Child processes would inherit an ignored signal, but not a handler.
+pub fn refuse_too_large_files() -> io::Result<Handlers> {
+    extern "C" fn nothing(_signal: c_int) {}
+
+    if current_action(libc::SIGXFSZ)?.sa_sigaction != libc::SIG_DFL {
+        // Whoever ignores or handles it gets the same error.
+        return Ok(Handlers::default());
+    }
+    handle(&[libc::SIGXFSZ], nothing)
+}
+
 /// Restores the terminal when a signal or `std::process::exit` ends the process
 /// without running destructors.
 ///
 /// Signals that somebody ignores or handles stay as they are. The other deadly signals
-/// are `SIGKILL`, those of [`StopSignals`](crate::StopSignals), and 32 and 33, which the
-/// C library keeps for itself.
+/// are `SIGKILL`, those of [`StopSignals`](crate::StopSignals), which include `SIGXFSZ`, and
+/// 32 and 33, which the C library keeps for itself.
 pub fn restore_terminal_in_crash() -> io::Result<Handlers> {
-    const SIGNALS: [c_int; 19] = [
+    const SIGNALS: [c_int; 18] = [
         libc::SIGABRT,
         libc::SIGALRM,
         libc::SIGBUS,
@@ -231,7 +245,6 @@ pub fn restore_terminal_in_crash() -> io::Result<Handlers> {
         libc::SIGUSR2,
         libc::SIGVTALRM,
         libc::SIGXCPU,
-        libc::SIGXFSZ,
     ];
     // Nothing calls a handler for a fault or an abort while its signal is blocked, as a parent
     // process can leave it. Threads that start later inherit this.
