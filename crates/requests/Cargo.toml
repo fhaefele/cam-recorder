@@ -1,0 +1,21 @@
+[package]
+name = "cam-recorder-requests"
+description = "Recording Trigger Requests from the keyboard and the front input, and requests to stop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-config.workspace = true
+libc.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "pipe", "process", "termios", "time"] }
+
+[dev-dependencies]
+proptest.workspace = true
+rustix = { workspace = true, features = ["pty"] }
+
+[lints]
+workspace = true
