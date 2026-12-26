@@ -274,7 +274,12 @@ proptest! {
     fn one_skip_never_confirms_a_wrong_group_whatever_the_first_delays(
         rate_hz in rates(),
         delays in prop::collection::vec(
-            (prop_oneof![Just(1.0), 0.0..=1.0_f64], prop::collection::vec(0.0..0.95_f64, MOST_LATE)),
+            (
+                prop_oneof![Just(1.0), 0.0..=1.0_f64],
+                // Cameras that all stay near one level hide a skip best.
+                0.0..0.95_f64,
+                prop::collection::vec(0.0..=1.0_f64, MOST_LATE),
+            ),
             2..=4),
         camera in any::<prop::sample::Index>(),
         pulse in any::<prop::sample::Index>(),
@@ -286,9 +291,12 @@ proptest! {
         let pulse = pulse.index(start + 3);
         let mut cameras: Vec<Camera> = delays
             .into_iter()
-            .map(|(length, delay)| {
+            .map(|(length, least, above)| {
                 let frames = (length * longest_delay as f64).round() as usize;
-                let delay = delay.into_iter().take(frames).map(|part| (part * period) as i64);
+                let delay = above
+                    .into_iter()
+                    .take(frames)
+                    .map(|above| ((least + above * (0.95 - least)) * period) as i64);
                 Camera::steady(pulse + start + longest_delay).delayed(0, delay)
             })
             .collect();
