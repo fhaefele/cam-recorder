@@ -7,14 +7,13 @@ use std::{fmt::Write, iter};
 
 const OMITTED: &str = "details_omitted";
 
-/// Leaves out details of a JSON line until it has at most `limit` bytes.
+/// Leaves out details of an event until its JSON line has at most `limit` bytes.
 ///
 /// The result says `"details_omitted":true`. A final event keeps its outcome
 /// and summary, and an event of a segment the end of its identity. This fits if
 /// the limit is at least 511, the smallest atomic pipe write. The beginning of
 /// the first cause follows as far as there is room.
-pub(super) fn shorten(line: &str, limit: usize) -> String {
-    let fields: Fields = serde_json::from_str(line).expect("the line is an encoded event");
+pub(super) fn shorten(fields: Fields, limit: usize) -> String {
     let has_segment = matches!(fields.get("event_id"), Some(Value::String(id)) if !id.is_empty());
     if fields.contains_key("command_version") {
         shorten_final(fields, limit)
@@ -265,7 +264,7 @@ mod tests {
     const PIPE: usize = 4095;
 
     fn shortened(fields: &Value, limit: usize) -> Value {
-        let line = shorten(&json::line(fields), limit);
+        let line = shorten(json::fields(fields), limit);
         assert!(line.len() <= limit, "{} bytes: {line}", line.len());
         let short: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(short[OMITTED], true);

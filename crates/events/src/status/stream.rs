@@ -1,5 +1,9 @@
 use super::shorten::shorten;
-use crate::queue::{Limits, LineQueue, Sink};
+use crate::{
+    json,
+    queue::{Limits, LineQueue, Sink},
+};
+use serde::Serialize;
 use std::{
     fs::File,
     io::{self, ErrorKind, Write},
@@ -70,10 +74,14 @@ impl StatusStream {
         }
     }
 
-    pub(super) fn send_json(&self, line: String) {
+    /// Sends an event as one line, shortened if it is too long.
+    pub(super) fn send_json(&self, event: &impl Serialize) {
+        let line = json::line(event);
         self.send_text(match self.line_limit {
             // The line end is written too.
-            Some(limit) if line.len() >= limit => shorten(&line, limit - 1),
+            Some(limit) if line.len() >= limit => {
+                shorten(json::fields(event), limit.saturating_sub(1))
+            }
             _ => line,
         });
     }

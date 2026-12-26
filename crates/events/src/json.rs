@@ -19,6 +19,17 @@ pub(crate) fn document(value: &impl Serialize) -> String {
     text
 }
 
+/// The fields of a value that is written as an object.
+///
+/// They are not read back from the written text, because a parser refuses deep
+/// nesting that can be written.
+pub(crate) fn fields(value: &impl Serialize) -> Fields {
+    match serde_json::to_value(value).expect(SERIALISABLE) {
+        Value::Object(fields) => fields,
+        other => Fields::from_iter([("value".into(), other)]),
+    }
+}
+
 const SERIALISABLE: &str = "events and outcomes have text keys and no failing serialiser";
 
 /// Escapes every character outside printable ASCII. JSON has such characters

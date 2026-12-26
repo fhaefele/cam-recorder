@@ -52,6 +52,11 @@ impl Event {
 
     /// The event as one line of ASCII JSON, without the line end.
     pub fn to_json(&self) -> String {
+        json::line(&self.encoded())
+    }
+
+    /// The event with the keys and values of its JSON object.
+    pub(crate) fn encoded(&self) -> impl Serialize + '_ {
         #[derive(Serialize)]
         struct Line<'a> {
             event: &'static str,
@@ -63,7 +68,7 @@ impl Event {
             #[serde(flatten)]
             body: &'a EventBody,
         }
-        json::line(&Line {
+        Line {
             event: self.body.name(),
             event_version: Self::VERSION,
             monotonic_ns: self.monotonic_ns,
@@ -73,7 +78,7 @@ impl Event {
                 None => Some(self.configuration_revision),
             },
             body: &self.body,
-        })
+        }
     }
 }
 

@@ -378,6 +378,13 @@ fn a_pipe_gets_every_event_in_one_atomic_write() {
         .resolved_configuration
         .insert("comment".into(), "é".repeat(4000).into());
     status.event(&startup);
+    // A parser refuses a value that is nested as deep as this one.
+    let nested = (0..1000).fold(Value::Null, |inner, _| Value::Array(vec![inner]));
+    let EventBody::Startup(facts) = &mut startup.body else {
+        unreachable!()
+    };
+    facts.resolved_configuration.insert("nested".into(), nested);
+    status.event(&startup);
     let mut written = event("writer-complete");
     let EventBody::WriterComplete(facts) = &mut written.body else {
         unreachable!()
@@ -392,9 +399,10 @@ fn a_pipe_gets_every_event_in_one_atomic_write() {
     let lines = json_lines(&received);
     assert_eq!(lines[0]["details_omitted"], true);
     assert_eq!(lines[0]["camera_count"], 2);
-    assert_eq!(lines[1]["valid"], true);
+    assert_eq!(lines[1], lines[0]);
+    assert_eq!(lines[2]["valid"], true);
     assert!(
-        lines[1]["event_id"]
+        lines[2]["event_id"]
             .as_str()
             .unwrap()
             .ends_with("clip-000001.h5")
