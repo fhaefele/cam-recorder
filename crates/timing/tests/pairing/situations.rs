@@ -13,8 +13,6 @@ const MS: i64 = 1_000_000;
 
 /// First group that can be confirmed at 200 Hz.
 const START: usize = 17;
-/// Longest tolerated delay at 200 Hz.
-const LONGEST_DELAY: usize = 16;
 
 fn run(rig: &Rig) -> (PairingMonitor, Vec<GroupStatus>, Option<PairingFault>) {
     let mut monitor = rig.monitor();
@@ -207,29 +205,30 @@ fn a_skip_during_a_backlog_is_reported_from_the_first_doubtful_group() {
 
 #[test]
 fn a_delay_may_last_as_long_as_stated_and_no_longer() {
-    // Shrinks as slowly as allowed and is still late in its last frame.
-    let first = START + 2;
-    let delay = |frames: usize| (0..frames).map(move |n| 2_600_000 + (frames - n) as i64 * 250_000);
-    let rig = |frames| {
-        Rig::at(
-            200.0,
-            vec![
-                Camera::steady(START + 40),
-                Camera::steady(START + 40).delayed(first, delay(frames)),
-            ],
-        )
-    };
-    let (monitor, seen, fault) = run(&rig(LONGEST_DELAY));
-    assert_eq!(fault, None);
-    let last_late = &seen[first + LONGEST_DELAY - 1];
-    assert_eq!(last_late.confirmed.end as usize, first);
-    assert_eq!(confirmed(&monitor).end, START + 40);
+    for (hz, longest) in [(200.0, 16), (100.0, 8), (62.5, 5), (50.0, 4), (10.0, 4)] {
+        // Shrinks as slowly as allowed and is still late in its last frame.
+        let start = longest + 1;
+        let first = start + 2;
+        let end = start + 40;
+        let period = FrameRate::from_hz(hz).unwrap().period_ns();
+        let rig = |frames: usize| {
+            let delay = (1..=frames as i64).rev();
+            let delay = delay.map(|n| period * 52 / 100 + n * period / 20);
+            let delayed = Camera::steady(end).delayed(first, delay);
+            Rig::at(hz, vec![Camera::steady(end), delayed])
+        };
+        let (monitor, seen, fault) = run(&rig(longest));
+        assert_eq!(fault, None, "{hz} Hz");
+        let last_late = &seen[first + longest - 1];
+        assert_eq!(last_late.confirmed.end as usize, first, "{hz} Hz");
+        assert_eq!(confirmed(&monitor), start..end, "{hz} Hz");
 
-    let (monitor, _, fault) = run(&rig(LONGEST_DELAY + 1));
-    let fault = fault.unwrap();
-    assert_eq!(fault.first_group() as usize, first);
-    assert_eq!(fault.groups.len(), LONGEST_DELAY + 1);
-    assert_eq!(confirmed(&monitor), START..first);
+        let (monitor, _, fault) = run(&rig(longest + 1));
+        let fault = fault.unwrap();
+        assert_eq!(fault.first_group() as usize, first, "{hz} Hz");
+        assert_eq!(fault.groups.len(), longest + 1, "{hz} Hz");
+        assert_eq!(confirmed(&monitor), start..first, "{hz} Hz");
+    }
 }
 
 #[test]
@@ -259,10 +258,15 @@ fn settling_and_tolerated_delays_follow_time_and_not_a_number_of_groups() {
     };
     for (hz, expected) in [
         (700.0, (16, 17)),
+        (200.1, (16, 17)),
         (200.0, (16, 17)),
+        (187.6, (16, 17)),
+        (187.5, (15, 16)),
+        (100.1, (9, 10)),
         (100.0, (8, 9)),
         (75.0, (6, 7)),
         (60.0, (5, 6)),
+        (50.1, (5, 6)),
         (50.0, (4, 5)),
         (10.0, (4, 5)),
         (1.0, (4, 5)),

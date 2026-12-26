@@ -269,6 +269,7 @@ impl PairingMonitor {
     /// the largest number that can wait for confirmation.
     ///
     /// These are the periods in 80 ms, rounded up, but at least 4 and at most 16.
+    /// Above 200 Hz the tolerated time is therefore shorter than 80 ms.
     pub const fn longest_delay(rate: FrameRate) -> u64 {
         let periods = (rate.hz() * LONGEST_DELAY_MS / 1000.0).ceil();
         periods.clamp(4.0, 16.0) as u64
