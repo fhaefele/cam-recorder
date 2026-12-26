@@ -1,0 +1,30 @@
+[package]
+name = "cam-recorder-writer"
+description = "Writes, verifies and publishes recordings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-config.workspace = true
+cam-recorder-events.workspace = true
+cam-recorder-images.workspace = true
+cam-recorder-model.workspace = true
+cam-recorder-output.workspace = true
+cam-recorder-recording.workspace = true
+cam-recorder-segments.workspace = true
+cam-recorder-timing.workspace = true
+hdf5-metno-sys.workspace = true
+libdeflater.workspace = true
+rust-hdf5.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

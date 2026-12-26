@@ -1,0 +1,144 @@
+use std::{
+    collections::BTreeMap,
+    num::NonZeroUsize,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::{Mutex, PoisonError, mpsc},
+    thread,
+};
+
+use super::chunk::Encoder;
+use crate::{
+    Failure,
+    content::{CameraContent, Content, StoredFrame},
+    hdf5,
+    probe::{Place, Probe, Step},
+};
+
+/// The rows of a chunk, unless the images have fewer.
+const CHUNK_ROWS: usize = 256;
+/// Compressed chunks that may wait for the disk, for each thread.
+const CHUNKS_PER_THREAD: usize = 2;
+
+pub(super) fn chunk_rows(camera: &CameraContent) -> usize {
+    CHUNK_ROWS.min(camera.shape.height())
+}
+
+struct Chunk<'a> {
+    place: Place,
+    frame: StoredFrame<'a>,
+    /// The rows of the image that the chunk has. The last one can be shorter.
+    rows: usize,
+    chunk_rows: usize,
+}
+
+/// All chunks in the order in which they are written.
+fn chunks<'a>(cameras: &'a [CameraContent<'a>]) -> impl Iterator<Item = Chunk<'a>> + Send {
+    cameras.iter().enumerate().flat_map(|(index, camera)| {
+        let (height, chunk_rows) = (camera.shape.height(), chunk_rows(camera));
+        (0..)
+            .zip(camera.stored_frames())
+            .flat_map(move |(image, frame)| {
+                (0..height).step_by(chunk_rows).map(move |row| Chunk {
+                    place: Place {
+                        camera: index,
+                        image,
+                        row,
+                    },
+                    frame,
+                    rows: chunk_rows.min(height - row),
+                    chunk_rows,
+                })
+            })
+    })
+}
+
+/// Compresses the images on `threads` threads and writes them on this one.
+///
+/// `datasets` belong to the cameras of `content` in their order. Chunks are
+/// written in order, so equal segments make equal files. A thread needs an
+/// empty buffer before it takes a chunk. This bounds the memory, and the chunk
+/// that has to be written next always has a buffer already.
+pub(super) fn write_images(
+    content: &Content,
+    datasets: &[hdf5::Images],
+    threads: NonZeroUsize,
+    probe: &dyn Probe,
+) -> Result<(), Failure> {
+    let level = content
+        .session
+        .applied
+        .settings()
+        .recording
+        .gzip_compression_level;
+    let buffers = threads.get() * CHUNKS_PER_THREAD;
+    let work = Mutex::new((0_u64..).zip(chunks(&content.cameras)));
+    let (return_buffer, empty) = mpsc::sync_channel::<Vec<u8>>(buffers);
+    let empty = Mutex::new(empty);
+    let (finish, finished) = mpsc::sync_channel(buffers);
+
+    let compress = |finish: mpsc::SyncSender<_>| {
+        let mut encoder = Encoder::new(level);
+        loop {
+            let buffer = lock(&empty).recv();
+            let Ok(mut buffer) = buffer else { break };
+            let next = lock(&work).next();
+            let Some((number, chunk)) = next else { break };
+            let encoded = catch_unwind(AssertUnwindSafe(|| {
+                let first = chunk.place.row;
+                let rows = first..first + chunk.rows;
+                let image = chunk.frame.image();
+                let samples = encoder.load(&image, rows, chunk.chunk_rows);
+                probe.samples(chunk.place, samples);
+                encoder.encode(image.shape().format().bytes_per_sample() == 2, &mut buffer)
+            }));
+            // A panic that stayed here would leave the writer waiting for this
+            // chunk.
+            let ended = encoded.is_err();
+            let encoded = encoded.map(|result| result.map(|()| buffer));
+            if finish.send((number, chunk.place, encoded)).is_err() || ended {
+                break;
+            }
+        }
+    };
+    let compress = &compress;
+    thread::scope(|scope| {
+        // Both ends for the buffers are dropped when this closure ends, however
+        // it ends, and that ends the threads.
+        let (return_buffer, finished) = (return_buffer, finished);
+        for _ in 0..buffers {
+            return_buffer.send(Vec::new())?;
+        }
+        for number in 0..threads.get() {
+            let finish = finish.clone();
+            let started = thread::Builder::new()
+                .name("compress images".into())
+                .spawn_scoped(scope, move || compress(finish));
+            // Fewer threads only take longer.
+            if number == 0 {
+                started?;
+            }
+        }
+        drop(finish);
+
+        let mut waiting = BTreeMap::new();
+        let mut next = 0;
+        for (number, place, encoded) in finished {
+            let stored = encoded.unwrap_or_else(|panic| resume_unwind(panic))?;
+            waiting.insert(number, (place, stored));
+            while let Some((place, stored)) = waiting.remove(&next) {
+                next += 1;
+                if let Some(place) = probe.place(place) {
+                    datasets[place.camera].write_chunk(place.image, place.row as u64, &stored)?;
+                }
+                probe.reached(Step::ChunkWritten)?;
+                // Fails if all threads have found that nothing is left to do.
+                let _ = return_buffer.send(stored);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

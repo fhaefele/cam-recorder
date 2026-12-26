@@ -1,0 +1,331 @@
+//! What a stored recording says, read by the reader of recordings.
+
+use cam_recorder_events::{RequestSource, SegmentIncomplete, Validity, WriterComplete};
+use cam_recorder_model::{CameraName, PixelFormat};
+use cam_recorder_output::SegmentReservation;
+use cam_recorder_recording::{Compression, Playback, Recording, Samples};
+use cam_recorder_segments::{Handoff, LossKind, Route, TriggerRequest};
+
+use super::rig::{Delivered, Rig, Setup, hardware_id, lost, sample};
+use crate::{CapturedImage, Publication, probe::Production};
+
+const ONE: CameraName = CameraName::Camera1;
+const THREE: CameraName = CameraName::Camera3;
+
+fn complete(publication: Publication) -> (WriterComplete, Recording) {
+    let Publication::Complete(event) = publication else {
+        panic!("{publication:?}");
+    };
+    let recording = Recording::open(event.path.as_ref()).unwrap();
+    (event, recording)
+}
+
+fn incomplete(publication: Publication) -> (SegmentIncomplete, Recording) {
+    let Publication::Incomplete(event) = publication else {
+        panic!("{publication:?}");
+    };
+    let recording = Recording::open(event.path.as_ref()).unwrap();
+    (event, recording)
+}
+
+fn cause(event: &WriterComplete) -> &str {
+    match &event.validity {
+        Validity::Invalid { cause } => cause,
+        Validity::Valid => panic!("the recording is valid"),
+    }
+}
+
+/// The groups whose images a camera has in the file.
+#[track_caller]
+fn assert_images(recording: &Recording, camera: CameraName, groups: &[u64], format: PixelFormat) {
+    let id = hardware_id(camera);
+    let mut cameras = recording.contents().cameras.iter();
+    let index = cameras.position(|camera| camera.hardware_id.as_ref() == Some(&id));
+    let index = index.unwrap();
+    let images = &recording.contents().cameras[index];
+    let images = images.stored_images.as_ref().unwrap();
+    assert_eq!(images.count, groups.len() as u64);
+    let (height, width) = (images.height as usize, images.width as usize);
+    for (position, &group) in (0..).zip(groups) {
+        let expected = (0..height).flat_map(|row| {
+            (0..width).map(move |column| sample(group, camera, row, column, format))
+        });
+        match recording.read_image(index, position).unwrap() {
+            Samples::Eight(samples) => {
+                assert!(samples.into_iter().map(u16::from).eq(expected));
+            }
+            Samples::Sixteen(samples) => assert!(samples.into_iter().eq(expected)),
+        }
+    }
+}
+
+/// An invalid segment for which every column of a recording has values.
+pub fn damaged(rig: &mut Rig) -> (SegmentReservation, Handoff<CapturedImage>) {
+    let mut request = rig.request(RequestSource::Keyboard, "");
+    request.route = None;
+    rig.refused(request);
+    let request = rig.request(RequestSource::FrontGpi0, "GPI 2");
+    rig.refused(request);
+    rig.arm();
+    let reservation = rig.trigger();
+    rig.group(|camera| match camera {
+        CameraName::Camera1 => lost(LossKind::Corrupt, Some(1002)),
+        _ => Delivered::WithoutTransferTime,
+    });
+    rig.groups(rig.setup.post - 1);
+    (reservation, rig.selector.hand_over().unwrap())
+}
+
+#[test]
+fn every_pixel_format_reads_back_as_captured() {
+    for format in PixelFormat::ALL {
+        let mut rig = Rig::new(Setup::with(format));
+        let (event, recording) = complete(rig.store_with(&Production));
+        assert_eq!(event.validity, Validity::Valid);
+        let image = 24 * 260 * format.bytes_per_sample() as u64;
+        assert_eq!(event.uncompressed_bytes, 10 * (image + 16));
+        assert_eq!(recording.findings().iter().next(), None);
+        assert!(matches!(recording.playback(), Playback::Ready(_)));
+        for camera in [ONE, THREE] {
+            assert_images(&recording, camera, &[0, 1, 2, 3, 4], format);
+        }
+        assert_eq!(rig.files().len(), 1);
+        assert_eq!(rig.retained(), 0);
+    }
+}
+
+#[test]
+fn four_unequal_cameras_keep_their_own_shapes() {
+    let mut setup = Setup::with(PixelFormat::Mono12);
+    setup.cameras = vec![
+        (CameraName::Camera1, 32, 40),
+        (CameraName::Camera2, 48, 600),
+        (CameraName::Camera3, 16, 256),
+        (CameraName::Camera4, 160, 8),
+    ];
+    setup.level = 0;
+    let mut rig = Rig::new(setup.clone());
+    rig.arm();
+    let reservation = rig.trigger();
+    rig.groups(3);
+    let (_, recording) = complete(rig.store_ended(reservation));
+    assert_eq!(recording.findings().iter().next(), None);
+    for (&(camera, width, height), stored) in
+        setup.cameras.iter().zip(&recording.contents().cameras)
+    {
+        assert_images(&recording, camera, &[0, 1, 2, 3, 4], setup.format);
+        let images = stored.stored_images.as_ref().unwrap();
+        assert_eq!((images.width, images.height), (width, height));
+        let chunks = [1, height.min(256), width];
+        assert_eq!(images.chunks.as_deref(), Some(&chunks[..]));
+        let compression = Compression::Gzip { level: Some(0) };
+        assert_eq!(images.compression, Some(compression));
+    }
+}
+
+#[test]
+fn an_invalid_segment_is_published_with_its_losses() {
+    for (kind, counter, text) in [
+        (
+            LossKind::Dropped,
+            "camera_dropped_frame_count",
+            "kind=dropped_frame;",
+        ),
+        (
+            LossKind::Corrupt,
+            "camera_frame_corrupt_count",
+            "kind=corrupt_frame;",
+        ),
+        (
+            LossKind::Incomplete,
+            "incomplete_frame_count",
+            "kind=incomplete_frame;",
+        ),
+        (
+            LossKind::FailedBuffer,
+            "incomplete_frame_count",
+            "kind=failed_buffer;",
+        ),
+    ] {
+        let mut rig = Rig::new(Setup::small());
+        rig.arm();
+        let reservation = rig.trigger();
+        rig.groups(1);
+        rig.group(|camera| match camera {
+            CameraName::Camera1 => lost(kind, Some(1003)),
+            _ => Delivered::Image,
+        });
+        rig.groups(1);
+        let (event, recording) = complete(rig.store_ended(reservation));
+        assert!(cause(&event).starts_with(text), "{event:?}");
+        assert!(event.path.ends_with("/take-000001.h5"));
+
+        let contents = recording.contents();
+        assert_eq!(contents.valid(), Some(false));
+        assert_eq!(contents.capture_complete(), Some(true));
+        let losses = contents.losses.as_deref().unwrap();
+        assert_eq!(losses, [cause(&event)]);
+        let evidence = &contents.evidence.as_ref().unwrap()[0];
+        assert_eq!(evidence["expected_position"], 3);
+        assert_eq!(evidence["error_description"], "Übertragung gestört");
+        let [red, blue] = &contents.cameras[..] else {
+            panic!();
+        };
+        let counted = |camera: &cam_recorder_recording::Camera, name: &str| {
+            camera.accounting.as_ref().unwrap().integer(name).unwrap()
+        };
+        assert_eq!(counted(red, counter), 1);
+        assert_eq!(counted(red, "transport_events"), 1);
+        assert_eq!(counted(red, "accepted_frames"), 4);
+        assert_eq!(counted(blue, "transport_events"), 0);
+        assert_eq!(red.observations.count, Some(5));
+        assert_eq!(
+            red.frame_ids.as_ref().unwrap()[..],
+            [1000, 1001, 1002, 1004]
+        );
+        assert_images(&recording, ONE, &[0, 1, 2, 4], PixelFormat::Mono8);
+        assert_images(&recording, THREE, &[0, 1, 2, 3, 4], PixelFormat::Mono8);
+    }
+}
+
+#[test]
+fn gaps_that_nobody_reported_are_stored_as_losses() {
+    for (number, text) in [
+        (3004, "expected_frame_id=3003; "),
+        (3001, "kind=counter_mismatch; "),
+    ] {
+        let mut rig = Rig::new(Setup::small());
+        rig.arm();
+        let reservation = rig.trigger();
+        rig.groups(1);
+        rig.group(|camera| match camera {
+            CameraName::Camera3 => Delivered::Numbered(number),
+            _ => Delivered::Image,
+        });
+        rig.groups(1);
+        let (event, recording) = complete(rig.store_ended(reservation));
+        assert!(cause(&event).contains(text), "{event:?}");
+        assert_images(&recording, THREE, &[0, 1, 2, 3, 4], PixelFormat::Mono8);
+        let ids = recording.contents().cameras[1].frame_ids.clone().unwrap();
+        assert_eq!(ids[3], number);
+    }
+}
+
+#[test]
+fn a_failed_acknowledgement_makes_the_recording_invalid() {
+    let mut rig = Rig::new(Setup::small());
+    rig.arm();
+    let request = rig.request(RequestSource::FrontGpi0, "GPI 0");
+    let reservation = rig.trigger_with(request, Some("the output did not switch"));
+    rig.groups(3);
+    let (event, recording) = complete(rig.store_ended(reservation));
+    assert_eq!(
+        cause(&event),
+        "Recording Trigger Acknowledgement failed: the output did not switch"
+    );
+    let trigger = recording.contents().trigger.as_ref().unwrap();
+    let text = |name| trigger.attributes.text(name).unwrap();
+    assert_eq!(text("acknowledgement_failure"), "the output did not switch");
+    assert_eq!(text("request_source"), "front-gpi0");
+    assert_eq!(text("event_id"), event.path);
+}
+
+#[test]
+fn a_capture_that_ended_early_keeps_its_temporary_name() {
+    let mut rig = Rig::new(Setup::small());
+    rig.arm();
+    let reservation = rig.trigger();
+    rig.groups(1);
+    rig.stop_capture();
+    let (event, recording) = incomplete(rig.store_ended(reservation));
+    assert!(event.path.ends_with("/take-000001.incomplete.h5"));
+    assert_eq!(rig.files().len(), 1);
+    assert_eq!(event.frame_counts["SYN-RED"], 3);
+    assert_eq!(event.camera_timing["SYN-BLUE"].observed_frames, 3);
+    let contents = recording.contents();
+    assert_eq!(contents.capture_complete(), Some(false));
+    let stored = contents.recording.text("failure_cause").unwrap();
+    assert_eq!(stored, event.failure_cause);
+    assert!(!stored.is_empty());
+    assert_images(&recording, ONE, &[0, 1, 2], PixelFormat::Mono8);
+}
+
+#[test]
+fn a_segment_without_any_image_is_stored() {
+    let mut setup = Setup::small();
+    setup.pre = 0;
+    let mut rig = Rig::new(setup);
+    rig.arm();
+    let reservation = rig.trigger();
+    rig.stop_capture();
+    let (event, recording) = incomplete(rig.store_ended(reservation));
+    assert_eq!(event.frame_counts["SYN-RED"], 0);
+    assert_images(&recording, ONE, &[], PixelFormat::Mono8);
+}
+
+#[test]
+fn a_camera_without_transfer_times_is_timed_by_the_host() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = damaged(&mut rig);
+    let publication = crate::store(reservation, handoff.segment, &rig.session);
+    let (_, recording) = complete(publication);
+    let cameras = &recording.contents().cameras;
+    let source = |camera: usize| {
+        let timing = cameras[camera].timing.as_ref().unwrap();
+        timing.text("clock_source").unwrap()
+    };
+    assert_eq!(source(0), "sdk-dma-transfer");
+    assert_eq!(source(1), "host-monotonic");
+    assert_eq!(cameras[1].observations.with_device_timestamp, Some(4));
+}
+
+#[test]
+fn refused_requests_are_stored_with_the_next_segment() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = damaged(&mut rig);
+    let (_, recording) = complete(crate::store(reservation, handoff.segment, &rig.session));
+    let rejections = &recording.contents().rejections;
+    assert_eq!(rejections.count, Some(2));
+    let sources = rejections.by_source.as_ref().unwrap();
+    assert_eq!(sources["keyboard"], 1);
+    assert_eq!(sources["front-gpi0"], 1);
+}
+
+/// Texts from outside cannot make a recording fail.
+#[test]
+fn texts_that_do_not_fit_are_shortened() {
+    let mut rig = Rig::new(Setup::small());
+    rig.arm();
+    let request = TriggerRequest {
+        configured_input: format!("zero\0{}", "ü".repeat(40_000)).into(),
+        route: Some(Route {
+            validated: false,
+            details_json: format!("\"{}\"", "x".repeat(70_000)).into(),
+        }),
+        ..rig.request(RequestSource::FrontGpi0, "")
+    };
+    let failure = "f".repeat(80_000);
+    let reservation = rig.trigger_with(request, Some(&failure));
+    rig.groups(3);
+    let (_, recording) = complete(rig.store_ended(reservation));
+    let trigger = recording.contents().trigger.as_ref().unwrap();
+    let text = |name| trigger.attributes.text(name).unwrap();
+    let input = text("configured_input");
+    assert!(input.starts_with("zero\u{fffd}ü") && input.ends_with(" [cut]"));
+    assert_eq!(
+        text("acknowledgement_route_startup_json"),
+        r#"{"omitted_bytes":70002}"#
+    );
+    assert!(text("acknowledgement_failure").len() <= 64_000);
+}
+
+#[test]
+fn a_segment_of_another_session_is_not_stored() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = rig.record();
+    let other = Rig::new(Setup::with(PixelFormat::Mono12)).session;
+    let publication = crate::store(reservation, handoff.segment, &other);
+    assert!(matches!(publication, Publication::Failed(_)));
+    assert!(rig.files().is_empty());
+    assert_eq!(rig.retained(), 0);
+}

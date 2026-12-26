@@ -19,12 +19,19 @@ undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
 cam-recorder-config = { path = "crates/config" }
+cam-recorder-events = { path = "crates/events" }
 cam-recorder-images = { path = "crates/images" }
 cam-recorder-model = { path = "crates/model" }
+cam-recorder-output = { path = "crates/output" }
 cam-recorder-recording = { path = "crates/recording" }
+cam-recorder-segments = { path = "crates/segments" }
+cam-recorder-timing = { path = "crates/timing" }
 clap = { version = "4.5", features = ["derive"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# Builds the HDF5 C library, which needs cmake and a C compiler.
+hdf5-metno-sys = { version = "=0.12.8", default-features = false, features = ["static", "zlib"] }
 libc = "0.2"
+libdeflater = "1.27"
 num-bigint = "0.5"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 # Young and by one author, so an upgrade counts as a change of the file reader:
@@ -36,6 +43,12 @@ serde_json = "1.0"
 sha2 = "0.11"
 tempfile = "3"
 toml = { version = "1.2", default-features = false, features = ["parse", "std"] }
+
+# Tests have to use the C library as it is released. Its debug build ends the
+# process when a disk is full.
+[profile.dev.package.hdf5-metno-src]
+opt-level = 3
+debug = false
 
 [profile.release]
 debug = "line-tables-only"

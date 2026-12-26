@@ -1,0 +1,40 @@
+//! Limits of the texts that come up during a session.
+//!
+//! A long or strange message must not cost the recording, so such texts are cut
+//! or changed once, before anything is written or compared.
+
+use std::borrow::Cow;
+
+/// In the file format that all readers know, an attribute with its name and
+/// type has to fit into 64 KiB.
+pub(crate) const MAX_ATTRIBUTE_BYTES: usize = 64_000;
+
+const CUT: &str = " [cut]";
+
+/// The text without zero bytes, which end a stored text, and with at most
+/// `limit` bytes.
+pub(crate) fn storable(text: &str, limit: usize) -> Cow<'_, str> {
+    if text.len() <= limit && !text.contains('\0') {
+        return text.into();
+    }
+    // The replacement is longer than the zero byte, so it has to come first.
+    let mut text = text.replace('\0', "\u{fffd}");
+    if text.len() > limit {
+        text.truncate(text.floor_char_boundary(limit - CUT.len()));
+        text += CUT;
+    }
+    text.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_long_texts_and_zero_bytes_are_changed() {
+        assert_eq!(storable("kälte", 6), "kälte");
+        assert_eq!(storable("a\0b\0", 10), "a\u{fffd}b\u{fffd}");
+        assert_eq!(storable("ääääää", 11), "ää [cut]");
+        assert_eq!(storable(&"x".repeat(12), 11), "xxxxx [cut]");
+    }
+}

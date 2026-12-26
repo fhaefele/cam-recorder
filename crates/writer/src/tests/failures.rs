@@ -1,0 +1,256 @@
+//! Failures, panics and the end of the process while a segment is stored.
+
+use std::{
+    env, io,
+    os::unix::process::ExitStatusExt as _,
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
+
+use cam_recorder_recording::{CompletionState, Playback, Recording};
+use rustix::process::{Resource, Rlimit, Signal, getpid, getrlimit, kill_process, setrlimit};
+
+use super::rig::{Rig, Setup, names};
+use crate::{
+    Publication,
+    probe::{Place, Probe, Production, Step},
+};
+
+const PUBLISHED: &str = "take-000001.h5";
+const INCOMPLETE: &str = "take-000001.incomplete.h5";
+/// Every step before the recording has its final name, in order.
+const STEPS: [Step; 7] = [
+    Step::Created,
+    Step::MetadataWritten,
+    Step::ChunkWritten,
+    Step::Written,
+    Step::Verified,
+    Step::MarkedComplete,
+    Step::ReadyToPublish,
+];
+
+/// Does something when a step is reached for the `count`-th time.
+struct At<F> {
+    step: Step,
+    count: AtomicU32,
+    act: F,
+}
+
+impl<F: Fn() -> io::Result<()> + Sync> At<F> {
+    fn new(step: Step, act: F) -> Self {
+        Self {
+            step,
+            // In the middle of the images.
+            count: AtomicU32::new(if step == Step::ChunkWritten { 7 } else { 1 }),
+            act,
+        }
+    }
+}
+
+impl<F: Fn() -> io::Result<()> + Sync> Probe for At<F> {
+    fn reached(&self, step: Step) -> io::Result<()> {
+        if step == self.step && self.count.fetch_sub(1, Relaxed) == 1 {
+            (self.act)()?;
+        }
+        Ok(())
+    }
+}
+
+fn failure(publication: Publication) -> String {
+    match publication {
+        Publication::Failed(failure) => failure.error,
+        other => panic!("stored in spite of the failure: {other:?}"),
+    }
+}
+
+/// The failed recording has only its temporary name and does not claim to be
+/// complete, and the next one is stored as if nothing had happened.
+fn assert_only_one_is_lost(mut rig: Rig, step: Step) {
+    assert_eq!(rig.retained(), 0);
+    assert_eq!(rig.files().into_iter().collect::<Vec<_>>(), [INCOMPLETE]);
+    match Recording::open(&rig.path(INCOMPLETE)) {
+        Ok(kept) => {
+            let state = kept.contents().completion_state();
+            assert_eq!(state, Some(CompletionState::VerificationFailed), "{step:?}");
+            assert!(matches!(kept.playback(), Playback::Unpublished(_)));
+        }
+        Err(_) => assert_eq!(step, Step::Created),
+    }
+    let next = rig.store_with(&Production);
+    assert!(matches!(next, Publication::Complete(_)), "{next:?}");
+}
+
+#[test]
+fn a_failure_at_any_step_costs_only_one_recording() {
+    for step in STEPS {
+        let mut rig = Rig::new(Setup::small());
+        let failing = At::new(step, || Err(io::ErrorKind::StorageFull.into()));
+        let error = failure(rig.store_with(&failing));
+        assert!(error.contains("no storage space"), "{error}");
+        assert!(error.contains(INCOMPLETE), "{error}");
+        assert_only_one_is_lost(rig, step);
+    }
+}
+
+#[test]
+fn a_panic_at_any_step_costs_only_one_recording() {
+    for step in STEPS {
+        let mut rig = Rig::new(Setup::small());
+        let panicking = At::new(step, || panic!("synthetic panic"));
+        let error = failure(rig.store_with(&panicking));
+        assert!(error.contains("the writer panicked: synthetic panic"));
+        assert_only_one_is_lost(rig, step);
+    }
+}
+
+#[test]
+fn a_panic_while_images_are_compressed_costs_only_one_recording() {
+    struct Panicking;
+    impl Probe for Panicking {
+        fn samples(&self, place: Place, _: &mut [u8]) {
+            assert!(place.image < 2, "synthetic panic");
+        }
+    }
+    let mut rig = Rig::new(Setup::small());
+    let error = failure(rig.store_with(&Panicking));
+    assert!(error.contains("synthetic panic"), "{error}");
+    assert_only_one_is_lost(rig, Step::ChunkWritten);
+}
+
+#[test]
+fn an_existing_recording_is_never_touched() {
+    for step in [None, Some(Step::ReadyToPublish)] {
+        let mut rig = Rig::new(Setup::small());
+        let (reservation, handoff) = rig.record();
+        let path = reservation.path();
+        let put = || std::fs::write(&path, "somebody else's recording");
+        let publication = match step {
+            None => {
+                put().unwrap();
+                crate::store(reservation, handoff.segment, &rig.session)
+            }
+            Some(step) => {
+                let probe = At::new(step, put);
+                crate::store::store_with(reservation, handoff.segment, &rig.session, &probe)
+            }
+        };
+        let error = failure(publication);
+        assert!(error.contains(PUBLISHED), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"somebody else's recording");
+        if step.is_some() {
+            let kept = Recording::open(&rig.path(INCOMPLETE)).unwrap();
+            let state = kept.contents().completion_state();
+            assert_eq!(state, Some(CompletionState::VerificationFailed));
+        }
+    }
+}
+
+const CHILD: &str = "CAM_RECORDER_WRITER_TEST_CHILD";
+
+/// Runs one test of this file again in a process of its own, with `argument` in
+/// the environment and with files that may not grow without limit.
+fn child(test: &str, argument: &str, directory: &Path) -> std::process::Output {
+    // An ignored signal stays ignored in the program that the shell becomes.
+    // Exceeding the limit is then an error of the call that writes.
+    Command::new("sh")
+        .args(["-c", r#"trap "" XFSZ; exec "$0" "$@""#])
+        .arg(env::current_exe().unwrap())
+        .args(["--exact", &format!("tests::failures::{test}")])
+        .arg("--nocapture")
+        .env(CHILD, argument)
+        .env("TMPDIR", directory)
+        .output()
+        .unwrap()
+}
+
+/// What the only run in `directory` contains.
+fn run_of(directory: &Path) -> std::path::PathBuf {
+    let mut path = directory.to_owned();
+    for _ in 0..3 {
+        let names = names(&path);
+        assert_eq!(names.len(), 1, "{names:?}");
+        path.extend(names);
+    }
+    path
+}
+
+#[test]
+fn a_killed_process_leaves_no_file_that_looks_finished() {
+    let steps = || STEPS.into_iter().chain([Step::Stored]);
+    if let Ok(argument) = env::var(CHILD) {
+        let step = steps().nth(argument.parse().unwrap()).unwrap();
+        let killed = At::new(step, || {
+            kill_process(getpid(), Signal::KILL)?;
+            unreachable!()
+        });
+        Rig::new(Setup::small()).store_with(&killed);
+        return;
+    }
+    for (index, step) in steps().enumerate() {
+        let directory = tempfile::tempdir().unwrap();
+        let test = "a_killed_process_leaves_no_file_that_looks_finished";
+        let output = child(test, &index.to_string(), directory.path());
+        assert_eq!(output.status.signal(), Some(9), "{output:?}");
+        let run = run_of(directory.path());
+        let names: Vec<_> = names(&run).into_iter().collect();
+        if step == Step::Stored {
+            assert_eq!(names, [PUBLISHED]);
+            let recording = Recording::open(&run.join(PUBLISHED)).unwrap();
+            assert_eq!(recording.findings().iter().next(), None);
+            assert!(matches!(recording.playback(), Playback::Ready(_)));
+        } else {
+            assert_eq!(names, [INCOMPLETE]);
+            if let Ok(recording) = Recording::open(&run.join(INCOMPLETE)) {
+                let playback = recording.playback();
+                assert!(matches!(playback, Playback::Unpublished(_)), "{step:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_full_disk_costs_only_the_recordings_that_do_not_fit() {
+    let test = "a_full_disk_costs_only_the_recordings_that_do_not_fit";
+    if env::var(CHILD).is_err() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = child(test, "", directory.path());
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let mut setup = Setup::small();
+    setup.pre = 1;
+    setup.post = 1;
+    let mut rig = Rig::new(setup);
+    let largest = getrlimit(Resource::Fsize);
+    let limit = |bytes| {
+        let limit = Rlimit {
+            current: Some(bytes),
+            ..largest
+        };
+        setrlimit(Resource::Fsize, limit).unwrap();
+    };
+    let Publication::Complete(event) = rig.store_with(&Production) else {
+        panic!("not stored without a limit");
+    };
+    let needed = std::fs::metadata(&event.path).unwrap().len();
+    let mut failed = 0;
+    // Other images need a little more or less.
+    for bytes in (0..needed - 1000).step_by(3000) {
+        let (reservation, handoff) = rig.record();
+        let path = reservation.path();
+        limit(bytes);
+        let publication = crate::store(reservation, handoff.segment, &rig.session);
+        rig.selector.release(handoff.slot);
+        setrlimit(Resource::Fsize, largest).unwrap();
+        let error = failure(publication);
+        assert!(error.contains("File too large"), "{bytes}: {error}");
+        assert!(!path.exists(), "{bytes}");
+        failed += 1;
+    }
+    assert!(failed > 10);
+    assert_eq!(rig.files().len(), 1 + failed);
+    let next = rig.store_with(&Production);
+    assert!(matches!(next, Publication::Complete(_)), "{next:?}");
+    assert_eq!(rig.retained(), 0);
+}
