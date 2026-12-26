@@ -22,13 +22,14 @@ private = { ignore = false }
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
-# The library of the camera vendor is used only in the camera process. A program
-# that needs it is named here as its only wrapper, and the recorder never is.
+# The library of the camera vendor is used only in the camera process, never in the
+# recorder.
 deny = [
-    { crate = "basler-framegrabber" },
-    { crate = "basler-framegrabber-sys" },
+    { crate = "basler-framegrabber", wrappers = ["cam-recorder-framegrabber"] },
+    { crate = "basler-framegrabber-sys", wrappers = ["basler-framegrabber"] },
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/fhaefele/basler-framegrabber-rs"]
