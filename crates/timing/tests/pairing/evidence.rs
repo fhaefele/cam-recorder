@@ -10,7 +10,7 @@ use proptest::{prelude::*, sample::Index};
 
 use crate::{
     properties::{limits, rig},
-    simulator::{Rig, Run},
+    simulator::{Camera, Rig, Run},
 };
 
 /// What is wrong with the timestamp of a frame.
@@ -148,6 +148,16 @@ impl Trouble {
         fell.is_some_and(|(latest, last)| latest - last > least)
     }
 
+    /// Whether the last frame of the camera came without a usable timestamp. Then the
+    /// fault excuses no more than the frames that are proven to be missing.
+    fn clock_failed(fault: &PairingFault, camera: usize) -> bool {
+        let last = &fault.groups.last().unwrap().frames[camera];
+        let has_time = |frame: Delivery| frame.timestamp_ns.is_some_and(|ns| ns > 0);
+        let went_on = last.interval_ns.is_none_or(|ns| ns > 0);
+        last.delivery
+            .is_some_and(|frame| !has_time(frame) || !went_on)
+    }
+
     fn is_torn(&self, group: usize) -> bool {
         let shown: BTreeSet<_> = (0..self.lost.len())
             .map(|camera| self.frames(camera)[group].0)
@@ -156,20 +166,23 @@ impl Trouble {
     }
 }
 
-/// Failures come at most a few groups apart, so that several often meet in one group.
-fn trouble() -> impl Strategy<Value = Trouble> {
-    let clock = prop_oneof![
+fn clock() -> impl Strategy<Value = Clock> {
+    prop_oneof![
         Just(Clock::Missing),
         Just(Clock::Zero),
         Just(Clock::Frozen),
         Just(Clock::Backward)
-    ];
+    ]
+}
+
+/// Failures come at most a few groups apart, so that several often meet in one group.
+fn trouble() -> impl Strategy<Value = Trouble> {
     let near = || prop_oneof![3 => 0..2_usize, 1 => 0..8_usize];
     (
         (rig(2..=4, 24, 2), any::<Index>(), any::<bool>()),
         prop::collection::vec((any::<Index>(), near()), 0..4),
         prop::collection::vec((any::<Index>(), near()), 0..3),
-        prop::collection::vec((any::<Index>(), near(), clock), 0..3),
+        prop::collection::vec((any::<Index>(), near(), clock()), 0..3),
         prop::option::weighted(0.2, (any::<Index>(), near())),
         prop_oneof![1 => 0..4_usize, 2 => Just(usize::MAX)],
     )
@@ -207,6 +220,52 @@ fn trouble() -> impl Strategy<Value = Trouble> {
         )
 }
 
+/// All cameras but one are a period late from the start on, which hides that this one has
+/// skipped a pulse. All groups after that are wrong. Later something else fails.
+fn hidden_skip() -> impl Strategy<Value = Trouble> {
+    let failure = || (any::<Index>(), 0..2_usize);
+    (
+        (5.0..700.0_f64, 2..=4_usize, any::<Index>(), 0..3_usize),
+        prop::collection::vec(prop::collection::vec(0.0..0.02_f64, 60), 4),
+        1..20_usize,
+        prop::collection::vec((failure(), clock()), 0..3),
+        prop::collection::vec(failure(), 0..2),
+        prop::collection::vec(failure(), 0..2),
+    )
+        .prop_map(|(shape, jitter, place, clocks, losses, skips)| {
+            let (rate_hz, cameras, hidden, skipped) = shape;
+            let period = 1e9 / rate_hz;
+            let hidden = hidden.index(cameras);
+            let place = limits(rate_hz).start + place;
+            let camera = |index: usize| {
+                let late = if index == hidden { 0.0 } else { 1.0 };
+                let jitter = jitter[index].iter().cycle();
+                let deviations = jitter.map(|part| ((late + part) * period) as i64);
+                Camera::steady(place + 8).delayed(0, deviations.take(place + 8))
+            };
+            let mut rig = Rig::at(rate_hz, (0..cameras).map(camera).collect());
+            rig.cameras[hidden].skipped.insert(skipped);
+            for (camera, after) in skips {
+                let camera = &mut rig.cameras[camera.index(cameras)];
+                camera.skipped.insert(place + after);
+            }
+            let mut lost = vec![BTreeSet::new(); cameras];
+            for (camera, after) in losses {
+                lost[camera.index(cameras)].insert(place + after);
+            }
+            let clocks = clocks.into_iter();
+            let clocks = clocks
+                .map(|((camera, after), clock)| (camera.index(cameras), place + after, clock));
+            Trouble {
+                clocks: clocks.collect(),
+                silent: None,
+                groups: usize::MAX,
+                rig,
+                lost,
+            }
+        })
+}
+
 fn range(fault: &PairingFault, camera: usize) -> MissingFrames {
     let none = MissingFrames {
         camera,
@@ -234,7 +293,12 @@ proptest! {
             prop_assert!(range.at_least <= missing as u64, "{range:?}, not {missing}, {fault:?}");
             let hidden = trouble.hides_a_part(&fault, camera, observed);
             let most = range.at_most.is_none_or(|most| most + u64::from(hidden) >= missing as u64);
-            prop_assert!(most, "{range:?}, not {missing}, {fault:?}");
+            let clock_failed = Trouble::clock_failed(&fault, camera);
+            prop_assert!(most || clock_failed, "{range:?}, not {missing}, {fault:?}");
+            // Where it could refute something, only silence excuses any number.
+            let is_silent = fault.groups.last().unwrap().frames[camera].delivery.is_none();
+            let refutes = fault.keeps_confirmed && !run.pairing().confirmed().is_empty();
+            prop_assert!(range.at_most.is_some() || is_silent || !refutes, "{range:?}, {fault:?}");
         }
     }
 
@@ -259,7 +323,9 @@ proptest! {
         run.stop_counted(truth.pulses, &received(&truth.missing), unwatched);
         let hidden = fault.as_ref().is_some_and(|fault| {
             let observed = run.pairing().received_groups() as usize;
-            (0..truth.missing.len()).any(|camera| trouble.hides_a_part(fault, camera, observed))
+            (0..truth.missing.len()).any(|camera| {
+                trouble.hides_a_part(fault, camera, observed) || Trouble::clock_failed(fault, camera)
+            })
         });
         prop_assert!(unexplained <= run.has_contradiction());
         prop_assert!(run.has_contradiction() <= (unexplained || hidden), "{:?}", fault);
@@ -291,6 +357,19 @@ proptest! {
         }
     }
 
+    /// Without silence every later failure excuses its own frames only.
+    #[test]
+    fn no_later_failure_excuses_a_skip_that_was_hidden(trouble in hidden_skip()) {
+        let (mut run, fault) = trouble.play();
+        let mut confirmed = run.pairing().confirmed();
+        let torn = confirmed.find(|&group| trouble.is_torn(group as usize));
+        trouble.stop_truthfully(&mut run);
+        if let Some(torn) = torn {
+            prop_assert!(run.has_contradiction(), "{fault:?}");
+            prop_assert_eq!(run.judge(torn..torn + 1), Ok(SegmentProof::Refuted));
+        }
+    }
+
     #[test]
     fn readings_of_another_capture_prove_and_refute_nothing(
         trouble in trouble(),
@@ -313,14 +392,15 @@ proptest! {
         // The right ones still count afterwards.
         let truth = trouble.truth(observed);
         if fault.is_none() && truth.missing.iter().any(|&missing| missing > 0) {
-            trouble.stop_truthfully(&mut run, &truth);
+            trouble.stop_truthfully(&mut run);
             prop_assert!(run.has_contradiction());
         }
     }
 }
 
 impl Trouble {
-    fn stop_truthfully(&self, run: &mut Run, truth: &Truth) {
+    fn stop_truthfully(&self, run: &mut Run) {
+        let truth = self.truth(run.pairing().received_groups() as usize);
         let received: Vec<_> = truth
             .missing
             .iter()
