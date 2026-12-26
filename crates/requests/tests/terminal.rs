@@ -536,6 +536,26 @@ fn a_recorder_in_the_background_leaves_none_of_its_own_settings() {
 }
 
 #[test]
+fn a_recorder_moved_to_the_background_during_its_start_leaves_no_settings() {
+    // It still waits for an answer when it is stopped.
+    let mut terminal = Emulator::start("shell ", Protocol::Silent);
+    terminal.wait_for_changed_settings();
+    terminal.signal_job(Signal::STOP);
+    terminal.wait_for("job stopped");
+    assert!(terminal.is_changed());
+    terminal.press("bg as it is\n");
+    terminal.wait_for("job in background");
+    terminal.wait_for_normal_mode();
+}
+
+#[test]
+fn a_session_gets_no_signal_of_the_last_one() {
+    let mut terminal = Emulator::start("sessions", Protocol::Complete);
+    assert!(terminal.wait_for_end().success());
+    assert_eq!(terminal.reported, ["all sessions ended"]);
+}
+
+#[test]
 fn other_keys_and_text_mean_nothing() {
     let mut terminal = open("");
     terminal.press("\u{c3}\r\n\t\x7f\x1b[13u\x1b[200~one\rtwo\n\x1b[201~\x04");

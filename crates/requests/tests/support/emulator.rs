@@ -187,6 +187,10 @@ impl Emulator {
         self.wait_until("change of features", |this| this.features == features);
     }
 
+    pub fn wait_for_changed_settings(&mut self) {
+        self.wait_until("changed settings", Self::is_changed);
+    }
+
     pub fn wait_for_normal_mode(&mut self) {
         self.wait_until("normal mode", |this| {
             (this.features, this.marks_pastes) == this.normal && !this.is_changed()

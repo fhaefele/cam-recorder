@@ -14,7 +14,9 @@ use std::{
 };
 
 use cam_recorder_config::{DeclaredSession, KeyboardBinding};
-use cam_recorder_requests::{Input, Keyboard, MonotonicNanos, RecordingRequest, StopSignals};
+use cam_recorder_requests::{
+    Input, Keyboard, MonotonicNanos, RecordingRequest, StopCause, StopSignals,
+};
 use rustix::{
     fs::{Mode, OFlags, open},
     process::{
@@ -54,6 +56,10 @@ pub fn run() {
     match program.split_once(' ') {
         Some(("shell", recorder)) => shell(recorder, true),
         Some(("shell-in-background", recorder)) => shell(recorder, false),
+        _ if program == "sessions" => {
+            sessions();
+            exit(0);
+        }
         _ => match record(&program) {
             Ok(()) => exit(0),
             Err(error) => {
@@ -159,6 +165,31 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
         report("finished");
     }
     Ok(())
+}
+
+/// Whatever one session leaves must not reach the next.
+fn sessions() {
+    for _ in 0..200 {
+        let (signals, inputs) = StopSignals::install().unwrap();
+        // SAFETY: The signal has a handler.
+        let terminate = || assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        terminate();
+        let Input::Stop(stop) = inputs.recv().unwrap() else {
+            panic!("no stop");
+        };
+        assert_eq!(stop.cause, StopCause::Sigterm);
+        // Nobody reads these.
+        terminate();
+        terminate();
+        drop(signals);
+        assert!(inputs.iter().all(|input| matches!(input, Input::Stop(_))));
+
+        let (signals, inputs) = StopSignals::install().unwrap();
+        thread::sleep(Duration::from_micros(200));
+        drop(signals);
+        assert_eq!(inputs.iter().count(), 0);
+    }
+    report("all sessions ended");
 }
 
 fn reopen(signals: &StopSignals) -> Result<(), Box<dyn Error>> {
