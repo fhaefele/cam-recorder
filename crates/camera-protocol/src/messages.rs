@@ -57,7 +57,8 @@ pub enum FromCameras {
 
     Group(CompletedGroup),
     Counters(CounterReport),
-    Input(InputSample),
+    /// The next samples of the front input, oldest first.
+    Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
     InputPaused {
         from: MonotonicNanos,
@@ -273,8 +274,9 @@ pub enum CounterReading {
 
 /// The level of the front input for recording requests.
 ///
-/// The first and the last sample of every level are sent, and while nothing
-/// changes about one per millisecond.
+/// The input is read about every 0.1 ms. The first and the last sample of every
+/// level are sent, and while nothing changes about one per millisecond. There is at
+/// most about one message per millisecond, however often the level changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputSample {
     /// When the level was read.
@@ -393,7 +395,7 @@ wire_enum!(FromCameras {
     8 => Closed(report),
     9 => Group(group),
     10 => Counters(report),
-    11 => Input(sample),
+    11 => Input(samples),
     12 => InputPaused { from, to },
     13 => InputFailed(error),
     14 => Fault(error),

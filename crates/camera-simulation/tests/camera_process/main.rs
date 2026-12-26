@@ -13,8 +13,8 @@ use std::{
 
 use cam_recorder_camera_process::ENDING_LIMIT;
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, Deliveries, ExitReason, Frame, FrameFacts, FromCameras, Hello, Role,
-    StartCapture, ToCameras, VERSION, encode,
+    CameraError, CaptureEnd, Deliveries, ExitReason, Frame, FrameFacts, FromCameras, Hello,
+    InputSample, Role, StartCapture, ToCameras, VERSION, encode,
 };
 use cam_recorder_camera_simulation::{
     BUFFERS, DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, Pace, Script, Setting, Step,
@@ -451,18 +451,20 @@ fn the_front_input_arrives_in_order_with_its_edges() {
     };
     let _pool = recorder.capture(&request(2), 1, start);
     let mut samples = Vec::new();
-    let mut changes = 0;
-    while changes < 3 {
-        if let FromCameras::Input(sample) = recorder.next() {
-            changes += usize::from(
-                samples
-                    .last()
-                    .map_or(sample.high, |last: &bool| *last != sample.high),
-            );
-            samples.push(sample.high);
+    let edges = |samples: &[InputSample]| {
+        let changes = samples
+            .windows(2)
+            .filter(|pair| pair[0].high != pair[1].high);
+        changes.map(|pair| pair[1].high).collect::<Vec<_>>()
+    };
+    while edges(&samples).len() < 3 {
+        if let FromCameras::Input(next) = recorder.next() {
+            samples.extend(next);
         }
     }
-    assert!(!samples[0] && samples[samples.len() - 1]);
+    assert!(!samples[0].high);
+    assert_eq!(edges(&samples), [true, false, true]);
+    assert!(samples.is_sorted_by_key(|sample| sample.at));
 }
 
 #[test]
