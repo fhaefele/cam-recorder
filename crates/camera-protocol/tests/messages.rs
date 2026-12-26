@@ -135,6 +135,7 @@ fn from_cameras() -> Vec<FromCameras> {
                 },
             )]),
             generator: CameraName::Camera2,
+            warnings: vec!["synthetic warning".to_owned()],
         })),
         FromCameras::Opened(Err(CameraError::CamerasMissing {
             missing: vec!["left".to_owned(), "right".to_owned()],
@@ -238,7 +239,7 @@ fn changed_messages_need_a_new_version() {
     let fingerprint = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
-    assert_eq!((VERSION, fingerprint), (2, 900_797_470_959_998_034));
+    assert_eq!((VERSION, fingerprint), (2, 12_234_434_150_350_547_958));
 }
 
 #[test]

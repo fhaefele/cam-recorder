@@ -133,6 +133,8 @@ pub struct Opened {
     pub cameras: BTreeMap<CameraName, CameraFacts>,
     /// The camera whose channel generates the Frame Triggers for all.
     pub generator: CameraName,
+    /// What the operator should know, although the cameras work.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,7 +144,7 @@ pub struct CameraFacts {
     pub connector: u8,
     /// Needed to compare the transfer times of different cameras.
     pub sensor_readout_us: f64,
-    /// The highest rate that sensor and link allow with the applied settings.
+    /// See [`CameraLimits::highest_rate_hz`](crate::CameraLimits::highest_rate_hz).
     pub highest_frame_rate_hz: f64,
 }
 
@@ -435,6 +437,7 @@ wire_struct!(Opened {
     applied,
     cameras,
     generator,
+    warnings,
 });
 wire_struct!(CameraFacts {
     model,

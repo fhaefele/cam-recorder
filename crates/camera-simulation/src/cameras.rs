@@ -341,6 +341,7 @@ fn set_up(
         },
         cameras: facts,
         generator: generator.ok_or_else(|| CameraError::failed("no camera was requested"))?,
+        warnings: Vec::new(),
     };
     Ok((opened, cameras))
 }
