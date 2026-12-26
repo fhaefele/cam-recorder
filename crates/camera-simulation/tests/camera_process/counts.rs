@@ -6,24 +6,25 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CaptureEnd, CounterReading, Frame, FromCameras, MonotonicNanos, StopCapture, ToCameras,
+    CameraError, CaptureEnd, CaptureFault, CounterReading, Frame, FromCameras, ImageStatus,
+    MonotonicNanos, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_camera_simulation::{
-    FIRST_PULSE_COUNT, Fault, Incident, Pace, PlannedFault, Script, Step,
+    FIRST_PULSE_COUNT, Fault, Incident, Pace, PlannedFault, Script, Step, TRANSFER_ERROR,
 };
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
 
 use crate::{
     facts, numbers,
-    recorder::Recorder,
+    recorder::{Recorder, accept},
     stop,
-    support::{START, STOP, request},
+    support::{START, STOP, pool, request},
 };
 
 /// The pulses between the start and the end of a capture. The counter starts at
 /// [`FIRST_PULSE_COUNT`] and has 16 bits.
 fn pulses(end: &CaptureEnd) -> u64 {
-    let count = end.boundaries.later.pulse_count as u16;
+    let count = end.boundaries.later.pulse_count.clone().unwrap() as u16;
     count.wrapping_sub(FIRST_PULSE_COUNT as u16).into()
 }
 
@@ -45,7 +46,8 @@ fn lost_images_are_in_the_counts_at_the_end() {
     }
     let (_, end) = stop(&mut recorder, &pool);
     let lost = BTreeMap::from([(Camera1, 2), (Camera2, 3), (Camera3, 2)]);
-    assert_eq!(end.lost, lost);
+    let counted = lost.iter().map(|(&camera, &lost)| (camera, Ok(lost)));
+    assert_eq!(end.lost, counted.collect());
     let received = end.boundaries.later.cameras[&Camera1].received;
     assert_eq!(received + 2, pulses(&end));
 
@@ -84,7 +86,7 @@ fn a_camera_that_answers_every_second_pulse_shows_only_in_the_counts() {
     }
     let (_, end) = stop(&mut recorder, &pool);
     assert!(end.boundaries.settled());
-    assert!(end.lost.values().all(|&lost| lost == 0));
+    assert!(end.lost.values().all(|lost| *lost == Ok(0)));
     for camera in end.boundaries.later.cameras.values() {
         assert_eq!(camera.received, pulses(&end).div_ceil(2));
     }
@@ -104,7 +106,6 @@ fn images_without_a_slot_are_counted_as_queued() {
         std::thread::sleep(Duration::from_millis(60));
         recorder.send(ToCameras::Stop(StopCapture {
             limit: Duration::from_millis(100),
-            ..STOP
         }));
         let end = loop {
             match recorder.next() {
@@ -116,12 +117,91 @@ fn images_without_a_slot_are_counted_as_queued() {
         assert!(!end.boundaries.settled());
         for (camera, count) in &end.boundaries.later.cameras {
             assert_eq!(count.received, 1);
-            assert_eq!(count.queued > 1, in_driver, "{count:?}");
-            let known = count.received + count.queued + end.lost[camera];
+            let queued = count.queued.clone().unwrap();
+            assert_eq!(queued > 1, in_driver, "{count:?}");
+            let known = count.received + queued + end.lost[camera].clone().unwrap();
             assert_eq!(known, pulses(&end));
         }
         drop(held);
     }
+}
+
+/// The counts prove that the recording is complete, whatever fails after it.
+#[test]
+fn a_step_of_a_stop_that_fails_leaves_the_results_of_the_others() {
+    let fault = |step, text: &str| PlannedFault::new(step, Fault::Fail(text.to_owned()));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![
+            fault(Step::StopAcquisition, "still acquiring"),
+            fault(Step::ReadLostImages { camera: Camera1 }, "no answer"),
+        ],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    recorder.group(&pool);
+    let (_, end) = stop(&mut recorder, &pool);
+    let failed = |text: &str| CameraError::Failed(text.to_owned());
+    assert_eq!(end.triggers_stopped, Ok(()));
+    assert_eq!(end.acquisition_stopped, Err(failed("still acquiring")));
+    let lost = [(Camera1, Err(failed("no answer"))), (Camera2, Ok(0))];
+    assert_eq!(end.lost, lost.into());
+    assert!(end.boundaries.settled());
+    for camera in end.boundaries.later.cameras.values() {
+        assert_eq!(camera.received, pulses(&end));
+    }
+}
+
+/// Nothing else says that the camera missed a pulse, and the last one is as important
+/// as the others.
+#[test]
+fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
+    let pulse = 4;
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![Incident::SkippedPulse {
+            camera: Camera2,
+            pulse,
+        }],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    let mut reports = Vec::new();
+    let mut groups = 0;
+    loop {
+        match recorder.receive().unwrap() {
+            FromCameras::Counters(report) => {
+                let missing = |camera| report.cameras[&camera].trigger_acks_missing;
+                reports.push([Camera1, Camera2].map(missing));
+            }
+            FromCameras::Group(group) => {
+                drop(accept(&pool, group));
+                recorder.grant(&pool);
+                groups += 1;
+                if groups == pulse {
+                    recorder.send(ToCameras::Stop(STOP));
+                }
+            }
+            FromCameras::Stopped(_) => break,
+            _ => {}
+        }
+    }
+    let counts = |numbers: [u64; 2]| Some(numbers.map(CounterReading::Value));
+    assert_eq!(reports.first().copied(), counts([0, 0]));
+    assert_eq!(reports.last().copied(), counts([0, 1]));
+}
+
+/// Without an answer of the generator nobody knows whether it is quiet.
+#[test]
+fn a_start_without_a_pulse_count_says_why() {
+    let error = "the counter does not answer".to_owned();
+    let mut recorder = Recorder::start(Script {
+        faults: vec![
+            PlannedFault::new(Step::ReadPulseCount, Fault::Fail(error.clone())).times(u32::MAX),
+        ],
+        ..Script::default()
+    });
+    let _pool = recorder.default_capture(&request(1));
+    let answer = FromCameras::Started(Err(CameraError::Failed(error)));
+    assert_eq!(recorder.next(), answer);
 }
 
 #[test]
@@ -158,31 +238,38 @@ fn the_readings_at_a_start_and_a_stop_are_the_quiet_time_apart() {
     let quiet = Duration::from_millis(120);
     let mut recorder = Recorder::start(Script::default());
     let begin = Instant::now();
-    let start = cam_recorder_camera_protocol::StartCapture { quiet, ..START };
+    let start = StartCapture { quiet, ..START };
     let _pool = recorder.capture(&request(2), 4, start);
     while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
     assert!(begin.elapsed() >= quiet);
     let begin = Instant::now();
-    recorder.send(ToCameras::Stop(StopCapture { quiet, ..STOP }));
+    recorder.send(ToCameras::Stop(STOP));
     while !matches!(recorder.next(), FromCameras::Stopped(Ok(_))) {}
     assert!(begin.elapsed() >= quiet);
 }
 
+/// What an event about it needs: camera, status, number, code and text.
 #[test]
-fn an_image_that_cannot_be_copied_or_given_back_ends_the_groups() {
+fn an_image_that_cannot_be_used_ends_the_groups_with_its_facts() {
     let (camera, pulse) = (Camera2, 3);
-    let short = Script {
-        incidents: vec![Incident::ShortImage { camera, pulse }],
+    let incident = |incident| Script {
+        incidents: vec![incident],
         ..Script::default()
     };
-    let held = Script {
-        faults: vec![PlannedFault::new(
-            Step::ReleaseImage { camera, pulse },
-            Fault::Fail("not given back".to_owned()),
-        )],
-        ..Script::default()
-    };
-    for (script, is_usable) in [(short, false), (held, true)] {
+    for (script, status, error_code, text) in [
+        (
+            incident(Incident::CorruptImage { camera, pulse }),
+            ImageStatus::Corrupt,
+            Some(TRANSFER_ERROR),
+            "the transfer damaged the image",
+        ),
+        (
+            incident(Incident::ShortImage { camera, pulse }),
+            ImageStatus::Incomplete,
+            None,
+            "camera2 delivered an image of",
+        ),
+    ] {
         let mut recorder = Recorder::start(script);
         let pool = recorder.default_capture(&request(2));
         for _ in 0..2 {
@@ -190,25 +277,68 @@ fn an_image_that_cannot_be_copied_or_given_back_ends_the_groups() {
         }
         let (group, images) = recorder.group(&pool);
         assert!(matches!(group.frames[&Camera1], Frame::Delivered(_)));
-        let failure = match &group.frames[&camera] {
-            Frame::Delivered(_) => None,
-            Frame::Failed(error) => Some(error.clone()),
-            Frame::Missing => panic!("it was delivered"),
-        };
-        assert_eq!(failure.is_none(), is_usable);
-        assert_eq!(images.image(camera).is_some(), is_usable);
-        let FromCameras::Fault(fault) = recorder.next() else {
-            panic!("no fault");
+        assert!(images.image(camera).is_none());
+        let Frame::Failed(image) = &group.frames[&camera] else {
+            panic!("{:?}", group.frames);
         };
         assert_eq!(
-            fault,
-            failure.unwrap_or_else(|| {
-                cam_recorder_camera_protocol::CameraError::Failed("not given back".to_owned())
-            })
+            (image.number, image.status, image.error_code),
+            (Some(3), status, error_code)
         );
+        assert!(image.error.to_string().contains(text), "{}", image.error);
+        let image = image.clone();
+        let fault = CaptureFault::Image { camera, image };
+        assert_eq!(recorder.next(), FromCameras::Fault(fault));
         let (groups, end) = stop(&mut recorder, &pool);
         assert_eq!(groups, 0);
-        let received = end.boundaries.later.cameras[&camera].received;
-        assert_eq!(received, if is_usable { 3 } else { 2 });
+        assert_eq!(end.boundaries.later.cameras[&camera].received, 2);
     }
+}
+
+/// The last image can still be exposed at both readings, and nothing would show it.
+#[test]
+fn a_quiet_time_in_which_an_image_can_be_on_its_way_is_refused() {
+    let mut recorder = Recorder::start(Script::default());
+    let mut request = request(2);
+    let camera = request.cameras.get_mut(&Camera2).unwrap();
+    camera.settings.exposure_time_us = 3_000.0;
+    let opened = recorder.open(&request);
+    let shortest = opened.shortest_quiet();
+    // 5 ms are one period.
+    assert!(shortest > Duration::from_millis(8) && shortest < Duration::from_millis(9));
+    let pool = pool(request.slot_layout(&opened.applied).unwrap(), 6);
+    recorder.hand_over(&pool);
+    let start = |quiet| ToCameras::Start(StartCapture { quiet, ..START });
+    recorder.send(start(shortest - Duration::from_micros(1)));
+    let FromCameras::Started(Err(error)) = recorder.next() else {
+        panic!("it was accepted");
+    };
+    let error = error.to_string();
+    assert!(error.contains("is too short"), "{error}");
+    recorder.send(start(shortest));
+    recorder.group(&pool);
+    assert!(stop(&mut recorder, &pool).1.boundaries.settled());
+}
+
+#[test]
+fn an_image_that_cannot_be_given_back_ends_the_groups() {
+    let step = Step::ReleaseImage {
+        camera: Camera2,
+        pulse: 2,
+    };
+    let text = "not given back".to_owned();
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(step, Fault::Fail(text.clone()))],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    for _ in 0..2 {
+        let (_, images) = recorder.group(&pool);
+        assert!(images.image(Camera2).is_some());
+    }
+    let fault = CaptureFault::Other(CameraError::Failed(text));
+    assert_eq!(recorder.next(), FromCameras::Fault(fault));
+    let (groups, end) = stop(&mut recorder, &pool);
+    assert_eq!(groups, 0);
+    assert_eq!(end.boundaries.later.cameras[&Camera2].received, 2);
 }

@@ -46,7 +46,7 @@ fn is_started_as_a_camera_process() {
         pool.add_grant(grant).unwrap();
     }
 
-    let mut slot = pool.begin().unwrap();
+    let slot = pool.begin().unwrap();
     for image in slot.images().filter(|image| image.camera() == Camera1) {
         let bytes = vec![0; image.shape().bytes()];
         image.fill(&bytes).unwrap();

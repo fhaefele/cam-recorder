@@ -1,14 +1,17 @@
-use std::{collections::BTreeMap, io::Read, time::Duration};
+use std::{
+    collections::BTreeMap, io::Read, num::NonZeroU32, os::unix::net::UnixStream, time::Duration,
+};
 
 use cam_recorder_camera_protocol::{
-    BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CompletedGroup,
-    CounterReading, CounterReport, Deliveries, Frame, FrameFacts, FromCameras, Hello, Input,
-    InputSample, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened,
-    QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, StartCapture, StopCapture,
-    Switched, ToCameras, VERSION, Wire, WrongHello, encode,
+    BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CaptureFault,
+    CompletedGroup, CounterReading, CounterReport, Deliveries, ExitReason, FailedImage, Frame,
+    FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample, MAX_MESSAGE_BYTES,
+    MessageReader, MonotonicNanos, OpenRequest, Opened, QuietBoundaries, ReadError, ReleaseReport,
+    RequestedCamera, Role, Schema, StartCapture, StopCapture, Switched, ToCameras, VERSION, Wire,
+    WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
-use cam_recorder_images::{FilledSlot, Grant};
+use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
 use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
 use proptest::prelude::*;
 
@@ -66,7 +69,6 @@ fn to_cameras() -> Vec<ToCameras> {
             watch_front_input: true,
         }),
         ToCameras::Stop(StopCapture {
-            quiet: Duration::from_millis(21),
             limit: Duration::from_secs(1),
         }),
         ToCameras::ReturnPool,
@@ -81,19 +83,25 @@ fn to_cameras() -> Vec<ToCameras> {
 fn from_cameras() -> Vec<FromCameras> {
     let error = || CameraError::failed("no\nanswer");
     let reading = |received| BoundaryReading {
-        pulse_count: 65_530,
+        pulse_count: Ok(65_530),
         cameras: [(
             CameraName::Camera1,
             Deliveries {
                 received,
-                queued: 1,
+                queued: Err(error()),
             },
         )]
         .into(),
     };
     let boundaries = || QuietBoundaries {
-        earlier: reading(3),
+        earlier: Some(reading(3)),
         later: reading(4),
+    };
+    let failed = || FailedImage {
+        number: Some(17),
+        status: ImageStatus::Corrupt,
+        error_code: Some(-2005),
+        error: error(),
     };
     let switched = Switched {
         started: MonotonicNanos(70),
@@ -130,7 +138,9 @@ fn from_cameras() -> Vec<FromCameras> {
                     model: "synthetic".to_owned(),
                     connector: 3,
                     sensor_readout_us: 1100.0,
-                    highest_frame_rate_hz: 213.5,
+                    driver_buffers: 12,
+                    highest_acquisition_rate_hz: 220.5,
+                    highest_transfer_rate_hz: 213.5,
                 },
             )]),
             generator: CameraName::Camera2,
@@ -142,7 +152,9 @@ fn from_cameras() -> Vec<FromCameras> {
         FromCameras::Started(Ok(boundaries())),
         FromCameras::Stopped(Ok(CaptureEnd {
             boundaries: boundaries(),
-            lost: [(CameraName::Camera1, 2)].into(),
+            triggers_stopped: Err(error()),
+            lost: [(CameraName::Camera1, Ok(2))].into(),
+            acquisition_stopped: Ok(()),
         })),
         FromCameras::PoolReturned(Err(CameraError::NotPossibleNow("capturing".to_owned()))),
         FromCameras::AcknowledgementRaised(Ok(switched)),
@@ -158,7 +170,7 @@ fn from_cameras() -> Vec<FromCameras> {
             frames: [
                 (CameraName::Camera1, Frame::Delivered(facts)),
                 (CameraName::Camera2, Frame::Missing),
-                (CameraName::Camera3, Frame::Failed(error())),
+                (CameraName::Camera3, Frame::Failed(failed())),
             ]
             .into(),
             pulse_count: Some(65_535),
@@ -191,7 +203,11 @@ fn from_cameras() -> Vec<FromCameras> {
             to: MonotonicNanos(15),
         },
         FromCameras::InputFailed(error()),
-        FromCameras::Fault(error()),
+        FromCameras::Fault(CaptureFault::Image {
+            camera: CameraName::Camera4,
+            image: failed(),
+        }),
+        FromCameras::Fault(CaptureFault::Other(error())),
         FromCameras::CleanedUp(report()),
     ]
 }
@@ -220,16 +236,62 @@ fn every_message_arrives_unchanged() {
     );
 }
 
-/// If this fails, the bytes of a message have changed. Raise [`VERSION`] and
-/// write the new number here.
+/// The message that hands over a pool, without the random identifier of the pool.
+fn pool_message() -> Vec<u8> {
+    let region = ReadoutRegion::new(0, 0, 40, 20).unwrap();
+    let shape = ImageShape::new(region, PixelFormat::Mono12).unwrap();
+    let layout = SlotLayout::new(&[(CameraName::Camera2, shape)].into()).unwrap();
+    let pool = ImagePool::allocate(layout, NonZeroU32::new(3).unwrap(), 1 << 30).unwrap();
+    let (recorder, mut camera) = UnixStream::pair().unwrap();
+    pool.send_to(&recorder).unwrap();
+    drop(recorder);
+    let mut bytes = Vec::new();
+    camera.read_to_end(&mut bytes).unwrap();
+    bytes.drain(8..24);
+    bytes
+}
+
+/// If this fails, something that both programs have to agree on has changed. Raise
+/// [`VERSION`], unless no release has the present one, and write the new numbers
+/// here.
+///
+/// The structure covers what the examples leave out, such as a new request. The
+/// examples cover how values are encoded.
 #[test]
-fn changed_messages_need_a_new_version() {
-    let bytes = [encode_all(to_cameras()), encode_all(from_cameras())].concat();
+fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
+    let structure = [
+        Schema::of::<ToCameras>(),
+        Schema::of::<FromCameras>(),
+        format!("{:?}", Role::ALL.map(Role::argument)),
+        format!(
+            "{:?}",
+            (0..=255)
+                .filter_map(|code| Some((code, ExitReason::from_code(code)?)))
+                .collect::<Vec<_>>()
+        ),
+    ]
+    .concat();
+    let examples = [
+        encode_all(to_cameras()),
+        encode_all(from_cameras()),
+        pool_message(),
+    ]
+    .concat();
     // FNV-1a
-    let fingerprint = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    assert_eq!((VERSION, fingerprint), (1, 8_961_300_493_796_645_149));
+    let fingerprint = |bytes: &[u8]| {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    };
+    assert_eq!(
+        (
+            VERSION,
+            fingerprint(structure.as_bytes()),
+            fingerprint(&examples)
+        ),
+        (1, 10_594_233_681_617_902_089, 9_014_023_524_996_760_827),
+        "{structure}"
+    );
 }
 
 #[test]

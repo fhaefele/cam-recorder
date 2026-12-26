@@ -23,7 +23,8 @@ pub enum ToCameras {
     /// Answered by [`FromCameras::Started`] when the pulses run. The first groups
     /// can arrive before that.
     Start(StartCapture),
-    /// Answered by [`FromCameras::Stopped`], after all groups.
+    /// Stops the pulses, and later the acquisition. Answered by
+    /// [`FromCameras::Stopped`], after all groups.
     Stop(StopCapture),
     /// Asks for the pool while no capture runs. Answered by
     /// [`FromCameras::PoolReturned`].
@@ -47,6 +48,7 @@ pub enum FromCameras {
     Opened(Result<Opened, CameraError>),
     PoolTaken,
     Started(Result<QuietBoundaries, CameraError>),
+    /// The error means that there was nothing to stop.
     Stopped(Result<CaptureEnd, CameraError>),
     /// The process has no access to the slots any more.
     PoolReturned(Result<(), CameraError>),
@@ -57,6 +59,8 @@ pub enum FromCameras {
     Closed(Option<ReleaseReport>),
 
     Group(CompletedGroup),
+    /// Once before the pulses of a capture start, then about every second, and once
+    /// after they have stopped. So the reports of one capture show every change.
     Counters(CounterReport),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
@@ -69,7 +73,7 @@ pub enum FromCameras {
     InputFailed(CameraError),
     /// No further group arrives until the next start. The pulses still run. A
     /// capture that fails before they do is an error of the start instead.
-    Fault(CameraError),
+    Fault(CaptureFault),
 
     /// The only message of a cleanup process.
     CleanedUp(ReleaseReport),
@@ -139,10 +143,29 @@ pub struct CameraFacts {
     pub model: String,
     /// The connector on the board, from 1.
     pub connector: u8,
+    /// Images that the driver keeps until this process takes them. With each other
+    /// one it loses an image.
+    pub driver_buffers: u32,
     /// Needed to compare the transfer times of different cameras.
     pub sensor_readout_us: f64,
-    /// The highest rate that sensor and link allow with the applied settings.
-    pub highest_frame_rate_hz: f64,
+    /// The highest rate that exposure and readout allow with the applied settings.
+    pub highest_acquisition_rate_hz: f64,
+    /// The highest rate that the connection to the board allows with them.
+    pub highest_transfer_rate_hz: f64,
+}
+
+impl Opened {
+    /// The shortest [`StartCapture::quiet`]: exposure and readout, each of the
+    /// camera that needs longest, and one period for the transfer.
+    pub fn shortest_quiet(&self) -> Duration {
+        let exposures = self.applied.cameras.values();
+        let exposures = exposures.map(|camera| camera.settings.exposure_time_us);
+        let readouts = self.cameras.values().map(|camera| camera.sensor_readout_us);
+        let longest_us = exposures.fold(0.0, f64::max) + readouts.fold(0.0, f64::max);
+        let period_us = 1e6 / self.applied.frame_rate_hz;
+        // Without a sensible frame rate no time is long enough.
+        Duration::try_from_secs_f64((longest_us + period_us) / 1e6).unwrap_or(Duration::MAX)
+    }
 }
 
 /// No time in this message limits a wait of the driver, which has no limit. The
@@ -151,7 +174,9 @@ pub struct CameraFacts {
 pub struct StartCapture {
     /// How long after the first image of a group the others may arrive.
     pub group_limit: Duration,
-    /// Time between the two readings of [`QuietBoundaries`].
+    /// Time between the two readings of [`QuietBoundaries`], here and at the stop.
+    /// An image on its way is in no reading, so less than
+    /// [`Opened::shortest_quiet`] is refused.
     pub quiet: Duration,
     /// Whether to read the front input during the capture.
     pub watch_front_input: bool,
@@ -159,8 +184,6 @@ pub struct StartCapture {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopCapture {
-    /// Has to cover exposure, readout and transfer of one frame.
-    pub quiet: Duration,
     /// When to give up waiting for equal readings.
     pub limit: Duration,
 }
@@ -169,36 +192,55 @@ pub struct StopCapture {
 /// every pulse before has been answered or never will be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuietBoundaries {
-    pub earlier: BoundaryReading,
+    /// `None` if the process had to end before it could read again.
+    pub earlier: Option<BoundaryReading>,
     pub later: BoundaryReading,
 }
 
 impl QuietBoundaries {
     pub fn settled(&self) -> bool {
-        self.earlier == self.later && self.later.cameras.values().all(|camera| camera.queued == 0)
+        self.earlier.as_ref() == Some(&self.later)
+            && self.later.pulse_count.is_ok()
+            && self
+                .later
+                .cameras
+                .values()
+                .all(|camera| camera.queued == Ok(0))
+    }
+
+    /// The first count that the later reading could not get.
+    pub fn failure(&self) -> Option<&CameraError> {
+        let cameras = self.later.cameras.values();
+        let mut errors = cameras.filter_map(|camera| camera.queued.as_ref().err());
+        self.later.pulse_count.as_ref().err().or(errors.next())
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundaryReading {
     /// The counter of the generator as read. It wraps and starts anywhere.
-    pub pulse_count: u64,
+    pub pulse_count: Result<u64, CameraError>,
     pub cameras: BTreeMap<CameraName, Deliveries>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Deliveries {
     /// Images in groups that were sent since the start.
     pub received: u64,
     /// Images that wait in the driver or for a slot.
-    pub queued: u64,
+    pub queued: Result<u64, CameraError>,
 }
 
+/// The result of each step that ends a capture. A step that fails leaves the results
+/// of the others as they are, because they may prove that a recording is complete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureEnd {
+    /// The generator is stopped, which was read back.
+    pub triggers_stopped: Result<(), CameraError>,
     pub boundaries: QuietBoundaries,
     /// Images since the start that the driver discarded, read after the last one.
-    pub lost: BTreeMap<CameraName, u64>,
+    pub lost: BTreeMap<CameraName, Result<u64, CameraError>>,
+    pub acquisition_stopped: Result<(), CameraError>,
 }
 
 /// One image of each camera in the order of their arrival.
@@ -225,7 +267,65 @@ pub enum Frame {
     /// No image arrived within [`StartCapture::group_limit`].
     Missing,
     /// The driver delivered something unusable.
-    Failed(CameraError),
+    Failed(FailedImage),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedImage {
+    /// See [`FrameFacts::number`]. `None` if the driver did not tell.
+    pub number: Option<u64>,
+    pub status: ImageStatus,
+    /// Of the vendor's library.
+    pub error_code: Option<i32>,
+    pub error: CameraError,
+}
+
+/// Why an image cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageStatus {
+    /// The transfer damaged it.
+    Corrupt,
+    /// A part is missing.
+    Incomplete,
+    /// The driver could not deliver it, or what it delivered contradicts itself.
+    FailedBuffer,
+}
+
+impl From<CameraError> for FailedImage {
+    fn from(error: CameraError) -> Self {
+        Self {
+            number: None,
+            status: ImageStatus::FailedBuffer,
+            error_code: None,
+            error,
+        }
+    }
+}
+
+/// Why a capture delivers no more groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureFault {
+    /// Also in the last group, if other cameras have an image for it.
+    Image {
+        camera: CameraName,
+        image: FailedImage,
+    },
+    Other(CameraError),
+}
+
+impl CaptureFault {
+    pub fn error(&self) -> &CameraError {
+        match self {
+            Self::Image { image, .. } => &image.error,
+            Self::Other(error) => error,
+        }
+    }
+}
+
+impl From<CameraError> for CaptureFault {
+    fn from(error: CameraError) -> Self {
+        Self::Other(error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +357,8 @@ pub struct CameraCounters {
     pub packet_buffer_overflows: CounterReading,
     pub frames_lost: CounterReading,
     pub frames_corrupt: CounterReading,
+    /// Trigger packets that the camera did not confirm. It may have skipped the pulse
+    /// then, and its frame numbers do not show that.
     pub trigger_acks_missing: CounterReading,
     pub period_limit_exceeded: CounterReading,
     pub pulses_in: CounterReading,
@@ -400,7 +502,7 @@ wire_enum!(FromCameras {
     11 => Input(samples),
     12 => InputPaused { from, to },
     13 => InputFailed(error),
-    14 => Fault(error),
+    14 => Fault(fault),
     15 => CleanedUp(report),
 });
 wire_struct!(OpenRequest {
@@ -421,22 +523,29 @@ wire_struct!(Opened {
 wire_struct!(CameraFacts {
     model,
     connector,
+    driver_buffers,
     sensor_readout_us,
-    highest_frame_rate_hz,
+    highest_acquisition_rate_hz,
+    highest_transfer_rate_hz,
 });
 wire_struct!(StartCapture {
     group_limit,
     quiet,
     watch_front_input,
 });
-wire_struct!(StopCapture { quiet, limit });
+wire_struct!(StopCapture { limit });
 wire_struct!(QuietBoundaries { earlier, later });
 wire_struct!(BoundaryReading {
     pulse_count,
     cameras,
 });
 wire_struct!(Deliveries { received, queued });
-wire_struct!(CaptureEnd { boundaries, lost });
+wire_struct!(CaptureEnd {
+    triggers_stopped,
+    boundaries,
+    lost,
+    acquisition_stopped,
+});
 wire_struct!(CompletedGroup {
     slot,
     frames,
@@ -446,7 +555,22 @@ wire_struct!(CompletedGroup {
 wire_enum!(Frame {
     1 => Delivered(facts),
     2 => Missing,
-    3 => Failed(error),
+    3 => Failed(image),
+});
+wire_struct!(FailedImage {
+    number,
+    status,
+    error_code,
+    error,
+});
+wire_enum!(ImageStatus {
+    1 => Corrupt,
+    2 => Incomplete,
+    3 => FailedBuffer,
+});
+wire_enum!(CaptureFault {
+    1 => Image { camera, image },
+    2 => Other(error),
 });
 wire_struct!(FrameFacts {
     number,

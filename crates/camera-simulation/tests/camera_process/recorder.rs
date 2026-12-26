@@ -38,10 +38,15 @@ impl Drop for Recorder {
 impl Recorder {
     /// Starts a process that waits for the first bytes of the recorder.
     pub fn silent(script: Script, role: Role) -> Self {
+        Self::asking_for(script, role.argument())
+    }
+
+    /// With any last argument for the program.
+    pub fn asking_for(script: Script, request: &str) -> Self {
         let (socket, theirs) = UnixStream::pair().unwrap();
         socket.set_read_timeout(Some(PATIENCE)).unwrap();
         let process = Command::new(PROGRAM)
-            .args([&script.into_argument(), role.argument()])
+            .args([&script.into_argument(), request])
             .stdin(OwnedFd::from(theirs))
             .stdout(Stdio::null())
             .stderr(Stdio::null())

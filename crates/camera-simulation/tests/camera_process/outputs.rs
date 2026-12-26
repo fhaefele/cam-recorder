@@ -175,31 +175,16 @@ fn pulses_that_cannot_be_stopped_end_the_process_with_that_reason() {
     while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
     recorder.send(ToCameras::Stop(STOP));
     let messages = recorder.until_end();
-    let stopped = messages.iter().find_map(|message| match message {
-        FromCameras::Stopped(result) => Some(result.clone().map(drop)),
+    let end = messages.into_iter().find_map(|message| match message {
+        FromCameras::Stopped(result) => result.ok(),
         _ => None,
     });
-    assert_eq!(stopped, Some(failed));
+    let end = end.unwrap();
+    assert_eq!(end.triggers_stopped, failed);
+    // The process had no time for a second reading.
+    assert_eq!(end.boundaries.earlier, None);
+    assert!(end.boundaries.later.pulse_count.is_ok());
     assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
-}
-
-#[test]
-fn an_error_while_acquisition_stops_is_the_answer_to_the_stop() {
-    let bench = Bench::new();
-    let mut recorder = with_faults(&bench, [fail(Step::StopAcquisition, "held").times(1)]);
-    let _pool = recorder.default_capture(&request(2));
-    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
-    recorder.send(ToCameras::Stop(STOP));
-    let error = loop {
-        match recorder.next() {
-            FromCameras::Stopped(result) => break result.unwrap_err(),
-            FromCameras::Group(_) => {}
-            other => panic!("unexpected {other:?}"),
-        }
-    };
-    assert_eq!(error.to_string(), "held");
-    assert!(bench.board().is_safe());
-    close(recorder);
 }
 
 #[test]

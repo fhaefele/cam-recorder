@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_protocol::{CameraError, Frame, StartCapture};
+use cam_recorder_camera_protocol::{Frame, StartCapture, StopCapture};
 use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_camera_supervisor::{CameraProcess, Event, Failure, Limits, Operation, Outputs};
 use cam_recorder_model::CameraName::{Camera1, Camera2};
@@ -133,9 +133,10 @@ fn a_long_limit_for_a_group_ends_in_a_report_of_the_process() {
         assert!(matches!(last.frames[&Camera1], Frame::Delivered(_)));
         assert_eq!(last.frames[&Camera2], Frame::Missing);
         let event = next(&mut process).unwrap();
-        let Event::Fault(CameraError::Failed(text)) = event else {
+        let Event::Fault(fault) = event else {
             panic!("unexpected {event:?}");
         };
+        let text = fault.error().to_string();
         assert!(text.starts_with("camera2 delivered no image"), "{text}");
         assert_ends_well(process);
     });
@@ -171,4 +172,26 @@ fn a_hang_is_noticed_after_a_start_that_was_refused() {
         assert!(begin.elapsed() < Duration::from_secs(10));
         process.finish();
     });
+}
+
+/// The process waits between its readings as long as it was asked to at the start.
+#[test]
+fn a_stop_may_take_the_quiet_time_of_its_start() {
+    let bench = Bench::new();
+    let limits = Limits {
+        stop: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
+    let mut process = supervisor.start().unwrap();
+    let start = StartCapture {
+        quiet: Duration::from_millis(1500),
+        ..START
+    };
+    capture(&mut process, &request(2), 4, start).unwrap();
+    group(&mut process).unwrap();
+    let limit = Duration::from_millis(100);
+    process.stop_capture(StopCapture { limit }).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    assert_ends_well(process);
 }

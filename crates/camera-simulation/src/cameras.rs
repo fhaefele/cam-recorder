@@ -11,8 +11,8 @@ use std::{
 
 use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, CameraFacts, CounterReading, MonotonicNanos, OpenRequest, Opened,
-    ReleaseReport,
+    CameraCounters, CameraError, CameraFacts, CounterReading, FailedImage, ImageStatus,
+    MonotonicNanos, OpenRequest, Opened, ReleaseReport,
 };
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::ImageShape;
@@ -27,7 +27,9 @@ use crate::{
 };
 
 /// Driver buffers of each camera.
-pub const BUFFERS: usize = 10;
+pub const BUFFERS: u32 = 10;
+/// The code of the driver for an image that the transfer damaged.
+pub const TRANSFER_ERROR: i32 = -7001;
 /// Largest accepted difference between a requested setting and its readback.
 pub const TOLERANCE: f64 = 0.001;
 /// The pulse counter before the first pulse. It has 16 bits, so it wraps soon.
@@ -155,6 +157,8 @@ impl Hardware {
                 | Step::ReleaseImage { .. }
                 | Step::ReadFrontInput
                 | Step::ReadCounters
+                | Step::ReadLostImages { .. }
+                | Step::ReadPulseCount
         );
         // Thousands of lines would hide the others.
         if !frequent || self.script.faults.iter().any(|fault| fault.step == step) {
@@ -282,8 +286,9 @@ struct Stream {
     /// The number of the last image that was taken.
     taken: u64,
     lost: u64,
-    /// The counter of the board, which no start sets back.
+    /// Counters of the board, which no start sets back.
     lost_on_board: u64,
+    trigger_acks_missing: u64,
     waiting: VecDeque<Arrived>,
     held: usize,
     free_buffers: Vec<Vec<u8>>,
@@ -324,7 +329,9 @@ fn set_up(
             model: "simulated".to_owned(),
             connector,
             sensor_readout_us,
-            highest_frame_rate_hz: 1e6 / sensor_readout_us,
+            driver_buffers: BUFFERS,
+            highest_acquisition_rate_hz: 1e6 / sensor_readout_us,
+            highest_transfer_rate_hz: 1.25e6 / sensor_readout_us,
         };
         facts.insert(name, camera_facts);
         let readback = CameraReadback {
@@ -351,7 +358,7 @@ impl SimulatedCameras {
         // Drawing a whole image takes too long during a capture.
         let streams = cameras.iter().map(|(&name, camera)| {
             let stream = Stream {
-                free_buffers: vec![picture::new_buffer(name, camera.shape); BUFFERS],
+                free_buffers: vec![picture::new_buffer(name, camera.shape); BUFFERS as usize],
                 ..Stream::default()
             };
             (name, stream)
@@ -414,7 +421,9 @@ impl SimulatedCameras {
             for incident in &self.hardware.script.incidents {
                 match *incident {
                     Incident::SkippedPulse { camera, pulse: at } => {
-                        skipped |= (camera, at) == (name, pulse);
+                        let packet_lost = (camera, at) == (name, pulse);
+                        stream.trigger_acks_missing += u64::from(packet_lost);
+                        skipped |= packet_lost;
                     }
                     Incident::Silent { camera, from_pulse } => {
                         skipped |= camera == name && from_pulse <= pulse;
@@ -432,7 +441,8 @@ impl SimulatedCameras {
                     | Incident::StrayImage { .. }
                     | Incident::ForeignPulses
                     | Incident::LostAfterStop { .. }
-                    | Incident::ShortImage { .. } => {}
+                    | Incident::ShortImage { .. }
+                    | Incident::CorruptImage { .. } => {}
                 }
             }
             let after_start = (pulse - generator.base) as f64 * self.period_ns;
@@ -449,7 +459,7 @@ impl SimulatedCameras {
             if skipped {
                 continue;
             }
-            if lost || stream.waiting.len() + stream.held >= BUFFERS {
+            if lost || stream.waiting.len() + stream.held >= BUFFERS as usize {
                 stream.lose_image();
                 continue;
             }
@@ -466,7 +476,7 @@ impl SimulatedCameras {
     /// stopped delivering would then make the others lose images. Returns whether
     /// it did.
     fn request_pulse(&self, state: &mut State) -> bool {
-        let room = |stream: &Stream| stream.waiting.len() + stream.held < BUFFERS / 2;
+        let room = |stream: &Stream| stream.waiting.len() + stream.held < BUFFERS as usize / 2;
         let possible = self.hardware.script.pace == Pace::WhenTaken
             && (state.generator.running || self.has(&Incident::ForeignPulses))
             && state.streams.values().all(room);
@@ -544,6 +554,7 @@ impl Cameras for SimulatedCameras {
                     pulse: sent,
                     free_buffers: std::mem::take(&mut stream.free_buffers),
                     lost_on_board: stream.lost_on_board,
+                    trigger_acks_missing: stream.trigger_acks_missing,
                     ..Stream::default()
                 };
                 if self.has(&Incident::StrayImage { camera }) {
@@ -604,16 +615,16 @@ impl Cameras for SimulatedCameras {
         &self,
         camera: CameraName,
         deadline: Instant,
-    ) -> Result<Option<SimulatedImage<'_>>, CameraError> {
+    ) -> Result<Option<SimulatedImage<'_>>, FailedImage> {
         let shape = match self.cameras.get(&camera) {
             Some(camera) => camera.shape,
-            None => return Err(CameraError::failed("there is no such camera")),
+            None => return Err(CameraError::failed("there is no such camera").into()),
         };
         self.hardware.call(Step::WaitImage { camera }, || Ok(()))?;
         loop {
             let mut state = self.state();
             if !state.acquiring {
-                return Err(CameraError::failed("acquisition is stopped"));
+                return Err(CameraError::failed("acquisition is stopped").into());
             }
             let mut arrived = None;
             let mut requested = false;
@@ -645,8 +656,16 @@ impl Cameras for SimulatedCameras {
                     facts,
                     pixels,
                 };
+                if self.has(&Incident::CorruptImage { camera, pulse }) {
+                    return Err(FailedImage {
+                        number: Some(facts.number),
+                        status: ImageStatus::Corrupt,
+                        error_code: Some(TRANSFER_ERROR),
+                        error: CameraError::failed("the transfer damaged the image"),
+                    });
+                }
                 let step = Step::TakeImage { camera, pulse };
-                return self.hardware.call(step, || Ok(Some(image)));
+                return Ok(self.hardware.call(step, || Ok(Some(image)))?);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -665,12 +684,16 @@ impl Cameras for SimulatedCameras {
     }
 
     fn lost_images(&self, camera: CameraName) -> Result<u64, CameraError> {
-        let state = self.state();
-        Ok(state.streams.get(&camera).map_or(0, |stream| stream.lost))
+        self.hardware.call(Step::ReadLostImages { camera }, || {
+            let state = self.state();
+            Ok(state.streams.get(&camera).map_or(0, |stream| stream.lost))
+        })
     }
 
     fn pulse_count(&self) -> Result<u64, CameraError> {
-        Ok((FIRST_PULSE_COUNT + self.state().generator.sent) % (1 << 16))
+        self.hardware.call(Step::ReadPulseCount, || {
+            Ok((FIRST_PULSE_COUNT + self.state().generator.sent) % (1 << 16))
+        })
     }
 
     fn counters(&self, camera: CameraName) -> CameraCounters {
@@ -685,7 +708,7 @@ impl Cameras for SimulatedCameras {
                 packet_buffer_overflows: count(0),
                 frames_lost: count(stream.map_or(0, |stream| stream.lost_on_board)),
                 frames_corrupt: count(0),
-                trigger_acks_missing: count(0),
+                trigger_acks_missing: count(stream.map_or(0, |stream| stream.trigger_acks_missing)),
                 period_limit_exceeded: count(0),
                 pulses_in: count(0),
                 pulses_out: pulses,
