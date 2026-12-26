@@ -3,12 +3,12 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CaptureFault,
-    CompletedGroup, CounterReading, CounterReport, Deliveries, ExitReason, FailedImage, Frame,
-    FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample, MAX_MESSAGE_BYTES,
-    MessageReader, MonotonicNanos, OpenRequest, Opened, PulseReading, QuietBoundaries, ReadError,
-    ReleaseReport, RequestedCamera, Role, Schema, StartCapture, StopCapture, Switched, ToCameras,
-    VERSION, Wire, WrongHello, encode,
+    BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,
+    CaptureFault, CompletedGroup, CounterReading, CounterReport, Deliveries, ExitReason,
+    FailedImage, Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample,
+    MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened, PulseReading,
+    QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema, StartCapture,
+    StopCapture, Switched, ToCameras, VERSION, Wire, WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
@@ -122,6 +122,12 @@ fn from_cameras() -> Vec<FromCameras> {
     };
     vec![
         FromCameras::Opened(Ok(Opened {
+            board: BoardFacts {
+                serial: "board".to_owned(),
+                model: "synthetic board".to_owned(),
+                applet: "synthetic applet".to_owned(),
+                sdk_version: "1.2".to_owned(),
+            },
             applied: Readback {
                 frame_rate_hz: 199.5,
                 pulse_width_us: 40.0,
@@ -138,6 +144,7 @@ fn from_cameras() -> Vec<FromCameras> {
                 CameraFacts {
                     model: "synthetic".to_owned(),
                     connector: 3,
+                    channel: 1,
                     sensor_readout_us: 1100.0,
                     driver_buffers: 12,
                     highest_acquisition_rate_hz: 220.5,
@@ -300,7 +307,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (2, 861_094_799_586_865_957, 9_209_558_574_579_812_842),
+        (3, 3_740_452_144_710_215_510, 6_217_005_817_955_985_691),
         "{structure}"
     );
 }
@@ -350,8 +357,8 @@ fn only_the_same_version_is_accepted() {
     };
     assert_eq!(Hello::from_bytes(&hello.into_bytes()), Ok(hello));
     // Written out, because later versions have to understand it.
-    let next = b"CRCAMERA\x03\0\0\0\x04\x03\x02\x01";
-    assert_eq!(Hello::from_bytes(next), Err(WrongHello::OtherVersion(3)));
+    let later = b"CRCAMERA\xff\0\0\0\x04\x03\x02\x01";
+    assert_eq!(Hello::from_bytes(later), Err(WrongHello::OtherVersion(255)));
     assert_eq!(
         Hello::from_bytes(b"/bin/sh: 1: not "),
         Err(WrongHello::NotThisProtocol)

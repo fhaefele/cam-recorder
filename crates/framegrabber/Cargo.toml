@@ -1,0 +1,29 @@
+[package]
+name = "cam-recorder-framegrabber"
+description = "The camera program for Basler cameras on an imaWorx CXP-12 Quad frame grabber"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Links the vendor's Framegrabber SDK. Without it the program refuses to open cameras.
+sdk = ["basler-framegrabber/sdk"]
+
+[dependencies]
+basler-framegrabber = { git = "https://github.com/fhaefele/basler-framegrabber-rs", rev = "a35e00cf109a55885e5eae022a6355eacea35f45" }
+cam-recorder-camera-process.workspace = true
+cam-recorder-camera-protocol.workspace = true
+cam-recorder-config.workspace = true
+cam-recorder-images.workspace = true
+cam-recorder-model.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+cam-recorder-camera-supervisor.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
