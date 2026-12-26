@@ -195,6 +195,9 @@ impl ImagePool {
     /// First [accept](Self::accept) every message that the process sent before
     /// its end or its confirmation. Those groups are complete, but after this
     /// call their messages are refused.
+    ///
+    /// To use this pool again, grant no slot until [`send_to`](Self::send_to) has
+    /// returned.
     pub fn reclaim_granted(&self) {
         self.ledger.lock().reclaim_granted();
     }

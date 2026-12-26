@@ -61,7 +61,11 @@ impl ImagePool {
     /// A slot that is still granted would be lost, because the new `CameraPool`
     /// does not know about it. If there is one, nothing is sent and the call fails
     /// with [`SendError::SlotsGranted`]. [Reclaim](Self::reclaim_granted) the
-    /// slots of the previous [`CameraPool`] first.
+    /// slots of the previous [`CameraPool`] first, and grant nothing between that
+    /// call and the return of this one. Another thread that keeps granting makes
+    /// every attempt fail.
+    ///
+    /// Only one living camera process may have the pool.
     pub fn send_to(&self, socket: &UnixStream) -> Result<(), SendError> {
         let next_number = self
             .first_number_for_new_process()
