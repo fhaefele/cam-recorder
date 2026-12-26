@@ -463,6 +463,32 @@ fn the_shortest_limit_for_a_group_is_enough_for_the_first_image() {
     assert_eq!(numbers(&group.frames), [1, 1]);
 }
 
+/// The time without an image counts, and neither the time since the start nor the
+/// time before the pulses.
+#[test]
+fn a_capture_may_take_longer_than_the_limit_for_a_group() {
+    let limit = Duration::from_millis(400);
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        ..Script::default()
+    });
+    let mut request = request(2);
+    request.hardware.frame_rate_hz = 20.0;
+    let start = StartCapture {
+        group_limit: limit,
+        quiet: limit + Duration::from_millis(100),
+        ..START
+    };
+    let pool = recorder.capture(&request, 6, start);
+    recorder.group(&pool);
+    let first = Instant::now();
+    while first.elapsed() < 2 * limit {
+        // Fails with any message but groups.
+        recorder.group(&pool);
+    }
+    assert!(stop(&mut recorder, &pool).1.boundaries.settled());
+}
+
 #[test]
 fn an_image_that_cannot_be_given_back_ends_the_groups() {
     let step = Step::ReleaseImage {
