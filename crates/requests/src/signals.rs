@@ -97,7 +97,11 @@ impl Pipe {
     /// Only for whoever has claimed the signals.
     fn for_session() -> io::Result<&'static Self> {
         let pipe = match PIPE.get() {
-            Some(pipe) => pipe,
+            Some(pipe) if pipe.process == getpid() => pipe,
+            Some(_) => {
+                let error = "a process that was forked after a session cannot begin its own";
+                return Err(io::Error::other(error));
+            }
             None => {
                 let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
                 // A handler must not wait. If the pipe is full, the reader has enough to do.
@@ -229,9 +233,10 @@ pub fn restore_terminal_in_crash() -> io::Result<Handlers> {
         libc::SIGXCPU,
         libc::SIGXFSZ,
     ];
-    // The kernel does not call a handler for a fault while its signal is blocked, as a parent
+    // Nothing calls a handler for a fault or an abort while its signal is blocked, as a parent
     // process can leave it. Threads that start later inherit this.
     accept_in_this_thread(&[
+        libc::SIGABRT,
         libc::SIGBUS,
         libc::SIGFPE,
         libc::SIGILL,
