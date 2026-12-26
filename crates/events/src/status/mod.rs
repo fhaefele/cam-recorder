@@ -7,7 +7,7 @@ mod stream;
 pub use render::EventRenderer;
 pub use stream::StatusStream;
 
-use crate::{Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style, json, report};
+use crate::{Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style, report};
 use serde::Serialize;
 
 /// Shows the events of `cam-recorder record`, either as text for people or as
@@ -106,7 +106,7 @@ impl RecordStatus {
                         startup.keyboard_binding.is_some() || startup.front_gpio_enabled;
                 }
                 if is_streamed(&event.body, *inputs_enabled) {
-                    self.output.send_json(event.to_json());
+                    self.output.send_json(&event.encoded(), "");
                 }
             }
         }
@@ -140,6 +140,7 @@ impl RecordStatus {
                     artifact_paths,
                     summary,
                 },
+                "",
             ),
         }
         outcome
@@ -163,6 +164,7 @@ impl RecordStatus {
                     diagnostic: failure.diagnostic.as_ref(),
                     summary,
                 },
+                &failure.label,
             ),
         }
         self.errors
@@ -176,13 +178,20 @@ impl RecordStatus {
         self.errors.close();
     }
 
-    fn send_final(&self, event: &'static str, outcome: Outcome, details: FinalDetails) {
-        self.output.send_json(json::line(&FinalEvent {
+    fn send_final(
+        &self,
+        event: &'static str,
+        outcome: Outcome,
+        details: FinalDetails,
+        label: &str,
+    ) {
+        let event = FinalEvent {
             event,
             event_version: Event::VERSION,
             outcome,
             details,
-        }));
+        };
+        self.output.send_json(&event, label);
     }
 }
 

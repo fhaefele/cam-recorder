@@ -1,0 +1,65 @@
+# Every key, with units where a key accepts them and three unlike cameras.
+schema_version = 2
+
+[hardware]
+board_serial = "board \"é\""
+applet = "Acq_QuadCXP12Area"
+frame_trigger_source = "internal"
+frame_rate_hz = "119.88 fps"
+pulse_width_us = "12500 ns"
+frame_trigger_output_enabled = true
+
+[camera]
+roi = [64, 8, 1280, 720]
+pixel_format = "Mono10"
+exposure_time_us = "1.75 ms"
+gain_db = "3.5 dB"
+black_level = -12
+gamma = 0.45
+reverse_horizontal = true
+reverse_vertical = false
+orientation_degrees = "90 deg"
+
+[camera1]
+hardware_id = "cam-top"
+
+[camera3]
+hardware_id = "cam-side"
+roi = [0, 256, 1280, 512]
+exposure_time_us = 0.00001
+reverse_horizontal = false
+
+[camera4]
+hardware_id = "cam-back"
+gain_db = 0
+black_level = -0.0
+gamma = 1e16
+reverse_vertical = true
+orientation_degrees = 270
+
+[recording]
+directory = "/srv/session/über"
+filename = "<date>-<width>px-<recording:03>"
+pre_trigger_frames = "0.25 s"
+post_trigger_frames = "250 frames"
+boundary_timeout_ms = "0.75 s"
+recording_capacity = 5
+writer_workers = 2
+gzip_compression_level = 7
+auto_recovery = false
+keyboard_enabled = false
+keyboard_binding = "ctrl+g"
+front_gpio_enabled = true
+front_gpio_active_edge = "falling"
+front_gpio_debounce_ms = "150 µs"
+acknowledgement_board_index = 2
+acknowledgement_pulse_ms = "0.0125 s"
+
+[preview]
+enabled = false
+port = 0
+max_width = "960 px"
+max_height = 540
+frame_rate_hz = "15 Hz"
+worker_cpu_percent = "80%"
+worker_memory_mib = "0.75 GiB"

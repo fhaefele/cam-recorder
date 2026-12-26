@@ -2,6 +2,7 @@ use super::MAX_LINE_BYTES;
 use crate::{
     Event, EventBody, FrameLoss,
     queue::{Limits, LineQueue, Sink, Stop},
+    style::one_line,
 };
 use std::{fmt, fs::File, io, io::Write, sync::Arc, time::Duration};
 
@@ -25,6 +26,11 @@ const MAX_WAITING_BYTES: usize = 8 * 1024 * 1024;
 /// event time is taken by the caller, so times of different threads can be
 /// slightly out of order.
 ///
+/// A reader checks some of the order, see
+/// [`SessionEnd::Stopped`](super::SessionEnd::Stopped): an accepted request
+/// comes before every other event of its recording, and no event of an
+/// acquisition comes after the `recovery-restarting` that ends it.
+///
 /// # Failures
 ///
 /// The first event that cannot be stored ends the log. The file then holds an
@@ -45,6 +51,13 @@ const MAX_WAITING_BYTES: usize = 8 * 1024 * 1024;
 /// crash. It survives a power failure only after `close` reported
 /// [`synced`](LogReport::synced). Syncing every event would make the file
 /// system flush the recordings as well and slow them down.
+///
+/// The log syncs the file but not its name. Whoever creates the file has to
+/// sync its directory, or a power failure can remove the whole file.
+///
+/// Only `close` waits for the queued events. If the log is dropped without it,
+/// the writer thread still writes and syncs them, but nobody waits for that or
+/// learns of a failure, and the end of the process loses the rest.
 pub struct SessionLog {
     lines: LineQueue,
 }
@@ -84,10 +97,12 @@ impl<S: LogStorage> Sink for Storage<S> {
 #[derive(Clone, Debug)]
 pub enum LogFailure {
     Write(Arc<io::Error>),
+    /// The system took every line but could not bring all of them to the disk.
+    Sync(Arc<io::Error>),
     /// The disk was too slow and the events waiting for it reached the limit.
     TooSlow,
-    /// The disk did not take the last events before the time for closing ran
-    /// out.
+    /// The time for closing ran out before the last events were written and
+    /// synced.
     Unfinished,
     /// An event is larger than a line may be.
     EventTooLarge,
@@ -96,9 +111,16 @@ pub enum LogFailure {
 impl fmt::Display for LogFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Write(error) => write!(f, "cannot write the session log: {error}"),
+            Self::Write(error) => {
+                let error = error.to_string();
+                write!(f, "cannot write the session log: {}", one_line(&error))
+            }
+            Self::Sync(error) => {
+                let error = error.to_string();
+                write!(f, "cannot sync the session log: {}", one_line(&error))
+            }
             Self::TooSlow => f.write_str("the disk is too slow for the session log"),
-            Self::Unfinished => f.write_str("the disk did not accept the end of the session log"),
+            Self::Unfinished => f.write_str("the disk did not finish the session log in time"),
             Self::EventTooLarge => write!(
                 f,
                 "a session event is larger than a log line of {MAX_LINE_BYTES} bytes"
@@ -110,7 +132,7 @@ impl fmt::Display for LogFailure {
 impl std::error::Error for LogFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Write(error) => Some(error.as_ref()),
+            Self::Write(error) | Self::Sync(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -129,13 +151,16 @@ impl From<Stop> for LogFailure {
 /// What became of the events of a session.
 #[derive(Clone, Debug)]
 pub struct LogReport {
-    /// Events that are completely in the file.
+    /// Events that the system accepted completely. After a failed sync some of
+    /// them may still be missing in the file.
     pub written: u64,
-    /// Events that were appended and are not in the file.
+    /// Events that were appended and not written.
     pub lost: u64,
-    /// Always present if an event was lost.
+    /// Absent only if every event was written and synced.
     pub failure: Option<LogFailure>,
-    /// Every event survives a power failure from now on.
+    /// Every event was written and synced, so the content of the file survives
+    /// a power failure. This says nothing about the name of the file, see
+    /// [`SessionLog`].
     pub synced: bool,
 }
 
@@ -157,10 +182,7 @@ impl SessionLog {
     pub fn append(&self, event: &Event) -> Result<(), LogFailure> {
         match line(event) {
             Some(line) => Ok(self.lines.offer(line)?),
-            None => {
-                self.lines.refuse();
-                Err(LogFailure::EventTooLarge)
-            }
+            None => Err(self.lines.refuse().into()),
         }
     }
 
@@ -171,19 +193,24 @@ impl SessionLog {
 
     /// Writes and syncs the rest, for at most `timeout`.
     ///
-    /// If the disk hangs for longer, the writer thread is left behind and may
-    /// still append complete events until the process ends.
+    /// If the disk hangs for longer, the report says
+    /// [`Unfinished`](LogFailure::Unfinished), or why the log ended before, and
+    /// the writer thread is left behind. Until the process ends it may still append the events that the
+    /// report counts as lost, and even complete the file. The file is therefore
+    /// better evidence than the report.
     pub fn close(self, timeout: Duration) -> LogReport {
         let closed = self.lines.close(timeout);
-        let lost = closed.offered - closed.written;
+        let failure = match (closed.stop, closed.finished) {
+            (Some(stop), _) => Some(stop.into()),
+            (None, Some(Ok(()))) => None,
+            (None, Some(Err(error))) => Some(LogFailure::Sync(error)),
+            (None, None) => Some(LogFailure::Unfinished),
+        };
         LogReport {
             written: closed.written,
-            lost,
-            failure: closed
-                .stop
-                .map(LogFailure::from)
-                .or((lost > 0).then_some(LogFailure::Unfinished)),
-            synced: lost == 0 && matches!(closed.finished, Some(Ok(()))),
+            lost: closed.offered - closed.written,
+            synced: failure.is_none(),
+            failure,
         }
     }
 }
@@ -213,7 +240,8 @@ fn with_fewer_losses(event: &Event) -> Option<String> {
             return None;
         }
         let kept = summary.losses.len() / 2;
-        summary.losses_omitted += (summary.losses.len() - kept) as u64;
+        let removed = (summary.losses.len() - kept) as u64;
+        summary.losses_omitted = summary.losses_omitted.checked_add(removed)?;
         summary.losses.truncate(kept);
         let json = event.to_json();
         if json.len() < MAX_LINE_BYTES {

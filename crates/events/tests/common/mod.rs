@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use cam_recorder_events::{Decoded, Event, LogReader, Record};
+use cam_recorder_events::{Event, LogReader, Record};
 
 /// A session with every kind of event. It was not written by this crate.
 pub const SESSION: &str = include_str!("../session.jsonl");
@@ -14,14 +14,9 @@ pub fn records(log: &str) -> Vec<Record> {
 pub fn events(log: &str) -> Vec<Event> {
     records(log)
         .into_iter()
-        .map(|record| Event {
-            monotonic_ns: record.monotonic_ns,
-            acquisition_index: record.acquisition_index,
-            configuration_revision: record.configuration_revision,
-            body: match record.body {
-                Decoded::Event(body) => body,
-                other => panic!("{}: {other:?}", record.name),
-            },
+        .map(|record| {
+            let shown = format!("{record:?}");
+            record.into_event().expect(&shown)
         })
         .collect()
 }

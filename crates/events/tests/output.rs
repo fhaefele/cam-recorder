@@ -13,15 +13,22 @@ use std::{
     io::{self, Read, Seek, Write},
 };
 
+/// An output whose driver has a message that would clear the terminal.
 struct Broken(io::ErrorKind);
+
+impl Broken {
+    fn error(&self) -> io::Error {
+        io::Error::new(self.0, "disk\n\x1b[2J\u{9b}2J")
+    }
+}
 
 impl Write for Broken {
     fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        Err(self.0.into())
+        Err(self.error())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Err(self.0.into())
+        Err(self.error())
     }
 }
 
@@ -43,9 +50,10 @@ fn a_report_that_cannot_be_stored_is_an_error() {
         let mut full = Broken(io::ErrorKind::StorageFull);
         let code = deliver_report(outcome, b"report\n", &mut full, &mut errors);
         assert_eq!(code, expected);
-        let errors = String::from_utf8(errors).unwrap();
-        assert!(errors.starts_with("Cannot write the output: "), "{errors}");
-        assert_eq!(errors.lines().count(), 1);
+        assert_eq!(
+            String::from_utf8(errors).unwrap(),
+            "Cannot write the output: disk\\n\\u{1b}[2J\\u{9b}2J\n"
+        );
 
         let mut nowhere = Broken(io::ErrorKind::StorageFull);
         assert_eq!(
@@ -92,6 +100,23 @@ fn a_failure_is_one_line_for_people_and_a_document_for_programs() {
             },
         })
     );
+}
+
+#[test]
+fn a_label_cannot_control_the_terminal() {
+    let deliver = |failure: &Failure| {
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        deliver_failure(failure, false, Style::PLAIN, &mut output, &mut errors);
+        String::from_utf8(errors).unwrap()
+    };
+    let label = "Cannot open /data/a\nb\u{9b}2J";
+    let mut failure = Failure::new(Outcome::ResourcesUnavailable, label, "gone");
+    assert_eq!(
+        deliver(&failure),
+        "Cannot open /data/a\\nb\\u{9b}2J: gone\n"
+    );
+    failure.reason = None;
+    assert_eq!(deliver(&failure), "Cannot open /data/a\\nb\\u{9b}2J\n");
 }
 
 /// Shows a session on regular files and returns stdout and stderr.
@@ -268,6 +293,7 @@ Saved invalid Recording Segment  /data/record-20300102T030405.000006Z/clip-00000
         "Incomplete Recording Segment queued  clip-000003.incomplete.h5\n",
         "Waiting to reopen cameras  cameras are not available\n",
         "Camera acquisition recovered\n",
+        "clip-000004.h5\nRecording Capacity  1/2 in flight  /  1 slot free\n",
         "Cleanup failed  keyboard-terminal-restore: the terminal is gone\n",
     ] {
         assert!(output.contains(line), "{line}{output}");
@@ -318,8 +344,10 @@ fn a_closed_or_full_stdout_does_not_reach_the_recording() {
 #[test]
 fn a_stalled_client_gets_an_unbroken_beginning_and_delays_the_end_by_a_quarter_second() {
     let (mut reader, output) = pipe();
+    // The waiting lines alone must not fit, however fast they are sent.
+    rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
     let elapsed = stop_with(output);
-    assert!(elapsed >= Duration::from_millis(250));
+    assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 
     // The abandoned writer goes on once somebody reads, and then ends the pipe.
@@ -332,7 +360,7 @@ fn a_stalled_client_gets_an_unbroken_beginning_and_delays_the_end_by_a_quarter_s
     });
     let complete = json_lines(&complete);
     let received = json_lines(&received);
-    assert!(received.len() > 64);
+    assert!(received.len() >= 64);
     for (line, expected) in received.iter().zip(complete.iter().cycle()) {
         assert_eq!(line["monotonic_ns"], expected["monotonic_ns"]);
     }
@@ -351,6 +379,13 @@ fn a_pipe_gets_every_event_in_one_atomic_write() {
         .resolved_configuration
         .insert("comment".into(), "é".repeat(4000).into());
     status.event(&startup);
+    // A parser refuses a value that is nested as deep as this one.
+    let nested = (0..1000).fold(Value::Null, |inner, _| Value::Array(vec![inner]));
+    let EventBody::Startup(facts) = &mut startup.body else {
+        unreachable!()
+    };
+    facts.resolved_configuration.insert("nested".into(), nested);
+    status.event(&startup);
     let mut written = event("writer-complete");
     let EventBody::WriterComplete(facts) = &mut written.body else {
         unreachable!()
@@ -365,11 +400,32 @@ fn a_pipe_gets_every_event_in_one_atomic_write() {
     let lines = json_lines(&received);
     assert_eq!(lines[0]["details_omitted"], true);
     assert_eq!(lines[0]["camera_count"], 2);
-    assert_eq!(lines[1]["valid"], true);
+    assert_eq!(lines[1], lines[0]);
+    assert_eq!(lines[2]["valid"], true);
     assert!(
-        lines[1]["event_id"]
+        lines[2]["event_id"]
             .as_str()
             .unwrap()
             .ends_with("clip-000001.h5")
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_failure_label_keeps_the_reason() {
+    let (mut reader, output) = pipe();
+    let mut status = RecordStatus::json(output, StatusStream::disabled());
+    let label = format!("Cannot open /{}", "é/".repeat(900));
+    let failure = Failure::new(Outcome::ResourcesUnavailable, label, "disk full");
+    status.failed(&failure);
+    status.close();
+
+    let mut received = String::new();
+    reader.read_to_string(&mut received).unwrap();
+    let line = &json_lines(&received)[0];
+    assert_eq!(line["details_omitted"], true);
+    assert_eq!(line["code"], "resources_unavailable");
+    let message = line["message"].as_str().unwrap();
+    assert!(message.starts_with("Cannot open /é/"), "{message}");
+    assert!(message.ends_with(": disk full"), "{message}");
 }

@@ -159,6 +159,8 @@ impl Failure {
     }
 }
 
+/// The text as programs get it, with its control characters.
+/// [`deliver_failure`](crate::deliver_failure) escapes them for a terminal.
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.reason {

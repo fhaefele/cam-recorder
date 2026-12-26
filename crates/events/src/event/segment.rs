@@ -2,7 +2,7 @@
 
 use super::{CameraTimings, Capacity, DrainReason, FrameIdSource, FrameStatus, PerCamera};
 use super::{FrameSource, LifecycleState, TransportCounters};
-use crate::{DeviceNanos, clock::seconds, json::nullable};
+use crate::{DeviceNanos, clock::seconds};
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64, time::Duration};
 
@@ -89,15 +89,11 @@ pub enum FrameLoss {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObservedLoss {
     pub camera_id: String,
-    #[serde(deserialize_with = "nullable")]
     pub frame_id: Option<u64>,
-    #[serde(deserialize_with = "nullable")]
     pub timestamp_ns: Option<DeviceNanos>,
     pub status: FrameStatus,
     pub source: FrameSource,
-    #[serde(deserialize_with = "nullable")]
     pub error_code: Option<i64>,
-    #[serde(deserialize_with = "nullable")]
     pub error_description: Option<String>,
 }
 
@@ -154,7 +150,6 @@ pub enum Validity {
 #[derive(Serialize, Deserialize)]
 struct ValidityFields {
     valid: bool,
-    #[serde(deserialize_with = "nullable")]
     failure_cause: Option<String>,
 }
 
@@ -227,7 +222,6 @@ pub struct PublicationContinuity {
     pub handoff: Handoff,
     pub recorder_state: LifecycleState,
     pub frame_ids_after: PerCamera<u64>,
-    #[serde(deserialize_with = "nullable")]
     pub transport_counters_after: Option<PerCamera<TransportCounters>>,
 }
 
@@ -248,7 +242,6 @@ pub struct PublicationDrained {
 pub struct Handoff {
     pub frame_ids_before: PerCamera<u64>,
     pub frame_id_sources: PerCamera<FrameIdSource>,
-    #[serde(deserialize_with = "nullable")]
     pub transport_counters_before: Option<PerCamera<TransportCounters>>,
     pub transport_counter_errors: CounterErrors,
 }
@@ -256,8 +249,6 @@ pub struct Handoff {
 /// Why the transport counters could not be read at the handoff and after it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CounterErrors {
-    #[serde(deserialize_with = "nullable")]
     pub before: Option<String>,
-    #[serde(deserialize_with = "nullable")]
     pub after: Option<String>,
 }

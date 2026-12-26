@@ -4,7 +4,7 @@ use super::{
     AcknowledgementOutput, CleanupStage, ErrorType, LifecycleState, RequestGate, RoiCorrection,
     StopReason, Stopped,
 };
-use crate::{Diagnostic, json::nullable};
+use crate::Diagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::num::NonZeroU64;
@@ -38,10 +38,10 @@ pub struct Startup {
     pub camera_count: u64,
     #[serde(flatten)]
     pub capacity: Capacity,
-    pub frame_rate_hz: f64,
+    /// Unknown if a log has `null`, which stands for a number that is not finite.
+    pub frame_rate_hz: Option<f64>,
     pub pre_trigger_frames: u64,
     pub post_trigger_frames: u64,
-    #[serde(deserialize_with = "nullable")]
     pub keyboard_binding: Option<String>,
     pub front_gpio_enabled: bool,
     pub resolved_configuration: Map<String, Value>,
@@ -54,7 +54,6 @@ pub struct Startup {
 pub struct Machine {
     pub node: String,
     pub platform: String,
-    #[serde(deserialize_with = "nullable")]
     pub cpu_count: Option<u64>,
 }
 
@@ -114,7 +113,6 @@ pub struct PreviewReady {
     pub url: String,
     pub run_directory: String,
     /// The command that makes the preview available on another machine.
-    #[serde(deserialize_with = "nullable")]
     pub ssh_forwarding: Option<String>,
 }
 
@@ -171,10 +169,8 @@ pub struct TuningRoiSuggestion {
     pub correction: RoiCorrection,
     /// `validated-suggestion` or `unavailable`.
     pub kind: String,
-    #[serde(deserialize_with = "nullable")]
     pub configuration: Option<Map<String, Value>>,
     pub attempts: Vec<Value>,
-    #[serde(deserialize_with = "nullable")]
     pub reason: Option<String>,
     pub maximum_established: bool,
 }
@@ -236,10 +232,20 @@ pub struct RecordingSummary {
 impl RecordingSummary {
     /// Every accepted segment has exactly one of the four results.
     pub fn accepted(&self) -> u64 {
-        self.saved_valid
-            .saturating_add(self.saved_invalid)
-            .saturating_add(self.incomplete)
-            .saturating_add(self.publication_failures)
+        self.results().try_into().unwrap_or(u64::MAX)
+    }
+
+    /// The sum of the four results. Damaged counts can exceed 64 bits.
+    fn results(&self) -> u128 {
+        [
+            self.saved_valid,
+            self.saved_invalid,
+            self.incomplete,
+            self.publication_failures,
+        ]
+        .map(u128::from)
+        .iter()
+        .sum()
     }
 }
 
@@ -278,13 +284,13 @@ impl TryFrom<SummaryFields> for RecordingSummary {
             publication_failures: fields.publication_failures,
             rejected: fields.rejected,
         };
-        if summary.accepted() == fields.accepted {
+        if summary.results() == fields.accepted.into() {
             Ok(summary)
         } else {
             Err(format!(
                 "the summary counts {} accepted segments but {} results",
                 fields.accepted,
-                summary.accepted()
+                summary.results()
             ))
         }
     }

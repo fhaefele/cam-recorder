@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_ENTRIES: usize = 16;
-const MAX_TOTAL_ENTRIES: usize = 96;
+/// An inspector accepts 96 entries in total. The fault is the only nested one,
+/// and the entries next to it must always have room.
+const MAX_FAULT_ENTRIES: usize = 96 - MAX_ENTRIES;
 const MAX_NESTING: usize = 3;
 const MAX_KEY_CHARS: usize = 128;
 const MAX_TEXT_CHARS: usize = 256;
@@ -12,8 +14,8 @@ const MAX_CAUSE_CHARS: usize = 4096;
 /// Facts about a failure for programs, next to its message for people.
 ///
 /// The size is bounded because an inspector rejects a larger diagnostic: at
-/// most 16 entries of at most 256 characters. Longer text is cut and further
-/// entries are left out.
+/// most 16 entries of at most 256 characters. Longer text is cut, and an entry
+/// that is added to 16 others is left out.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Diagnostic(Fields);
@@ -58,45 +60,56 @@ impl Diagnostic {
     }
 
     fn insert(mut self, key: &str, value: Value) -> Self {
-        self.0.insert(key.into(), value);
-        let mut remaining = MAX_TOTAL_ENTRIES;
-        Self(bounded(self.0, 0, &mut remaining))
+        let has_room = self.0.len() < MAX_ENTRIES || self.0.contains_key(key);
+        if has_room && is_accepted(key, &value, 0) {
+            let mut remaining = MAX_FAULT_ENTRIES;
+            let value = bounded(key, value, 0, &mut remaining);
+            self.0.insert(key.into(), value);
+        }
+        self
     }
 }
 
-/// Keeps scalars and nested objects within the limits.
-fn bounded(fields: Fields, depth: usize, remaining: &mut usize) -> Fields {
-    let kept: Vec<_> = fields
-        .into_iter()
-        .filter(|(key, value)| {
-            key.chars().count() <= MAX_KEY_CHARS
-                && match value {
-                    Value::Object(_) => depth < MAX_NESTING,
-                    Value::Array(_) | Value::Bool(_) => false,
-                    _ => true,
-                }
-        })
-        .take(MAX_ENTRIES.min(*remaining))
-        .collect();
-    *remaining -= kept.len();
-    kept.into_iter()
-        .map(|(key, value)| {
-            let value = match value {
-                Value::String(text) => {
-                    let is_cause = depth == 1 && matches!(&*key, "reason" | "error_description");
-                    let limit = if is_cause {
-                        MAX_CAUSE_CHARS
-                    } else {
-                        MAX_TEXT_CHARS
-                    };
-                    text.chars().take(limit).collect::<String>().into()
-                }
-                Value::Object(nested) => bounded(nested, depth + 1, remaining).into(),
-                other => other,
+/// Accepts scalars and nested objects, but no lists and no truth values.
+fn is_accepted(key: &str, value: &Value, depth: usize) -> bool {
+    key.chars().count() <= MAX_KEY_CHARS
+        && match value {
+            Value::Object(_) => depth < MAX_NESTING,
+            Value::Array(_) | Value::Bool(_) => false,
+            _ => true,
+        }
+}
+
+/// Cuts long text and leaves out the nested entries for which nothing remains.
+fn bounded(key: &str, value: Value, depth: usize, remaining: &mut usize) -> Value {
+    match value {
+        Value::String(text) => {
+            let is_cause = depth == 1 && matches!(key, "reason" | "error_description");
+            let limit = if is_cause {
+                MAX_CAUSE_CHARS
+            } else {
+                MAX_TEXT_CHARS
             };
-            (key, value)
-        })
-        .collect()
+            text.chars().take(limit).collect::<String>().into()
+        }
+        Value::Object(nested) => {
+            let depth = depth + 1;
+            let kept: Vec<_> = nested
+                .into_iter()
+                .filter(|(key, value)| is_accepted(key, value, depth))
+                .take(MAX_ENTRIES.min(*remaining))
+                .collect();
+            *remaining -= kept.len();
+            kept.into_iter()
+                .map(|(key, value)| {
+                    let value = bounded(&key, value, depth, remaining);
+                    (key, value)
+                })
+                .collect::<Fields>()
+                .into()
+        }
+        other => other,
+    }
 }
 
 impl From<&str> for Scalar {
@@ -142,10 +155,50 @@ mod tests {
             .with("limit", f64::INFINITY);
         assert_eq!(diagnostic.fields()["actual"], "é".repeat(256));
         assert_eq!(diagnostic.fields()["limit"], Value::Null);
+        // Entries that come first stay, whatever their names are.
         for number in 0..30_u64 {
-            diagnostic = diagnostic.with(&format!("n{number:02}"), number);
+            diagnostic = diagnostic.with(&format!("a{number:02}"), number);
         }
         assert_eq!(diagnostic.fields().len(), 16);
+        assert_eq!(diagnostic.fields()["limit"], Value::Null);
+        assert_eq!(diagnostic.fields()["a13"], 13);
+        assert_eq!(diagnostic.fields().get("a14"), None);
+        let replaced = diagnostic.with("actual", 7_u64);
+        assert_eq!(replaced.fields()["actual"], 7);
+        assert_eq!(replaced.fields().len(), 16);
+    }
+
+    #[test]
+    fn a_large_fault_and_later_entries_do_not_displace_each_other() {
+        let many = |prefix: &str| -> Fields {
+            (0..16)
+                .map(|n| (format!("{prefix}{n:02}"), n.into()))
+                .collect()
+        };
+        let mut facts = Fields::new();
+        for n in 0..14 {
+            facts.insert(format!("g{n:02}"), many("v").into());
+        }
+        let fault = Fault {
+            reason: "lens fogged".into(),
+            evidence: FaultEvidence::Other {
+                kind: "lens-fogged".into(),
+                facts,
+            },
+        };
+        let mut diagnostic = Diagnostic::new().with_fault(&fault);
+        let stored = diagnostic.fields()["fault"].clone();
+        for number in 0..15_u64 {
+            diagnostic = diagnostic.with(&format!("a{number:02}"), number);
+        }
+        assert_eq!(diagnostic.fields()["fault"], stored);
+        assert_eq!(diagnostic.fields()["a14"], 14);
+        assert_eq!(count(diagnostic.fields()), 96);
+    }
+
+    fn count(fields: &Fields) -> usize {
+        let nested = fields.values().filter_map(Value::as_object).map(count);
+        fields.len() + nested.sum::<usize>()
     }
 
     #[test]

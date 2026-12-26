@@ -14,7 +14,7 @@ use crate::{
     HostNanos,
     json::{self, Fields},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, num::NonZeroU64};
 
 /// One value for every camera, by hardware identity.
@@ -41,8 +41,22 @@ pub struct Event {
 impl Event {
     pub const VERSION: u64 = 2;
 
+    /// The keys that every event has.
+    pub(crate) const KEYS: [&str; 5] = [
+        "event",
+        "event_version",
+        "monotonic_ns",
+        "acquisition_index",
+        "configuration_revision",
+    ];
+
     /// The event as one line of ASCII JSON, without the line end.
     pub fn to_json(&self) -> String {
+        json::line(&self.encoded())
+    }
+
+    /// The event with the keys and values of its JSON object.
+    pub(crate) fn encoded(&self) -> impl Serialize + '_ {
         #[derive(Serialize)]
         struct Line<'a> {
             event: &'static str,
@@ -54,7 +68,7 @@ impl Event {
             #[serde(flatten)]
             body: &'a EventBody,
         }
-        json::line(&Line {
+        Line {
             event: self.body.name(),
             event_version: Self::VERSION,
             monotonic_ns: self.monotonic_ns,
@@ -64,7 +78,7 @@ impl Event {
                 None => Some(self.configuration_revision),
             },
             body: &self.body,
-        })
+        }
     }
 }
 
@@ -90,11 +104,10 @@ macro_rules! event_bodies {
             /// Reads the facts of a named event, or nothing for an unknown name.
             pub(crate) fn from_fields(
                 name: &str,
-                fields: Fields,
+                fields: &Fields,
             ) -> Option<Result<Self, serde_json::Error>> {
-                let fields = serde_json::Value::Object(fields);
                 match name {
-                    $($name => Some(serde_json::from_value(fields).map(Self::$variant)),)+
+                    $($name => Some(<$body>::deserialize(fields).map(Self::$variant)),)+
                     _ => None,
                 }
             }
