@@ -14,7 +14,7 @@ use rustix::{
     fs::{Mode, OFlags, fcntl_setfl, open},
     process::{Pid, Signal, ioctl_tiocsctty, kill_process, setsid},
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
-    termios::{Termios, tcgetattr},
+    termios::{InputModes, OptionalActions, Termios, tcgetattr, tcsetattr},
 };
 
 use super::program::{PROGRAM, REPORT};
@@ -75,7 +75,10 @@ impl Emulator {
         )
         .unwrap();
         fcntl_setfl(&screen, OFlags::NONBLOCK).unwrap();
-        let before = tcgetattr(&program_side).unwrap();
+        let mut before = tcgetattr(&program_side).unwrap();
+        // Another program may have left this on. It turns 0x83 into Ctrl+C.
+        before.input_modes |= InputModes::ISTRIP;
+        tcsetattr(&program_side, OptionalActions::Now, &before).unwrap();
 
         let mut command = Command::new(std::env::current_exe().unwrap());
         command

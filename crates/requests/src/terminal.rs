@@ -197,7 +197,8 @@ impl KeyMode {
         // No control character means anything to the kernel, because it could be part of a
         // paste. The recorder looks for Ctrl+C itself.
         settings.local_modes -= LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG;
-        settings.input_modes -= InputModes::IXON | InputModes::IXOFF | InputModes::IXANY;
+        // Every byte arrives as it was sent. A conversion can turn a letter into Ctrl+C.
+        settings.input_modes = InputModes::empty();
         settings.special_codes[SpecialCodeIndex::VMIN] = 1;
         settings.special_codes[SpecialCodeIndex::VTIME] = 0;
         Ok(Self(Arc::new(Mode {

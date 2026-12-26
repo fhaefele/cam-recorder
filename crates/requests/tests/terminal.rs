@@ -509,6 +509,17 @@ fn a_key_that_is_held_while_the_recorder_continues_makes_one_request() {
 }
 
 #[test]
+fn other_keys_and_text_mean_nothing() {
+    let mut terminal = open("");
+    terminal.press("\u{c3}\r\n\t\x7f\x1b[13u\x1b[200~one\rtwo\n\x1b[201~\x04");
+    request(&mut terminal);
+    assert_eq!(terminal.reported, ["open", "request from Keyboard"]);
+    terminal.press(CTRL_C);
+    assert!(terminal.wait_for_end().success());
+    terminal.wait_for_normal_mode();
+}
+
+#[test]
 fn a_recorder_that_wakes_in_the_background_leaves_the_settings_of_the_shell() {
     let mut terminal = open("shell ");
     terminal.signal_job(Signal::STOP);
