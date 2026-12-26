@@ -1,0 +1,28 @@
+[package]
+name = "cam-recorder"
+description = "Record synchronised cameras in triggered segments"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-budget.workspace = true
+cam-recorder-cli.workspace = true
+cam-recorder-config.workspace = true
+cam-recorder-events.workspace = true
+cam-recorder-model.workspace = true
+cam-recorder-output.workspace = true
+cam-recorder-requests.workspace = true
+clap.workspace = true
+serde.workspace = true
+# The fast parser of serde_json changes the last digit of some numbers.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

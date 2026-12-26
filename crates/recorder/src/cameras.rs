@@ -1,0 +1,213 @@
+//! The boundary between the commands and the work with cameras.
+
+use crate::{HardwareFindings, Inventory};
+use cam_recorder_config::LoadedSession;
+use cam_recorder_events::{Diagnostic, Failure, Outcome, RecordStatus, RecordingSummary};
+
+/// What the commands need from the cameras.
+///
+/// The camera process prints lines of the vendor library. An implementation
+/// adds them to `camera_output` or passes them to
+/// [`RecordStatus::camera_output`]. The commands show them on stderr and never
+/// on stdout.
+pub trait Cameras {
+    /// Finds frame grabbers and cameras without changing a setting. Finding
+    /// nothing is a success.
+    fn inventory(&mut self, camera_output: &mut String) -> Result<Inventory, DiscoveryError>;
+
+    /// Compares the connected hardware with the session without changing a
+    /// setting. A difference is a part of the findings, not an error.
+    fn compare(
+        &mut self,
+        session: &LoadedSession,
+        camera_output: &mut String,
+    ) -> Result<HardwareFindings, DiscoveryError>;
+
+    /// Records until the operator or a failure ends the session, and passes the
+    /// events to `status` in the order of the session log.
+    ///
+    /// The session file is valid, its timing limits are met, and if it enables
+    /// the keyboard, standard input is a terminal.
+    ///
+    /// The status is only a display. It never waits for its reader and reports
+    /// no failure.
+    fn record(
+        &mut self,
+        session: LoadedSession,
+        status: &mut RecordStatus,
+    ) -> Result<FinishedSession, RecordError>;
+}
+
+/// A session that stopped without an error. Its recordings can still be invalid.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FinishedSession {
+    pub summary: RecordingSummary,
+    /// Nothing if the directory was removed because nothing was requested.
+    pub run_directory: Option<String>,
+    /// The valid and invalid recordings in the order of their acceptance.
+    pub recordings: Vec<String>,
+}
+
+/// Why the connected hardware is not known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscoveryError {
+    Failed(String),
+    /// The operator pressed Ctrl+C.
+    Interrupted,
+}
+
+impl DiscoveryError {
+    /// `interrupted` says what the operator interrupted.
+    pub(crate) fn into_failure(self, interrupted: &str) -> Failure {
+        match self {
+            Self::Failed(reason) => Failure::new(
+                Outcome::DiscoveryFailed,
+                "Hardware discovery failed",
+                reason,
+            ),
+            Self::Interrupted => without_reason(Outcome::Interrupted, interrupted),
+        }
+    }
+}
+
+/// Why a session could not start or ended early.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordError {
+    pub problem: RecordProblem,
+    /// Empty if there is nothing to add, for example after Ctrl+C.
+    pub reason: String,
+    pub diagnostic: Option<Diagnostic>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordProblem {
+    /// Something in the session TOML that only the start of a session shows.
+    Configuration,
+    Discovery,
+    /// Cameras are missing or do not take their settings, or the state of the
+    /// acknowledgement output is unknown.
+    Hardware,
+    /// Ctrl+C before the first request could be accepted.
+    Interrupted,
+    /// Acquisition failed, or its recovery did.
+    Acquisition,
+    /// Too little memory or disk space, or an output that is not writable.
+    Resources,
+    /// A recording could not be written, verified or put in place.
+    Publication,
+    Other,
+}
+
+impl RecordError {
+    pub fn new(problem: RecordProblem, reason: impl Into<String>) -> Self {
+        Self {
+            problem,
+            reason: reason.into(),
+            diagnostic: None,
+        }
+    }
+}
+
+impl From<DiscoveryError> for RecordError {
+    fn from(error: DiscoveryError) -> Self {
+        match error {
+            DiscoveryError::Failed(reason) => Self::new(RecordProblem::Discovery, reason),
+            DiscoveryError::Interrupted => Self::new(RecordProblem::Interrupted, ""),
+        }
+    }
+}
+
+impl From<RecordError> for Failure {
+    fn from(error: RecordError) -> Self {
+        const FAILED: &str = "Recording failed";
+        let (outcome, label) = match error.problem {
+            RecordProblem::Configuration => {
+                (Outcome::InvalidConfiguration, "Invalid configuration")
+            }
+            RecordProblem::Discovery => (Outcome::DiscoveryFailed, "Hardware discovery failed"),
+            RecordProblem::Hardware => (
+                Outcome::HardwareUnavailable,
+                "Hardware initialization failed",
+            ),
+            RecordProblem::Interrupted => (
+                Outcome::Interrupted,
+                "Recording interrupted before startup completed",
+            ),
+            RecordProblem::Acquisition => (Outcome::AcquisitionFailed, FAILED),
+            RecordProblem::Resources => (Outcome::ResourcesUnavailable, FAILED),
+            RecordProblem::Publication => (Outcome::PublicationFailed, FAILED),
+            RecordProblem::Other => (Outcome::RecordingFailed, FAILED),
+        };
+        Self {
+            reason: Some(error.reason).filter(|reason| !reason.is_empty()),
+            diagnostic: error.diagnostic,
+            ..without_reason(outcome, label)
+        }
+    }
+}
+
+fn without_reason(outcome: Outcome, label: &str) -> Failure {
+    Failure {
+        outcome,
+        label: label.into(),
+        reason: None,
+        diagnostic: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_failure_has_its_documented_outcome_and_text() {
+        use RecordProblem as Problem;
+        for (problem, outcome, text) in [
+            (
+                Problem::Configuration,
+                Outcome::InvalidConfiguration,
+                "Invalid configuration: why",
+            ),
+            (
+                Problem::Discovery,
+                Outcome::DiscoveryFailed,
+                "Hardware discovery failed: why",
+            ),
+            (
+                Problem::Hardware,
+                Outcome::HardwareUnavailable,
+                "Hardware initialization failed: why",
+            ),
+            (
+                Problem::Acquisition,
+                Outcome::AcquisitionFailed,
+                "Recording failed: why",
+            ),
+            (
+                Problem::Resources,
+                Outcome::ResourcesUnavailable,
+                "Recording failed: why",
+            ),
+            (
+                Problem::Publication,
+                Outcome::PublicationFailed,
+                "Recording failed: why",
+            ),
+            (
+                Problem::Other,
+                Outcome::RecordingFailed,
+                "Recording failed: why",
+            ),
+        ] {
+            let failure = Failure::from(RecordError::new(problem, "why"));
+            assert_eq!(failure.outcome, outcome);
+            assert_eq!(failure.to_string(), text);
+        }
+        let interrupted = Failure::from(RecordError::from(DiscoveryError::Interrupted));
+        assert_eq!(interrupted.outcome, Outcome::Interrupted);
+        assert_eq!(
+            interrupted.to_string(),
+            "Recording interrupted before startup completed"
+        );
+    }
+}

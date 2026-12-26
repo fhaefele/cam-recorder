@@ -74,6 +74,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-budget",
+ "cam-recorder-cli",
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "cam-recorder-output",
+ "cam-recorder-requests",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-budget"
 version = "1.0.0-dev"
 dependencies = [
