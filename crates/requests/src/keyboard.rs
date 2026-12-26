@@ -253,9 +253,6 @@ impl Reader {
             };
             let now = MonotonicNanos::now();
             let was_continued = !ready[0].revents().is_empty();
-            if was_continued {
-                self.keys.forget_held();
-            }
             if watched == 2 && !ready[1].revents().is_empty() {
                 self.read_terminal(now);
             }
@@ -301,9 +298,6 @@ impl Reader {
             self.state = State::Background;
             let _ = undo();
             return;
-        }
-        if self.state == State::Background {
-            self.keys.forget_held();
         }
         self.state = match self.mode.apply(AT_ONCE) {
             Ok(()) => State::Reading { complete: true },

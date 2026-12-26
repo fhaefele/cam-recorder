@@ -2,7 +2,10 @@
 
 mod support;
 
-use std::{os::unix::process::ExitStatusExt, time::Duration};
+use std::{
+    os::unix::process::ExitStatusExt,
+    time::{Duration, Instant},
+};
 
 use rustix::process::Signal;
 use support::{
@@ -444,9 +447,7 @@ fn a_window_closed_on_a_suspended_recorder_ends_it() {
 #[test]
 fn the_key_mode_returns_after_a_stop_that_nobody_can_catch() {
     let mut terminal = open("shell ");
-    // Held while suspended, and released where the recorder does not see it.
-    terminal.press(REQUEST);
-    terminal.wait_for("request from Keyboard");
+    request(&mut terminal);
     terminal.signal_job(Signal::STOP);
     terminal.wait_for("job stopped");
     // In place of the shell, which would switch to its own mode.
@@ -457,6 +458,31 @@ fn the_key_mode_returns_after_a_stop_that_nobody_can_catch() {
     terminal.press(CTRL_C);
     terminal.wait_for("job ended with Some(0)");
     terminal.wait_for_normal_mode();
+}
+
+#[test]
+fn a_key_that_is_held_while_the_recorder_continues_makes_one_request() {
+    loop {
+        let start = Instant::now();
+        let mut terminal = open("");
+        terminal.press(REQUEST);
+        terminal.wait_for("request from Keyboard");
+        // As if another program had used the terminal.
+        terminal.features = 0;
+        terminal.signal(Signal::CONT);
+        terminal.wait_for_key_mode();
+        // Some terminals report a repeat as a press.
+        terminal.press(&[REQUEST, RELEASE, CTRL_C].concat());
+        assert!(terminal.wait_for_end().success());
+        // After 2 s, it would count as a new press.
+        if start.elapsed() < Duration::from_secs(2) {
+            assert_eq!(
+                terminal.reported[1..],
+                ["request from Keyboard", "stop by CtrlC", "closed"]
+            );
+            break;
+        }
+    }
 }
 
 #[test]

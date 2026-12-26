@@ -14,8 +14,8 @@ use crate::{
 /// A press of the request key counts as a new one after this time without any
 /// event of that key, even if its release was never reported.
 ///
-/// A release gets lost when another window has the focus by then. Without this
-/// limit the next request would be missed.
+/// A release gets lost when another window or program has the keyboard by then. Without
+/// this limit the next request would be missed.
 ///
 /// Some terminals, such as WezTerm, report the repeats of a held key as presses. They
 /// normally come closer together, because the longest delay before a key repeats that
@@ -105,11 +105,6 @@ impl KeyReader {
             },
         }
         None
-    }
-
-    /// For a release that may have gone to another program.
-    pub fn forget_held(&mut self) {
-        self.request_key_down = None;
     }
 
     fn extend_paste(&mut self, now: MonotonicNanos) {
