@@ -84,7 +84,9 @@ impl RunDirectory {
     /// creating what is missing of that directory and probing it.
     ///
     /// Never uses an existing directory. If this fails, the run directory does
-    /// not exist, or the error names it. Directories above it stay.
+    /// not exist, or the error names it. The exception is a network file system
+    /// that creates the directory and still reports an error: an empty directory
+    /// then stays at the path in the message. Directories above it stay.
     pub fn create(recordings: &Path, start: SystemTime) -> Result<Self, OutputError> {
         Self::create_with(recordings, start, &open_gate())
     }

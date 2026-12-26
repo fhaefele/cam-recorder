@@ -40,11 +40,15 @@
 //!   delete the files at any time, also after publication. Linux cannot remove a
 //!   name under the condition that it leads to a certain file. A file that takes
 //!   the place of another between the check and the removal is therefore lost.
-//!   For a directory this can only happen if the new one is empty.
+//!   For a directory this can only happen if the new one is empty. A recording
+//!   that loses its final name in the moment before its temporary name is
+//!   removed is lost as well, and the error says so.
 //! - If a new directory is replaced by another one within the few microseconds
 //!   until it is opened, the run uses the other one. It still replaces nothing.
 //! - A recording directory on a network file system can be changed by other
-//!   computers, and the guarantees are those of its server.
+//!   computers, and the guarantees are those of its server. It can report an
+//!   error although it created a file or directory. That one is empty and stays
+//!   without being named in the error.
 //! - The system needs `/proc`. Without it the probe fails.
 
 mod directory;
