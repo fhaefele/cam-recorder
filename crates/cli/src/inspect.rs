@@ -1,7 +1,7 @@
 //! `inspect`: what a recording or a session says about itself.
 
 use crate::{ColorArgument, arguments, console};
-use cam_recorder_events::{Failure, Outcome};
+use cam_recorder_events::{Failure, Outcome, Style};
 use clap::Args;
 use std::{
     path::{Path, PathBuf},
@@ -36,7 +36,7 @@ trait InspectionReport {
     fn has_errors(&self) -> bool;
     /// One JSON document that contains the fields of `outcome`.
     fn json(&self, outcome: Outcome) -> String;
-    fn text(&self) -> String;
+    fn text(&self, style: Style) -> String;
 }
 
 /// Why there is no report. The path is a part of the text.
@@ -68,7 +68,7 @@ pub(crate) fn run(arguments: &Arguments, program: &str) -> ExitCode {
         effective_toml_of(path)
     } else {
         read_report(path)
-            .map(|report| present(&*report, *json))
+            .map(|report| present(&*report, *json, console::style(*color)))
             .map_err(|problem| (Outcome::InspectionFailed, problem))
     };
     match result {
@@ -90,7 +90,7 @@ fn effective_toml_of(path: &Path) -> Result<(Outcome, String), (Outcome, Problem
 }
 
 /// A report with errors is still printed, because it says what is wrong.
-fn present(report: &dyn InspectionReport, json: bool) -> (Outcome, String) {
+fn present(report: &dyn InspectionReport, json: bool, style: Style) -> (Outcome, String) {
     let outcome = if report.has_errors() {
         Outcome::InspectionFailed
     } else {
@@ -99,7 +99,7 @@ fn present(report: &dyn InspectionReport, json: bool) -> (Outcome, String) {
     let text = if json {
         report.json(outcome)
     } else {
-        report.text()
+        report.text(style)
     };
     (outcome, text)
 }
@@ -107,6 +107,8 @@ fn present(report: &dyn InspectionReport, json: bool) -> (Outcome, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Color;
+    use cam_recorder_events::Role;
 
     struct Fake {
         errors: bool,
@@ -121,18 +123,21 @@ mod tests {
             outcome.code().into()
         }
 
-        fn text(&self) -> String {
-            "for people".into()
+        fn text(&self, style: Style) -> String {
+            style.paint(Role::Section, "for people")
         }
     }
 
     #[test]
     fn a_report_with_errors_is_printed_and_fails() {
-        let json = |errors| present(&Fake { errors }, true);
+        let [plain, colored] = [Color::Never, Color::Always].map(console::style);
+        let json = |errors| present(&Fake { errors }, true, colored);
         assert_eq!(json(false), (Outcome::Ok, "ok".into()));
         let failed = (Outcome::InspectionFailed, "inspection_failed".into());
         assert_eq!(json(true), failed);
-        let text = present(&Fake { errors: true }, false);
+        let text = present(&Fake { errors: true }, false, plain);
         assert_eq!(text, (Outcome::InspectionFailed, "for people".into()));
+        let (_, text) = present(&Fake { errors: false }, false, colored);
+        assert!(text.starts_with('\u{1b}') && text.contains("for people"));
     }
 }
