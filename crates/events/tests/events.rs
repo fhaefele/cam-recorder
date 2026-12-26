@@ -1,8 +1,8 @@
 mod common;
 
 use cam_recorder_events::{
-    AcknowledgementRoute, Decision, Decoded, EventBody, EventId, FaultEvidence, LogReader,
-    RejectionReason, RequestRoute, SessionEnd, StopReason,
+    AcknowledgementRoute, Decision, Decoded, EventBody, EventId, Fault, FaultEvidence, LogReader,
+    RejectionReason, RequestRoute, SessionEnd, SkippedFrameTriggers, StopReason,
 };
 use common::{SESSION, event, events, records};
 use proptest::prelude::*;
@@ -176,6 +176,29 @@ fn the_known_kinds_of_faults_are_typed() {
         }
     }
     assert_eq!(kinds, 7);
+}
+
+#[test]
+fn a_skipped_frame_trigger_names_the_camera_by_its_serial_number() {
+    let mut event = event("integrity-fault");
+    let EventBody::IntegrityFault(fault) = &mut event.body else {
+        unreachable!()
+    };
+    fault.segment = None;
+    fault.fault = Fault {
+        reason: "fewer frames than Frame Triggers".into(),
+        evidence: FaultEvidence::SkippedFrameTriggers(SkippedFrameTriggers {
+            camera_id: "SYN-RIGHT".into(),
+            generated_frame_triggers: 5401,
+            delivered_frames: 5399,
+        }),
+    };
+    let line: Value = serde_json::from_str(&event.to_json()).unwrap();
+    assert_eq!(line["kind"], "skipped-frame-triggers");
+    assert_eq!(line["camera_id"], "SYN-RIGHT");
+    assert_eq!(line["generated_frame_triggers"], 5401);
+    assert_eq!(line["delivered_frames"], 5399);
+    assert_eq!(events(&format!("{line}\n")), [event]);
 }
 
 #[test]
