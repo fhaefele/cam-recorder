@@ -370,6 +370,24 @@ fn the_probe_names_what_it_cannot_remove() {
 }
 
 #[test]
+fn a_name_that_is_taken_after_the_listing_is_not_given() {
+    for taken in ["s.h5", "s.incomplete.h5"] {
+        let scene = Scene::new();
+        let path = scene.run().join(taken);
+        let gate: Gate = Arc::new(move |step, name| {
+            if step == Step::TryName && name == "s.incomplete.h5" {
+                fs::write(&path, "of another program")?;
+            }
+            Ok(())
+        });
+        let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
+        let reservation = run.reserve("s").unwrap();
+        assert_eq!(reservation.path(), scene.run().join("s-001.h5"));
+        reservation.create().unwrap();
+    }
+}
+
+#[test]
 fn a_probe_that_succeeds_leaves_nothing_behind() {
     let scene = Scene::new();
     let access = check_output(&scene.recordings()).unwrap();

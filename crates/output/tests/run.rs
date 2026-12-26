@@ -128,6 +128,16 @@ fn a_rejected_request_gives_its_name_back() {
 }
 
 #[test]
+fn a_reservation_only_frees_names_of_its_own_run() {
+    let ((_guard, mut run), (_other_guard, mut other)) = (new_run(), new_run());
+    let live = run.reserve("s").unwrap();
+    run.release(other.reserve("s").unwrap());
+    assert_eq!(reserved(&mut run, "s"), "s-001.h5");
+    assert_eq!(reserved(&mut other, "s"), "s-001.h5");
+    live.create().unwrap().publish().unwrap();
+}
+
+#[test]
 fn stems_cannot_leave_the_directory_or_look_unfinished() {
     let (_guard, mut run) = new_run();
     let too_long = "n".repeat(238);

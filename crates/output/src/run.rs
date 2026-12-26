@@ -244,7 +244,8 @@ impl RunDirectory {
         self.names.reserve(&self.directory, stem)
     }
 
-    /// Makes the names of a rejected Recording Trigger available again.
+    /// Makes the names of a rejected Recording Trigger available again. Drops a
+    /// reservation of another run, where its names stay taken.
     pub fn release(&mut self, reservation: SegmentReservation) {
         self.names.release(reservation);
     }

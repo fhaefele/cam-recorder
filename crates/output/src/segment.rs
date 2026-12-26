@@ -89,6 +89,9 @@ impl SegmentNames {
     }
 
     pub fn release(&mut self, reservation: SegmentReservation) {
+        if !Arc::ptr_eq(&self.used, &reservation.used) {
+            return;
+        }
         for key in reservation.keys() {
             self.taken.remove(&key);
         }
@@ -227,8 +230,8 @@ impl SegmentReservation {
     /// as far as the system tells without trying it.
     fn is_free(&self) -> io::Result<bool> {
         self.directory.check_writable()?;
-        self.directory.is_taken(&self.names.incomplete)?;
-        Ok(true)
+        Ok(!self.directory.is_taken(&self.names.incomplete)?
+            && !self.directory.is_taken(&self.names.published)?)
     }
 
     fn keys(&self) -> [String; 2] {
