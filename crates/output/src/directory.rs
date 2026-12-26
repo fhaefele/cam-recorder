@@ -212,8 +212,9 @@ impl Nearest {
         let devices: Vec<_> = self.above.iter().map(|above| above.device).collect();
         let count = on_same_device(&devices, self.directory.identity.device);
         for Above { handle, path, .. } in &self.above[self.above.len() - count..] {
-            // A recorder creates nothing where it may not list. It may have had
-            // the right to write earlier, so that one does not matter.
+            // It may have had the right to write earlier, so that one does not
+            // matter. Without the right to list nothing can be synced, and a
+            // home directory like that must not stop a session.
             let opened = match open_at(handle, OsStr::new("."), READ_DIRECTORY) {
                 Ok(opened) => opened,
                 Err(Errno::ACCESS) => continue,
@@ -735,22 +736,23 @@ fn check_access(directory: impl AsFd) -> Result<(), Errno> {
 /// Whether a file system gave this name to a file that was removed while it was
 /// open. The file goes away once it is closed.
 ///
-/// NFS, FUSE and SMB on Linux continue the name with so many lowercase
-/// hexadecimal digits. Any other name is one that somebody chose.
+/// NFS, FUSE and SMB on Linux continue the name with so many of these
+/// hexadecimal digits. SMB has the first form in Linux 6.17 to 7.0 and the second
+/// one since. Any other name is one that somebody chose.
 fn is_hidden(name: &OsStr) -> bool {
+    const LOWER: &[u8] = b"0123456789abcdef";
+    const UPPER: &[u8] = b"0123456789ABCDEF";
     [
-        (".nfs", 24..=24),
-        (".fuse_hidden", 16..=16),
-        (".__smbfile_silly", 1..=8),
+        (".nfs", 24..=24, LOWER),
+        (".fuse_hidden", 16..=16, LOWER),
+        (".__smb", 4..=4, UPPER),
+        (".__smbfile_silly", 1..=8, LOWER),
     ]
     .iter()
-    .any(|(prefix, digits)| {
+    .any(|(prefix, length, digits)| {
         let number = name.as_bytes().strip_prefix(prefix.as_bytes());
         number.is_some_and(|number| {
-            digits.contains(&number.len())
-                && number
-                    .iter()
-                    .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f'))
+            length.contains(&number.len()) && number.iter().all(|digit| digits.contains(digit))
         })
     })
 }

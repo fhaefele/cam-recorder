@@ -264,10 +264,12 @@ fn a_final_name_that_appears_late_is_not_denied() {
     let mut error = segment(&scene, &gate).publish().unwrap_err();
     error.state.final_name = NameState::ThisFile;
     let text = error.to_string();
-    assert!(
-        text.starts_with("the recording now has its final name, but giving it failed: "),
-        "{text}"
+    let name = scene.run().join("s.h5");
+    let expected = format!(
+        "the recording now has its final name {}, but giving it reported an error: ",
+        name.display()
     );
+    assert!(text.starts_with(&expected), "{text}");
 }
 
 /// The run directory was moved, so its old path leads nowhere.
@@ -857,6 +859,7 @@ fn a_hidden_name_that_goes_with_the_open_file_is_no_leftover() {
     for (hidden, reported) in [
         (".nfs00000000000a1b2c0000000f", 0),
         (".fuse_hidden0000002a00000001", 0),
+        (".__smb00AF", 0),
         (".__smbfile_silly1f", 0),
         // Somebody chose these.
         (".other", 1),
@@ -866,6 +869,8 @@ fn a_hidden_name_that_goes_with_the_open_file_is_no_leftover() {
         (".nfs00000000000a1b2c0000000g", 1),
         (".nfs00000000000A1B2C0000000F", 1),
         (".fuse_hidden0000002a00000001.h5", 1),
+        (".__smb00af", 1),
+        (".__smb00AF1", 1),
         (".__smbfile_silly", 1),
         (".__smbfile_silly123456789", 1),
     ] {

@@ -463,18 +463,21 @@ impl fmt::Display for PublishError {
                 }
             }
             Published::Failed => {
-                let begin = match state.final_name {
-                    NameState::Missing | NameState::OtherFile => {
-                        "the recording is complete but does not have its final name"
-                    }
-                    NameState::ThisFile => {
-                        "the recording now has its final name, but giving it failed:"
-                    }
-                    NameState::Unknown => {
-                        "it is not known whether the complete recording has its final name"
-                    }
+                let (begin, end) = match state.final_name {
+                    NameState::Missing | NameState::OtherFile => (
+                        "the recording is complete but does not have its final name",
+                        "",
+                    ),
+                    NameState::ThisFile => (
+                        "the recording now has its final name",
+                        ", but giving it reported an error",
+                    ),
+                    NameState::Unknown => (
+                        "it is not known whether the complete recording has its final name",
+                        "",
+                    ),
                 };
-                write!(f, "{begin} {published}: {source}")?;
+                write!(f, "{begin} {published}{end}: {source}")?;
             }
             Published::No => match step {
                 PublishStep::CheckTemporaryName => write!(
