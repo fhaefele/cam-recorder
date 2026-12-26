@@ -71,6 +71,31 @@ fn nothing_of_the_vendor_gets_into_an_archive() {
     assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
 }
 
+#[test]
+fn the_installer_prints_its_version() {
+    let output = Command::new(INSTALLER).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let expected = concat!("cam-recorder-install ", env!("CARGO_PKG_VERSION"), "\n");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn installing_is_refused_with_a_way_out() {
+    for arguments in [
+        &["install", "release.tar.gz", "--replace-python"][..],
+        &["status"],
+        &[],
+    ] {
+        let output = Command::new(INSTALLER).args(arguments).output().unwrap();
+        let error = error(&output);
+        assert!(
+            error.contains("only cam-recorder-viewer is available"),
+            "{error}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod installed {
     use super::*;

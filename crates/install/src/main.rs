@@ -10,7 +10,22 @@ fn main() -> ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() -> ExitCode {
+    use clap::Parser;
     use std::io::Write;
+
+    /// Install, update and roll back the programs of cam-recorder, on Linux
+    ///
+    /// On this system only cam-recorder-viewer is available. Replace its file with
+    /// the one of the new release.
+    #[derive(Parser)]
+    #[command(name = "cam-recorder-install", version)]
+    struct Program {
+        /// The commands that Linux has, which are all refused here.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        _command: Vec<std::ffi::OsString>,
+    }
+
+    Program::parse();
     let _ = writeln!(
         std::io::stderr(),
         "cam-recorder-install: error: on this system only cam-recorder-viewer is available. \
