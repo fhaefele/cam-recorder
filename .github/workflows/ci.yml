@@ -46,8 +46,65 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --locked -p cam-recorder-viewer -p cam-recorder-model -p cam-recorder-events --all-targets -- -D warnings
-      - run: cargo test --locked -p cam-recorder-viewer -p cam-recorder-model -p cam-recorder-events
+      - run: cargo clippy --locked -p cam-recorder-viewer -p cam-recorder-model -p cam-recorder-events -p cam-recorder-install --all-targets -- -D warnings
+      - run: cargo test --locked -p cam-recorder-viewer -p cam-recorder-model -p cam-recorder-events -p cam-recorder-install
+
+  # The archives of a release. They are only tried here and not published.
+  archive:
+    name: Archive for ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            programs: cam-recorder-viewer cam-recorder-install
+          - os: macos-15
+            target: aarch64-apple-darwin
+            programs: cam-recorder-viewer
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            programs: cam-recorder-viewer
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      PROGRAMS: ${{ matrix.programs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The first command installs the toolchain of this repository.
+      - run: cargo --version && rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: Build the archive
+        run: |
+          read -ra programs <<< "$PROGRAMS"
+          scripts/build-archive.sh "$TARGET" target/archive/new "${programs[@]}"
+      - name: Start the viewer from the archive
+        run: |
+          mkdir target/archive/unpacked
+          tar -xzf target/archive/new/*.tar.gz -C target/archive/unpacked
+          target/archive/unpacked/*/cam-recorder-viewer --version
+      # The container has nothing but busybox, so the programs must bring
+      # everything themselves. The other commit makes it another version.
+      - name: Install, update, go back and remove in an empty container
+        if: runner.os == 'Linux'
+        run: |
+          release="target/$TARGET/release"
+          read -ra programs <<< "$PROGRAMS"
+          mkdir target/archive/old
+          "$release/cam-recorder-package" --commit "$(printf '0%.0s' {1..40})" \
+            --output target/archive/old "${programs[@]/#/$release/}"
+          docker run --rm --network none \
+            --volume "$PWD/target/archive:/archive:ro" --volume "$PWD/scripts:/scripts:ro" \
+            busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028 \
+            sh -c 'sh /scripts/check-archive.sh /archive/old/*.tar.gz /archive/new/*.tar.gz'
 
   dependencies:
     name: Dependency licences and advisories
@@ -63,10 +120,10 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [workspace, viewer, dependencies]
+    needs: [workspace, viewer, archive, dependencies]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - run: test "$RESULTS" = "success success success"
+      - run: test "$RESULTS" = "success success success success"
         env:
-          RESULTS: ${{ needs.workspace.result }} ${{ needs.viewer.result }} ${{ needs.dependencies.result }}
+          RESULTS: ${{ needs.workspace.result }} ${{ needs.viewer.result }} ${{ needs.archive.result }} ${{ needs.dependencies.result }}
