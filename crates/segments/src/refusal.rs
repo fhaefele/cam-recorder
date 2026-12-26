@@ -1,0 +1,70 @@
+use std::fmt;
+
+macro_rules! refusals {
+    ($($(#[$meta:meta])* $name:ident { $($(#[$variant_meta:meta])* $variant:ident = $text:literal,)+ })+) => {
+        $(
+            $(#[$meta])*
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum $name {
+                $($(#[$variant_meta])* $variant,)+
+            }
+
+            impl fmt::Display for $name {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str(match self {
+                        $(Self::$variant => $text,)+
+                    })
+                }
+            }
+
+            impl std::error::Error for $name {}
+        )+
+    };
+}
+
+refusals! {
+    RestartRefused {
+        /// Only camera tuning and a recovery start the pulses again.
+        NotClosed = "acquisition can only restart for camera tuning or a recovery",
+        /// The segments of the running acquisition could not be judged any more.
+        NotEnded = "the running acquisition was not ended yet",
+        RequestPending = "a Recording Trigger Request is still being decided",
+        SegmentPending = "an accepted segment was not handed over yet",
+        WrongBaseline = "the frame counts before the start are not for every camera",
+    }
+
+    /// Why requests are not accepted again yet.
+    NotReady {
+        NotClosed = "there is no camera tuning or recovery to end",
+        /// An older request must not be accepted after the reopening.
+        RequestPending = "a Recording Trigger Request is still being decided",
+        OutputNotLow = "the acknowledgement output was not switched back to low",
+        HistoryNotFull = "the pre-trigger window is not full",
+        NoFreeSlot = "all recording slots are in use",
+    }
+}
+
+/// Camera tuning can only begin while the session records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotRecording;
+
+impl fmt::Display for NotRecording {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("wait for recording readiness before tuning cameras")
+    }
+}
+
+impl std::error::Error for NotRecording {}
+
+/// The acknowledgement output was switched without an accepted request, or
+/// twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoAcknowledgementExpected;
+
+impl fmt::Display for NoAcknowledgementExpected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("no accepted request waits for this switch of the acknowledgement output")
+    }
+}
+
+impl std::error::Error for NoAcknowledgementExpected {}

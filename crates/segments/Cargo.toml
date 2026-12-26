@@ -1,0 +1,23 @@
+[package]
+name = "cam-recorder-segments"
+description = "Selection of the frames that belong to a Recording Segment"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-events.workspace = true
+cam-recorder-model.workspace = true
+cam-recorder-timing.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+cam-recorder-budget.workspace = true
+cam-recorder-config.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

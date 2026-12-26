@@ -1,0 +1,418 @@
+//! A selector with simulated cameras, a writer that never finishes by itself
+//! and images that know whether they were released.
+//!
+//! The simulated cameras answer pulses. Only the real pairing check judges their
+//! frames.
+
+use cam_recorder_events::{
+    Decision, DeviceNanos, ErrorType, EventId, Fault, FaultEvidence, HostNanos, RequestSource,
+    SegmentRef,
+};
+use cam_recorder_model::SegmentWindow;
+use cam_recorder_segments::*;
+use cam_recorder_timing::{
+    BoundaryReading, CameraDeliveries, CameraTiming, FrameRate, PairingMonitor, QuietBoundary,
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, VecDeque},
+    num::NonZeroU64,
+    rc::Rc,
+    time::Duration,
+};
+
+/// The images that are not released yet, as (acquisition, group, camera).
+#[derive(Clone, Default)]
+pub struct Ledger(Rc<RefCell<Lent>>);
+type Key = (u64, u64, usize);
+
+#[derive(Default)]
+struct Lent {
+    images: BTreeSet<Key>,
+    /// Groups with at least one image. The images of a group share a slot.
+    groups: usize,
+    most_groups: usize,
+}
+
+impl Lent {
+    fn has_group(&self, (acquisition, group, _): Key) -> bool {
+        let group = (acquisition, group, 0)..(acquisition, group + 1, 0);
+        self.images.range(group).next().is_some()
+    }
+}
+
+impl Ledger {
+    pub fn lend(&self, key: Key) -> Image {
+        let mut lent = self.0.borrow_mut();
+        lent.groups += usize::from(!lent.has_group(key));
+        lent.most_groups = lent.most_groups.max(lent.groups);
+        assert!(lent.images.insert(key), "{key:?} was lent twice");
+        Image {
+            key,
+            ledger: self.clone(),
+        }
+    }
+
+    pub fn live(&self, camera: usize) -> usize {
+        let lent = self.0.borrow();
+        lent.images.iter().filter(|(.., c)| *c == camera).count()
+    }
+
+    pub fn groups(&self) -> usize {
+        self.0.borrow().groups
+    }
+
+    /// The most groups that were held at once, with the one that arrives.
+    pub fn most_groups(&self) -> usize {
+        self.0.borrow().most_groups
+    }
+}
+
+/// Counts as released when it is dropped. It cannot be cloned.
+pub struct Image {
+    pub key: Key,
+    ledger: Ledger,
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        let mut lent = self.ledger.0.borrow_mut();
+        assert!(lent.images.remove(&self.key), "{:?} came twice", self.key);
+        lent.groups -= usize::from(!lent.has_group(self.key));
+    }
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.key)
+    }
+}
+
+pub fn window(pre: u32, post: u32) -> SegmentWindow {
+    SegmentWindow::new(pre, post).unwrap()
+}
+
+pub fn camera_id(camera: usize) -> String {
+    format!("cam-{}", ["red", "green", "blue", "grey"][camera])
+}
+
+pub fn damage(kind: DamageKind) -> Damage {
+    Damage {
+        kind,
+        error_code: None,
+        error_description: None,
+    }
+}
+
+/// A fault that the groups do not show. Different reasons are different faults.
+pub fn fault(reason: &str) -> Fault {
+    Fault {
+        reason: reason.into(),
+        evidence: FaultEvidence::AcquisitionError {
+            error_type: ErrorType::Hardware,
+        },
+    }
+}
+
+/// The identifier of the frame before the first one that can be recorded.
+const SETTLED_ID: u64 = 100;
+
+pub struct Rig {
+    pub selector: Selector<Image>,
+    pub ledger: Ledger,
+    pub cameras: usize,
+    pub acquisition: u64,
+    /// Added to the frame numbers of a camera, for gaps.
+    pub lost_ids: Vec<u64>,
+    /// How many pulses have no frame in any group, because the camera did not
+    /// answer them or the driver lost the frame.
+    pub skipped: Vec<u64>,
+    /// How many groups have no frame of the camera.
+    pub silent: Vec<u64>,
+    /// How late the next frames of a camera are, in hundredths of a period.
+    pub delays: Vec<VecDeque<i64>>,
+    /// The index of the next group.
+    pub next_group: u64,
+    rate: FrameRate,
+    clock: u64,
+    published: Vec<Clearance>,
+}
+
+impl Rig {
+    /// Settled at 50 Hz, with recovery after a fault.
+    pub fn new(cameras: usize, pre: u32, post: u32, capacity: u64) -> Self {
+        Self::with(cameras, window(pre, post), capacity, true)
+    }
+
+    pub fn without_recovery(cameras: usize, pre: u32, post: u32, capacity: u64) -> Self {
+        Self::with(cameras, window(pre, post), capacity, false)
+    }
+
+    fn with(cameras: usize, window: SegmentWindow, capacity: u64, auto_recovery: bool) -> Self {
+        let mut rig = Self::unsettled(cameras, window, capacity, auto_recovery, 50.0);
+        rig.settle();
+        rig
+    }
+
+    pub fn unsettled(
+        cameras: usize,
+        window: SegmentWindow,
+        capacity: u64,
+        auto_recovery: bool,
+        hz: f64,
+    ) -> Self {
+        let rate = FrameRate::from_hz(hz).unwrap();
+        let ids = (0..cameras).map(camera_id).collect();
+        let capacity = NonZeroU64::new(capacity).unwrap();
+        let start = start(cameras, window, rate);
+        let clock = 1000;
+        Self {
+            selector: Selector::new(ids, capacity, auto_recovery, HostNanos(clock), start).unwrap(),
+            ledger: Ledger::default(),
+            cameras,
+            acquisition: 1,
+            lost_ids: vec![0; cameras],
+            skipped: vec![0; cameras],
+            silent: vec![0; cameras],
+            delays: vec![VecDeque::new(); cameras],
+            next_group: 0,
+            rate,
+            clock,
+            published: Vec::new(),
+        }
+    }
+
+    pub fn settling_groups(&self) -> u64 {
+        PairingMonitor::settling_groups(self.rate)
+    }
+
+    pub fn settle(&mut self) {
+        self.groups(self.settling_groups() as usize);
+    }
+
+    pub fn now(&mut self) -> HostNanos {
+        self.clock += 10;
+        HostNanos(self.clock)
+    }
+
+    /// The next group. Cameras are received one nanosecond after another.
+    pub fn next(&mut self) -> Group<Image> {
+        let index = self.next_group;
+        self.next_group += 1;
+        let received = self.now().0;
+        let period = self.rate.period_ns();
+        let settling = self.settling_groups();
+        let frame = |camera: usize| {
+            let delay = self.delays[camera].pop_front().unwrap_or(0) * period / 100;
+            let pulse = index + self.skipped[camera];
+            let transfer = 7_000_000_000 + pulse as i64 * period + delay;
+            Some(Frame {
+                frame_id: SETTLED_ID + 1 + index + self.lost_ids[camera] - settling,
+                timestamp_ns: Some(DeviceNanos(transfer.try_into().unwrap())),
+                received_ns: HostNanos(received + camera as u64),
+                image: Ok(self.ledger.lend((self.acquisition, index, camera))),
+            })
+        };
+        Group {
+            index,
+            frames: (0..self.cameras).map(frame).collect(),
+        }
+    }
+
+    pub fn observe(&mut self) -> Observed {
+        let group = self.next();
+        self.observe_group(group)
+    }
+
+    pub fn observe_group(&mut self, group: Group<Image>) -> Observed {
+        for (silent, frame) in self.silent.iter_mut().zip(&group.frames) {
+            *silent += u64::from(frame.is_none());
+        }
+        self.selector.observe(group)
+    }
+
+    /// The driver loses frames of a camera before the next group.
+    pub fn lose(&mut self, camera: usize, frames: u64) {
+        self.lost_ids[camera] += frames;
+        self.skipped[camera] += frames;
+    }
+
+    /// Observes groups that show no fault.
+    pub fn groups(&mut self, count: usize) {
+        for _ in 0..count {
+            assert_eq!(self.observe().faults, []);
+        }
+    }
+
+    /// The next group is not proven before the one after it.
+    pub fn delay_next(&mut self) {
+        self.delays[0].push_back(60);
+    }
+
+    /// Stops the pulses. The counts are those that the hardware would show.
+    /// Returns whether they are a fault of their own.
+    pub fn end(&mut self) -> bool {
+        let most = self.skipped.iter().max().unwrap();
+        self.end_after(self.next_group + most).is_some()
+    }
+
+    pub fn end_after(&mut self, pulses: u64) -> Option<String> {
+        let missing = self.skipped.iter().zip(&self.silent);
+        let received = missing.map(|(skipped, silent)| pulses.saturating_sub(skipped + silent));
+        let end = boundary(pulses, received);
+        let elapsed = Duration::from_secs_f64((pulses + 1) as f64 / self.rate.hz());
+        self.selector.end_acquisition(Ok(end), elapsed)
+    }
+
+    /// Stops the pulses, but the counts cannot be read.
+    pub fn end_unread(&mut self) -> bool {
+        let end = self
+            .selector
+            .end_acquisition(Err("no pulse count".into()), Duration::ZERO);
+        end.is_some()
+    }
+
+    pub fn key_press(&mut self) -> TriggerRequest {
+        TriggerRequest {
+            source: RequestSource::Keyboard,
+            detected_ns: self.now(),
+            configured_input: "Ctrl+R".into(),
+            began_while_filling: false,
+            route: None,
+        }
+    }
+
+    pub fn commitment(&mut self) -> Commitment {
+        let number = self.selector.next_recording_number();
+        Commitment {
+            boundary_group: self.selector.boundary().map_or(0, |b| b.group),
+            segment: SegmentRef {
+                event_id: EventId::new(format!("/data/clip-{number}.h5")).unwrap(),
+                capture_acquisition_index: NonZeroU64::new(self.acquisition).unwrap(),
+                configuration_revision: 0,
+            },
+            decided_ns: self.now(),
+            committed_ns: self.now(),
+        }
+    }
+
+    pub fn switch(&mut self, failure: Option<&str>) -> OutputSwitch {
+        OutputSwitch {
+            started_ns: self.now(),
+            completed_ns: self.now(),
+            failure: failure.map(Into::into),
+        }
+    }
+
+    /// Switches the output to high if the request is accepted.
+    pub fn commit(&mut self, ticket: Ticket) -> Decision {
+        let commitment = self.commitment();
+        let decision = self.selector.commit(ticket, commitment);
+        if let Decision::Accepted { .. } = decision {
+            let high = self.switch(None);
+            self.selector.acknowledged_high(high).unwrap();
+        }
+        decision
+    }
+
+    pub fn decide(&mut self, request: TriggerRequest) -> Decision {
+        let now = self.now();
+        match self.selector.request(request, now) {
+            Admission::Admitted(ticket) => self.commit(ticket),
+            Admission::Refused(decision) => decision,
+        }
+    }
+
+    pub fn admit(&mut self) -> Ticket {
+        let request = self.key_press();
+        let now = self.now();
+        match self.selector.request(request, now) {
+            Admission::Admitted(ticket) => ticket,
+            Admission::Refused(decision) => panic!("refused: {}", answer(&decision)),
+        }
+    }
+
+    pub fn low(&mut self) {
+        let low = self.switch(None);
+        self.selector.acknowledged_low(low).unwrap();
+    }
+
+    /// Accepts a request and finishes its acknowledgement.
+    pub fn trigger(&mut self) {
+        for clearance in std::mem::take(&mut self.published) {
+            if let Err(StillHeld(clearance)) = self.selector.release(clearance) {
+                self.published.push(clearance);
+            }
+        }
+        let request = self.key_press();
+        assert_eq!(answer(&self.decide(request)), "accepted");
+        self.low();
+    }
+
+    /// The oldest segment with its final outcome. The next
+    /// [`trigger`](Self::trigger) frees its slot if it is dropped by then.
+    pub fn publish(&mut self) -> (Segment<Image>, SegmentOutcome) {
+        let handoff = self.selector.hand_over().unwrap();
+        let written = &handoff.provisional_outcome;
+        let cleared = self.selector.clear_for_publication(handoff.slot, written);
+        let clearance = cleared.unwrap();
+        let outcome = clearance.outcome().clone();
+        self.published.push(clearance);
+        (handoff.segment, outcome)
+    }
+
+    pub fn restart(&mut self, window: SegmentWindow) -> Result<(), RestartRefused> {
+        let start = start(self.cameras, window, self.rate);
+        self.selector.restart(start)?;
+        self.acquisition += 1;
+        self.next_group = 0;
+        self.lost_ids.fill(0);
+        self.skipped.fill(0);
+        self.silent.fill(0);
+        self.delays.fill(VecDeque::new());
+        Ok(())
+    }
+}
+
+pub fn start(cameras: usize, window: SegmentWindow, frame_rate: FrameRate) -> AcquisitionStart {
+    let timing = CameraTiming::new(4000.0, 4680.0).unwrap();
+    AcquisitionStart {
+        window,
+        frame_rate,
+        cameras: vec![timing; cameras],
+        baseline: boundary(0, std::iter::repeat_n(0, cameras)),
+    }
+}
+
+pub fn boundary(pulse_count: u64, received: impl Iterator<Item = u64>) -> QuietBoundary {
+    let reading = BoundaryReading {
+        pulse_count,
+        cameras: received
+            .map(|received| CameraDeliveries {
+                received,
+                queued: 0,
+            })
+            .collect(),
+    };
+    QuietBoundary::settled(&reading, reading.clone()).unwrap()
+}
+
+pub fn answer(decision: &Decision) -> &str {
+    match decision {
+        Decision::Accepted { .. } => "accepted",
+        Decision::Rejected { reason, .. } => reason.as_str(),
+    }
+}
+
+/// By camera. The first frame that can be recorded has number 1.
+pub fn frame_ids(segment: &Segment<Image>) -> Vec<Vec<u64>> {
+    let ids = |camera: &CameraFrames<Image>| {
+        let ids = camera.frames.iter().map(|frame| frame.frame_id);
+        ids.map(|id| id - SETTLED_ID).collect()
+    };
+    segment.cameras().iter().map(ids).collect()
+}
+
+pub fn loss_texts(outcome: &SegmentOutcome) -> Vec<String> {
+    outcome.losses().map(ToString::to_string).collect()
+}
