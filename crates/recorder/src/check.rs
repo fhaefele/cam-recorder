@@ -3,10 +3,10 @@
 mod report;
 
 use crate::{Cameras, session::load_session};
-use cam_recorder_budget::{Available, Budget, ThisMachine};
+use cam_recorder_budget::ThisMachine;
 use cam_recorder_cli::{ColorArgument, console, path};
 use cam_recorder_config::LoadedSession;
-use cam_recorder_events::{Failure, Outcome};
+use cam_recorder_events::{Failure, Outcome, error_text};
 use cam_recorder_output::{OutputError, Retained, check_output};
 use clap::Args;
 use report::{Report, Resources};
@@ -14,7 +14,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    fmt::Display,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -104,20 +103,13 @@ fn check<'a>(
         .map_err(|error| error.into_failure(INTERRUPTED))?;
     let directory = session.session.directory();
     let (output, existing) = try_output(directory)?;
-    let available = Available::measure(&ThisMachine, &existing).map_err(failed)?;
-    let budget =
-        Budget::new(session.session.settings(), &hardware.buffer_counts).map_err(failed)?;
+    let settings = session.session.settings();
     Ok(Report {
         session,
+        resources: Resources::new(settings, &hardware.buffer_counts, &ThisMachine, &existing),
         comparisons: hardware.comparisons,
         output,
-        resources: Resources { budget, available },
     })
-}
-
-fn failed(reason: impl Display) -> Failure {
-    let label = "Configuration check failed";
-    Failure::new(Outcome::ResourcesUnavailable, label, reason)
 }
 
 /// Tries to store a file and also returns the closest directory that exists.
@@ -138,12 +130,20 @@ fn try_output(directory: &Path) -> Result<(Output, PathBuf), Failure> {
             });
             let output = Output {
                 will_create: false,
-                problem: Some(format!("Cannot prepare {}: {error}", directory.display())),
+                problem: Some(format!(
+                    "Cannot prepare {}: {}",
+                    directory.display(),
+                    error_text(&error)
+                )),
                 retained,
             };
             let existing = directory.ancestors().find(|path| path.is_dir());
             Ok((output, existing.unwrap_or(directory).to_owned()))
         }
-        Err(error @ (OutputError::Access { .. } | OutputError::Run { .. })) => Err(failed(error)),
+        Err(error @ (OutputError::Access { .. } | OutputError::Run { .. })) => Err(Failure::new(
+            Outcome::ResourcesUnavailable,
+            "Configuration check failed",
+            error_text(&error),
+        )),
     }
 }

@@ -541,6 +541,45 @@ fn a_check_says_what_is_missing_and_prefers_the_hardware_as_the_outcome() {
     assert!(message.starts_with(expected), "{message}");
 }
 
+/// Uses the image of a program that the system has mounted read-only.
+#[test]
+fn a_check_on_a_read_only_disk_still_reports_everything() {
+    let mounts = fs::read_to_string("/proc/self/mounts").unwrap();
+    let mut images = mounts.lines().filter_map(|mount| {
+        let mut fields = mount.split(' ').skip(1);
+        let directory = fields.next()?;
+        (fields.next()? == "squashfs" && fs::read_dir(directory).is_ok()).then_some(directory)
+    });
+    let Some(directory) = images.next() else {
+        eprintln!("skipped: this machine has no squashfs mount");
+        return;
+    };
+    let session = Session::with(directory, 1);
+    for (scenario, code, count) in [("camera-missing", 3, 3), ("", 1, 2)] {
+        let (exit_code, document) = check(&session, scenario);
+        assert_eq!(exit_code, Some(code));
+        let reasons = &document["operations"]["record"]["reasons"];
+        let reasons = reasons.as_array().unwrap();
+        assert_eq!(reasons.len(), count, "{reasons:?}");
+        assert_eq!(
+            reasons[0],
+            format!(
+                "Cannot measure free disk space at {directory}: \
+                 the file system is mounted read-only"
+            )
+        );
+        let probe = reasons.last().unwrap().as_str().unwrap();
+        assert!(probe.starts_with("Cannot prepare ") && probe.contains("Read-only file system"));
+        let comparisons = document["hardware_comparisons"].as_array().unwrap();
+        assert_eq!(comparisons.len(), 2);
+        assert_eq!(document["output_access"]["status"], "failed");
+        assert_eq!(
+            document["recording_resources"]["free_disk_bytes"],
+            Value::Null
+        );
+    }
+}
+
 /// Runs a command in a terminal of that width and returns what it shows.
 fn in_terminal(columns: u16, command: &mut Command) -> String {
     let screen = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();

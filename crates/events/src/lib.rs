@@ -39,7 +39,7 @@ pub use log::{
     Conflict, Decoded, Entry, LineProblem, LogFailure, LogReader, LogReport, LogStorage,
     ReadLimits, Record, SessionEnd, SessionLog, UnknownEnd,
 };
-pub use outcome::{Failure, Outcome, Severity};
+pub use outcome::{Failure, Outcome, Severity, error_text};
 pub use report::{deliver_failure, deliver_report};
 pub use status::{EventRenderer, RecordStatus, StatusStream, usage_error_event};
 pub use style::{ColorChoice, Role, Style, one_line};

@@ -1,6 +1,6 @@
 use crate::{Diagnostic, RecordingSummary, json::Fields};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
-use std::{fmt, process::ExitCode};
+use std::{error::Error, fmt, process::ExitCode};
 
 /// The result of a command, for `cam-recorder` and `cam-recorder-viewer`.
 ///
@@ -169,6 +169,24 @@ impl Failure {
     }
 }
 
+/// The message of an error and of everything that caused it.
+///
+/// An error whose message already contains that of its source does not repeat
+/// it.
+pub fn error_text(error: &dyn Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let message = cause.to_string();
+        if !text.contains(&message) {
+            text.push_str(": ");
+            text.push_str(&message);
+        }
+        source = cause.source();
+    }
+    text
+}
+
 /// The text as programs get it, with its control characters.
 /// [`deliver_failure`](crate::deliver_failure) escapes them for a terminal.
 impl fmt::Display for Failure {
@@ -241,6 +259,32 @@ mod tests {
                 r#"{"command_version":1,"code":"invalid_configuration","severity":"error","exit_code":2,"#,
                 r#""error":{"diagnostic":{"field":"camera1.gain_db"},"message":"Invalid configuration: gain is too high"}}"#
             )
+        );
+    }
+
+    #[test]
+    fn an_error_is_told_with_its_causes() {
+        #[derive(Debug)]
+        struct Wrapped(&'static str, Option<Box<Wrapped>>);
+
+        impl fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+
+        impl Error for Wrapped {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                self.1.as_deref().map(|error| error as _)
+            }
+        }
+
+        let cause = Wrapped("no such disk", None);
+        let middle = Wrapped("cannot open b", Some(cause.into()));
+        let error = Wrapped("cannot start: cannot open b", Some(middle.into()));
+        assert_eq!(
+            error_text(&error),
+            "cannot start: cannot open b: no such disk"
         );
     }
 
