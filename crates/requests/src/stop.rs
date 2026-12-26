@@ -120,7 +120,28 @@ impl Drop for Handling {
     }
 }
 
-/// Returns when the pipe is closed. The receiver may be gone, if the session has ended.
+/// Sends an input and calls `note` if the session should end because of it. The receiver
+/// may be gone, if the session has ended.
+///
+/// Whoever sees a stop that has no reason yet takes it for one of the operator. So an error
+/// is sent before it is noted.
+pub(crate) fn deliver(inputs: &Sender<Input>, input: Input, note: impl FnOnce()) {
+    match input {
+        Input::Request(_) => {
+            let _ = inputs.send(input);
+        }
+        Input::Stop(_) => {
+            note();
+            let _ = inputs.send(input);
+        }
+        Input::Failed(_) => {
+            let _ = inputs.send(input);
+            note();
+        }
+    }
+}
+
+/// Returns when the pipe is closed.
 fn forward(pipe: &Pipe, stdin: BorrowedFd<'_>, inputs: &Sender<Input>) {
     let mut buffer = [0; 16];
     loop {
@@ -129,8 +150,7 @@ fn forward(pipe: &Pipe, stdin: BorrowedFd<'_>, inputs: &Sender<Input>) {
             Ok(None) => return,
             Err(error) => {
                 let error = format!("could not receive signals: {error}");
-                note_stop();
-                let _ = inputs.send(Input::Failed(io::Error::other(error)));
+                deliver(inputs, Input::Failed(io::Error::other(error)), note_stop);
                 return;
             }
         };
@@ -143,7 +163,8 @@ fn forward(pipe: &Pipe, stdin: BorrowedFd<'_>, inputs: &Sender<Input>) {
                 _ if is_closed(stdin) && is_terminal(stdin) => StopCause::TerminalClosed,
                 _ => StopCause::Sighup,
             };
-            let _ = inputs.send(Input::Stop(StopRequest { cause, detected }));
+            let stop = Input::Stop(StopRequest { cause, detected });
+            deliver(inputs, stop, note_stop);
         }
     }
 }
@@ -169,6 +190,15 @@ mod tests {
                 assert_eq!(next.join().unwrap(), libc::SIG_DFL);
             });
         }
+    }
+
+    #[test]
+    fn whoever_sees_that_a_session_failed_also_finds_the_reason() {
+        let (inputs, receiver) = mpsc::channel();
+        let mut found = None;
+        let failed = Input::Failed(io::Error::other("a synthetic fault"));
+        deliver(&inputs, failed, || found = receiver.try_recv().ok());
+        assert!(matches!(found, Some(Input::Failed(_))));
     }
 
     #[test]

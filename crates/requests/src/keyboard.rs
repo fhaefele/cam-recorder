@@ -23,7 +23,7 @@ use crate::{
     Input, MonotonicNanos, RecordingRequest, RequestSource, StopCause, StopRequest, StopSignals,
     keys::{KeyAction, KeyReader},
     signals::{Claim, has_continued, note_stop, without_job_control},
-    stop::Handling,
+    stop::{Handling, deliver},
     terminal::{AT_ONCE, Answer, KeyMode, PATIENT, REQUIRED_FEATURES, Terminal, undo},
 };
 
@@ -351,11 +351,7 @@ impl Reader {
     }
 
     fn send(&self, input: Input) {
-        if !matches!(input, Input::Request(_)) {
-            note_stop();
-        }
-        // Nobody listens any more if the session has ended.
-        let _ = self.inputs.send(input);
+        deliver(&self.inputs, input, note_stop);
     }
 }
 
