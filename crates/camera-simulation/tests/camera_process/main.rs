@@ -18,6 +18,7 @@ use cam_recorder_camera_simulation::{
     BUFFERS, DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, JITTER_NS, Pace, PlannedFault,
     Script, Setting, Step,
 };
+use cam_recorder_images::ImagePool;
 use cam_recorder_model::CameraName::{self, Camera1, Camera2, Camera3};
 use proptest::prelude::*;
 
@@ -38,12 +39,18 @@ fn numbers(frames: &BTreeMap<CameraName, Frame>) -> Vec<u64> {
 }
 
 /// Stops the capture and returns the groups that were under way.
-fn stop(recorder: &mut Recorder) -> (u64, CaptureEnd) {
+/// Gives every slot back, because an image that waits for one keeps the capture
+/// from becoming quiet.
+fn stop(recorder: &mut Recorder, pool: &ImagePool) -> (u64, CaptureEnd) {
     recorder.send(ToCameras::Stop(STOP));
     let mut groups = 0;
     loop {
         match recorder.next() {
-            FromCameras::Group(_) => groups += 1,
+            FromCameras::Group(group) => {
+                groups += 1;
+                drop(accept(pool, group));
+                recorder.grant(pool);
+            }
             FromCameras::Started(Ok(_)) => {}
             FromCameras::Stopped(Ok(end)) => return (groups, end),
             other => panic!("unexpected {other:?}"),
@@ -99,7 +106,7 @@ fn two_captures_deliver_every_image_and_count_every_pulse() {
         let on_time = |a: &u64, b: &u64| (b - a).abs_diff(5_000_000) <= 2 * JITTER_NS;
         assert!(times.is_sorted_by(on_time), "{times:?}");
 
-        let (rest, end) = stop(&mut recorder);
+        let (rest, end) = stop(&mut recorder, &pool);
         (pulse, received) = (pulse + rest, received + rest);
         assert!(end.boundaries.settled());
         assert!(end.lost.values().all(|&lost| lost == 0));
@@ -222,7 +229,7 @@ fn a_silent_camera_ends_the_groups_with_the_images_of_the_others() {
         error.to_string(),
         "camera1 delivered no image within 40 ms after the others"
     );
-    let (groups, end) = stop(&mut recorder);
+    let (groups, end) = stop(&mut recorder, &pool);
     assert_eq!(groups, 0);
     let received = |camera| end.boundaries.later.cameras[&camera].received;
     assert_eq!([Camera1, Camera2, Camera3].map(received), [3, 4, 4]);

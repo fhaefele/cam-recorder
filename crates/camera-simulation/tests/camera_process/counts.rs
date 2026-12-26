@@ -43,7 +43,7 @@ fn lost_images_are_in_the_counts_at_the_end() {
     for _ in 0..5 {
         recorder.group(&pool);
     }
-    let (_, end) = stop(&mut recorder);
+    let (_, end) = stop(&mut recorder, &pool);
     let lost = BTreeMap::from([(Camera1, 2), (Camera2, 3), (Camera3, 2)]);
     assert_eq!(end.lost, lost);
     let received = end.boundaries.later.cameras[&Camera1].received;
@@ -82,7 +82,7 @@ fn a_camera_that_answers_every_second_pulse_shows_only_in_the_counts() {
             assert_eq!((facts.missing_before, facts.lost), (0, 0));
         }
     }
-    let (_, end) = stop(&mut recorder);
+    let (_, end) = stop(&mut recorder, &pool);
     assert!(end.boundaries.settled());
     assert!(end.lost.values().all(|&lost| lost == 0));
     for camera in end.boundaries.later.cameras.values() {
@@ -206,7 +206,7 @@ fn an_image_that_cannot_be_copied_or_given_back_ends_the_groups() {
                 cam_recorder_camera_protocol::CameraError::Failed("not given back".to_owned())
             })
         );
-        let (groups, end) = stop(&mut recorder);
+        let (groups, end) = stop(&mut recorder, &pool);
         assert_eq!(groups, 0);
         let received = end.boundaries.later.cameras[&camera].received;
         assert_eq!(received, if is_usable { 3 } else { 2 });
