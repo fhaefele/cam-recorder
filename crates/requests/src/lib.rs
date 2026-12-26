@@ -1,9 +1,48 @@
+//! Everything that asks the recorder to begin or to stop.
+//!
+//! - [`Keyboard`] reads a terminal and sends one [`Input`] for each press.
+//! - [`StopSignals`] sends an [`Input`] for signals that would end the process.
+//! - [`FrontInput`] turns samples of Front GPI0 into requests. It is a plain value
+//!   without a thread, for whoever receives the samples.
+//!
+//! None of them decides whether a request is accepted. They tell when it was made,
+//! so that the session can refuse a request from before it was armed even if it
+//! learns about it later.
+//!
+//! ```no_run
+//! # fn session(recording: &cam_recorder_config::Recording) -> Result<(), Box<dyn std::error::Error>> {
+//! use cam_recorder_requests::{Input, Keyboard, StopSignals};
+//!
+//! let (signals, inputs) = StopSignals::install()?;
+//! let keyboard = Keyboard::open(std::io::stdin(), &recording.keyboard_binding, &signals)?;
+//! loop {
+//!     // Between two frame groups, without waiting:
+//!     match inputs.try_recv() {
+//!         Ok(Input::Request(request)) => println!("requested at {:?}", request.detected),
+//!         Ok(Input::Stop(_) | Input::KeyboardFailed(_)) => break,
+//!         Err(_) => {}
+//!     }
+//! }
+//! // Stop the cameras first, then:
+//! keyboard.close()?;
+//! // Finish writing before the signals end the process again.
+//! drop(signals);
+//! # Ok(())
+//! # }
+//! ```
+
 mod csi;
 mod front_input;
+mod keyboard;
 mod keys;
+mod signals;
+mod stop;
+mod terminal;
 mod time;
 
 pub use front_input::{FrontInput, InputSample};
+pub use keyboard::{Keyboard, KeyboardError};
+pub use stop::StopSignals;
 pub use time::MonotonicNanos;
 
 /// Somebody asked for a recording.
@@ -19,4 +58,33 @@ pub struct RecordingRequest {
 pub enum RequestSource {
     Keyboard,
     FrontGpi0,
+}
+
+/// What a [`Keyboard`] and [`StopSignals`] send.
+#[derive(Debug)]
+pub enum Input {
+    Request(RecordingRequest),
+    /// Sent for every cause. Only the first one matters, and later ones must not end
+    /// the session any faster.
+    Stop(StopRequest),
+    /// No further keys will arrive. The terminal was restored as far as possible.
+    KeyboardFailed(std::io::Error),
+}
+
+/// Somebody or something asked the session to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopRequest {
+    pub cause: StopCause,
+    pub detected: MonotonicNanos,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopCause {
+    /// The key or `SIGINT`
+    CtrlC,
+    Sigterm,
+    /// `SIGHUP` while the terminal is still there
+    Sighup,
+    /// The window or connection of the terminal was closed.
+    TerminalClosed,
 }
