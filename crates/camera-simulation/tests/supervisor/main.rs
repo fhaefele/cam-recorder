@@ -297,7 +297,7 @@ fn a_stopped_process_is_noticed_and_killed() {
     let mut supervisor = bench.supervisor(simulated(bench.script()), short_limits());
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 4, START).unwrap();
-    group(&mut process).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
     stop(&process);
     let failure = loop {
         if let Err(failure) = next(&mut process) {

@@ -20,8 +20,8 @@ pub enum ToCameras {
     /// Slots that may be filled. Those that arrive while the process has no pool
     /// are discarded.
     Grants(Vec<Grant>),
-    /// Answered by [`FromCameras::Started`] when the pulses run. The first groups
-    /// can arrive before that.
+    /// Answered by [`FromCameras::Started`] when the pulses run and the cameras have
+    /// answered the first ones. The first groups can arrive before that.
     Start(StartCapture),
     /// Answered by [`FromCameras::Stopped`], after all groups.
     Stop(StopCapture),
@@ -69,7 +69,7 @@ pub enum FromCameras {
     /// The front input is not read any more.
     InputFailed(CameraError),
     /// No further group arrives until the next start. The pulses still run. A
-    /// capture that fails before they do is an error of the start instead.
+    /// capture that fails before [`Self::Started`] is an error of the start instead.
     Fault(CameraError),
 
     /// The only message of a cleanup process.

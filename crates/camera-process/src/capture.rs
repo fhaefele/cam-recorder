@@ -17,11 +17,16 @@ use cam_recorder_camera_protocol::{
 use cam_recorder_images::{CameraPool, SlotWriter};
 use cam_recorder_model::CameraName;
 
-use crate::{Cameras, CapturedImage, front_input, session::Shared, spawn};
+use crate::{
+    Cameras, CapturedImage, first_pulses::FirstPulses, front_input, session::Shared, spawn,
+};
 
 /// How often a thread that waits for the next group looks whether it should stop.
 const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a start waits at most until the first pulses are answered. At a rate
+/// that needs longer, a camera that skips pulses is a fault instead.
+const FIRST_PULSES_LIMIT: Duration = Duration::from_secs(1);
 
 /// The threads between a start and a stop of the acquisition.
 ///
@@ -40,6 +45,9 @@ struct Context<C: Cameras> {
     shared: Arc<Shared>,
     pool: Arc<CameraPool>,
     ending: AtomicBool,
+    frame_rate_hz: f64,
+    /// Whether all cameras have answered the first pulses one by one.
+    confirmed: AtomicBool,
     phase: Mutex<Phase>,
     /// Images that were sent, and those that were taken from the driver and not
     /// sent yet.
@@ -64,6 +72,7 @@ impl<C: Cameras> Capture<C> {
         cameras: &Arc<C>,
         shared: &Arc<Shared>,
         pool: Arc<CameraPool>,
+        frame_rate_hz: f64,
         request: StartCapture,
     ) -> io::Result<Self> {
         let shapes = pool.layout().shapes();
@@ -75,6 +84,8 @@ impl<C: Cameras> Capture<C> {
             deliveries: Mutex::new(deliveries.collect()),
             pool,
             ending: AtomicBool::new(false),
+            frame_rate_hz,
+            confirmed: AtomicBool::new(false),
             waits: AtomicU64::new(0),
         });
         let mut capture = Self {
@@ -177,6 +188,22 @@ impl<C: Cameras> Capture<C> {
         }
     }
 
+    /// Waits until the first pulses are answered, which are running now. An error of
+    /// the capture until then is the answer to the request to start.
+    pub fn await_first_pulses(&self) -> Result<(), CameraError> {
+        // Three images take five periods if only every second pulse is answered.
+        let limit = Duration::try_from_secs_f64(8.0 / self.context.frame_rate_hz);
+        let limit = limit.map_or(FIRST_PULSES_LIMIT, |limit| {
+            (limit + Duration::from_millis(100)).min(FIRST_PULSES_LIMIT)
+        });
+        let give_up = Instant::now() + limit;
+        while !self.context.confirmed.load(SeqCst) && Instant::now() < give_up {
+            self.check()?;
+            self.context.sleep(Duration::from_millis(1))?;
+        }
+        Ok(())
+    }
+
     /// Answers the request to start, unless the capture has failed until now. A
     /// later failure is reported after this answer.
     pub fn announce(&self, boundaries: QuietBoundaries) -> Result<(), CameraError> {
@@ -259,9 +286,11 @@ impl<C: Cameras> Context<C> {
     }
 
     fn deliver_groups(&self, group_limit: Duration) {
+        let cameras = self.pool.layout().shapes().map(|(camera, _)| camera);
+        let mut first = FirstPulses::new(cameras, self.frame_rate_hz);
         let mut result = Ok(true);
         while let Ok(true) = result {
-            result = self.deliver_group(group_limit);
+            result = self.deliver_group(group_limit, &mut first);
         }
         if let Err(error) = result {
             let mut phase = self.phase();
@@ -276,7 +305,7 @@ impl<C: Cameras> Context<C> {
 
     /// Sends the next group. Returns false if the capture ended before that. After
     /// an error nothing says any more which images belong together.
-    fn deliver_group(&self, limit: Duration) -> Result<bool, CameraError> {
+    fn deliver_group(&self, limit: Duration, first: &mut FirstPulses) -> Result<bool, CameraError> {
         // All cameras come before the first copy. A copy in between would delay
         // the later cameras and make their driver buffers run out.
         let Some(Received {
@@ -291,6 +320,14 @@ impl<C: Cameras> Context<C> {
             return result.map(|()| true);
         }
         let pulse_count = self.cameras.pulse_count().ok();
+        for (&camera, frame) in &frames {
+            if let Frame::Delivered(facts) = frame {
+                first.add(camera, facts)?;
+            }
+        }
+        if first.are_confirmed() {
+            self.confirmed.store(true, SeqCst);
+        }
 
         // Until a slot is free the images stay in the buffers of the driver, so a
         // short delay of the recorder loses nothing.
