@@ -257,6 +257,24 @@ fn ctrl_z_while_the_terminal_is_asked_changes_nothing() {
 }
 
 #[test]
+fn ctrl_z_after_the_keyboard_is_closed_only_pauses_the_end() {
+    let mut terminal = open("shell slow end");
+    terminal.press(CTRL_C);
+    terminal.wait_for("closed");
+    terminal.wait_for_normal_mode();
+    terminal.press("\x1a");
+    terminal.wait_for("job stopped");
+    terminal.press("fg\n");
+    // What the program waits for before it ends.
+    terminal.signal_job(Signal::INT);
+    terminal.signal_job(Signal::HUP);
+    terminal.signal_job(Signal::TERM);
+    terminal.wait_for("finished");
+    terminal.wait_for("job ended with Some(0)");
+    terminal.wait_for_normal_mode();
+}
+
+#[test]
 fn ctrl_z_requests_if_it_is_the_configured_key() {
     let mut terminal = open("shell bound-to-z");
     terminal.press(CTRL_Z);
