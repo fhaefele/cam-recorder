@@ -12,6 +12,7 @@ use super::*;
 use crate::{
     Durability, NameState, PublishStep, Published, Removal,
     directory::{Directory, NotRemoved, handle_path, on_same_device, open_gate},
+    probe::check_with,
     staged::{Goal, Staged},
 };
 
@@ -827,17 +828,23 @@ fn a_sync_reaches_the_system() {
 fn nothing_is_recorded_below_a_directory_whose_name_is_not_synced() {
     let scene = Scene::new();
     let recordings = scene.root().join("new/recordings");
+    let gate = gate_after((Step::CreateDirectory, "new"), Step::SyncDirectory, || {
+        Err(Errno::IO.into())
+    });
+    let error = RunDirectory::create_with(&recordings, start(), &gate).err();
+    assert!(matches!(error, Some(OutputError::Access { .. })));
+    assert!(scene.root().join("new").is_dir());
+
     let root = scene.root().file_name().unwrap().to_owned();
     let gate: Gate = Arc::new(move |step, name| match step {
         Step::SyncDirectory if name == root => Err(Errno::IO.into()),
         _ => Ok(()),
     });
-    for _ in 0..2 {
-        let error = RunDirectory::create_with(&recordings, start(), &gate).err();
-        assert!(matches!(error, Some(OutputError::Access { .. })));
-        assert!(scene.root().join("new").is_dir());
-        assert!(!recordings.exists());
-    }
+    let checked = check_with(&recordings, &gate).unwrap_err();
+    let created = RunDirectory::create_with(&recordings, start(), &gate).err();
+    assert_eq!(checked.to_string(), created.unwrap().to_string());
+    assert!(!recordings.exists());
+
     fs::create_dir(&recordings).unwrap();
     let (gate, steps) = gate_that_records();
     RunDirectory::create_with(&recordings, start(), &gate).unwrap();
@@ -881,10 +888,10 @@ fn only_directories_on_the_same_device_are_synced() {
         _ => Ok(()),
     });
     let mut nearest = Directory::open_nearest(&recordings, &gate).unwrap();
-    assert!(nearest.sync_above().is_err());
+    assert!(nearest.sync().is_err());
     let data = nearest.above.last_mut().unwrap();
     data.device = data.device.map(|device| device + 1);
-    nearest.sync_above().unwrap();
+    nearest.sync().unwrap();
 }
 
 /// No recorder can have created anything in such a directory.

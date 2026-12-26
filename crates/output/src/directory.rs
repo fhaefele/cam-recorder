@@ -233,12 +233,13 @@ pub(crate) struct Above {
 }
 
 impl Nearest {
-    /// Makes the way to the directory survive a power failure.
+    /// Makes the way to the directory survive a power failure and finds out
+    /// whether new names in it do.
     ///
     /// An earlier run may have created a part of it and have failed or been
     /// killed before that was synced. Leaves out other disks, see
     /// [`on_same_device`].
-    pub fn sync_above(&self) -> io::Result<()> {
+    pub fn sync(&self) -> io::Result<()> {
         let devices: Vec<_> = self.above.iter().map(|above| above.device).collect();
         let count = on_same_device(&devices, self.directory.identity.device);
         for Above { handle, path, .. } in &self.above[self.above.len() - count..] {
@@ -260,7 +261,9 @@ impl Nearest {
                     _ => Err(name_path(path, error)),
                 })?;
         }
-        Ok(())
+        self.directory
+            .sync()
+            .map_err(|error| name_path(self.directory.path(), error))
     }
 }
 

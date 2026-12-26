@@ -14,7 +14,9 @@ use std::{
 use rustix::fs::Mode;
 
 use crate::{
-    directory::{Directory, Gate, Leftover, NotCreated, Retained, open_gate, write_retained},
+    directory::{
+        Directory, Gate, Leftover, Nearest, NotCreated, Retained, open_gate, write_retained,
+    },
     staged::Staged,
 };
 
@@ -140,25 +142,42 @@ impl Error for OutputError {}
 /// Finds out whether a session can be recorded in the absolute `directory`,
 /// without creating it.
 ///
+/// Starting a session goes through all of this again, so that it refuses
+/// nothing that passed here unless something has changed since. Only creating
+/// missing directories comes on top. Their names are tried here as far as that
+/// is possible without creating them.
+///
 /// The probe takes the same steps as a recording: it creates a directory with a
 /// file, syncs both, gives the file a second name without overwriting and
 /// removes the first one. Then it removes everything that it created. A file
 /// system that cannot sync a directory or has no hard links is refused.
+///
+/// It also syncs the directory and those above it on the same disk, because an
+/// earlier run may have created them and have been killed before that.
 pub fn check_output(directory: &Path) -> Result<OutputAccess, OutputError> {
     check_with(directory, &open_gate())
 }
 
 pub(crate) fn check_with(directory: &Path, gate: &Gate) -> Result<OutputAccess, OutputError> {
-    let nearest =
-        Directory::open_nearest(directory, gate).map_err(|source| OutputError::Access {
-            directory: directory.to_owned(),
-            source,
-        })?;
-    probe(&nearest.directory)?;
+    let nearest = open_usable(directory, gate)?;
     Ok(OutputAccess {
         probed: nearest.directory.path().to_owned(),
         will_create: !nearest.missing.is_empty(),
     })
+}
+
+/// Opens the closest existing directory of `recordings` if a session can be
+/// recorded there. Everything that can refuse a session before it creates
+/// something that stays belongs in here.
+pub(crate) fn open_usable(recordings: &Path, gate: &Gate) -> Result<Nearest, OutputError> {
+    let access = |source| OutputError::Access {
+        directory: recordings.to_owned(),
+        source,
+    };
+    let nearest = Directory::open_nearest(recordings, gate).map_err(access)?;
+    probe(&nearest.directory)?;
+    nearest.sync().map_err(access)?;
+    Ok(nearest)
 }
 
 pub(crate) fn probe(directory: &Directory) -> Result<(), ProbeError> {

@@ -291,6 +291,46 @@ fn a_file_system_without_hard_links_is_refused_before_anything_is_created() {
     }
 }
 
+/// The start repeats the whole check before it creates anything that stays.
+#[test]
+fn whatever_stops_the_check_stops_the_start() {
+    // Each probe has a different name.
+    let without_number = |text: &str| {
+        let mut parts = text.split(".cam-recorder-check-");
+        let first = parts.next().unwrap().to_owned();
+        parts.fold(first, |text, part| text + "PROBE" + &part[16..])
+    };
+    for recordings in ["above/recordings", "above/new/recordings"] {
+        let scene = Scene::new();
+        fs::create_dir_all(scene.root().join("above/recordings")).unwrap();
+        let recordings = scene.root().join(recordings);
+        let start_with = |gate: &Gate| RunDirectory::create_with(&recordings, start(), gate);
+
+        let steps_of = |run: &dyn Fn(&Gate)| {
+            let (gate, steps) = gate_that_records();
+            run(&gate);
+            let steps = steps.lock().unwrap();
+            let steps = steps.iter();
+            Vec::from_iter(steps.map(|(step, name)| (*step, without_number(name))))
+        };
+        let checked = steps_of(&|gate| drop(check_with(&recordings, gate).unwrap()));
+        assert!(checked.contains(&(Step::SyncDirectory, "above".to_owned())));
+
+        for (index, step) in checked.iter().enumerate() {
+            let fail = || gate_at(index, false, |_, _| Err(Errno::IO.into())).0;
+            let check = check_with(&recordings, &fail()).map(drop);
+            let start = start_with(&fail()).map(drop);
+            let text = |result: Result<(), OutputError>| {
+                result.map_err(|error| without_number(&error.to_string()))
+            };
+            assert_eq!(text(check), text(start), "{step:?}");
+        }
+
+        let started = steps_of(&|gate| drop(start_with(gate).unwrap()));
+        assert_eq!(started[..checked.len()], checked);
+    }
+}
+
 /// Changes the directory of the probe when it is about to be removed.
 fn check_with_disturbed_cleanup(
     scene: &Scene,

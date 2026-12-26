@@ -21,7 +21,7 @@ use crate::{
         self, DIRECTORY_MODE, Directory, Fingerprint, Gate, NameState, Nearest, NotCreated,
         Retained, open_gate, what_remains, write_retained,
     },
-    probe::{OutputError, probe},
+    probe::{OutputError, open_usable, probe},
     segment::{ReserveError, SegmentNames, SegmentReservation},
     staged::{NotStored, PublishStep, Staged},
     state::FileState,
@@ -101,16 +101,12 @@ impl RunDirectory {
             directory: recordings.to_owned(),
             source,
         };
-        let nearest = Directory::open_nearest(recordings, gate).map_err(access)?;
-        // Probing here first keeps an unusable file system free of new
-        // directories.
-        probe(&nearest.directory)?;
-        nearest.sync_above().map_err(access)?;
+        // This keeps an unusable file system free of new directories.
         let Nearest {
             directory: mut parent,
             missing,
             ..
-        } = nearest;
+        } = open_usable(recordings, gate)?;
         if !missing.is_empty() {
             for name in missing {
                 parent = parent.open_or_create_directory(&name).map_err(access)?;
