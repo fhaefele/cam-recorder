@@ -193,8 +193,7 @@ impl<D: CameraDriver> Session<D> {
             }
             Err(OpenFailure { error, released }) => {
                 let released = released.map(|report| *report);
-                let safe = released.as_ref();
-                outputs.not_opened(safe.is_none_or(ReleaseReport::outputs_are_safe));
+                outputs.not_opened(released.as_ref());
                 self.state = State::Released(released);
                 Err(error)
             }

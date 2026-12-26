@@ -42,6 +42,7 @@ mod outputs;
 mod session;
 mod signals;
 mod slots;
+mod switch;
 
 use std::{
     env,

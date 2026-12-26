@@ -5,11 +5,14 @@ use std::{
     time::Duration,
 };
 
-use cam_recorder_camera_protocol::{CameraError, ExitReason, MonotonicNanos, Switched};
+use cam_recorder_camera_protocol::{
+    CameraError, ExitReason, MonotonicNanos, ReleaseReport, Switched,
+};
 
 use crate::{
     Cameras,
     alarm::{Alarm, exit},
+    switch::Switch,
 };
 
 /// How often an output is switched off before the process gives up and ends.
@@ -23,25 +26,14 @@ pub enum Output {
     Acknowledgement,
 }
 
-/// What the board does with one output, as far as this process knows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Level {
-    /// Read back, or not touched by this process.
-    #[default]
-    Off,
-    On,
-    /// A call that can change it runs, failed or did not return.
-    Unknown,
-}
-
 /// The only owner of everything that the board can keep doing without this
 /// process.
 ///
-/// An output is unknown from the moment a call for it begins until a call has
-/// succeeded. Unknown never lasts: either switching off succeeds after some
-/// attempts, or the alarm is raised and the process ends. Its exit reason is then
-/// [`ExitReason::OutputsUnknown`], and the recorder starts a cleanup. An output is
-/// switched on only while it is known to be off, and never after the alarm.
+/// [`Switch`] decides what counts as evidence that an output is off. It never stays
+/// without: either switching off succeeds after some attempts, or the alarm is raised
+/// and the process ends. Its exit reason is then [`ExitReason::OutputsUnknown`], and
+/// the recorder starts a cleanup. An output is switched on only while it is known to
+/// be off, and never after the alarm.
 ///
 /// No lock is held during a call into the vendor's library, so the state can be
 /// asked while such a call hangs.
@@ -54,17 +46,20 @@ pub struct Outputs {
 struct State {
     /// Present while the cameras are open. A panic elsewhere cannot drop them.
     cameras: Option<Arc<dyn Switches>>,
-    opening: bool,
+    board: Board,
     pulses: Switch,
     acknowledgement: Switch,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Switch {
-    level: Level,
-    /// A call that switches it on has begun and not ended. Whatever another call
-    /// reports in the meantime, this one may take effect after it.
-    turning_on: bool,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Board {
+    /// The outputs are as somebody else left them. This says nothing about them.
+    #[default]
+    Untouched,
+    /// The driver has not said yet how opening the board ended.
+    Opening,
+    /// This process has to show that the outputs are off.
+    Used,
 }
 
 /// The part of [`Cameras`] that switches outputs, for any cameras.
@@ -102,6 +97,12 @@ impl State {
         }
     }
 
+    /// Both were read back by the driver.
+    fn set_both_off(&mut self) {
+        self.pulses.set_off();
+        self.acknowledgement.set_off();
+    }
+
     fn cameras(&self) -> Result<Arc<dyn Switches>, CameraError> {
         let cameras = self.cameras.clone();
         cameras.ok_or_else(|| CameraError::NotPossibleNow("no camera is open".to_owned()))
@@ -121,38 +122,37 @@ impl Outputs {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn set_both(&self, level: Level) {
-        let mut state = self.state();
-        state.pulses.level = level;
-        state.acknowledgement.level = level;
-    }
-
     /// The board is about to be opened, which changes its outputs.
     pub fn opening(&self) {
-        self.state().opening = true;
-        self.set_both(Level::Unknown);
+        self.state().board = Board::Opening;
     }
 
     /// Whether the driver has not said yet how opening the board ended.
     pub fn is_opening(&self) -> bool {
-        self.state().opening
+        self.state().board == Board::Opening
     }
 
     /// The cameras are open, and both outputs were read back as off.
     pub fn connect(&self, cameras: Arc<impl Cameras>) {
         let mut state = self.state();
         state.cameras = Some(cameras);
-        state.opening = false;
-        drop(state);
-        self.set_both(Level::Off);
+        state.board = Board::Used;
+        state.set_both_off();
     }
 
-    /// The cameras did not open.
-    pub fn not_opened(&self, outputs_are_safe: bool) {
-        self.state().opening = false;
-        if outputs_are_safe {
-            self.set_both(Level::Off);
+    /// The cameras did not open. `released` is what was done with the board, or `None`
+    /// if it was not touched.
+    pub fn not_opened(&self, released: Option<&ReleaseReport>) {
+        let mut state = self.state();
+        let Some(released) = released else {
+            state.board = Board::Untouched;
+            return;
+        };
+        state.board = Board::Used;
+        if released.outputs_are_safe() {
+            state.set_both_off();
         } else {
+            drop(state);
             self.alarm.raise(ExitReason::OutputsUnknown);
         }
     }
@@ -162,11 +162,10 @@ impl Outputs {
         self.state().cameras = None;
     }
 
-    pub fn are_off(&self) -> bool {
+    /// Whether nobody has to switch anything off after this process.
+    fn is_settled(&self) -> bool {
         let state = self.state();
-        [state.pulses, state.acknowledgement]
-            .iter()
-            .all(|switch| switch.level == Level::Off)
+        state.board == Board::Untouched || state.pulses.is_off() && state.acknowledgement.is_off()
     }
 
     pub fn turn_on(&self, output: Output) -> Result<Switched, NotOn> {
@@ -180,8 +179,7 @@ impl Outputs {
             if self.alarm.raised().is_some() {
                 return refused("the camera process is ending");
             }
-            let switch = state.switch(output);
-            if switch.level != Level::Off {
+            if !state.switch(output).begin_raising() {
                 return refused(match output {
                     Output::Pulses => "the pulses are running already",
                     Output::Acknowledgement => {
@@ -189,22 +187,12 @@ impl Outputs {
                     }
                 });
             }
-            *switch = Switch {
-                level: Level::Unknown,
-                turning_on: true,
-            };
             cameras
         };
         let started = MonotonicNanos::now();
         let result = cameras.switch(output, true);
         let completed = MonotonicNanos::now();
-        *self.state().switch(output) = Switch {
-            level: match result {
-                Ok(()) => Level::On,
-                Err(_) => Level::Unknown,
-            },
-            turning_on: false,
-        };
+        self.state().switch(output).end_raising();
         match result {
             Ok(()) => Ok(Switched { started, completed }),
             Err(error) => Err(NotOn::Failed {
@@ -236,22 +224,18 @@ impl Outputs {
     }
 
     fn try_off(&self, output: Output) -> Result<(), CameraError> {
-        let cameras = {
+        let (cameras, lowering) = {
             let mut state = self.state();
-            let cameras = state.cameras()?;
-            state.switch(output).level = Level::Unknown;
-            cameras
+            (state.cameras()?, state.switch(output).begin_lowering())
         };
         cameras.switch(output, false)?;
-        let mut state = self.state();
-        let switch = state.switch(output);
-        if switch.turning_on || switch.level == Level::On {
-            return Err(CameraError::failed(
+        if self.state().switch(output).lowered(lowering) {
+            Ok(())
+        } else {
+            Err(CameraError::failed(
                 "another call was switching the output on at the same time",
-            ));
+            ))
         }
-        switch.level = Level::Off;
-        Ok(())
     }
 
     /// Waits for the alarm, and then switches off until the output is off.
@@ -260,16 +244,20 @@ impl Outputs {
     /// while every other thread hangs and while the system has no thread left.
     pub fn guard(&self, output: Output) {
         self.alarm.wait();
-        while self.state().switch(output).level != Level::Off {
+        while !self.is_known_to_be_off(output) {
             // While the board is being opened there is nothing to call yet.
             let _ = self.try_off(output);
             thread::sleep(RETRY_PAUSE);
         }
     }
 
+    fn is_known_to_be_off(&self, output: Output) -> bool {
+        self.state().switch(output).is_off()
+    }
+
     /// Ends the process, and tells if an output may still be on.
     pub fn exit(&self, reason: ExitReason) -> ! {
-        exit(if self.are_off() {
+        exit(if self.is_settled() {
             reason
         } else {
             ExitReason::OutputsUnknown
@@ -281,6 +269,7 @@ impl fmt::Debug for Outputs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.state();
         f.debug_struct("Outputs")
+            .field("board", &state.board)
             .field("pulses", &state.pulses)
             .field("acknowledgement", &state.acknowledgement)
             .finish_non_exhaustive()
