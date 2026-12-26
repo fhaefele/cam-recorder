@@ -503,11 +503,11 @@ impl Container {
     }
 
     /// Finds every chunk of a dataset. See [`Index::list`].
-    pub(crate) fn chunks(&self, dataset: &Dataset, limit: u64) -> Result<Vec<Chunk>> {
+    pub(crate) fn chunks(&self, dataset: &Dataset, left: &mut u64) -> Result<Vec<Chunk>> {
         let Storage::Chunked { shape, index, .. } = &dataset.storage else {
             return Err("the values are not stored in chunks".into());
         };
-        index.list(&self.file, &dataset.shape, shape, limit)
+        index.list(&self.file, &dataset.shape, shape, left)
     }
 
     pub(crate) fn read_chunk(&self, chunk: Chunk) -> Result<Vec<u8>> {
@@ -624,7 +624,7 @@ mod tests {
                 };
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
-                let chunks = container.chunks(dataset, MAX_CHUNKS).unwrap();
+                let chunks = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
                 assert_eq!(chunks.len(), 2 * usize::from(rows));
                 for (row, pair) in chunks.as_chunks::<2>().0.iter().enumerate() {
                     // Four bytes of checksum follow the values.
@@ -632,7 +632,7 @@ mod tests {
                     assert_eq!(read(pair[0])[..3], [row as u8, 1, 2]);
                     assert_eq!(read(pair[1])[..2], [3, 4]);
                 }
-                let too_many = container.chunks(dataset, 2 * u64::from(rows) - 1);
+                let too_many = container.chunks(dataset, &mut (2 * u64::from(rows) - 1));
                 let problem = "the images have too many chunks";
                 assert_eq!(too_many.unwrap_err().0, problem);
             }
@@ -651,7 +651,7 @@ mod tests {
                 };
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
-                let missing = container.chunks(dataset, MAX_CHUNKS).unwrap_err();
+                let missing = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap_err();
                 let problem = format!("image {written} or a part of it was never written");
                 assert_eq!(missing.0, problem, "{version:?} {rows}");
             }
@@ -718,7 +718,7 @@ mod tests {
         };
         let container = container(LibverBound::Earliest, write, damage).unwrap();
         let dataset = container.dataset("/values").unwrap();
-        container.chunks(dataset, MAX_CHUNKS).unwrap_err()
+        container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap_err()
     }
 
     #[test]

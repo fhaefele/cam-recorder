@@ -68,14 +68,14 @@ pub(crate) struct Images {
 }
 
 impl Images {
-    /// `limit` is the number of chunks that may be listed.
+    /// `chunks_left` is the number of chunks that may still be listed.
     pub(crate) fn find(
         container: &Container,
         dataset: &Dataset,
-        limit: u64,
+        chunks_left: &mut u64,
     ) -> Result<Self, Unreadable> {
         let mut images = Self::describe(dataset).map_err(Unreadable)?;
-        images.chunks = Arc::new(container.chunks(dataset, limit)?);
+        images.chunks = Arc::new(container.chunks(dataset, chunks_left)?);
         // Even data that does not get smaller only grows by a few bytes.
         let largest = images.chunk_bytes() + images.chunk_bytes() / 64 + 1024;
         if images.chunks().any(|chunk| {
@@ -87,7 +87,7 @@ impl Images {
         Ok(images)
     }
 
-    pub(crate) fn chunks(&self) -> impl ExactSizeIterator<Item = Chunk> {
+    pub(crate) fn chunks(&self) -> impl Iterator<Item = Chunk> {
         self.chunks.iter().copied()
     }
 

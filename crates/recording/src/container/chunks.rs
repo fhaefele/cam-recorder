@@ -95,18 +95,23 @@ impl Index {
     ///
     /// Files of the Python recorder have no checksum over their index. Without
     /// this, one wrong bit in it shows an image in the place of another one.
+    ///
+    /// `left` is how many places may still be listed. It goes down even if the
+    /// list turns out to be damaged at its end.
     pub(super) fn list(
         &self,
         file: &PinnedFile,
         shape: &[u64],
         chunk: &[u64],
-        limit: u64,
+        left: &mut u64,
     ) -> Result<Vec<Chunk>> {
         let grid = shape.iter().zip(chunk);
         let grid: Vec<_> = grid.map(|(all, one)| all.div_ceil(*one)).collect();
-        let total = product(&grid).filter(|&total| total <= limit);
+        let total = product(&grid).filter(|total| total <= left);
+        let total = total.ok_or("the images have too many chunks")?;
+        *left -= total;
         let mut places = Places {
-            total: total.ok_or("the images have too many chunks")?,
+            total,
             shape,
             chunk,
             next: vec![0; shape.len()],

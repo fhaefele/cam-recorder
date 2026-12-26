@@ -364,9 +364,7 @@ impl Loader<'_> {
             self.findings.add(Impact::Images, VIDEO, problem);
         }
         for (_, group) in slots {
-            let camera = self.camera(contents, group, chunks_left);
-            let chunks = camera.images.as_ref().map_or(0, |i| i.chunks().len());
-            chunks_left -= chunks as u64;
+            let camera = self.camera(contents, group, &mut chunks_left);
             self.check_camera(contents, &camera);
             contents.cameras.push(camera);
         }
@@ -396,7 +394,7 @@ impl Loader<'_> {
         contents.camera_list_complete = complete;
     }
 
-    fn camera(&mut self, contents: &Contents, name: &str, chunks_left: u64) -> Camera {
+    fn camera(&mut self, contents: &Contents, name: &str, chunks_left: &mut u64) -> Camera {
         let group = format!("{VIDEO}/{name}");
         let attributes = self.attributes(&group, &[]);
         let hardware_id = attributes
@@ -460,7 +458,11 @@ impl Loader<'_> {
         Some(self.attributes(&group, required.unwrap_or_default()))
     }
 
-    fn images(&mut self, group: &str, chunks_left: u64) -> (Option<StoredImages>, Option<Images>) {
+    fn images(
+        &mut self,
+        group: &str,
+        chunks_left: &mut u64,
+    ) -> (Option<StoredImages>, Option<Images>) {
         let path = format!("{group}/images");
         let Some(dataset) = self.container.dataset(&path) else {
             let problem = "missing required images dataset";

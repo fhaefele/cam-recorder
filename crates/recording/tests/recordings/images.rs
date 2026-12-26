@@ -144,6 +144,18 @@ fn an_image_that_was_never_written_is_missing_and_not_black() {
     );
 }
 
+/// The limit is for all cameras together. A list that turns out to be damaged
+/// at its end took as long as a good one.
+#[test]
+fn chunks_of_all_cameras_are_counted() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let layout = Images::new([1024, 64, 64], [1, 1, 1], false);
+        root.at(CAMERA_1).images(&layout);
+    });
+    let of_second = "/Video/Camera_3/images: the images have too many chunks";
+    is_refused(&copy, of_second);
+}
+
 fn first_camera_samples() -> Vec<u8> {
     let samples = (0..5 * 5 * 7).map(|i| sample(0, i / 35, i % 35 / 7, i % 7, 8) as u8);
     samples.collect()
