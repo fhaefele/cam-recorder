@@ -135,7 +135,7 @@ impl Cameras for Simulated {
         status.camera_output(&camera_output);
         discovered?;
         for number in 1..=self.scenario.number("camera-lines").unwrap_or(0) {
-            status.camera_output(&format!("line {number}"));
+            status.camera_output(&format!("line {number} {}", "x".repeat(100)));
         }
         if let Some(bytes) = self.scenario.number("camera-bytes") {
             status.camera_output(&"\u{1b}".repeat(bytes as usize));

@@ -112,6 +112,39 @@ fn a_stalled_stderr_holds_up_nothing() {
     }
 }
 
+/// The output of a service can be read when the recorder is long gone. What the
+/// camera library prints would fill the pipe several times.
+#[test]
+fn the_verdict_waits_in_the_pipe_for_a_reader_who_comes_after_the_end() {
+    let session = Session::new();
+    let (mut reader, writer) = pipe().unwrap();
+    let scenario = "segments=3 camera-lines=3000 cameras-lost";
+    let child = start(scenario, &session)
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    assert_eq!(end_of(child).code(), Some(1));
+    let mut received = String::new();
+    reader.read_to_string(&mut received).unwrap();
+    let reason = "Recording failed: the cameras did not come back";
+    assert!(received.contains(&format!("\n{reason}\n")));
+    assert!(received.contains(" lines left out here)\n"));
+    let events = received.lines().filter(|line| line.starts_with('{'));
+    let events: Vec<Value> = events
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let last = events.last().unwrap();
+    assert_eq!(
+        (&last["event"], &last["message"]),
+        (&json!("error"), &json!(reason))
+    );
+    let writes = events
+        .iter()
+        .filter(|event| event["event"] == "writer-complete");
+    assert_eq!(writes.count(), 3);
+}
+
 #[test]
 fn a_panic_is_a_failure_with_a_reason() {
     let session = Session::new();

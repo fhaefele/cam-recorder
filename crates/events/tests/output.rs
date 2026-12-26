@@ -518,7 +518,8 @@ fn wrong_arguments_of_a_recording_are_a_final_event() {
 #[cfg(target_os = "linux")]
 fn fail_after(status: &mut RecordStatus, lines: usize) {
     for number in 1..=lines {
-        status.camera_output(&format!("line {number}"));
+        // Together they do not fit into a pipe.
+        status.camera_output(&format!("line {number} {}", "x".repeat(100)));
     }
     let failure = Failure::new(Outcome::AcquisitionFailed, "Recording failed", "no cameras");
     status.failed(&failure);
@@ -540,6 +541,7 @@ fn account_for(errors: &str, lines: usize) -> usize {
     assert_eq!(last, "Recording failed: no cameras", "{errors}");
     for line in earlier {
         if let Some(number) = line.strip_prefix("Camera program: line ") {
+            let (number, _) = number.split_once(' ').unwrap();
             assert_eq!(number.parse(), Ok(next));
             next += 1;
         } else {
@@ -564,7 +566,7 @@ fn camera_lines_never_push_out_the_failure() {
         let (_, errors) = show(text_status, |status| fail_after(status, 100));
         assert_eq!(account_for(&errors, 100), 0);
 
-        // This one begins when everything is over.
+        // This one begins late.
         let (mut reader, errors) = pipe();
         let mut status = text_status(StatusStream::disabled(), errors);
         fail_after(&mut status, LINES);
@@ -577,7 +579,35 @@ fn camera_lines_never_push_out_the_failure() {
     });
 }
 
-/// `2>&1` with a reader that begins when the recorder is gone.
+/// The time for the end is not used up by lines that nothing depends on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_slow_reader_gets_the_failure_instead_of_every_camera_line() {
+    in_time(|| {
+        const LINES: usize = 900;
+        let (mut reader, errors) = pipe();
+        rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
+        let received = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            let mut buffer = [0; 64];
+            while let Ok(read @ 1..) = reader.read(&mut buffer) {
+                received.extend(&buffer[..read]);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            String::from_utf8(received).unwrap()
+        });
+        let mut status = text_status(StatusStream::disabled(), errors);
+        fail_after(&mut status, LINES);
+        status.close();
+        // The process would end now, so nothing that comes later counts.
+        let written = Instant::now();
+        let left_out = account_for(&received.join().unwrap(), LINES);
+        assert!(left_out > 0 && left_out < LINES);
+        assert!(written.elapsed() < Duration::from_millis(500));
+    });
+}
+
+/// `2>&1` with a reader that begins late.
 #[cfg(target_os = "linux")]
 #[test]
 fn camera_lines_leave_room_for_the_events_in_a_common_pipe() {
@@ -587,7 +617,7 @@ fn camera_lines_leave_room_for_the_events_in_a_common_pipe() {
             .map(|end| StatusStream::new(File::from(std::os::fd::OwnedFd::from(end))));
         let mut status = RecordStatus::json(output, errors);
         for number in 0..5000 {
-            status.camera_output(&format!("line {number}"));
+            status.camera_output(&format!("line {number} {}", "x".repeat(100)));
         }
         // Longer than the first line without room waits.
         std::thread::sleep(Duration::from_millis(300));
