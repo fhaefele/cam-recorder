@@ -456,7 +456,7 @@ impl Container {
     /// object from several groups.
     pub(crate) fn is_same_data(&self, group: &str, other: &str, name: &str) -> bool {
         let [one, other] = [group, other].map(|group| self.dataset(&format!("{group}/{name}")));
-        one == other && one.is_some_and(|data| matches!(data.storage, Storage::Whole(Place::At(_))))
+        one == other
     }
 
     pub(crate) fn contains(&self, path: &str) -> bool {
@@ -518,7 +518,10 @@ impl Container {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_hdf5::{FilterPipeline, H5Dataset, H5File, format::LibverBound};
+    use rust_hdf5::{
+        FilterPipeline, H5Dataset, H5File,
+        format::{LibverBound, checksum::checksum_metadata},
+    };
 
     const VERSIONS: [LibverBound; 6] = [
         LibverBound::Earliest,
@@ -761,11 +764,15 @@ mod tests {
     }
 
     fn two_rows(damage: impl FnOnce(&mut Vec<u8>)) -> Unreadable {
+        two_rows_in(LibverBound::Earliest, damage)
+    }
+
+    fn two_rows_in(version: LibverBound, damage: impl FnOnce(&mut Vec<u8>)) -> Unreadable {
         let write = |file: &H5File| {
             let dataset = checked_bytes(file, "values", [2, 3], [1, 3]);
             dataset.write_raw(&[1, 2, 3, 4, 5, 6]).unwrap();
         };
-        let container = container(LibverBound::Earliest, write, damage).unwrap();
+        let container = container(version, write, damage).unwrap();
         let dataset = container.dataset("/values").unwrap();
         container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap_err()
     }
@@ -780,6 +787,15 @@ mod tests {
             bytes[address..][..8].copy_from_slice(&end.to_le_bytes());
         });
         assert_eq!(outside.0, "the index of the chunks is damaged");
+
+        // Only multiples of 1 row, 3 columns and 0 bytes are the start of a chunk.
+        for dimension in [1, 2] {
+            let beside = two_rows(|bytes| {
+                let offsets = node(bytes) + 24 + ENTRY_BYTES + 8;
+                bytes[offsets + 8 * dimension] = 1;
+            });
+            assert_eq!(beside.0, "the index of the chunks is damaged");
+        }
 
         // One row, but the second chunk stays and is also for the first row.
         let twice = two_rows(|bytes| {
@@ -804,5 +820,34 @@ mod tests {
             bytes[child..][..8].copy_from_slice(&(node as u64).to_le_bytes());
         });
         assert_eq!(contains_itself.0, "an HDF5 index is damaged");
+    }
+
+    /// Contradictions that the checksums of the newer versions cover.
+    #[test]
+    fn impossible_arrays_of_chunks_are_refused() {
+        const HEADER_BYTES: usize = 24;
+        let changed = |signature: &'static [u8], length: usize, at: usize, new: &'static [u8]| {
+            two_rows_in(LibverBound::V110, move |bytes| {
+                let block = &mut bytes[..];
+                let start = position(block, signature);
+                let (body, checksum) = block[start..][..length + 4].split_at_mut(length);
+                assert_eq!(*checksum, checksum_metadata(body).to_le_bytes());
+                body[at..][..new.len()].copy_from_slice(new);
+                checksum.copy_from_slice(&checksum_metadata(body).to_le_bytes());
+            })
+        };
+        let element_bytes = 8 + 2 + 4;
+        let elements = 14 + 2 * element_bytes;
+        let cases = [
+            ("fewer chunks", changed(b"FAHD", HEADER_BYTES, 8, &[1])),
+            ("larger pages", changed(b"FAHD", HEADER_BYTES, 7, &[17])),
+            (
+                "a size but no place",
+                changed(b"FADB", elements, 14, &[0xff; 8]),
+            ),
+        ];
+        for (case, problem) in cases {
+            assert_eq!(problem.0, "the index of the chunks is damaged", "{case}");
+        }
     }
 }
