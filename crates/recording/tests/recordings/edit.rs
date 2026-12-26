@@ -79,6 +79,7 @@ pub trait Edit {
     /// Writes a column in the place of another one.
     fn column<T: H5Type>(&self, name: &str, values: &[T]);
     fn texts(&self, name: &str, values: &[&str]);
+    fn session_file(&self, text: &str);
     fn dictionary(&self, name: &str, codes: &[u32], entries: &[&str]);
     fn images(&self, layout: &Images) -> H5Dataset;
 }
@@ -139,6 +140,19 @@ impl Edit for H5Group {
         let _ = self.delete_link(name);
         let column = self.new_dataset::<T>().shape([values.len() as u64]);
         column.create(name).unwrap().write_raw(values).unwrap();
+    }
+
+    fn session_file(&self, text: &str) {
+        let name = "effective-session.toml";
+        self.delete_link(name).unwrap();
+        let datatype = DatatypeMessage::FixedString {
+            size: text.len() as u32,
+            padding: 1,
+            charset: 1,
+        };
+        let file = self.new_dataset::<u8>().datatype(datatype);
+        let file = file.scalar().create(name).unwrap();
+        file.write_raw_bytes(text.as_bytes()).unwrap();
     }
 
     fn texts(&self, name: &str, values: &[&str]) {

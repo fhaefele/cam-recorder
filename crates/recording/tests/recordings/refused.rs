@@ -2,7 +2,7 @@ use crate::edit::{CONFIGURATION, Copy, Edit, fixture};
 use cam_recorder_recording::{
     FoundLayout, OpenError, OpenProblem, Recording, StoredJson, report::Report,
 };
-use rust_hdf5::{DatatypeMessage, H5File, H5Group, H5Type};
+use rust_hdf5::{H5File, H5Group, H5Type};
 use std::path::Path;
 
 fn error(path: &Path) -> OpenError {
@@ -261,20 +261,11 @@ fn a_header_that_contains_itself_is_refused() {
 #[test]
 fn a_damaged_session_file_is_not_returned() {
     let with = |text: &str| {
-        let copy = Copy::of("valid.h5").edit(|root| {
-            let configuration = root.at(CONFIGURATION);
-            let name = "effective-session.toml";
-            configuration.delete_link(name).unwrap();
-            let datatype = DatatypeMessage::FixedString {
-                size: text.len() as u32,
-                padding: 1,
-                charset: 1,
-            };
-            let file = configuration.new_dataset::<u8>().datatype(datatype);
-            let file = file.scalar().create(name).unwrap();
-            file.write_raw_bytes(text.as_bytes()).unwrap();
-        });
-        copy.open().effective_toml()
+        let copy = Copy::of("valid.h5").edit(|root| root.at(CONFIGURATION).session_file(text));
+        let result = copy.open().effective_toml();
+        // An inspection must say what an export refuses.
+        assert_eq!(Report::new(&copy.path).has_errors(), result.is_err());
+        result
     };
     assert!(with("schema_version = 0x2\n").is_ok());
     for text in ["schema_version = 3", "schema_version = \"2\"", "x = 2"] {

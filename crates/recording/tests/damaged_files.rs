@@ -330,3 +330,36 @@ fn many_small_values_in_stored_text_are_limited() {
     assert!(recording.unwrap().metadata_use().exhausted);
     assert!(peak < 32 << 20, "{peak}");
 }
+
+/// The parser needs about 50 bytes for each line break.
+#[test]
+fn a_long_session_file_is_not_parsed() {
+    let _alone = alone();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lines.h5");
+    std::fs::copy(fixture("valid.h5"), &path).unwrap();
+    let text = "\n".repeat(2 << 20);
+    let file = H5File::open_rw(&path).unwrap();
+    let configuration = file.root_group().group("Video/recording/configuration");
+    let configuration = configuration.unwrap();
+    let name = "effective-session.toml";
+    configuration.delete_link(name).unwrap();
+    let file_of_session =
+        configuration
+            .new_dataset::<u8>()
+            .datatype(DatatypeMessage::FixedString {
+                size: text.len() as u32,
+                padding: 1,
+                charset: 1,
+            });
+    let file_of_session = file_of_session.scalar().create(name).unwrap();
+    file_of_session.write_raw_bytes(text.as_bytes()).unwrap();
+    file.close().unwrap();
+    drop(text);
+    let (recording, peak) = opened(&path);
+    let recording = recording.unwrap();
+    assert!(recording.metadata_use().exhausted);
+    assert!(recording.effective_toml().is_err());
+    assert!(recording.read_image(0, 0).is_ok());
+    assert!(peak < 16 << 20, "{peak}");
+}

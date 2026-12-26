@@ -861,3 +861,56 @@ fn an_undeclared_source_of_frame_ids_gives_no_positions_after_a_loss() {
     let playback = Playback::PositionsUnknown(problem.into());
     assert_eq!(copy.open().playback(), &playback);
 }
+
+#[test]
+fn the_session_file_has_the_applied_settings() {
+    let sound = [
+        "[camera1]\nroi = [16, 8, 7, 5]\nhardware_id = 'SYN-A'",
+        // The default is not that of the camera that has its own value.
+        "[camera]\nroi = [16, 8, 7, 5]\n[camera3]\nroi = [16, 8, 4, 300]",
+        "[hardware]\nframe_rate_hz = 100\n[recording]\npre_trigger_frames = 0x2",
+        // The applied settings of older recordings do not have these.
+        "[hardware]\npulse_width_us = 3\n[preview]\nenabled = true\n[camera]\ngain_db = 1.5",
+        "",
+    ];
+    let damaged = [
+        ("[camera1]\nroi = [17, 8, 7, 5]", "camera1.roi"),
+        ("[camera1]\nroi = [16, 8, 7]", "camera1.roi"),
+        ("[camera3]\nhardware_id = 'SYN-A'", "camera3.hardware_id"),
+        ("[camera3]\nhardware_id = 2030-01-02", "camera3.hardware_id"),
+        ("[camera]\nroi = [16, 8, 7, 5]", "camera.roi"),
+        (
+            "[hardware]\nframe_rate_hz = 100.1",
+            "hardware.frame_rate_hz",
+        ),
+        (
+            "[recording]\npre_trigger_frames = 3",
+            "recording.pre_trigger_frames",
+        ),
+        (
+            "[recording]\npre_trigger_frames = true",
+            "recording.pre_trigger_frames",
+        ),
+        ("camera1 = 5", "camera1"),
+    ];
+    let with = |text: &str| {
+        let text = format!("schema_version = 2\n{text}\n");
+        let copy = Copy::of("valid.h5").edit(|root| root.at(CONFIGURATION).session_file(&text));
+        let recording = copy.open();
+        assert!(matches!(recording.playback(), Playback::Ready(_)));
+        let result = recording
+            .effective_toml()
+            .map(|found| assert_eq!(found, text));
+        (copy.problems(), result)
+    };
+    for text in sound {
+        assert_eq!(with(text), (vec![], Ok(())), "{text}");
+    }
+    for (text, key) in damaged {
+        let problem = format!("{key} contradicts the applied configuration");
+        let place = "/Video/recording/configuration/effective-session.toml";
+        let refusal = format!("invalid embedded effective-session.toml: {problem}");
+        let expected = (vec![format!("{place}: {problem}")], Err(refusal));
+        assert_eq!(with(text), expected, "{text}");
+    }
+}

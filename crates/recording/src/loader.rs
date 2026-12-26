@@ -3,8 +3,7 @@
 use crate::{
     budget::{MAX_VALUE_BYTES, MetadataUse},
     container::{
-        ByteOrder, Container, Dataset, Element, Padding, Place, Storage, Unreadable, WRONG_SIZE,
-        product,
+        ByteOrder, Container, Dataset, Element, Place, Storage, Unreadable, WRONG_SIZE, product,
     },
     contents::Counts,
     findings::{Findings, Impact},
@@ -204,21 +203,17 @@ impl<'a> Loader<'a> {
 
     /// One text that is the whole dataset.
     pub(crate) fn text(&mut self, path: &str) -> Result<String> {
-        let (dataset, bytes, padding) = self.text_dataset(path)?;
-        let text = texts(&self.stored(dataset)?, bytes, padding)?.pop();
-        text.ok_or("the text is missing".into())
-    }
-
-    /// The place of a text, with its size and padding.
-    pub(crate) fn text_dataset(&self, path: &str) -> Result<(&'a Dataset, u32, Padding)> {
         let dataset = self.container.dataset(path);
         let dataset = dataset.filter(|dataset| dataset.shape.is_empty());
-        let dataset = dataset.ok_or("expected one text of a fixed size")?;
-        match (&dataset.element, &dataset.storage) {
-            (Element::Text { .. }, Storage::Whole(Place::OfAnotherSize)) => Err(WRONG_SIZE.into()),
-            (Element::Text { bytes, padding }, _) => Ok((dataset, *bytes, *padding)),
-            _ => Err("expected one text of a fixed size".into()),
+        let (dataset, bytes, padding) = match dataset.map(|found| (found, &found.element)) {
+            Some((dataset, &Element::Text { bytes, padding })) => (dataset, bytes, padding),
+            _ => return Err("expected one text of a fixed size".into()),
+        };
+        if dataset.storage == Storage::Whole(Place::OfAnotherSize) {
+            return Err(WRONG_SIZE.into());
         }
+        let text = texts(&self.stored(dataset)?, bytes, padding)?.pop();
+        text.ok_or("the text is missing".into())
     }
 
     /// Text that is stored as codes of a dictionary.

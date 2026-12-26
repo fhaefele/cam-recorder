@@ -20,15 +20,15 @@
 //! | names of groups, columns and attributes | [`layout`] | the loader |
 //! | number of rows of the columns of a group | each other | the loader |
 //! | size of a value | its shape and type | the container |
-//! | digest of the settings | settings | the loader |
+//! | digest of the settings | settings, session file | the loader |
+//! | session file | applied configuration | `session_file` |
 //! | entries in the header of an object | their number, and the kind of the object | the container |
 //! | index of the chunks | shape and storage of the images | the container and `images` |
 //!
 //! Not compared, because no image or position depends on it: the statistics in
 //! `timing` with the times that they summarize, the values of a column with its
-//! `*_available` column except for the frame IDs, and the session file with the
-//! applied configuration, which it only repeats in part. The trigger time and
-//! the clocks in `timing` and `observations` are different things.
+//! `*_available` column except for the frame IDs. The trigger time and the
+//! clocks in `timing` and `observations` are different things.
 
 use crate::{
     contents::{Camera, Configuration, Contents, Counts, Window},

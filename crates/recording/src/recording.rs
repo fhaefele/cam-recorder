@@ -6,17 +6,15 @@ use crate::{
     findings::{Findings, Impact},
     images::{FrameError, Images, Samples},
     load::load,
-    loader::{self, Loader},
+    loader,
     timeline::Timeline,
     value::Value,
 };
 use std::{fmt, io, path::Path, sync::Arc, thread};
-use toml::de::{DeTable, DeValue};
 
 /// The layout version that this program reads and writes.
 pub const SCHEMA_VERSION: i128 = 4;
 const SOURCE: &str = "cam-recorder";
-const EFFECTIVE_TOML: &str = "/Video/recording/configuration/effective-session.toml";
 /// The library follows nested types by recursion. The main thread of Windows is
 /// too small for the deepest nesting that it accepts.
 const LOADING_STACK_BYTES: usize = 16 << 20;
@@ -221,33 +219,14 @@ impl Recording {
         }
     }
 
-    /// The exact session file with which the recording can be repeated.
+    /// The exact session file with which the recording can be repeated. Fails if
+    /// it does not have the applied settings.
     pub fn effective_toml(&self) -> Result<String, String> {
-        if !self.container.contains(EFFECTIVE_TOML) {
-            return Err("recording has no embedded effective-session.toml".into());
+        match &self.contents.configuration.session_file {
+            Some(Ok(text)) => Ok(text.clone()),
+            Some(Err(problem)) => Err(problem.to_string()),
+            None => Err("recording has no embedded effective-session.toml".into()),
         }
-        let text = Loader::new(&self.container, MetadataUse::default())
-            .text(EFFECTIVE_TOML)
-            .map_err(|error| format!("invalid embedded effective-session.toml: {error}"))?;
-        if text.is_empty() || text.contains('\0') {
-            return Err("invalid embedded effective-session.toml".into());
-        }
-        let table = DeTable::parse(&text).map_err(|error| {
-            // Without a copy of the line, which can be long.
-            let start = error.span().map_or(0, |span| span.start);
-            let line = 1 + text
-                .bytes()
-                .take(start)
-                .filter(|&byte| byte == b'\n')
-                .count();
-            let problem = error.message();
-            format!("invalid embedded effective-session.toml: line {line}: {problem}")
-        })?;
-        let version = table.get_ref().get("schema_version");
-        if version.and_then(|version| integer(version.get_ref())) != Some(2) {
-            return Err("unsupported effective-session.toml schema".into());
-        }
-        Ok(text)
     }
 }
 
@@ -259,13 +238,6 @@ fn readable(images: Vec<Option<Images>>, findings: &Findings) -> Result<Vec<Imag
     }
     let images: Option<_> = images.into_iter().collect();
     images.ok_or("the images of a camera are unreadable".into())
-}
-
-fn integer(value: &DeValue) -> Option<i64> {
-    let DeValue::Integer(integer) = value else {
-        return None;
-    };
-    i64::from_str_radix(integer.as_str(), integer.radix()).ok()
 }
 
 /// The recorder writes under such a name and changes it at the very end.
