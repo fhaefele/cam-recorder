@@ -216,6 +216,7 @@ fn a_target_that_appears_while_writing_is_never_replaced() {
     );
     assert_eq!(fs::read(run.path().join("s.h5")).unwrap(), b"foreign");
     assert_eq!(fs::read(data(&error)).unwrap(), b"recording");
+    assert!(error.into_unpublished().is_some());
 }
 
 #[test]

@@ -61,7 +61,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use directory::NameState;
+pub use directory::{NameState, Retained};
 pub use probe::{OutputAccess, OutputError, ProbeError, check_output};
 pub use run::{
     KeptReason, MovedError, Removal, RemovalError, RunDirectory, RunFileError, SavedSettings,

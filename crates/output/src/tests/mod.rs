@@ -20,7 +20,8 @@ use std::{
 };
 
 use crate::{
-    CreateError, DataLocation, OutputError, PublishError, RunDirectory, RunFileError, SegmentFile,
+    CreateError, DataLocation, OutputError, PublishError, Retained, RunDirectory, RunFileError,
+    SegmentFile,
     directory::{Gate, Step},
 };
 
@@ -200,6 +201,14 @@ fn data(error: &PublishError) -> &Path {
     match &error.state.data {
         DataLocation::At(path) => path,
         _ => panic!("no path to the data: {error}"),
+    }
+}
+
+/// The path of something that could not be removed.
+fn path_of(retained: &Retained) -> &Path {
+    match retained {
+        Retained::At(path) => path,
+        Retained::Unknown => panic!("the path is not known"),
     }
 }
 

@@ -227,7 +227,8 @@ fn settings_that_are_edited_during_the_removal_keep_the_whole_run() {
 #[test]
 fn a_file_is_only_reopened_by_a_name_that_leads_to_it() {
     let scene = Scene::new();
-    let (directory, _) = Directory::open_nearest(&scene.elsewhere(), &open_gate()).unwrap();
+    let nearest = Directory::open_nearest(&scene.elsewhere(), &open_gate()).unwrap();
+    let directory = nearest.directory;
     let file = fs::File::open(scene.precious()).unwrap();
     assert!(directory.reopen_file("precious", &file).is_ok());
     fs::rename(scene.precious(), scene.root().join("aside")).unwrap();

@@ -5,7 +5,7 @@ use std::{fs::File, io, path::PathBuf, sync::Arc};
 use rustix::fs::OFlags;
 
 use crate::{
-    directory::{self, Directory, Leftover, NameState, NotCreated},
+    directory::{self, Directory, Leftover, NameState, NotCreated, NotRemoved},
     state::{DataLocation, Durability, FileState, Published},
 };
 
@@ -23,21 +23,39 @@ pub enum PublishStep {
     Link,
     /// Making the final name survive a power failure.
     SyncFinalName,
-    /// Happens only while the final name leads to the file.
+    /// The final name must lead to the file before the temporary one goes.
+    CheckFinalName,
     RemoveTemporaryName,
     /// Making the removal survive a power failure. Without it both names can
     /// come back.
     SyncRemoval,
-    /// The final name must still lead to the file.
-    CheckFinalName,
-    /// Finding the path of the stored file.
-    Locate,
+    /// The last look, which decides. The file must have the name that it was
+    /// given, and its path must be known.
+    Confirm,
 }
 
 type Failure = (PublishStep, io::Error);
 
 fn at(step: PublishStep) -> impl FnOnce(io::Error) -> Failure {
     move |error| (step, error)
+}
+
+/// A file that was not stored as it should be.
+#[derive(Debug)]
+pub(crate) struct NotStored {
+    pub step: PublishStep,
+    pub source: io::Error,
+    pub state: FileState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Goal {
+    Publish,
+    Keep,
+}
+
+fn second_name() -> io::Error {
+    io::Error::other("another program gave the file a second name")
 }
 
 /// A name in the directory of the file.
@@ -55,6 +73,8 @@ pub(crate) struct Staged {
     file: File,
     sync_failed: bool,
     published: Published,
+    /// The file, opened by its final name after the recorder gave it.
+    published_file: Option<File>,
 }
 
 impl Staged {
@@ -77,7 +97,12 @@ impl Staged {
             },
             sync_failed: false,
             published: Published::No,
+            published_file: None,
         })
+    }
+
+    pub fn published(&self) -> Published {
+        self.published
     }
 
     pub fn file(&self) -> &File {
@@ -99,10 +124,56 @@ impl Staged {
             .write(&self.temporary_name.text, &self.file, content)
     }
 
-    /// Gives the file its final name and takes the temporary one away.
-    ///
-    /// Whatever fails, [`state`](Self::state) tells what became of the file.
-    pub fn publish(&mut self) -> Result<(), Failure> {
+    /// Gives the file its final name, takes the temporary one away and returns
+    /// where the file is.
+    pub fn publish(&mut self) -> Result<PathBuf, NotStored> {
+        let result = self.give_final_name();
+        self.conclude(Goal::Publish, result)
+    }
+
+    /// Makes the file survive a power failure under its temporary name and
+    /// returns where it is.
+    pub fn keep(&mut self) -> Result<PathBuf, NotStored> {
+        let result = self.store();
+        self.conclude(Goal::Keep, result)
+    }
+
+    /// Looks at the file once. The result and everything that is said about it
+    /// come from this look.
+    pub fn conclude(&self, goal: Goal, result: Result<(), Failure>) -> Result<PathBuf, NotStored> {
+        let state = self.state();
+        let (step, source) = match result {
+            Err(failure) => failure,
+            Ok(()) => match self.confirm(goal, &state) {
+                Ok(path) => return Ok(path),
+                Err(source) => (PublishStep::Confirm, source),
+            },
+        };
+        Err(NotStored {
+            step,
+            source,
+            state,
+        })
+    }
+
+    fn confirm(&self, goal: Goal, state: &FileState) -> io::Result<PathBuf> {
+        let (name, found) = match goal {
+            Goal::Publish => (&self.final_name, state.final_name),
+            Goal::Keep => (&self.temporary_name, state.temporary_name),
+        };
+        self.expect(name, found)?;
+        if goal == Goal::Keep && state.final_name == NameState::ThisFile {
+            return Err(second_name());
+        }
+        match &state.data {
+            DataLocation::At(path) => Ok(path.clone()),
+            DataLocation::Unknown | DataLocation::Lost => {
+                Err(io::Error::other("the system gives no path for it"))
+            }
+        }
+    }
+
+    pub fn give_final_name(&mut self) -> Result<(), Failure> {
         self.store()?;
         self.link().map_err(at(PublishStep::Link))?;
         self.directory
@@ -111,15 +182,13 @@ impl Staged {
         self.final_name.synced = true;
         self.directory
             .remove_second_name(&self.temporary_name.text, &self.final_name.text, &self.file)
-            .map_err(at(PublishStep::RemoveTemporaryName))?;
-        self.directory
-            .sync()
-            .map_err(at(PublishStep::SyncRemoval))?;
-        self.check(&self.final_name)
-            .map_err(at(PublishStep::CheckFinalName))
+            .map_err(|kept| match kept {
+                NotRemoved::LastName(source) => (PublishStep::CheckFinalName, source),
+                NotRemoved::Failed(source) => (PublishStep::RemoveTemporaryName, source),
+            })?;
+        self.directory.sync().map_err(at(PublishStep::SyncRemoval))
     }
 
-    /// Makes the file survive a power failure under its temporary name.
     pub fn store(&mut self) -> Result<(), Failure> {
         // The data gets to the disk first, whatever happened to its name.
         let file = self.sync_file();
@@ -127,12 +196,10 @@ impl Staged {
         self.temporary_name.synced = directory.is_ok();
         file.map_err(at(PublishStep::SyncFile))?;
         directory.map_err(at(PublishStep::SyncTemporaryName))?;
-        self.check(&self.temporary_name)
+        self.expect(&self.temporary_name, self.name_state(&self.temporary_name))
             .and_then(|()| match directory::link_count(&self.file)? {
                 1 => Ok(()),
-                _ => Err(io::Error::other(
-                    "another program gave the file a second name",
-                )),
+                _ => Err(second_name()),
             })
             .map_err(at(PublishStep::CheckTemporaryName))
     }
@@ -152,25 +219,35 @@ impl Staged {
 
     fn link(&mut self) -> io::Result<()> {
         let result = self.directory.link(&self.file, &self.final_name.text);
-        // A network file system can create the link and lose the answer.
         self.published = match (&result, self.name_state(&self.final_name)) {
-            (Ok(()), _) | (Err(_), NameState::ThisFile) => Published::Yes,
-            // The link would be the second name, wherever it was moved.
-            (Err(_), NameState::Missing | NameState::OtherFile)
-                if directory::link_count(&self.file).is_ok_and(|count| count <= 1) =>
+            (Ok(()), _) => Published::Yes,
+            (Err(error), _) if error.refused => Published::No,
+            // A network file system can create the link and lose the answer.
+            (Err(_), NameState::ThisFile) => Published::Yes,
+            // The name is taken by the file that is there.
+            (Err(error), NameState::OtherFile)
+                if error.source.kind() == io::ErrorKind::AlreadyExists =>
             {
                 Published::No
             }
+            // The link may have been created and moved away since. How many
+            // names the file has proves nothing, because the temporary one can
+            // be gone as well.
             (Err(_), _) => Published::Unclear,
         };
-        match self.published {
-            Published::Yes => Ok(()),
-            Published::No | Published::Unclear => result,
+        if self.published == Published::Yes {
+            self.published_file = self
+                .directory
+                .reopen_file(&self.final_name.text, &self.file)
+                .ok();
+            return Ok(());
         }
+        result.map_err(|error| error.source)
     }
 
-    fn check(&self, name: &Name) -> io::Result<()> {
-        match self.name_state(name) {
+    /// Fails unless `found`, which `name` leads to, is this file.
+    fn expect(&self, name: &Name, found: NameState) -> io::Result<()> {
+        match found {
             NameState::ThisFile => Ok(()),
             NameState::Unknown => Err(io::Error::other(format!(
                 "{} cannot be examined",
@@ -184,23 +261,28 @@ impl Staged {
         self.directory.state_of(&name.text, &self.file)
     }
 
-    /// Removes both names, also the last one of a complete file. Returns what
-    /// may still be there.
+    /// Removes the file, also a complete one. Returns what may still be there.
     pub fn discard(self) -> Vec<Leftover> {
-        [&self.final_name, &self.temporary_name]
-            .into_iter()
-            .filter_map(|name| self.directory.discard_file(&name.text, &self.file))
-            .collect()
+        let handles: Vec<&File> = self.handles().collect();
+        self.directory.discard_file(
+            &[&self.final_name.text, &self.temporary_name.text],
+            &handles,
+        )
     }
 
-    /// Opens the published file once more, by its final name.
-    pub fn reopen(&self) -> io::Result<File> {
-        self.directory
-            .reopen_file(&self.final_name.text, &self.file)
+    /// The published file, opened by its final name.
+    pub fn into_published_file(self) -> Option<File> {
+        self.published_file
+    }
+
+    /// The system follows each of them if another program moves the name that
+    /// it was opened by.
+    fn handles(&self) -> impl Iterator<Item = &File> {
+        self.published_file.iter().chain([&self.file])
     }
 
     /// Finds out what is true of the file now.
-    pub fn state(&self) -> FileState {
+    fn state(&self) -> FileState {
         let final_name = self.name_state(&self.final_name);
         let temporary_name = self.name_state(&self.temporary_name);
         let mut own = Vec::new();
@@ -217,14 +299,16 @@ impl Staged {
         let path = own
             .first()
             .and_then(|name| Some(self.directory.location()?.join(&name.text)))
-            .or_else(|| directory::location(&self.file));
+            .or_else(|| self.handles().find_map(directory::location));
         FileState {
             published: self.published,
             final_name,
             temporary_name,
             data: match path {
                 Some(path) => DataLocation::At(path),
-                None if matches!(directory::link_count(&self.file), Ok(0)) => DataLocation::Lost,
+                None if own.is_empty() && matches!(directory::link_count(&self.file), Ok(0)) => {
+                    DataLocation::Lost
+                }
                 None => DataLocation::Unknown,
             },
             durability: if self.sync_failed {

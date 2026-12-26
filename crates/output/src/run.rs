@@ -18,8 +18,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     directory::{
-        self, DIRECTORY_MODE, Directory, Fingerprint, Gate, Leftover, NameState, NotCreated,
-        open_gate,
+        self, DIRECTORY_MODE, Directory, Fingerprint, Gate, NameState, Nearest, NotCreated,
+        Retained, open_gate, what_remains, write_retained,
     },
     probe::{OutputError, probe},
     segment::{ReserveError, SegmentNames, SegmentReservation},
@@ -100,10 +100,14 @@ impl RunDirectory {
             directory: recordings.to_owned(),
             source,
         };
-        let (mut parent, missing) = Directory::open_nearest(recordings, gate).map_err(access)?;
+        let nearest = Directory::open_nearest(recordings, gate).map_err(access)?;
         // Probing here first keeps an unusable file system free of new
         // directories.
-        probe(&parent)?;
+        probe(&nearest.directory)?;
+        let Nearest {
+            directory: mut parent,
+            missing,
+        } = nearest;
         if !missing.is_empty() {
             for name in missing {
                 parent = parent.open_or_create_directory(&name).map_err(access)?;
@@ -112,17 +116,17 @@ impl RunDirectory {
         }
         let name = OsString::from(run_name(start.into()));
         let path = recordings.join(&name);
-        let fail = |source, retained| OutputError::Run {
+        let fail = |source, leftovers| OutputError::Run {
             path: path.clone(),
             source,
-            retained,
+            retained: what_remains(leftovers),
         };
-        let directory = parent.create_directory(&name, DIRECTORY_MODE).map_err(
-            |NotCreated { source, leftover }| fail(source, leftover.map(|leftover| leftover.path)),
-        )?;
+        let directory = parent
+            .create_directory(&name, DIRECTORY_MODE)
+            .map_err(|NotCreated { source, leftovers }| fail(source, leftovers))?;
         if let Err(source) = parent.sync() {
             let leftover = parent.remove_directory(&directory).err();
-            return Err(fail(source, leftover.map(|leftover| leftover.path)));
+            return Err(fail(source, Vec::from_iter(leftover)));
         }
         Ok(Self {
             parent,
@@ -139,22 +143,25 @@ impl RunDirectory {
 
     /// Creates the empty `runtime.jsonl` and opens it for appending.
     pub fn create_log(&mut self) -> Result<File, RunFileError> {
-        let fail = |source, leftover: Option<Leftover>| RunFileError {
+        let fail = |source, leftovers| RunFileError {
             path: self.directory.path().join(LOG_NAME),
             source,
-            retained: leftover.into_iter().map(|leftover| leftover.path).collect(),
+            retained: what_remains(leftovers),
         };
         // Reading is only needed to compare the content before removal.
         let file = self
             .directory
             .create_file(LOG_NAME, OFlags::RDWR | OFlags::APPEND)
-            .map_err(|NotCreated { source, leftover }| fail(source, leftover))?;
+            .map_err(|NotCreated { source, leftovers }| fail(source, leftovers))?;
         match file.try_clone() {
             Ok(log) => {
                 self.log = Some(file);
                 Ok(log)
             }
-            Err(source) => Err(fail(source, self.directory.discard_file(LOG_NAME, &file))),
+            Err(source) => {
+                let left = self.directory.discard_file(&[LOG_NAME], &[&file]);
+                Err(fail(source, left))
+            }
         }
     }
 
@@ -170,29 +177,21 @@ impl RunDirectory {
         effective_toml: &str,
     ) -> Result<SavedSettings, RunFileError> {
         if revision == 0 {
-            let staged = self.save(SETTINGS_NAME, effective_toml)?;
+            let (path, staged) = self.save(SETTINGS_NAME, effective_toml)?;
             // A handle that was opened by the temporary name would keep that
             // name alive on a network file system. Without a handle the
             // settings count as a foreign file, which keeps the directory.
-            self.settings = staged.reopen().ok().map(|file| OwnFile {
+            self.settings = staged.into_published_file().map(|file| OwnFile {
                 file,
                 sha256: Some(Sha256::digest(effective_toml).into()),
             });
-            return Ok(SavedSettings {
-                revision,
-                path: self.directory.current_path().join(SETTINGS_NAME),
-            });
+            return Ok(SavedSettings { revision, path });
         }
         let last = revision.saturating_add(MAX_REVISION_ATTEMPTS - 1);
         for revision in revision..=last {
             let name = revision_name(revision);
             match self.save(&name, effective_toml) {
-                Ok(_) => {
-                    return Ok(SavedSettings {
-                        revision,
-                        path: self.directory.current_path().join(name),
-                    });
-                }
+                Ok((path, _)) => return Ok(SavedSettings { revision, path }),
                 Err(error)
                     if error.source.kind() == io::ErrorKind::AlreadyExists
                         && error.retained.is_empty() => {}
@@ -206,11 +205,11 @@ impl RunDirectory {
         })
     }
 
-    fn save(&self, name: &str, content: &str) -> Result<Staged, RunFileError> {
-        let fail = |source, retained| RunFileError {
+    fn save(&self, name: &str, content: &str) -> Result<(PathBuf, Staged), RunFileError> {
+        let fail = |source, leftovers| RunFileError {
             path: self.directory.path().join(name),
             source,
-            retained,
+            retained: what_remains(leftovers),
         };
         match self.directory.is_taken(name) {
             Ok(false) => {}
@@ -218,16 +217,14 @@ impl RunDirectory {
             Err(source) => return Err(fail(source, Vec::new())),
         }
         let temporary_name = format!("{name}.incomplete");
-        let paths = |left: Vec<Leftover>| left.into_iter().map(|leftover| leftover.path).collect();
-        let mut staged = Staged::create(&self.directory, temporary_name, name.to_owned()).map_err(
-            |NotCreated { source, leftover }| fail(source, paths(Vec::from_iter(leftover))),
-        )?;
+        let mut staged = Staged::create(&self.directory, temporary_name, name.to_owned())
+            .map_err(|NotCreated { source, leftovers }| fail(source, leftovers))?;
         let result = staged
             .write(content.as_bytes())
-            .and_then(|()| staged.publish().map_err(|(_, error)| error));
+            .and_then(|()| staged.publish().map_err(|error| error.source));
         match result {
-            Ok(()) => Ok(staged),
-            Err(source) => Err(fail(source, paths(staged.discard()))),
+            Ok(path) => Ok((path, staged)),
+            Err(source) => Err(fail(source, staged.discard())),
         }
     }
 
@@ -401,16 +398,13 @@ pub struct RunFileError {
     pub path: PathBuf,
     pub source: io::Error,
     /// Files of the failed attempt that could not be removed again.
-    pub retained: Vec<PathBuf>,
+    pub retained: Vec<Retained>,
 }
 
 impl fmt::Display for RunFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "cannot create {}: {}", self.path.display(), self.source)?;
-        for path in &self.retained {
-            write!(f, ". {} remains", path.display())?;
-        }
-        Ok(())
+        write_retained(f, &self.retained)
     }
 }
 

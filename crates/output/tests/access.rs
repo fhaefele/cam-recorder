@@ -46,7 +46,7 @@ fn a_run_has_a_directory_named_after_its_start() {
     assert_empty(run.path());
 
     let error = RunDirectory::create(&recordings, start).err().unwrap();
-    assert!(matches!(error, OutputError::Run { retained: None, .. }));
+    assert!(matches!(error, OutputError::Run { retained, .. } if retained.is_empty()));
     assert!(run.path().is_dir());
     assert_eq!(fs::read_dir(&recordings).unwrap().count(), 1);
 }

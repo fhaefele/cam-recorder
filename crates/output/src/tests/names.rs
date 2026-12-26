@@ -11,7 +11,8 @@ use rustix::{fs::OFlags, io::Errno, process::geteuid};
 use super::*;
 use crate::{
     Durability, NameState, PublishStep, Published,
-    directory::{Directory, open_gate},
+    directory::{Directory, NotRemoved, open_gate},
+    staged::{Goal, Staged},
 };
 
 const FOREIGN: &[u8] = b"another file";
@@ -67,20 +68,6 @@ fn assert_names_data(error: &PublishError, path: &Path) {
     );
 }
 
-/// Linux only follows the name by which the file was opened, so the new place
-/// of a file without its temporary name is not known.
-#[track_caller]
-fn assert_moved_away(error: &PublishError, scene: &Scene) {
-    assert_eq!(error.state.data, DataLocation::Unknown);
-    let text = error.to_string();
-    assert!(
-        text.contains("Where its data is now is not known"),
-        "{text}"
-    );
-    assert!(!text.contains("so it is lost"), "{text}");
-    assert_eq!(fs::read(moved(scene)).unwrap(), FINISHED);
-}
-
 #[test]
 fn the_temporary_name_stays_if_the_final_one_leads_elsewhere() {
     for change in [Change::Replace, Change::Delete, Change::Move] {
@@ -92,7 +79,7 @@ fn the_temporary_name_stays_if_the_final_one_leads_elsewhere() {
                 Ok(())
             });
             let error = segment(&scene, &gate).publish().unwrap_err();
-            assert_eq!(error.step, PublishStep::RemoveTemporaryName);
+            assert_eq!(error.step, PublishStep::CheckFinalName);
             assert_published(&error, &scene);
             assert_names_data(&error, &incomplete(&scene));
             // An operator must not take the last name for a leftover.
@@ -110,13 +97,13 @@ fn the_temporary_name_stays_if_the_final_one_leads_elsewhere() {
 #[test]
 fn a_name_stays_if_the_other_one_cannot_be_examined() {
     let scene = Scene::new();
-    let (directory, _) = Directory::open_nearest(&scene.root(), &open_gate()).unwrap();
+    let nearest = Directory::open_nearest(&scene.root(), &open_gate()).unwrap();
+    let directory = nearest.directory;
     let file = directory.create_file("only", OFlags::RDWR).unwrap();
     let too_long = "x".repeat(300);
     assert_eq!(directory.state_of(&too_long, &file), NameState::Unknown);
-    directory
-        .remove_second_name("only", &too_long, &file)
-        .unwrap_err();
+    let kept = directory.remove_second_name("only", &too_long, &file);
+    assert!(matches!(kept, Err(NotRemoved::LastName(_))));
     assert!(scene.root().join("only").exists());
 }
 
@@ -151,10 +138,10 @@ fn success_means_that_the_final_name_leads_to_the_recording() {
             Ok(())
         });
         let error = segment(&scene, &gate).publish().unwrap_err();
-        assert_eq!(error.step, PublishStep::CheckFinalName);
+        assert_eq!(error.step, PublishStep::Confirm);
         assert_published(&error, &scene);
         if change == Change::Move {
-            assert_moved_away(&error, &scene);
+            assert_names_data(&error, &moved(&scene));
         } else {
             assert_eq!(error.state.data, DataLocation::Lost);
             assert!(error.to_string().ends_with("so it is lost"), "{error}");
@@ -185,34 +172,184 @@ fn a_published_recording_that_was_moved_is_not_given_back() {
         if step == PublishStep::SyncFinalName {
             assert_names_data(&error, &incomplete(&scene));
         } else {
-            assert_moved_away(&error, &scene);
+            assert_names_data(&error, &moved(&scene));
         }
         assert!(error.into_unpublished().is_none());
     }
 }
 
-/// The link was created and moved on before the server reported an error.
+/// The answer to a link is lost on the way from the server.
 #[test]
 fn a_recording_that_may_have_been_published_is_not_given_back() {
+    for temporary_name_goes in [false, true] {
+        let scene = Scene::new();
+        let (temporary, to) = (incomplete(&scene), moved(&scene));
+        let gate: Gate = Arc::new(move |step, name| {
+            if (step, name) == (LINKED.0, OsStr::new(LINKED.1)) {
+                // The link was created and collected already.
+                fs::hard_link(&temporary, &to)?;
+                if temporary_name_goes {
+                    fs::remove_file(&temporary)?;
+                }
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        });
+        let error = segment(&scene, &gate).publish().unwrap_err();
+        assert_unclear(&error);
+        if temporary_name_goes {
+            assert_eq!(error.state.data, DataLocation::Unknown);
+        } else {
+            assert_names_data(&error, &incomplete(&scene));
+        }
+        assert!(error.into_unpublished().is_none());
+    }
+}
+
+#[track_caller]
+fn assert_unclear(error: &PublishError) {
+    let text = error.to_string();
+    assert_eq!(error.state.published, Published::Unclear, "{text}");
+    assert!(
+        text.starts_with("it is not known whether the recording was published to "),
+        "{text}"
+    );
+}
+
+#[test]
+fn only_an_error_that_proves_it_means_that_nothing_was_linked() {
+    let stop = |errno: Errno| {
+        let scene = Scene::new();
+        let gate: Gate = Arc::new(move |step, name| match step {
+            Step::Link if name == "s.h5" => Err(errno.into()),
+            _ => Ok(()),
+        });
+        segment(&scene, &gate).publish().unwrap_err()
+    };
+    for errno in [
+        Errno::PERM,
+        Errno::OPNOTSUPP,
+        Errno::NOSYS,
+        Errno::MLINK,
+        Errno::ACCESS,
+        Errno::ROFS,
+        Errno::NOSPC,
+        Errno::DQUOT,
+        Errno::NAMETOOLONG,
+        Errno::XDEV,
+        Errno::NOENT,
+    ] {
+        let error = stop(errno);
+        assert_eq!(error.state.published, Published::No, "{error}");
+        assert!(error.into_unpublished().is_some());
+    }
+    // A repeated request finds the name taken by the link of the first one,
+    // which may be gone by the time the recorder looks.
+    for errno in [
+        Errno::IO,
+        Errno::TIMEDOUT,
+        Errno::STALE,
+        Errno::INTR,
+        Errno::EXIST,
+    ] {
+        let error = stop(errno);
+        assert_unclear(&error);
+        assert!(error.into_unpublished().is_none());
+    }
+}
+
+#[test]
+fn a_refused_link_is_no_publication_although_the_name_leads_to_the_file() {
     let scene = Scene::new();
-    let (run, to) = (scene.run(), moved(&scene));
+    let (temporary, published) = (incomplete(&scene), scene.run().join("s.h5"));
     let gate: Gate = Arc::new(move |step, name| {
         if (step, name) == (LINKED.0, OsStr::new(LINKED.1)) {
-            fs::hard_link(run.join("s.incomplete.h5"), &to)?;
+            fs::hard_link(&temporary, &published)?;
+            return Err(Errno::NOSPC.into());
+        }
+        Ok(())
+    });
+    let error = segment(&scene, &gate).publish().unwrap_err();
+    assert_eq!(error.state.published, Published::No);
+    assert!(error.into_unpublished().is_some());
+}
+
+/// A name that changes after the last step of publishing or storing.
+#[test]
+fn the_last_look_decides() {
+    type Change = fn(&Path, &Path) -> io::Result<()>;
+    let cases: [(Goal, Change, &str); 4] = [
+        (
+            Goal::Publish,
+            |temporary, last| fs::rename(last, temporary),
+            "s.incomplete.h5",
+        ),
+        (
+            Goal::Publish,
+            |_, last| fs::rename(last, last.with_file_name("x")),
+            "x",
+        ),
+        (
+            Goal::Keep,
+            |temporary, last| fs::rename(temporary, last),
+            "s.h5",
+        ),
+        (
+            Goal::Keep,
+            |temporary, last| fs::hard_link(temporary, last),
+            "s.incomplete.h5",
+        ),
+    ];
+    for (goal, change, name) in cases {
+        let scene = Scene::new();
+        let nearest = Directory::open_nearest(&scene.root(), &open_gate()).unwrap();
+        let directory = Arc::new(nearest.directory);
+        let [temporary, last] = ["s.incomplete.h5", "s.h5"];
+        let created = Staged::create(&directory, temporary.to_owned(), last.to_owned());
+        let mut staged = created.unwrap();
+        staged.write(FINISHED).unwrap();
+        let result = match goal {
+            Goal::Publish => staged.give_final_name(),
+            Goal::Keep => staged.store(),
+        };
+        assert!(result.is_ok());
+        change(&scene.root().join(temporary), &scene.root().join(last)).unwrap();
+        let error = staged.conclude(goal, result).unwrap_err();
+        assert_eq!(error.step, PublishStep::Confirm);
+        assert_eq!(error.state.data, DataLocation::At(scene.root().join(name)));
+    }
+}
+
+/// The caller can change what the error says, but not what happened.
+#[test]
+fn a_changed_error_does_not_give_a_published_recording_back() {
+    let scene = Scene::new();
+    let gate = gate_after(LINKED, Step::SyncDirectory, || Err(Errno::IO.into()));
+    let mut error = segment(&scene, &gate).publish().unwrap_err();
+    error.state.published = Published::No;
+    error.state.final_name = NameState::Missing;
+    error.step = PublishStep::SyncFile;
+    assert!(error.into_unpublished().is_none());
+}
+
+/// The server removed the name and its answer was lost.
+#[test]
+fn a_removed_name_is_not_said_to_remain() {
+    let scene = Scene::new();
+    let temporary = incomplete(&scene);
+    let gate: Gate = Arc::new(move |step, name| {
+        if (step, name) == (REMOVED.0, OsStr::new(REMOVED.1)) {
+            fs::remove_file(&temporary)?;
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(())
     });
     let error = segment(&scene, &gate).publish().unwrap_err();
-    assert_eq!(error.state.published, Published::Unclear);
+    assert_published(&error, &scene);
     assert!(
-        error
-            .to_string()
-            .starts_with("it is not known whether the recording was published to "),
+        error.to_string().contains("s.incomplete.h5 may return: "),
         "{error}"
     );
-    assert_names_data(&error, &incomplete(&scene));
-    assert!(error.into_unpublished().is_none());
 }
 
 type Finish = fn(SegmentFile) -> Result<PathBuf, PublishError>;
@@ -455,11 +592,14 @@ fn a_stored_recording_without_a_known_path_is_reported() {
             inner = top;
         }
         let error = finish(segment).unwrap_err();
-        assert_eq!(error.step, PublishStep::Locate);
+        assert_eq!(error.step, PublishStep::Confirm);
         assert_eq!(error.state.published, published);
         assert_eq!(error.state.data, DataLocation::Unknown);
         assert_eq!(error.state.durability, Durability::Synced);
-        assert!(!error.to_string().contains("cannot store"), "{error}");
+        let text = error.to_string();
+        assert!(!text.contains("cannot store"), "{text}");
+        assert!(!text.contains("no path leads to it"), "{text}");
+        assert!(text.contains("the system gives no path for it"), "{text}");
     }
 }
 
@@ -481,10 +621,65 @@ fn a_file_whose_name_cannot_be_synced_is_removed_or_named() {
         let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
         let error = run.reserve("s").unwrap().create().unwrap_err();
         assert_eq!(error.source.raw_os_error(), Some(Errno::IO.raw_os_error()));
-        let remains = format!("The empty file {} remains", incomplete(&scene).display());
-        assert_eq!(error.retained.is_none(), removable);
+        let remains = format!(". Could not remove {}", incomplete(&scene).display());
+        assert_eq!(error.retained.is_empty(), removable);
         assert_eq!(error.to_string().ends_with(&remains), !removable, "{error}");
         assert_eq!(incomplete(&scene).exists(), !removable);
+    }
+}
+
+/// The new file is moved away or linked before it can be removed again.
+#[test]
+fn a_file_of_a_failed_attempt_is_reported_wherever_it_is() {
+    type Change = fn(&Path, &Path) -> io::Result<()>;
+    let cases: [(Change, Option<&str>); 4] = [
+        (
+            |from, run| fs::rename(from, run.join("inside")),
+            Some("inside"),
+        ),
+        (
+            |from, run| fs::hard_link(from, run.join("inside")),
+            Some("inside"),
+        ),
+        (
+            |from, run| fs::rename(from, run.with_file_name("outside")),
+            Some("../outside"),
+        ),
+        (
+            |from, run| fs::hard_link(from, run.with_file_name("outside")),
+            None,
+        ),
+    ];
+    for (change, place) in cases {
+        let scene = Scene::new();
+        let (run, temporary) = (scene.run(), incomplete(&scene));
+        let created = (Step::CreateFile, "s.incomplete.h5");
+        let gate = gate_after(created, Step::SyncDirectory, move || {
+            change(&temporary, &run)?;
+            Err(Errno::IO.into())
+        });
+        let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
+        let error = run.reserve("s").unwrap().create().unwrap_err();
+        let expected = match place {
+            Some(place) => Retained::At(fs::canonicalize(scene.run().join(place)).unwrap()),
+            None => Retained::Unknown,
+        };
+        assert_eq!(error.retained, [expected]);
+        assert!(error.to_string().contains(". Could not remove "), "{error}");
+        assert!(!incomplete(&scene).exists());
+    }
+}
+
+/// Network file systems keep a removed file that is still open.
+#[test]
+fn a_hidden_name_that_goes_with_the_open_file_is_no_leftover() {
+    for (hidden, reported) in [(".nfs0001", 0), (".fuse_hidden01", 0), (".other", 1)] {
+        let scene = Scene::new();
+        let nearest = Directory::open_nearest(&scene.root(), &open_gate()).unwrap();
+        let file = nearest.directory.create_file("f", OFlags::RDWR).unwrap();
+        fs::rename(scene.root().join("f"), scene.root().join(hidden)).unwrap();
+        let left = nearest.directory.discard_file(&["f"], &[&file]);
+        assert_eq!(left.len(), reported, "{hidden}");
     }
 }
 
@@ -493,8 +688,9 @@ fn a_file_whose_name_cannot_be_synced_is_removed_or_named() {
 #[test]
 fn a_sync_reaches_the_system() {
     let process = PathBuf::from(format!("/proc/{}", std::process::id()));
-    let (directory, missing) = Directory::open_nearest(&process, &open_gate()).unwrap();
-    assert!(missing.is_empty());
+    let nearest = Directory::open_nearest(&process, &open_gate()).unwrap();
+    assert!(nearest.missing.is_empty());
+    let directory = nearest.directory;
     assert!(directory.sync().is_err());
     let (pipe, _writer) = io::pipe().unwrap();
     let pipe = fs::File::from(std::os::fd::OwnedFd::from(pipe));

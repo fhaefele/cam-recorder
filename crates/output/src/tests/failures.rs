@@ -13,6 +13,11 @@ fn no_space() -> io::Error {
     Errno::NOSPC.into()
 }
 
+fn retained_paths(error: &RunFileError) -> Vec<PathBuf> {
+    let paths = error.retained.iter().map(path_of);
+    paths.map(Path::to_owned).collect()
+}
+
 /// Checks what a failed or successful publication says against the disk, and
 /// adds the files it accounts for.
 fn check_publication(result: &Stored, stem: &str, run: &Path, accounted: &mut BTreeSet<String>) {
@@ -20,7 +25,7 @@ fn check_publication(result: &Stored, stem: &str, run: &Path, accounted: &mut BT
     match result {
         Err(error) => {
             let retained = error.retained.iter();
-            accounted.extend(retained.map(|path| {
+            accounted.extend(retained.map(path_of).map(|path| {
                 assert!(error.to_string().contains(path.to_str().unwrap()));
                 path.file_name().unwrap().to_str().unwrap().to_owned()
             }));
@@ -82,11 +87,13 @@ fn every_failure_reports_the_files_that_exist() {
             if let Err(error) = session.created.unwrap() {
                 let named: Vec<PathBuf> = match &error {
                     OutputError::Probe(error) => error
-                        .retained_path()
-                        .map(Path::to_owned)
-                        .into_iter()
+                        .retained()
+                        .map(|retained| path_of(retained).to_owned())
                         .collect(),
-                    OutputError::Run { retained, .. } => retained.clone().into_iter().collect(),
+                    OutputError::Run { retained, .. } => retained
+                        .iter()
+                        .map(|retained| path_of(retained).to_owned())
+                        .collect(),
                     OutputError::Access { .. } => Vec::new(),
                 };
                 let run = scene.run().exists().then(|| scene.run());
@@ -107,7 +114,7 @@ fn every_failure_reports_the_files_that_exist() {
             };
             match &session.log.unwrap() {
                 Ok(()) => account(&[scene.run().join("runtime.jsonl")]),
-                Err(error) => account(&error.retained),
+                Err(error) => account(&retained_paths(error)),
             }
             for (saved, content) in session.settings.iter().zip(SETTINGS) {
                 match saved {
@@ -115,7 +122,7 @@ fn every_failure_reports_the_files_that_exist() {
                         account(std::slice::from_ref(path));
                         assert_eq!(fs::read_to_string(path).unwrap(), content);
                     }
-                    Err(error) => account(&error.retained),
+                    Err(error) => account(&retained_paths(error)),
                 }
             }
             if let Some(result) = &session.finished {
@@ -249,8 +256,8 @@ fn a_name_that_is_too_long_for_the_file_system_is_refused() {
     assert!(run.reserve(&"n".repeat(longest)).is_err());
 
     // The system is really asked.
-    let (directory, _) = Directory::open_nearest(&scene.root(), &open_gate()).unwrap();
-    let error = directory.check_name(&"n".repeat(256)).unwrap_err();
+    let nearest = Directory::open_nearest(&scene.root(), &open_gate()).unwrap();
+    let error = nearest.directory.is_taken(&"n".repeat(256)).unwrap_err();
     assert_eq!(Errno::from_io_error(&error), Some(Errno::NAMETOOLONG));
 }
 
@@ -307,7 +314,10 @@ fn retained(error: &OutputError) -> PathBuf {
     let OutputError::Probe(probe) = error else {
         panic!("{error}");
     };
-    let path = probe.retained_path().unwrap().to_owned();
+    let retained: Vec<_> = probe.retained().map(path_of).collect();
+    let [path] = retained[..] else {
+        panic!("{error}");
+    };
     assert!(
         error.to_string().starts_with(&format!(
             "Output probe cleanup failed, retained {}: ",
@@ -315,7 +325,7 @@ fn retained(error: &OutputError) -> PathBuf {
         )),
         "{error}"
     );
-    path
+    path.to_owned()
 }
 
 #[test]
@@ -334,6 +344,29 @@ fn the_probe_names_what_it_cannot_remove() {
     });
     assert_eq!(retained(&error), scene.root().join("moved"));
     assert_eq!(names(&scene.root()).len(), 3, "both directories stay");
+
+    let scene = Scene::new();
+    let error = check_with_disturbed_cleanup(&scene, |probe| {
+        fs::rename(probe.join("probe"), probe.with_file_name("escaped")).unwrap();
+    });
+    assert_eq!(retained(&error), scene.root().join("escaped"));
+
+    // Two things remain: the file has a second name, and the directory is not
+    // empty.
+    let scene = Scene::new();
+    let error = check_with_disturbed_cleanup(&scene, |probe| {
+        fs::hard_link(probe.join("probe"), probe.with_file_name("second")).unwrap();
+        fs::write(probe.join("foreign"), "of another program").unwrap();
+    });
+    let OutputError::Probe(probe) = &error else {
+        panic!("{error}");
+    };
+    let retained: Vec<_> = probe.retained().collect();
+    assert!(
+        matches!(retained[..], [Retained::Unknown, Retained::At(_)]),
+        "{error}"
+    );
+    assert_eq!(error.to_string().matches("cleanup failed").count(), 2);
 }
 
 #[test]

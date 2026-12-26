@@ -14,7 +14,7 @@ use std::{
 use rustix::fs::Mode;
 
 use crate::{
-    directory::{Directory, Gate, Leftover, NotCreated, open_gate},
+    directory::{Directory, Gate, Leftover, NotCreated, Retained, open_gate, write_retained},
     staged::Staged,
 };
 
@@ -49,7 +49,7 @@ pub enum OutputError {
         path: PathBuf,
         source: io::Error,
         /// An empty directory that could not be removed again.
-        retained: Option<PathBuf>,
+        retained: Vec<Retained>,
     },
 }
 
@@ -57,7 +57,7 @@ pub enum OutputError {
 #[derive(Debug)]
 pub struct ProbeError {
     problem: Option<(Phase, io::Error)>,
-    leftover: Option<Leftover>,
+    leftovers: Vec<Leftover>,
     directory: PathBuf,
 }
 
@@ -69,8 +69,8 @@ enum Phase {
 
 impl ProbeError {
     /// What the probe created and could not remove.
-    pub fn retained_path(&self) -> Option<&Path> {
-        self.leftover.as_ref().map(|leftover| &*leftover.path)
+    pub fn retained(&self) -> impl Iterator<Item = &Retained> {
+        self.leftovers.iter().map(|leftover| &leftover.retained)
     }
 }
 
@@ -88,14 +88,13 @@ impl fmt::Display for ProbeError {
                 )?,
             }
         }
-        if let Some(Leftover { path, source }) = &self.leftover {
-            if self.problem.is_some() {
+        for (index, Leftover { retained, source }) in self.leftovers.iter().enumerate() {
+            if index > 0 || self.problem.is_some() {
                 f.write_str(". ")?;
             }
             write!(
                 f,
-                "Output probe cleanup failed, retained {}: {source}",
-                path.display()
+                "Output probe cleanup failed, retained {retained}: {source}"
             )?;
         }
         Ok(())
@@ -129,10 +128,7 @@ impl fmt::Display for OutputError {
                     "Cannot create recording session {}: {source}",
                     path.display()
                 )?;
-                match retained {
-                    Some(retained) => write!(f, ". {} remains", retained.display()),
-                    None => Ok(()),
-                }
+                write_retained(f, retained)
             }
         }
     }
@@ -153,42 +149,48 @@ pub fn check_output(directory: &Path) -> Result<OutputAccess, OutputError> {
 }
 
 pub(crate) fn check_with(directory: &Path, gate: &Gate) -> Result<OutputAccess, OutputError> {
-    let (nearest, missing) =
+    let nearest =
         Directory::open_nearest(directory, gate).map_err(|source| OutputError::Access {
             directory: directory.to_owned(),
             source,
         })?;
-    probe(&nearest)?;
+    probe(&nearest.directory)?;
     Ok(OutputAccess {
-        probed: nearest.path().to_owned(),
-        will_create: !missing.is_empty(),
+        probed: nearest.directory.path().to_owned(),
+        will_create: !nearest.missing.is_empty(),
     })
 }
 
 pub(crate) fn probe(directory: &Directory) -> Result<(), ProbeError> {
-    let fail = |problem, leftover| ProbeError {
+    let fail = |problem, leftovers| ProbeError {
         problem,
-        leftover,
+        leftovers,
         directory: directory.path().to_owned(),
     };
-    let private = create_private(directory).map_err(|NotCreated { source, leftover }| {
-        fail(Some((Phase::CreateDirectory, source)), leftover)
+    let private = create_private(directory).map_err(|NotCreated { source, leftovers }| {
+        fail(Some((Phase::CreateDirectory, source)), leftovers)
     })?;
     let private = Arc::new(private);
-    let (published, emptied) = publish(&private);
+    let (published, left) = publish(&private);
     let problem = published.err().map(|error| (Phase::Publish, error));
-    let leftover = directory
-        .remove_directory(&private)
-        .err()
-        .map(|leftover| Leftover {
+    let place = private.current_path();
+    let (inside, mut leftovers): (Vec<_>, Vec<_>) = left.into_iter().partition(
+        |leftover| matches!(&leftover.retained, Retained::At(path) if path.parent() == Some(&place)),
+    );
+    if let Err(leftover) = directory.remove_directory(&private) {
+        leftovers.push(Leftover {
             // A file that stayed is the reason why its directory did.
-            source: emptied.err().unwrap_or(leftover.source),
+            source: match inside.into_iter().next() {
+                Some(file) => file.source,
+                None => leftover.source,
+            },
             ..leftover
         });
-    if problem.is_none() && leftover.is_none() {
+    }
+    if problem.is_none() && leftovers.is_empty() {
         Ok(())
     } else {
-        Err(fail(problem, leftover))
+        Err(fail(problem, leftovers))
     }
 }
 
@@ -209,18 +211,15 @@ fn create_private(directory: &Directory) -> Result<Directory, NotCreated> {
     }
 }
 
-/// Publishes a small file and removes it. Returns the results of both.
-fn publish(private: &Arc<Directory>) -> (io::Result<()>, io::Result<()>) {
-    let created = Staged::create(private, TEMPORARY_NAME.to_owned(), FINAL_NAME.to_owned());
-    let (published, leftover) = match created {
+/// Publishes a small file and removes it. Returns what may be left of it.
+fn publish(private: &Arc<Directory>) -> (io::Result<()>, Vec<Leftover>) {
+    match Staged::create(private, TEMPORARY_NAME.to_owned(), FINAL_NAME.to_owned()) {
         Ok(mut staged) => {
             let published = staged
                 .write(CONTENT)
-                .and_then(|()| staged.publish().map_err(|(_, error)| error));
-            (published, staged.discard().pop())
+                .and_then(|()| staged.publish().map_err(|error| error.source));
+            (published.map(drop), staged.discard())
         }
-        Err(NotCreated { source, leftover }) => (Err(source), leftover),
-    };
-    let emptied = leftover.map_or(Ok(()), |leftover| Err(leftover.source));
-    (published, emptied)
+        Err(NotCreated { source, leftovers }) => (Err(source), leftovers),
+    }
 }

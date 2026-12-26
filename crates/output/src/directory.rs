@@ -2,6 +2,7 @@
 
 use std::{
     ffi::{CString, OsStr, OsString},
+    fmt,
     fs::File,
     io,
     os::{
@@ -44,11 +45,44 @@ pub(crate) fn open_gate() -> Gate {
     Arc::new(|_, _| Ok(()))
 }
 
-/// Something that this process created and could not remove.
+/// Something that the recorder created and could not remove again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Retained {
+    At(PathBuf),
+    /// Another program moved it or gave it a second name.
+    Unknown,
+}
+
+impl fmt::Display for Retained {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::At(path) => path.display().fmt(f),
+            Self::Unknown => {
+                f.write_str("a file or directory that another program moved to an unknown path")
+            }
+        }
+    }
+}
+
+/// Follows a message with what the attempt left behind.
+pub(crate) fn write_retained(f: &mut fmt::Formatter<'_>, retained: &[Retained]) -> fmt::Result {
+    retained
+        .iter()
+        .try_for_each(|retained| write!(f, ". Could not remove {retained}"))
+}
+
+/// What remains of an attempt and why.
 #[derive(Debug)]
 pub(crate) struct Leftover {
-    pub path: PathBuf,
+    pub retained: Retained,
     pub source: io::Error,
+}
+
+pub(crate) fn what_remains(leftovers: Vec<Leftover>) -> Vec<Retained> {
+    leftovers
+        .into_iter()
+        .map(|leftover| leftover.retained)
+        .collect()
 }
 
 /// A file or directory that could not be created and what remains of the
@@ -56,14 +90,14 @@ pub(crate) struct Leftover {
 #[derive(Debug)]
 pub(crate) struct NotCreated {
     pub source: io::Error,
-    pub leftover: Option<Leftover>,
+    pub leftovers: Vec<Leftover>,
 }
 
 impl From<io::Error> for NotCreated {
     fn from(source: io::Error) -> Self {
         Self {
             source,
-            leftover: None,
+            leftovers: Vec::new(),
         }
     }
 }
@@ -112,6 +146,64 @@ pub(crate) fn fingerprint(file: &File) -> io::Result<Fingerprint> {
     Ok(fs::fstat(file)?.into())
 }
 
+/// Why [`Directory::link`] failed.
+pub(crate) struct LinkError {
+    pub source: io::Error,
+    /// The error proves that no link was created. Any other one can also mean
+    /// that the server of a network file system created it and that its answer
+    /// was lost. A taken name can be such a case too, because the request is
+    /// repeated.
+    pub refused: bool,
+}
+
+impl From<io::Error> for LinkError {
+    fn from(source: io::Error) -> Self {
+        let errno = Errno::from_io_error(&source);
+        let unsupported = matches!(
+            errno,
+            Some(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS | Errno::MLINK)
+        );
+        let refused = unsupported
+            || matches!(
+                errno,
+                Some(
+                    Errno::ACCESS
+                        | Errno::ROFS
+                        | Errno::NOSPC
+                        | Errno::DQUOT
+                        | Errno::NAMETOOLONG
+                        | Errno::XDEV
+                        | Errno::NOENT
+                )
+            );
+        let source = if unsupported {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the file system does not support hard links, which keep a recording from \
+                     replacing another file ({source})"
+                ),
+            )
+        } else {
+            source
+        };
+        Self { source, refused }
+    }
+}
+
+/// Why [`Directory::remove_second_name`] kept the name.
+pub(crate) enum NotRemoved {
+    /// The other name does not lead to the file.
+    LastName(io::Error),
+    Failed(io::Error),
+}
+
+impl From<io::Error> for NotRemoved {
+    fn from(source: io::Error) -> Self {
+        Self::Failed(source)
+    }
+}
+
 /// What a name in the run directory leads to, compared with the file that this
 /// process created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +217,13 @@ pub enum NameState {
     Unknown,
 }
 
+/// The closest existing directory of a path.
+pub(crate) struct Nearest {
+    pub directory: Directory,
+    /// The names below it that do not exist.
+    pub missing: Vec<OsString>,
+}
+
 pub(crate) struct Directory {
     handle: File,
     identity: Identity,
@@ -135,10 +234,10 @@ pub(crate) struct Directory {
 
 impl Directory {
     /// Opens the directory at the absolute `path` or, if it does not exist, the
-    /// closest one above it. Also returns the names that are missing below.
+    /// closest one above it.
     ///
     /// Each component is opened in the one before it and must not be a link.
-    pub fn open_nearest(path: &Path, gate: &Gate) -> io::Result<(Self, Vec<OsString>)> {
+    pub fn open_nearest(path: &Path, gate: &Gate) -> io::Result<Nearest> {
         const WALK: OFlags = OFlags::PATH
             .union(OFlags::DIRECTORY)
             .union(OFlags::NOFOLLOW)
@@ -174,11 +273,12 @@ impl Directory {
                 return Err(io::Error::from(error));
             }
         }
-        let handle = open_at(&directory, OsStr::new("."), READ_DIRECTORY).map_err(|error| {
-            let error = io::Error::from(error);
-            io::Error::new(error.kind(), format!("{}: {error}", reached.display()))
-        })?;
-        Ok((Self::new(handle, reached, gate)?, missing))
+        let handle = open_at(&directory, OsStr::new("."), READ_DIRECTORY)
+            .map_err(|error| name_path(&reached, error.into()))?;
+        Ok(Nearest {
+            directory: Self::new(handle, reached, gate)?,
+            missing,
+        })
     }
 
     fn new(handle: OwnedFd, path: PathBuf, gate: &Gate) -> io::Result<Self> {
@@ -231,6 +331,9 @@ impl Directory {
             }
         });
         opened.map_err(|source| {
+            let found = self.lookup(name);
+            let is_there =
+                matches!((&created, found), (Ok(Some(own)), Ok(Some(found))) if *own == found);
             let removed = match created {
                 Ok(Some(created)) => self.remove_directory_entry(name, created),
                 Ok(None) => Err(replaced("the new directory")),
@@ -238,10 +341,14 @@ impl Directory {
             };
             NotCreated {
                 source,
-                leftover: removed.err().map(|source| Leftover {
-                    path: self.path.join(name),
+                leftovers: Vec::from_iter(removed.err().map(|source| Leftover {
+                    retained: if is_there {
+                        self.retained(name)
+                    } else {
+                        Retained::Unknown
+                    },
                     source,
-                }),
+                })),
             }
         })
     }
@@ -254,10 +361,13 @@ impl Directory {
             return Ok(());
         };
         match child.location() {
-            Some(path) => Err(Leftover { path, source }),
+            Some(path) => Err(Leftover {
+                retained: Retained::At(path),
+                source,
+            }),
             None if child.is_deleted() => Ok(()),
             None => Err(Leftover {
-                path: child.path.clone(),
+                retained: Retained::Unknown,
                 source,
             }),
         }
@@ -283,7 +393,7 @@ impl Directory {
             Ok(()) => Ok(file),
             Err(source) => Err(NotCreated {
                 source,
-                leftover: self.discard_file(name, &file),
+                leftovers: self.discard_file(&[name], &[&file]),
             }),
         }
     }
@@ -315,30 +425,16 @@ impl Directory {
     ///
     /// The handle decides which file it is, so another file under its first
     /// name cannot be linked by mistake.
-    pub fn link(&self, file: &File, name: &str) -> io::Result<()> {
-        self.pass(Step::Link, OsStr::new(name))
-            .and_then(|()| {
-                fs::linkat(
-                    CWD,
-                    handle_path(file),
-                    &self.handle,
-                    name,
-                    AtFlags::SYMLINK_FOLLOW,
-                )
-                .map_err(io::Error::from)
-            })
-            .map_err(|error| match Errno::from_io_error(&error) {
-                Some(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS | Errno::MLINK) => {
-                    io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!(
-                            "the file system does not support hard links, which keep \
-                             a recording from replacing another file ({error})"
-                        ),
-                    )
-                }
-                _ => error,
-            })
+    pub fn link(&self, file: &File, name: &str) -> Result<(), LinkError> {
+        self.pass(Step::Link, OsStr::new(name))?;
+        fs::linkat(
+            CWD,
+            handle_path(file),
+            &self.handle,
+            name,
+            AtFlags::SYMLINK_FOLLOW,
+        )
+        .map_err(|error| io::Error::from(error).into())
     }
 
     /// Makes the names in this directory survive a power failure.
@@ -354,17 +450,24 @@ impl Directory {
     /// gone.
     pub fn remove_file(&self, name: &str, file: &File) -> io::Result<()> {
         self.remove_checked(name, |found| Ok(Identity::from(found) == identity(file)?))
+            .map(|_| ())
     }
 
     /// Like [`remove_file`](Self::remove_file), but only while the name `kept`
     /// leads to the file as well.
-    pub fn remove_second_name(&self, name: &str, kept: &str, file: &File) -> io::Result<()> {
+    pub fn remove_second_name(
+        &self,
+        name: &str,
+        kept: &str,
+        file: &File,
+    ) -> Result<(), NotRemoved> {
         self.remove_checked(name, |found| {
             if self.state_of(kept, file) != NameState::ThisFile {
-                return Err(replaced(kept));
+                return Err(NotRemoved::LastName(replaced(kept)));
             }
             Ok(Identity::from(found) == identity(file)?)
         })
+        .map(|_| ())
     }
 
     /// Like [`remove_file`](Self::remove_file) for a file that was closed.
@@ -372,39 +475,97 @@ impl Directory {
     /// A network file system keeps a file whose name is removed while it is
     /// open under a hidden name, and with it the directory.
     pub fn remove_closed_file(&self, name: &str, expected: Fingerprint) -> io::Result<()> {
-        self.remove_checked(name, |found| Ok(Fingerprint::from(found) == expected))
+        match self.remove_checked(name, |found| Ok(Fingerprint::from(found) == expected)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
-    fn remove_checked(
+    /// Returns whether this removed the name. Otherwise it was gone already.
+    fn remove_checked<E: From<io::Error>>(
         &self,
         name: &str,
-        is_expected: impl FnOnce(Stat) -> io::Result<bool>,
-    ) -> io::Result<()> {
+        is_expected: impl FnOnce(Stat) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         if self.stat(OsStr::new(name))?.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         self.pass(Step::RemoveFile, OsStr::new(name))?;
         // The check comes last, because nothing protects the name after it.
         match self.stat(OsStr::new(name))? {
-            None => Ok(()),
+            None => Ok(false),
             Some(found) if is_expected(found)? => {
-                Ok(fs::unlinkat(&self.handle, name, AtFlags::empty())?)
+                fs::unlinkat(&self.handle, name, AtFlags::empty()).map_err(io::Error::from)?;
+                Ok(true)
             }
-            Some(_) => Err(replaced(name)),
+            Some(_) => Err(replaced(name).into()),
         }
     }
 
-    /// Removes a file of a failed attempt. Returns it if it may still be there.
-    pub fn discard_file(&self, name: &str, file: &File) -> Option<Leftover> {
-        let source = self.remove_file(name, file).err()?;
-        matches!(
-            self.state_of(name, file),
-            NameState::ThisFile | NameState::Unknown
-        )
-        .then(|| Leftover {
-            path: self.current_path().join(name),
-            source,
-        })
+    fn retained(&self, name: &OsStr) -> Retained {
+        match self.location() {
+            Some(path) => Retained::At(path.join(name)),
+            None => Retained::Unknown,
+        }
+    }
+
+    /// Removes all `names` of a file that is not needed. Returns what may still
+    /// be there, also under names that another program gave it.
+    ///
+    /// All `handles` lead to the file. Each knows another name of it.
+    pub fn discard_file(&self, names: &[&str], handles: &[&File]) -> Vec<Leftover> {
+        let Some(file) = handles.first() else {
+            return Vec::new();
+        };
+        let mut left = Vec::new();
+        for name in names {
+            let Err(source) = self.remove_file(name, file) else {
+                continue;
+            };
+            if matches!(
+                self.state_of(name, file),
+                NameState::ThisFile | NameState::Unknown
+            ) {
+                left.push(Leftover {
+                    retained: self.retained(OsStr::new(name)),
+                    source,
+                });
+            }
+        }
+        // A server that does not know the file any more has removed it.
+        let links = link_count(file).unwrap_or(0);
+        if links <= left.len() as u64 {
+            return left;
+        }
+        let mut found = left.len() as u64;
+        let others = self.names().unwrap_or_default();
+        for name in others {
+            if names.iter().any(|own| name == **own)
+                || self.state_of_entry(&name, file) != NameState::ThisFile
+            {
+                continue;
+            }
+            found += 1;
+            if !is_hidden(&name) {
+                left.push(Leftover {
+                    retained: self.retained(&name),
+                    source: replaced("the file"),
+                });
+            }
+        }
+        if links > found {
+            let directory = self.location();
+            let outside = handles
+                .iter()
+                .filter_map(|handle| location(handle))
+                .find(|path| path.parent() != directory.as_deref());
+            left.push(Leftover {
+                retained: outside.map_or(Retained::Unknown, Retained::At),
+                source: replaced("the file"),
+            });
+        }
+        left
     }
 
     /// Whether files can be created and removed in here, as far as the system
@@ -416,23 +577,22 @@ impl Directory {
                 "the directory was deleted",
             ));
         }
-        let access = Access::WRITE_OK | Access::EXEC_OK;
-        Ok(fs::accessat(&self.handle, ".", access, AtFlags::EACCESS)?)
+        Ok(check_access(&self.handle)?)
     }
 
-    /// Fails if the file system cannot store the name. Nothing is created.
-    pub fn check_name(&self, name: &str) -> io::Result<()> {
-        self.pass(Step::TryName, OsStr::new(name))?;
-        self.lookup(OsStr::new(name)).map(drop)
-    }
-
-    /// Whether the name is taken, also by a link that leads nowhere.
+    /// Whether the name is taken, also by a link that leads nowhere. Fails if
+    /// the file system cannot store the name.
     pub fn is_taken(&self, name: &str) -> io::Result<bool> {
+        self.pass(Step::TryName, OsStr::new(name))?;
         Ok(self.lookup(OsStr::new(name))?.is_some())
     }
 
     pub fn state_of(&self, name: &str, file: &File) -> NameState {
-        match (self.lookup(OsStr::new(name)), identity(file)) {
+        self.state_of_entry(OsStr::new(name), file)
+    }
+
+    fn state_of_entry(&self, name: &OsStr, file: &File) -> NameState {
+        match (self.lookup(name), identity(file)) {
             (Ok(None), _) => NameState::Missing,
             (Ok(Some(found)), Ok(own)) if found == own => NameState::ThisFile,
             (Ok(Some(_)), Ok(_)) => NameState::OtherFile,
@@ -465,8 +625,9 @@ impl Directory {
 
     /// Whether the path still leads here without any link.
     pub fn is_at_its_path(&self) -> bool {
-        Self::open_nearest(&self.path, &self.gate)
-            .is_ok_and(|(found, missing)| missing.is_empty() && found.identity == self.identity)
+        Self::open_nearest(&self.path, &self.gate).is_ok_and(|found| {
+            found.missing.is_empty() && found.directory.identity == self.identity
+        })
     }
 
     /// Where the directory is now, if the system knows a path to it.
@@ -531,13 +692,30 @@ pub(crate) fn replaced(what: &str) -> io::Error {
     io::Error::other(format!("{what} was moved or replaced by another program"))
 }
 
+/// Whether this process may create and remove files in the directory.
+fn check_access(directory: impl AsFd) -> Result<(), Errno> {
+    let access = Access::WRITE_OK | Access::EXEC_OK;
+    fs::accessat(directory, ".", access, AtFlags::EACCESS)
+}
+
+/// Whether a file system gave this name to a file that was removed while it was
+/// open. The file goes away once it is closed.
+fn is_hidden(name: &OsStr) -> bool {
+    [".nfs", ".fuse_hidden", ".smb"]
+        .iter()
+        .any(|prefix| name.as_bytes().starts_with(prefix.as_bytes()))
+}
+
+fn name_path(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
 fn open_at(directory: impl AsFd, name: &OsStr, flags: OFlags) -> Result<OwnedFd, Errno> {
     retry_on_intr(|| fs::openat(&directory, name, flags, Mode::empty()))
 }
 
 /// Names the component of a path that could not be opened as a directory.
 fn explain(directory: impl AsFd, name: &OsStr, path: &Path, error: Errno) -> io::Error {
-    let path = path.display();
     if matches!(error, Errno::NOTDIR | Errno::LOOP) {
         let is_link = fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|found| FileType::from_raw_mode(found.st_mode) == FileType::Symlink);
@@ -546,10 +724,12 @@ fn explain(directory: impl AsFd, name: &OsStr, path: &Path, error: Errno) -> io:
         } else {
             "is not a directory"
         };
-        return io::Error::new(io::ErrorKind::NotADirectory, format!("{path} {problem}"));
+        return io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{} {problem}", path.display()),
+        );
     }
-    let error = io::Error::from(error);
-    io::Error::new(error.kind(), format!("{path}: {error}"))
+    name_path(path, error.into())
 }
 
 fn names_of(path: &Path) -> io::Result<Vec<OsString>> {
