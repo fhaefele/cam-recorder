@@ -52,22 +52,22 @@ enum Position {
 /// The recorder version that wrote the log, as far as its events tell.
 enum LogVersion {
     NoEvent,
-    /// The first event has this version, or none.
+    /// The last event has this version, or none.
     Other(Option<Value>),
     Supported,
 }
 
 impl LogVersion {
-    /// Takes note of an event of another version. Returns true if the first
-    /// event had the same one.
+    /// Takes note of an event of another version. Returns true if the event
+    /// before it had the same one. One event alone can be a damaged line.
     fn is_confirmed_by(&mut self, found: &Option<Value>) -> bool {
         match self {
-            Self::NoEvent => {
+            Self::Supported => false,
+            Self::Other(last) if last == found => true,
+            Self::NoEvent | Self::Other(_) => {
                 *self = Self::Other(found.clone());
                 false
             }
-            Self::Other(first) => first == found,
-            Self::Supported => false,
         }
     }
 }
@@ -215,7 +215,8 @@ impl fmt::Display for LineProblem {
 pub enum SessionEnd {
     /// The log has one session from `session-start` in the first line to
     /// `shutdown-complete` in the last, and every line between them is intact.
-    /// [`Decoded::Unknown`] events are intact.
+    /// [`Decoded::Unknown`] events are intact. If damage changed only the name
+    /// of an event, it looks like one of those, also if it was `session-start`.
     Stopped(RecordingSummary),
     Unknown(UnknownEnd),
 }
@@ -440,7 +441,7 @@ impl<R: BufRead> Iterator for LogReader<R> {
         if let Err(LineProblem::UnsupportedVersion(found)) = &content
             && self.version.is_confirmed_by(found)
         {
-            // The first event has already told the version.
+            // The event before has already told the version.
             self.position = Position::Abandoned;
             return None;
         }

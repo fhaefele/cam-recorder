@@ -585,6 +585,18 @@ fn no_problem_of_a_log_can_control_the_terminal() {
 }
 
 #[test]
+fn an_old_log_with_a_damaged_first_line_is_recognised() {
+    let old = SESSION.replace("\"event_version\":2", "\"event_version\":1");
+    let log = old.replacen("\"event_version\":1,", "", 1);
+    let mut reader = LogReader::new(log.as_bytes());
+    assert_eq!(reader.by_ref().count(), 2);
+    assert_eq!(
+        reader.session_end(),
+        SessionEnd::Unknown(UnknownEnd::NotRead)
+    );
+}
+
+#[test]
 fn an_event_of_a_later_version_does_not_make_the_outcome_unknown() {
     let log = SESSION.replacen("\"lifecycle\"", "\"lens-changed\"", 1);
     assert!(matches!(end_of(log), SessionEnd::Stopped(_)));
