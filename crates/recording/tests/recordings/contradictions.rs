@@ -868,7 +868,7 @@ fn the_session_file_has_the_applied_settings() {
         "[camera1]\nroi = [16, 8, 7, 5]\nhardware_id = 'SYN-A'",
         // The default is not that of the camera that has its own value.
         "[camera]\nroi = [16, 8, 7, 5]\n[camera3]\nroi = [16, 8, 4, 300]",
-        "[hardware]\nframe_rate_hz = 100\n[recording]\npre_trigger_frames = 0x2",
+        "[hardware]\nframe_rate_hz = 100\n[recording]\npre_trigger_frames = 0b10",
         // The applied settings of older recordings do not have these.
         "[hardware]\npulse_width_us = 3\n[preview]\nenabled = true\n[camera]\ngain_db = 1.5",
         "",

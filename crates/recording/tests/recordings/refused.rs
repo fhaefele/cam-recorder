@@ -277,6 +277,8 @@ fn a_damaged_session_file_is_not_returned() {
     let start = "invalid embedded effective-session.toml: line 2: ";
     assert!(problem.starts_with(start), "{problem}");
     assert!(!problem.contains("secret"), "{problem}");
+    let problem = with("schema_version = 2\n\0x = 1").unwrap_err();
+    assert!(problem.starts_with(start), "{problem}");
 }
 
 #[test]
@@ -478,22 +480,31 @@ fn no_member_can_disappear_from_the_index_of_a_group() {
     assert!(found.into_iter().min() >= Some(9), "{found:?}");
 }
 
-/// One wrong bit in the unused space does not touch the recording.
+/// One wrong bit in the unused space does not touch the recording. Old versions
+/// of HDF5 leave remains there, so they mean nothing beside the recording.
 #[test]
 fn remains_after_the_last_member_leave_a_recording_playable() {
-    let copy = Copy::of("valid.h5").patch(|bytes| {
-        // The first one is that of the root group, outside the recording.
-        let index = bytes
-            .windows(8)
-            .rposition(|part| part == b"SNOD\x01\0\x01\0");
-        let after_first_entry = index.unwrap() + 8 + 40;
-        bytes[after_first_entry + 50] = 4;
-    });
-    let recording = copy.open();
-    let errors: Vec<_> = recording.findings().errors().collect();
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(matches!(recording.playback(), Playback::Ready(_)));
-    assert!(recording.read_image(1, 4).is_ok());
+    for (group, is_reported) in [("Audio", false), ("Video/recording/validation", true)] {
+        let copy = Copy::of("valid.h5")
+            .edit(|root| {
+                let group = root.create_group(group).unwrap();
+                group.create_group("synthetic").unwrap();
+            })
+            .patch(|bytes| {
+                // The new group is at the end of the file.
+                let index = bytes
+                    .windows(8)
+                    .rposition(|part| part == b"SNOD\x01\0\x01\0");
+                let after_first_entry = index.unwrap() + 8 + 40;
+                bytes[after_first_entry + 50] = 4;
+            });
+        let problem = format!("/{group}: the index of this group has more entries than it says");
+        let expected = if is_reported { vec![problem] } else { vec![] };
+        assert_eq!(copy.problems(), expected);
+        let recording = copy.open();
+        assert!(matches!(recording.playback(), Playback::Ready(_)));
+        assert!(recording.read_image(1, 4).is_ok());
+    }
 }
 
 #[test]

@@ -48,9 +48,6 @@ pub(crate) fn check(
     applied: Option<&Object>,
     used: &mut MetadataUse,
 ) -> Result<(), Problem> {
-    if text.is_empty() || text.contains('\0') {
-        return Err("it is empty or has a zero byte".into());
-    }
     used.reserve_parsed(PARSER_BYTES * text.len() as u64)?;
     let table = DeTable::parse(text).map_err(|error| {
         // Without a copy of the line, which can be long.
