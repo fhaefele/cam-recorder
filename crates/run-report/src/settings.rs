@@ -49,7 +49,7 @@ impl SettingsState {
         let Some(&revision) = history.saved_settings.get(name) else {
             return if !history.is_whole() {
                 Self::Unexplained
-            } else if history.has_started() || !history.requests.is_empty() {
+            } else if history.has_started() {
                 Self::NotInLog
             } else {
                 Self::NeverUsed
