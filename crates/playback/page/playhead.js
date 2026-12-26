@@ -22,6 +22,7 @@ export class Playhead {
 
   /** Forgets the source and everything that is on its way. */
   close() {
+    cancelAnimationFrame(this.clock?.timer);
     this.stop?.abort();
     this.stop = new AbortController();
     this.source = null;

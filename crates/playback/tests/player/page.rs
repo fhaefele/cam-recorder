@@ -491,6 +491,25 @@ fn the_first_recording_that_is_finished_opens_by_itself() {
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn another_recording_can_be_chosen_during_playback() {
+    let cameras = || vec![Camera::new(1, 0..60), Camera::new(2, 0..60)];
+    let recordings = [Recording::new(cameras()), Recording::new(cameras())];
+    let directory = tempfile::tempdir().unwrap();
+    let url = serve(write(directory.path(), &recordings));
+    let mut browser = Chromium::start();
+    browser.open(&url);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.press(" ");
+    browser.wait_for("document.querySelector('#status').textContent.startsWith('Playing')");
+    browser.click("#next-recording");
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    // An error of the page fails the test.
+    browser.run("new Promise(requestAnimationFrame).then(() => 0)");
+}
+
 /// The page works without a network, and at any size.
 #[test]
 #[ignore = "needs a Chromium"]
