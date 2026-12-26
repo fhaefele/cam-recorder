@@ -1,0 +1,25 @@
+[package]
+name = "cam-recorder-events"
+description = "Command outcomes, session events, the session log and safe terminal output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+# The fast parser of serde_json changes the last digit of some numbers.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "net", "pipe"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
