@@ -367,6 +367,60 @@ fn a_skip_that_only_the_audit_can_see_while_settling_refutes_the_run() {
 }
 
 #[test]
+fn different_pulses_skipped_while_settling_need_the_counts() {
+    // Each camera skips one pulse, so they belong together again afterwards.
+    let second = Camera::steady(30).deviating(0, 18 * MS).skipping(&[1]);
+    let rig = Rig::at(50.0, vec![Camera::steady(30).skipping(&[0]), second]);
+    let (mut run, _, fault) = play(&rig);
+    assert_eq!(fault, None);
+    assert!(rig.is_torn(0));
+    assert!(!confirmed(&run).any(|group| rig.is_torn(group)));
+    assert_eq!(judge(5..9, &run), SegmentProof::Proven);
+    assert_eq!(
+        judge_after_the_stop(5..9, &mut run, &rig),
+        SegmentProof::Refuted
+    );
+}
+
+/// The limit that the documentation of the monitor states. The frame of pulse 2 of
+/// camera 0 would have had no time to arrive between the two delays.
+#[test]
+fn delays_that_leave_no_time_for_a_skipped_frame_can_hide_skips_while_settling() {
+    let pulses = 30;
+    let first = Camera::steady(pulses)
+        .delayed(0, [34 * MS, 32 * MS])
+        .skipping(&[2])
+        .delayed(3, [18 * MS, 16 * MS, 14 * MS, 12 * MS]);
+    let second = Camera::steady(pulses).skipping(&[0, 1]);
+    let rig = Rig::at(50.0, vec![first, second]);
+    let groups = rig.groups();
+    let begin = || {
+        let mut run = rig.begin();
+        for group in &groups[..6] {
+            run.observe(group).unwrap();
+        }
+        assert!(rig.is_torn(5) && confirmed(&run) == (5..6));
+        assert_eq!(judge(5..6, &run), SegmentProof::Proven);
+        run
+    };
+    // The next frame of camera 0 is on time and takes the proof away.
+    let mut run = begin();
+    let fault = run.observe(&groups[6]).unwrap_err();
+    assert_eq!(fault.cause, PairingFaultCause::WrongTimeBase);
+    assert_eq!(judge(5..6, &run), SegmentProof::Open);
+    assert_eq!(
+        judge_after_the_stop(5..6, &mut run, &rig),
+        SegmentProof::Refuted
+    );
+    // If both cameras stop delivering first, not even the counts show it.
+    let mut run = begin();
+    let _ = run.observe(&[None, None]);
+    assert_eq!(judge(5..6, &run), SegmentProof::Proven);
+    rig.stop_with(&mut run, &[6, 6]);
+    assert_eq!(judge(5..6, &run), SegmentProof::Proven);
+}
+
+#[test]
 fn a_camera_that_misses_an_early_pulse_is_found_despite_delays_of_the_others() {
     // The first frames of camera 0 are 2.5 and 3 ms late, so the first frames of
     // camera 1 look only half a period late although they show another pulse.

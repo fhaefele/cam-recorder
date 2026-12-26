@@ -237,18 +237,32 @@ impl PairingFault {
 /// The expected time is not known at the start, because the first frames may be
 /// delayed themselves. The first [`settling_groups`](Self::settling_groups) are
 /// never confirmed and must not become part of a recording. One more than the
-/// longest delay is needed: then every camera has delivered at least one frame
-/// without delay, whatever happened at the start. A skip that shows during the
-/// settling groups is a fault like any other.
+/// longest delay is needed: then a camera that skipped nothing has delivered at
+/// least one frame without delay, whatever happened at the start. A skip that shows
+/// during the settling groups is a fault like any other.
+///
+/// If only one pulse is skipped, it is found even if the delays at the start do not
+/// shrink, as long as they end within `longest_delay` groups and stay below one
+/// period.
 ///
 /// # Bound
 ///
-/// Let every frame deviate from its pulse by between `-a` and `+b`, except for
-/// delays as described above that bring it back within `b` after at most `d`
-/// groups, the longest delay. The frames of a camera arrive in order, so a delayed
-/// frame lags by less than `d` periods and `b`, and the
-/// [capture deadline](crate::capture_deadline) allows for that. A skipped pulse may separate two delays. Let the
-/// generator differ from the applied rate by at most 200 ppm.
+/// All guarantees need the following. Let every frame deviate from its pulse by
+/// between `-a` and `+b`, except for delays as described above that bring it back
+/// within `b` after at most `d` groups, the longest delay. At least one frame
+/// without delay ends each of them. Let the generator differ from the applied rate
+/// by at most 200 ppm. Exposure and readout are rounded to
+/// 1 ns, which counts as a deviation.
+///
+/// The frames of a camera arrive in order. So a delayed frame lags by less than `d`
+/// periods and `b`, for which the [capture deadline](crate::capture_deadline)
+/// allows, and the last frame of a delay by less than one period and `b`.
+///
+/// This has to hold for *all pulses of a camera, including those it skips*: for each
+/// skipped pulse there must be a time at which its frame could have come. A skipped
+/// pulse may lie inside a delay, or separate two delays if the first one had ended
+/// by then. [What timestamps cannot show](#what-timestamps-cannot-show) has an
+/// example that breaks this rule.
 ///
 /// The expected time is never earlier than the true time by more than `a`. It is
 /// later by at most `b` when a frame within `b` has corrected it. Until the next
@@ -274,7 +288,7 @@ impl PairingFault {
 /// period minus `(4 * d + 3) * s`, which is
 /// [`jitter_bound_ns`](Self::jitter_bound_ns). Up to that spread jitter is never
 /// reported, and a skipped pulse is always reported and its group never
-/// confirmed. At 200 Hz the bound is 2.432 ms. Undisturbed cameras stayed within
+/// confirmed, except for what timestamps cannot show. At 200 Hz the bound is 2.432 ms. Undisturbed cameras stayed within
 /// 0.51 ms. Under load a camera was delayed by 5.97 ms and stayed above 0.5 ms
 /// for nine more groups.
 ///
@@ -313,13 +327,30 @@ impl PairingFault {
 /// Frames that the driver counted and lost are missing too. They are the least
 /// number, and the time since the last frame gives the largest one.
 ///
-/// Timestamps cannot show a pulse that all cameras skip while settling. The
-/// groups after it are paired correctly, but pulses and frames differ, which the
-/// [comparison with the pulses](crate::AuditDecision) reports. A camera that is delayed for longer
-/// than `longest_delay` from the start on can hide a skip of another camera.
-/// The audit reports that as well, unless a later fault accounts for the missing
-/// frame of the same camera. A camera that stops delivering accounts for any
-/// number, so its silence can cover its own earlier skip.
+/// As long as all deviations lie within 0.14 periods, a skip costs none of the
+/// groups before it. Within 0.045 periods it is reported one group later.
+///
+/// # What timestamps cannot show
+///
+/// - **Cameras that all skip equally many pulses while settling,** the same ones or
+///   different ones. For a single camera that is every skip. The groups after that
+///   are paired correctly.
+/// - **Two delays with a skipped pulse between them whose frame would have had no
+///   time to arrive,** if they happen while settling and another camera skips more
+///   pulses. At 50 Hz, let camera A deliver pulses 0 and 1 with delays of 34 and
+///   32 ms, skip pulse 2 and deliver the next four with 18, 16, 14 and 12 ms, and
+///   let camera B skip pulses 0 and 1. The frame of pulse 1 comes after the time at
+///   which one of pulse 2 would have been due, and both delays together are too long
+///   for one. Up to group 5 the timestamps are those of two undisturbed cameras, so
+///   that group is confirmed although it shows pulses 6 and 7. It loses its proof
+///   as soon as camera A delivers a frame without delay.
+/// - **A camera that is delayed for longer than `longest_delay` from the start on.**
+///   It can hide a skip of another camera.
+///
+/// In all these cases the numbers of pulses and frames differ, which the [comparison at the
+/// stop](crate::AuditDecision) reports, unless a later fault accounts for the
+/// missing frames of the same cameras. A camera that stops delivering accounts for
+/// any number, so its silence can cover its own earlier skip.
 pub struct PairingMonitor {
     offsets: TransferOffsets,
     period_ns: i64,
@@ -405,7 +436,7 @@ impl PairingMonitor {
     ///
     /// This is what the timestamps say. A fault can take the proof away again, see
     /// [`PairingFault::keeps_confirmed`]. Whether a recording may be published also
-    /// depends on the pulse audit, see [`PulseRun::judge`](crate::PulseRun::judge).
+    /// depends on the counts, see [`PulseRun::judge`](crate::PulseRun::judge).
     pub const fn confirmed(&self) -> Range<u64> {
         self.settling_groups..self.confirmed_end
     }
@@ -571,7 +602,7 @@ impl PairingMonitor {
         let latest_ns = last
             .and_then(|group| group.frames[camera].time_ns)
             .or(run.first().map(|&(_, phase_ns)| phase_ns));
-        let drift = i128::from(self.received - first_group) * drift;
+        let drift_since = i128::from(self.received - first_group) * drift;
         let mut closest_ns = i128::MAX;
         let older = run.iter().skip(1).map(|&(_, phase_ns)| Some(phase_ns));
         let mut pairs = run.iter().zip(older.chain([before_ns]));
@@ -599,7 +630,7 @@ impl PairingMonitor {
                 }),
             before_was_on_time: before_ns
                 .zip(expected_ns)
-                .is_none_or(|(before, expected)| 2 * (before - expected - drift) < period),
+                .is_none_or(|(before, expected)| 2 * (before - expected - drift_since) < period),
             skipped_inside,
         }
     }

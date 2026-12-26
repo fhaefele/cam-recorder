@@ -78,12 +78,13 @@ enum Stretch {
     Delay { last: f64, steps: Vec<f64> },
 }
 
-fn stretch(longest_delay: usize) -> impl Strategy<Value = Stretch> {
+/// There are `regular` frames without delay for every delay on average.
+fn stretch(longest_delay: usize, regular: u32) -> impl Strategy<Value = Stretch> {
     // Small steps give long delays that stay near one level.
     let step = prop_oneof![part(), (0.0..0.2_f64)];
     let steps = prop::collection::vec(step, 0..longest_delay);
     prop_oneof![
-        9 => part().prop_map(Stretch::Regular),
+        regular => part().prop_map(Stretch::Regular),
         1 => (part(), steps).prop_map(|(last, steps)| Stretch::Delay { last, steps }),
     ]
 }
@@ -120,15 +121,25 @@ fn deviations(stretches: Vec<Stretch>, pulses: usize, earliest: i64, limits: Lim
 /// A group of cameras without skips. All regular deviations of a run lie
 /// within a window as wide as the bound, and delays last up to the longest one.
 fn jittering_rig(cameras: RangeInclusive<usize>) -> impl Strategy<Value = Rig> {
-    let shape = (cameras, 1_usize..73, rates());
-    shape.prop_flat_map(|(cameras, recorded, rate_hz)| {
+    rig(cameras, 73, 9)
+}
+
+/// The same with up to `recorded` groups after settling and this many `regular`
+/// frames for every delay.
+fn rig(
+    cameras: RangeInclusive<usize>,
+    recorded: usize,
+    regular: u32,
+) -> impl Strategy<Value = Rig> {
+    let shape = (cameras, 1..=recorded, rates());
+    shape.prop_flat_map(move |(cameras, recorded, rate_hz)| {
         let limits = limits(rate_hz);
         let pulses = limits.start + recorded;
         let camera = (
             // Exposure and readout in ns.
             1_u32..20_000_000,
             1_u32..20_000_000,
-            prop::collection::vec(stretch(limits.longest_delay), pulses),
+            prop::collection::vec(stretch(limits.longest_delay, regular), pulses),
         );
         (
             // Part of the window that lies before the expected time.
@@ -286,6 +297,27 @@ proptest! {
         }
     }
 
+    /// Delays and skips follow each other closely while the time is not known yet,
+    /// so that long stretches pass without a frame that could correct it.
+    #[test]
+    fn a_start_full_of_delays_and_skips_confirms_no_wrong_group(
+        mut rig in rig(2..=3, 24, 1),
+        share in 0.0..0.6_f64,
+        skips in prop::collection::vec(0.0..1.0_f64, 3 * (MOST_LATE + 25)),
+    ) {
+        let Limits { start, longest_delay, .. } = limits(rig.rate_hz);
+        for (camera, skips) in rig.cameras.iter_mut().zip(skips.chunks(MOST_LATE + 25)) {
+            let skipped = (0..start + 2).filter(|&pulse| skips[pulse] < share);
+            camera.skipped = skipped.collect();
+        }
+        let (_, stopped) = check_claims(&rig)?;
+        let groups = rig.groups().len();
+        let torn = (start..groups).find(|&group| rig.is_torn(group));
+        if let Some(torn) = torn && torn + longest_delay < groups {
+            prop_assert!(stopped.is_some_and(|group| group <= torn + longest_delay));
+        }
+    }
+
     /// The hardest start: every camera may begin with a delay of any tolerated
     /// length, and up to two pulses are skipped before or shortly after it ends.
     #[test]
@@ -316,7 +348,7 @@ proptest! {
         let rig = Rig { rate_hz, slow_ppm, cameras };
         let (_, stopped) = check_claims(&rig)?;
         // Cameras that skip equally many pulses while settling belong together
-        // again afterwards. Only the audit sees that.
+        // again afterwards. Only the counts show that.
         let torn = (start..rig.groups().len()).any(|group| rig.is_torn(group));
         prop_assert!(!torn || stopped.is_some());
         prop_assert!(!skips.is_empty() || stopped.is_none());
