@@ -28,42 +28,65 @@ pub fn watch(cameras: &impl Cameras, stopped: impl Fn() -> bool, out: &Outbox) {
     thinning.finish(|message| out.send(message));
 }
 
+/// Leaves out what says nothing new, and sends the rest at most once in each
+/// interval. An input that changes with every reading fills the messages, but it
+/// does not add any.
 #[derive(Debug, Default)]
 struct Thinning {
     last: Option<InputSample>,
-    reported: Option<InputSample>,
+    /// The latest sample that was not left out.
+    kept: Option<InputSample>,
+    /// Kept, but not sent yet.
+    batch: Vec<InputSample>,
+    sent_at: Option<MonotonicNanos>,
 }
 
 impl Thinning {
     fn add(&mut self, sample: InputSample, mut report: impl FnMut(FromCameras)) {
         if let Some(last) = self.last {
             if last.high != sample.high {
-                self.finish(&mut report);
+                self.keep_last();
             }
             if sample.at.since(last.at) > LONGEST_PAUSE {
+                self.finish(&mut report);
                 report(FromCameras::InputPaused {
                     from: last.at,
                     to: sample.at,
                 });
             }
         }
-        let due = self.reported.is_none_or(|reported| {
-            reported.high != sample.high || sample.at.since(reported.at) >= REPORT_INTERVAL
-        });
-        if due {
-            report(FromCameras::Input(sample));
-            self.reported = Some(sample);
-        }
         self.last = Some(sample);
+        let is_over = |at: MonotonicNanos| sample.at.since(at) >= REPORT_INTERVAL;
+        if self
+            .kept
+            .is_none_or(|kept| kept.high != sample.high || is_over(kept.at))
+        {
+            self.keep_last();
+        }
+        if self.sent_at.is_none_or(is_over) {
+            self.send(sample.at, report);
+        }
     }
 
-    /// Reports the last sample if it was left out.
-    fn finish(&mut self, mut report: impl FnMut(FromCameras)) {
-        if let Some(last) = self.last
-            && self.reported != self.last
-        {
-            report(FromCameras::Input(last));
-            self.reported = Some(last);
+    fn keep_last(&mut self) {
+        if self.kept != self.last {
+            self.batch.extend(self.last);
+            self.kept = self.last;
+        }
+    }
+
+    fn send(&mut self, now: MonotonicNanos, mut report: impl FnMut(FromCameras)) {
+        if !self.batch.is_empty() {
+            report(FromCameras::Input(std::mem::take(&mut self.batch)));
+            self.sent_at = Some(now);
+        }
+    }
+
+    /// Reports everything up to the last sample.
+    fn finish(&mut self, report: impl FnMut(FromCameras)) {
+        self.keep_last();
+        if let Some(last) = self.last {
+            self.send(last.at, report);
         }
     }
 }
@@ -75,16 +98,20 @@ mod tests {
     /// Times in microseconds with levels, and pauses as start and end.
     #[derive(Debug, PartialEq)]
     enum Report {
-        Sample(u64, u8),
+        Samples(Vec<(u64, u8)>),
         Pause(u64, u64),
     }
-    use Report::{Pause, Sample};
+    use Report::{Pause, Samples};
 
     fn reports(samples: &[(u64, u8)]) -> Vec<Report> {
         let mut reports = Vec::new();
         let mut report = |message| {
             reports.push(match message {
-                FromCameras::Input(sample) => Sample(sample.at.0 / 1000, sample.high.into()),
+                FromCameras::Input(samples) => {
+                    let samples = samples.iter();
+                    let samples = samples.map(|sample| (sample.at.0 / 1000, sample.high.into()));
+                    Samples(samples.collect())
+                }
                 FromCameras::InputPaused { from, to } => Pause(from.0 / 1000, to.0 / 1000),
                 other => panic!("unexpected {other:?}"),
             });
@@ -107,11 +134,8 @@ mod tests {
         assert_eq!(
             reports(&samples),
             [
-                Sample(0, 0),
-                Sample(300, 0),
-                Sample(450, 1),
-                Sample(600, 1),
-                Sample(750, 0)
+                Samples(vec![(0, 0)]),
+                Samples(vec![(300, 0), (450, 1), (600, 1), (750, 0)]),
             ]
         );
     }
@@ -121,13 +145,22 @@ mod tests {
         let samples: Vec<_> = (0..20).map(|index| (index * 150, 1)).collect();
         assert_eq!(
             reports(&samples),
-            [
-                Sample(0, 1),
-                Sample(1050, 1),
-                Sample(2100, 1),
-                Sample(2850, 1)
-            ]
+            [0, 1050, 2100, 2850].map(|at| Samples(vec![(at, 1)]))
         );
+    }
+
+    #[test]
+    fn an_input_that_always_changes_keeps_every_edge_in_few_messages() {
+        let samples: Vec<_> = (0..500)
+            .map(|index| (index * 200, (index % 2) as u8))
+            .collect();
+        let reports = reports(&samples);
+        assert!(reports.len() <= 101, "{}", reports.len());
+        let reported = reports.into_iter().flat_map(|report| match report {
+            Samples(samples) => samples,
+            Pause(..) => panic!("there was no pause"),
+        });
+        assert_eq!(reported.collect::<Vec<_>>(), samples);
     }
 
     #[test]
@@ -136,11 +169,12 @@ mod tests {
         assert_eq!(
             reports(&samples),
             [
-                Sample(0, 0),
+                Samples(vec![(0, 0)]),
+                Samples(vec![(150, 0)]),
                 Pause(150, 5150),
-                Sample(5150, 0),
+                Samples(vec![(5150, 0)]),
                 Pause(5150, 9000),
-                Sample(9000, 1)
+                Samples(vec![(9000, 1)])
             ]
         );
     }

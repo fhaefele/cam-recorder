@@ -13,6 +13,11 @@ pub trait CameraDriver: Send + 'static {
 
     /// Finds the board and the cameras and applies all settings.
     ///
+    /// Stopping the pulses and lowering the acknowledgement comes first, because an
+    /// earlier process may have left both on. If the recorder ends in the meantime,
+    /// the process waits for this call up to
+    /// [`OPENING_LIMIT`](crate::OPENING_LIMIT).
+    ///
     /// On success the pulses are stopped, the acknowledgement is low, and every
     /// setting was read back and accepted. A value that is not close enough to the
     /// requested one is [`CameraError::SettingDiffers`]. The transfer clock must
@@ -51,6 +56,13 @@ pub struct OpenFailure {
 /// At a stop the pulses end first. No image is held and no thread waits for one
 /// when acquisition stops. The process ends itself if a call does not return, so
 /// no call can be cancelled.
+///
+/// # Outputs
+///
+/// After an error the level of an output counts as unknown, whatever the call did.
+/// It is then switched off, again and again for a short time, and the process ends
+/// if that does not succeed. A program that is run for this has to be started with
+/// [`tool`](crate::tool).
 pub trait Cameras: Send + Sync + Sized + 'static {
     type Image<'a>: CapturedImage
     where

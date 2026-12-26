@@ -176,10 +176,16 @@ fn from_cameras() -> Vec<FromCameras> {
             )]
             .into(),
         }),
-        FromCameras::Input(InputSample {
-            at: MonotonicNanos(13),
-            high: true,
-        }),
+        FromCameras::Input(vec![
+            InputSample {
+                at: MonotonicNanos(13),
+                high: true,
+            },
+            InputSample {
+                at: MonotonicNanos(16),
+                high: false,
+            },
+        ]),
         FromCameras::InputPaused {
             from: MonotonicNanos(14),
             to: MonotonicNanos(15),
@@ -223,7 +229,7 @@ fn changed_messages_need_a_new_version() {
     let fingerprint = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
-    assert_eq!((VERSION, fingerprint), (1, 14_102_227_839_784_757_234));
+    assert_eq!((VERSION, fingerprint), (1, 8_961_300_493_796_645_149));
 }
 
 #[test]

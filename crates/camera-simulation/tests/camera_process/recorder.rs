@@ -7,16 +7,19 @@ use std::{
         unix::{net::UnixStream, process::CommandExt},
     },
     process::{Child, Command, ExitStatus, Stdio},
+    time::Duration,
 };
 
 use cam_recorder_camera_protocol::{
-    CompletedGroup, FromCameras, Hello, MessageReader, OpenRequest, Opened, Role, StartCapture,
-    ToCameras, encode,
+    CompletedGroup, ExitReason, FromCameras, Hello, MessageReader, OpenRequest, Opened, Role,
+    StartCapture, ToCameras, encode,
 };
 use cam_recorder_camera_simulation::Script;
 use cam_recorder_images::{ImageLease, ImagePool};
 
-use crate::support::{PATIENCE, PROGRAM, START, eventually, pool};
+use rustix::process::{Pid, Signal, kill_process};
+
+use crate::support::{Bench, PATIENCE, PROGRAM, START, eventually, pool};
 
 pub struct Recorder {
     pub process: Child,
@@ -133,6 +136,44 @@ impl Recorder {
         }
     }
 
+    /// Everything that the process sent before it handled this call. The counters
+    /// are left out. A capture has to run.
+    pub fn until_now(&mut self) -> Vec<FromCameras> {
+        self.send(ToCameras::ReturnPool);
+        let mut messages = Vec::new();
+        loop {
+            match self.next() {
+                FromCameras::PoolReturned(_) => return messages,
+                message => messages.push(message),
+            }
+        }
+    }
+
+    /// Everything until the process has ended.
+    pub fn until_end(&mut self) -> Vec<FromCameras> {
+        std::iter::from_fn(|| self.receive_if_any()).collect()
+    }
+
+    /// As [`Self::receive`], for a process that may end without reading everything,
+    /// which resets the connection.
+    pub fn receive_if_any(&mut self) -> Option<FromCameras> {
+        self.reader.read(&self.socket).ok().flatten()
+    }
+
+    pub fn raise_acknowledgement(&mut self, length: Duration) {
+        self.send(ToCameras::PulseAcknowledgement { length });
+    }
+
+    pub fn signal(&self, signal: Signal) {
+        let id = Pid::from_raw(self.process.id().try_into().unwrap()).unwrap();
+        kill_process(id, signal).unwrap();
+    }
+
+    /// The reason why the process ends.
+    pub fn reason(&mut self) -> Option<ExitReason> {
+        self.wait().code().and_then(ExitReason::from_code)
+    }
+
     pub fn wait(&mut self) -> ExitStatus {
         eventually("the end of the camera process", || {
             self.process.try_wait().unwrap()
@@ -169,4 +210,13 @@ pub fn accept(pool: &ImagePool, group: CompletedGroup) -> (CompletedGroupFacts, 
         pulse_count,
     };
     (facts, images)
+}
+
+impl Bench {
+    /// Lets the board be as a killed process left it.
+    pub fn leave_outputs_on(&self) {
+        let board = self.script().board.unwrap();
+        std::fs::write(board, "pulses on\nacknowledgement high\n").unwrap();
+        assert!(!self.board().is_safe());
+    }
 }

@@ -13,8 +13,8 @@
 //! | capture | images, one group at a time | The recorder misses groups. |
 //! | acknowledgement | the output | The recorder misses the answer. |
 //! | front input, counters | readings | The recorder misses samples. |
-//! | receiver, sender | nothing | |
-//! | watch | nothing | |
+//! | guards, one for each output | switching it off after the alarm | The process ends after its limit. |
+//! | receiver, sender, watch | nothing | |
 //!
 //! No thread waits for another one that calls the cameras, except the main thread
 //! at a stop. So the acknowledgement, the grants and the groups go on while a
@@ -22,25 +22,29 @@
 //!
 //! # End
 //!
-//! The process ends itself if the recorder ends, does not read or sends something
-//! wrong, or if a thread panics. Two threads then stop the pulses and lower the
-//! acknowledgement at once, and the main thread gives the board back. After
-//! [`ENDING_LIMIT`] the process ends in any case, also if every call hangs.
+//! The process ends itself if the recorder ends, does not read for
+//! [`READING_LIMIT`] or sends something wrong, if a signal asks for it, if an
+//! output cannot be switched off, or if a thread panics. The guards then stop the
+//! pulses and lower the acknowledgement at once, and the main thread gives the
+//! board back. After [`ENDING_LIMIT`] the process ends in any case, also if every
+//! call hangs. While the board is being opened this takes up to [`OPENING_LIMIT`]
+//! longer. If an output may still be on, the exit reason says so.
 
 mod acknowledgement;
 mod alarm;
 mod cameras;
 mod capture;
 mod front_input;
-mod hardware;
 mod outbox;
+mod outputs;
 mod session;
+mod signals;
 mod slots;
 
 use std::{
     env,
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     panic,
     sync::{Arc, mpsc::channel},
     thread::{self, JoinHandle},
@@ -51,19 +55,23 @@ use cam_recorder_camera_protocol::{ExitReason, FromCameras, Hello, Role, encode,
 use rustix::process::{Pid, PidfdFlags, getppid, pidfd_open};
 
 use crate::{
-    alarm::{Alarm, exit},
+    alarm::{Alarm, Sources, exit},
     outbox::Outbox,
+    outputs::{Output, Outputs},
     session::{Session, Shared},
+    slots::Slots,
 };
 
-pub use alarm::ENDING_LIMIT;
+pub use alarm::{ENDING_LIMIT, OPENING_LIMIT};
 pub use cameras::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
+pub use outbox::READING_LIMIT;
+pub use signals::tool;
 
 /// How long the first bytes of the recorder may take.
-const HELLO_LIMIT: Duration = Duration::from_secs(10);
+pub const HELLO_LIMIT: Duration = Duration::from_secs(5);
 /// How long a cleanup process lives at most. Opening a board and looking for
 /// cameras twice takes less.
-pub const CLEAN_UP_LIMIT: Duration = Duration::from_secs(20);
+pub const CLEAN_UP_LIMIT: Duration = Duration::from_secs(10);
 
 /// Serves the recorder as the last argument of this program says.
 ///
@@ -72,10 +80,14 @@ pub const CLEAN_UP_LIMIT: Duration = Duration::from_secs(20);
 pub fn run(driver: impl CameraDriver) -> ! {
     let role = env::args().next_back();
     let role = role.and_then(|argument| Role::from_argument(&argument));
-    let failure = match (role, alarm::take_socket()) {
-        (Some(Role::Serve), Ok(socket)) => serve(driver, socket),
-        (Some(Role::CleanUp), Ok(socket)) => clean_up(driver, &socket),
-        (None, _) | (_, Err(_)) => {
+    // Before any thread and before anything that must not be left half done.
+    let signals = signals::block();
+    let failure = match (role, alarm::take_socket(), signals) {
+        (_, _, Err(error)) => error,
+        (Some(Role::Serve), Ok(socket), Ok(signals)) => serve(driver, socket, signals),
+        // It takes only a short time, and nobody else would do its work.
+        (Some(Role::CleanUp), Ok(socket), Ok(_)) => clean_up(driver, &socket),
+        (None, _, _) | (_, Err(_), _) => {
             let text = "this program is a part of cam-recorder and is started by it";
             io::Error::new(io::ErrorKind::InvalidInput, text)
         }
@@ -85,12 +97,12 @@ pub fn run(driver: impl CameraDriver) -> ! {
 }
 
 /// Returns only if the process has too few resources to begin.
-fn serve(driver: impl CameraDriver, socket: UnixStream) -> io::Error {
+fn serve(driver: impl CameraDriver, socket: UnixStream, signals: OwnedFd) -> io::Error {
     let recorder = match greet(&socket) {
         Ok(hello) => hello.process_id,
         Err(error) => return error,
     };
-    let begin = || {
+    let begin = move || {
         let recorder = i32::try_from(recorder).ok().and_then(Pid::from_raw);
         let recorder = recorder.ok_or(io::ErrorKind::InvalidData)?;
         let watched = pidfd_open(recorder, PidfdFlags::empty())?;
@@ -98,16 +110,38 @@ fn serve(driver: impl CameraDriver, socket: UnixStream) -> io::Error {
         if getppid() != Some(recorder) {
             exit(ExitReason::RecorderGone);
         }
+        // Everything that a safe end needs is there before the board is touched.
         let alarm = Arc::new(Alarm::new()?);
-        let shared = Arc::new(Shared::new(
-            Arc::clone(&alarm),
-            Outbox::start(socket.try_clone()?, Arc::clone(&alarm))?,
-        ));
+        let outputs = Arc::new(Outputs::new(Arc::clone(&alarm)));
+        let out = Outbox::start(socket.try_clone()?, Arc::clone(&alarm))?;
+        for output in [Output::Pulses, Output::Acknowledgement] {
+            let outputs = Arc::clone(&outputs);
+            spawn("guard output", move || outputs.guard(output))?;
+        }
+        let (acknowledgement, commands) = channel();
+        let acknowledging = {
+            let (outputs, out) = (Arc::clone(&outputs), out.clone());
+            spawn("acknowledgement", move || {
+                acknowledgement::serve(&outputs, &commands, &out);
+            })?
+        };
+        let shared = Arc::new(Shared {
+            alarm: Arc::clone(&alarm),
+            out,
+            outputs,
+            slots: Slots::default(),
+            acknowledgement,
+        });
         let (work, received) = channel();
         {
-            let (socket, alarm, work) = (socket.try_clone()?, Arc::clone(&alarm), work.clone());
+            let sources = Sources {
+                socket: socket.try_clone()?,
+                recorder: watched,
+                signals,
+            };
+            let (shared, work) = (Arc::clone(&shared), work.clone());
             spawn("watch", move || {
-                alarm::watch(&socket, &watched, &alarm, &work);
+                alarm::watch(&sources, &shared.alarm, &shared.out, &shared.outputs, &work);
             })?;
         }
         let print = panic::take_hook();
@@ -119,11 +153,11 @@ fn serve(driver: impl CameraDriver, socket: UnixStream) -> io::Error {
         spawn("receive messages", move || {
             session::read(&socket, &for_reader, &work);
         })?;
-        Ok((shared, received))
+        Ok((shared, acknowledging, received))
     };
     match begin() {
-        Ok((shared, received)) => {
-            let session = Session::new(driver, shared);
+        Ok((shared, acknowledging, received)) => {
+            let mut session = Session::new(driver, shared, acknowledging);
             // A panic would otherwise end the process before the outputs are safe.
             let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| session.run(&received)));
             loop {
@@ -140,17 +174,22 @@ fn clean_up(driver: impl CameraDriver, socket: &UnixStream) -> io::Error {
     }
     let limit = spawn("limit", || {
         thread::sleep(CLEAN_UP_LIMIT);
-        exit(ExitReason::Hung)
+        exit(ExitReason::OutputsUnknown)
     });
     if let Err(error) = limit {
         return error;
     }
     let report = driver.clean_up();
+    let reason = if report.outputs_are_safe() {
+        ExitReason::Finished
+    } else {
+        ExitReason::OutputsUnknown
+    };
     if let Ok(bytes) = encode(FromCameras::CleanedUp(report)) {
         // The board is safe, even if the recorder is gone in the meantime.
         let _ = send_all(socket, &bytes);
     }
-    exit(ExitReason::Finished)
+    exit(reason)
 }
 
 /// Exchanges the versions. Nothing of the hardware was used before.

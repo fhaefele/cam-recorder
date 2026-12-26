@@ -9,7 +9,7 @@ use std::{
 };
 
 use cam_recorder_camera_process::ENDING_LIMIT;
-use cam_recorder_camera_simulation::{Fault, Pace, Script, Step};
+use cam_recorder_camera_simulation::{Fault, Pace, PlannedFault, Script, Step};
 use cam_recorder_camera_supervisor::Outputs;
 use cam_recorder_model::CameraName::Camera1;
 
@@ -137,7 +137,7 @@ fn kill_recorder(step: Option<Step>) {
         Script {
             pace: Pace::RealTime,
             // Before the first step, opening gives the time to be killed.
-            faults: vec![(step.unwrap_or(Step::Open), slow)],
+            faults: vec![PlannedFault::new(step.unwrap_or(Step::Open), slow)],
             ..bench.script()
         },
     );

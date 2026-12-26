@@ -16,11 +16,13 @@ pub struct Script {
     /// [`TOLERANCE`](crate::TOLERANCE) is refused, as by real cameras.
     pub different_settings: Vec<DifferentSetting>,
     pub incidents: Vec<Incident>,
-    /// What happens in a call, each time it is made and before it has an effect.
-    pub faults: Vec<(Step, Fault)>,
+    pub faults: Vec<PlannedFault>,
     /// Levels of the front input with their time since the start of the capture.
     /// It is low before the first one.
     pub front_input: Vec<(Duration, bool)>,
+    /// Lets the front input change its level each time this has passed, as a loose
+    /// contact would. `front_input` means nothing then.
+    pub front_input_flutter: Option<Duration>,
     /// A file that stands for the board, see [`Board`](crate::Board).
     pub board: Option<String>,
 }
@@ -67,6 +69,19 @@ pub enum Incident {
     },
     /// The camera delivers nothing from this pulse on.
     Silent { camera: CameraName, from_pulse: u64 },
+    /// The cameras answer only the pulses with an odd number. Nothing else shows
+    /// it. Real cameras do this if they make more images than the link can carry.
+    HalfRate,
+    /// The camera delivers an image after each start before any pulse.
+    StrayImage { camera: CameraName },
+    /// Something else sends pulses during every acquisition, whatever the generator
+    /// was asked to do.
+    ForeignPulses,
+    /// The driver loses one more image of the camera, 5 ms after the pulses were
+    /// stopped.
+    LostAfterStop { camera: CameraName },
+    /// The image of this pulse has one byte less than it should.
+    ShortImage { camera: CameraName, pulse: u64 },
 }
 
 /// A call of the recorder's side to the cameras.
@@ -75,8 +90,17 @@ pub enum Step {
     Open,
     StartAcquisition,
     StartTriggers,
+    /// Looking for an image, whether there is one or not.
+    WaitImage {
+        camera: CameraName,
+    },
     /// Taking the image of this pulse from the driver.
     TakeImage {
+        camera: CameraName,
+        pulse: u64,
+    },
+    /// Giving the buffer of this pulse back.
+    ReleaseImage {
         camera: CameraName,
         pulse: u64,
     },
@@ -90,10 +114,58 @@ pub enum Step {
     CleanUp,
 }
 
+/// A fault and when it happens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedFault {
+    pub step: Step,
+    pub fault: Fault,
+    pub moment: Moment,
+    /// How many times it happens. `None` is always.
+    pub times: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// The call has no effect if it fails.
+    BeforeEffect,
+    /// The call has done its work, as if only its readback failed.
+    AfterEffect,
+}
+
+impl PlannedFault {
+    /// Happens in each such call, before it has an effect.
+    pub fn new(step: Step, fault: Fault) -> Self {
+        Self {
+            step,
+            fault,
+            moment: Moment::BeforeEffect,
+            times: None,
+        }
+    }
+
+    pub fn after_effect(self) -> Self {
+        Self {
+            moment: Moment::AfterEffect,
+            ..self
+        }
+    }
+
+    pub fn times(self, times: u32) -> Self {
+        Self {
+            times: Some(times),
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fault {
-    /// The call never returns.
+    /// The call never returns. Other calls still work.
     Hang,
+    /// The call never returns, and neither does any later call. A library that
+    /// holds its lock while it hangs behaves like this.
+    HangWithLock,
+    Panic,
     /// The process ends with SIGABRT.
     Crash,
     /// The call fails with this text. Reading the counters cannot fail.
@@ -112,6 +184,7 @@ wire_struct!(Script {
     incidents,
     faults,
     front_input,
+    front_input_flutter,
     board,
 });
 wire_enum!(Pace { 1 => WhenTaken, 2 => RealTime });
@@ -133,6 +206,11 @@ wire_enum!(Incident {
     2 => LostImage { camera, pulse },
     3 => LateImage { camera, pulse, by },
     4 => Silent { camera, from_pulse },
+    5 => HalfRate,
+    6 => StrayImage { camera },
+    7 => ForeignPulses,
+    8 => LostAfterStop { camera },
+    9 => ShortImage { camera, pulse },
 });
 wire_enum!(Step {
     1 => Open,
@@ -147,13 +225,24 @@ wire_enum!(Step {
     10 => ReadCounters,
     11 => Close,
     12 => CleanUp,
+    13 => WaitImage { camera },
+    14 => ReleaseImage { camera, pulse },
 });
+wire_struct!(PlannedFault {
+    step,
+    fault,
+    moment,
+    times,
+});
+wire_enum!(Moment { 1 => BeforeEffect, 2 => AfterEffect });
 wire_enum!(Fault {
     1 => Hang,
     2 => Crash,
     3 => Fail(text),
     4 => Slow(time),
     5 => Print(bytes),
+    6 => HangWithLock,
+    7 => Panic,
 });
 
 impl Script {

@@ -15,7 +15,7 @@ use cam_recorder_camera_protocol::{
     CameraError, CounterReport, FromCameras, Hello, MonotonicNanos, ReleaseReport, StartCapture,
     VERSION, encode,
 };
-use cam_recorder_camera_simulation::{Fault, Pace, Script, Step};
+use cam_recorder_camera_simulation::{Fault, Pace, PlannedFault, Script, Step};
 use cam_recorder_camera_supervisor::{
     CameraProcess, Event, Exit, Failure, Limits, Operation, Outputs, RequestError, StartError,
     Supervisor,
@@ -205,7 +205,7 @@ fn with_fault_at_each_step(fault: Fault, check: fn(Operation, Option<Failure>, E
         std::thread::spawn(move || {
             let bench = Bench::new();
             let script = Script {
-                faults: vec![(step, fault)],
+                faults: vec![PlannedFault::new(step, fault)],
                 ..bench.script()
             };
             let mut supervisor = bench.supervisor(simulated(script), short_limits());
@@ -249,7 +249,10 @@ fn a_crash_at_any_step_is_reported() {
 fn an_error_at_a_start_is_an_answer_and_the_session_goes_on() {
     let bench = Bench::new();
     let script = Script {
-        faults: vec![(Step::StartTriggers, Fault::Fail("no pulses".to_owned()))],
+        faults: vec![PlannedFault::new(
+            Step::StartTriggers,
+            Fault::Fail("no pulses".to_owned()),
+        )],
         ..bench.script()
     };
     let mut supervisor = bench.supervisor(simulated(script), long_limits());
@@ -299,6 +302,7 @@ fn a_process_that_does_not_read_is_noticed_and_killed() {
     };
     let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
     let mut process = supervisor.start().unwrap();
+    process.pulse_acknowledgement(FOREVER).unwrap();
     signal(&process, Signal::STOP);
     let failure = loop {
         process.lower_acknowledgement();
@@ -349,7 +353,7 @@ fn a_flood_of_output_is_cut_and_holds_nothing_up() {
         pulse: 2,
     };
     let script = Script {
-        faults: vec![(at, Fault::Print(20_000_000))],
+        faults: vec![PlannedFault::new(at, Fault::Print(20_000_000))],
         ..bench.script()
     };
     let mut supervisor = bench.supervisor(simulated(script), long_limits());
@@ -491,7 +495,10 @@ fn the_device_file_is_open_from_before_the_start_until_after_the_cleanup() {
             .any(|path| path == device)
     };
     let slow_clean_up = Script {
-        faults: vec![(Step::CleanUp, Fault::Slow(Duration::from_millis(200)))],
+        faults: vec![PlannedFault::new(
+            Step::CleanUp,
+            Fault::Slow(Duration::from_millis(200)),
+        )],
         ..bench.script()
     };
     let mut supervisor = bench.supervisor(simulated(slow_clean_up), long_limits());
@@ -513,7 +520,7 @@ fn the_device_file_is_open_from_before_the_start_until_after_the_cleanup() {
 fn a_cleanup_that_hangs_is_killed_and_the_next_start_still_works() {
     let bench = Bench::new();
     let script = Script {
-        faults: vec![(Step::CleanUp, Fault::Hang)],
+        faults: vec![PlannedFault::new(Step::CleanUp, Fault::Hang)],
         ..bench.script()
     };
     let limits = Limits {
@@ -546,7 +553,7 @@ fn a_process_that_survives_its_kill_keeps_its_slots_and_the_board() {
         ..short_limits()
     };
     let script = Script {
-        faults: vec![(Step::Close, Fault::Hang)],
+        faults: vec![PlannedFault::new(Step::Close, Fault::Hang)],
         ..bench.script()
     };
     let mut supervisor = bench.supervisor(simulated(script), limits);
@@ -673,7 +680,7 @@ fn measure_the_time_from_a_finished_group_to_its_arrival() {
     let script = Script {
         pace: Pace::RealTime,
         // The answers are slow, which must not matter to the groups.
-        faults: vec![(
+        faults: vec![PlannedFault::new(
             Step::RaiseAcknowledgement,
             Fault::Slow(Duration::from_millis(50)),
         )],

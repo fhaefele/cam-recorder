@@ -44,7 +44,8 @@ pub enum Event {
     AcknowledgementLowered(Result<Switched, CameraError>),
     Group(Group),
     Counters(CounterReport),
-    Input(InputSample),
+    /// The next samples of the front input, oldest first.
+    Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
     InputPaused {
         from: MonotonicNanos,
@@ -333,28 +334,35 @@ impl<'a> CameraProcess<'a> {
 
     /// Raises the acknowledgement for this long. The camera process lowers it by
     /// itself. Answered by [`Event::AcknowledgementRaised`] and
-    /// [`Event::AcknowledgementLowered`].
+    /// [`Event::AcknowledgementLowered`], and only then can the next one follow.
     pub fn pulse_acknowledgement(&mut self, length: Duration) -> Result<(), RequestError> {
+        let lowering = Operation::LowerAcknowledgement;
+        if self.deadlines.contains_key(&lowering) {
+            return Err(RequestError::NotAnsweredYet(lowering));
+        }
         let limit = self.supervisor.limits.acknowledgement;
         let message = ToCameras::PulseAcknowledgement { length };
         self.request(Operation::RaiseAcknowledgement, limit, message)?;
         // Raising may use up its own limit first.
         let lowered = after(length.saturating_add(2 * limit));
-        self.deadlines
-            .insert(Operation::LowerAcknowledgement, lowered);
+        self.deadlines.insert(lowering, lowered);
         Ok(())
     }
 
-    /// Ends a pulse early. Answered by [`Event::AcknowledgementLowered`].
+    /// Ends the current pulse early, so that its
+    /// [`Event::AcknowledgementLowered`] comes sooner. Does nothing without a
+    /// pulse.
     pub fn lower_acknowledgement(&mut self) {
-        let limit = self.supervisor.limits.acknowledgement;
-        self.deadlines.remove(&Operation::LowerAcknowledgement);
-        // Nothing of this kind is outstanding any more, and the message is short.
-        let _ = self.request(
-            Operation::LowerAcknowledgement,
-            limit,
-            ToCameras::LowerAcknowledgement,
-        );
+        // Raising may use up its own limit first.
+        let latest = after(2 * self.supervisor.limits.acknowledgement);
+        let Some(lowered) = self.deadlines.get_mut(&Operation::LowerAcknowledgement) else {
+            return;
+        };
+        *lowered = latest.min(*lowered);
+        match encode(ToCameras::LowerAcknowledgement) {
+            Ok(bytes) => self.send(&bytes),
+            Err(error) => self.failure = Some(Failure::WrongMessage(error.to_string())),
+        }
     }
 
     /// What the process has printed so far.
@@ -542,9 +550,7 @@ impl<'a> CameraProcess<'a> {
                 Event::AcknowledgementRaised(result)
             }
             FromCameras::AcknowledgementLowered(result) => {
-                // A pulse can end at the moment in which the recorder asks for it,
-                // and then there are two answers.
-                self.deadlines.remove(&Operation::LowerAcknowledgement);
+                self.answered(Operation::LowerAcknowledgement)?;
                 Event::AcknowledgementLowered(result)
             }
             FromCameras::Closed(report) => {
@@ -558,7 +564,7 @@ impl<'a> CameraProcess<'a> {
                 Event::Group(self.accept(group, at)?)
             }
             FromCameras::Counters(report) => Event::Counters(report),
-            FromCameras::Input(sample) => Event::Input(sample),
+            FromCameras::Input(samples) => Event::Input(samples),
             FromCameras::InputPaused { from, to } => Event::InputPaused { from, to },
             FromCameras::InputFailed(error) => Event::InputFailed(error),
             FromCameras::Fault(error) => {

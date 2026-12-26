@@ -29,12 +29,13 @@ pub enum ToCameras {
     /// [`FromCameras::PoolReturned`].
     ReturnPool,
     /// Raises the acknowledgement output and lowers it after `length`. Answered
-    /// by [`FromCameras::AcknowledgementRaised`] and later
-    /// [`FromCameras::AcknowledgementLowered`], also if raising failed. If the
-    /// output is still high from an earlier pulse, only the first answer comes.
+    /// by [`FromCameras::AcknowledgementRaised`] and later exactly one
+    /// [`FromCameras::AcknowledgementLowered`], also if raising failed. If nothing
+    /// was tried, because the output is still high or no camera is open, the first
+    /// answer is [`CameraError::NotPossibleNow`] and the second one does not come.
     PulseAcknowledgement { length: Duration },
-    /// Lowers the output at once, whatever its state is. Answered by
-    /// [`FromCameras::AcknowledgementLowered`].
+    /// Ends the current pulse early. It has no answer of its own, and does nothing
+    /// if the pulse has ended in the meantime.
     LowerAcknowledgement,
     /// Ends everything. Answered by [`FromCameras::Closed`], the last message.
     Close,
@@ -57,7 +58,8 @@ pub enum FromCameras {
 
     Group(CompletedGroup),
     Counters(CounterReport),
-    Input(InputSample),
+    /// The next samples of the front input, oldest first.
+    Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
     InputPaused {
         from: MonotonicNanos,
@@ -65,7 +67,8 @@ pub enum FromCameras {
     },
     /// The front input is not read any more.
     InputFailed(CameraError),
-    /// No further group arrives until the next start.
+    /// No further group arrives until the next start. The pulses still run. A
+    /// capture that fails before they do is an error of the start instead.
     Fault(CameraError),
 
     /// The only message of a cleanup process.
@@ -273,8 +276,9 @@ pub enum CounterReading {
 
 /// The level of the front input for recording requests.
 ///
-/// The first and the last sample of every level are sent, and while nothing
-/// changes about one per millisecond.
+/// The input is read about every 0.1 ms. The first and the last sample of every
+/// level are sent, and while nothing changes about one per millisecond. There is at
+/// most about one message per millisecond, however often the level changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputSample {
     /// When the level was read.
@@ -393,7 +397,7 @@ wire_enum!(FromCameras {
     8 => Closed(report),
     9 => Group(group),
     10 => Counters(report),
-    11 => Input(sample),
+    11 => Input(samples),
     12 => InputPaused { from, to },
     13 => InputFailed(error),
     14 => Fault(error),
