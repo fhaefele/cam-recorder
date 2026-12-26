@@ -140,7 +140,8 @@ pub struct ReceivedGroup {
 ///
 /// - *While the pulses run,* a segment is proven by the timestamps and the [comparison while
 ///   pulses run](#comparison-while-pulses-run) together. The timestamps alone leave a gap:
-///   they [cannot show every skip](PairingMonitor#what-timestamps-cannot-show).
+///   they [cannot show every skip](PairingMonitor#what-timestamps-cannot-show), so a wrong
+///   segment could be proven, and published, before the stop. The comparison closes it.
 /// - *At the stop* the counts can prove segments that are still open. They can refute any,
 ///   but if they only show that frames are missing, none that the comparison while pulses
 ///   run has covered.
