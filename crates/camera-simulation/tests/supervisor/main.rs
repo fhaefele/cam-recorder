@@ -559,6 +559,84 @@ fn a_process_that_takes_long_for_a_large_pool_is_healthy() {
     assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
 }
 
+/// The process gets its slots before the pulses run, and not only when the recorder
+/// asks for an event.
+#[test]
+fn a_recorder_may_pause_after_a_start() {
+    let bench = Bench::new();
+    let script = Script {
+        pace: Pace::RealTime,
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    let request = request(2);
+    let opened = open(&mut process, &request).unwrap();
+    let mut pool = pool(request.slot_layout(&opened.applied).unwrap(), 200);
+    for pause in [250, 450] {
+        process.hand_over(pool).unwrap();
+        process.start_capture(START).unwrap();
+        std::thread::sleep(Duration::from_millis(pause));
+        for _ in 0..20 {
+            group(&mut process).unwrap();
+        }
+        process.stop_capture(STOP).unwrap();
+        let end = loop {
+            match next(&mut process).unwrap() {
+                Event::Group(_) | Event::Started(Ok(_)) => {}
+                Event::Stopped(Ok(end)) => break end,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(end.lost, [(Camera1, Ok(0)), (Camera2, Ok(0))].into());
+        process.request_pool().unwrap();
+        pool = match next(&mut process).unwrap() {
+            Event::PoolReturned(Ok(pool)) => pool,
+            other => panic!("unexpected {other:?}"),
+        };
+    }
+}
+
+/// A slot that the recorder has freed since its last event counts as well.
+#[test]
+fn a_start_grants_the_slots_that_have_become_free() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 2, START).unwrap();
+    let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
+    process.stop_capture(STOP).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    drop(held);
+    process.start_capture(START).unwrap();
+    assert_eq!(process.pool().unwrap().usage().granted, 2);
+}
+
+/// A slot that becomes free after the request stays with the recorder.
+#[test]
+fn a_process_that_returns_its_slots_gets_no_other() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 2, START).unwrap();
+    let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
+    process.stop_capture(STOP).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    stop(&process);
+    process.request_pool().unwrap();
+    drop(held);
+    let nothing = process.next(Instant::now() + Duration::from_millis(20));
+    assert!(matches!(nothing, Ok(None)), "{nothing:?}");
+    process.start_capture(START).unwrap();
+    assert_eq!(process.pool().unwrap().usage().granted, 0);
+    signal(&process, Signal::CONT);
+    let event = next(&mut process).unwrap();
+    let Event::PoolReturned(Ok(pool)) = event else {
+        panic!("unexpected {event:?}");
+    };
+    assert_eq!(pool.usage().free, 2);
+}
+
 /// The images that wait for a slot belong to the recording as well.
 #[test]
 fn ending_during_a_stop_still_gets_all_groups() {
@@ -977,6 +1055,7 @@ fn image_slots_are_asked_back_only_from_a_process_that_has_them() {
     let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
     let mut process = supervisor.start().unwrap();
     assert_eq!(process.request_pool(), Err(RequestError::NoPool));
+    assert_eq!(process.start_capture(START), Err(RequestError::NoPool));
     capture(&mut process, &request(2), 4, START).unwrap();
     group(&mut process).unwrap();
     // It fills them at the moment.
@@ -987,6 +1066,10 @@ fn image_slots_are_asked_back_only_from_a_process_that_has_them() {
             Event::PoolReturned(Err(CameraError::NotPossibleNow(_))) => break,
             other => panic!("unexpected {other:?}"),
         }
+    }
+    // More than it had when it was asked.
+    for _ in 0..8 {
+        group(&mut process).unwrap();
     }
     process.stop_capture(STOP).unwrap();
     while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
