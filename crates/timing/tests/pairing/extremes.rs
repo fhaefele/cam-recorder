@@ -70,6 +70,7 @@ proptest! {
             cadence.observe(group[0].0, Some(group[0].1), group[1].1);
             let _ = cadence.statistics();
         }
+        let (mut run, ()) = run.stop_generator(now, || ());
         run.stop(Ok(boundary(end.0, end.1)), now).unwrap();
         for group in 0..run.pairing().received_groups() {
             let _ = run.judge(group..group + 1);

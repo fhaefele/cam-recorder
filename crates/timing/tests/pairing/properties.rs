@@ -187,7 +187,10 @@ fn counting_rig() -> impl Strategy<Value = Rig> {
             }
             let period = 1e9 / rig.rate_hz;
             let ns = |periods: f64| (periods * period) as i64;
-            let pulses: Vec<i64> = rig.pulses_ns().collect();
+            let mut pulses: Vec<i64> = rig.pulses_ns().collect();
+            // The generator may stop by itself, and the program reads on.
+            let last = pulses[pulses.len() - 1];
+            pulses.extend((1..=4).map(|pulse| last + ns(f64::from(pulse))));
             let mut readings: Vec<_> = readings
                 .into_iter()
                 .map(|(pulse, before, call, rest, wait)| {
@@ -214,9 +217,6 @@ fn counting_rig() -> impl Strategy<Value = Rig> {
                     passed,
                 }
             });
-            // Later ones would begin after the generator was stopped.
-            let end = pulses[pulses.len() - 1] + (period / (1.0 + 200e-6)) as i64;
-            let readings = readings.take_while(|reading| reading.began < end);
             rig.host = Host {
                 fast_ppm: within(-999..=999, fast),
                 readings: Some(readings.collect()),
@@ -460,6 +460,11 @@ proptest! {
             if observed.is_err() {
                 break;
             }
+        }
+        rig.stop(&mut run);
+        for group in limits(rig.rate_hz).start..run.pairing().received_groups() as usize {
+            let proof = run.judge(group as u64..group as u64 + 1);
+            prop_assert!(proof != Ok(SegmentProof::Proven) || !rig.is_torn(group));
         }
     }
 

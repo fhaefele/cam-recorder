@@ -34,6 +34,10 @@ pub(crate) struct RunningComparison {
     frame_ends_ns: Vec<i64>,
     latest: Option<Transfers>,
     next_pulse: Option<NextPulse>,
+    /// The last reading, until a later one shows that the pulses went on.
+    unconfirmed: Option<LastReading>,
+    /// The pulses have stopped or paused, so they are not regular any more.
+    has_ended: bool,
     /// Number of first frames of each camera that show one pulse after the other.
     shown: Vec<u64>,
     contradicted: bool,
@@ -55,6 +59,22 @@ struct NextPulse {
     not_before_ns: i128,
 }
 
+#[derive(Debug)]
+struct LastReading {
+    next_pulse: NextPulse,
+    /// The end of the first reading that found this count.
+    ended: Instant,
+}
+
+impl NextPulse {
+    fn not_before(self, ns: i128) -> Self {
+        Self {
+            not_before_ns: self.not_before_ns.max(ns),
+            ..self
+        }
+    }
+}
+
 impl RunningComparison {
     pub fn new(rate: FrameRate, cameras: &[CameraTiming]) -> Self {
         Self {
@@ -63,6 +83,8 @@ impl RunningComparison {
             frame_ends_ns: cameras.iter().map(|camera| camera.frame_end_ns()).collect(),
             latest: None,
             next_pulse: None,
+            unconfirmed: None,
+            has_ended: false,
             shown: vec![0; cameras.len()],
             contradicted: false,
         }
@@ -96,8 +118,9 @@ impl RunningComparison {
         self.compare();
     }
 
-    /// Adds a reading that began at `began` and found that many `pulses`.
-    pub fn read(&mut self, pulses: u64, began: Instant) {
+    /// Adds a reading that took place between `began` and `ended` and found that many
+    /// `pulses`.
+    pub fn read(&mut self, pulses: u64, began: Instant, ended: Instant) {
         let Some(latest) = &self.latest else {
             return;
         };
@@ -110,15 +133,37 @@ impl RunningComparison {
             // Each of these groups needed a pulse of its own.
             self.contradicted = true;
         }
-        // Both times and the tolerance are rounded to 1 ns.
-        let since_ns = since_ns - since_ns.abs() / HOST_CLOCK_TOLERANCE - 2;
-        let not_before_ns = i128::from(ended_ns) + since_ns;
-        let known_ns = self.not_before_ns(pulses);
-        self.next_pulse = Some(NextPulse {
+        if self.has_ended {
+            return;
+        }
+        let next_pulse = NextPulse {
             number: pulses,
-            not_before_ns: known_ns.map_or(not_before_ns, |known| known.max(not_before_ns)),
-        });
-        self.compare();
+            not_before_ns: i128::from(ended_ns) + at_least(since_ns),
+        };
+        match self.unconfirmed.take() {
+            Some(last) if last.next_pulse.number == pulses => {
+                let pause_ns = at_least(signed_ns(began, last.ended));
+                if pause_ns > self.period_ns + self.drift_ns {
+                    self.has_ended = true;
+                    return;
+                }
+                let not_before_ns = next_pulse.not_before_ns;
+                self.unconfirmed = Some(LastReading {
+                    next_pulse: last.next_pulse.not_before(not_before_ns),
+                    ..last
+                });
+            }
+            last => {
+                self.unconfirmed = Some(LastReading { next_pulse, ended });
+                if let Some(LastReading { next_pulse, .. }) = last {
+                    // This pulse has come since, so it came after that reading.
+                    let known_ns = self.not_before_ns(next_pulse.number);
+                    let known_ns = known_ns.unwrap_or(next_pulse.not_before_ns);
+                    self.next_pulse = Some(next_pulse.not_before(known_ns));
+                    self.compare();
+                }
+            }
+        }
     }
 
     fn not_before_ns(&self, pulse: u64) -> Option<i128> {
@@ -152,7 +197,42 @@ impl RunningComparison {
     }
 }
 
+/// The least time on the clock of the transfers if the host measured this one. Both
+/// times and the tolerance are rounded to 1 ns.
+const fn at_least(host_ns: i128) -> i128 {
+    host_ns - host_ns.abs() / HOST_CLOCK_TOLERANCE - 2
+}
+
 fn signed_ns(time: Instant, reference: Instant) -> i128 {
     let ns = |later: Instant, earlier| later.saturating_duration_since(earlier).as_nanos() as i128;
     ns(time, reference) - ns(reference, time)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pause_of_the_generator_ends_the_comparison_and_keeps_what_it_has_shown() {
+        const MS: u64 = 1_000_000;
+        let rate = FrameRate::from_hz(200.0).unwrap();
+        let camera = CameraTiming::new(1000.0, 1000.0).unwrap();
+        let mut comparison = RunningComparison::new(rate, &[camera]);
+        let start = Instant::now();
+        let host = |ns| start + Duration::from_nanos(ns);
+        // Pulse 10 comes 20 ms late, and all later ones follow it regularly.
+        let pulse_ns = |pulse: u64| (pulse * 5 + if pulse < 10 { 0 } else { 20 }) * MS;
+        let mut shown = Vec::new();
+        for group in 0..20 {
+            let ended_ns = pulse_ns(group) + 2 * MS;
+            comparison.observe(group, vec![ended_ns], host(ended_ns));
+            let next_ns = pulse_ns(group + 1);
+            for read_ns in [ended_ns + MS, next_ns - 1000] {
+                comparison.read(group + 1, host(read_ns), host(read_ns));
+            }
+            shown.push(comparison.groups());
+        }
+        assert!(!comparison.is_contradicted());
+        assert_eq!(shown[9..], [10; 11]);
+    }
 }

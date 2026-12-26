@@ -1,6 +1,6 @@
 use std::{
     fmt,
-    ops::Range,
+    ops::{Deref, DerefMut, Range},
     time::{Duration, Instant},
 };
 
@@ -108,7 +108,7 @@ impl std::error::Error for WrongBaseline {}
 /// so the frames are also compared with the pulse counter.
 ///
 /// A reading that finds `n` pulses shows that pulse `n`, counted from 0, had not come
-/// when the reading began. The last group received ties that moment to the clock of the
+/// when the reading began, if a later reading finds that it has come. The last group received ties that moment to the clock of the
 /// transfers: its transfers had ended when the program had its frames. From there the
 /// earliest time of any other pulse follows, because the pulses are regular.
 ///
@@ -127,9 +127,8 @@ impl std::error::Error for WrongBaseline {}
 ///
 /// - The counter counts every pulse of the generator, and a camera sends at most one
 ///   frame per pulse, in the order of the pulses.
-/// - From the first pulse until the generator is told to stop, the time between two
-///   pulses differs from the applied period by at most 200 ppm of the rate. No reading
-///   began later.
+/// - The time between two pulses differs from the applied period by at most 200 ppm of
+///   the rate, until the generator stops.
 /// - No frame ends sooner after its pulse than exposure plus readout less 0.1 ms. The
 ///   0.1 ms are a bound and no measured value.
 /// - The clock of the host is off by at most 0.1 % between receiving a group and a
@@ -167,10 +166,20 @@ impl std::error::Error for WrongBaseline {}
 /// show, segments stay [open](SegmentProof::Open) until the stop. The counter wraps, so
 /// two readings must not be further apart than 32766 periods.
 ///
+/// ## When the generator stops
+///
+/// A reading after the last pulse finds no new one for another reason. It is never
+/// used, because no later reading finds another pulse, whether the program has stopped
+/// the generator or it has stopped by itself. The program tells its own stop with
+/// [`stop_generator`](Self::stop_generator), and only the [`StoppedRun`] that this
+/// returns can compare the whole run. Two readings that find the same count more than a
+/// period apart end the comparison while pulses run, even if pulses come again. The groups
+/// it has already shown stay proven.
+///
 /// ```compile_fail,E0382
-/// # use cam_recorder_timing::{CameraTiming, CaptureId, FrameRate, PulseRun, QuietBoundary};
+/// # use cam_recorder_timing::{CameraTiming, CaptureId, FrameRate, PulseRun, QuietBoundary, StoppedRun};
 /// # use std::time::Instant;
-/// # fn reuse(rate: FrameRate, cameras: &[CameraTiming], mut run: PulseRun, end: QuietBoundary) {
+/// # fn reuse(rate: FrameRate, cameras: &[CameraTiming], mut run: StoppedRun, end: QuietBoundary) {
 /// run.stop(Ok(end), Instant::now());
 /// // The previous end does not know the pulses that were generated since.
 /// let next = PulseRun::begin(CaptureId(2), rate, cameras, end, Instant::now());
@@ -184,14 +193,16 @@ pub struct PulseRun {
     running: RunningComparison,
     /// Before the counter was last read.
     last_read: Instant,
+    /// Before the generator was told to stop.
+    stopped: Option<Instant>,
     /// Frames of each camera that were passed on, also after a fault.
     observed: Vec<u64>,
 }
 
 impl PulseRun {
-    /// Call it for the start that `capture` names, directly before the pulses start. `baseline` is read after the
-    /// driver was opened, because opening it generates pulses that no camera
-    /// answers. `read` is a time before its later reading.
+    /// Call it for the start that `capture` names, directly before the pulses start.
+    /// `baseline` is read after the driver was opened, because opening it generates pulses
+    /// that no camera answers. `read` is a time before its later reading.
     ///
     /// # Panics
     ///
@@ -221,6 +232,7 @@ impl PulseRun {
             audit: None,
             running,
             last_read: read,
+            stopped: None,
             observed: vec![0; cameras],
         })
     }
@@ -255,9 +267,8 @@ impl PulseRun {
     /// the order in which they were taken. It does not matter whether groups that
     /// were received later have already been observed.
     ///
-    /// Pass only readings that began before the program told the generator to stop.
-    /// Later ones find no new pulse for another reason, and could prove a wrong group
-    /// or refute a right one.
+    /// Readings that began after the program told the generator to stop only follow the
+    /// counter and are not compared.
     ///
     /// Returns the pulses since the baseline. After an error no later reading counts,
     /// and the comparison at the stop can only be inconclusive.
@@ -267,7 +278,9 @@ impl PulseRun {
         self.last_read = reading.began;
         let pulses = self.pulses.sample(reading.pulse_count, elapsed);
         let pulses = pulses.map_err(Refused::Failed)?;
-        self.running.read(pulses, reading.began);
+        if self.stopped.is_none_or(|stopped| reading.began < stopped) {
+            self.running.read(pulses, reading.began, reading.ended);
+        }
         Ok(pulses)
     }
 
@@ -280,30 +293,18 @@ impl PulseRun {
         RunningComparison::reading_interval(rate)
     }
 
-    /// Compares pulses and frames at the stop. `read` is a time after the end
-    /// boundary was read.
+    /// Stops the generator with `command`, whose result it returns too. `began` is a time
+    /// before the command: pass `Instant::now()` here.
     ///
-    /// The first boundary decides and a second one changes nothing. If
-    /// [`QuietBoundary::settled`] fails, read again and repeat it until the program
-    /// gives up, and only then pass its error on. A boundary that is reached after all
-    /// still decides.
-    pub fn stop(
-        &mut self,
-        end: Result<QuietBoundary, Unsettled>,
-        read: Instant,
-    ) -> Result<&AuditDecision, OtherCapture> {
-        if let Ok(end) = &end {
-            self.capture.accept(end.capture())?;
-        }
-        let elapsed = read.saturating_duration_since(self.last_read);
-        let decided = self.audit.take().filter(|audit| {
-            !matches!(
-                audit,
-                AuditDecision::Inconclusive(Inconclusive::Unsettled(_))
-            )
-        });
-        let audit = decided.unwrap_or_else(|| self.pulses.finish(end, elapsed));
-        Ok(self.audit.insert(audit))
+    /// Frames and readings from before the command may still arrive. Pass them to the
+    /// [`StoppedRun`].
+    pub fn stop_generator<T>(
+        mut self,
+        began: Instant,
+        command: impl FnOnce() -> T,
+    ) -> (StoppedRun, T) {
+        self.stopped = Some(began);
+        (StoppedRun(self), command())
     }
 
     /// What the timestamps say.
@@ -385,5 +386,53 @@ impl PulseRun {
         } else {
             SegmentProof::Open
         })
+    }
+}
+
+/// A [`PulseRun`] whose generator was told to stop.
+///
+/// It still takes the last groups and readings, and it alone can compare the pulses and
+/// frames of the whole run.
+pub struct StoppedRun(PulseRun);
+
+impl StoppedRun {
+    /// Compares pulses and frames at the stop. `read` is a time after the end
+    /// boundary was read.
+    ///
+    /// The first boundary decides and a second one changes nothing. If
+    /// [`QuietBoundary::settled`] fails, read again and repeat it until the program
+    /// gives up, and only then pass its error on. A boundary that is reached after all
+    /// still decides.
+    pub fn stop(
+        &mut self,
+        end: Result<QuietBoundary, Unsettled>,
+        read: Instant,
+    ) -> Result<&AuditDecision, OtherCapture> {
+        if let Ok(end) = &end {
+            self.0.capture.accept(end.capture())?;
+        }
+        let elapsed = read.saturating_duration_since(self.0.last_read);
+        let decided = self.0.audit.take().filter(|audit| {
+            !matches!(
+                audit,
+                AuditDecision::Inconclusive(Inconclusive::Unsettled(_))
+            )
+        });
+        let audit = decided.unwrap_or_else(|| self.0.pulses.finish(end, elapsed));
+        Ok(self.0.audit.insert(audit))
+    }
+}
+
+impl Deref for StoppedRun {
+    type Target = PulseRun;
+
+    fn deref(&self) -> &PulseRun {
+        &self.0
+    }
+}
+
+impl DerefMut for StoppedRun {
+    fn deref_mut(&mut self) -> &mut PulseRun {
+        &mut self.0
     }
 }

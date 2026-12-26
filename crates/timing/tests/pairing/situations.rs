@@ -942,10 +942,11 @@ fn one_reading_serves_later_groups_until_the_rate_is_too_uncertain() {
     // It comes 1 us before a pulse and the frames end with the readout, which leaves
     // one period and 0.1 ms less 1 us. Every group takes 1001 ns of that.
     let pulse = 3;
-    let reading = Reading::at(pulse as i64 * 5 * MS - 1000);
+    // The second reading shows that the pulse has come.
+    let readings = [-1000, 1000].map(|ns| Reading::at(pulse as i64 * 5 * MS + ns));
     let groups = pulse + 5100;
     let mut rig = Rig::at(200.0, vec![Camera::steady(groups); 2]);
-    rig.host.readings = Some(vec![reading]);
+    rig.host.readings = Some(readings.to_vec());
     let (run, _, _) = play(&rig);
     let compared = run.compared_groups() as usize;
     assert!((4850..4900).contains(&compared), "{compared}");
@@ -968,6 +969,48 @@ fn a_counter_that_stands_still_refutes_the_run() {
         let (run, _, _) = play(&rig);
         assert!(run.has_contradiction());
         assert_eq!(judge(START..START + 9, &run), SegmentProof::Refuted);
+    }
+}
+
+/// Reads just before every pulse and once this long after the pulse that would have
+/// followed the last one. The program has the last frames 20 ms late, so that it gets
+/// this reading before the last group, or it has them at once and stops before.
+fn with_a_reading_after_the_last_pulse(rig: &mut Rig, late_ns: i64, stops_first: bool) {
+    let pulses: Vec<_> = rig.pulses_ns().collect();
+    let next = pulses.len() as i64 * 5 * MS;
+    let readings = pulses.iter().map(|ns| ns - 1000).chain([next + late_ns]);
+    rig.host.readings = Some(readings.map(Reading::at).collect());
+    if !stops_first {
+        rig.host.latencies_ns = vec![0; rig.groups().len()];
+        *rig.host.latencies_ns.last_mut().unwrap() = 20 * MS;
+    }
+}
+
+#[test]
+fn a_reading_after_the_last_pulse_refutes_no_right_group() {
+    for stops_first in [false, true] {
+        let mut rig = Rig::at(200.0, vec![Camera::steady(40); 2]);
+        with_a_reading_after_the_last_pulse(&mut rig, 10 * MS, stops_first);
+        let (mut run, _, _) = play(&rig);
+        rig.stop(&mut run);
+        assert_eq!(run.audit(), Some(&AuditDecision::Agreed { pulses: 40 }));
+        assert_eq!(judge(START..40, &run), SegmentProof::Proven);
+    }
+}
+
+#[test]
+fn a_reading_after_the_last_pulse_proves_no_wrong_group() {
+    // Camera 0 is always one period late, which hides that camera 1 skipped pulse 0.
+    for stops_first in [false, true] {
+        let late = Camera::steady(40).delayed(0, vec![5 * MS; 40]);
+        let mut rig = Rig::at(200.0, vec![late, Camera::steady(40).skipping(&[0])]);
+        with_a_reading_after_the_last_pulse(&mut rig, 2 * MS, stops_first);
+        let (mut run, _, fault) = play(&rig);
+        assert_eq!(fault, None);
+        assert!(rig.is_torn(START) && confirmed(&run).contains(&(START + 1)));
+        assert_eq!(judge(START..START + 1, &run), SegmentProof::Open);
+        rig.stop(&mut run);
+        assert_eq!(judge(START..START + 1, &run), SegmentProof::Refuted);
     }
 }
 

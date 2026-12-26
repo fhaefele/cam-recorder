@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeSet, VecDeque},
-    ops::Deref,
+    ops::{Deref, DerefMut},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -10,7 +10,7 @@ use std::{
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
     GroupStatus, OtherCapture, PairingFault, PulseReading, PulseRun, QuietBoundary, Refused,
-    Unsettled,
+    StoppedRun, Unsettled,
 };
 
 /// Time of the first pulse on the clock of the frame grabber.
@@ -119,7 +119,9 @@ impl Reading {
 pub struct Run {
     capture: CaptureId,
     rate_hz: f64,
-    run: PulseRun,
+    /// Empty after the stop.
+    running: Option<PulseRun>,
+    stopped: Option<StoppedRun>,
     fast_ppm: i64,
     /// The host clock at the first pulse.
     first_pulse: Instant,
@@ -133,7 +135,15 @@ impl Deref for Run {
     type Target = PulseRun;
 
     fn deref(&self) -> &PulseRun {
-        &self.run
+        let stopped = self.stopped.as_deref();
+        stopped.or(self.running.as_ref()).unwrap()
+    }
+}
+
+impl DerefMut for Run {
+    fn deref_mut(&mut self) -> &mut PulseRun {
+        let stopped = self.stopped.as_deref_mut();
+        stopped.or(self.running.as_mut()).unwrap()
     }
 }
 
@@ -144,14 +154,14 @@ impl Run {
     ) -> Result<GroupStatus, PairingFault> {
         let ends = deliveries.iter().filter_map(|frame| (*frame)?.timestamp_ns);
         let ends = ends.map(|end| end.saturating_sub(FIRST_PULSE_NS) as i64);
-        let group = self.run.pairing().received_groups() as usize;
+        let group = self.pairing().received_groups() as usize;
         let latency = self
             .latencies_ns
             .get(group % self.latencies_ns.len().max(1));
         self.now = ends.fold(self.now, i64::max) + latency.copied().unwrap_or(0);
         self.pass_readings();
-        let received = self.host_time(self.now);
-        let status = self.run.observe(self.capture, deliveries, received);
+        let (capture, received) = (self.capture, self.host_time(self.now));
+        let status = PulseRun::observe(self, capture, deliveries, received);
         status.map_err(|refused| match refused {
             Refused::Failed(fault) => fault,
             Refused::OtherCapture(other) => panic!("{other}"),
@@ -160,8 +170,8 @@ impl Run {
 
     /// The counts do not settle.
     pub fn stop_unsettled(&mut self) {
-        let read = self.wait(1000.0);
-        let _ = self.run.stop(Err(Unsettled::CountsChanged), read);
+        let read = self.stop_generator();
+        let _ = self.stopped().stop(Err(Unsettled::CountsChanged), read);
     }
 
     /// `unwatched` if so much time passed since the last reading that the counter may
@@ -183,11 +193,25 @@ impl Run {
         received: &[usize],
         unwatched: bool,
     ) -> Result<&AuditDecision, OtherCapture> {
-        let mut read = self.wait(1000.0);
+        let mut read = self.stop_generator();
         if unwatched {
             read = self.wait(40_000.0);
         }
-        self.run.stop(Ok(boundary(capture, pulses, received)), read)
+        let end = boundary(capture, pulses, received);
+        self.stopped().stop(Ok(end), read)
+    }
+
+    /// Returns a time after which the program has every reading.
+    fn stop_generator(&mut self) -> Instant {
+        let began = self.host_time(self.now);
+        if let Some(run) = self.running.take() {
+            self.stopped = Some(run.stop_generator(began, || ()).0);
+        }
+        self.wait(1000.0)
+    }
+
+    fn stopped(&mut self) -> &mut StoppedRun {
+        self.stopped.as_mut().unwrap()
     }
 
     fn wait(&mut self, periods: f64) -> Instant {
@@ -207,7 +231,7 @@ impl Run {
                 began: self.host_time(reading.began),
                 ended: self.host_time(reading.ended),
             };
-            self.run.read_pulses(reading).unwrap();
+            self.read_pulses(reading).unwrap();
         }
     }
 
@@ -256,7 +280,8 @@ impl Rig {
         Run {
             capture: self.capture,
             rate_hz: self.rate_hz,
-            run: PulseRun::begin(self.capture, self.rate(), &timings, baseline, before).unwrap(),
+            running: PulseRun::begin(self.capture, self.rate(), &timings, baseline, before).ok(),
+            stopped: None,
             fast_ppm: self.host.fast_ppm,
             first_pulse,
             latencies_ns: self.host.latencies_ns.clone(),
