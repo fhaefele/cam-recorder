@@ -782,6 +782,20 @@ fn a_skip_at_the_edge_of_the_bound_is_found() {
 }
 
 #[test]
+fn a_rate_whose_period_is_not_a_whole_number_is_followed_at_the_tolerance() {
+    // Rounding the period and the tolerance adds up over many groups.
+    let rate = FrameRate::from_hz(700.0).unwrap();
+    let groups = 120_000;
+    let late = PairingMonitor::jitter_bound_ns(rate) - 4;
+    let camera = Camera::steady(groups).delayed(20, vec![late; groups]);
+    let mut rig = Rig::at(700.0, vec![camera.clone(), camera]);
+    rig.slow_ppm = 200.0;
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault, None);
+    assert_eq!(confirmed(&monitor).end, groups);
+}
+
+#[test]
 fn a_fast_generator_and_a_long_delay_do_not_look_like_a_wrong_time_base() {
     // All cameras use the bound in full. The expected time moves forward during
     // the delay while the pulses come earlier and earlier. The first frame

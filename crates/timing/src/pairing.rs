@@ -544,9 +544,10 @@ impl PairingMonitor {
     }
 }
 
-/// Includes the error of a period rounded to whole nanoseconds.
+/// Includes the errors of a period and of this division, which are both rounded
+/// to whole nanoseconds.
 const fn clock_tolerance_ns(period_ns: i64) -> i64 {
-    period_ns / CLOCK_TOLERANCE + 1
+    period_ns / CLOCK_TOLERANCE + 2
 }
 
 fn saturate(ns: i128) -> i64 {

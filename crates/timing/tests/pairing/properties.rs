@@ -335,8 +335,8 @@ proptest! {
 #[test]
 fn the_bound_leaves_room_for_the_measured_jitter() {
     let bound = |hz| PairingMonitor::jitter_bound_ns(FrameRate::from_hz(hz).unwrap());
-    assert_eq!(bound(200.0), 2_465_966);
-    assert_eq!(bound(50.0), 9_959_990);
+    assert_eq!(bound(200.0), 2_465_932);
+    assert_eq!(bound(50.0), 9_959_980);
     assert!(bound(700.0) > 700_000);
 }
 
