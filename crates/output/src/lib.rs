@@ -44,7 +44,13 @@
 //!   that loses its final name in the moment before its temporary name is
 //!   removed is lost as well, and the error says so.
 //! - If a new directory is replaced by another one within the few microseconds
-//!   until it is opened, the run uses the other one. It still replaces nothing.
+//!   until it is opened, the run uses the other one, and removes it if the run
+//!   stays unused and it is empty. Linux cannot create and open a directory in
+//!   one step. It still replaces nothing.
+//! - What is said about a power failure refers to the names that the recorder
+//!   gave. If another program deletes the final name of a recording and gives
+//!   the same file that name again between two steps, the new name counts as
+//!   synced although it is not.
 //! - A recording directory on a network file system can be changed by other
 //!   computers, and the guarantees are those of its server. It can report an
 //!   error although it created a file or directory. That one is empty and stays
