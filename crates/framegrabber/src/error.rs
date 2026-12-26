@@ -35,9 +35,8 @@ impl Channels {
             let is_board = FRONT_CONNECTOR.contains(&parameter);
             self.0.get(&channel).copied().filter(|_| !is_board)
         };
-        let owner = |channel, parameter| {
-            camera(channel, parameter).map_or("board", CameraName::as_str)
-        };
+        let owner =
+            |channel, parameter| camera(channel, parameter).map_or("board", CameraName::as_str);
         match error {
             Error::Readback {
                 channel,

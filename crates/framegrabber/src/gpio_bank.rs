@@ -321,7 +321,10 @@ mod tests {
             "echo run >>\"$1\"; [ $(wc -l <\"$1\") = 2 ] && echo '0: ds,pu,ni'; exit 3",
             &notes,
         );
-        assert_eq!(read_with(second, QUICK), Ok(bank("ds", "pu", "ni").unwrap()));
+        assert_eq!(
+            read_with(second, QUICK),
+            Ok(bank("ds", "pu", "ni").unwrap())
+        );
 
         fs::remove_file(&notes).unwrap();
         let never = script("echo run >>\"$1\"; exit 3", &notes);
@@ -358,8 +361,11 @@ mod tests {
         }
         fs::create_dir(vendor.path().join("pylon")).unwrap();
         let tools = installed(vendor.path());
-        let expected = ["5.11.5.100", "5.11.5.20", "5.9.3", "4"]
-            .map(|version| vendor.path().join(format!("FramegrabberSDK{version}/{TOOL}")));
+        let expected = ["5.11.5.100", "5.11.5.20", "5.9.3", "4"].map(|version| {
+            vendor
+                .path()
+                .join(format!("FramegrabberSDK{version}/{TOOL}"))
+        });
         assert_eq!(tools, expected);
 
         let libraries = library_path(&tools[0]).unwrap();

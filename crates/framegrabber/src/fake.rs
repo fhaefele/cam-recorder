@@ -3,10 +3,8 @@
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering::SeqCst},
-    },
+    io,
+    sync::{Arc, Mutex, MutexGuard},
     time::Instant,
 };
 
@@ -15,11 +13,16 @@ use basler_framegrabber::{
     Parameter, Result, Value,
     parameter::{self as p, FrontOutput, Reading, TriggerState},
 };
-use cam_recorder_camera_protocol::CameraError;
+use cam_recorder_camera_protocol::{BoardConnection, CameraError, PciLink};
 
 use crate::{
     gpio_bank::GpioBank,
     grabber::{FrameGrabber, GrabbedImage, Installation, Readable},
+};
+
+pub const PCIE_3_X8: PciLink = PciLink {
+    gigatransfers_per_s: 8.0,
+    lanes: 8,
 };
 
 /// What goes wrong with one call.
@@ -39,6 +42,8 @@ pub struct State {
     pub cameras: Vec<Camera>,
     pub clock_hz: u64,
     pub bank: GpioBank,
+    /// `None` if the kernel does not tell it.
+    pub connection: Option<BoardConnection>,
     pub open_error: Option<(Error, OutputState)>,
     /// Calls in their order, for example `write 2 Gain 1.5`.
     pub calls: Vec<String>,
@@ -60,7 +65,7 @@ pub fn fault(message: &str) -> Fault {
     }
 }
 
-/// `actual` in the type that reading a parameter returns.
+/// A value in the type that reading a parameter returns.
 fn reading<T: Readable>(value: T) -> T::Reading {
     let mut value = Some(value);
     let any: &mut dyn Any = &mut value;
@@ -116,6 +121,10 @@ impl Fake {
             cameras: cameras.collect(),
             clock_hz: 1_000_000_000,
             bank: GpioBank::REQUIRED,
+            connection: Some(BoardConnection {
+                current: PCIE_3_X8,
+                highest: PCIE_3_X8,
+            }),
             open_error: None,
             calls: Vec::new(),
             trouble: None,
@@ -140,12 +149,11 @@ impl Fake {
         self.0.lock().unwrap()
     }
 
-    pub fn put<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>, value: T)
-    where
-        T::Reading: Send,
-    {
+    pub fn put<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>, value: T) {
         let value = Box::new(reading(value));
-        self.state().values.insert((channel, parameter.name()), value);
+        self.state()
+            .values
+            .insert((channel, parameter.name()), value);
     }
 
     pub fn get<T: Readable, A>(
@@ -161,12 +169,10 @@ impl Fake {
         let state = self.state();
         let stopped = Reading::Known(TriggerState::SyncStop);
         let ground = Reading::Known(FrontOutput::Ground);
-        let mut cameras = state.cameras.iter();
         state.closed
             && state.acquiring.is_empty()
-            && cameras.all(|camera| {
-                state.get::<TriggerState>(camera.dma, p::TRIGGER_STATE.name())
-                    == Some(stopped.clone())
+            && (0..4).all(|channel| {
+                state.get::<TriggerState>(channel, p::TRIGGER_STATE.name()) == Some(stopped.clone())
             })
             && [p::FRONT_OUTPUT_0, p::FRONT_OUTPUT_1]
                 .iter()
@@ -201,11 +207,12 @@ impl State {
         value.downcast_ref::<T::Reading>().cloned()
     }
 
-    fn ground(&mut self) {
-        let channels: Vec<_> = self.cameras.iter().map(|camera| camera.dma).collect();
-        for channel in channels {
+    /// The library stops the generators and puts the outputs to ground.
+    fn values_after_opening(&mut self) {
+        for channel in 0..4 {
             let stopped = Box::new(Reading::Known(TriggerState::SyncStop));
-            self.values.insert((channel, p::TRIGGER_STATE.name()), stopped);
+            self.values
+                .insert((channel, p::TRIGGER_STATE.name()), stopped);
         }
         for output in [p::FRONT_OUTPUT_0, p::FRONT_OUTPUT_1] {
             let ground = Box::new(Reading::Known(FrontOutput::Ground));
@@ -227,10 +234,7 @@ impl Installation for Fake {
         if let Some((error, outputs)) = state.open_error.clone() {
             return Err(OpenFailure { error, outputs });
         }
-        state.ground();
-        if cameras.is_empty() {
-            state.cameras.clear();
-        }
+        state.values_after_opening();
         Ok(self.clone())
     }
 
@@ -239,6 +243,32 @@ impl Installation for Fake {
             None => Ok(self.state().bank),
             Some(_) => Err(CameraError::failed("no GPIO bank")),
         }
+    }
+
+    fn connection(&self) -> io::Result<BoardConnection> {
+        let unknown = || io::Error::other("a synthetic reason");
+        self.state().connection.ok_or_else(unknown)
+    }
+}
+
+/// A picture whose bytes are the number of the channel.
+pub struct FakeImage<'a> {
+    frame: Frame,
+    grabber: &'a Fake,
+    channel: u32,
+}
+
+impl GrabbedImage for FakeImage<'_> {
+    fn frame(&self) -> Frame {
+        self.frame
+    }
+
+    fn raw(&self) -> &[u8] {
+        &[[0; 6], [1; 6], [2; 6], [3; 6]][self.channel as usize]
+    }
+
+    fn release(self) -> Result<()> {
+        self.grabber.try_call(self.channel, "release an image of")
     }
 }
 
@@ -249,11 +279,7 @@ impl FrameGrabber for Fake {
         self.state().cameras.clone()
     }
 
-    fn read<T: Readable, A>(
-        &self,
-        channel: u32,
-        parameter: Parameter<T, A>,
-    ) -> Result<T::Reading> {
+    fn read<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>) -> Result<T::Reading> {
         let trouble = self.call(format!("read {channel} {}", parameter.name()));
         let value = self.get(channel, parameter);
         match (trouble, value) {
@@ -267,12 +293,7 @@ impl FrameGrabber for Fake {
         }
     }
 
-    fn write<T: Readable>(
-        &self,
-        channel: u32,
-        parameter: Parameter<T>,
-        value: T,
-    ) -> Result<()> {
+    fn write<T: Readable>(&self, channel: u32, parameter: Parameter<T>, value: T) -> Result<()> {
         let requested = value.value();
         let shown = match &requested {
             Value::Text(text) => text.clone(),
@@ -295,8 +316,9 @@ impl FrameGrabber for Fake {
             Some(_) => other(&value),
             None => value,
         };
-        // All values of the library can go to other threads.
-        self.state().keep::<T>(channel, name, actual);
+        self.state()
+            .values
+            .insert((channel, name), Box::new(actual));
         match trouble {
             None => Ok(()),
             Some(_) => Err(Error::Readback {
@@ -359,7 +381,6 @@ impl FrameGrabber for Fake {
         let frame = state.images.get_mut(&channel).and_then(VecDeque::pop_front);
         Ok(frame.map(|frame| FakeImage {
             frame,
-            fails: false.into(),
             grabber: self,
             channel,
         }))
@@ -376,9 +397,8 @@ impl FrameGrabber for Fake {
 
     fn close(self) -> Result<()> {
         let closed = self.try_call(0, "close");
-        let mut state = self.state();
-        state.ground();
-        state.closed = true;
+        // The outputs stay as they are, so that nobody relies on this call for them.
+        self.state().closed = true;
         closed
     }
 }

@@ -1,16 +1,16 @@
 //! Opening the board, setting everything up, and giving it back.
 
 use basler_framegrabber::{
-    Camera, Error, OpenFailure as NotOpened, OutputState,
+    Camera, Error, OpenFailure as NotOpened, OutputState, Parameter,
     parameter::{
-        FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, Generator, PULSE_GENERATOR_WIDTH,
-        RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE, SENSOR_READOUT_TIME,
-        TRIGGER_OUTPUT_FREQUENCY, TRIGGER_STATE, TriggerState,
+        EXPOSURE_TIME, FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, Generator, PULSE_GENERATOR_WIDTH,
+        RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE, ReadOnly,
+        SENSOR_READOUT_TIME, TRIGGER_OUTPUT_FREQUENCY, TRIGGER_STATE, TriggerState,
     },
 };
 use cam_recorder_camera_process::{CameraDriver, OpenFailure};
 use cam_recorder_camera_protocol::{
-    CameraError, CameraFacts, OpenRequest, Opened, ReleaseReport, RequestedCamera,
+    CameraError, CameraFacts, CameraLimits, OpenRequest, Opened, ReleaseReport, RequestedCamera,
 };
 use cam_recorder_config::Readback;
 use cam_recorder_model::CameraName;
@@ -52,9 +52,7 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let grabber = opened.map_err(not_opened)?;
         let channels = Channels::new(&grabber, request);
         match self.set_up(&grabber, &channels, request) {
-            Ok((opened, generator)) => {
-                Ok((RealCameras::new(grabber, channels, generator), opened))
-            }
+            Ok((opened, generator)) => Ok((RealCameras::new(grabber, channels, generator), opened)),
             Err(error) => Err(OpenFailure {
                 error,
                 released: Some(Box::new(give_back(grabber, &channels))),
@@ -133,6 +131,7 @@ impl<I: Installation> Driver<I> {
             },
             cameras: [].into(),
             generator,
+            warnings: Vec::new(),
         };
         for (name, camera) in cameras {
             let applied = configuration::read_back(grabber, camera.channel).map_err(library)?;
@@ -141,10 +140,42 @@ impl<I: Installation> Driver<I> {
             })?;
             let hardware_id = camera.request.hardware_id.clone();
             opened.applied.cameras.insert(hardware_id, applied);
-            let facts = inspect(grabber, channels, name, camera, hardware.frame_rate_hz)?;
+            let facts = inspect(
+                grabber,
+                channels,
+                name,
+                camera.channel,
+                hardware.frame_rate_hz,
+            )?;
             opened.cameras.insert(name, facts);
         }
+        self.check_connection(request, &mut opened)?;
         Ok((opened, triggering.channel))
+    }
+
+    /// Refuses images that the board cannot pass on to the computer.
+    fn check_connection(
+        &self,
+        request: &OpenRequest,
+        opened: &mut Opened,
+    ) -> Result<(), CameraError> {
+        let connection = match self.installation.connection() {
+            Ok(connection) => connection,
+            Err(error) => {
+                let text = "the PCIe connection of the frame grabber is unknown, so nothing \
+                            has checked whether it can carry all images";
+                opened.warnings.push(format!("{text}: {error}"));
+                return Ok(());
+            }
+        };
+        let layout = request.slot_layout(&opened.applied);
+        let layout = layout.ok_or_else(|| CameraError::failed("the images are too large"))?;
+        let images = layout.shapes().map(|(_, shape)| shape);
+        connection
+            .check(images, request.hardware.frame_rate_hz)
+            .map_err(CameraError::failed)?;
+        opened.warnings.extend(connection.warning());
+        Ok(())
     }
 
     /// Only with these settings and a high reference does the acknowledgement have
@@ -222,43 +253,38 @@ fn inspect(
     grabber: &impl FrameGrabber,
     channels: &Channels,
     name: CameraName,
-    camera: Connected<'_>,
-    rate_hz: f64,
+    channel: u32,
+    frame_rate_hz: f64,
 ) -> Result<CameraFacts, CameraError> {
-    let read = |parameter| {
-        let value = grabber.read(camera.channel, parameter);
-        value.map_err(|error| channels.error(error))
+    let read = |parameter: Parameter<f64, ReadOnly>| {
+        let value = grabber.read(channel, parameter);
+        let value = value.map_err(|error| channels.error(error))?;
+        if value.is_finite() && value > 0.0 {
+            return Ok(value);
+        }
+        let setting = parameter.name();
+        Err(CameraError::failed(format_args!(
+            "{name} reports the unusable {setting} {value}"
+        )))
     };
-    let mut highest_frame_rate_hz = f64::INFINITY;
-    for (parameter, limit) in [
-        (
-            RESULTING_ACQUISITION_FRAME_RATE,
-            "maximum_acquisition_rate_hz",
-        ),
-        (RESULTING_TRANSFER_FRAME_RATE, "maximum_transfer_rate_hz"),
-    ] {
-        let highest_hz: f64 = read(parameter)?;
-        if !(highest_hz.is_finite() && highest_hz > 0.0) {
-            return Err(CameraError::failed(format_args!(
-                "{name} reports the unusable {limit} {highest_hz} Hz"
-            )));
-        }
-        if rate_hz > highest_hz {
-            return Err(CameraError::failed(format_args!(
-                "{name} requested Frame Trigger rate {rate_hz} Hz exceeds applied {limit} \
-                 {highest_hz} Hz"
-            )));
-        }
-        highest_frame_rate_hz = highest_frame_rate_hz.min(highest_hz);
-    }
+    let exposure_us = grabber.read(channel, EXPOSURE_TIME);
+    let limits = CameraLimits {
+        sensor_hz: read(RESULTING_ACQUISITION_FRAME_RATE)?,
+        link_hz: read(RESULTING_TRANSFER_FRAME_RATE)?,
+        exposure_us: exposure_us.map_err(|error| channels.error(error))?,
+        readout_us: read(SENSOR_READOUT_TIME)?,
+    };
+    limits
+        .check(name, frame_rate_hz)
+        .map_err(CameraError::failed)?;
     let found = grabber.cameras();
-    let found = found.iter().find(|found| found.dma == camera.channel);
+    let found = found.iter().find(|found| found.dma == channel);
     let port = found.map_or(0, |found| found.port);
     Ok(CameraFacts {
         model: CAMERA_MODEL.to_owned(),
         connector: port as u8 + 1,
-        sensor_readout_us: read(SENSOR_READOUT_TIME)?,
-        highest_frame_rate_hz,
+        sensor_readout_us: limits.readout_us,
+        highest_frame_rate_hz: limits.highest_rate_hz(),
     })
 }
 

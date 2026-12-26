@@ -1,12 +1,12 @@
 //! What this program needs from the frame grabber. Tests put a fake in its place.
 
-use std::time::Instant;
+use std::{io, time::Instant};
 
 use basler_framegrabber::{
     Board, Camera, Count, Counter, Error, Frame, Image, OpenFailure, Parameter, Result, Wait,
     parameter::Setting,
 };
-use cam_recorder_camera_protocol::CameraError;
+use cam_recorder_camera_protocol::{BoardConnection, CameraError};
 
 use crate::gpio_bank::{self, GpioBank};
 
@@ -28,11 +28,14 @@ pub trait Installation: Send + 'static {
     /// The electrical settings of the front connector. The board keeps them, and only
     /// a tool of the vendor can read them.
     fn front_gpio_bank(&self, board_index: u64) -> std::result::Result<GpioBank, CameraError>;
+
+    /// How the board is connected to the computer.
+    fn connection(&self) -> io::Result<BoardConnection>;
 }
 
 /// A type of the library's parameters, whose readings can be kept.
-pub trait Readable: Setting<Reading: Clone + 'static> + 'static {}
-impl<T: Setting<Reading: Clone + 'static> + 'static> Readable for T {}
+pub trait Readable: Setting<Reading: Clone + Send + 'static> + 'static {}
+impl<T: Setting<Reading: Clone + Send + 'static> + 'static> Readable for T {}
 
 /// The methods of [`Board`], which describes them.
 pub trait FrameGrabber: Send + Sync + Sized + 'static {
@@ -41,17 +44,8 @@ pub trait FrameGrabber: Send + Sync + Sized + 'static {
         Self: 'a;
 
     fn cameras(&self) -> Vec<Camera>;
-    fn read<T: Readable, A>(
-        &self,
-        channel: u32,
-        parameter: Parameter<T, A>,
-    ) -> Result<T::Reading>;
-    fn write<T: Readable>(
-        &self,
-        channel: u32,
-        parameter: Parameter<T>,
-        value: T,
-    ) -> Result<()>;
+    fn read<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>) -> Result<T::Reading>;
+    fn write<T: Readable>(&self, channel: u32, parameter: Parameter<T>, value: T) -> Result<()>;
     fn clock_hz(&self, channel: u32) -> Result<u64>;
     fn counter(&self, channel: u32, counter: Counter) -> Result<Count>;
     fn count_missed_events(&self, channel: u32) -> Result<()>;
@@ -89,6 +83,10 @@ impl Installation for InstalledBoard {
     fn front_gpio_bank(&self, board_index: u64) -> std::result::Result<GpioBank, CameraError> {
         gpio_bank::read(board_index)
     }
+
+    fn connection(&self) -> io::Result<BoardConnection> {
+        BoardConnection::read()
+    }
 }
 
 impl FrameGrabber for Board {
@@ -98,20 +96,11 @@ impl FrameGrabber for Board {
         self.cameras().cloned().collect()
     }
 
-    fn read<T: Readable, A>(
-        &self,
-        channel: u32,
-        parameter: Parameter<T, A>,
-    ) -> Result<T::Reading> {
+    fn read<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>) -> Result<T::Reading> {
         self.read(channel, parameter)
     }
 
-    fn write<T: Readable>(
-        &self,
-        channel: u32,
-        parameter: Parameter<T>,
-        value: T,
-    ) -> Result<()> {
+    fn write<T: Readable>(&self, channel: u32, parameter: Parameter<T>, value: T) -> Result<()> {
         self.write(channel, parameter, value).map(drop)
     }
 

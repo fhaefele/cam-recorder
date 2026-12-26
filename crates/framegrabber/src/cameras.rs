@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use basler_framegrabber::{
-    Count, Counter, Result,
+    Count, Counter, Error,
     parameter::{
         FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, MISSING_CAMERA_FRAME_RESPONSE,
         TRIGGER_EXCEEDED_PERIOD_LIMITS, TRIGGER_STATE, TriggerState,
@@ -45,15 +45,18 @@ impl<G: FrameGrabber> RealCameras<G> {
         channel.ok_or_else(|| CameraError::NotPossibleNow(format!("{camera} is not open")))
     }
 
-    fn named<T>(&self, result: Result<T>) -> Result<T, CameraError> {
+    fn named<T>(&self, result: Result<T, Error>) -> Result<T, CameraError> {
         result.map_err(|error| self.channels.error(error))
     }
 
     fn count(&self, channel: u32, counter: Counter) -> CounterReading {
-        reading(self.grabber.counter(channel, counter), |count| match count {
-            Count::Valid(count) => CounterReading::Value(count.into()),
-            Count::Overflowed => CounterReading::Overflowed,
-        })
+        reading(
+            self.grabber.counter(channel, counter),
+            |count| match count {
+                Count::Valid(count) => CounterReading::Value(count.into()),
+                Count::Overflowed => CounterReading::Overflowed,
+            },
+        )
     }
 }
 
@@ -71,7 +74,10 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
     }
 
     fn stop_acquisition(&self) -> Result<(), CameraError> {
-        let stopped = self.channels.all().map(|channel| self.grabber.stop(channel));
+        let stopped = self
+            .channels
+            .all()
+            .map(|channel| self.grabber.stop(channel));
         self.named(stopped.fold(Ok(()), Result::and))
     }
 
@@ -158,7 +164,8 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
             FrontOutput::Ground
         };
         self.named(self.grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_1, signal))?;
-        if high && self.named(self.grabber.read(FRONT_CONNECTOR, FRONT_INPUTS))? & HIGH_REFERENCE == 0
+        if high
+            && self.named(self.grabber.read(FRONT_CONNECTOR, FRONT_INPUTS))? & HIGH_REFERENCE == 0
         {
             return Err(CameraError::failed(
                 "Front GPI1 known-high reference is low, so the acknowledgement is low as well",
