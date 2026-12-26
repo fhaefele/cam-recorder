@@ -267,7 +267,10 @@ mod tests {
     #[test]
     fn this_machine_answers() {
         assert!(ThisMachine.available_memory_bytes().unwrap() > 0);
-        assert!(ThisMachine.free_disk_bytes(Path::new("/")).is_ok());
+        // The root file system may be read-only.
+        if let Err(error) = ThisMachine.free_disk_bytes(Path::new("/")) {
+            assert_eq!(error.kind(), io::ErrorKind::ReadOnlyFilesystem);
+        }
 
         let missing = Path::new("/no/such/directory");
         let error = Available::measure(&ThisMachine, missing).unwrap_err();
