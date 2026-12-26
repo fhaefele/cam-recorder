@@ -245,8 +245,9 @@ impl Images {
     }
 }
 
+/// The number is not a position, which counts lost frames too.
 fn never_written(row: u64) -> String {
-    format!("image {row} or a part of it was never written")
+    format!("stored image {row}, counted from 0, or a part of it was never written")
 }
 
 /// Names images that are missing, which are in order.
@@ -275,8 +276,11 @@ fn name_missing(images: impl Iterator<Item = Range<u64>>) -> Option<String> {
         last => format!("{}-{last}", run.start),
     });
     let names = names.collect::<Vec<_>>().join(", ");
-    (!names.is_empty())
-        .then(|| format!("images {names}{and_others} or parts of them were never written"))
+    (!names.is_empty()).then(|| {
+        format!(
+            "stored images {names}{and_others}, counted from 0, or parts of them were never written"
+        )
+    })
 }
 
 /// No part of the file can belong to two places. Then a wrong address in an
@@ -511,11 +515,12 @@ mod tests {
         let missing = |rows: &[u64]| name_missing(rows.iter().map(|&row| row..row + 1));
         assert_eq!(missing(&[]), None);
         let text = missing(&[0, 2, 3, 4, 6, 7]).unwrap();
-        let expected = "images 0, 2-4, 6-7 or parts of them were never written";
+        let expected =
+            "stored images 0, 2-4, 6-7, counted from 0, or parts of them were never written";
         assert_eq!(text, expected);
         let every_second: Vec<_> = (0..100).map(|index| 2 * index).collect();
         let text = missing(&every_second).unwrap();
-        let end = "28, 30 and others or parts of them were never written";
+        let end = "28, 30 and others, counted from 0, or parts of them were never written";
         assert!(text.ends_with(end), "{text}");
     }
 

@@ -320,3 +320,30 @@ fn pipes_and_devices_are_refused_without_waiting() {
         assert_eq!(problem.unwrap(), "a recording must be a regular file");
     }
 }
+
+/// A dataset has its size twice, as its shape and type and as stored bytes.
+#[test]
+fn settings_are_never_cut_short() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        // The width of the text.
+        assert_eq!(bytes[6372], 61);
+        bytes[6372] ^= 32;
+    });
+    let problem = "the stored value does not have its declared size";
+    let error = copy.open().effective_toml().unwrap_err();
+    assert!(error.ends_with(problem), "{error}");
+    let place = "/Video/recording/configuration/effective-session.toml";
+    assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
+}
+
+/// The new name keeps the order of the members.
+#[test]
+fn a_part_with_a_damaged_name_is_not_taken_for_a_missing_one() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        assert_eq!(&bytes[27288..27298], b"accounting");
+        bytes[27297] ^= 1;
+    });
+    let problem = "/Video/Camera_1: unexpected member accountinf";
+    assert_eq!(copy.problems(), [problem]);
+    assert!(Report::new(&copy.path).has_errors());
+}
