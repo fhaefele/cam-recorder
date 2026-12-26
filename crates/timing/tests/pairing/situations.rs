@@ -6,7 +6,7 @@ use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
     GroupStatus, Inconclusive, InvalidSegment, MissingFrames, OtherCapture, PairingFault,
     PairingFaultCause, PairingMonitor, PulseRun, QuietBoundary, SegmentProof, Unsettled,
-    WrongBaseline, capture_deadline,
+    UnsettledReason, WrongBoundary, capture_deadline,
 };
 
 use crate::simulator::{Camera, Deviation, Rig, Run};
@@ -846,18 +846,32 @@ fn counts_that_do_not_belong_to_the_groups_prove_nothing() {
     let (mut run, _, _) = play(&rig);
     shorter.stop(&mut run);
     assert_eq!(judge(START..last + 1, &run), SegmentProof::Refuted);
+}
 
-    let mut more_cameras = Rig::at(200.0, vec![Camera::steady(last + 1); 3]);
-    more_cameras.capture = rig.capture;
+#[test]
+fn a_final_reading_of_other_cameras_is_refused_and_a_right_one_still_decides() {
+    // Camera 1 skips the last pulse, so nothing but the counts can show it.
+    let all = START + 13;
+    let skipping = Camera::steady(all).skipping(&[all - 1]);
+    let rig = Rig::at(200.0, vec![Camera::steady(all), skipping]);
+    let segment = START..all - 1;
     let (mut run, _, _) = play(&rig);
-    more_cameras.stop(&mut run);
+    for counts in [&[all - 1; 3][..], &[all]] {
+        let refused = run.try_to_stop(all, counts);
+        assert_eq!(
+            refused,
+            Err(WrongBoundary::OtherCameras {
+                counted_cameras: counts.len(),
+                cameras: 2,
+            })
+        );
+        assert_eq!(run.audit(), None);
+        assert_eq!(judge(segment.clone(), &run), SegmentProof::Proven);
+    }
     assert_eq!(
-        run.audit(),
-        Some(&AuditDecision::Inconclusive(
-            Inconclusive::FramesNotComparable
-        ))
+        judge_after_the_stop(segment, &mut run, &rig),
+        SegmentProof::Refuted
     );
-    assert_eq!(judge(START..last + 1, &run), SegmentProof::Open);
 }
 
 #[test]
@@ -931,7 +945,13 @@ fn a_baseline_of_other_cameras_or_another_capture_is_refused() {
     };
     let settled = |earlier, later| QuietBoundary::settled(&reading(earlier), reading(later));
     let (own, other) = (CaptureId(8), CaptureId(7));
-    assert_eq!(settled(other, own), Err(Unsettled::DifferentCaptures));
+    assert_eq!(
+        settled(other, own),
+        Err(Unsettled {
+            capture: own,
+            reason: UnsettledReason::DifferentCaptures { earlier: other },
+        })
+    );
     let rate = FrameRate::from_hz(200.0).unwrap();
     let begin = |cameras: &[CameraTiming], capture| {
         let baseline = settled(capture, capture).unwrap();
@@ -941,11 +961,11 @@ fn a_baseline_of_other_cameras_or_another_capture_is_refused() {
     let error = begin(&[timing; 2], own).unwrap();
     assert_eq!(
         error.to_string(),
-        "the frame counts before the start are for 1 cameras, not for 2"
+        "the frame counts are for 1 cameras, not for 2"
     );
     assert_eq!(
         begin(&[timing], other),
-        Some(WrongBaseline::OtherCapture(OtherCapture {
+        Some(WrongBoundary::OtherCapture(OtherCapture {
             expected: own,
             received: other,
         }))
@@ -1004,6 +1024,23 @@ fn a_segment_cannot_be_judged_by_another_run() {
     assert_eq!(judge(22..23, &other_run), SegmentProof::Proven);
     // Groups of two runs make no segment.
     assert!(other_run.segment(20..21).through(&segment).is_err());
+}
+
+#[test]
+fn a_boundary_of_another_capture_that_did_not_settle_changes_nothing() {
+    let (mut run, _) = settled(START + 5);
+    let own = run.segment(0..1).capture();
+    let other = CaptureId(u64::MAX);
+    let refused = Err(WrongBoundary::OtherCapture(OtherCapture {
+        expected: own,
+        received: other,
+    }));
+    let queued = UnsettledReason::FramesQueued { camera: 0 };
+    let mixed = UnsettledReason::DifferentCaptures { earlier: other };
+    for (capture, reason) in [(other, queued), (own, mixed)] {
+        assert_eq!(run.give_up(Unsettled { capture, reason }), refused);
+        assert_eq!(run.audit(), None);
+    }
 }
 
 #[test]

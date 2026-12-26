@@ -29,9 +29,9 @@ pub use pairing::{
 };
 pub use pulses::{
     AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, Inconclusive, PulseCountError,
-    QuietBoundary, Unsettled,
+    QuietBoundary, Unsettled, UnsettledReason,
 };
-pub use run::{InvalidSegment, PulseRun, ReceivedGroup, SegmentProof, WrongBaseline};
+pub use run::{InvalidSegment, PulseRun, ReceivedGroup, SegmentProof, WrongBoundary};
 pub use transport::{
     CounterIncrease, CounterReading, CounterSample, EventCount, PulseRole, TransportCounter,
     TransportFault, TransportMonitor, TransportReport, Unobservable, UnobservableReason,

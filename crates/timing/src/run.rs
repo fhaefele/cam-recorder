@@ -46,19 +46,19 @@ impl fmt::Display for InvalidSegment {
 
 impl std::error::Error for InvalidSegment {}
 
-/// The baseline cannot be the one of this run.
+/// The counts cannot be those of this run. They were refused and have changed nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WrongBaseline {
+pub enum WrongBoundary {
     OtherCapture(OtherCapture),
-    /// It does not count the frames of exactly the cameras of the run, so their frames
-    /// could never be compared with the pulses.
+    /// They are not for exactly the cameras of the run, so nobody knows which camera
+    /// received which number of frames.
     OtherCameras {
         counted_cameras: usize,
         cameras: usize,
     },
 }
 
-impl fmt::Display for WrongBaseline {
+impl fmt::Display for WrongBoundary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::OtherCapture(other) => other.fmt(f),
@@ -67,13 +67,34 @@ impl fmt::Display for WrongBaseline {
                 cameras,
             } => write!(
                 f,
-                "the frame counts before the start are for {counted_cameras} cameras, not for {cameras}"
+                "the frame counts are for {counted_cameras} cameras, not for {cameras}"
             ),
         }
     }
 }
 
-impl std::error::Error for WrongBaseline {}
+impl std::error::Error for WrongBoundary {}
+
+impl From<OtherCapture> for WrongBoundary {
+    fn from(other: OtherCapture) -> Self {
+        Self::OtherCapture(other)
+    }
+}
+
+impl WrongBoundary {
+    fn check(boundary: &QuietBoundary, capture: CaptureId, cameras: usize) -> Result<(), Self> {
+        capture.accept(boundary.capture())?;
+        let counted_cameras = boundary.camera_count();
+        if counted_cameras == cameras {
+            Ok(())
+        } else {
+            Err(Self::OtherCameras {
+                counted_cameras,
+                cameras,
+            })
+        }
+    }
+}
 
 /// A group that a [`PulseRun`] has taken.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +116,16 @@ pub struct ReceivedGroup {
 /// [`CaptureId`] of the start that it belongs to, and so do the [groups](CaptureGroups) of a
 /// segment. Anything that names another one is refused and changes nothing, so a caller can
 /// drop it and go on.
+///
+/// # What the counts add
+///
+/// - *While the pulses run,* the timestamps alone prove a segment. This leaves a gap: they
+///   [cannot show every skip](PairingMonitor#what-timestamps-cannot-show), so a wrong
+///   segment can be proven, and published, before the counts are compared.
+/// - *At the stop* the counts can prove segments that are still open, and refute any.
+/// - *If the final reading is refused or never succeeds,* the counts say nothing. They
+///   prove no segment, and segments that the timestamps have proven stay proven, with the
+///   same gap.
 ///
 /// ```compile_fail,E0382
 /// # use cam_recorder_timing::{CameraTiming, CaptureId, FrameRate, PulseRun, QuietBoundary};
@@ -129,17 +160,10 @@ impl PulseRun {
         rate: FrameRate,
         cameras: &[CameraTiming],
         baseline: QuietBoundary,
-    ) -> Result<Self, WrongBaseline> {
+    ) -> Result<Self, WrongBoundary> {
         let pairing = PairingMonitor::new(rate, cameras);
-        let (counted_cameras, cameras) = (baseline.camera_count(), cameras.len());
-        let own = capture.accept(baseline.capture());
-        own.map_err(WrongBaseline::OtherCapture)?;
-        if counted_cameras != cameras {
-            return Err(WrongBaseline::OtherCameras {
-                counted_cameras,
-                cameras,
-            });
-        }
+        let cameras = cameras.len();
+        WrongBoundary::check(&baseline, capture, cameras)?;
         Ok(Self {
             capture,
             pairing,
@@ -195,14 +219,15 @@ impl PulseRun {
     /// The first boundary decides and a second one changes nothing. If
     /// [`QuietBoundary::settled`] fails, read again and repeat it until the program
     /// gives up, and only then pass its error on. A boundary that is reached after all
-    /// still decides.
+    /// still decides. One that is refused does not.
     pub fn stop(
         &mut self,
         end: Result<QuietBoundary, Unsettled>,
         elapsed: Duration,
-    ) -> Result<&AuditDecision, OtherCapture> {
-        if let Ok(end) = &end {
-            self.capture.accept(end.capture())?;
+    ) -> Result<&AuditDecision, WrongBoundary> {
+        match &end {
+            Ok(end) => WrongBoundary::check(end, self.capture, self.observed.len())?,
+            Err(unsettled) => unsettled.accepted_by(self.capture)?,
         }
         let decided = self.audit.take().filter(|audit| {
             !matches!(
@@ -228,18 +253,21 @@ impl PulseRun {
     /// integrity fault of its own. It also casts doubt on segments of this run that are
     /// already published.
     ///
-    /// It is a contradiction if
+    /// The readings of the counter allow certain numbers of pulses, and the frames of each
+    /// camera a range. It is a contradiction if no number fits all of them.
     ///
-    /// - the readings at the baseline and at the stop count fewer frames of a camera than
-    ///   the run has observed, or
-    /// - no number of pulses fits the frames of all cameras. Each camera may miss as many
-    ///   frames as the fault states in [`missing`](PairingFault::missing), and without a
-    ///   range there or without a fault none.
+    /// - **Counter.** Without an error it is one number. If the counter may have [wrapped
+    ///   unnoticed](PulseCountError::AmbiguousGap) or a reading could not be true, it is
+    ///   every number with which the counter shows the final value, but none below the
+    ///   pulses that were already counted. If the final value or the one of the baseline
+    ///   does not fit the counter, it is any number from these pulses on.
+    /// - **Camera.** It is the frames received between the baseline and the stop and as many
+    ///   more as the fault states in [`missing`](PairingFault::missing), and without a
+    ///   range there or without a fault none. If a fault has taken the proof of confirmed
+    ///   groups away, no frame may be missing, because the skip may have come before them.
+    ///   If fewer frames were received than the run has observed, there is no such number.
     ///
-    /// If the counter may have [wrapped unnoticed](PulseCountError::AmbiguousGap), every
-    /// number of wraps is tried. If the number of pulses is unknown, the cameras are only
-    /// compared with each other. If a fault has taken the proof of confirmed groups away,
-    /// no frame may be missing, because the skip may have come before them.
+    /// Without an accepted reading at the stop there is nothing to compare.
     pub fn has_contradiction(&self) -> bool {
         let fault = self.pairing.fault();
         let lost_proof = fault.is_some_and(|fault| !fault.keeps_confirmed);

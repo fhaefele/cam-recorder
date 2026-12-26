@@ -5,7 +5,9 @@
 
 use std::collections::BTreeSet;
 
-use cam_recorder_timing::{Delivery, MissingFrames, PairingFault, PairingMonitor, SegmentProof};
+use cam_recorder_timing::{
+    Delivery, InvalidSegment, MissingFrames, PairingFault, PairingMonitor, SegmentProof,
+};
 use proptest::{prelude::*, sample::Index};
 
 use crate::{
@@ -398,6 +400,34 @@ proptest! {
         if let Some(torn) = torn {
             prop_assert!(run.has_contradiction(), "{fault:?}");
             prop_assert_eq!(run.judge(torn..torn + 1), Ok(SegmentProof::Refuted));
+        }
+    }
+
+    #[test]
+    fn two_runs_cannot_exchange_any_evidence(one in trouble(), other in trouble()) {
+        let (mut mixed, (alone, _)) = (one.rig.begin(), one.play());
+        let (mut other_run, _) = other.play();
+        other.stop_truthfully(&mut other_run);
+        let foreign = other.deliveries();
+        for (index, group) in one.deliveries().iter().enumerate() {
+            mixed.refuse_evidence_of(&other_run, foreign.get(index));
+            if mixed.observe(group).is_err() {
+                break;
+            }
+        }
+        mixed.refuse_evidence_of(&other_run, foreign.last());
+        prop_assert_eq!(mixed.audit(), None);
+        prop_assert_eq!(mixed.pairing().fault(), alone.pairing().fault());
+        let received = mixed.pairing().received_groups();
+        prop_assert_eq!(received, alone.pairing().received_groups());
+        for group in 0..received {
+            let group = group..group + 1;
+            prop_assert_eq!(mixed.judge(group.clone()), alone.judge(group));
+        }
+        for group in 0..other_run.pairing().received_groups() {
+            let segment = other_run.segment(group..group + 1);
+            let judged = mixed.judge_segment(&segment);
+            prop_assert!(matches!(judged, Err(InvalidSegment::OtherCapture(_))));
         }
     }
 
