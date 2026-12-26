@@ -12,7 +12,7 @@ use clap::{
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     path::{Component, PathBuf},
     process::ExitCode,
 };
@@ -243,8 +243,7 @@ impl Wish {
         let document = match self.answer {
             Answer::Text => {
                 if let Some(usage) = usage {
-                    // The message below is more important and decides the exit code.
-                    let _ = writeln!(io::stderr(), "Usage: {usage}\n");
+                    console::tell(&format!("Usage: {usage}\n"));
                 }
                 return console::fail(&line, false, self.color);
             }

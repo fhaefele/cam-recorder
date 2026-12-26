@@ -40,6 +40,6 @@ pub use log::{
     ReadLimits, Record, SessionEnd, SessionLog, UnknownEnd,
 };
 pub use outcome::{Failure, Outcome, Severity, error_text};
-pub use report::{deliver_failure, deliver_report};
+pub use report::{deliver_failure, deliver_report, write as write_text};
 pub use status::{EventRenderer, RecordStatus, StatusStream, usage_error_event};
 pub use style::{ColorChoice, Role, Style, one_line};
