@@ -1,5 +1,6 @@
 //! The JSON report. Its keys are read by scripts, so they only change together
-//! with `report_format_version`.
+//! with `report_format_version`. Version 1 of a report about a session is the one
+//! of the earlier recorder. The report about a single file has its own versions.
 
 use crate::{
     Condition, Excerpt, Facts, Incident, OtherRole, Outcome, RecordingReport, RequestReport,
@@ -18,7 +19,9 @@ pub(crate) fn document(report: &RunReport, command: &impl Serialize) -> String {
 struct Document<'a, C> {
     report_format_version: u32,
     kind: &'static str,
-    path: String,
+    /// All paths are nothing if they are no Unicode, because no text can open
+    /// such a file.
+    path: Option<&'a str>,
     outcome: Outcome,
     /// Something in the directory changed while the report was made.
     changed_during_inspection: bool,
@@ -44,13 +47,18 @@ fn is_zero(count: &u64) -> bool {
     *count == 0
 }
 
+fn path_of(report: &RunReport, name: &str) -> Option<String> {
+    let path = report.path.join(name);
+    path.into_os_string().into_string().ok()
+}
+
 impl<'a, C> Document<'a, C> {
     fn new(report: &'a RunReport, command: &'a C) -> Self {
         let requests = report.requests.iter().enumerate();
         Self {
-            report_format_version: 1,
+            report_format_version: 2,
             kind: "session",
-            path: report.path.display().to_string(),
+            path: report.path.to_str(),
             outcome: report.outcome(),
             changed_during_inspection: report.changed,
             summary: Summary::new(report),
@@ -62,7 +70,11 @@ impl<'a, C> Document<'a, C> {
                 .iter()
                 .map(|file| Artifact::new(report, file))
                 .collect(),
-            other_files: report.other_files.iter().map(Other::new).collect(),
+            other_files: report
+                .other_files
+                .iter()
+                .map(|file| Other::new(report, file))
+                .collect(),
             runtime: Runtime::new(report),
             errors: &report.problems.errors.kept,
             warnings: &report.problems.warnings.kept,
@@ -93,6 +105,12 @@ struct Summary<'a> {
     /// The words that the files themselves say, whether or not they are right.
     publication_counts: Tally,
     capture_complete_count: u64,
+    /// What the files say of themselves. A recording that this report calls
+    /// doubtful is among the valid ones here, see `request_states`.
+    valid_count: u64,
+    invalid_count: u64,
+    /// Files that do not say it, or that cannot be read.
+    validity_unavailable_count: u64,
     stored_frame_count: u64,
     stored_frame_count_complete: bool,
     total_size_bytes: u64,
@@ -114,6 +132,7 @@ impl<'a> Summary<'a> {
         let count = |holds: &dyn Fn(&RecordingReport) -> bool| {
             files.iter().filter(|file| holds(file)).count() as u64
         };
+        let says_valid = |file: &RecordingReport| file.condition.facts()?.valid;
         let mut publication_counts = Tally::default();
         for file in &files {
             let facts = file.condition.facts();
@@ -139,6 +158,9 @@ impl<'a> Summary<'a> {
             capture_complete_count: facts()
                 .filter(|facts| facts.capture_complete == Some(true))
                 .count() as u64,
+            valid_count: count(&|file| says_valid(file) == Some(true)),
+            invalid_count: count(&|file| says_valid(file) == Some(false)),
+            validity_unavailable_count: count(&|file| says_valid(file).is_none()),
             stored_frame_count,
             stored_frame_count_complete: is_sum_right
                 && files.iter().all(|file| frames(file).is_some()),
@@ -155,8 +177,10 @@ struct Request<'a> {
     event_id: &'a str,
     state: RequestState,
     reason: Option<&'a str>,
-    /// The name of its file in the directory.
+    /// The name of its file in the directory, which can differ from the reserved
+    /// one.
     file: Option<&'a str>,
+    path: Option<String>,
     /// Whether the line that accepts it was read.
     accepted: bool,
     /// The first line of the log about it.
@@ -176,11 +200,15 @@ impl<'a> Request<'a> {
         let logged = &report.log.history.requests[index];
         let segment = logged.recording.segment();
         let acceptance = logged.acceptance.as_ref();
+        let file = request.file.map(|file| &report.recordings[file]);
         Self {
             event_id: &request.event_id,
             state: request.state,
             reason: request.reason.as_deref(),
-            file: request.file.map(|file| &*report.recordings[file].name),
+            file: file.map(|file| &*file.name),
+            path: file
+                .filter(|file| file.is_name_exact)
+                .and_then(|file| path_of(report, &file.name)),
             accepted: acceptance.is_some(),
             line: logged.line,
             source: acceptance.map(|acceptance| &acceptance.source),
@@ -202,6 +230,7 @@ impl<'a> Request<'a> {
 #[derive(Serialize)]
 struct Artifact<'a> {
     name: &'a str,
+    path: Option<String>,
     size_bytes: Option<u64>,
     role: &'static str,
     /// The request that the role refers to.
@@ -259,6 +288,10 @@ impl<'a> Artifact<'a> {
         };
         Self {
             name: &file.name,
+            path: file
+                .is_name_exact
+                .then(|| path_of(report, &file.name))
+                .flatten(),
             size_bytes: file.bytes,
             role: file.role.as_str(),
             event_id: request.map(|request| &*report.requests[request].event_id),
@@ -315,6 +348,7 @@ impl<'a> StoredFacts<'a> {
 #[derive(Serialize)]
 struct Other<'a> {
     name: &'a str,
+    path: Option<String>,
     size_bytes: Option<u64>,
     role: &'static str,
     /// Of a settings file: whether it holds what the session applied.
@@ -327,13 +361,17 @@ struct Other<'a> {
 }
 
 impl<'a> Other<'a> {
-    fn new(file: &'a crate::OtherFile) -> Self {
+    fn new(report: &RunReport, file: &'a crate::OtherFile) -> Self {
         let settings = match &file.role {
             OtherRole::Settings(state) => Some(state),
             _ => None,
         };
         Self {
             name: &file.name,
+            path: file
+                .is_name_exact
+                .then(|| path_of(report, &file.name))
+                .flatten(),
             size_bytes: file.bytes,
             role: match &file.role {
                 OtherRole::Log => "log",
@@ -359,7 +397,7 @@ impl<'a> Other<'a> {
 /// What the log says.
 #[derive(Serialize)]
 struct Runtime<'a> {
-    path: &'static str,
+    path: Option<String>,
     available: bool,
     size_bytes: Option<u64>,
     /// The version of a log that was not read because of it.
@@ -392,11 +430,19 @@ struct Revision<'a> {
     configuration_revision: u64,
     configuration_sha256: &'a Excerpt,
     requested_configuration_sha256: Option<&'a Excerpt>,
+    fps: Option<f64>,
+    pre_trigger_frames: Option<u64>,
+    post_trigger_frames: Option<u64>,
 }
 
+/// One or more lines that tell of the same problem.
 #[derive(Serialize)]
 struct Failure<'a> {
     line: u64,
+    monotonic_ns: u64,
+    last_line: u64,
+    last_monotonic_ns: u64,
+    count: u64,
     acquisition_index: u64,
     event: &'static str,
     kind: Option<&'a str>,
@@ -421,7 +467,7 @@ impl<'a> Runtime<'a> {
         let revisions = revisions.map(|(&revision, settings)| Revision::new(revision, settings));
         let version = history.other_version.as_ref();
         Self {
-            path: crate::directory::LOG_NAME,
+            path: path_of(report, crate::directory::LOG_NAME),
             available: log.absence.is_none(),
             size_bytes: log.state.as_ref().map(|state| state.bytes),
             unsupported_event_version: version.map(|version| version.as_deref().unwrap_or("none")),
@@ -454,6 +500,9 @@ impl<'a> Revision<'a> {
             configuration_revision,
             configuration_sha256: &settings.sha256,
             requested_configuration_sha256: settings.requested_sha256.as_ref(),
+            fps: settings.capture.frame_rate_hz,
+            pre_trigger_frames: settings.capture.pre_trigger_frames,
+            post_trigger_frames: settings.capture.post_trigger_frames,
         }
     }
 }
@@ -462,6 +511,10 @@ impl<'a> Failure<'a> {
     fn new(incident: &'a Incident) -> Self {
         Self {
             line: incident.line,
+            monotonic_ns: incident.time.0,
+            last_line: incident.last_line,
+            last_monotonic_ns: incident.last_time.0,
+            count: incident.count,
             acquisition_index: incident.acquisition.get(),
             event: incident.event,
             kind: incident.kind.as_deref(),

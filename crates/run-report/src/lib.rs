@@ -153,6 +153,8 @@ pub struct RequestReport {
 /// A file with the name of a recording.
 pub struct RecordingReport {
     pub name: String,
+    /// Not if the name is no Unicode. Then `name` cannot open the file.
+    pub is_name_exact: bool,
     pub bytes: Option<u64>,
     pub role: FileRole,
     pub condition: Condition,
@@ -161,6 +163,8 @@ pub struct RecordingReport {
 /// Any other entry of the directory.
 pub struct OtherFile {
     pub name: String,
+    /// Not if the name is no Unicode. Then `name` cannot open the file.
+    pub is_name_exact: bool,
     pub bytes: Option<u64>,
     pub role: OtherRole,
 }
@@ -230,6 +234,7 @@ impl RunReport {
         });
         let recordings = candidates.into_iter().zip(files).zip(bytes);
         let recordings = recordings.map(|((candidate, role), bytes)| RecordingReport {
+            is_name_exact: candidate.name.is_some(),
             name: candidate.shown_name,
             bytes,
             role,
@@ -519,6 +524,7 @@ fn inspect(
             }),
         };
         others.push(OtherFile {
+            is_name_exact: name.to_str().is_some(),
             name: shown_name,
             bytes,
             role,

@@ -2,6 +2,7 @@
 
 mod doubts;
 mod incidents;
+mod json;
 mod log;
 mod properties;
 mod run;

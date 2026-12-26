@@ -33,7 +33,7 @@ fn a_run_with_only_valid_recordings_is_complete() {
     assert!(report.errors().is_empty() && report.warnings().is_empty());
     let report = document(&report);
     assert_eq!(report["kind"], "session");
-    assert_eq!(report["report_format_version"], 1);
+    assert_eq!(report["report_format_version"], 2);
     assert_eq!(report["outcome"], "complete");
     assert_eq!(
         report["runtime"]["request_decisions"],
