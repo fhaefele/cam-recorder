@@ -15,7 +15,7 @@ use std::{
 
 use cam_recorder_config::{DeclaredSession, KeyboardBinding};
 use cam_recorder_requests::{
-    Input, Keyboard, MonotonicNanos, RecordingRequest, StopCause, StopSignals,
+    Input, Keyboard, MonotonicNanos, RecordingRequest, Step, StopCause, StopSignals,
 };
 use rustix::{
     fs::{Mode, OFlags, open},
@@ -155,6 +155,9 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
         }
         Ok(())
     })?;
+    if !signals.is_stopping() {
+        return Err("the stop was not noted".into());
+    }
     match keyboard.close() {
         Ok(()) => report("closed"),
         Err(error) => report(format!("not closed: {error}")),
@@ -175,7 +178,13 @@ fn sessions() {
         let (signals, inputs) = StopSignals::install().unwrap();
         // SAFETY: The signal has a handler.
         let terminate = || assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        let endless = || Step::start("endless", || thread::sleep(Duration::MAX)).unwrap();
+        let step = Step::start("step", || 7).unwrap();
+        assert_eq!(step.unless_stopped(&signals).unwrap(), 7);
         terminate();
+        // Before anybody has read the input.
+        assert!(signals.is_stopping());
+        assert!(endless().unless_stopped(&signals).is_err());
         let Input::Stop(stop) = inputs.recv().unwrap() else {
             panic!("no stop");
         };
@@ -188,6 +197,7 @@ fn sessions() {
 
         let (signals, inputs) = StopSignals::install().unwrap();
         thread::sleep(Duration::from_micros(200));
+        assert!(!signals.is_stopping());
         drop(signals);
         assert_eq!(inputs.iter().count(), 0);
     }

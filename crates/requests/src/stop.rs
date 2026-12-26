@@ -34,8 +34,8 @@ use crate::{
 /// with `&` makes it ignore `SIGINT` until then. Nothing in here waits for a disk or a
 /// terminal. [`Step`](crate::Step) is for what does.
 ///
-/// Also install it before other threads start. They inherit that faults are not blocked, without
-/// which the terminal would not come back after one.
+/// Also install it before other threads start. They inherit that faults are not blocked,
+/// without which the terminal would not come back after one.
 ///
 /// `SIGHUP` stays ignored if it was ignored when the program started, as `nohup`
 /// does.
