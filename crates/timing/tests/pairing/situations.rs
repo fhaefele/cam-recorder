@@ -730,6 +730,26 @@ fn only_a_fault_that_accounts_for_the_missing_frames_excuses_a_mismatch() {
 }
 
 #[test]
+fn groups_resolved_by_the_group_of_a_skip_are_confirmed() {
+    // Camera 0 is on time again in the group that reveals the skip of camera 1.
+    let skip = START + 23;
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(START + 63).delayed(skip - 3, [4_500_000, 4 * MS, 3_500_000, 3 * MS]),
+            Camera::steady(START + 63).skipping(&[skip]),
+        ],
+    );
+    let (monitor, _, fault) = run(&rig);
+    assert_eq!(fault.unwrap().first_group() as usize, skip);
+    assert_eq!(confirmed(&monitor), START..skip);
+    assert_eq!(
+        judge(START..skip, &monitor, &rig.audit()),
+        SegmentProof::Proven
+    );
+}
+
+#[test]
 fn a_missing_timestamp_excuses_no_mismatch() {
     let rig = Rig::at(
         200.0,

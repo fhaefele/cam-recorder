@@ -431,6 +431,9 @@ impl PairingMonitor {
             .min();
         if let Some((cause, missing)) = self.fault_cause(too_early, &runs) {
             let first = first_open.unwrap_or(index);
+            if !too_early {
+                self.confirmed_end = self.confirmed_end.max(first);
+            }
             let groups = self.open.iter().filter(|group| group.index >= first);
             return Err(PairingFault {
                 cause,
