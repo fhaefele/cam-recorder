@@ -140,12 +140,6 @@ impl Cameras for Simulated {
         if let Some(bytes) = self.scenario.number("camera-bytes") {
             status.camera_output(&"\u{1b}".repeat(bytes as usize));
         }
-        for _ in 0..self.scenario.number("worker-panics").unwrap_or(0) {
-            let worker = thread::Builder::new().name("worker".into());
-            let worker = worker.spawn(|| panic!("a synthetic\n\u{1b}[2Jfault"));
-            let joined = worker.map(thread::JoinHandle::join);
-            assert!(matches!(joined, Ok(Err(_))));
-        }
         let plan = session::Plan {
             segments: self.scenario.number("segments").unwrap_or(1),
             last_is_invalid: self.scenario.has("last-invalid"),
@@ -156,6 +150,12 @@ impl Cameras for Simulated {
             while self.scenario.has("until-stop")
                 && !matches!(controls.inputs.recv(), Ok(Input::Stop(_)) | Err(_))
             {}
+            for _ in 0..self.scenario.number("worker-panics").unwrap_or(0) {
+                let worker = thread::Builder::new().name("worker".into());
+                let worker = worker.spawn(|| panic!("a synthetic\n\u{1b}[2Jfault"));
+                let joined = worker.map(thread::JoinHandle::join);
+                assert!(matches!(joined, Ok(Err(_))));
+            }
         };
         let finished = session::record(&session, &plan, wait, status);
         let finished = finished.map_err(|error| problem(&error))?;

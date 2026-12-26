@@ -97,7 +97,8 @@ impl DiscoveryError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordError {
     pub problem: RecordProblem,
-    /// Empty if there is nothing to add, for example after Ctrl+C.
+    /// Empty if there is nothing to add, for example after Ctrl+C. For the
+    /// causes of an error, use [`error_text`](cam_recorder_events::error_text).
     pub reason: String,
     pub diagnostic: Option<Diagnostic>,
 }

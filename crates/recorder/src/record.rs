@@ -5,7 +5,7 @@ use crate::{
     session::{invalid, load_session},
 };
 use cam_recorder_cli::{ColorArgument, console, path};
-use cam_recorder_events::{EventRenderer, Failure, RecordStatus, StatusStream, Style};
+use cam_recorder_events::{EventRenderer, Failure, RecordStatus, StatusStream, Style, error_text};
 use cam_recorder_requests::{Keyboard, StopSignals};
 use clap::Args;
 use std::{
@@ -108,7 +108,7 @@ fn record(
     let session = load_session(&arguments.config)?;
     if session.session.settings().recording.keyboard_enabled {
         // Better now than after the cameras were opened.
-        Keyboard::check(io::stdin()).map_err(|error| invalid(error, None))?;
+        Keyboard::check(io::stdin()).map_err(|error| invalid(error_text(&error), None))?;
     }
     Ok(cameras.record(session, controls, status)?)
 }

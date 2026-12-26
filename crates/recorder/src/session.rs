@@ -1,7 +1,7 @@
 //! Loading the session TOML of `check` and `record`.
 
 use cam_recorder_config::{Actual, ConfigError, LoadProblem, LoadedSession, load};
-use cam_recorder_events::{Diagnostic, Failure, Outcome, Scalar};
+use cam_recorder_events::{Diagnostic, Failure, Outcome, Scalar, error_text};
 use num_bigint::BigInt;
 use std::path::Path;
 
@@ -12,7 +12,7 @@ pub(crate) fn load_session(path: &Path) -> Result<LoadedSession, Failure> {
             LoadProblem::Config(problem) => diagnostic(problem),
             LoadProblem::Read(_) | LoadProblem::Changed => None,
         };
-        invalid(error, diagnostic)
+        invalid(error_text(&error), diagnostic)
     })?;
     loaded
         .session
