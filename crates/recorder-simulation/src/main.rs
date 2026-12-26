@@ -16,6 +16,7 @@ use cam_recorder::{
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::RecordStatus;
 use cam_recorder_requests::{Input, Keyboard};
+use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use serde_json::json;
 use std::{collections::BTreeMap, env, ffi::OsString, io, process::ExitCode, thread};
 
@@ -140,6 +141,11 @@ impl Cameras for Simulated {
         if let Some(bytes) = self.scenario.number("camera-bytes") {
             status.camera_output(&"\u{1b}".repeat(bytes as usize));
         }
+        if self.scenario.has("aborts") {
+            // No report of the system about a crash that is wanted.
+            let _ = set_dumpable_behavior(DumpableBehavior::NotDumpable);
+            called_by_a_library();
+        }
         let plan = session::Plan {
             segments: self.scenario.number("segments").unwrap_or(1),
             last_is_invalid: self.scenario.has("last-invalid"),
@@ -168,6 +174,11 @@ impl Cameras for Simulated {
         }
         Ok(finished)
     }
+}
+
+/// Rust ends the process if a function that C can call panics.
+extern "C" fn called_by_a_library() {
+    panic!("a synthetic fault in a callback");
 }
 
 fn camera(serial: &str, port: u32) -> Camera {

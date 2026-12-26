@@ -177,6 +177,18 @@ fn a_panic_is_a_failure_with_a_reason() {
     assert!(errors.ends_with("(2 lines left out here)\n"));
 }
 
+/// The process ends while other lines still wait for the reader.
+#[test]
+fn a_panic_that_ends_the_process_is_still_reported() {
+    let session = Session::new();
+    let arguments = ["record", "--config", &session.config];
+    let output = run("camera-lines=300 aborts", &arguments);
+    assert!(!output.status.success());
+    let errors = text(&output.stderr);
+    let report = ": a synthetic fault in a callback\n";
+    assert_eq!(errors.matches(report).count(), 1, "{errors}");
+}
+
 #[test]
 fn a_session_without_its_totals_is_no_success() {
     let session = Session::new();

@@ -254,7 +254,8 @@ impl RecordStatus {
     }
 
     /// Sends the panics of all threads to stderr like every other line, as long
-    /// as the result exists. No thread then waits for a reader to fail.
+    /// as the result exists. No thread then waits long for a reader to fail. See
+    /// [`PanicReports`] for what this cannot do.
     pub fn report_panics(&self) -> PanicReports {
         PanicReports::start(self.errors.share())
     }
