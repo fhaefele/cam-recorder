@@ -6,7 +6,8 @@ use std::{
     ffi::OsString,
     fmt,
     fs::File,
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     thread,
@@ -22,8 +23,21 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// The tool prints a few hundred bytes.
 const LONGEST_OUTPUT: u64 = 64 * 1024;
 
+/// The last words of the tool in an error.
+const LAST_LINES: usize = 5;
+const LAST_BYTES: u64 = 500;
+
+/// In 120 runs the tool of SDK 5.11.5 crashed 11 times, always before any output. With
+/// two attempts about 1 of 100 openings of the board would fail for this reason alone.
+/// A crash takes about 1.1 s, so even six fit into the time for an opening.
+const MOST_ATTEMPTS: usize = 6;
+/// An attempt that failed in any other way is repeated once.
+const MOST_OTHER_FAILURES: usize = 2;
+
 const LIMITS: Limits = Limits {
     run: Duration::from_secs(5),
+    all: Duration::from_secs(12),
+    pause_after_crash: Duration::from_millis(100),
     pause: Duration::from_secs(1),
 };
 
@@ -116,51 +130,133 @@ fn library_path(tool: &Path) -> Option<OsString> {
 #[derive(Clone, Copy)]
 struct Limits {
     run: Duration,
-    /// Before the only other attempt.
+    /// For all attempts and the pauses between them.
+    all: Duration,
+    pause_after_crash: Duration,
+    /// After any other failure.
     pause: Duration,
 }
 
-fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, String> {
-    let attempt = || {
-        let (end, output) =
-            run(&mut command(), limits.run).map_err(|error| format!("cannot run it: {error}"))?;
-        // It often crashes when it ends, after its work is done. So the output counts.
-        let bank = parse(&output);
-        match (end, bank) {
-            (Some(status), Some(bank)) => {
-                if !status.success() {
-                    let _ = writeln!(io::stderr(), "gpioTool printed {bank}, then {status}");
-                }
-                Ok(bank)
-            }
-            (Some(status), None) => Err(format!("it showed no settings of bank 0, {status}")),
-            // What it had still to say is unknown.
-            (None, _) => Err(format!("it did not end within {:?}", limits.run)),
-        }
-    };
-    attempt().or_else(|first| {
-        thread::sleep(limits.pause);
-        attempt().map_err(|second| {
-            if first == second {
-                format!("{first}, twice")
-            } else {
-                format!("{first}, then {second}")
-            }
-        })
-    })
+/// Why an attempt gave no settings.
+enum Failure {
+    /// A signal ended the tool before it had shown all settings.
+    Crash(ExitStatus),
+    Other(String),
 }
 
-/// The status is `None` if the program had to be killed.
-fn run(command: &mut Command, limit: Duration) -> io::Result<(Option<ExitStatus>, String)> {
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Crash(status) => {
+                write!(f, "it crashed and showed no settings of bank 0, {status}")
+            }
+            Self::Other(text) => f.write_str(text),
+        }
+    }
+}
+
+/// Settings that the tool has shown are final, whatever they are.
+fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, String> {
+    let give_up = Instant::now() + limits.all;
+    let mut failures = Vec::new();
+    let mut others = 0;
+    loop {
+        let left = give_up.saturating_duration_since(Instant::now());
+        let (failure, last_words) = match attempt(&mut command(), limits.run.min(left)) {
+            Ok(bank) => return Ok(bank),
+            Err(failed) => failed,
+        };
+        let pause = match failure {
+            Failure::Crash(_) => {
+                let number = failures.len() + 1;
+                let _ = writeln!(
+                    io::stderr(),
+                    "gpioTool, attempt {number} of {MOST_ATTEMPTS}: {failure}{}",
+                    quoted(&last_words)
+                );
+                limits.pause_after_crash
+            }
+            Failure::Other(_) => {
+                others += 1;
+                limits.pause
+            }
+        };
+        failures.push(failure.to_string());
+        if failures.len() == MOST_ATTEMPTS
+            || others == MOST_OTHER_FAILURES
+            || Instant::now() + pause >= give_up
+        {
+            return Err(format!("{}{}", summary(&failures), quoted(&last_words)));
+        }
+        thread::sleep(pause);
+    }
+}
+
+/// An error has the last words of the tool with it.
+fn attempt(command: &mut Command, limit: Duration) -> Result<GpioBank, (Failure, String)> {
+    let run = run(command, limit).map_err(|error| {
+        let failure = Failure::Other(format!("cannot run it: {error}"));
+        (failure, String::new())
+    })?;
+    let failure = match (run.end, parse(&run.output)) {
+        // It also crashes when it ends, after its work is done. So the output counts.
+        (Some(status), Some(bank)) => {
+            if !status.success() {
+                let _ = writeln!(io::stderr(), "gpioTool printed {bank}, then {status}");
+            }
+            return Ok(bank);
+        }
+        (Some(status), None) if status.signal().is_some() => Failure::Crash(status),
+        (Some(status), None) => {
+            Failure::Other(format!("it showed no settings of bank 0, {status}"))
+        }
+        // What it had still to say is unknown.
+        (None, _) => {
+            let limit = Duration::from_millis(limit.as_millis() as u64);
+            Failure::Other(format!("it did not end within {limit:?}"))
+        }
+    };
+    Err((failure, run.last_words))
+}
+
+/// Equal failures one after the other are named once with their number.
+fn summary(failures: &[String]) -> String {
+    let groups = failures.chunk_by(|a, b| a == b);
+    let groups = groups.map(|equal| match equal.len() {
+        1 => equal[0].clone(),
+        2 => format!("{}, twice", equal[0]),
+        times => format!("{}, {times} times", equal[0]),
+    });
+    groups.collect::<Vec<_>>().join(", then ")
+}
+
+fn quoted(last_words: &str) -> String {
+    if last_words.is_empty() {
+        String::new()
+    } else {
+        format!(", its last words were \"{last_words}\"")
+    }
+}
+
+struct Run {
+    /// `None` if the program had to be killed.
+    end: Option<ExitStatus>,
+    output: String,
+    /// The end of what it wrote about errors, in one line.
+    last_words: String,
+}
+
+fn run(command: &mut Command, limit: Duration) -> io::Result<Run> {
     // A pipe would have to be read while the program runs.
     let mut output = File::from(memfd_create("gpioTool", MemfdFlags::CLOEXEC)?);
+    let mut errors = File::from(memfd_create("gpioTool errors", MemfdFlags::CLOEXEC)?);
     let deadline = Instant::now() + limit;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
-        .stderr(Stdio::null())
+        .stderr(errors.try_clone()?)
         .spawn()?;
-    let status = loop {
+    let end = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
@@ -173,9 +269,29 @@ fn run(command: &mut Command, limit: Duration) -> io::Result<(Option<ExitStatus>
         }
     };
     output.rewind()?;
+    let written = errors.metadata()?.len();
+    errors.seek(SeekFrom::Start(written.saturating_sub(LAST_BYTES)))?;
+    Ok(Run {
+        end,
+        output: read_text(output, LONGEST_OUTPUT)?,
+        last_words: last_lines(&read_text(errors, LAST_BYTES)?),
+    })
+}
+
+fn read_text(file: File, most: u64) -> io::Result<String> {
     let mut bytes = Vec::new();
-    output.take(LONGEST_OUTPUT).read_to_end(&mut bytes)?;
-    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    file.take(most).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The last lines with content as one line without control characters.
+fn last_lines(text: &str) -> String {
+    let lines = text.lines().map(|line| line.replace(char::is_control, " "));
+    let lines: Vec<_> = lines
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(LAST_LINES)..].join("; ")
 }
 
 /// The settings of bank 0, which is the front connector, in the short or the long
@@ -249,10 +365,14 @@ impl Once {
 mod tests {
     use std::fs;
 
+    use cam_recorder_camera_process::OPENING_LIMIT;
+
     use super::*;
 
     const QUICK: Limits = Limits {
         run: Duration::from_secs(20),
+        all: Duration::from_secs(60),
+        pause_after_crash: Duration::ZERO,
         pause: Duration::ZERO,
     };
 
@@ -313,6 +433,115 @@ mod tests {
         assert_eq!(read_with(crash, QUICK), Ok(GpioBank::REQUIRED));
     }
 
+    const CRASH: &str = "echo 'pure virtual method called' >&2; kill -KILL $$; sleep 60";
+
+    const ALWAYS: usize = 99;
+
+    /// Runs a tool that crashes at its first `crashes` attempts and then runs `after`.
+    /// Returns the result and how often it ran.
+    fn crashing(crashes: usize, after: &str, limits: Limits) -> (Result<GpioBank, String>, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let notes = directory.path().join("runs");
+        let text = format!(
+            "echo run >>\"$1\"; [ $(wc -l <\"$1\") -gt {crashes} ] || {{ {CRASH}; }}; {after}"
+        );
+        let result = read_with(script(&text, &notes), limits);
+        let runs = fs::read_to_string(&notes).unwrap().lines().count();
+        (result, runs)
+    }
+
+    #[test]
+    fn a_tool_that_crashes_before_its_work_is_tried_again() {
+        for crashes in [1, 2, 5] {
+            let result = crashing(crashes, "echo '0: se,pu,ni'", QUICK);
+            assert_eq!(result, (Ok(GpioBank::REQUIRED), crashes + 1));
+        }
+    }
+
+    #[test]
+    fn a_tool_that_always_crashes_is_given_up_with_its_last_words() {
+        let (result, runs) = crashing(ALWAYS, "", QUICK);
+        let error = result.unwrap_err();
+        assert_eq!(runs, 6);
+        assert!(
+            error.starts_with("it crashed and showed no settings of bank 0, signal: 9"),
+            "{error}"
+        );
+        let end = ", 6 times, its last words were \"pure virtual method called\"";
+        assert!(error.ends_with(end), "{error}");
+    }
+
+    #[test]
+    fn all_attempts_together_have_one_limit() {
+        let limits = Limits {
+            all: Duration::from_millis(1500),
+            pause_after_crash: Duration::from_millis(600),
+            ..QUICK
+        };
+        let begin = Instant::now();
+        let (result, runs) = crashing(ALWAYS, "", limits);
+        assert!(result.is_err() && runs < 4, "{runs}");
+        assert!(begin.elapsed() < Duration::from_secs(10));
+        // The last attempt gets what is left.
+        let begin = Instant::now();
+        let (result, _) = crashing(1, "exec sleep 1000", limits);
+        assert!(result.unwrap_err().contains("then it did not end within"));
+        assert!(begin.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_wrong_setting_is_never_tried_again() {
+        for crashes in [0, 2] {
+            let shown = crashing(crashes, "echo '0: ds,pu,ni'", QUICK);
+            assert_eq!(shown, (Ok(bank("ds", "pu", "ni").unwrap()), crashes + 1));
+            let after = format!("echo '0: se,pu,in'; {CRASH}");
+            let shown = crashing(crashes, &after, QUICK);
+            assert_eq!(shown, (Ok(bank("se", "pu", "in").unwrap()), crashes + 1));
+        }
+    }
+
+    #[test]
+    fn other_failures_are_repeated_once_also_between_crashes() {
+        let (result, runs) = crashing(2, "exit 3", QUICK);
+        let error = result.unwrap_err();
+        assert_eq!(runs, 4);
+        assert!(
+            error.contains(", twice, then it showed no settings"),
+            "{error}"
+        );
+        assert!(error.ends_with("exit status: 3, twice"), "{error}");
+    }
+
+    #[test]
+    fn a_crash_in_the_middle_of_the_output_is_a_crash() {
+        let (result, runs) = crashing(0, &format!("echo 'Bank 0'; {CRASH}"), QUICK);
+        assert!(result.is_err());
+        assert_eq!(runs, 6);
+    }
+
+    #[test]
+    fn the_last_words_are_one_short_line() {
+        let many: String = (1..=9).map(|line| format!("line {line}\n\n")).collect();
+        let lines = "line 5; line 6; line 7; line 8; line 9";
+        assert_eq!(last_lines(&many), lines);
+        assert_eq!(last_lines("\u{1b}[31mbad\r\n\tend"), "[31mbad; end");
+        let flood = script("yes long | head -c 100000 >&2; exit 3", Path::new(""));
+        let error = read_with(flood, QUICK).unwrap_err();
+        assert!(error.len() < 200, "{error}");
+    }
+
+    /// The recorder must not give up a board while the tool still has attempts. Without
+    /// the tool a board with two cameras opens in about 2 s.
+    #[test]
+    fn the_attempts_fit_the_time_for_opening_the_board() {
+        let recorder = cam_recorder_camera_supervisor::Limits::default().open;
+        assert!(LIMITS.all + OPENING_LIMIT < recorder);
+        let crashes =
+            MOST_ATTEMPTS as u32 * (Duration::from_millis(1100) + LIMITS.pause_after_crash);
+        assert!(crashes + Duration::from_secs(2) < OPENING_LIMIT);
+        assert!(2 * LIMITS.run + LIMITS.pause < LIMITS.all);
+    }
+
     #[test]
     fn an_unusable_run_is_repeated_once() {
         let directory = tempfile::tempdir().unwrap();
@@ -343,7 +572,7 @@ mod tests {
         );
         let limits = Limits {
             run: Duration::from_millis(300),
-            pause: Duration::ZERO,
+            ..QUICK
         };
         let error = read_with(hanging, limits).unwrap_err();
         assert!(error.contains("did not end within 300ms, twice"), "{error}");
