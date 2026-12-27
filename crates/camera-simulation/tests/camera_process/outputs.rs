@@ -13,7 +13,7 @@ use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Scrip
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 
 use crate::{
-    recorder::Recorder,
+    recorder::{Recorder, accept},
     support::{Bench, START, STOP, request},
 };
 
@@ -350,13 +350,18 @@ fn switching_off_that_hangs_ends_the_process_whoever_asked_for_it() {
         }],
         ..bench.script()
     });
-    let pool = recorder.capture(&request(2), 40, START);
-    recorder.grant(&pool);
+    let pool = recorder.capture(&request(2), 7, START);
+    // Without more slots the fault does not come before the start is answered.
+    let mut has_started = false;
     loop {
         match recorder.next() {
             FromCameras::Fault(_) => break,
-            FromCameras::Group(_) | FromCameras::Started(Ok(_)) => {}
+            FromCameras::Started(Ok(_)) => has_started = true,
+            FromCameras::Group(group) => drop(accept(&pool, group)),
             other => panic!("unexpected {other:?}"),
+        }
+        if has_started {
+            recorder.grant(&pool);
         }
     }
     assert!(bench.board().pulses_running);
