@@ -10,8 +10,8 @@ use cam_recorder_events::HostNanos;
 use cam_recorder_model::{CameraName, PixelFormat};
 use cam_recorder_tuning::{
     Accepted, Action, CameraAction, CameraRanges, CameraReport, CameraSpeed, CameraTask, Command,
-    Committed, LastingAction, LastingTask, Lease, Limits, RecoveryId, Refusal, RefusalReason,
-    Request, SettingRange, Trial, TriggerReadback, Tuning, judge,
+    Committed, FileContent, LastingAction, LastingTask, Lease, Limits, RecoveryId, Refusal,
+    RefusalReason, Request, SettingRange, Trial, TriggerReadback, Tuning, judge,
 };
 
 pub const SESSION: &str = r#"
@@ -315,9 +315,17 @@ pub fn end_every_way(tuning: &mut Tuning, action: &Action) {
         }
         Action::Lasting(LastingAction { id, .. }) => {
             assert!(!tuning.drained(*id));
-            tuning.file_done(*id, Ok(requested));
+            tuning.file_done(*id, in_file(requested));
         }
     }
+}
+
+/// A save or a reload that worked.
+pub fn in_file(settings: RequestedSession) -> Result<FileContent, String> {
+    Ok(FileContent {
+        settings,
+        save_warning: None,
+    })
 }
 
 /// Settings by the name of the camera, for suggestions.

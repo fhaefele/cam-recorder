@@ -5,8 +5,8 @@ use cam_recorder_events::{HostNanos, RejectionReason};
 use cam_recorder_model::CameraName::*;
 use cam_recorder_tuning::{
     Action, ApplyResult, CameraAction, CameraField, CameraOutcome, CameraState, CameraTask,
-    Command, Committed, Field, LastingTask, NotStarted, OperationState, Phase, RefusalReason,
-    Request, SuggestionKind, Trial, Tuning, changes,
+    Command, Committed, Field, FileContent, LastingTask, NotStarted, OperationState, Phase,
+    RefusalReason, Request, SuggestionKind, Trial, Tuning, changes,
 };
 
 use crate::support::*;
@@ -774,6 +774,33 @@ fn a_rounded_pulse_width_is_named_from_the_start() {
 }
 
 #[test]
+fn a_save_that_may_not_last_is_shown_until_another_one_does() {
+    let mut rig = Rig::unlocked();
+    let warning = |rig: &Rig| rig.tuning.status().save_warning;
+    let not_synced = Some("the disk did not confirm it".to_owned());
+    let save = rig.begin_lasting(Request::Save);
+    let file = FileContent {
+        settings: session(),
+        save_warning: not_synced.clone(),
+    };
+    rig.tuning.file_done(save.id, Ok(file));
+    let status = rig.tuning.status();
+    assert_eq!(status.save_warning, not_synced);
+    assert_eq!(status.operation.unwrap().state, OperationState::Complete);
+
+    // Neither a failed save nor a reload makes the file safe.
+    let save = rig.begin_lasting(Request::Save);
+    rig.tuning.file_done(save.id, Err("no access".into()));
+    assert_eq!(warning(&rig), not_synced);
+    let reload = rig.begin_lasting(Request::Reload);
+    rig.tuning.file_done(reload.id, in_file(session()));
+    assert_eq!(warning(&rig), not_synced);
+    let save = rig.begin_lasting(Request::Save);
+    rig.tuning.file_done(save.id, in_file(session()));
+    assert_eq!(warning(&rig), None);
+}
+
+#[test]
 fn a_recovery_names_what_is_different() {
     let mut rig = Rig::armed();
     let recovery = rig.lose();
@@ -980,14 +1007,14 @@ fn the_session_file_is_saved_and_read_without_touching_the_cameras() {
     rig.tuning.resumed(resume.id, Ok(()));
     let save = rig.begin_lasting(Request::Save);
     let content = session().with_tuned_values(&status.applied).unwrap();
-    rig.tuning.file_done(save.id, Ok(content));
+    rig.tuning.file_done(save.id, in_file(content));
     assert!(!rig.tuning.status().has_unsaved_changes);
 
     let reload = rig.begin_lasting(Request::Reload);
     assert_eq!(reload.task, LastingTask::Reload);
     let edited = changed(|values| values.frame_rate_hz = 70.0);
     let edited = session().with_tuned_values(&edited).unwrap();
-    rig.tuning.file_done(reload.id, Ok(edited));
+    rig.tuning.file_done(reload.id, in_file(edited));
     let status = rig.tuning.status();
     assert_eq!(
         (status.saved.frame_rate_hz, status.draft.frame_rate_hz),
@@ -1003,7 +1030,7 @@ fn a_reloaded_draft_is_compared_with_the_cameras_before_an_apply() {
     let reload = rig.begin_lasting(Request::Reload);
     let edited = changed(|values| camera(values, Camera1).gain_db = 40.0);
     let edited = session().with_tuned_values(&edited).unwrap();
-    rig.tuning.file_done(reload.id, Ok(edited));
+    rig.tuning.file_done(reload.id, in_file(edited));
     let (reply, action) = rig.send(Request::Apply);
     assert_eq!(reply.unwrap_err().fields[0].field, "camera1.gain_db");
     assert_eq!(action, None);
@@ -1019,7 +1046,7 @@ fn wrong_values_of_a_reloaded_draft_are_shown_and_corrected_one_by_one() {
         camera(values, Camera4).readout_region = [8.0, 32.0, 800.0, 602.0];
     });
     let edited = session().with_tuned_values(&edited).unwrap();
-    rig.tuning.file_done(reload.id, Ok(edited));
+    rig.tuning.file_done(reload.id, in_file(edited));
     let invalid = |rig: &Rig| -> Vec<String> {
         let errors = rig.tuning.status().invalid;
         errors.into_iter().map(|error| error.field).collect()

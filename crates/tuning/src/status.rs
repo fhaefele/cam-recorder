@@ -70,6 +70,8 @@ pub struct Status {
     pub draft: TunedValues,
     /// What the session file says.
     pub saved: TunedValues,
+    /// Why the last save could be lost again, although it succeeded.
+    pub save_warning: Option<String>,
     pub has_unapplied_changes: bool,
     pub has_unsaved_changes: bool,
     /// The values of the draft that the cameras cannot have. Only a draft from the

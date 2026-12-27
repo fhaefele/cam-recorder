@@ -5,7 +5,7 @@ use cam_recorder_events::{HostNanos, RejectionReason};
 
 use crate::{
     action::{
-        Action, CameraAction, CameraActionId, CameraTask, Committed, LastingAction,
+        Action, CameraAction, CameraActionId, CameraTask, Committed, FileContent, LastingAction,
         LastingActionId, LastingTask, RecoveryId, Revision,
     },
     apply::{ApplyReport, ApplyResult, NotStarted, Rejected, Trial, judge, rounded},
@@ -83,6 +83,7 @@ pub struct Tuning {
     current: Revision,
     draft: RequestedSession,
     saved: RequestedSession,
+    save_warning: Option<String>,
     /// What the session was started with. No revision changes it.
     pulse_width_us: f64,
     limits: Limits,
@@ -117,6 +118,7 @@ impl Tuning {
             cameras: CameraState::Verified,
             draft: draft_of(&applied, &requested),
             saved: requested.clone(),
+            save_warning: None,
             pulse_width_us: requested.settings().hardware.pulse_width_us,
             current: Revision {
                 number: 0,
@@ -186,6 +188,7 @@ impl Tuning {
             ),
             draft: self.draft.tuned_values(),
             saved: self.saved.tuned_values(),
+            save_warning: self.save_warning.clone(),
             has_unapplied_changes: self.has_unapplied_changes(),
             has_unsaved_changes: !self.saved.has_same_settings(&self.current.applied),
             invalid: self.check_draft().err().unwrap_or_default(),
@@ -648,21 +651,24 @@ impl Tuning {
     }
 
     /// The end of [`LastingTask::Save`] or [`LastingTask::Reload`], with what the file says now.
-    pub fn file_done(&mut self, id: LastingActionId, result: Result<RequestedSession, String>) {
+    pub fn file_done(&mut self, id: LastingActionId, result: Result<FileContent, String>) {
         let Some((_, kind)) = self.file.take_if(|(action, _)| *action == id) else {
             return;
         };
         self.version += 1;
-        let result = result.and_then(|saved| {
-            if kind == FileKind::Reload {
-                let values = saved.tuned_values();
-                let draft = self.current.applied.with_tuned_values(&values);
-                self.draft = draft.map_err(|errors| {
-                    let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
-                    errors.join(", ")
-                })?;
+        let result = result.and_then(|file| {
+            match kind {
+                FileKind::Save => self.save_warning = file.save_warning,
+                FileKind::Reload => {
+                    let values = file.settings.tuned_values();
+                    let draft = self.current.applied.with_tuned_values(&values);
+                    self.draft = draft.map_err(|errors| {
+                        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                        errors.join(", ")
+                    })?;
+                }
             }
-            self.saved = saved;
+            self.saved = file.settings;
             Ok(())
         });
         self.finish_operation(match result {

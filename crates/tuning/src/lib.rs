@@ -76,7 +76,8 @@
 //!
 //! **The session file**
 //!
-//! - Report the settings that the file has after a save, not those that were to be saved.
+//! - Report the settings that the file has after a save, not those that were to be saved,
+//!   and the warning of a save that may not last.
 //! - A reload changes only the draft. The cameras keep their settings until an Apply.
 //!
 //! **For the server**
@@ -100,8 +101,8 @@ mod region;
 mod status;
 
 pub use action::{
-    Action, CameraAction, CameraActionId, CameraTask, Committed, LastingAction, LastingActionId,
-    LastingTask, RecoveryId, Revision,
+    Action, CameraAction, CameraActionId, CameraTask, Committed, FileContent, LastingAction,
+    LastingActionId, LastingTask, RecoveryId, Revision,
 };
 pub use apply::{
     ApplyReport, ApplyResult, CameraOutcome, CameraReport, NotStarted, Rejected, Trial,

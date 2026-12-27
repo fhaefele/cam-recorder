@@ -76,10 +76,19 @@ pub enum LastingTask {
     /// [`drained`](crate::Tuning::drained). A recording that failed is finished, too.
     Drain,
     /// Write these settings to the session file and call
-    /// [`file_done`](crate::Tuning::file_done).
+    /// [`file_done`](crate::Tuning::file_done), with the warning if there was one.
     Save(Box<AppliedSession>),
     /// Read the session file again and call [`file_done`](crate::Tuning::file_done).
     Reload,
+}
+
+/// What the session file says after a [`LastingTask::Save`] or a [`LastingTask::Reload`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileContent {
+    pub settings: RequestedSession,
+    /// Why a save could be lost again, although it succeeded: for example if the disk did
+    /// not confirm it. The operator sees it until a save succeeds without one.
+    pub save_warning: Option<String>,
 }
 
 /// What the end of [`CameraTask::Commit`] means.

@@ -253,12 +253,12 @@ impl World {
                         }
                         _ if !works => tuning.file_done(action.id, Err("no access".into())),
                         LastingTask::Save(applied) => {
-                            tuning.file_done(action.id, Ok(content(&applied.tuned_values())));
+                            tuning.file_done(action.id, in_file(content(&applied.tuned_values())));
                         }
                         LastingTask::Reload if self.now.is_multiple_of(3) => {
-                            tuning.file_done(action.id, Ok(content(&too_much)));
+                            tuning.file_done(action.id, in_file(content(&too_much)));
                         }
-                        LastingTask::Reload => tuning.file_done(action.id, Ok(session())),
+                        LastingTask::Reload => tuning.file_done(action.id, in_file(session())),
                     }
                     self.ended.push(Action::Lasting(action));
                 }
