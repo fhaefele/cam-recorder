@@ -46,7 +46,15 @@ export class LiveStage extends Stage {
   /** Clear all pictures together when their encoding has changed. */
   discard() {
     for (const card of this.cards) {
-      card.hideImage();
+      // Hiding a native canvas collapses the scroll area. The next crop
+      // would come from the corner instead of the operator's viewport.
+      if (card.isNative && !card.canvas.hidden) {
+        const context = card.canvas.getContext('2d');
+        context.resetTransform();
+        context.clearRect(0, 0, card.canvas.width, card.canvas.height);
+      } else {
+        card.hideImage();
+      }
       card.times = [];
       card.taken = card.step = null;
       card.isMissing = false;

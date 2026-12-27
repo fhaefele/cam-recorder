@@ -325,6 +325,51 @@ fn display_settings_of_one_page_appear_on_the_other() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_bandwidth_change_keeps_the_native_view_panned_while_images_are_paused() {
+    let cameras = [(1, 1600, 1200, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", |_, _, x, y| {
+        if x > 900 && y > 640 { 211 } else { 42 }
+    });
+    let mut operator = open(&recorder, "?panel=adjustments");
+    let mut viewer = open(&recorder, "?layout=large");
+    viewer.resize(900, 600);
+    wait_for_images(&mut operator);
+    wait_for_images(&mut viewer);
+    viewer.click("#native");
+    viewer.run(
+        "window.view = document.querySelector('.card[data-selected] .view');
+         window.canvas = () => view.querySelector('canvas');
+         window.pixel = (x, y) => canvas().getContext('2d').getImageData(x, y, 1, 1).data[0];
+         view.scrollTo(880, 600)",
+    );
+    viewer.wait_for("canvas().width === 1600 && pixel(960, 720) === 211 && pixel(0, 0) === 0");
+    recorder.stall(true);
+    viewer.wait_for("view.closest('.card').hasAttribute('data-stale')");
+    let pan = "[view.scrollLeft, view.scrollTop]";
+    let position = viewer.run(pan);
+    operator.click("#low-bandwidth");
+    viewer.wait_for("!document.querySelector('#bandwidth-status').hidden");
+    assert_eq!(viewer.run(pan), position);
+    assert_eq!(viewer.run("pixel(960, 720)"), 0);
+    // Inspect the very first replacement. A second request could mask a
+    // wrong crop by the time the test looks at the page again.
+    viewer.run(
+        "{
+           const observer = new MutationObserver(() => {
+             window.firstPixels = [pixel(960, 720), pixel(0, 0)];
+             observer.disconnect();
+           });
+           observer.observe(view, {childList: true});
+         } 0",
+    );
+    recorder.stall(false);
+    viewer.wait_for("Boolean(window.firstPixels)");
+    assert_eq!(viewer.run("window.firstPixels"), json!([211, 0]));
+    assert_eq!(viewer.run(pan), position);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn a_late_jpeg_cannot_return_after_another_viewer_turns_bandwidth_saving_off() {
     let cameras = [(1, 320, 128, 0), (2, 64, 64, 0)];
     let recorder = Recorder::start(
