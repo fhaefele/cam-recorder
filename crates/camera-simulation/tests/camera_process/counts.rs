@@ -204,20 +204,7 @@ fn stopped(recorder: &mut Recorder, pool: &ImagePool) -> CaptureEnd {
                 drop(accept(pool, group));
                 recorder.grant(pool);
             }
-            FromCameras::Started(Ok(_)) | FromCameras::Counters(_) => {}
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-}
-
-/// As [`stopped`], with the readings of the pulses that are usual.
-fn stop_answer(recorder: &mut Recorder, pool: &ImagePool) {
-    loop {
-        match recorder.next() {
-            FromCameras::Stopped(end) => {
-                return assert_eq!(end.unwrap().acquisition_stopped, Ok(()));
-            }
-            FromCameras::Group(group) => drop(accept(pool, group)),
+            FromCameras::Started(Ok(_)) | FromCameras::Counters(_) | FromCameras::Pulses(_) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -409,7 +396,7 @@ fn a_start_before_the_answer_to_a_stop_is_refused() {
     recorder.send(ToCameras::Stop(STOP));
     bench.wait_for_board("the stop", |board| board.has_begun(Step::StopAcquisition));
     recorder.send(ToCameras::Start(START));
-    stop_answer(&mut recorder, &pool);
+    stopped(&mut recorder, &pool);
     let answer = recorder.next();
     let FromCameras::Started(Err(CameraError::NotPossibleNow(_))) = answer else {
         panic!("unexpected {answer:?}");
