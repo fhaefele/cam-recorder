@@ -334,8 +334,11 @@ Saved invalid Recording Segment  /data/record-20300102T030405.000006Z/clip-00000
     for line in [
         "Recovery started. Pending recordings continue writing\n",
         "Incomplete Recording Segment queued  clip-000003.incomplete.h5\n",
-        "Waiting to reopen cameras  cameras are not available\n",
-        "Camera acquisition recovered\n",
+        "Preparing for acquisition 2\n",
+        "Could not reopen cameras  cameras are not available\n  2 open attempts in 1.5 s",
+        "Camera acquisition recovered\n  2 open attempts in 1.5 s",
+        "Recovery cancelled\n  2 open attempts in 1.5 s",
+        "Acquisition recovery failed  acquisition recovery limit reached\n  2 open attempts in 1.5 s",
         "clip-000004.h5\nRecording Capacity  1/2 in flight  /  1 slot free\n",
         "Cleanup failed  keyboard-terminal-restore: the terminal is gone\n",
     ] {
@@ -347,6 +350,22 @@ Saved invalid Recording Segment  /data/record-20300102T030405.000006Z/clip-00000
     });
     assert!(output.ends_with("0 rejected\nNo run directory retained.\n"));
     assert_eq!(errors, "");
+}
+
+#[test]
+fn fresh_history_does_not_mean_a_recording_slot_is_free() {
+    let mut renderer = EventRenderer::new(Style::PLAIN, false);
+    assert!(renderer.render(&event("startup")).is_some());
+    let mut ready = event("recovery-history-ready");
+    assert!(renderer.render(&ready).is_none());
+    let EventBody::RecoveryHistoryReady(history) = &mut ready.body else {
+        unreachable!()
+    };
+    history.outstanding_segments = 2;
+    assert_eq!(
+        renderer.render(&ready).as_deref(),
+        Some("Fresh pre-trigger window ready  Waiting for a recording slot")
+    );
 }
 
 /// Nothing that a session returns is a success if its events do not prove it.

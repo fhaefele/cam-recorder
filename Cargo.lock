@@ -147,11 +147,13 @@ dependencies = [
  "cam-recorder-install",
  "cam-recorder-model",
  "cam-recorder-output",
+ "cam-recorder-preview",
  "cam-recorder-requests",
  "cam-recorder-session",
  "clap",
  "libc",
  "num-bigint",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -167,6 +169,7 @@ dependencies = [
  "cam-recorder-model",
  "libc",
  "rustix",
+ "tempfile",
 ]
 
 [[package]]
@@ -355,11 +358,13 @@ dependencies = [
 name = "cam-recorder-preview"
 version = "1.0.0-dev"
 dependencies = [
+ "cam-recorder-budget",
  "cam-recorder-config",
  "cam-recorder-display",
  "cam-recorder-events",
  "cam-recorder-images",
  "cam-recorder-model",
+ "cam-recorder-playback",
  "cam-recorder-web",
  "png",
  "rustix",
@@ -492,6 +497,22 @@ dependencies = [
  "cam-recorder-model",
  "cam-recorder-session-file",
  "proptest",
+ "tempfile",
+]
+
+[[package]]
+name = "cam-recorder-tuning-web"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "cam-recorder-session-file",
+ "cam-recorder-tuning",
+ "cam-recorder-web",
+ "proptest",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

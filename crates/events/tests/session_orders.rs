@@ -347,6 +347,18 @@ const RULES: &[Rule] = &[
         text: "as the last step of a recovery that is not complete.",
         orders: Some(|first, second| first.step().is_some() && second.is(&["recovery-cancelled"])),
     },
+    // The generator models implicit restarts. tuning_restarts.rs exercises the
+    // explicit transitions, including incomplete and reordered evidence.
+    Rule {
+        number: 15,
+        text: "Before unlocking, finish every recording and release its capacity.",
+        orders: None,
+    },
+    Rule {
+        number: 16,
+        text: "An unchanged restart keeps the revision.",
+        orders: None,
+    },
 ];
 
 /// A broken rule that can go unnoticed, at least in some sessions. None of them

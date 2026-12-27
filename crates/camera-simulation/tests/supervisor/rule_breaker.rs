@@ -20,7 +20,7 @@ use cam_recorder_images::{CameraPool, SlotLayout};
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
 
 use crate::{
-    session::{capture_into, long_limits, next},
+    session::{capture_into, long_limits, next, open},
     support::{Bench, START, STOP, pool, request},
 };
 
@@ -74,6 +74,41 @@ fn is_started_as_a_camera_process() {
                 });
             }
         }
+        "input failed before opening" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            let error = CameraError::failed("input unavailable");
+            send(FromCameras::InputFailed(error));
+            send(FromCameras::Opened(Ok(opened())));
+        }
+        "fault after missing cameras" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Err(CameraError::CamerasMissing {
+                missing: vec!["synthetic".into()],
+            })));
+            assert_eq!(next(), ToCameras::Close);
+            let error = CameraError::failed("capture failed");
+            send(FromCameras::Fault(error.into()));
+            send(FromCameras::Closed(Some(safe())));
+            return;
+        }
+        "missing then denies the board" | "differs then denies the board" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            let error = if case == "missing then denies the board" {
+                CameraError::CamerasMissing {
+                    missing: vec!["synthetic".into()],
+                }
+            } else {
+                CameraError::SettingDiffers {
+                    camera: Some(Camera1),
+                    setting: "Width".into(),
+                    requested: "120".into(),
+                    actual: "124".into(),
+                }
+            };
+            send(FromCameras::Opened(Err(error)));
+            send(FromCameras::Closed(None));
+            return;
+        }
         "denies the board" => {
             assert!(matches!(next(), ToCameras::Open(_)));
             send(FromCameras::Opened(Ok(opened())));
@@ -102,6 +137,8 @@ fn is_started_as_a_camera_process() {
             return;
         }
         frames => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Ok(opened())));
             assert_eq!(next(), ToCameras::TakePool { handover: 1 });
             send_frames(&socket, next, frames);
         }
@@ -269,6 +306,7 @@ fn frames_that_do_not_fit_the_images_are_a_wrong_message() {
     ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
+        open(&mut process, &request(2)).unwrap();
         capture_into(&mut process, pool(layout(), 2), START);
         let result = next(&mut process);
         let is_wrong =
@@ -288,6 +326,7 @@ fn a_group_outside_of_a_capture_is_a_wrong_message() {
     for case in ["before a start", "after the stop"] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
+        open(&mut process, &request(2)).unwrap();
         process.hand_over(pool(layout(), 2)).unwrap();
         if case == "after the stop" {
             process.start_capture(START).unwrap();
@@ -353,6 +392,34 @@ fn a_process_that_closes_unasked_is_a_failure_although_it_goes_on() {
     assert_eq!(end.outputs, Outputs::Safe);
 }
 
+#[test]
+fn capture_reports_require_a_successful_open_even_while_closing() {
+    let bench = Bench::new();
+    for case in ["input failed before opening", "fault after missing cameras"] {
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
+        let mut process = supervisor.start().unwrap();
+        process.open(request(2)).unwrap();
+        let reply = next(&mut process);
+        if case == "input failed before opening" {
+            assert!(matches!(reply, Err(Failure::WrongMessage(_))), "{reply:?}");
+            assert!(matches!(next(&mut process), Err(Failure::WrongMessage(_))));
+        } else {
+            assert!(matches!(
+                reply,
+                Ok(Event::Opened(Err(CameraError::CamerasMissing { .. })))
+            ));
+        }
+        let end = process.finish();
+        assert!(
+            matches!(end.failure, Some(Failure::WrongMessage(_))),
+            "{case}"
+        );
+        assert_eq!(end.outputs, Outputs::Unknown);
+        assert!(end.release.is_none());
+        assert!(supervisor.settle().is_some());
+    }
+}
+
 /// None of the reports counts then.
 #[test]
 fn contradictory_last_messages_leave_the_outputs_unknown() {
@@ -362,12 +429,18 @@ fn contradictory_last_messages_leave_the_outputs_unknown() {
         ("closes twice", Outputs::Unknown),
         ("closes and goes on", Outputs::Unknown),
         ("denies the board", Outputs::Unknown),
+        ("missing then denies the board", Outputs::Unknown),
+        ("differs then denies the board", Outputs::Unknown),
     ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
         process.open(request(2)).unwrap();
         let opened = next(&mut process).unwrap();
-        assert!(matches!(opened, Event::Opened(Ok(_))));
+        if case.ends_with("then denies the board") {
+            assert!(matches!(opened, Event::Opened(Err(_))));
+        } else {
+            assert!(matches!(opened, Event::Opened(Ok(_))));
+        }
         // Observe an unsolicited close before finish drains the rest.
         let first = process.next(Instant::now() + Duration::from_secs(5));
         assert!(first.is_err(), "{case}");
