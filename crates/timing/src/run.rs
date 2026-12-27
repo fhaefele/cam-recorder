@@ -213,10 +213,14 @@ pub struct RunEnd {
 /// - The counter counts the *start* of a pulse. With one that counts the end, a wide pulse
 ///   could give a wrong proof. Measured with the applet Acq_QuadCXP12Area 2.4.8.0 and widths
 ///   up to 150 ms.
+/// - Every reading that can be true is true. One that is too low, such as a repeated old
+///   value, could give a wrong proof. One that is too high could do so only after the
+///   generator has stopped by itself, and directly before the stop it makes frames seem to
+///   be missing.
 /// - All cameras share one transfer clock.
 /// - The time between two pulses differs from the applied period by at most 200 ppm of
 ///   the rate, until the generator stops.
-/// - No frame ends sooner after the start of its pulse than exposure plus readout less
+/// - No frame ends sooner after the counter shows its pulse than exposure plus readout less
 ///   0.2 ms. On the hardware no frame ended more than 0.1 ms sooner.
 /// - The clock of the host is off by at most a ninth between receiving a group and a
 ///   reading, also while it is being set. `began` is not after the reading and `received`
@@ -586,7 +590,12 @@ pub struct StoppedRun(PulseRun);
 
 impl StoppedRun {
     /// Compares pulses and frames at the stop. `read` is a time after the end
-    /// boundary was read. Pass all readings of the pulse counter on before.
+    /// boundary was read.
+    ///
+    /// Pass all groups and all readings of the pulse counter on before. A group that comes
+    /// later still counts, but until then its frames seem to be missing. So segments can be
+    /// refuted that it proves afterwards, and [`FramesMissing`](Contradiction::FramesMissing)
+    /// can be reported although it shows the fault that explains them.
     ///
     /// The first boundary decides and a second one changes nothing. If
     /// [`QuietBoundary::settled`] fails, read again and repeat it until the program
