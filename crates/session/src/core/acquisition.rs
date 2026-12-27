@@ -57,8 +57,6 @@ pub(crate) struct Capture {
     ordered: HostNanos,
     /// The pulse counter before the first pulse.
     pulses_before: u64,
-    /// When the newest report about the counters was read.
-    counted_at: Option<HostNanos>,
     watch: Watch,
     /// Whether the last group already told why no other one follows.
     is_last_group_known: bool,
@@ -133,7 +131,6 @@ impl Capture {
             ),
             ordered: now,
             pulses_before: 0,
-            counted_at: None,
             watch: Watch {
                 pulses: now,
                 report: now,
@@ -166,13 +163,14 @@ impl Capture {
     /// Whether nothing can be found out any more about images that were received at this time.
     /// Until then a counter of the board may have seen a loss that nobody knows of.
     pub fn is_settled(&self, received: HostNanos) -> bool {
-        self.has_ended() || self.counted_at.is_some_and(|counted| counted > received)
+        let counted = self.counters.counted_until();
+        self.has_ended() || counted.is_some_and(|counted| counted > received)
     }
 
-    /// The groups from before the newest report about the counters. A later one that shows a
-    /// rise says nothing against them.
+    /// The groups that every counter has shown everything about.
     fn counted_groups(&self) -> u64 {
-        self.counted_at
+        self.counters
+            .counted_until()
             .map_or(0, |at| self.deliveries.groups_before(at))
     }
 
@@ -253,7 +251,9 @@ impl Core {
             // They belong to before and after the capture.
             CameraEvent::Opened(_) | CameraEvent::PoolReturned(_) => {}
             // The first one is from before the pulses and needs nothing else.
-            CameraEvent::Counters(report) if is_early && self.capture.counted_at.is_none() => {
+            CameraEvent::Counters(report)
+                if is_early && self.capture.counters.counted_until().is_none() =>
+            {
                 self.counted(&report);
             }
             event if is_early => self.capture.early.push(event),
@@ -417,16 +417,21 @@ impl Core {
     }
 
     fn counted(&mut self, report: &CounterReport) {
-        let first_group = self.capture.counted_groups();
-        let findings = self.capture.counters.observe(&self.cameras, report);
-        let at = HostNanos(report.at.0);
-        if let Some(before) = self.capture.counted_at.replace(at) {
-            self.capture.deliveries.forget_before(before);
-        }
-        self.capture.watch.report = self.now;
+        let capture = &mut self.capture;
+        let findings = capture.counters.observe(&self.cameras, report);
         let faults = findings.faults.into_iter();
-        let faults = faults.map(|fault| Found::from_group(fault, first_group));
-        self.found(faults.collect());
+        let faults = faults.map(|(fault, since)| {
+            Found::from_group(fault, capture.deliveries.groups_before(since))
+        });
+        let faults = faults.collect();
+        if let Some(counted) = capture.counters.counted_until() {
+            capture.deliveries.forget_before(counted);
+        }
+        // A counter that keeps having no value is as bad as no report.
+        if capture.counters.unread(&self.cameras).is_none() {
+            capture.watch.report = self.now;
+        }
+        self.found(faults);
         self.log(EventBody::IntegrityCounters(findings.event));
         self.log_timing();
     }
@@ -472,10 +477,12 @@ impl Core {
             return;
         }
         let (what, first_group) = if since(watch.report, self.now) > limit {
-            ("the counters of the board", self.capture.counted_groups())
+            let unread = self.capture.counters.unread(&self.cameras);
+            let what = unread.unwrap_or_else(|| "the counters of the board".into());
+            (what, self.capture.counted_groups())
         } else if since(watch.pulses, self.now) > limit {
             // What it has not proven yet is not valid anyway.
-            ("the pulse counter", self.received_groups())
+            ("the pulse counter".into(), self.received_groups())
         } else {
             return;
         };

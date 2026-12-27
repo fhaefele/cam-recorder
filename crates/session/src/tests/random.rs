@@ -25,6 +25,15 @@ fn trouble() -> impl Strategy<Value = Trouble> {
             us
         }),
         (0_usize..2, 1_u64..2500).prop_map(|(camera, ms)| Trouble::BoardLoss { camera, ms }),
+        (0_usize..2, 0_u64..2500, 1_u64..1500).prop_map(|(camera, ms, length)| {
+            // Some never had a value.
+            let ms = if ms < 400 { 0 } else { ms };
+            Trouble::Unreadable {
+                camera,
+                ms,
+                until_ms: ms + length * if ms == 0 { 10 } else { 1 },
+            }
+        }),
         (1_u64..2500).prop_map(|ms| Trouble::NoPulseReadings { ms }),
         (1_u64..2500).prop_map(|ms| Trouble::NoReports { ms }),
         (1_u64..2500).prop_map(|ms| Trouble::Dies { ms }),
@@ -149,8 +158,15 @@ pub fn check(story: &Story, done: &Done) {
     let window = usize::try_from(story.pre + story.post).unwrap();
     let begins = story.troubles.iter().filter_map(|trouble| trouble.begins());
     let begins = begins.min().unwrap_or(u64::MAX);
+    // A counter that began without a value cannot tell what happened before it had one.
+    let is_blind = |camera: usize| {
+        let mut troubles = story.troubles.iter();
+        troubles.any(|trouble| {
+            matches!(trouble, Trouble::Unreadable { camera: of, ms: 0, .. } if *of == camera)
+        })
+    };
     let board_loss = story.troubles.iter().find_map(|trouble| match trouble {
-        Trouble::BoardLoss { ms, .. } => Some(ms * MS),
+        Trouble::BoardLoss { camera, ms } if !is_blind(*camera) => Some(ms * MS),
         _ => None,
     });
     let mut valid = 0;

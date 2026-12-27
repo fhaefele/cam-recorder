@@ -91,6 +91,11 @@ impl TransportCounter {
         }
     }
 
+    /// Whether an increase alone proves a loss.
+    pub const fn is_fault(self) -> bool {
+        matches!(self.meaning(), Meaning::Fault)
+    }
+
     /// These two watch the generator of the same channel. A camera that follows
     /// another generator reports on its own unused one.
     const fn watches_own_generator(self) -> bool {

@@ -78,9 +78,14 @@ impl Core {
     fn capture_ended(&mut self, end: &CaptureEnd) {
         self.capture.early.clear();
         let mut found = Vec::new();
-        if !end.has_last_counters {
-            let reason = "the counters of the board could not be read after the last image";
-            let fault = acquisition_error(reason.into(), ErrorType::Timeout);
+        let unread = if end.has_last_counters {
+            self.capture.counters.unread(&self.cameras)
+        } else {
+            Some("the counters of the board".into())
+        };
+        if let Some(unread) = unread {
+            let reason = format!("{unread} could not be read after the last image");
+            let fault = acquisition_error(reason, ErrorType::Timeout);
             found.push(Found::from_group(fault, self.capture.counted_groups()));
         }
         found.extend(self.lost_after_the_last_image(end));

@@ -227,6 +227,53 @@ fn a_recording_waits_for_a_counter_report_from_after_its_last_image() {
     assert_eq!(done.report.outcome(), RunOutcome::Explained);
 }
 
+/// The counter was good at 300 ms, so what it shows later can have happened in the recording.
+#[test]
+fn a_loss_that_a_counter_shows_only_after_it_was_unreadable_concerns_the_recording() {
+    let story = |troubles| Story {
+        requests_ms: vec![410],
+        stop_ms: 1300,
+        report_every_us: 300_000,
+        troubles,
+        ..Story::default()
+    };
+    let unreadable = |ms, until_ms| Trouble::Unreadable {
+        camera: 1,
+        ms,
+        until_ms,
+    };
+    let loss = Trouble::BoardLoss { camera: 1, ms: 415 };
+    for (troubles, saved_valid) in [
+        (vec![unreadable(500, 700), loss], 0),
+        // Until the end nobody knows.
+        (vec![unreadable(500, 9000), loss], 0),
+        (vec![unreadable(500, 9000)], 0),
+        (vec![unreadable(500, 700)], 1),
+        // Nobody can wait for a counter that this board does not have.
+        (vec![unreadable(0, 9000)], 1),
+        // The counter of the other camera was good in between.
+        (
+            vec![
+                unreadable(500, 700),
+                Trouble::BoardLoss { camera: 0, ms: 700 },
+            ],
+            1,
+        ),
+    ] {
+        let story = story(troubles);
+        let done = play(&story);
+        check(&story, &done);
+        let summary = done.outcome.summary;
+        assert_eq!(
+            (summary.accepted(), summary.saved_valid),
+            (1, saved_valid),
+            "{:?}\n{}",
+            story.troubles,
+            done.log()
+        );
+    }
+}
+
 /// The file is written, and its writer is only slow to publish it.
 #[test]
 fn a_fault_takes_back_a_permission_that_the_writer_has_not_used() {

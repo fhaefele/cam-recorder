@@ -2,7 +2,7 @@
 
 use cam_recorder_camera_protocol::{CameraCounters, CounterReading, CounterReport};
 use cam_recorder_events::{
-    Fault, FaultEvidence, IntegrityCounters, PerCamera, TransportCounters,
+    Fault, FaultEvidence, HostNanos, IntegrityCounters, PerCamera, TransportCounters,
     TransportFault as FaultEvent,
 };
 use cam_recorder_timing::{
@@ -28,8 +28,13 @@ pub(crate) struct Counters {
     monitor: TransportMonitor,
     /// For each camera, why the counters of its own generator say nothing.
     other_generator: Vec<Option<String>>,
-    /// The last reading of each camera.
+    /// The last report about each camera.
     last: Option<Vec<TransportCounters>>,
+    /// When it was made.
+    reported: Option<HostNanos>,
+    /// For each camera, when each counter had its last value. Only those are in here whose rise
+    /// is a fault. One that never had a value cannot show a rise, so nobody waits for it.
+    read: Vec<[Option<HostNanos>; TransportCounter::ALL.len()]>,
     /// Whether the board has missed answers of the camera to triggers in this acquisition.
     misses_answers: Vec<bool>,
 }
@@ -37,7 +42,8 @@ pub(crate) struct Counters {
 /// What a report shows.
 pub(crate) struct CounterFindings {
     pub event: IntegrityCounters,
-    pub faults: Vec<Fault>,
+    /// Each with the time after which it happened.
+    pub faults: Vec<(Fault, HostNanos)>,
 }
 
 impl Counters {
@@ -61,6 +67,8 @@ impl Counters {
             monitor,
             other_generator: other_generator.collect(),
             last: None,
+            reported: None,
+            read: vec![[None; TransportCounter::ALL.len()]; cameras.ids.len()],
             misses_answers: vec![false; cameras.ids.len()],
         }
     }
@@ -75,14 +83,26 @@ impl Counters {
         let missing = CameraCounters::unavailable("the camera process did not report it");
         for (index, name) in cameras.names.iter().enumerate() {
             let counters = report.cameras.get(name).unwrap_or(&missing);
-            let found = self.monitor.observe(index, &sample(counters));
+            let sample = sample(counters);
+            let found = self.monitor.observe(index, &sample);
             let rises = found.suspicions.iter();
             let rises = rises.chain(found.fault.iter().flat_map(|fault| &fault.increases));
             self.misses_answers[index] |= rises
                 .into_iter()
                 .any(|rise| rise.counter == TransportCounter::TriggerAckMissing);
             if let Some(fault) = found.fault {
-                faults.push(self.to_event(&fault, cameras));
+                let increases = fault.increases.iter();
+                let read = increases.filter_map(|rise| self.read[index][rise.counter as usize]);
+                let since = read.min().unwrap_or(HostNanos(0));
+                faults.push((self.to_event(&fault, cameras), since));
+            }
+            for counter in TransportCounter::ALL {
+                let is_known = counter.is_fault()
+                    && matches!(sample.get(counter), Reading::Value(_))
+                    && (self.other_generator[index].is_none() || !watches_generator(counter));
+                if is_known {
+                    self.read[index][counter as usize] = Some(HostNanos(report.at.0));
+                }
             }
             let values = self.values(index, counters);
             let reasons = &values.unavailable_reasons;
@@ -101,11 +121,32 @@ impl Counters {
             unavailable_reasons: cameras.by_id(reasons),
             raw_diagnostics: cameras.by_id(raw),
         };
+        self.reported = Some(HostNanos(report.at.0));
         self.last = Some(last.into_iter().map(|(values, _)| values).collect());
         CounterFindings { event, faults }
     }
 
-    /// The last reading.
+    /// Every counter has shown what happened before this. It stays behind the last report if
+    /// that had no value for a counter that had one before.
+    pub fn counted_until(&self) -> Option<HostNanos> {
+        let read = self.read.iter().flatten().flatten().copied();
+        read.chain(self.reported).min()
+    }
+
+    /// A counter that the last report had no value for, although there was one before.
+    pub fn unread(&self, cameras: &Cameras) -> Option<String> {
+        let mut read = self.read.iter().zip(&cameras.ids);
+        read.find_map(|(read, id)| {
+            let is_old = |counter: &TransportCounter| {
+                let read = read[*counter as usize];
+                read.is_some() && read < self.reported
+            };
+            let counter = TransportCounter::ALL.into_iter().find(is_old)?;
+            Some(format!("{} of camera {id}", counter.name()))
+        })
+    }
+
+    /// The last report.
     pub fn last(&self, cameras: &Cameras) -> Option<PerCamera<TransportCounters>> {
         let last = self.last.as_ref()?;
         Some(cameras.by_id(last.iter().cloned()))

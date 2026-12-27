@@ -66,6 +66,13 @@ pub enum Trouble {
         camera: usize,
         ms: u64,
     },
+    /// The board gives no value for that counter in the reports of this time. From 0 on it
+    /// never had one.
+    Unreadable {
+        camera: usize,
+        ms: u64,
+        until_ms: u64,
+    },
     /// The camera process copies the images of this pulse for so many microseconds longer.
     /// The next ones wait in the driver.
     SlowCopy {
@@ -105,6 +112,7 @@ impl Trouble {
             | Self::SlowCopy { .. }
             | Self::NoBoundary => return None,
             Self::BoardLoss { ms, .. }
+            | Self::Unreadable { ms, .. }
             | Self::NoPulseReadings { ms }
             | Self::NoReports { ms }
             | Self::Dies { ms } => ms * MS,
@@ -584,7 +592,18 @@ impl Cameras {
                 matches!(trouble, Trouble::BoardLoss { camera: of, ms }
                     if *of == camera && origin.saturating_add(ms * MS) <= at)
             });
-            (name, counters(losses.count() as u64, camera == 0))
+            let mut counters = counters(losses.count() as u64, camera == 0);
+            let is_unreadable = self.troubles.iter().any(|trouble| {
+                matches!(trouble, Trouble::Unreadable { camera: of, ms, until_ms }
+                    if *of == camera
+                        && (*ms == 0 || origin.saturating_add(ms * MS) <= at)
+                        && at < origin.saturating_add(until_ms.saturating_mul(MS)))
+            });
+            if is_unreadable {
+                let unavailable = CounterReading::unavailable("a synthetic failure", None);
+                counters.packet_buffer_overflows = unavailable;
+            }
+            (name, counters)
         });
         let report = CounterReport {
             at: MonotonicNanos(at),
