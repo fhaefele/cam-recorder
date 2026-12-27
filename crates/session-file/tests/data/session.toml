@@ -1,0 +1,30 @@
+# rig in the cold room
+schema_version = 2
+
+[hardware]
+board_serial = "board-7" # left slot
+frame_rate_hz = "125 fps"
+pulse_width_us = 12
+
+[camera]
+roi = [
+    16, 32, # corner
+    800, 600,
+]
+exposure_time_us = "2.5 ms" # bright enough
+
+  [camera1]
+  hardware_id = "cam-left"
+  # the lens of this one is dark
+  gain_db = "6 dB" # measured
+
+[camera2]
+hardware_id = "cam-right"
+
+[camera4]
+hardware_id = "cam-back"
+
+[recording]
+directory = "recordings"
+pre_trigger_frames = "0.32 s"
+post_trigger_frames = "85 frames"
