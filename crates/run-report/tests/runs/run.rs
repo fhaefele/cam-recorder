@@ -192,7 +192,7 @@ impl Run {
         self.event("acknowledgement-startup", route(true, true));
     }
 
-    fn announce_startup(&mut self) {
+    pub fn announce_startup(&mut self) {
         let path = format!("{RUN}/{}", self.settings_name());
         let resolved: Value = serde_json::from_str(&settings(self.revision).json).unwrap();
         let asked: Value = serde_json::from_str(&requested(self.revision).json).unwrap();
@@ -211,35 +211,42 @@ impl Run {
         );
     }
 
+    pub fn restart_for_tuning(&mut self) {
+        self.stop_acquisition();
+        let next = self.acquisition + 1;
+        self.event(
+            "tuning-restarting",
+            json!({"next_acquisition_index": next, "acknowledgement_output": "low",
+                "frame_triggers_stopped": true, "outstanding_segments": 0}),
+        );
+        self.acquisition = next;
+    }
+
+    pub fn tuning_hardware(&mut self) {
+        self.event(
+            "hardware-configuration",
+            json!({"camera_ids": ["SYN-A", "SYN-C"], "board": {}, "ports": {},
+                "cameras": {}, "grab_strategy": "synthetic"}),
+        );
+        self.event("acknowledgement-startup", route(true, true));
+    }
+
     /// Apply, then a second restart with unchanged settings to discard the
     /// history accumulated while admission was closed.
     pub fn tune_with_restarts(&mut self) {
         self.event("tuning-unlocked", json!({"explicit_restarts": true}));
         for apply in [true, false] {
-            self.stop_acquisition();
-            let next = self.acquisition + 1;
-            self.event(
-                "tuning-restarting",
-                json!({"next_acquisition_index": next, "acknowledgement_output": "low",
-                    "frame_triggers_stopped": true, "outstanding_segments": 0}),
-            );
-            self.acquisition = next;
+            self.restart_for_tuning();
             if apply {
                 self.apply();
             }
             self.announce_startup();
-            self.event(
-                "hardware-configuration",
-                json!({"camera_ids": ["SYN-A", "SYN-C"], "board": {}, "ports": {},
-                    "cameras": {}, "grab_strategy": "synthetic"}),
-            );
-            self.event("acknowledgement-startup", route(true, true));
+            self.tuning_hardware();
         }
         self.lock();
         self.events.last_mut().unwrap()["pre_trigger_frames"] = json!(2);
     }
 
-    /// Applies other settings, for which the cameras are started again.
     pub fn tune(&mut self) {
         self.event(
             "lifecycle",

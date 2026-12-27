@@ -43,6 +43,8 @@ pub(crate) struct LoggedSettings {
     /// Only legacy sessions can reset the counters without changing acquisition.
     implicit_restarts: bool,
     explicit_restarts: bool,
+    /// Full-sensor preview uses its own rate but creates no settings revision.
+    preview_rate_hz: Option<f64>,
     held_bytes: usize,
 }
 
@@ -184,6 +186,15 @@ impl LoggedSettings {
             EventBody::TuningRestarting(_) => {
                 self.explicit_restarts = true;
                 self.implicit_restarts = false;
+                self.preview_rate_hz = None;
+            }
+            EventBody::RecoveryRestarting(_) => self.preview_rate_hz = None,
+            EventBody::TuningRoiContext(context) if self.explicit_restarts => {
+                self.preview_rate_hz = context
+                    .temporary_configuration
+                    .get("hardware")
+                    .and_then(|hardware| hardware.get("frame_rate_hz"))
+                    .and_then(Value::as_f64);
             }
             EventBody::ConfigurationApplied(_) => self.implicit_restarts = !self.explicit_restarts,
             EventBody::TuningLocked(_) => self.implicit_restarts = false,
@@ -277,8 +288,11 @@ impl LoggedSettings {
 
     /// Nothing while the cameras can have another rate that no line tells.
     fn rate(&self, revision: u64) -> Option<f64> {
-        let known = self.revision(revision).filter(|_| !self.implicit_restarts);
-        known?.frame_rate_hz
+        if self.implicit_restarts {
+            return None;
+        }
+        self.preview_rate_hz
+            .or_else(|| self.revision(revision)?.frame_rate_hz)
     }
 
     fn have_the_rate(&self, revision: u64, timings: &CameraTimings) -> bool {
