@@ -307,6 +307,41 @@ fn a_directory_for_the_commands_that_is_gone() {
     assert!(!scene.root().exists());
 }
 
+#[test]
+fn the_first_installation_names_what_prevents_using_the_command_directory() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    let release = scene.release(OLD);
+    let bin = scene.path("bin");
+    let refused = |kind| {
+        for result in [
+            installation
+                .plan_install(&Source::File(release.clone()), &default())
+                .map(drop),
+            installation.install(&release, &default()).map(drop),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, Error::Disk {path, source, ..} if path == &bin && source.kind() == kind),
+                "{error}"
+            );
+        }
+        assert!(!scene.root().exists());
+    };
+    fs::write(&bin, "mine").unwrap();
+    refused(io::ErrorKind::NotADirectory);
+    assert_eq!(fs::read_to_string(&bin).unwrap(), "mine");
+    fs::rename(&bin, scene.path("file")).unwrap();
+    let disk = scene.path("disk");
+    symlink(&disk, &bin).unwrap();
+    refused(io::ErrorKind::NotFound);
+    assert_eq!(fs::read_link(&bin).unwrap(), disk);
+    fs::create_dir(&disk).unwrap();
+    fs::set_permissions(&disk, fs::Permissions::from_mode(0o000)).unwrap();
+    refused(io::ErrorKind::PermissionDenied);
+    fs::set_permissions(&disk, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// Each message leads to something that works.
 #[test]
 fn a_directory_for_the_commands_that_cannot_be_read() {

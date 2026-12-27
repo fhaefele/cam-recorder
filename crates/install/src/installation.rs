@@ -296,14 +296,21 @@ impl Installation {
         let settings = self.settings()?;
         // A saved custom directory already existed, even if the first switch failed.
         // Recreating it could write to the mount point of an absent disk.
-        let is_usable = self.commands(&settings).own().is_ok()
-            && (settings.commands.is_dir()
-                || settings.commands == self.default_commands && !exists(&settings.commands));
-        if is_usable {
-            Ok(settings)
-        } else {
-            Err(Error::MissingCommandDirectory(settings.commands))
+        let commands = self.commands(&settings).own();
+        let directory = &settings.commands;
+        if commands.is_ok()
+            && (directory.is_dir() || *directory == self.default_commands && !exists(directory))
+        {
+            return Ok(settings);
         }
+        if !exists(&self.root.join(SETTINGS)) {
+            commands?;
+            // A dangling link looks like an empty directory to Commands::own.
+            directory
+                .metadata()
+                .map_err(|error| Error::disk("read", directory, error))?;
+        }
+        Err(Error::MissingCommandDirectory(settings.commands))
     }
 
     /// The version to repair. The link to it can be missing, but not be guessed.
