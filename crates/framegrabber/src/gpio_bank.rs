@@ -3,7 +3,7 @@
 
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fmt,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -92,14 +92,24 @@ pub fn read(board_index: u64) -> Result<GpioBank, CameraError> {
 }
 
 fn find() -> Option<PathBuf> {
-    let configured = env::var_os("BASLER_FG_SDK_DIR").map(|sdk| Path::new(&sdk).join(TOOL));
+    let configured = env::var_os("BASLER_FG_SDK_DIR");
     let path = env::var_os("PATH").unwrap_or_default();
-    let in_path = env::split_paths(&path).map(|directory| directory.join("gpioTool"));
+    let candidates = candidates(configured.as_deref(), Path::new("/opt/Basler"), &path);
+    candidates.into_iter().find(|tool| tool.is_file())
+}
+
+/// Where the tool can be, the best place first.
+///
+/// `PATH` is the last one. An SDK has a script there that starts the tool and hides its
+/// crashes, so they would not be repeated often enough.
+fn candidates(configured: Option<&OsStr>, vendor: &Path, path: &OsStr) -> Vec<PathBuf> {
+    let configured = configured.map(|sdk| Path::new(sdk).join(TOOL));
+    let in_path = env::split_paths(path).map(|directory| directory.join("gpioTool"));
     configured
         .into_iter()
+        .chain(installed(vendor))
         .chain(in_path)
-        .chain(installed(Path::new("/opt/Basler")))
-        .find(|candidate| candidate.is_file())
+        .collect()
 }
 
 /// The tools of all installed SDKs, the newest version first.
@@ -607,6 +617,14 @@ mod tests {
                 .join(format!("FramegrabberSDK{version}/{TOOL}"))
         });
         assert_eq!(tools, expected);
+
+        // The scripts of the SDKs can be in the path.
+        let own = Path::new("/synthetic/sdk");
+        let path = vendor.path().join("FramegrabberSDK5.11.5.100/bin");
+        let all = candidates(Some(own.as_os_str()), vendor.path(), path.as_os_str());
+        assert_eq!(all[0], own.join(TOOL));
+        assert_eq!(all[1..5], tools);
+        assert_eq!(all[5..], [path.join("gpioTool")]);
 
         let libraries = library_path(&tools[0]).unwrap();
         let sdk = vendor.path().join("FramegrabberSDK5.11.5.100");
