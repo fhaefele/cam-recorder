@@ -682,6 +682,26 @@ fn a_recorder_may_pause_after_a_start() {
     }
 }
 
+/// The pause may be as long as the slots last, and not only as long as one message has slots.
+#[test]
+fn all_slots_that_a_pause_needs_are_granted_with_the_start() {
+    let bench = Bench::new();
+    let script = Script {
+        pace: Pace::RealTime,
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 2500, START).unwrap();
+    assert_eq!(process.pool().unwrap().usage().granted, 2500);
+    // More than 1000 pulses.
+    std::thread::sleep(Duration::from_secs(6));
+    for pulse in 1..=1100 {
+        assert_group(&group(&mut process).unwrap(), pulse);
+    }
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+}
+
 /// A slot that the recorder has freed since its last event counts as well.
 #[test]
 fn a_start_grants_the_slots_that_have_become_free() {

@@ -32,6 +32,9 @@ use crate::{
 const GRANT_INTERVAL: Duration = Duration::from_millis(1);
 /// So many fit into one message.
 const GRANTS_PER_MESSAGE: usize = 1000;
+/// How many of these messages a start sends at most. All of them have to fit into the
+/// socket, because the process may still be taking the pool and read nothing.
+const MESSAGES_AT_A_START: usize = 3;
 /// How often the time of the requests is looked at.
 const LONGEST_WAIT: Duration = Duration::from_millis(100);
 
@@ -348,7 +351,9 @@ impl<'a> CameraProcess<'a> {
             }
         }
         // The process reads this before the start.
-        self.grant_some();
+        for _ in 0..MESSAGES_AT_A_START {
+            self.grant_some();
+        }
         let quiet = capture.quiet.saturating_mul(2);
         let limit = self.supervisor.limits.start.saturating_add(quiet);
         let requested = CaptureTimes {
