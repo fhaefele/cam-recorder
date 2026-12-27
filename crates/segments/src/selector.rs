@@ -247,7 +247,9 @@ impl<H> Selector<H> {
 
     /// Compares a reading of the pulse counter with the groups, see
     /// [`PulseRun::read_pulses`](cam_recorder_timing::PulseRun::read_pulses). Pass the
-    /// readings in the order in which they were taken, and all of them before the end.
+    /// readings in the order in which they were taken, each one before the groups that
+    /// were received after it, and all of them before the end. A reading that comes
+    /// after a group with a fault proves nothing any more.
     ///
     /// Returns a fault if this reading is the first to show that pulses and frames
     /// contradict each other. It is already applied, and no segment of this acquisition
