@@ -851,6 +851,10 @@ fn a_start_waits_only_for_the_first_image_of_every_camera() {
         });
         let pool = recorder.default_capture(&request(2));
         assert!(started(&mut recorder, &pool).has_first_images);
+        // The late images that follow are no reason to end the capture either.
+        for _ in 0..20 {
+            recorder.group(&pool);
+        }
         assert!(stop(&mut recorder, &pool).1.boundaries.settled());
     }
 }
