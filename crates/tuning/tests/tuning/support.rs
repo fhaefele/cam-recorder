@@ -11,7 +11,7 @@ use cam_recorder_model::{CameraName, PixelFormat};
 use cam_recorder_tuning::{
     Accepted, Action, CameraAction, CameraRanges, CameraReport, CameraSpeed, CameraTask, Command,
     Committed, FileContent, LastingAction, LastingTask, Lease, Limits, RecoveryId, Refusal,
-    RefusalReason, Request, SettingRange, Trial, TriggerReadback, Tuning, judge,
+    RefusalReason, Request, RunId, SettingRange, Trial, TriggerReadback, Tuning, judge,
 };
 
 pub const SESSION: &str = r#"
@@ -149,16 +149,21 @@ pub struct Rig {
 }
 
 pub const TAB: &str = "tab-a";
+pub const RUN: RunId = RunId(0x5eed);
 
 impl Rig {
     /// Just started, with the action that makes recording possible.
     pub fn starting() -> (Self, CameraAction) {
+        Self::starting_as(RUN)
+    }
+
+    pub fn starting_as(run: RunId) -> (Self, CameraAction) {
         let requested = session();
         let (tuning, action) =
-            Tuning::new(requested.clone(), &trial(&requested), limits()).unwrap();
+            Tuning::new(run, requested.clone(), &trial(&requested), limits()).unwrap();
         let rig = Self {
             tuning,
-            lease: Lease(0),
+            lease: Lease { run, number: 0 },
             commands: 0,
         };
         (rig, action)
@@ -304,9 +309,13 @@ pub fn revision_to_store(action: &CameraAction) -> u32 {
 /// Every method that ends an action, with a successful result.
 pub fn end_every_way(tuning: &mut Tuning, action: &Action) {
     let requested = session();
+    end_with(tuning, action, &requested, &trial(&requested));
+}
+
+pub fn end_with(tuning: &mut Tuning, action: &Action, requested: &RequestedSession, trial: &Trial) {
     match action {
         Action::Cameras(CameraAction { id, .. }) => {
-            assert_eq!(tuning.configured(*id, Ok(trial(&requested))), None);
+            assert_eq!(tuning.configured(*id, Ok(trial.clone())), None);
             assert_eq!(tuning.committed(*id, Ok(1000)), Committed::Ignored);
             tuning.resumed(*id, Ok(()));
             tuning.waiting_for_input(*id);
@@ -315,7 +324,7 @@ pub fn end_every_way(tuning: &mut Tuning, action: &Action) {
         }
         Action::Lasting(LastingAction { id, .. }) => {
             assert!(!tuning.drained(*id));
-            tuning.file_done(*id, in_file(requested));
+            tuning.file_done(*id, in_file(requested.clone()));
         }
     }
 }

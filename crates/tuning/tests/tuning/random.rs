@@ -4,15 +4,15 @@
 //! the history holds only their images. The rule is that recording is allowed only if
 //! those are the settings of the current revision.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use cam_recorder_config::{RequestedSession, TunedValues};
 use cam_recorder_events::HostNanos;
 use cam_recorder_model::CameraName::{self, *};
 use cam_recorder_tuning::{
     Action, CameraAction, CameraField, CameraState, CameraTask, Command, Committed, Field,
-    LastingAction, LastingTask, NoReport, NotStarted, Phase, RecoveryId, RefusalReason, Request,
-    Status, SuggestionKind, Trial,
+    LastingAction, LastingTask, Lease, NoReport, NotStarted, Phase, RecoveryId, RefusalReason,
+    Request, RunId, Status, SuggestionKind, Trial, Version,
 };
 use proptest::{prelude::*, sample::select};
 
@@ -38,6 +38,8 @@ enum Step {
     Finish(bool),
     /// The result of one of the last tasks arrives again.
     LateResult(usize),
+    /// Everything that an earlier run of the recorder left behind arrives.
+    EarlierRun,
     Lose,
     /// The cameras are opened again, but the result does not arrive yet.
     Open(Outcome),
@@ -121,6 +123,7 @@ fn step() -> impl Strategy<Value = Step> {
         24 => outcome().prop_map(Step::Work),
         8 => prop::bool::weighted(0.8).prop_map(Step::Finish),
         2 => (0..5_usize).prop_map(Step::LateResult),
+        1 => Just(Step::EarlierRun),
         2 => Just(Step::Lose),
         4 => outcome().prop_map(Step::Open),
         5 => (0..3_usize).prop_map(Step::Recovered),
@@ -148,7 +151,50 @@ fn on_the_hardware(requested: &RequestedSession, trial: &mut Trial) -> TunedValu
 /// A tab with every lease and version that it ever saw, the newest last.
 #[derive(Default)]
 struct Tab {
-    seen: Vec<(cam_recorder_tuning::Lease, u64)>,
+    seen: Vec<(Lease, Version)>,
+}
+
+/// What another run left behind, with the same numbers as in this one.
+struct Earlier {
+    actions: Vec<Action>,
+    recoveries: Vec<RecoveryId>,
+}
+
+impl Earlier {
+    fn new() -> Self {
+        let mut earlier = Self {
+            actions: Vec::new(),
+            recoveries: Vec::new(),
+        };
+        // Each kind of action has the odd numbers in one run and the even ones in another.
+        for is_shifted in [false, true] {
+            let (mut rig, start) = Rig::starting_as(RunId(0xdead));
+            earlier.actions.push(Action::Cameras(start));
+            rig.take_over(TAB);
+            if is_shifted {
+                let recovery = rig.lose();
+                let restart = rig.recover(recovery).unwrap();
+                assert!(rig.tuning.ready(restart.id, HostNanos(1)));
+                earlier.recoveries.extend((0..99).map(|_| rig.lose()));
+                let recovery = rig.lose();
+                earlier
+                    .actions
+                    .extend(rig.recover(recovery).map(Action::Cameras));
+            }
+            for _ in 0..100 {
+                let drain = rig.begin_lasting(Request::Unlock);
+                assert!(rig.tuning.drained(drain.id));
+                let restart = rig.begin(Request::Lock);
+                earlier.actions.push(Action::Lasting(drain));
+                earlier.actions.push(Action::Cameras(restart));
+            }
+        }
+        earlier
+    }
+}
+
+thread_local! {
+    static EARLIER: Rc<Earlier> = Rc::new(Earlier::new());
 }
 
 struct World {
@@ -170,6 +216,7 @@ struct World {
     awaited: Option<RecoveryId>,
     recoveries: Vec<(RecoveryId, Trial)>,
     ended: Vec<Action>,
+    earlier: Rc<Earlier>,
     tabs: [Tab; 2],
     sent: Vec<(usize, String, Command)>,
     /// Whether recording should be allowed, by the simplest possible reading of the rules.
@@ -197,6 +244,7 @@ impl World {
             awaited: None,
             recoveries: Vec::new(),
             ended: Vec::new(),
+            earlier: EARLIER.with(Rc::clone),
             tabs: Default::default(),
             sent: Vec::new(),
             admission: false,
@@ -237,6 +285,10 @@ impl World {
                 );
             }
             Step::TakeOver(tab, age) => {
+                let first = Version {
+                    run: RUN,
+                    number: 0,
+                };
                 let version = if age == 0 {
                     before.version
                 } else {
@@ -244,7 +296,7 @@ impl World {
                     seen.iter()
                         .rev()
                         .nth(age - 1)
-                        .map_or(0, |(_, version)| *version)
+                        .map_or(first, |(_, version)| *version)
                 };
                 let accepted = self.send(tab, Command::TakeOver { version });
                 assert_eq!(accepted, version == before.version && !self.stopped);
@@ -294,6 +346,25 @@ impl World {
                     assert_eq!(self.rig.tuning.status(), before);
                 }
             }
+            Step::EarlierRun => {
+                let earlier = Rc::clone(&self.earlier);
+                let tuning = &mut self.rig.tuning;
+                let requested = session();
+                let trial = trial(&requested);
+                for action in &earlier.actions {
+                    end_with(tuning, action, &requested, &trial);
+                }
+                for id in &earlier.recoveries {
+                    assert_eq!(tuning.recovered(*id, &trial), None);
+                }
+                let version = Version {
+                    run: RunId(0xdead),
+                    ..before.version
+                };
+                let late = tuning.command(TABS[0], "late", Command::TakeOver { version });
+                assert_eq!(late.reply.unwrap_err().reason, RefusalReason::OtherRun);
+                assert_eq!(tuning.status(), before);
+            }
             Step::Lose => {
                 self.lost = self.rig.tuning.cameras_lost("a cable");
                 assert_eq!(self.lost.is_none(), self.stopped);
@@ -331,7 +402,7 @@ impl World {
             }
         }
         let after = self.rig.tuning.status();
-        if after.version <= before.version {
+        if after.version.number <= before.version.number {
             // A page that knows this version does not look again.
             assert_eq!(after, before);
         }

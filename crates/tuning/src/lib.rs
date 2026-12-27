@@ -30,6 +30,7 @@
 //!
 //! **Work and its results**
 //!
+//! - Give every [`Tuning`] a new [`RunId`]. Then no late result of an earlier one counts.
 //! - Do every [`Action`] and report its end with the method that its task names.
 //! - After a fault of the cameras, give up the open [`CameraAction`] and never report it.
 //!   A [`LastingAction`] always has to be reported, also if it failed. Otherwise every
@@ -86,8 +87,10 @@
 //!
 //! - Limit the length of the names of tabs and of the identifiers of commands. The last
 //!   128 are kept.
-//! - Send a new [`Status`] whenever its version rises. A tab sends the version with every
-//!   command.
+//! - Send a new [`Status`] whenever its version changes. A tab sends the version with every
+//!   command. After [`RefusalReason::OtherRun`] it has to load the state again.
+//! - The numbers in a [`Lease`] and a [`Version`] have 64 bits, but a number in a browser
+//!   has 53. So send them as text.
 //! - Keep all digits of a number in JSON. A draft that comes back with another last digit
 //!   counts as changed.
 
@@ -104,13 +107,13 @@ mod status;
 
 pub use action::{
     Action, CameraAction, CameraActionId, CameraTask, Committed, FileContent, LastingAction,
-    LastingActionId, LastingTask, RecoveryId, Revision,
+    LastingActionId, LastingTask, RecoveryId, Revision, RunId,
 };
 pub use apply::{
     ApplyReport, ApplyResult, CameraOutcome, CameraReport, NoReport, NotStarted, Rejected, Trial,
     TriggerReadback, judge,
 };
-pub use command::{Accepted, Command, Handled, Lease, Refusal, RefusalReason, Request};
+pub use command::{Accepted, Command, Handled, Lease, Refusal, RefusalReason, Request, Version};
 pub use control::Tuning;
 pub use field::{CameraField, Field, UnknownField, changes};
 pub use limits::{CameraRanges, FieldError, Limits, Problem, SettingRange, check_draft};

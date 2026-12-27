@@ -6,18 +6,26 @@
 
 use cam_recorder_config::{AppliedSession, RequestedSession};
 
+/// Names one run of the recorder, so that nothing from an earlier one can fit: a late
+/// result, or a browser tab that was open before the recorder started again.
+///
+/// It must be another one for each [`Tuning`](crate::Tuning), for example a random number.
+/// The time alone is not enough, because a clock can be set back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RunId(pub u64);
+
 /// Names one [`CameraAction`]. A result with an older one is ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CameraActionId(pub(crate) u64);
+pub struct CameraActionId(pub(crate) RunId, pub(crate) u64);
 
 /// Names one [`LastingAction`]. A result with an older one is ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LastingActionId(pub(crate) u64);
+pub struct LastingActionId(pub(crate) RunId, pub(crate) u64);
 
 /// Names one attempt to open the cameras again after a fault. A result with an older
 /// one is ignored, because the cameras can have lost their settings since then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RecoveryId(pub(crate) u64);
+pub struct RecoveryId(pub(crate) RunId, pub(crate) u64);
 
 /// Something that has to be done now.
 #[derive(Clone, Debug, PartialEq)]

@@ -6,7 +6,7 @@ use cam_recorder_config::TunedValues;
 use cam_recorder_model::CameraName;
 
 use crate::{
-    action::Action,
+    action::{Action, RunId},
     field::{CameraField, Field},
     limits::FieldError,
     rate::SuggestionKind,
@@ -14,7 +14,18 @@ use crate::{
 
 /// Names one stay of a tab in control. An older one is never valid again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Lease(pub u64);
+pub struct Lease {
+    pub run: RunId,
+    pub number: u64,
+}
+
+/// Names one state of [`Tuning`](crate::Tuning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Version {
+    pub run: RunId,
+    /// Rises with every change during a run.
+    pub number: u64,
+}
 
 /// What a browser asks for.
 ///
@@ -23,15 +34,25 @@ pub struct Lease(pub u64);
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Take control if nobody has it, or renew it.
-    Claim { version: u64 },
+    Claim { version: Version },
     /// Take control, whoever has it.
-    TakeOver { version: u64 },
+    TakeOver { version: Version },
     /// Anything else needs control.
     InControl {
         lease: Lease,
-        version: u64,
+        version: Version,
         request: Request,
     },
+}
+
+impl Command {
+    pub(crate) const fn version(&self) -> Version {
+        match self {
+            Self::Claim { version }
+            | Self::TakeOver { version }
+            | Self::InControl { version, .. } => *version,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,7 +107,7 @@ pub struct Handled {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Accepted {
-    pub version: u64,
+    pub version: Version,
     /// The lease for a command that took control.
     pub lease: Option<Lease>,
 }
@@ -97,11 +118,14 @@ pub struct Refusal {
     pub reason: RefusalReason,
     /// The settings that are the reason.
     pub fields: Vec<FieldError>,
-    pub version: u64,
+    pub version: Version,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RefusalReason {
+    /// The recorder was started again. The page has to load the state and must not send
+    /// the command again on its own.
+    OtherRun,
     /// Another tab is in control. It can be taken over.
     OtherController,
     /// The tab is not in control, or not any more.
@@ -129,6 +153,7 @@ pub enum RefusalReason {
 impl fmt::Display for RefusalReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::OtherRun => "the recorder was started again, load the page again",
             Self::OtherController => "another browser tab controls the settings",
             Self::NotInControl => "this browser tab does not control the settings any more",
             Self::OutdatedVersion => "the settings changed in the meantime, look at them again",

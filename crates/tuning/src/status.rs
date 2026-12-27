@@ -2,7 +2,7 @@
 
 use cam_recorder_config::TunedValues;
 
-use crate::{apply::ApplyReport, limits::FieldError, rate::Conflict};
+use crate::{apply::ApplyReport, command::Version, limits::FieldError, rate::Conflict};
 
 /// How far tuning is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,8 +54,8 @@ pub enum OperationState {
 /// Everything that a page shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
-    /// Rises with every change of anything in here.
-    pub version: u64,
+    /// Another one after every change of anything in here.
+    pub version: Version,
     pub phase: Phase,
     pub cameras: CameraState,
     /// The tab in control, which may be closed already.

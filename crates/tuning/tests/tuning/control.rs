@@ -6,7 +6,7 @@ use cam_recorder_model::CameraName::*;
 use cam_recorder_tuning::{
     Action, ApplyResult, CameraAction, CameraField, CameraOutcome, CameraState, CameraTask,
     Command, Committed, Field, FileContent, LastingTask, NoReport, NotStarted, OperationState,
-    Phase, RefusalReason, Request, SuggestionKind, Trial, Tuning, changes,
+    Phase, RefusalReason, Request, RunId, SuggestionKind, Trial, Tuning, Version, changes,
 };
 
 use crate::support::*;
@@ -53,7 +53,7 @@ fn a_change_is_recorded_only_after_it_was_confirmed_and_locked() {
     let before = rig.tuning.status().version;
     rig.tuning.waiting_for_input(restart.id);
     let status = rig.tuning.status();
-    assert!(status.waiting_for_input && status.version > before);
+    assert!(status.waiting_for_input && status.version != before);
     assert!(rig.tuning.ready(restart.id, HostNanos(5000)));
     // A key from before that does not count, even if it is noticed later.
     assert_eq!(
@@ -800,7 +800,7 @@ fn a_rounded_pulse_width_is_named_from_the_start() {
     };
     let mut rig = Rig::armed();
     let (tuning, restart) =
-        Tuning::new(requested.clone(), &on_the_board(&requested), limits()).unwrap();
+        Tuning::new(RUN, requested.clone(), &on_the_board(&requested), limits()).unwrap();
     rig.tuning = tuning;
     let rounded = |rig: &Rig| -> Vec<String> {
         let errors = rig.tuning.status().rounded;
@@ -876,7 +876,7 @@ fn a_recorder_starts_only_with_settings_that_a_recovery_accepts() {
         camera(values, Camera1).readout_region = [0.0, 0.0, 2448.0, 2048.0];
     });
     let requested = session().with_tuned_values(&values).unwrap();
-    let start = |trial| Tuning::new(requested.clone(), &trial, limits());
+    let start = |trial| Tuning::new(RUN, requested.clone(), &trial, limits());
     let rejected = start(trial(&requested)).unwrap_err();
     assert_eq!(rejected.conflict.errors.len(), 1);
     assert!(start(Trial::unknown("no camera")).is_err());
@@ -913,6 +913,37 @@ fn a_delayed_or_repeated_takeover_changes_nothing() {
 }
 
 #[test]
+fn nothing_from_an_earlier_run_counts() {
+    let (mut old, old_restart) = Rig::starting_as(RunId(7));
+    let (mut rig, restart) = Rig::starting();
+    assert!(!rig.tuning.ready(old_restart.id, HostNanos(2000)));
+    assert!(!rig.can_record());
+    assert!(rig.tuning.ready(restart.id, HostNanos(2000)));
+
+    // The tab stayed open and had control of both, after the same number of changes.
+    assert!(old.tuning.ready(old_restart.id, HostNanos(2000)));
+    old.take_over(TAB);
+    rig.take_over(TAB);
+    let before = rig.tuning.status();
+    let late = rig
+        .tuning
+        .command(TAB, "late", old.in_control(Request::Unlock));
+    let refusal = late.reply.unwrap_err();
+    assert_eq!(refusal.reason, RefusalReason::OtherRun);
+    assert_eq!(refusal.version, before.version);
+    assert_eq!(late.action, None);
+    // The old lease does not even fit to the new version.
+    let command = Command::InControl {
+        lease: old.lease,
+        version: before.version,
+        request: Request::Unlock,
+    };
+    let late = rig.tuning.command(TAB, "late", command);
+    assert_eq!(late.reply.unwrap_err().reason, RefusalReason::NotInControl);
+    assert_eq!(rig.tuning.status(), before);
+}
+
+#[test]
 fn a_camera_that_the_session_does_not_have_is_refused() {
     let mut rig = Rig::unlocked();
     let gain = CameraField::Gain;
@@ -930,7 +961,7 @@ fn the_noise_of_the_board_is_no_change() {
     let requested = session().with_tuned_values(&values).unwrap();
     let mut trial = trial(&requested);
     trial.trigger.as_mut().unwrap().frame_rate_hz = 59.939_999_999_999_976;
-    let (tuning, _) = Tuning::new(requested.clone(), &trial, limits()).unwrap();
+    let (tuning, _) = Tuning::new(RUN, requested.clone(), &trial, limits()).unwrap();
     let status = tuning.status();
     // Such as after a reload, or in the list of rounded values.
     assert!(changes(&requested, &tuning.current().applied).is_empty());
@@ -952,7 +983,7 @@ fn send_claim(
     rig: &mut Rig,
     tab: &str,
     id: &str,
-    command: fn(u64) -> Command,
+    command: fn(Version) -> Command,
 ) -> cam_recorder_tuning::Handled {
     let version = rig.tuning.status().version;
     rig.tuning.command(tab, id, command(version))
@@ -1132,7 +1163,8 @@ fn a_draft_can_always_go_back_to_the_values_in_effect() {
     limits.cameras.get_mut(&Camera1).unwrap().gain_db = range(0.0, 5.0, None);
     let requested = session();
     let mut rig = Rig::armed();
-    let (tuning, restart) = Tuning::new(requested.clone(), &trial(&requested), limits).unwrap();
+    let (tuning, restart) =
+        Tuning::new(RUN, requested.clone(), &trial(&requested), limits).unwrap();
     rig.tuning = tuning;
     assert!(rig.tuning.ready(restart.id, HostNanos(1000)));
     rig.take_over(TAB);

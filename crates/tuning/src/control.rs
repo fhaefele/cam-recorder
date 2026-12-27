@@ -6,10 +6,10 @@ use cam_recorder_events::{HostNanos, RejectionReason};
 use crate::{
     action::{
         Action, CameraAction, CameraActionId, CameraTask, Committed, FileContent, LastingAction,
-        LastingActionId, LastingTask, RecoveryId, Revision,
+        LastingActionId, LastingTask, RecoveryId, Revision, RunId,
     },
     apply::{ApplyReport, ApplyResult, NotStarted, Rejected, Trial, judge, rounded},
-    command::{Accepted, Command, Handled, Lease, Refusal, RefusalReason, Request},
+    command::{Accepted, Command, Handled, Lease, Refusal, RefusalReason, Request, Version},
     field::{self, Field, changes},
     limits::{FieldError, Limits, check_draft, check_edit},
     rate::{Conflict, Suggestion, SuggestionKind, check_exposure},
@@ -78,6 +78,7 @@ struct Controller {
 /// the current revision, and the history is new.
 #[derive(Clone, Debug)]
 pub struct Tuning {
+    run: RunId,
     state: State,
     cameras: CameraState,
     current: Revision,
@@ -108,12 +109,14 @@ impl Tuning {
     ///
     /// Recording is locked out until the returned action is done.
     pub fn new(
+        run: RunId,
         requested: RequestedSession,
         trial: &Trial,
         limits: Limits,
     ) -> Result<(Self, CameraAction), Rejected> {
         let applied = judge(&requested, trial, &limits)?;
         let mut tuning = Self {
+            run,
             state: State::Unlocked,
             cameras: CameraState::Verified,
             draft: draft_of(&applied, &requested),
@@ -168,7 +171,7 @@ impl Tuning {
 
     pub fn status(&self) -> Status {
         Status {
-            version: self.version,
+            version: self.version(),
             phase: match self.state {
                 _ if self.stopping => Phase::Stopping,
                 State::Locked { .. } => Phase::Locked,
@@ -208,6 +211,9 @@ impl Tuning {
     /// Handles a command from the tab `client`. The tab gives each command an identifier
     /// of its own, and repeats it if it sends the command again.
     pub fn command(&mut self, client: &str, operation: &str, command: Command) -> Handled {
+        if command.version().run != self.run {
+            return self.refuse(RefusalReason::OtherRun, Vec::new());
+        }
         match self.receipts.find(client, operation, &command) {
             Some(Known::Same(reply)) => {
                 return Handled {
@@ -235,7 +241,7 @@ impl Tuning {
             Ok((lease, action)) => {
                 self.version += 1;
                 let reply = Accepted {
-                    version: self.version,
+                    version: self.version(),
                     lease,
                 };
                 self.receipts.add(client, operation, command, reply);
@@ -252,7 +258,7 @@ impl Tuning {
             reply: Err(Refusal {
                 reason,
                 fields,
-                version: self.version,
+                version: self.version(),
             }),
             action: None,
         }
@@ -261,7 +267,7 @@ impl Tuning {
     fn claim(
         &mut self,
         client: &str,
-        version: u64,
+        version: Version,
         take_over: bool,
     ) -> Result<(Option<Lease>, Option<Action>), No> {
         let other = self
@@ -271,14 +277,17 @@ impl Tuning {
         if self.stopping {
             return Err(no(RefusalReason::ShuttingDown));
         }
-        if version != self.version {
+        if version != self.version() {
             return Err(no(RefusalReason::OutdatedVersion));
         }
         if other && !take_over {
             return Err(no(RefusalReason::OtherController));
         }
         self.leases += 1;
-        let lease = Lease(self.leases);
+        let lease = Lease {
+            run: self.run,
+            number: self.leases,
+        };
         self.controller = Some(Controller {
             client: client.to_owned(),
             lease,
@@ -286,14 +295,14 @@ impl Tuning {
         Ok((Some(lease), None))
     }
 
-    fn check_control(&self, client: &str, lease: Lease, version: u64) -> Result<(), No> {
+    fn check_control(&self, client: &str, lease: Lease, version: Version) -> Result<(), No> {
         let in_control = self
             .controller
             .as_ref()
             .is_some_and(|tab| tab.client == client && tab.lease == lease);
         if !in_control {
             Err(no(RefusalReason::NotInControl))
-        } else if version != self.version {
+        } else if version != self.version() {
             Err(no(RefusalReason::OutdatedVersion))
         } else if self.stopping {
             Err(no(RefusalReason::ShuttingDown))
@@ -706,7 +715,7 @@ impl Tuning {
             self.recovery = None;
             self.cameras = CameraState::Unverified(reason.to_owned());
         } else {
-            self.recovery = Some(RecoveryId(self.next_number()));
+            self.recovery = Some(RecoveryId(self.run, self.next_number()));
             self.cameras = CameraState::Recovering;
         }
         self.recovery
@@ -786,15 +795,22 @@ impl Tuning {
 
     fn with_cameras(&mut self, task: CameraTask) -> CameraAction {
         CameraAction {
-            id: CameraActionId(self.next_number()),
+            id: CameraActionId(self.run, self.next_number()),
             task,
         }
     }
 
     fn lasting(&mut self, task: LastingTask) -> LastingAction {
         LastingAction {
-            id: LastingActionId(self.next_number()),
+            id: LastingActionId(self.run, self.next_number()),
             task,
+        }
+    }
+
+    const fn version(&self) -> Version {
+        Version {
+            run: self.run,
+            number: self.version,
         }
     }
 
