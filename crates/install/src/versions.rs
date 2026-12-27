@@ -24,8 +24,8 @@ use crate::{
     disk::{Disk, HeldLock},
     manifest::{MANIFEST, Manifest, is_lower_hex, is_program, version_name},
     ownership::{
-        exists, is_directory, is_file_with, is_incomplete, is_link_to, open_directory, read_text,
-        record_of,
+        LONGEST_TEXT, exists, is_directory, is_file_with, is_incomplete, is_link_to,
+        open_directory, read_text, record_of,
     },
     running,
 };
@@ -110,6 +110,15 @@ impl Versions<'_> {
     pub fn stage(&self, manifest: &Manifest) -> Result<PathBuf, Error> {
         let bytes = manifest.to_bytes();
         let name = format!("{}{UNFINISHED}", version_name(manifest, &bytes));
+        // The one of the release can have been shorter, without the line breaks.
+        if bytes.len() as u64 > LONGEST_TEXT {
+            let problem = io::Error::other("it is too long");
+            return Err(Error::disk(
+                "write",
+                self.path(&name).join(MANIFEST),
+                problem,
+            ));
+        }
         self.disk.create_directories(&self.directory())?;
         // Something of somebody else or a program that hangs can have kept the
         // directory of an earlier attempt.

@@ -378,6 +378,68 @@ fn a_camera_program_that_needs_files_beside_it_is_refused() {
     assert_eq!(scene.versions().len(), 1);
 }
 
+#[test]
+fn an_archive_has_one_directory_without_content() {
+    let scene = Scene::with_old();
+    let [manifest, recorder, viewer] = parts(&scene);
+    let refused = |directories: &[&[u8]]| {
+        let mut entries: Vec<_> = directories
+            .iter()
+            .map(|content| ("top/", tar::EntryType::Directory, *content))
+            .collect();
+        entries.extend([
+            ("top/manifest.json", FILE, &manifest[..]),
+            ("top/cam-recorder", FILE, &recorder),
+            ("top/cam-recorder-viewer", FILE, &viewer),
+        ]);
+        for later in [false, true] {
+            if later {
+                let last = entries.remove(0);
+                entries.push(last);
+            }
+            let path = archive(&scene, &entries);
+            let problem = "\"top/\", which is not a file of a release";
+            assert_refused(&scene, &path, &Options::default(), problem);
+        }
+    };
+    refused(&[b"", b""]);
+    refused(&[b"extra"]);
+}
+
+/// The installed manifest is written in another form than that of the release.
+#[test]
+fn a_manifest_that_could_not_be_read_again_is_not_written() {
+    let scene = Scene::new();
+    let record = FileRecord {
+        size: 40,
+        sha256: "a".repeat(64),
+    };
+    let letters = 'a'..='z';
+    let names = letters.clone().flat_map(|first| {
+        let letters = letters.clone();
+        letters.clone().flat_map(move |second| {
+            let third = letters.clone();
+            third.map(move |third| format!("cam-recorder-{first}{second}{third}"))
+        })
+    });
+    let files = names
+        .take(8000)
+        .map(|name| (name, record.clone()))
+        .collect();
+    let manifest = Manifest::new(NEW, &commit(NEW), files).unwrap();
+    let compact = serde_json::to_vec(&manifest).unwrap();
+    assert!(compact.len() < 1 << 20 && manifest.to_bytes().len() > 1 << 20);
+    let manifest = Manifest::from_bytes(&compact).unwrap();
+    let disk = Disk::default();
+    let versions = crate::versions::Versions {
+        root: scene.root(),
+        disk: &disk,
+    };
+    let error = versions.stage(&manifest).unwrap_err();
+    assert!(error.to_string().contains("too long"), "{error}");
+    assert!(!scene.root().exists());
+}
+
 /// Each of them would install the right files, but not only those were sent.
 #[test]
 fn an_archive_with_anything_more_is_refused() {

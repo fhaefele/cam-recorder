@@ -17,7 +17,8 @@ use crate::manifest::FileRecord;
 /// other program leaves a file that can be written, but not even be read.
 pub(crate) const INCOMPLETE: u32 = 0o200;
 
-const LONGEST_TEXT: u64 = 1 << 20;
+/// The longest manifest or settings that are read, and so also written.
+pub(crate) const LONGEST_TEXT: u64 = 1 << 20;
 
 pub(crate) fn exists(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
