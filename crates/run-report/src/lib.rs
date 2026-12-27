@@ -117,8 +117,9 @@ pub enum Outcome {
     /// both call valid. Images can be missing in them, or images of different
     /// cameras in one group were not taken at the same moment.
     Doubtful,
-    /// Every request and every file is accounted for, but something went wrong:
-    /// a recording is not valid, or the session had a fault.
+    /// Every request and every file is accounted for, but something went wrong or
+    /// is not known: a recording is not valid, the session had a fault, or the
+    /// log does not show that it had none.
     Explained,
     /// Every accepted request has a valid recording. Every event of the log was
     /// understood, and all of them are known to be harmless.

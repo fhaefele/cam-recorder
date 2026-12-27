@@ -1045,6 +1045,9 @@ fn a_session_without_readings_of_all_cameras_is_not_complete() {
           missing"
         ]
     );
+    let outcome = "Outcome: explained - every request and file is accounted for, but something \
+                   went wrong or is not known\n";
+    assert!(report.text().contains(outcome), "{}", report.text());
 
     for _ in 0..2 {
         let index = last(&run);

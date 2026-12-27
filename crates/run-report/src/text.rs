@@ -246,7 +246,8 @@ fn explain(report: &RunReport) -> &'static str {
             "doubtful - a fault in the log can concern recordings that log and files call valid"
         }
         Outcome::Explained => {
-            "explained - every request and file is accounted for, but something went wrong"
+            "explained - every request and file is accounted for, but something went wrong or is not \
+             known"
         }
         Outcome::Complete if report.requests.is_empty() => {
             "complete - no request was accepted, and nothing went wrong"
