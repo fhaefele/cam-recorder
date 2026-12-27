@@ -874,6 +874,23 @@ mod tests {
         }
     }
 
+    /// Such a file can be sound, only its writer was not ready.
+    #[test]
+    fn a_file_that_changes_before_it_is_read_is_not_called_damaged() {
+        let run = run();
+        let clip = run.path().join("clip.h5");
+        fs::write(&clip, "no recording").unwrap();
+        let report = changed_at(Moment::Listed, run.path(), |_| {
+            fs::write(&clip, "still no recording").unwrap();
+        });
+        let condition = &report.recordings()[0].condition;
+        assert!(
+            matches!(condition, Condition::Unreadable(_)),
+            "{condition:?}"
+        );
+        assert_eq!(report.outcome(), Outcome::Unknown);
+    }
+
     #[test]
     fn what_is_beyond_a_limit_is_named_and_makes_the_outcome_unknown() {
         let run = run();
