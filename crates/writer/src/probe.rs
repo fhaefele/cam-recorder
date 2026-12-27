@@ -41,6 +41,11 @@ pub(crate) trait Probe: Send + Sync {
         Ok(())
     }
 
+    /// Changes which image of a camera is stored as its `image`-th one.
+    fn source(&self, _camera: usize, image: u64) -> u64 {
+        image
+    }
+
     /// Changes the samples of a chunk before they are compressed.
     fn samples(&self, _: Place, _: &mut [u8]) {}
 

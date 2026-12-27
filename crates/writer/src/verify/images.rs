@@ -6,12 +6,10 @@ use std::{
 
 use cam_recorder_images::Image;
 use cam_recorder_recording::{Recording, Samples};
+use cam_recorder_segments::Frame;
 
 use super::{differs, metadata::group_name};
-use crate::{
-    Failure,
-    content::{Content, StoredFrame},
-};
+use crate::{CapturedImage, Failure, content::Content};
 
 /// Rows that are copied out of the image memory at once.
 const ROWS: usize = 32;
@@ -21,7 +19,7 @@ struct Task<'a> {
     /// The position of the camera in the file.
     camera: usize,
     row: u64,
-    frame: StoredFrame<'a>,
+    frame: &'a Frame<CapturedImage>,
 }
 
 /// Compares every sample. Row `n` of a camera must be its `n`-th image that was
@@ -39,7 +37,7 @@ pub(super) fn compare(
         cameras.push((group, position.ok_or_else(|| differs(group))?, camera));
     }
     let tasks = cameras.iter().flat_map(|&(group, position, camera)| {
-        let rows = (0..).zip(camera.stored_frames());
+        let rows = (0..).zip(camera.frames.frames.iter().flatten());
         rows.map(move |(row, frame)| Task {
             group,
             camera: position,
@@ -83,7 +81,7 @@ impl Task<'_> {
         let samples = recording
             .read_image(self.camera, self.row)
             .map_err(|error| format!("{}: {error}", place()))?;
-        if is_equal(&self.frame.image, &samples, captured) {
+        if is_equal(&self.frame.image.image.image(), &samples, captured) {
             Ok(())
         } else {
             Err(differs(place()))

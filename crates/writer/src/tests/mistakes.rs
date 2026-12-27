@@ -114,6 +114,26 @@ fn reversed_frames_are_refused() {
     assert_refused(small(PixelFormat::Mono8), reversed, "of Camera_1 differs");
 }
 
+/// Stores another image of the same camera.
+struct Exchanged;
+
+impl Probe for Exchanged {
+    fn source(&self, camera: usize, image: u64) -> u64 {
+        if (camera, image) == (1, 3) { 2 } else { image }
+    }
+}
+
+/// Only the writer takes the wrong image, because the verifier looks for the
+/// images on its own.
+#[test]
+fn a_row_with_the_image_of_another_frame_is_refused() {
+    assert_refused(
+        small(PixelFormat::Mono8),
+        Exchanged,
+        "image 3 of Camera_3 differs",
+    );
+}
+
 #[test]
 fn a_skipped_chunk_is_refused_even_if_it_is_black() {
     let missing = Place {

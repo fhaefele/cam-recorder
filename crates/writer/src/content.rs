@@ -15,7 +15,9 @@ use crate::{
 
 /// Everything that the recording of a segment has to say.
 ///
-/// The writer and the verifier both start from here and share nothing else.
+/// The writer and the verifier both start from here. They share what has to be
+/// decided once: the frame statistics, shortened texts, and what is known about a
+/// frame. Each finds the image of a row on its own.
 pub(crate) struct Content<'a> {
     pub segment: &'a Segment<CapturedImage>,
     pub session: &'a SessionRecord,
@@ -186,7 +188,8 @@ impl<'a> CameraContent<'a> {
         })
     }
 
-    /// The frames whose images are stored, in capture order.
+    /// The frames whose images are stored, in capture order. Only for the writer
+    /// and for counting.
     pub fn stored_frames(&self) -> impl Iterator<Item = StoredFrame<'a>> + use<'a> {
         self.frames
             .frames

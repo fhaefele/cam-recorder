@@ -34,12 +34,19 @@ struct Chunk<'a> {
 }
 
 /// All chunks in the order in which they are written.
-fn chunks<'a>(cameras: &'a [CameraContent<'a>]) -> impl Iterator<Item = Chunk<'a>> + Send {
-    cameras.iter().enumerate().flat_map(|(index, camera)| {
+fn chunks<'a>(
+    cameras: &'a [CameraContent<'a>],
+    probe: &'a dyn Probe,
+) -> impl Iterator<Item = Chunk<'a>> + Send {
+    cameras.iter().enumerate().flat_map(move |(index, camera)| {
         let (height, chunk_rows) = (camera.shape.height(), chunk_rows(camera));
         (0..)
             .zip(camera.stored_frames())
             .flat_map(move |(image, frame)| {
+                let frame = match probe.source(index, image) {
+                    source if source == image => frame,
+                    other => camera.stored_frames().nth(other as usize).unwrap_or(frame),
+                };
                 (0..height).step_by(chunk_rows).map(move |row| Chunk {
                     place: Place {
                         camera: index,
@@ -74,7 +81,7 @@ pub(super) fn write_images(
         .recording
         .gzip_compression_level;
     let buffers = threads.get() * CHUNKS_PER_THREAD;
-    let work = Mutex::new((0_u64..).zip(chunks(&content.cameras)));
+    let work = Mutex::new((0_u64..).zip(chunks(&content.cameras, probe)));
     let (return_buffer, empty) = mpsc::sync_channel::<Vec<u8>>(buffers);
     let empty = Mutex::new(empty);
     let (finish, finished) = mpsc::sync_channel(buffers);
