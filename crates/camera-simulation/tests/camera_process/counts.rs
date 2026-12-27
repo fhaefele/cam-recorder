@@ -226,15 +226,19 @@ fn unknown_errors_of_a_connection_are_no_fault() {
 fn no_errors_are_read_while_an_image_may_still_come() {
     let mut recorder = Recorder::start(Script::default());
     let pool = recorder.capture(&request(2), 7, START);
-    let (mut held, mut has_started) = (Vec::new(), false);
-    while held.len() < 7 || !has_started {
-        match recorder.next() {
+    let (mut held, mut has_started, mut pulses) = (Vec::new(), false, 0);
+    // Without slots the images of the eighth pulse stay in the process.
+    while held.len() < 7 || !has_started || pulses < 8 {
+        match recorder.receive().unwrap() {
             FromCameras::Group(group) => held.push(accept(&pool, group)),
             FromCameras::Started(Ok(_)) => has_started = true,
+            FromCameras::Pulses(reading) => {
+                pulses = (reading.count.unwrap() as u16).wrapping_sub(FIRST_PULSE_COUNT as u16);
+            }
+            FromCameras::Counters(_) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
-    // Without slots the next images stay in the process.
     recorder.send(ToCameras::Stop(SHORT_STOP));
     let end = loop {
         match recorder.next() {
