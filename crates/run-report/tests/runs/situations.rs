@@ -57,14 +57,32 @@ fn a_run_with_losses_is_explained() {
         [("one", Invalid), ("two", Incomplete), ("three", Failed)]
     );
     assert_eq!(report.outcome(), Outcome::Explained);
-    assert!(!report.has_errors(), "{:?}", report.errors());
+    // The other two say themselves that something is missing.
+    assert_eq!(
+        report.errors(),
+        ["three.h5: failed - No space left on device; nothing of it is left"]
+    );
     let reasons = report.requests().iter().map(|one| one.reason.as_deref());
     let reasons: Vec<_> = reasons.map(Option::unwrap).collect();
     assert!(reasons[0].contains("camera=SYN-C"));
     assert_eq!(
         reasons[1..],
-        ["stopped by the operator", "No space left on device"]
+        [
+            "stopped by the operator",
+            "No space left on device; nothing of it is left"
+        ]
     );
+}
+
+#[test]
+fn losses_that_the_files_show_are_no_error() {
+    let mut run = Run::start();
+    run.record("one", End::Invalid);
+    run.record("two", End::Incomplete);
+    run.stop();
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Explained);
+    assert!(!report.has_errors(), "{:?}", report.errors());
 }
 
 /// An acceptance case of the report.

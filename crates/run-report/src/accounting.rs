@@ -382,7 +382,13 @@ impl Judge<'_> {
         let reason = match result {
             Some(RecordingResult::Failed) => {
                 let cause = self.request.cause.as_ref();
-                return (RequestState::Failed, cause.map(ToString::to_string));
+                let cause = cause.map_or("the log gives no reason".into(), ToString::to_string);
+                let files = if self.known.files_are_complete {
+                    "nothing of it is left"
+                } else {
+                    "not all files of the directory are known"
+                };
+                return (RequestState::Failed, Some(format!("{cause}; {files}")));
             }
             _ if !self.known.files_are_complete => {
                 "not all files of the directory are known, and this one is not among them"
@@ -644,7 +650,9 @@ impl Judge<'_> {
             RequestState::Valid | RequestState::Invalid | RequestState::Incomplete => return,
             // The file can hold the only copy of the images.
             RequestState::Failed if judged.file.is_some() => Severity::Warning,
-            RequestState::Failed => return,
+            // Nothing in the directory shows that it is not there.
+            RequestState::Failed if self.known.files_are_complete => Severity::Unmarked,
+            RequestState::Failed => Severity::Warning,
             RequestState::Missing => {
                 let was_stored = self.request.recording.result().is_some();
                 if was_stored && self.known.files_are_complete || self.known.log_is_whole {
@@ -670,7 +678,7 @@ impl Judge<'_> {
                     Severity::Warning
                 }
             }
-            RequestState::Doubtful => Severity::Doubt,
+            RequestState::Doubtful => Severity::Unmarked,
             _ => Severity::Error,
         };
         let name = self.request.id().as_str();

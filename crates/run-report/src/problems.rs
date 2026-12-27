@@ -9,9 +9,9 @@ const MAX_CHARACTERS: usize = 2048;
 pub(crate) enum Severity {
     /// Something is damaged, missing or contradicts something else.
     Error,
-    /// Nothing contradicts anything, but a recording may be wrong. It is shown as
-    /// an error.
-    Doubt,
+    /// Nothing contradicts anything, but only this report says that a recording
+    /// may be wrong or is not there. It is shown as an error.
+    Unmarked,
     /// Something is not known, so the run is not complete.
     Warning,
     /// Known to be harmless, but worth knowing. It is shown as a warning.
@@ -39,7 +39,7 @@ impl Problems {
         self.has_contradiction |= severity == Severity::Error;
         self.has_doubt |= severity == Severity::Warning;
         let sentences = match severity {
-            Severity::Error | Severity::Doubt => &mut self.errors,
+            Severity::Error | Severity::Unmarked => &mut self.errors,
             Severity::Warning | Severity::Note => &mut self.warnings,
         };
         if sentences.kept.len() == MAX_SENTENCES {

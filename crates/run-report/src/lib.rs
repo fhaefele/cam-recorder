@@ -304,7 +304,7 @@ impl RunReport {
             Outcome::Unknown
         } else if self.problems.has_contradiction {
             Outcome::Inconsistent
-        } else if self.has_errors() {
+        } else if self.count(RequestState::Doubtful) > 0 {
             Outcome::Doubtful
         } else if self.requests.iter().all(is_valid)
             && !history.incidents.are_serious()
@@ -317,15 +317,19 @@ impl RunReport {
     }
 
     /// Whether somebody has to look at the run, because something is damaged,
-    /// missing or contradictory, or because a recording is
-    /// [doubtful](RequestState::Doubtful).
+    /// missing or contradictory, or because only this report says that something
+    /// is wrong with a recording:
     ///
-    /// A recording that lost an image is no error. Its file says that it is
-    /// invalid, so nobody takes it for a good one. A doubtful recording calls
-    /// itself valid, and only this report says that it may not be.
+    /// - A [doubtful](RequestState::Doubtful) recording calls itself valid.
+    /// - A [failed](RequestState::Failed) recording that left no file cannot say
+    ///   that it is missing.
+    ///
+    /// A recording that lost an image or was not finished is no error. Its file
+    /// or the name of its file says so, and nobody takes it for a good one.
     ///
     /// A log that only ends early is no error either, because the recorder can
-    /// still be running. The [outcome](Self::outcome) is unknown then.
+    /// still be running. The [outcome](Self::outcome) is unknown then, which a
+    /// script has to read as well.
     pub fn has_errors(&self) -> bool {
         !self.problems.errors.kept.is_empty()
     }
