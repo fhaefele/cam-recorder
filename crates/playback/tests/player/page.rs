@@ -1677,8 +1677,8 @@ fn pausing_after_the_view_grows_restores_detail_to_the_shown_frame() {
     assert!(browser.run(width).as_u64().unwrap() < 2400);
     // A playback tick sees the larger view before the layout notification.
     browser.run(
-        "Object.defineProperty(window, 'devicePixelRatio', {value: 4});
-         document.querySelector('#play').click()",
+        "document.querySelector('#play').click();
+         void Object.defineProperty(window, 'devicePixelRatio', {value: 4})",
     );
     browser.wait_for(
         "window.asked.some(url => /position=[1-9]/.test(url) && url.endsWith('reduction=1'))",
@@ -1686,6 +1686,9 @@ fn pausing_after_the_view_grows_restores_detail_to_the_shown_frame() {
     browser.run(
         "document.querySelector('#grid').click();
          document.querySelector('#play').click()",
+    );
+    browser.wait_for(
+        "window.asked.some(url => url.includes('position=0&') && url.endsWith('reduction=1'))",
     );
     browser.wait_for(&format!("{width} === 2400"));
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
