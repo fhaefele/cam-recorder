@@ -179,6 +179,10 @@ struct Incidents {
     unread: bool,
     /// It has shown a wrong count.
     stuck: bool,
+    /// The last count could not be true.
+    refused: bool,
+    /// Two counts in a row could not be true.
+    lost: bool,
     /// Pulses and frames cannot both be right.
     impossible: bool,
     /// The contradictions that were reported.
@@ -442,6 +446,7 @@ impl Session {
         let is_uncounted = counted.any(|(counted, frame)| *counted && frame.is_some());
         before(self);
         let observed = self.rig.observe_counted(group);
+        self.incidents().refused &= !self.rig.reads;
         let is_impossible = self.note_contradictions(&observed.faults);
         // Only a frame that came too early can contradict its own reading.
         let incidents = self.incidents();
@@ -493,6 +498,10 @@ impl Session {
         self.incidents().unread = true;
         let has_fault = self.closed;
         let count = self.rig.last_count;
+        if self.incidents().lost {
+            return self.refused_count(count);
+        }
+        self.incidents().refused = false;
         let fault = self.rig.read_pulses(count);
         if self.note_contradictions(fault.as_slice()) {
             self.close(if self.auto_recovery {
@@ -511,20 +520,25 @@ impl Session {
         assert!(incidents.impossible || !must_contradict);
     }
 
-    /// It changes nothing, and the next reading counts again.
+    /// One changes nothing, and the next reading counts again. After two, none does.
     fn impossible_count(&mut self, is_low: bool) {
         let count = match is_low {
             true if self.rig.last_count > 0 => self.rig.last_count - 1,
             _ => self.rig.pulses() + 1000,
         };
-        let now = self.rig.host_now();
-        let reading = PulseReading {
-            capture: self.rig.capture(),
-            pulse_count: count % 65_536,
-            began: now,
-            ended: now,
-        };
-        let refused = self.rig.selector.read_pulses(reading);
+        self.refused_count(count);
+        // The rig reads a right count with every group.
+        self.incidents().lost |= self.incidents().refused;
+        self.incidents().refused = true;
+        if self.incidents().lost {
+            self.rig.reads = false;
+            self.incidents().stuck = true;
+            self.incidents().unread = true;
+        }
+    }
+
+    fn refused_count(&mut self, count: u64) {
+        let refused = self.rig.try_reading(count);
         assert!(matches!(refused, Err(Refused::Failed(_))));
     }
 
@@ -860,7 +874,12 @@ impl Session {
             let count = if is_old { self.rig.last_count } else { pulses };
             self.incidents().stuck |= count != pulses;
             self.incidents().unread |= count != pulses;
-            assert_eq!(self.rig.read_pulses(count), None);
+            if self.incidents().lost {
+                self.refused_count(count);
+            } else {
+                self.incidents().refused = false;
+                assert_eq!(self.rig.read_pulses(count), None);
+            }
         }
         match late {
             None => self.end(counts, false),
@@ -904,6 +923,8 @@ impl Session {
         assert!(!has_new || incidents.skipped.is_some() || has_too_few || is_early);
         assert!(incidents.impossible || !has_too_few);
         incidents.ended = Some(counts);
+        // No reading may follow.
+        incidents.stuck = true;
         if counts != Counts::Unread {
             // A frame is still queued for a pulse that only another camera skipped.
             let most = self.rig.skipped.iter().max().unwrap();

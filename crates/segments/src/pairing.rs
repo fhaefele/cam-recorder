@@ -5,7 +5,7 @@ use cam_recorder_events::{CorrespondenceFault, DeviceNanos, Fault, FaultEvidence
 use cam_recorder_timing::{
     CaptureGroups, CaptureId, Contradiction, Delivery, FrameEvidence, GroupEvidence, OtherCapture,
     PairingFault, PairingFaultCause, PulseCountError, PulseReading, PulseRun, QuietBoundary,
-    Refused, SegmentProof, StoppedRun, WrongBoundary,
+    ReceivedGroup, Refused, SegmentProof, StoppedRun, WrongBoundary,
 };
 use std::{ops::Deref, time::Duration};
 
@@ -139,7 +139,7 @@ impl Pairing {
         let deliveries = group.frames.iter().map(|frame| {
             frame.as_ref().map(|frame| Delivery {
                 number: frame.frame_id,
-                timestamp_ns: frame.timestamp_ns.map(|DeviceNanos(ns)| ns),
+                timestamp_ns: frame.timestamp_ns,
             })
         });
         let mut deliveries: Vec<_> = deliveries.collect();
@@ -154,14 +154,17 @@ impl Pairing {
         // latest possible time, neither this group nor a later one is a proof.
         let last_received = last_received.unwrap_or(HostNanos(u64::MAX));
         let run = self.run_mut();
-        let received = run.observe(group.capture, &deliveries, last_received)?;
+        let ReceivedGroup {
+            group: name,
+            status,
+            contradiction,
+        } = run.observe(group.capture, &deliveries, last_received)?;
         self.last_received = last_received;
-        let fault = received.status.err().filter(|_| !had_fault);
-        let contradiction = received.contradiction;
+        let fault = status.err().filter(|_| !had_fault);
         Ok(JudgedGroup {
-            untimed: self.untimed(group, received.group.numbers().start, camera_ids),
+            untimed: self.untimed(group, name.numbers().start, camera_ids),
             contradiction: contradiction.map(|found| self.contradiction_fault(&found, camera_ids)),
-            name: received.group,
+            name,
             end: fault.map(|fault| PairingEnd::of(&fault, camera_ids)),
         })
     }
@@ -195,7 +198,7 @@ impl Pairing {
             evidence.frames.push(FrameEvidence {
                 delivery: frame.as_ref().map(|frame| Delivery {
                     number: frame.frame_id,
-                    timestamp_ns: time.map(|DeviceNanos(ns)| ns),
+                    timestamp_ns: time,
                 }),
                 previous_number: None,
                 interval_ns,
@@ -380,7 +383,7 @@ fn to_fault(fault: &PairingFault, camera_ids: &[String]) -> Fault {
                 .map(|(id, frame)| (id, frame.delivery.map(|delivery| delivery.number)))
                 .collect(),
             frame_timestamps_ns: frames()
-                .filter_map(|(id, frame)| Some((id, DeviceNanos(frame.delivery?.timestamp_ns?))))
+                .filter_map(|(id, frame)| Some((id, frame.delivery?.timestamp_ns?)))
                 .collect(),
         }),
     }

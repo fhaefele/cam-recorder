@@ -23,7 +23,7 @@ fn incomplete_cause(outcome: &SegmentOutcome) -> &str {
 #[test]
 fn the_end_decides_about_groups_that_no_later_group_proves() {
     let refuted = "imaWorx pulses and frames contradict each other: at least 8 Frame Triggers \
-                   were generated, but only 7 of cam-green frames were received, and no timestamp \
+                   were generated, but camera cam-green delivered only 7 frames, and no timestamp \
                    shows why";
     let unknown = "Frame Trigger correspondence could not be confirmed: no pulse count";
     let short = "Frame Trigger correspondence could not be confirmed: \
@@ -40,8 +40,8 @@ fn the_end_decides_about_groups_that_no_later_group_proves() {
         rig.silent[1] = 1;
         rig.end()
     };
-    let impossible = "imaWorx pulses and frames contradict each other: 7 frames of cam-green \
-                      were received, but only 6 were counted";
+    let impossible = "imaWorx pulses and frames contradict each other: 7 frames were received \
+                      from camera cam-green, but only 6 were counted";
     // A group is still queued.
     let more: fn(&mut Rig) -> bool = |rig| rig.end_after(8).is_some();
     let cases = [

@@ -271,7 +271,9 @@ fn a_contradiction_while_pulses_run_refutes_every_segment_at_once() {
                     .for_each(|delays| delays.push_back(-25));
                 rig.observe().faults
             },
-            "the frame of cam-red in group 14 ended 3380.1 us before its Frame Trigger can have caused it",
+            "the frame of camera cam-red in group 14 ended 3380.1 us before its Frame Trigger can \
+             have caused it. Either the generator is faster than its setting, or a setting of the \
+             camera differs from the one read back, or the counter misses pulses",
         ),
     ];
     for (contradict, problem) in cases {
@@ -340,7 +342,7 @@ fn a_second_contradiction_is_reported_once_and_refutes_the_compared_segments_too
     let reasons: Vec<_> = faults.iter().map(|fault| fault.reason.as_str()).collect();
     let counted = rig.next_group - 2;
     let reason = format!(
-        "{CONTRADICTION}{} frames of cam-green were received, but only {counted} were counted",
+        "{CONTRADICTION}{} frames were received from camera cam-green, but only {counted} were counted",
         counted + 1
     );
     assert_eq!(reasons, [reason.as_str()]);
@@ -371,19 +373,27 @@ fn a_contradiction_refutes_a_segment_that_waits_for_its_proof() {
 #[test]
 fn after_a_count_that_cannot_be_true_the_next_one_is_compared_again() {
     let mut rig = unproven();
-    let now = rig.host_now();
-    let reading = PulseReading {
-        capture: rig.capture(),
-        pulse_count: rig.pulses() + 1000,
-        began: now,
-        ended: now,
-    };
-    let refused = rig.selector.read_pulses(reading);
+    let refused = rig.try_reading(rig.pulses() + 1000);
     assert!(matches!(refused, Err(Refused::Failed(_))));
     assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
     rig.reads = true;
     rig.groups(2);
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
+/// The counter may have started again, so its values say nothing about the pulses.
+#[test]
+fn two_counts_in_a_row_that_cannot_be_true_end_the_comparison() {
+    let mut rig = unproven();
+    let count = rig.pulses() + 1000;
+    for count in [count, count + 1, rig.pulses()] {
+        assert!(matches!(rig.try_reading(count), Err(Refused::Failed(_))));
+    }
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    assert!(!rig.end());
+    let outcome = rig.publish().1;
+    assert!(loss_texts(&outcome)[0].contains("could not be confirmed"));
+    assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
 }
 
 /// The frames were on their way when the generator was told to stop.

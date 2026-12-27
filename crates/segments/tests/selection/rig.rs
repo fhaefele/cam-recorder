@@ -12,7 +12,7 @@ use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 use cam_recorder_timing::{
     BoundaryReading, CameraDeliveries, CameraTiming, CaptureGroups, CaptureId, FrameRate,
-    PulseReading, PulseRun, QuietBoundary,
+    PulseCountError, PulseReading, PulseRun, QuietBoundary, Refused,
 };
 use std::{
     cell::RefCell,
@@ -304,6 +304,11 @@ impl Rig {
 
     /// Reads the counter just before the next pulse.
     pub fn read_pulses(&mut self, pulses: u64) -> Option<Fault> {
+        self.last_count = pulses;
+        self.try_reading(pulses).unwrap()
+    }
+
+    pub fn try_reading(&mut self, pulses: u64) -> Result<Option<Fault>, Refused<PulseCountError>> {
         let now = self.host_now();
         let reading = PulseReading {
             capture: self.capture(),
@@ -311,8 +316,7 @@ impl Rig {
             began: now,
             ended: now,
         };
-        self.last_count = pulses;
-        self.selector.read_pulses(reading).unwrap()
+        self.selector.read_pulses(reading)
     }
 
     pub fn longest_wait(&self) -> Duration {

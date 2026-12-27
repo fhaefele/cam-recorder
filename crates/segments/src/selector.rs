@@ -254,7 +254,9 @@ impl<H> Selector<H> {
     /// Returns a fault if this reading is the first to show that pulses and frames
     /// contradict each other. It is already applied, and no segment of this acquisition
     /// is valid that is not published yet. A count that cannot be true is an error. It
-    /// proves nothing, and the next one is compared again.
+    /// proves nothing, and the next one is compared again. After two of them in a row the
+    /// counter may have started again. Then every later reading is an error too, and what
+    /// is not proven yet can only end as invalid.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
