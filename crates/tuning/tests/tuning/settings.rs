@@ -1,12 +1,13 @@
 //! Which settings fit the cameras, and what an attempt with them means.
 
+use cam_recorder_config::RequestedSession;
 use cam_recorder_model::{
     CameraName::{self, *},
     Orientation, PixelFormat, ReadoutRegion,
 };
 use cam_recorder_tuning::{
     CameraField, CameraOutcome, CameraSpeed, Conflict, Field, Problem, Suggestion, SuggestionKind,
-    changes, check_draft, check_exposure, check_rate, from_upright, judge, nearest_region,
+    Trial, changes, check_draft, check_exposure, check_rate, from_upright, judge, nearest_region,
     smaller_region, to_upright,
 };
 use proptest::prelude::*;
@@ -137,15 +138,15 @@ fn an_exposure_with_its_margin_has_to_fit_into_a_period() {
         fields,
         ["camera1.exposure_time_us", "camera4.exposure_time_us"]
     );
-    // A camera needs 270 us after the exposure: 1 / (12270 us * 1.005) = 81.095 Hz
+    // A camera needs 263 us after the exposure: 1 / (12263 us * 1.005) = 81.141 Hz
     assert_eq!(
         conflict.suggestions,
         [
-            Suggestion::LowerRate(81.09),
-            Suggestion::ShorterExposure(by_camera([(Camera1, 9680.0), (Camera4, 9680.0)])),
+            Suggestion::LowerRate(81.14),
+            Suggestion::ShorterExposure(by_camera([(Camera1, 9687.0), (Camera4, 9687.0)])),
         ]
     );
-    assert_eq!(exposure_conflict(81.09, [9951.0, 6.0, 12_000.0]), None);
+    assert_eq!(exposure_conflict(81.14, [9951.0, 6.0, 12_000.0]), None);
     // Nothing is short enough for a trigger pulse of 12 us at 90 kHz.
     let conflict = exposure_conflict(90_000.0, [6.0; 3]).unwrap();
     assert_eq!(conflict.errors[0].field, "hardware.frame_rate_hz");
@@ -155,12 +156,14 @@ fn an_exposure_with_its_margin_has_to_fit_into_a_period() {
 /// Applies the settings to cameras that behave like the measured ones.
 fn rate_conflict(values: &cam_recorder_config::TunedValues) -> Option<Conflict> {
     let requested = session().with_tuned_values(values).unwrap();
-    judge(&requested, &trial(&requested), &limits())
-        .err()
-        .map(|rejected| {
-            assert_eq!(rejected.problem, None);
-            rejected.conflict
-        })
+    conflict_after(&requested, &trial(&requested))
+}
+
+fn conflict_after(requested: &RequestedSession, trial: &Trial) -> Option<Conflict> {
+    judge(requested, trial, &limits()).err().map(|rejected| {
+        assert_eq!(rejected.problem, None);
+        rejected.conflict
+    })
 }
 
 #[test]
@@ -263,20 +266,53 @@ fn a_slow_connection_is_no_reason_for_a_shorter_exposure() {
 
 #[test]
 fn a_smaller_region_is_not_suggested_if_the_exposure_is_too_long_as_well() {
+    // On another camera or on the same one.
+    for long_exposure in [Camera2, Camera1] {
+        let values = changed(|values| {
+            values.frame_rate_hz = 300.0;
+            camera(values, Camera1).readout_region = [0.0, 0.0, 2448.0, 2048.0];
+            camera(values, long_exposure).exposure_time_us = 3200.0;
+        });
+        let conflict = rate_conflict(&values).unwrap();
+        let kinds: Vec<_> = conflict.suggestions.iter().map(Suggestion::kind).collect();
+        assert_eq!(kinds, [SuggestionKind::LowerRate]);
+    }
+}
+
+/// Lets the connection of a camera need this time for an image. The camera counts it in
+/// both rates.
+fn slow_down(trial: &mut Trial, name: CameraName, link_us: f64) {
+    let speed = &mut report(trial, name).speed;
+    speed.link_hz = speed.link_hz.min(1e6 / link_us);
+    speed.sensor_hz = speed.link_hz;
+}
+
+#[test]
+fn a_connection_that_is_a_little_slower_than_the_exposure_is_the_reason() {
     let values = changed(|values| {
         values.frame_rate_hz = 300.0;
-        camera(values, Camera1).readout_region = [0.0, 0.0, 2448.0, 2048.0];
-        camera(values, Camera2).exposure_time_us = 3200.0;
+        camera(values, Camera1).exposure_time_us = 3100.0;
     });
-    let conflict = rate_conflict(&values).unwrap();
-    let kinds: Vec<_> = conflict.suggestions.iter().map(Suggestion::kind).collect();
-    assert_eq!(kinds, [SuggestionKind::LowerRate]);
+    let requested = session().with_tuned_values(&values).unwrap();
+    let kinds = |link_us| {
+        let mut trial = trial(&requested);
+        slow_down(&mut trial, Camera1, link_us);
+        let conflict = conflict_after(&requested, &trial).unwrap();
+        let kinds = conflict.suggestions.iter().map(Suggestion::kind);
+        kinds.collect::<Vec<_>>()
+    };
+    let (rate, exposure) = (SuggestionKind::LowerRate, SuggestionKind::ShorterExposure);
+    // The camera needs 3363 us for its exposure, and a period has 3316.7 us.
+    assert_eq!(kinds(3363.0), [rate, exposure]);
+    // A shorter exposure would change nothing here, and a smaller region is not enough.
+    assert_eq!(kinds(3364.0), [rate]);
 }
 
 proptest! {
     #[test]
     fn every_suggestion_is_enough(
         rate in 20.0..900.0_f64,
+        link_us_per_row in 0.0..4.0_f64,
         exposures in proptest::array::uniform3(6.0..20_000.0_f64),
         heights in proptest::array::uniform3(2..512_u16),
     ) {
@@ -289,12 +325,18 @@ proptest! {
                 camera.readout_region = [0.0, 0.0, 2448.0, f64::from(height) * 4.0];
             }
         });
+        let started = session();
         let conflict_of = |values: &cam_recorder_config::TunedValues| {
-            let draft = session().with_tuned_values(values).unwrap();
-            match check_exposure(draft.settings(), &limits()) {
-                Err(conflict) => Some((true, conflict)),
-                Ok(()) => rate_conflict(values).map(|conflict| (false, conflict)),
+            let draft = started.with_tuned_values(values).unwrap();
+            if let Err(conflict) = check_exposure(draft.settings(), &limits()) {
+                return Some((true, conflict));
             }
+            let mut trial = trial(&draft);
+            for (name, camera) in &draft.settings().cameras {
+                let rows = camera.settings.readout_region.height() as f64;
+                slow_down(&mut trial, *name, rows * link_us_per_row);
+            }
+            conflict_after(&draft, &trial).map(|conflict| (false, conflict))
         };
         if let Some((before_the_trial, conflict)) = conflict_of(&values) {
             prop_assert!(!conflict.suggestions.is_empty());
@@ -310,7 +352,7 @@ proptest! {
                             region.to_array().map(|pixels| pixels as f64);
                     },
                 }
-                check_draft(&applied(&session()), &better, &limits()).unwrap();
+                check_draft(&applied(&started), &better, &limits()).unwrap();
                 let left = conflict_of(&better);
                 // Before a trial the readout is not known.
                 prop_assert!(

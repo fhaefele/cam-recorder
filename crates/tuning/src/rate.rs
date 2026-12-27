@@ -14,8 +14,11 @@ use crate::{
 /// Between two images a camera also needs time that does not depend on the height of
 /// the region. The cameras that were measured need as long as for 268 more rows.
 const EXTRA_ROWS: f64 = 280.0;
-/// The time that the measured cameras need after an exposure before the next one is 263 us.
-const AFTER_EXPOSURE_US: f64 = 270.0;
+/// The time that the measured cameras need after an exposure before the next one. They
+/// report whole microseconds.
+const AFTER_EXPOSURE_US: f64 = 263.0;
+/// Two periods with a smaller difference are the same one, calculated in two ways.
+const PERIOD_NOISE_US: f64 = 0.01;
 
 /// What a camera reports for exactly the settings that it has.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,7 +193,7 @@ pub fn check_rate(
         // helps if the exposure explains the whole period.
         let region_is_the_reason = speed.link_hz < speed.sensor_hz
             || period_us < speed.readout_us
-            || exposure_us + AFTER_EXPOSURE_US < shortest_us;
+            || exposure_us + AFTER_EXPOSURE_US + PERIOD_NOISE_US < shortest_us;
         let exposure = (!region_is_the_reason)
             .then_some(ranges)
             .flatten()
