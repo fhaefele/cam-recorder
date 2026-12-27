@@ -276,12 +276,10 @@ impl Entries {
     }
 
     /// The recording if it is open. Its file can have changed.
-    pub(super) fn open_clip(&mut self, id: RecordingId) -> Option<Arc<Clip>> {
-        let index = self.open.iter().position(|(open, _)| *open == id)?;
-        let used = self.open.remove(index);
-        let clip = Arc::clone(&used.1);
-        self.open.push(used);
-        Some(clip)
+    pub(super) fn open_clip(&self, id: RecordingId) -> Option<Arc<Clip>> {
+        let mut open = self.open.iter();
+        open.find(|(open, _)| *open == id)
+            .map(|(_, clip)| Arc::clone(clip))
     }
 
     pub(super) fn close(&mut self, id: RecordingId) {
@@ -289,7 +287,17 @@ impl Entries {
         self.forget_closed();
     }
 
+    pub(super) fn keep_if_room(&mut self, id: RecordingId, clip: &Arc<Clip>) {
+        if self.open.len() < MAX_OPEN {
+            self.keep_open(id, clip);
+        }
+    }
+
+    /// Does nothing if the recording was closed and forgotten since it was opened.
     pub(super) fn keep_open(&mut self, id: RecordingId, clip: &Arc<Clip>) {
+        if self.entry(id).is_none() {
+            return;
+        }
         self.open.retain(|(open, _)| *open != id);
         self.open.push((id, Arc::clone(clip)));
         while self.open.len() > MAX_OPEN {

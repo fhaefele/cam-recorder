@@ -3,6 +3,7 @@ use crate::{
     synthetic::{Camera, Recording},
 };
 use cam_recorder_playback::{Directory, Sources};
+use cam_recorder_web::Method;
 use std::{
     collections::HashMap,
     fs,
@@ -253,6 +254,60 @@ fn a_recording_that_is_overwritten_while_it_is_open_is_not_shown_any_more() {
     let error = shade(&browser, &id).unwrap_err();
     assert!(error.contains("another file has replaced"), "{error}");
     assert_eq!(shade(&browser, &browser.ids("a.h5")[0]), Ok(2));
+}
+
+/// The images of camera 2 belong to other pulses then, and nothing else shows it.
+#[cfg(unix)]
+#[test]
+fn a_recording_with_other_transfer_times_is_aligned_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.h5");
+    let mut recording = Recording::simple(0);
+    recording.write_with_log(&path);
+    let browser = Browser::of_files(&[&path]);
+    let old = browser.ids("a.h5").remove(0);
+    assert!(browser.frame(&old, 1, "timestamps").is_ok());
+
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    for frame in &mut recording.cameras[1].frames {
+        frame.pulse += 1;
+    }
+    recording.write(&path);
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(time).unwrap();
+    assert!(browser.frame(&old, 1, "timestamps").is_err());
+    let new = browser.ids("a.h5").remove(0);
+    let shown = browser.frame(&new, 1, "timestamps").unwrap();
+    let samples = shown.picture(1).unwrap().samples;
+    assert_eq!(samples, recording.cameras[1].samples(0, 0));
+}
+
+/// Another tab plays a file that nobody can open again.
+#[cfg(unix)]
+#[test]
+fn a_request_without_images_closes_no_other_recording() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = ["a.h5", "b.h5", "c.h5"].map(|name| directory.path().join(name));
+    for (shade, path) in (1..).zip(&paths) {
+        Recording::simple(shade).write(path);
+    }
+    let browser = Browser::of_files(&[&paths[0], &paths[1], &paths[2]]);
+    let ids = ["a.h5", "b.h5", "c.h5"].map(|name| browser.ids(name).remove(0));
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
+    fs::remove_file(&paths[1]).unwrap();
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
+
+    assert!(browser.frame(&ids[2], 10, "recorded").is_err());
+    assert!(browser.frame(&ids[2], 1, "timestamps").is_err());
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
+    let fields = [("recording_id", ids[2].as_str())];
+    let described = browser.json(Method::Get, "/api/recording", &fields);
+    assert_eq!(described.unwrap()["recording_id"], *ids[2]);
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
+
+    // Its images need the place.
+    assert_eq!(shade(&browser, &ids[2]), Ok(3));
+    assert!(shade(&browser, &ids[1]).is_err());
 }
 
 /// The deletion is the last change of the file and hides the one before.

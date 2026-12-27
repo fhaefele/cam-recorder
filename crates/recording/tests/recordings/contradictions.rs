@@ -1,4 +1,5 @@
 use crate::edit::{CAMERA_1, CAMERA_3, CONFIGURATION, Copy, Edit, Images, RECORDING, TRIGGER};
+use cam_recorder_model::Orientation;
 use cam_recorder_recording::{Impact, Playback, StoredJson};
 use rust_hdf5::{H5Group, types::HBool};
 
@@ -257,6 +258,35 @@ fn damage_beside_the_images_is_an_error_but_leaves_them_playable() {
     assert!(matches!(recording.playback(), Playback::Ready(_)));
 }
 
+/// The digest stays as it was. The recorder stores the orientation twice.
+#[test]
+fn a_damaged_orientation_does_not_turn_the_images() {
+    // The applied configuration is the first one in the file.
+    let with_180_degrees_in = |configuration: usize| {
+        Copy::of("valid.h5").patch(|bytes| {
+            let stored = bytes.windows(3).enumerate();
+            let mut stored = stored.filter(|(_, part)| part == b"270");
+            let (at, _) = stored.nth(configuration).unwrap();
+            bytes[at..][..3].copy_from_slice(b"180");
+        })
+    };
+    let orientation = |copy: &Copy| copy.open().contents().cameras[1].orientation;
+
+    let damaged = with_180_degrees_in(0);
+    let problem = "Camera_3: the Camera Orientation is uncertain, because the applied \
+                   configuration is damaged and the requested one differs";
+    assert!(damaged.problems().iter().any(|p| p == problem));
+    assert_eq!(orientation(&damaged), None);
+    assert!(matches!(damaged.open().playback(), Playback::Refused(_)));
+
+    let only_requested = with_180_degrees_in(1);
+    assert_eq!(orientation(&only_requested), Some(Orientation::Deg270));
+    assert!(matches!(
+        only_requested.open().playback(),
+        Playback::Ready(_)
+    ));
+}
+
 #[test]
 fn unexplained_losses_leave_the_positions_unknown() {
     let copy = Copy::of("dropped-frame.h5").edit(|root| {
@@ -292,6 +322,59 @@ fn what_cannot_be_checked_is_only_a_note() {
     });
     assert_eq!(contradictory.len(), 1);
     assert_eq!(contradictory[0].0, Impact::Evidence);
+}
+
+/// The images can still be shown, but nobody may conclude anything from the
+/// numbers, the times or the settings.
+#[test]
+fn contradictions_about_the_frames_are_told_from_other_damage() {
+    type Case = (fn(&H5Group), &'static str);
+    let cases: [Case; 4] = [
+        (
+            |root| {
+                let settings = root.at(CAMERA_1).at("settings");
+                let region = [0_i64, 8, 7, 5];
+                settings.set_attr_array_numeric("roi", &region).unwrap();
+            },
+            "Camera_1: settings/roi contradicts the applied configuration",
+        ),
+        (
+            |root| {
+                let timing = root.at(CAMERA_1).at("timing");
+                timing.number("configured_rate_hz", 199);
+            },
+            "Camera_1: timing/configured_rate_hz contradicts configuration/fps",
+        ),
+        (
+            |root| {
+                let times = [1_i64, 2, 3, 5, 4];
+                root.at(CAMERA_1).column("timestamp_ns", &times);
+            },
+            "/Video/Camera_1/timestamp_ns: the times of the frames do not increase",
+        ),
+        (
+            |root| {
+                let boundaries = [1002_u64, 2002];
+                root.at(TRIGGER).column("boundary_frame_id", &boundaries);
+            },
+            "Camera_1: last pre-trigger boundary contradicts ordinal positions",
+        ),
+    ];
+    for (change, problem) in cases {
+        let copy = Copy::of("valid.h5").edit(change);
+        let recording = copy.open();
+        let found = recording.findings();
+        let against = found.against_frames().map(ToString::to_string);
+        assert_eq!(against.as_deref(), Some(problem));
+        assert!(found.against_images().is_none());
+    }
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let rejected = root.at(RECORDING).at("rejected_triggers");
+        rejected.number("omitted_count", 7);
+    });
+    let recording = copy.open();
+    assert_eq!(recording.findings().errors().count(), 1);
+    assert!(recording.findings().against_frames().is_none());
 }
 
 #[test]
@@ -456,6 +539,87 @@ fn counters_that_contradict_the_losses_leave_the_positions_unknown() {
     assert_eq!(
         copy.open().playback(),
         &Playback::PositionsUnknown(problem.into())
+    );
+    assert_eq!(copy.open().findings().errors().next(), None);
+}
+
+/// The frame after the lost one has the number before it. Images, observations,
+/// evidence and descriptions agree about that.
+#[test]
+fn a_loss_has_its_position_between_the_frames_around_it() {
+    let copy = Copy::of("dropped-frame.h5");
+    let sound = copy.open();
+    assert_eq!(
+        sound.contents().cameras[1].frame_ids,
+        Some(vec![2000, 2001, 2002, 2004])
+    );
+    assert!(matches!(sound.playback(), Playback::Ready(_)));
+    let copy = copy.patch(|bytes| {
+        for text in ["frame_id=2003", "\"frame_id\": 2003"] {
+            let part = |part: &[u8]| part == text.as_bytes();
+            let at = bytes.windows(text.len()).position(part).unwrap();
+            bytes[at + text.len() - 1] = b'4';
+        }
+        let numbers = |ids: &[u64]| ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        for (old, new) in [
+            // Those of the images.
+            ([2001, 2002, 2004], [2001, 2002, 2003]),
+            ([2002, 2003, 2004], [2002, 2004, 2003]),
+        ] {
+            let [old, new]: [Vec<u8>; 2] = [numbers(&old), numbers(&new)];
+            let at = bytes.windows(24).position(|part| part == old).unwrap();
+            bytes[at..][..24].copy_from_slice(&new);
+        }
+    });
+    let problem = "the frames did not arrive in the order of their frame identifiers";
+    let recording = copy.open();
+    assert_eq!(
+        recording.playback(),
+        &Playback::PositionsUnknown(problem.into())
+    );
+    let errors: Vec<_> = recording.findings().errors().map(|e| &e.problem).collect();
+    assert_eq!(
+        errors,
+        ["a jump in the frame numbers has no evidence of a loss"]
+    );
+}
+
+/// After a loss, both have a column of their own.
+#[test]
+fn observations_have_the_frame_id_source_of_their_images() {
+    let errors_with = |source: &str| {
+        let copy = Copy::of("dropped-frame.h5").edit(|root| {
+            let observations = root.at(CAMERA_3).at("observations");
+            observations.frame_ids(&[2000, 2001, 2002, 2003, 2004], source);
+        });
+        let recording = copy.open();
+        let errors = recording.findings().errors().map(ToString::to_string);
+        errors.collect::<Vec<_>>()
+    };
+    assert_eq!(errors_with("sdk-dma-number"), [""; 0]);
+    let place = "/Video/Camera_3/observations/frame_id";
+    let problem = format!("{place}: source contradicts that of the images");
+    assert_eq!(errors_with("sdk-dma-numbes"), [problem]);
+}
+
+#[test]
+fn no_counter_is_negative_even_after_a_loss() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let accounting = root.at(CAMERA_3).at("accounting");
+        accounting.number("accepted_frames", -4);
+        accounting.number("generated_camera_triggers", -1);
+        accounting.boolean("framegrabber_buffer_count", true);
+    });
+    let recording = copy.open();
+    let errors: Vec<_> = recording.findings().errors().map(|e| &e.problem).collect();
+    let problem = |name| format!("accounting/{name} must be a nonnegative integer");
+    assert_eq!(
+        errors,
+        [
+            &problem("generated_camera_triggers"),
+            &problem("accepted_frames"),
+            &problem("framegrabber_buffer_count"),
+        ]
     );
 }
 
@@ -1041,6 +1205,12 @@ fn no_command_of_the_acknowledgement_ends_before_it_starts() {
         let problem = format!("acknowledgement_{level}_completed_ns is before its start");
         assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
     }
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let trigger = root.at(TRIGGER);
+        trigger.number("acknowledgement_high_completed_ns", 7_015_000_103);
+        trigger.number("acknowledgement_high_started_ns", 7_015_000_103);
+    });
+    assert_eq!(copy.problems(), [""; 0], "both at the same time");
     // Python writes this if the pulse still lasts when the file is written.
     let copy = Copy::of("valid.h5").edit(|root| {
         root.at(TRIGGER)
@@ -1099,4 +1269,8 @@ fn statistics_are_no_negative_numbers() {
     });
     let problem = "configuration: configuration_revision must be a nonnegative integer";
     assert_eq!(copy.problems(), [problem]);
+    let copy = Copy::of("valid.h5").edit(|root| {
+        root.at(CONFIGURATION).number("configuration_revision", 0);
+    });
+    assert_eq!(copy.problems(), [""; 0]);
 }

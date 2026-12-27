@@ -31,6 +31,7 @@ pub fn first_camera_entries(bytes: &[u8]) -> Vec<usize> {
 }
 
 /// Where a chunk of the first camera is, which has one for every image.
+#[cfg(unix)]
 pub fn first_camera_chunk(bytes: &[u8], image: usize) -> std::ops::Range<usize> {
     let entry = first_camera_entries(bytes)[image];
     let stored = u32::from_le_bytes(bytes[entry..][..4].try_into().unwrap()) as usize;
@@ -288,6 +289,32 @@ fn chunks_of_all_cameras_are_counted() {
         is_refused(&copy, &format!("/Video/Camera_1/images: {of_first}"));
         let of_second = "/Video/Camera_3/images: the images have too many chunks";
         is_refused(&copy, of_second);
+    }
+}
+
+/// A chunk of zeros has the checksum zero, and an index has many zeros.
+#[test]
+fn an_index_does_not_become_an_image() {
+    let small_chunks = || {
+        Copy::of("valid.h5").edit(|root| {
+            let layout = Images::new([5, 5, 7], [1, 1, 7], 1);
+            let images = root.at(CAMERA_1).images(&layout);
+            images.write_raw_bytes(&first_camera_samples()).unwrap();
+        })
+    };
+    assert_eq!(small_chunks().problems(), [""; 0]);
+    // The offsets of the first chunk, and what is left of the block after the 25
+    // chunks.
+    for place in [4, 30 * ENTRY_BYTES] {
+        let copy = small_chunks().patch(|bytes| {
+            let entry = index_entries(bytes, 1)[0];
+            assert_eq!(bytes[entry + place..][..11], [0; 11]);
+            let address = (entry + place) as u64;
+            bytes[entry + 40..][..8].copy_from_slice(&address.to_le_bytes());
+        });
+        let problem = "/Video: an image shares a part of the file with an index of images";
+        is_refused(&copy, problem);
+        assert!(copy.open().read_image(0, 0).is_err());
     }
 }
 

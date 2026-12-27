@@ -141,8 +141,8 @@ impl Alignment {
     }
 
     /// The first position relative to the pulse of the earliest trigger frame, or
-    /// `None` if that pulse is not known. A camera without any known pulse does
-    /// not count, but each of the others could have the earliest one.
+    /// `None` if that pulse is not known, because every camera could have the
+    /// earliest one.
     pub fn first_trigger_relative(&self) -> Option<i64> {
         self.first
     }
@@ -318,7 +318,6 @@ pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, Alignm
 fn trigger(cameras: &[CameraFrames], slots: &[Slots]) -> Option<i64> {
     let cameras = cameras.iter().zip(slots);
     let possible: Option<Vec<_>> = cameras
-        .filter(|(_, slots)| !slots.known.is_empty())
         .map(|(camera, slots)| Some(slots.possible(&camera.frames, camera.trigger_id?)))
         .collect();
     let possible = possible?;

@@ -7,6 +7,8 @@ use crate::{
 use cam_recorder_recording::{Camera, Contents, ObservedFrame, Recording};
 use std::path::Path;
 
+const NO_CLOCK: &str = "recording has no compatible frame grabber timestamp evidence";
+
 /// A clock that stamps the transfers of all cameras.
 #[derive(Clone, Copy, PartialEq)]
 enum Clock {
@@ -33,13 +35,33 @@ impl Clock {
     }
 }
 
+/// The frames of each camera as the recorder saw them arrive.
+pub(crate) type Observed = Vec<Result<Vec<ObservedFrame>, String>>;
+
+pub(crate) fn observed(recording: &Recording) -> Observed {
+    let cameras = recording.contents().cameras.iter().enumerate();
+    let observed = |(index, camera)| {
+        let clock = Clock::of(camera).ok_or(NO_CLOCK)?;
+        recording.observed_frames(index, clock.name())
+    };
+    cameras.map(observed).collect()
+}
+
 /// The frames of all cameras with times that are equal for the same pulse.
 ///
 /// A transfer ends when the sensor was exposed and read out. Cameras that
 /// received the same pulse therefore differ by the difference of these times.
 /// Without them the images could be paired one pulse off and look right, so they
-/// are never guessed.
-pub(crate) fn comparable(recording: &Recording, path: &Path) -> Result<Vec<CameraFrames>, String> {
+/// are never guessed. For the same reason, nothing is proven with a file that
+/// contradicts itself about its frames.
+pub(crate) fn comparable(
+    recording: &Recording,
+    observed: &Observed,
+    path: &Path,
+) -> Result<Vec<CameraFrames>, String> {
+    if let Some(finding) = recording.findings().against_frames() {
+        return Err(finding.to_string());
+    }
     let contents = recording.contents();
     let clock = common_clock(contents)?;
     let delays = delays_ns(contents, &session_log::readout_times_us(path, contents)?)?;
@@ -51,12 +73,12 @@ pub(crate) fn comparable(recording: &Recording, path: &Path) -> Result<Vec<Camer
         );
     }
     let mut cameras = Vec::new();
-    for (index, (camera, delay)) in contents.cameras.iter().zip(delays).enumerate() {
-        let observed = recording.observed_frames(index, clock.name());
+    for ((camera, observed), delay) in contents.cameras.iter().zip(observed).zip(delays) {
+        let observed = observed.as_deref().map_err(Clone::clone);
         let frames = observed.and_then(|observed| {
             Ok(CameraFrames {
-                frames: frames(&observed, delay)?,
-                trigger_id: trigger_id(contents, camera, &observed)?,
+                frames: frames(observed, delay)?,
+                trigger_id: trigger_id(contents, camera, observed)?,
             })
         });
         cameras.push(frames.map_err(|problem| format!("{}: {problem}", camera.name))?);
@@ -69,7 +91,7 @@ fn common_clock(contents: &Contents) -> Result<Clock, String> {
     let first = clocks.next().flatten();
     first
         .filter(|_| clocks.all(|clock| clock == first))
-        .ok_or_else(|| "recording has no compatible frame grabber timestamp evidence".into())
+        .ok_or_else(|| NO_CLOCK.into())
 }
 
 /// From the pulse to the end of the transfer, except for what is the same for

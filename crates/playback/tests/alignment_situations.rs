@@ -47,7 +47,11 @@ fn after_a_start(times_ms: &[f64]) -> Vec<f64> {
 /// The cameras run at 200 Hz and start on time. Positions and images count from
 /// the first given time.
 #[track_caller]
-fn expect<const N: usize>(times_ms: [&[f64]; N], first: i64, expected: [&str; N]) {
+fn expect<const N: usize>(
+    times_ms: [&[f64]; N],
+    first: impl Into<Option<i64>>,
+    expected: [&str; N],
+) {
     let times_ms = times_ms.map(after_a_start);
     let mut cameras = cameras(times_ms.each_ref().map(Vec::as_slice));
     for camera in &mut cameras {
@@ -64,7 +68,7 @@ fn expect<const N: usize>(times_ms: [&[f64]; N], first: i64, expected: [&str; N]
     };
     assert_eq!(std::array::from_fn(after_the_start), expected);
     let relative = alignment.first_trigger_relative();
-    assert_eq!(relative, Some(first - BEFORE as i64));
+    assert_eq!(relative, first.into().map(|first| first - BEFORE as i64));
 }
 
 /// Arrival times in ms of frames that answer these pulses, in periods.
@@ -248,20 +252,20 @@ fn one_camera_that_disagrees_does_not_spoil_the_others() {
     let always = STEADY.iter().map(|time| time + 1.0).collect::<Vec<_>>();
     expect(
         [&STEADY, &STEADY, &always],
-        -1,
+        None,
         [clean, clean, "? ? ? ? ? ?"],
     );
 }
 
 /// The third camera seems to be early, for example because its readout time is
-/// wrong.
+/// wrong. It can have the earliest trigger.
 #[test]
-fn a_camera_without_known_pulses_adds_no_positions_and_no_trigger() {
+fn a_camera_without_known_pulses_adds_no_positions() {
     let early = STEADY.iter().map(|time| time - 3.0).collect::<Vec<_>>();
     let clean = "0 1 2 3 4 5";
     expect(
         [&STEADY, &STEADY, &early],
-        -1,
+        None,
         [clean, clean, "? ? ? ? ? ?"],
     );
 }
@@ -349,6 +353,21 @@ fn the_trigger_is_known_only_from_images_that_are() {
     cameras[0].trigger_id = None;
     let alignment = align(200.0, &cameras).unwrap();
     assert_eq!(alignment.first_trigger_relative(), None);
+}
+
+/// The last image of camera 3 comes a nanosecond too late to prove its first one.
+#[test]
+fn an_unanchored_camera_may_have_the_earliest_trigger() {
+    let later = [5., 10., 15., 20., 25., 30., 35.];
+    for (end, expected) in [(30.150_000, Some(-2)), (30.150_001, None)] {
+        let earlier = [0., 5., 10., 15., 20., 25., end];
+        let mut input = cameras([&later, &later, &earlier]);
+        for camera in &mut input {
+            camera.trigger_id = Some(camera.frames[2].id);
+        }
+        let alignment = align(200.0, &input).unwrap();
+        assert_eq!(alignment.first_trigger_relative(), expected, "{end}");
+    }
 }
 
 #[test]

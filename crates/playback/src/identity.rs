@@ -1,10 +1,11 @@
 //! What stays the same if a file or a recording gets another name.
 
+use crate::transfer_times::Observed;
 use cam_recorder_recording::Contents;
 use std::{
     fmt::{self, Write},
     fs::Metadata,
-    hash::{DefaultHasher, Hasher},
+    hash::{DefaultHasher, Hash, Hasher},
     path::Path,
 };
 
@@ -20,13 +21,15 @@ impl FileIdentity {
 }
 
 /// Tells recordings apart by everything that they say about themselves, such as
-/// the request, its time and the numbers of all frames. Samples do not count.
+/// the request, its time and the numbers and transfer times of all frames. Two
+/// with the same key have the same alignment. Samples do not count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContentKey(u64);
 
 impl ContentKey {
-    pub(crate) fn of(contents: &Contents) -> Self {
+    pub(crate) fn of(contents: &Contents, observed: &Observed) -> Self {
         let mut hashed = Hashed(DefaultHasher::new());
+        observed.hash(&mut hashed.0);
         // The sink takes everything.
         let _ = write!(hashed, "{contents:?}");
         Self(hashed.0.finish())
