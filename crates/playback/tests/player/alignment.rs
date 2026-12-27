@@ -204,6 +204,36 @@ fn a_trigger_that_contradicts_the_window_is_refused_in_both_orders() {
 }
 
 #[test]
+fn the_trigger_is_checked_for_a_whole_camera_although_another_one_lost_an_image() {
+    let mut recording = Recording::simple(0);
+    recording.boundary_error = 1;
+    recording.cameras[1].frames[4].is_lost = true;
+    let (_directory, browser) = written(&recording);
+    let timestamps = &browser.recording()["timestamps"];
+    assert_eq!(timestamps["first_trigger_relative"], json!(null));
+    let error = timestamps["error"].as_str().unwrap();
+    assert!(error.contains("contradicts"), "{error}");
+}
+
+/// The changed time moves the first image of camera 2 to a pulse that it skipped.
+#[test]
+fn a_timestamp_that_contradicts_its_ticks_is_refused() {
+    let skipped = Camera::new(2, [0].into_iter().chain(2..11));
+    let mut recording = Recording::new(vec![Camera::new(1, 0..10), skipped]);
+    recording.cameras[1].frames[0].late_ns = 805_696;
+    recording.cameras[1].frames[0].flipped_bits = 1 << 22;
+    let (_directory, browser) = written(&recording);
+    assert_eq!(browser.recording()["alignment"], json!(null));
+    let error = &browser.recording()["timestamps"]["error"];
+    let error = error.as_str().unwrap();
+    assert!(error.contains("contradict their own ticks"), "{error}");
+    assert_eq!(
+        shown(&browser, &recording, "recorded"),
+        ["0 1 2 3 4 5 6 7 8 9"; 2]
+    );
+}
+
+#[test]
 fn an_unmeasured_clock_is_used_for_equal_cameras_only() {
     let mut recording = Recording::simple(0);
     recording.clock = "gentl-buffer-acquisition";
