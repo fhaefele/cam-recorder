@@ -309,10 +309,11 @@ fn a_startup_file_of_another_user_stays() {
 
 #[test]
 fn a_foreign_file_beside_a_startup_file_stays() {
+    let precious = "mine\n# >>> cam-recorder >>>\n";
     let scene = Scene::new();
     fs::write(scene.path(".bashrc"), OWN).unwrap();
     let foreign = scene.path(".bashrc.cam-recorder-new");
-    fs::write(&foreign, "precious").unwrap();
+    fs::write(&foreign, precious).unwrap();
     let installation = scene.installation();
     let release = release(&scene, OLD);
     // The programs work without the shell, so only that is missing.
@@ -320,11 +321,11 @@ fn a_foreign_file_beside_a_startup_file_stays() {
     let is_told = |note: &String| note.contains("bash was not set up") && note.contains("Move it");
     assert!(notes.iter().any(is_told), "{notes:?}");
     assert_eq!(fs::read_to_string(scene.path(".bashrc")).unwrap(), OWN);
-    assert_eq!(fs::read_to_string(&foreign).unwrap(), "precious");
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), precious);
 
     fs::remove_file(&foreign).unwrap();
     installation.install(&release, &all()).unwrap();
-    fs::write(&foreign, "precious").unwrap();
+    fs::write(&foreign, precious).unwrap();
     let written = fs::read_to_string(scene.path(".bashrc")).unwrap();
     for error in [
         installation.plan_uninstall().unwrap_err(),
@@ -333,7 +334,7 @@ fn a_foreign_file_beside_a_startup_file_stays() {
         assert!(matches!(&error, Error::Unexpected(path) if *path == foreign));
     }
     assert_eq!(fs::read_to_string(scene.path(".bashrc")).unwrap(), written);
-    assert_eq!(fs::read_to_string(&foreign).unwrap(), "precious");
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), precious);
     scene.assert_runs(OLD);
 }
 
@@ -374,9 +375,10 @@ fn a_startup_file_that_changes_at_the_same_moment_stays() {
         fs::remove_file(&bashrc).unwrap();
         scene.installation().install(&release, &all()).unwrap();
         let written = fs::read_to_string(&bashrc).unwrap();
-        let notes = with_change().uninstall().unwrap().notes;
-        assert!(told(&notes), "{notes:?}");
-        assert!(notes.iter().any(|note| note.contains("uninstall again")));
+        let error = with_change().uninstall().unwrap_err().to_string();
+        assert!(error.contains("changed it at the same moment"), "{error}");
+        assert!(error.contains("uninstall again"), "{error}");
+        scene.assert_runs(OLD);
         let expected = format!("{written}export MINE=1\n");
         assert_eq!(fs::read_to_string(&bashrc).unwrap(), expected);
         let notes = scene.installation().uninstall().unwrap().notes;

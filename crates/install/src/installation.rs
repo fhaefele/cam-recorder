@@ -945,31 +945,25 @@ impl Installation {
         let was_installed = !self.installed(active.as_deref())?.is_empty();
         let commands = self.commands(&settings);
         let partly = |error: Error| error.after("only a part of the installation is removed");
+        // Keep a working command for a second attempt if a startup file cannot be changed.
+        let mut notes = Vec::new();
+        for block in &settings.shells {
+            match block.remove(&self.disk) {
+                Ok(BlockState::Changed) => notes.push(changed_block(block)),
+                Ok(_) => {}
+                Err(error) => {
+                    let problem = format!("{error}. Fix the problem and uninstall again");
+                    return Err(Error::Choice(problem).after("the programs and commands were kept"));
+                }
+            }
+        }
         // A directory that cannot be read is named below.
         if commands.own().is_ok() {
             commands.remove_except(&BTreeSet::new()).map_err(partly)?;
         }
         // Looks again for programs, because one can have been started since.
         let left = versions.remove_all().map_err(partly)?;
-        let mut notes: Vec<_> = left
-            .iter()
-            .map(|(name, why)| self.still_there(name, why))
-            .collect();
-        let mut is_complete = true;
-        for block in &settings.shells {
-            match block.remove(&self.disk) {
-                Ok(BlockState::Changed) => notes.push(changed_block(block)),
-                Ok(_) => {}
-                Err(error) => {
-                    is_complete = false;
-                    notes.push(format!(
-                        "the lines for {} were not removed from {}: {error}",
-                        block.shell,
-                        block.file.display()
-                    ));
-                }
-            }
-        }
+        notes.extend(left.iter().map(|(name, why)| self.still_there(name, why)));
         notes.extend(self.unknown_blocks(&settings));
         let is_failed = |(_, why): &(String, Removal)| matches!(why, Removal::Failed(_));
         if left.iter().any(is_failed) {
@@ -981,9 +975,6 @@ impl Installation {
         let is_used = |(_, why): &(String, Removal)| matches!(why, Removal::InUse(_));
         if left.iter().any(is_used) {
             notes.push("uninstall again when the programs have ended".to_owned());
-        } else if !is_complete {
-            // Only the settings know what to remove.
-            notes.push("uninstall again when this is solved".to_owned());
         } else if self.remove_storage().map_err(partly)? && left.is_empty() {
             notes.push(format!(
                 "{} contains other files, so it is still there",

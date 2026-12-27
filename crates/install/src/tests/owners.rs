@@ -589,3 +589,21 @@ fn settings_that_somebody_exchanges_before_they_are_in_place_are_not_used() {
     assert!(!path.exists());
     assert_eq!(fs::read(&new).unwrap(), b"precious");
 }
+
+#[test]
+fn an_incomplete_build_marker_proves_nothing_about_other_files() {
+    let scene = Scene::with_old();
+    let work = scene.root().join("built");
+    fs::create_dir(&work).unwrap();
+    let mark = work.join("CACHEDIR.TAG");
+    fs::write(&mark, "").unwrap();
+    fs::set_permissions(&mark, fs::Permissions::from_mode(ownership::INCOMPLETE)).unwrap();
+    let foreign = work.join("mine");
+    fs::write(&foreign, "precious").unwrap();
+    let installation = scene.installation();
+    assert!(matches!(installation.repair(), Err(Error::Unexpected(path)) if path == work));
+    assert_precious(std::slice::from_ref(&foreign));
+    fs::remove_file(foreign).unwrap();
+    installation.repair().unwrap();
+    assert!(!work.exists());
+}
