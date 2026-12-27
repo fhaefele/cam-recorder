@@ -36,6 +36,7 @@ const connection = new Connection({
       stage.open(newState.cameras);
       if (newState.cameras.some(camera => camera.name === selected)) stage.select(selected);
       display.clear();
+      queueMicrotask(updateSettings);
     }
     state = newState;
     display.update(state.display, state.version);
@@ -147,7 +148,8 @@ function counts({accepted, saved_valid, saved_invalid, incomplete, publication_f
 
 // The sidebar is optional. A failed Settings load must leave Live usable.
 let settings = null;
-const updateSettings = () => settings?.update(connectionState() === 'connected' ? connection.session : null);
+const updateSettings = () => settings?.update(
+  connectionState() === 'connected' ? connection.session : null, connection.generation);
 const linked = location.hash === '#settings';
 const showPanel = setUpView(stage, {
   adjustments: $('display'), warnings: $('show-warnings'), settings: $('show-settings'),
