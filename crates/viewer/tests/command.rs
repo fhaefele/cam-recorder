@@ -426,7 +426,7 @@ fn a_port_in_use_is_named() {
 #[cfg(unix)]
 #[test]
 fn being_stopped_is_a_normal_end() {
-    for signal in ["INT", "TERM"] {
+    for signal in ["INT", "TERM", "HUP"] {
         let mut serving = Serving::start(&[&recording("valid.h5")]);
         serving.signal(signal);
         assert_eq!(serving.process.wait().unwrap().code(), Some(0), "{signal}");
@@ -445,7 +445,7 @@ fn a_viewer_that_ignores_the_end_of_its_terminal_stays() {
     ]);
     let mut serving = Serving::of_command(command.arg("--no-browser"));
     serving.signal("HUP");
-    // The signal is handled on a thread of its own.
+    // A signal that ends the process needs a moment.
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(serving.process.try_wait().unwrap(), None);
     let list = serving.request("GET /api/collection");

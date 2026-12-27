@@ -6,6 +6,8 @@ use cam_recorder_events::{Failure, Outcome};
 use cam_recorder_playback::{self as playback, Collection, Directory, Player, page};
 use cam_recorder_web::{Response, Server};
 use clap::{ArgGroup, Args};
+#[cfg(unix)]
+use std::io;
 use std::{convert::Infallible, path::PathBuf, process::ExitCode};
 
 #[derive(Args)]
@@ -115,16 +117,29 @@ fn failed(reason: String) -> Failure {
 }
 
 /// Nothing has to be finished or saved, so the process can just end.
-fn end_when_stopped() -> Result<(), ctrlc::Error> {
-    #[cfg(unix)]
-    let outlives_terminal = ignores_hangup();
-    ctrlc::set_handler(|| std::process::exit(0))?;
-    #[cfg(unix)]
-    if outlives_terminal {
-        // SAFETY: no code of this process runs for an ignored signal.
-        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+#[cfg(unix)]
+fn end_when_stopped() -> io::Result<()> {
+    extern "C" fn end(_: libc::c_int) {
+        // SAFETY: this call is allowed at any point of the program. It runs nothing else.
+        unsafe { libc::_exit(0) }
+    }
+    let handler = end as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        if signal == libc::SIGHUP && ignores_hangup() {
+            continue;
+        }
+        // SAFETY: the handler has the expected form and stays valid.
+        if unsafe { libc::signal(signal, handler) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
+}
+
+/// Nothing has to be finished or saved, so the process can just end.
+#[cfg(windows)]
+fn end_when_stopped() -> Result<(), ctrlc::Error> {
+    ctrlc::set_handler(|| std::process::exit(0))
 }
 
 /// Whether the process was started with `nohup` or in a similar way.
