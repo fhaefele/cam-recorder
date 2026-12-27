@@ -411,12 +411,14 @@ impl Bench {
                 self.perform(false);
                 assert_eq!(self.core.disposition, crate::Disposition::Recovering);
                 for _ in 0..story.retries {
-                    self.core.opening();
+                    self.core.opening().unwrap();
+                    self.core
+                        .opening_closed(self.core.closed.clone().unwrap(), now);
                     self.core.retry("camera missing".into(), now);
                     self.core.service(now);
                     self.perform(false);
                 }
-                self.core.opening();
+                self.core.opening().unwrap();
                 let ids = plan
                     .revision
                     .settings()
@@ -834,11 +836,57 @@ fn opening_events(
     ]
 }
 
-#[test]
-fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
-    use crate::{Disposition, Ended, Session};
+fn safely_ended(pool: ImagePool) -> crate::Ended {
     use cam_recorder_camera_protocol::{ExitReason, ReleaseReport};
     use cam_recorder_camera_supervisor::{End, Exit, Outputs};
+
+    crate::Ended {
+        process: End {
+            failure: None,
+            exit: Exit::Reason(ExitReason::Finished),
+            outputs: Outputs::Safe,
+            release: Some(ReleaseReport {
+                triggers_stopped: Ok(()),
+                acknowledgement_low: Ok(()),
+                released: Ok(()),
+            }),
+            events: vec![],
+            pool: Some(pool),
+            output: Default::default(),
+        },
+    }
+}
+
+fn assert_shutdown(log: SessionLog, report: crate::Report, output: AcknowledgementOutput) {
+    assert!(log.close(Duration::from_secs(20)).failure.is_none());
+    let log = fs::read_to_string(report.run.unwrap().path().join("runtime.jsonl")).unwrap();
+    let mut reader = cam_recorder_events::LogReader::new(log.as_bytes());
+    let events: Vec<_> = reader
+        .by_ref()
+        .map(|line| line.content.unwrap().into_event().unwrap().body)
+        .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|body| matches!(body, EventBody::AcquisitionStopped(_)))
+            .count(),
+        1
+    );
+    let Some(EventBody::ShutdownComplete(end)) = events.last() else {
+        unreachable!()
+    };
+    assert_eq!(end.stopped.acknowledgement_output, output);
+    assert_eq!(
+        end.stopped.frame_triggers_stopped,
+        (output == AcknowledgementOutput::Low).then_some(true)
+    );
+    assert_eq!(reader.conflict(), None);
+}
+
+#[test]
+fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
+    use crate::{Disposition, Session};
+    use cam_recorder_camera_supervisor::Outputs;
 
     let (mut bench, _root) = captured(
         &Story {
@@ -857,25 +905,11 @@ fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
     let pool = bench.cameras.pool;
     let id = pool.id();
     let mut session = Session::with_core(bench.core, bench.run, Some(id), &bench.log).unwrap();
-    let mut ended = Ended {
-        process: End {
-            failure: None,
-            exit: Exit::Reason(ExitReason::Finished),
-            outputs: Outputs::Safe,
-            release: Some(ReleaseReport {
-                triggers_stopped: Ok(()),
-                acknowledgement_low: Ok(()),
-                released: Ok(()),
-            }),
-            events: vec![],
-            pool: Some(pool),
-            output: Default::default(),
-        },
-    };
+    let mut ended = safely_ended(pool);
     let pool = session.retire(&mut ended, None).unwrap().unwrap();
     assert_eq!(pool.id(), id);
     assert!(pool.usage().retained > 0);
-    session.opening();
+    session.opening().unwrap();
     ended.process.outputs = Outputs::Untouched;
     ended.process.release = None;
     assert!(session.retire(&mut ended, None).unwrap().is_none());
@@ -894,27 +928,67 @@ fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
         true
     });
     assert_eq!(report.outcome.unfinished.len(), 1);
-    assert!(report.outcome.problem.unwrap().message.contains("operator"));
-    assert!(bench.log.close(Duration::from_secs(20)).failure.is_none());
-    let log = fs::read_to_string(report.run.unwrap().path().join("runtime.jsonl")).unwrap();
-    let mut reader = cam_recorder_events::LogReader::new(log.as_bytes());
-    let events: Vec<_> = reader
-        .by_ref()
-        .map(|line| line.content.unwrap().into_event().unwrap().body)
-        .collect();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|body| matches!(body, EventBody::AcquisitionStopped(_)))
-            .count(),
-        1
+    assert!(
+        report
+            .outcome
+            .problem
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("operator")
     );
-    let Some(EventBody::ShutdownComplete(end)) = events.last() else {
-        unreachable!()
-    };
-    assert_eq!(
-        end.stopped.acknowledgement_output,
-        AcknowledgementOutput::Low
-    );
-    assert_eq!(reader.conflict(), None);
+    assert_shutdown(bench.log, report, AcknowledgementOutput::Low);
+}
+
+#[test]
+fn finishing_never_replays_a_retirement_or_infers_one_from_an_earlier_shutdown() {
+    for retired in [false, true] {
+        let (bench, _root) = captured(&Story::default(), true);
+        let mut ended = safely_ended(bench.cameras.pool);
+        let mut session =
+            crate::Session::with_core(bench.core, bench.run, None, &bench.log).unwrap();
+        if retired {
+            assert!(session.retire(&mut ended, None).unwrap().is_none());
+            // Stale arguments to the old finish method must not replace the real shutdown.
+            ended.process.outputs = cam_recorder_camera_supervisor::Outputs::Unknown;
+        }
+        let report = session.finish(&ended, None);
+        assert_eq!(report.outcome.problem.is_none(), retired);
+        let output = if retired {
+            AcknowledgementOutput::Low
+        } else {
+            AcknowledgementOutput::Unknown
+        };
+        assert_shutdown(bench.log, report, output);
+    }
+}
+
+#[test]
+fn an_unretired_open_cannot_reuse_the_last_safe_outputs() {
+    for duplicate in [false, true] {
+        let (bench, _root) = captured(
+            &Story {
+                troubles: vec![Trouble::Lose {
+                    camera: 1,
+                    pulse: 120,
+                }],
+                ..Story::default()
+            },
+            true,
+        );
+        let pool = bench.cameras.pool;
+        let mut session =
+            crate::Session::with_core(bench.core, bench.run, Some(pool.id()), &bench.log).unwrap();
+        let mut ended = safely_ended(pool);
+        let _pool = session.retire(&mut ended, None).unwrap().unwrap();
+        session.opening().unwrap();
+        if duplicate {
+            assert!(session.opening().is_err());
+        }
+        let report = session.finish_retired();
+        let problem = report.outcome.problem.as_ref().unwrap();
+        assert_eq!(problem.kind, cam_recorder_events::ErrorType::Hardware);
+        assert!(problem.message.contains("outputs"));
+        assert_shutdown(bench.log, report, AcknowledgementOutput::Unknown);
+    }
 }

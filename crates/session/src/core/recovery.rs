@@ -7,7 +7,7 @@ use cam_recorder_events::{
     StopReason,
 };
 
-use super::{Core, Disposition};
+use super::{Core, Disposition, PlanError};
 
 pub(super) struct Recovery {
     pub since: HostNanos,
@@ -55,10 +55,14 @@ impl Core {
         self.recovery.as_ref().map(|one| one.since)
     }
 
-    pub fn opening(&mut self) {
-        if let Some(recovery) = &mut self.recovery {
-            recovery.attempts += 1;
+    pub fn opening(&mut self) -> Result<(), PlanError> {
+        if self.disposition != Disposition::Recovering || self.closed.is_none() || self.opening {
+            return Err(PlanError::NotRecovering);
         }
+        let recovery = self.recovery.as_mut().ok_or(PlanError::NotRecovering)?;
+        self.opening = true;
+        recovery.attempts += 1;
+        Ok(())
     }
 
     pub fn retry(&mut self, reason: String, now: HostNanos) {

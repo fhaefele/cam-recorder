@@ -77,6 +77,13 @@ pub(crate) struct Closed {
 }
 
 impl Closed {
+    pub fn unknown() -> Self {
+        Self {
+            frame_triggers_stopped: None,
+            acknowledgement: AcknowledgementOutput::Unknown,
+        }
+    }
+
     /// Whether nothing is switched on any more, or never was.
     pub fn is_safe(&self) -> bool {
         match self.acknowledgement {
@@ -162,7 +169,9 @@ pub(crate) struct Core {
     /// while they are collected, whatever else the session does in that time.
     ready_since: Option<HostNanos>,
     eligible: bool,
+    /// The last retirement, superseded while a replacement is opening.
     pub(crate) closed: Option<Closed>,
+    pub(crate) opening: bool,
     is_over: bool,
 }
 
@@ -211,6 +220,7 @@ impl Core {
             ready_since: None,
             eligible: false,
             closed: None,
+            opening: false,
             is_over: false,
         })
     }
@@ -270,6 +280,14 @@ impl Core {
         }
     }
 
+    /// An unsuccessful open has no acquisition or recordings of its own.
+    pub fn opening_closed(&mut self, closed: Closed, now: HostNanos) {
+        self.advance(now);
+        self.opening = false;
+        self.set_outputs(closed);
+        self.settle();
+    }
+
     pub fn restart(
         &mut self,
         opened: &Opened,
@@ -279,7 +297,7 @@ impl Core {
         now: HostNanos,
     ) -> Result<(), PlanError> {
         self.advance(now);
-        if self.disposition != Disposition::Recovering || self.closed.is_none() {
+        if self.disposition != Disposition::Recovering || !self.opening {
             return Err(PlanError::NotRecovering);
         }
         if !route.validated || route != &self.plan.route {
@@ -294,6 +312,7 @@ impl Core {
         self.faults.clear();
         self.kept.clear();
         self.shown = None;
+        self.opening = false;
         self.closed = None;
         Ok(())
     }

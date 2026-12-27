@@ -279,6 +279,10 @@ impl Core {
         self.refuse_pending();
         self.end_pulse();
         self.log_acquisition_stopped(&closed);
+        self.set_outputs(closed);
+    }
+
+    pub(in crate::core) fn set_outputs(&mut self, closed: Closed) {
         if !closed.is_safe() {
             self.close_gate();
             self.outputs_unsafe();
