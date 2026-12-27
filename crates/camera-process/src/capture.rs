@@ -297,7 +297,7 @@ impl<C: Cameras> Capture<C> {
 
     /// Reads the counts until two readings agree and no image can be on its way, and at
     /// most until `limit` has passed or the process has to end. The pulses must be stopped.
-    fn boundaries(&self, limit: Duration) -> QuietBoundaries {
+    fn boundaries(&self, limit: Duration, stopping_with_pulses_off: bool) -> QuietBoundaries {
         let stopped = Instant::now();
         let give_up = stopped + limit;
         let mut earlier = self.read_counts();
@@ -310,6 +310,7 @@ impl<C: Cameras> Capture<C> {
                     is_none_on_its_way: false,
                 };
             }
+            let reader_ended = stopping_with_pulses_off && self.has_delivered();
             let later = self.read_counts();
             let boundaries = QuietBoundaries {
                 earlier: Some(earlier.reading),
@@ -317,8 +318,16 @@ impl<C: Cameras> Capture<C> {
                 later: later.reading.clone(),
                 is_complete: later.has_all && !later.is_uncertain,
             };
+            // After a delivery fault an extra pulse can leave images queued
+            // with no reader to take them. Once two complete readings agree,
+            // more waiting cannot empty that queue. Return it as unsettled.
+            let stable_after_exit = reader_ended
+                && boundaries.is_complete
+                && boundaries.earlier.as_ref() == Some(&boundaries.later)
+                && boundaries.failure().is_none();
             // Uncertain counts never settle, however long this waits.
-            let is_over = later.is_uncertain && boundaries.is_none_on_its_way;
+            let is_over =
+                (later.is_uncertain || stable_after_exit) && boundaries.is_none_on_its_way;
             if boundaries.settled() || is_over || Instant::now() >= give_up {
                 return boundaries;
             }
@@ -333,7 +342,7 @@ impl<C: Cameras> Capture<C> {
     /// Only an image call that returned late and empty permits a fresh start. The
     /// caller still has to stop acquisition before it can report that to the recorder.
     pub fn baseline(&mut self, limit: Duration) -> Result<QuietBoundaries, CameraError> {
-        let boundaries = self.boundaries(limit.max(2 * self.context.quiet));
+        let boundaries = self.boundaries(limit.max(2 * self.context.quiet), false);
         self.check()?;
         let unexpected =
             || CameraError::failed("images or pulses arrive although the generator is stopped");
@@ -426,13 +435,13 @@ impl<C: Cameras> Capture<C> {
     /// The thread with the images ends before the last reading, so that every image is in
     /// it. If it does not end in time, the reading is not complete and no group is sent any
     /// more. This can be called again then. Otherwise the same counts are returned again.
-    pub fn finish(&mut self, limit: Duration) -> LastCounts {
+    pub fn finish(&mut self, limit: Duration, pulses_off: bool) -> LastCounts {
         if let Some(last) = &self.last {
             return last.clone();
         }
         let stopped = Instant::now();
         let give_up = stopped + limit;
-        let quiet = self.boundaries(limit);
+        let quiet = self.boundaries(limit, pulses_off);
         self.ask_to_end();
         let least = Instant::now() + ENDING_TIME;
         let has_ended = wait_until(give_up.max(least), || self.has_delivered());
