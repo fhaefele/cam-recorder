@@ -329,7 +329,7 @@ fn every_value_and_every_unknown_object_is_compared() {
     .unwrap();
     let original = rig.path("original");
     fs::write(&original, []).unwrap();
-    write(&original, &content, THREADS, &Production).unwrap();
+    write(&original, &content, THREADS, &Production, &mut (0..0)).unwrap();
     let changed = rig.path("changed");
     let restore = || fs::copy(&original, &changed).map(drop).unwrap();
     let check = || verify(&changed, &content, CompletionState::Incomplete, THREADS);

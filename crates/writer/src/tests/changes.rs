@@ -70,6 +70,38 @@ fn what_is_found_out_while_the_file_is_written_gets_into_it() {
     assert_eq!(rig.retained(), 0);
 }
 
+/// The texts of the first change stand behind the images, and the second one
+/// replaces them there.
+#[test]
+fn an_outcome_can_change_more_than_once() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = rig.record();
+    let (mut slot, mut written) = rig.write(reservation, handoff);
+    let length = |rig: &Rig| rig.path(INCOMPLETE).metadata().unwrap().len();
+    let first_length = length(&rig);
+    for reason in ["first ".repeat(500), "second ".repeat(500)] {
+        rig.fault(&reason, 0);
+        let cleared = rig.selector.clear_for_publication(slot, written.outcome());
+        let Err(NotCleared::Changed {
+            slot: same,
+            outcome,
+        }) = cleared
+        else {
+            panic!("{cleared:?}");
+        };
+        slot = same;
+        written = written.rewrite(outcome).unwrap();
+        assert!(length(&rig) > first_length + 3000);
+    }
+    let (_, recording) = complete(rig.publish(slot, Ok(written)));
+    let losses = recording.contents().losses.as_deref().unwrap();
+    assert!(losses.iter().any(|loss| loss.contains("first first")));
+    assert!(losses.iter().any(|loss| loss.contains("second second")));
+    for camera in [ONE, THREE] {
+        assert_images(&recording, camera, &[0, 1, 2, 3, 4], PixelFormat::Mono8);
+    }
+}
+
 /// Fails when `step` is reached for the second time.
 struct SecondTime(Step, AtomicU32);
 
@@ -84,7 +116,12 @@ impl Probe for SecondTime {
 
 #[test]
 fn a_recording_whose_outcome_cannot_be_replaced_is_not_published() {
-    for step in [Step::Verified, Step::MarkedComplete, Step::ReadyToSync] {
+    for step in [
+        Step::Verified,
+        Step::RoomMade,
+        Step::MarkedComplete,
+        Step::ReadyToSync,
+    ] {
         let mut rig = Rig::new(Setup::small());
         let (reservation, handoff) = rig.record();
         let written = write_segment_with(
@@ -97,6 +134,7 @@ fn a_recording_whose_outcome_cannot_be_replaced_is_not_published() {
         rig.fault("the board lost its clock", 0);
         let error = failure(rig.publish(handoff.slot, written));
         assert!(error.contains("no storage space"), "{error}");
+        assert!(error.contains(INCOMPLETE), "{error}");
         assert_failed(&rig, INCOMPLETE);
         assert_eq!(rig.retained(), 0);
     }

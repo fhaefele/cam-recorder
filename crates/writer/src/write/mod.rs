@@ -1,10 +1,11 @@
 //! Stores a segment in an HDF5 file.
 
+mod change;
 mod chunk;
 mod images;
 mod metadata;
 
-use std::{num::NonZeroUsize, path::Path};
+use std::{fs, num::NonZeroUsize, ops::Range, path::Path};
 
 use crate::{
     Failure,
@@ -15,21 +16,28 @@ use crate::{
 
 /// Replaces the contents of an existing file by the recording of a segment. The
 /// file says of itself that it is incomplete.
+///
+/// Also after a failure, `images` says where the file has nothing but images and
+/// their index. The other functions here need that.
 pub(crate) fn write(
     path: &Path,
     content: &Content,
     threads: NonZeroUsize,
     probe: &dyn Probe,
+    images: &mut Range<u64>,
 ) -> Result<(), Failure> {
+    *images = 0..0;
     let file = File::create(path)?;
     let datasets = metadata::write_metadata(&file, content)?;
     file.flush()?;
+    *images = fs::metadata(path)?.len()..u64::MAX;
     probe.reached(Step::MetadataWritten)?;
     images::write_images(content, &file, &datasets, threads, probe)?;
-    for images in datasets {
-        images.close()?;
+    for dataset in datasets {
+        dataset.close()?;
     }
     file.close()?;
+    images.end = fs::metadata(path)?.len();
     Ok(probe.reached(Step::Written)?)
 }
 
@@ -52,17 +60,26 @@ impl CompletionState {
 }
 
 /// Makes the recording of a segment say another outcome. It is incomplete again.
-pub(crate) fn replace_outcome(path: &Path, content: &Content) -> Result<(), Failure> {
-    let file = File::open(path)?;
-    metadata::replace_outcome(&file, content)?;
-    Ok(file.close()?)
+pub(crate) fn replace_outcome(
+    path: &Path,
+    images: &Range<u64>,
+    content: &Content,
+    probe: &dyn Probe,
+) -> Result<(), Failure> {
+    change::change(path, images, probe, |file| {
+        metadata::replace_outcome(file, content)
+    })
 }
 
 /// Changes the completion state of a recording and nothing else.
-pub(crate) fn mark(path: &Path, state: CompletionState) -> Result<(), Failure> {
-    let file = File::open(path)?;
-    let recording = file.group(metadata::RECORDING)?;
-    recording.replace("completion_state", Value::Text(state.as_str()))?;
-    drop(recording);
-    Ok(file.close()?)
+pub(crate) fn mark(
+    path: &Path,
+    images: &Range<u64>,
+    state: CompletionState,
+    probe: &dyn Probe,
+) -> Result<(), Failure> {
+    change::change(path, images, probe, |file| {
+        let recording = file.group(metadata::RECORDING)?;
+        Ok(recording.replace("completion_state", Value::Text(state.as_str()))?)
+    })
 }

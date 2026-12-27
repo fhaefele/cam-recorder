@@ -1,7 +1,7 @@
 use std::io;
 
 /// Where a failure or the end of the process is most interesting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
 pub(crate) enum Step {
     /// The file exists and is empty.
     Created,
@@ -12,6 +12,9 @@ pub(crate) enum Step {
     Written,
     /// The file was compared with the segment for the first time.
     Verified,
+    /// A change of the file has room behind its end, and nothing else is different
+    /// yet.
+    RoomMade,
     MarkedComplete,
     /// The file was compared a second time.
     ReadyToSync,

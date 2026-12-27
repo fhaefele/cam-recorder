@@ -22,17 +22,19 @@ use super::{
 use crate::{
     Publication,
     probe::{Place, Probe, Production, Step},
+    store::write_segment_with,
 };
 
 const PUBLISHED: &str = "take-000001.h5";
 const INCOMPLETE: &str = "take-000001.incomplete.h5";
 /// Every step before the recording has its final name, in order.
-const STEPS: [Step; 7] = [
+const STEPS: [Step; 8] = [
     Step::Created,
     Step::MetadataWritten,
     Step::ChunkWritten,
     Step::Written,
     Step::Verified,
+    Step::RoomMade,
     Step::MarkedComplete,
     Step::ReadyToSync,
 ];
@@ -71,21 +73,15 @@ fn failure(publication: Publication) -> String {
     }
 }
 
-/// The failed recording has only its temporary name and does not claim to be
-/// complete, and the next one is stored as if nothing had happened.
+/// The failed recording has only its temporary name and says that it failed, and the next one is stored as if nothing had happened.
 fn assert_only_one_is_lost(mut rig: Rig, step: Step) {
     assert_eq!(rig.retained(), 0);
     assert_eq!(rig.files().into_iter().collect::<Vec<_>>(), [INCOMPLETE]);
     match Recording::open(&rig.path(INCOMPLETE)) {
         Ok(kept) => {
-            let expected = match step {
-                Step::MetadataWritten | Step::ChunkWritten | Step::Written => {
-                    CompletionState::Incomplete
-                }
-                _ => CompletionState::VerificationFailed,
-            };
             let state = kept.contents().completion_state();
-            assert_eq!(state, Some(expected), "{step:?}");
+            let failed = Some(CompletionState::VerificationFailed);
+            assert_eq!(state, failed, "{step:?}");
             assert!(matches!(kept.playback(), Playback::Unpublished(_)));
         }
         Err(_) => assert_eq!(step, Step::Created),
@@ -115,6 +111,26 @@ fn a_panic_at_any_step_costs_only_one_recording() {
         assert!(error.contains("the writer panicked: synthetic panic"));
         assert_only_one_is_lost(rig, step);
     }
+}
+
+/// It must not look like one whose images were all compared.
+#[test]
+fn a_failed_recording_of_a_capture_that_ended_early_says_so() {
+    let mut rig = Rig::new(Setup::small());
+    rig.arm();
+    let reservation = rig.trigger();
+    rig.groups(1);
+    rig.stop_capture();
+    let handoff = rig.selector.hand_over().unwrap();
+    let failing = At::new(
+        Step::ChunkWritten,
+        || Err(io::ErrorKind::StorageFull.into()),
+    );
+    failure(rig.store_handoff(reservation, handoff, Arc::new(failing)));
+    let kept = Recording::open(&rig.path(INCOMPLETE)).unwrap();
+    let state = kept.contents().completion_state();
+    assert_eq!(state, Some(CompletionState::VerificationFailed));
+    assert_eq!(kept.contents().capture_complete(), Some(false));
 }
 
 #[test]
@@ -162,6 +178,11 @@ fn an_existing_recording_is_never_touched() {
     }
 }
 
+fn kill() -> io::Result<()> {
+    kill_process(getpid(), Signal::KILL)?;
+    unreachable!()
+}
+
 const CHILD: &str = "CAM_RECORDER_WRITER_TEST_CHILD";
 
 /// Runs one test of this file again in a process of its own, with `argument` in
@@ -200,11 +221,7 @@ fn a_killed_process_leaves_no_file_that_looks_finished() {
     };
     if let Ok(argument) = env::var(CHILD) {
         let step = steps().nth(argument.parse().unwrap()).unwrap();
-        let killed = At::new(step, || {
-            kill_process(getpid(), Signal::KILL)?;
-            unreachable!()
-        });
-        Rig::new(Setup::small()).store_with(Arc::new(killed));
+        Rig::new(Setup::small()).store_with(Arc::new(At::new(step, kill)));
         return;
     }
     for (index, step) in steps().enumerate() {
@@ -229,6 +246,9 @@ fn a_killed_process_leaves_no_file_that_looks_finished() {
                 let playback = recording.playback();
                 assert!(matches!(playback, Playback::Unpublished(_)), "{step:?}");
             }
+            if step >= Step::Written {
+                assert_all_images(&run.join(INCOMPLETE));
+            }
         }
     }
 }
@@ -250,6 +270,118 @@ fn recovered(recording: &Recording) -> Vec<usize> {
     read.collect()
 }
 
+#[track_caller]
+fn assert_all_images(path: &Path) {
+    assert_eq!(recovered(&Recording::open(path).unwrap()), [5, 5]);
+}
+
+/// The outcome changes after the recording was compared, and the process ends
+/// while the file is adapted to that.
+#[test]
+fn a_killed_process_costs_no_image_of_a_recording_that_was_compared() {
+    let test = "a_killed_process_costs_no_image_of_a_recording_that_was_compared";
+    // The first change says that the recording is complete.
+    let kills = [
+        (Step::RoomMade, 2),
+        (Step::Verified, 2),
+        (Step::RoomMade, 3),
+        (Step::MarkedComplete, 2),
+    ];
+    if let Ok(argument) = env::var(CHILD) {
+        let (step, count) = kills[argument.parse::<usize>().unwrap()];
+        let killed = At {
+            step,
+            count: AtomicU32::new(count),
+            act: kill,
+        };
+        store_with_late_fault(&mut Rig::new(Setup::small()), Arc::new(killed), || ());
+        return;
+    }
+    for (index, kill) in kills.iter().enumerate() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = child(test, &index.to_string(), directory.path());
+        assert_eq!(output.status.signal(), Some(9), "{kill:?}: {output:?}");
+        assert_all_images(&run_of(directory.path()).join(INCOMPLETE));
+    }
+}
+
+fn store_with_late_fault(
+    rig: &mut Rig,
+    probe: Arc<dyn Probe>,
+    before_the_change: impl FnOnce(),
+) -> Publication {
+    let (reservation, handoff) = rig.record();
+    let (segment, outcome) = (handoff.segment, handoff.provisional_outcome);
+    let session = Arc::clone(&rig.session);
+    let written = write_segment_with(reservation, segment, outcome, session, probe);
+    rig.fault("the board lost its clock", 0);
+    before_the_change();
+    rig.publish(handoff.slot, written)
+}
+
+/// No byte or only a few are left when a recording that was compared has to say
+/// something else.
+#[test]
+fn a_full_disk_costs_no_image_of_a_recording_that_was_compared() {
+    let test = "a_full_disk_costs_no_image_of_a_recording_that_was_compared";
+    if env::var(CHILD).is_err() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = child(test, "", directory.path());
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let largest = getrlimit(Resource::Fsize);
+    let maximum = largest.maximum;
+    let fill = move |path: &Path, room: u64| {
+        let limit = Rlimit {
+            current: Some(std::fs::metadata(path).unwrap().len() + room),
+            maximum,
+        };
+        setrlimit(Resource::Fsize, limit).unwrap();
+    };
+    let (mut stored, mut unmarked) = (0, 0);
+    for room in [0, 1, 50, 114, 200, 1000] {
+        for failing in [None, Some(Step::Verified), Some(Step::ReadyToSync)] {
+            let mut rig = Rig::new(Setup::small());
+            let path = rig.path(INCOMPLETE);
+            let publication = match failing {
+                None => {
+                    let fill = || fill(&path, room);
+                    store_with_late_fault(&mut rig, Arc::new(Production), fill)
+                }
+                Some(step) => {
+                    let path = path.clone();
+                    rig.store_with(Arc::new(At::new(step, move || {
+                        fill(&path, room);
+                        Err(io::ErrorKind::StorageFull.into())
+                    })))
+                }
+            };
+            setrlimit(Resource::Fsize, largest).unwrap();
+            if let (Publication::Complete(_), None) = (&publication, failing) {
+                stored += 1;
+                continue;
+            }
+            let error = failure(publication);
+            let context = format!("{room}, {failing:?}: {error}");
+            assert!(error.contains(INCOMPLETE), "{context}");
+            assert_all_images(&path);
+            let kept = Recording::open(&path).unwrap();
+            let is_unmarked = error.contains("could not be marked as failed");
+            let expected = if is_unmarked {
+                CompletionState::Incomplete
+            } else {
+                CompletionState::VerificationFailed
+            };
+            let state = kept.contents().completion_state();
+            assert_eq!(state, Some(expected), "{context}");
+            unmarked += u32::from(is_unmarked);
+        }
+    }
+    // Without room everything stays as it is, and little is enough.
+    assert!(stored > 0 && unmarked > 0, "{stored}, {unmarked}");
+}
+
 /// The structure of the file is on the disk before all images are.
 #[test]
 fn a_killed_process_leaves_the_images_so_far() {
@@ -260,10 +392,7 @@ fn a_killed_process_leaves_the_images_so_far() {
         let killed = At {
             step: Step::ChunkWritten,
             count: AtomicU32::new(150),
-            act: || {
-                kill_process(getpid(), Signal::KILL)?;
-                unreachable!()
-            },
+            act: kill,
         };
         Rig::new(setup).store_with(Arc::new(killed));
         return;
@@ -320,7 +449,12 @@ fn a_full_disk_costs_only_the_recordings_that_do_not_fit() {
         let kept = path.with_extension("incomplete.h5");
         if let Ok(kept) = Recording::open(&kept) {
             let state = kept.contents().completion_state();
-            assert_ne!(state, Some(CompletionState::Complete), "{bytes}");
+            let expected = if error.contains("could not be marked as failed") {
+                CompletionState::Incomplete
+            } else {
+                CompletionState::VerificationFailed
+            };
+            assert_eq!(state, Some(expected), "{bytes}: {error}");
             recovered(&kept);
         }
     }

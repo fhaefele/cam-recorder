@@ -2,6 +2,7 @@ use std::{
     any::Any,
     fmt,
     num::NonZeroUsize,
+    ops::Range,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::{Duration, Instant},
@@ -65,16 +66,17 @@ impl From<Publication> for EventBody {
 /// and waits for the disk, so call it on a thread of its own. It does not panic.
 ///
 /// After a failure the file keeps its temporary name. It has what was written
-/// until then and says `incomplete`, or `verification_failed` if everything was
-/// written. The images are released, so the slot of the segment can be
-/// abandoned.
+/// until then and says `verification_failed`. If there is no room for that, it
+/// says `incomplete`, and the error tells why. The images are released, so the
+/// slot of the segment can be abandoned.
 pub fn write_segment(
     reservation: SegmentReservation,
     segment: Segment<CapturedImage>,
     outcome: SegmentOutcome,
     session: Arc<SessionRecord>,
 ) -> Result<Written, WriterFailure> {
-    write_segment_with(reservation, segment, outcome, session, Arc::new(Production))
+    let probe = Arc::new(Production);
+    write_segment_with(reservation, segment, outcome, session, probe)
 }
 
 pub(crate) fn write_segment_with(
@@ -90,21 +92,21 @@ pub(crate) fn write_segment_with(
         let path = reservation.path();
         let file_name = path.file_name().unwrap_or_default().to_string_lossy();
         let content = Content::new(&segment, &outcome, &session, &file_name)?;
+        let report = report(&content);
         let file = reservation.create()?;
+        let mut images = 0..0;
         let written = contained(|| {
             probe.reached(Step::Created)?;
-            write::write(file.library_path(), &content, THREADS, &*probe)
+            write::write(file.library_path(), &content, THREADS, &*probe, &mut images)
         });
         let file = match written {
-            Ok(()) => check(file, &content, &*probe)?,
-            // The file says that it is incomplete. Another change could need
-            // space that a full disk does not have, and make it unreadable.
-            Err(error) => return Err(keep(file, &error)),
+            Ok(()) => check(file, &images, &content, &*probe)?,
+            Err(error) => return Err(mark_failed(file, &images, &error)),
         };
-        let report = report(&content);
         Ok(Written {
             file_name: file_name.into_owned(),
             file,
+            images,
             report,
             segment,
             outcome,
@@ -123,6 +125,8 @@ pub(crate) fn write_segment_with(
 #[must_use = "the recording is not published"]
 pub struct Written {
     file: SyncedSegment,
+    /// Where the file has nothing but images.
+    images: Range<u64>,
     file_name: String,
     segment: Segment<CapturedImage>,
     outcome: SegmentOutcome,
@@ -147,14 +151,22 @@ impl Written {
         let started = Instant::now();
         let identity = self.segment.identity.clone();
         let change = move || {
-            let content = Content::new(&self.segment, &outcome, &self.session, &self.file_name)?;
             let file = self.file.into_file();
-            let replaced = contained(|| write::replace_outcome(file.library_path(), &content));
-            let file = match replaced {
-                Ok(()) => check(file, &content, &*self.probe)?,
-                Err(error) => return Err(mark_failed(file, &error)),
+            let replaced = contained(|| {
+                let content =
+                    Content::new(&self.segment, &outcome, &self.session, &self.file_name)?;
+                let path = file.library_path();
+                write::replace_outcome(path, &self.images, &content, &*self.probe)?;
+                Ok((report(&content), content))
+            });
+            let (report, file) = match replaced {
+                Ok((report, content)) => {
+                    let images = &self.images;
+                    let file = check(file, images, &content, &*self.probe)?;
+                    (report, file)
+                }
+                Err(error) => return Err(mark_failed(file, &self.images, &error)),
             };
-            let report = report(&content);
             Ok(Self {
                 file,
                 report,
@@ -179,7 +191,7 @@ impl Written {
             && *clearance.outcome() == self.outcome;
         let _ = self.probe.reached(Step::Cleared);
         let file = match self.report {
-            _ if !is_meant => LastStep::Refuse(self.file),
+            _ if !is_meant => LastStep::Refuse(self.file, self.images),
             Publication::Complete(_) => LastStep::Publish(self.file.give_final_name()),
             _ => LastStep::Keep(self.file),
         };
@@ -205,20 +217,24 @@ pub struct Published {
 enum LastStep {
     Publish(NamedSegment),
     Keep(SyncedSegment),
-    Refuse(SyncedSegment),
+    /// With the place of its images.
+    Refuse(SyncedSegment, Range<u64>),
 }
 
 impl Published {
     /// Waits until the name is safe on the disk and tells what became of the
     /// segment. This can be done on any thread and needs no images.
+    ///
+    /// It can still return [`Publication::Failed`], although the slot was released
+    /// long ago. The error says where the file is.
     pub fn finish(self) -> Publication {
         let started = Instant::now();
         let stored = match self.file {
             LastStep::Publish(file) => file.finish().map_err(Failure::from),
             LastStep::Keep(file) => file.into_file().keep_incomplete().map_err(Failure::from),
-            LastStep::Refuse(file) => {
+            LastStep::Refuse(file, images) => {
                 let problem = "the permission to publish was for something else";
-                Err(mark_failed(file.into_file(), &problem.into()))
+                Err(mark_failed(file.into_file(), &images, &problem.into()))
             }
         };
         let stored_path = match stored {
@@ -291,6 +307,7 @@ fn report(content: &Content) -> Publication {
 /// Compares a file with the segment and makes it ready for its last name.
 fn check(
     file: SegmentFile,
+    images: &Range<u64>,
     content: &Content,
     probe: &dyn Probe,
 ) -> Result<SyncedSegment, Failure> {
@@ -299,41 +316,45 @@ fn check(
         verify(path, content, CompletionState::Incomplete, THREADS)?;
         probe.reached(Step::Verified)?;
         if content.is_complete() {
-            write::mark(path, write::CompletionState::Complete)?;
+            write::mark(path, images, write::CompletionState::Complete, probe)?;
             probe.reached(Step::MarkedComplete)?;
             verify(path, content, CompletionState::Complete, THREADS)?;
         }
         Ok(probe.reached(Step::ReadyToSync)?)
     });
     if let Err(error) = checked {
-        return Err(mark_failed(file, &error));
+        return Err(mark_failed(file, images, &error));
     }
     file.sync().map_err(|error| {
         let problem = Failure::from(format!("cannot sync it: {}", error.source));
         match error.into_unpublished() {
-            Some(file) => mark_failed(file, &problem),
+            Some(file) => mark_failed(file, images, &problem),
             None => problem,
         }
     })
 }
 
-/// Makes a completely written file say that it is not good, and keeps it.
-fn mark_failed(file: SegmentFile, error: &Failure) -> Failure {
-    // The file may be too damaged for that, and its name says enough.
-    let state = write::CompletionState::VerificationFailed;
-    let _ = contained(|| write::mark(file.library_path(), state));
-    keep(file, error)
-}
-
-/// Keeps what was written under its temporary name.
-fn keep(file: SegmentFile, error: &Failure) -> Failure {
+/// Makes a file say that it is not good, and keeps it under its temporary name.
+fn mark_failed(file: SegmentFile, images: &Range<u64>, error: &Failure) -> Failure {
+    let mark = |state| {
+        let path = file.library_path();
+        contained(|| write::mark(path, images, state, &Production))
+    };
+    let unmarked = match mark(write::CompletionState::VerificationFailed) {
+        Ok(()) => String::new(),
+        Err(problem) => {
+            // It must not say `complete` either. This word is shorter.
+            let _ = mark(write::CompletionState::Incomplete);
+            format!(". It could not be marked as failed: {problem}")
+        }
+    };
     let path = file.path();
     let rest = match file.keep_incomplete() {
         Ok(path) => format!("What was written is in {}", path.display()),
         Err(error) => error.to_string(),
     };
     let path = path.display();
-    format!("cannot store the recording {path}: {error}. {rest}").into()
+    format!("cannot store the recording {path}: {error}. {rest}{unmarked}").into()
 }
 
 /// Turns a panic into a failure, so that it only costs one recording.

@@ -55,8 +55,16 @@
 //!
 //! The writer uses the HDF5 C library and compresses chunks itself. The verifier
 //! reads with another library and knows on its own where everything belongs.
-//! Both start from the segment and share only what has to be decided once: the
-//! frame statistics and texts that had to be shortened.
+//! Both start from the segment and find the image of each row on their own. They
+//! share only what has to be decided once: the frame statistics, texts that had
+//! to be shortened, and what is known about a frame without an image.
+//!
+//! # Changes
+//!
+//! A file that was compared once is changed only to say `complete`, another
+//! outcome or that something failed. What a change adds is safe on the disk
+//! before anything else in the file is different, and without room for it the
+//! file stays as it is. Then only a few bytes are replaced and synced at once.
 //!
 //! # Memory
 //!
