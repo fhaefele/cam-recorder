@@ -113,12 +113,24 @@ pub(super) fn read_back(
     Ok(applied)
 }
 
+pub(super) struct Saved {
+    pub(super) run: RunDirectory,
+    pub(super) plan: Plan,
+    pub(super) events: Vec<EventBody>,
+    pub(super) facts: Facts,
+}
+
+/// Recovery keeps the paths, settings and identity of the original run.
+pub(super) struct Facts {
+    startup: Startup,
+}
+
 pub(super) fn save(
     mut run: RunDirectory,
     loaded: LoadedSession,
     opened: Opened,
     applied: AppliedSession,
-) -> Result<(RunDirectory, Plan, Vec<EventBody>)> {
+) -> Result<Saved> {
     let mut random = [0; 16];
     fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut random))
@@ -168,27 +180,8 @@ pub(super) fn save(
                 .map(|count| count.get() as u64),
         },
     };
-    // These are the conditions of a successful Opened reply from the driver.
-    let gpio = FrontGpio {
-        signal_mode: "single-ended".into(),
-        input_bias: "pull-up".into(),
-        output_inversion: "not-inverted".into(),
-        front_gpi1_high: true,
-        front_gpo1_source: "GND".into(),
-    };
-    let route = AcknowledgementRoute {
-        validated: true,
-        details: RouteDetails {
-            adapter: opened.board.model.clone(),
-            gpio: gpio.clone(),
-        },
-    };
-    let events = vec![
-        EventBody::FrontGpioStartup(gpio),
-        EventBody::Startup(Box::new(startup)),
-        EventBody::HardwareConfiguration(configuration(&applied, &opened)),
-        EventBody::AcknowledgementStartup(route.clone()),
-    ];
+    let facts = Facts { startup };
+    let (route, events) = facts.events(&applied, &opened, facts.startup.capacity)?;
     let processors = thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let writer_threads = writer_threads(processors, recording.writer_workers);
     let revision = Revision::new(0, loaded.session, applied)
@@ -205,7 +198,62 @@ pub(super) fn save(
             ..Limits::default()
         },
     };
-    Ok((run, plan, events))
+    Ok(Saved {
+        run,
+        plan,
+        events,
+        facts,
+    })
+}
+
+impl Facts {
+    /// Build these after read_back. Announce them only once the session has
+    /// accepted the new camera process, readback and acknowledgement route.
+    pub(super) fn replacement(
+        &self,
+        applied: &AppliedSession,
+        opened: &Opened,
+        capacity: Capacity,
+    ) -> Result<(AcknowledgementRoute, Vec<EventBody>)> {
+        if applied.sha256() != self.startup.configuration_sha256
+            || capacity.recording_capacity != self.startup.capacity.recording_capacity
+        {
+            return Err(hardware("the recording settings changed during recovery"));
+        }
+        self.events(applied, opened, capacity)
+    }
+
+    fn events(
+        &self,
+        applied: &AppliedSession,
+        opened: &Opened,
+        capacity: Capacity,
+    ) -> Result<(AcknowledgementRoute, Vec<EventBody>)> {
+        let mut startup = self.startup.clone();
+        startup.capacity = capacity;
+        // These are the conditions of a successful Opened reply from the driver.
+        let gpio = FrontGpio {
+            signal_mode: "single-ended".into(),
+            input_bias: "pull-up".into(),
+            output_inversion: "not-inverted".into(),
+            front_gpi1_high: true,
+            front_gpo1_source: "GND".into(),
+        };
+        let route = AcknowledgementRoute {
+            validated: true,
+            details: RouteDetails {
+                adapter: opened.board.model.clone(),
+                gpio: gpio.clone(),
+            },
+        };
+        let events = vec![
+            EventBody::FrontGpioStartup(gpio),
+            EventBody::Startup(Box::new(startup)),
+            EventBody::HardwareConfiguration(configuration(applied, opened)?),
+            EventBody::AcknowledgementStartup(route.clone()),
+        ];
+        Ok((route, events))
+    }
 }
 
 /// For each recording that is written. All together leave half of the processors to the
@@ -215,9 +263,9 @@ fn writer_threads(processors: usize, writers: u64) -> NonZeroUsize {
     NonZeroUsize::new((processors / 2).min(8) / writers).unwrap_or(NonZeroUsize::MIN)
 }
 
-fn configuration(applied: &AppliedSession, opened: &Opened) -> HardwareConfiguration {
+fn configuration(applied: &AppliedSession, opened: &Opened) -> Result<HardwareConfiguration> {
     let board = &opened.board;
-    let mut hardware = HardwareConfiguration {
+    let mut configuration = HardwareConfiguration {
         board: serde_json::Map::from_iter([
             ("serial".into(), json!(board.serial)),
             ("model".into(), json!(board.model)),
@@ -231,11 +279,16 @@ fn configuration(applied: &AppliedSession, opened: &Opened) -> HardwareConfigura
     };
     for (name, camera) in &applied.settings().cameras {
         let id = &camera.hardware_id;
-        let facts = &opened.cameras[name];
+        let facts = opened
+            .cameras
+            .get(name)
+            .ok_or_else(|| hardware(format!("{name} did not open")))?;
         let settings = &camera.settings;
-        hardware.camera_ids.push(id.clone());
-        hardware.ports.insert(id.clone(), json!(facts.connector));
-        hardware.cameras.insert(id.clone(), json!({
+        configuration.camera_ids.push(id.clone());
+        configuration
+            .ports
+            .insert(id.clone(), json!(facts.connector));
+        configuration.cameras.insert(id.clone(), json!({
             "camera": {
                 "model": facts.model, "roi": settings.readout_region.to_array(),
                 "pixel_format": applied.settings().pixel_format.name(),
@@ -251,7 +304,7 @@ fn configuration(applied: &AppliedSession, opened: &Opened) -> HardwareConfigura
             "generator": *name == opened.generator,
         }));
     }
-    hardware
+    Ok(configuration)
 }
 
 #[cfg(test)]
