@@ -33,7 +33,7 @@ use crate::{
         assert_group, capture, capture_into, group, groups, long_limits, next, open, shell,
         short_limits, simulated,
     },
-    support::{Bench, PROGRAM, QUIET, START, STOP, eventually, pool, request},
+    support::{Bench, PATIENCE, PROGRAM, QUIET, START, STOP, eventually, pool, request},
 };
 
 const FOREVER: Duration = Duration::from_secs(1000);
@@ -785,7 +785,9 @@ fn a_process_that_returns_its_slots_gets_no_other() {
     capture(&mut process, &request(2), 2, START).unwrap();
     let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
     process.stop_capture(STOP).unwrap();
-    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    // The last message of the stop, so nothing else is on its way.
+    let mut any = || process.next(Instant::now() + PATIENCE).unwrap().unwrap();
+    while !matches!(any(), Event::LinkErrors(_)) {}
     stop(&process);
     process.request_pool().unwrap();
     drop(held);
