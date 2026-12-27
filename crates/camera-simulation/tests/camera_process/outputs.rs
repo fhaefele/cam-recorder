@@ -7,7 +7,7 @@ use std::{
 
 use cam_recorder_camera_process::{ENDING_LIMIT, SWITCH_OFF_LIMIT};
 use cam_recorder_camera_protocol::{
-    CameraError, ExitReason, FromCameras, ReleaseReport, StopCapture, ToCameras,
+    CameraError, ExitReason, FromCameras, ReleaseReport, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_images::ImagePool;
@@ -76,11 +76,14 @@ fn a_capture_that_fails_before_the_pulses_is_an_error_of_the_start() {
 fn images_before_the_pulses_are_an_error_of_the_start() {
     let not_quiet = "images or pulses arrive although the generator is stopped";
     let missing = "camera1 delivered no image within 40 ms after the others";
-    let start = cam_recorder_camera_protocol::StartCapture {
+    let start = StartCapture {
         group_limit: Duration::from_millis(40),
         ..START
     };
-    let stray = |camera| Incident::StrayImage { camera };
+    let stray = |camera| Incident::StrayImage {
+        camera,
+        after: Duration::ZERO,
+    };
     for (incidents, expected) in [
         (vec![stray(Camera2)], missing),
         // Together they look like the first group.
@@ -107,6 +110,37 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
         close(recorder);
         assert!(!bench.board().log.contains(&"pulses on".to_owned()));
     }
+}
+
+/// Between two readings of the counts it leaves the driver, and it is in none of them until the
+/// call that takes it has returned.
+#[test]
+fn an_image_before_the_pulses_that_is_being_taken_is_an_error_of_the_start() {
+    let bench = Bench::new();
+    let (camera, pulse) = (Camera1, 0);
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![Incident::StrayImage {
+            camera,
+            after: Duration::from_millis(100),
+        }],
+        faults: vec![PlannedFault::new(
+            Step::TakeImage { camera, pulse },
+            Fault::Slow(Duration::from_millis(250)),
+        )],
+        ..bench.script()
+    });
+    let start = StartCapture {
+        group_limit: Duration::from_millis(40),
+        quiet: Duration::from_millis(200),
+        ..START
+    };
+    let _pool = recorder.capture(&request(2), 4, start);
+    assert_eq!(
+        start_error(&mut recorder),
+        "camera2 delivered no image within 40 ms after the others"
+    );
+    close(recorder);
+    assert!(!bench.board().log.contains(&"pulses on".to_owned()));
 }
 
 /// The board was opened, so what an earlier process left on is off.
