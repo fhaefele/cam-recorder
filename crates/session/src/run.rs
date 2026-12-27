@@ -9,7 +9,7 @@ use std::{
 
 use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos, Opened, ReleaseReport};
 use cam_recorder_camera_supervisor::{
-    CameraProcess, CleanUpEnd, End, Exit, Failure, LaunchId, Outputs,
+    CameraProcess, CleanUpEnd, End, Event as CameraEvent, Exit, Failure, LaunchId, Outputs,
 };
 use cam_recorder_config::AppliedSession;
 use cam_recorder_events::{
@@ -412,7 +412,7 @@ impl<S: EventSink> Session<S> {
             } else {
                 TURN
             };
-            let mut cameras_idle = self.next_camera(process, turn);
+            let mut cameras_idle = self.next_camera(process, inputs, turn);
             self.perform(Some(process));
             self.check_log();
             if let Some(action) = &mut control
@@ -422,7 +422,7 @@ impl<S: EventSink> Session<S> {
                 // Even a nonblocking callback may have been preempted. Do
                 // not commit against an empty queue observed before it ran.
                 if cameras_idle && !self.core.can_close_cameras() {
-                    cameras_idle = self.next_camera(process, Duration::ZERO);
+                    cameras_idle = self.next_camera(process, inputs, Duration::ZERO);
                 }
             }
             can_wait = inputs.take(&mut self.core, cameras_idle, now) && cameras_idle;
@@ -432,11 +432,26 @@ impl<S: EventSink> Session<S> {
     }
 
     /// Whether no camera message was waiting when this returned.
-    fn next_camera(&mut self, process: &mut CameraProcess<'_>, turn: Duration) -> bool {
+    fn next_camera(
+        &mut self,
+        process: &mut CameraProcess<'_>,
+        inputs: &Inputs<'_>,
+        turn: Duration,
+    ) -> bool {
         match process.next(Instant::now() + turn) {
             Ok(Some(event)) => {
-                if let cam_recorder_camera_supervisor::Event::Group(group) = &event {
-                    self.sink.offer(&group.images, group.finished);
+                match &event {
+                    // A candidate may have new geometry. Never lend its
+                    // images to the previous preview before Start succeeds.
+                    CameraEvent::Group(group) if self.core.images_started() => {
+                        self.sink.offer(&group.images, group.finished);
+                    }
+                    // The signal may have arrived while next() was waiting.
+                    // Keep the queued Stop as the source of its actual cause.
+                    CameraEvent::Started(_) if inputs.stop_pending() => {
+                        self.core.cancel_pending_start();
+                    }
+                    _ => {}
                 }
                 self.core.camera(event, now());
             }
