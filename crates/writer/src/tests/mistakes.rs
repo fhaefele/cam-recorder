@@ -216,6 +216,32 @@ fn damage_after_the_first_verification_is_refused() {
     assert!(done.load(Ordering::Relaxed));
 }
 
+/// Changes the key behind the last image. The HDF5 library then shows a black
+/// image in its place.
+struct HiddenImage(PathBuf);
+
+impl Probe for HiddenImage {
+    fn reached(&self, step: Step) -> std::io::Result<()> {
+        if step == Step::MarkedComplete {
+            let mut bytes = fs::read(&self.0)?;
+            let mut blocks = bytes.windows(8);
+            let node = blocks.position(|block| block == b"TREE\x01\0\x05\0");
+            let behind = node.unwrap() + 24 + 5 * 48 + 8;
+            assert_eq!(bytes[behind], 5);
+            bytes[behind] = 1;
+            fs::write(&self.0, bytes)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn an_image_that_only_the_hdf5_library_would_miss_is_refused() {
+    let rig = Rig::new(Setup::long(3));
+    let hidden = HiddenImage(rig.path(FILE));
+    assert_refused(rig, hidden, "the index of the chunks is damaged");
+}
+
 /// Something in a file that can be changed.
 #[derive(Debug)]
 enum Target {
