@@ -1,0 +1,95 @@
+name: Archives
+
+# Builds the archives of a release and tries them. Other workflows call it.
+on:
+  workflow_call:
+    inputs:
+      days:
+        description: How long GitHub stores the archives, or 0 to only try them
+        type: number
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  archive:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            file: cam-recorder-linux-x86_64.tar.gz
+            programs: cam-recorder cam-recorder-viewer cam-recorder-install
+          - os: macos-15
+            target: aarch64-apple-darwin
+            file: cam-recorder-viewer-macos-aarch64.tar.gz
+            programs: cam-recorder-viewer
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            file: cam-recorder-viewer-windows-x86_64.tar.gz
+            programs: cam-recorder-viewer
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      FILE: ${{ matrix.file }}
+      PROGRAMS: ${{ matrix.programs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The first command installs the toolchain of this repository.
+      - run: cargo --version && rustup target add "$TARGET"
+      # What people install is built from nothing but the source.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.days == 0
+        with:
+          key: ${{ matrix.target }}
+      # Beside the checkout, because the cache restores old files in target/.
+      - name: Build the archive
+        run: |
+          read -ra programs <<< "$PROGRAMS"
+          scripts/build-archive.sh "$TARGET" ../archive/new "${programs[@]}"
+      - name: Start the viewer from the archive
+        run: |
+          mkdir ../archive/unpacked
+          tar -xzf ../archive/new/*.tar.gz -C ../archive/unpacked
+          cd ../archive/unpacked/*/
+          ./cam-recorder-viewer --version
+      # The container has nothing but busybox, so the programs must bring
+      # everything themselves. An empty commit makes it another version, which only
+      # this computer has.
+      - name: Install, update and uninstall in an empty container
+        if: runner.os == 'Linux'
+        run: |
+          read -ra programs <<< "$PROGRAMS"
+          git -c user.name=CI -c user.email=ci@example.invalid \
+            commit --quiet --allow-empty --message "Another version"
+          scripts/build-archive.sh "$TARGET" ../archive/old "${programs[@]}"
+          docker run --rm --network none \
+            --volume "$PWD/../archive:/archive:ro" --volume "$PWD/scripts:/scripts:ro" \
+            busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028 \
+            sh -c 'sh /scripts/check-archive.sh /archive/old/*.tar.gz /archive/new/*.tar.gz'
+      # The same name in every version, so that the installer can ask for it. As a
+      # single file it is stored as it is, not in a zip file.
+      - name: Give the archive its fixed name
+        if: inputs.days > 0
+        run: |
+          mkdir "$RUNNER_TEMP/kept"
+          cp ../archive/new/*.tar.gz "$RUNNER_TEMP/kept/$FILE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.days > 0
+        with:
+          path: ${{ runner.temp }}/kept/${{ matrix.file }}
+          archive: false
+          retention-days: ${{ inputs.days }}
+          if-no-files-found: error

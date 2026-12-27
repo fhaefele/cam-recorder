@@ -5,13 +5,14 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     sync::{Arc, Mutex, MutexGuard},
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 use basler_framegrabber::{
     Camera, Count, Counter, Error, Fault, Frame, Library, OpenFailure, Operation, OutputState,
     Parameter, Result, Value,
-    parameter::{self as p, FrontOutput, Reading, TriggerState},
+    parameter::{self as p, FrontOutput, Limits, Number, Reading, TriggerState},
 };
 use cam_recorder_camera_protocol::{BoardConnection, BoardFacts, CameraError, PciLink};
 
@@ -42,6 +43,9 @@ pub struct State {
     pub cameras: Vec<Camera>,
     pub clock_hz: u64,
     pub bank: GpioBank,
+    /// The time that the last reading of it was given.
+    pub longest_bank_read: Duration,
+    pub opening_takes: Duration,
     /// `None` if the kernel does not tell it.
     pub connection: Option<BoardConnection>,
     pub open_error: Option<(Error, OutputState)>,
@@ -49,7 +53,12 @@ pub struct State {
     pub calls: Vec<String>,
     /// The number of a call, and what goes wrong with it.
     pub trouble: Option<(usize, Trouble)>,
+    /// The description of each camera.
+    pub xml: BTreeMap<u32, Vec<u8>>,
+    /// Every call for these fails.
+    pub unreadable: Vec<(u32, &'static str)>,
     values: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
+    ranges: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
     pub images: BTreeMap<u32, VecDeque<Frame>>,
     /// For the next image, once.
     pub image_error: Option<Error>,
@@ -63,6 +72,8 @@ pub struct State {
     pub pulse_width_step_us: Option<f64>,
     /// The output for the pulses does not go to ground any more.
     pub trigger_output_stays: bool,
+    /// From a successful opening until it is given back.
+    is_open: bool,
     pub closed: bool,
 }
 
@@ -72,6 +83,20 @@ pub fn fault(message: &str) -> Fault {
         library: Library::Fglib5,
         code: -7,
         message: message.to_owned(),
+    }
+}
+
+pub struct Unlisted(Value);
+
+impl From<i64> for Unlisted {
+    fn from(number: i64) -> Self {
+        Self(Value::Int(number))
+    }
+}
+
+impl From<&str> for Unlisted {
+    fn from(text: &str) -> Self {
+        Self(Value::Text(text.to_owned()))
     }
 }
 
@@ -146,6 +171,8 @@ impl Fake {
             cameras: cameras.collect(),
             clock_hz: 1_000_000_000,
             bank: GpioBank::REQUIRED,
+            longest_bank_read: Duration::ZERO,
+            opening_takes: Duration::ZERO,
             connection: Some(BoardConnection {
                 current: PCIE_3_X8,
                 highest: PCIE_3_X8,
@@ -153,7 +180,10 @@ impl Fake {
             open_error: None,
             calls: Vec::new(),
             trouble: None,
+            xml: BTreeMap::new(),
+            unreadable: Vec::new(),
             values: BTreeMap::new(),
+            ranges: BTreeMap::new(),
             images: BTreeMap::new(),
             image_error: None,
             acquiring: BTreeMap::new(),
@@ -161,6 +191,7 @@ impl Fake {
             link_errors: BTreeMap::new(),
             pulse_width_step_us: None,
             trigger_output_stays: false,
+            is_open: false,
             closed: false,
         })));
         for channel in 0..4 {
@@ -185,6 +216,35 @@ impl Fake {
         self.state()
             .values
             .insert((channel, parameter.name()), value);
+    }
+
+    /// A value that the library does not know.
+    pub fn put_unlisted<T, A>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T, A>,
+        value: impl Into<Unlisted>,
+    ) where
+        T: Readable<Reading = Reading<T>>,
+    {
+        let value = Reading::<T>::Unlisted(value.into().0);
+        let key = (channel, parameter.name());
+        self.state().values.insert(key, Box::new(value));
+    }
+
+    pub fn put_range<T: Number + Send + 'static>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T>,
+        (min, max, increment): (T, T, Option<T>),
+    ) {
+        let limits = Limits {
+            min,
+            max,
+            increment,
+        };
+        let ranges = &mut self.state().ranges;
+        ranges.insert((channel, parameter.name()), Box::new(limits));
     }
 
     pub fn get<T: Readable, A>(
@@ -212,8 +272,13 @@ impl Fake {
 
     /// Notes a call and returns what goes wrong with it.
     fn call(&self, call: String) -> Option<Trouble> {
+        assert!(!self.state().closed, "{call} after the end");
+        self.note(call)
+    }
+
+    /// The same for what does not need an open board.
+    fn note(&self, call: String) -> Option<Trouble> {
         let mut state = self.state();
-        assert!(!state.closed, "{call} after the end");
         state.calls.push(call);
         let number = state.calls.len() - 1;
         let trouble = state.trouble.filter(|&(at, _)| at == number);
@@ -236,6 +301,10 @@ impl State {
     fn get<T: Readable>(&self, channel: u32, name: &'static str) -> Option<T::Reading> {
         let value = self.values.get(&(channel, name))?;
         value.downcast_ref::<T::Reading>().cloned()
+    }
+
+    fn is_unreadable(&self, channel: u32, name: &'static str) -> bool {
+        self.unreadable.contains(&(channel, name))
     }
 
     /// Whether this output cannot be put to ground.
@@ -270,15 +339,24 @@ impl Installation for Fake {
     ) -> std::result::Result<Self, OpenFailure> {
         self.call(format!("open {board_serial:?} {cameras:?}"));
         let mut state = self.state();
+        thread::sleep(state.opening_takes);
         if let Some((error, outputs)) = state.open_error.clone() {
             return Err(OpenFailure { error, outputs });
         }
         state.stop_and_ground();
+        state.is_open = true;
         Ok(self.clone())
     }
 
-    fn front_gpio_bank(&self, board_index: u64) -> std::result::Result<GpioBank, CameraError> {
-        match self.call(format!("front GPIO bank {board_index}")) {
+    fn front_gpio_bank(
+        &self,
+        board_index: u64,
+        longest: Duration,
+    ) -> std::result::Result<GpioBank, CameraError> {
+        // The vendor's tool crashes too often then.
+        assert!(!self.state().is_open, "the bank is read from an open board");
+        self.state().longest_bank_read = longest;
+        match self.note(format!("front GPIO bank {board_index}")) {
             None => Ok(self.state().bank),
             Some(_) => Err(CameraError::failed("no GPIO bank")),
         }
@@ -329,7 +407,8 @@ impl FrameGrabber for Fake {
 
     fn read<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>) -> Result<T::Reading> {
         let trouble = self.call(format!("read {channel} {}", parameter.name()));
-        let value = self.get(channel, parameter);
+        let is_unreadable = self.state().is_unreadable(channel, parameter.name());
+        let value = self.get(channel, parameter).filter(|_| !is_unreadable);
         match (trouble, value) {
             (Some(Trouble::Error), _) | (_, None) => Err(Error::Unreadable {
                 channel,
@@ -387,6 +466,36 @@ impl FrameGrabber for Fake {
                 tolerance: parameter.tolerance(),
             }),
         }
+    }
+
+    fn limits<T: Number + 'static>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T>,
+    ) -> Result<Limits<T>> {
+        let name = parameter.name();
+        let trouble = self.call(format!("limits {channel} {name}"));
+        let state = self.state();
+        let limits = state.ranges.get(&(channel, name));
+        let limits = limits.filter(|_| !state.is_unreadable(channel, name));
+        let limits = limits.and_then(|limits| limits.downcast_ref::<Limits<T>>());
+        match (trouble, limits) {
+            (None, Some(&limits)) => Ok(limits),
+            _ => Err(Error::Unreadable {
+                channel,
+                parameter: name,
+                fault: fault("not readable"),
+            }),
+        }
+    }
+
+    fn camera_xml(&self, channel: u32) -> Result<Vec<u8>> {
+        self.try_call(channel, "describe")?;
+        let xml = self.state().xml.get(&channel).cloned();
+        xml.ok_or_else(|| Error::Driver {
+            channel: Some(channel),
+            fault: fault("no description"),
+        })
     }
 
     fn clock_hz(&self, channel: u32) -> Result<u64> {
@@ -474,6 +583,7 @@ impl FrameGrabber for Fake {
         let mut state = self.state();
         state.stop_and_ground();
         state.closed = true;
+        state.is_open = false;
         if state.trigger_output_stays {
             return Err(not_grounded());
         }

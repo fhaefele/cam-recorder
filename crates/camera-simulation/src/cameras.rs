@@ -13,7 +13,7 @@ use cam_recorder_camera_process::{
     CameraDriver, Cameras, CapturedImage, ImageFacts, LinkErrorCounts, OpenFailure,
 };
 use cam_recorder_camera_protocol::{
-    BoardFacts, CameraCounters, CameraError, CameraFacts, CounterReading, FailedImage, ImageStatus,
+    CameraCounters, CameraError, CameraFacts, CounterReading, Discovery, FailedImage, ImageStatus,
     MonotonicNanos, OpenRequest, Opened, ReleaseReport, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
@@ -26,7 +26,7 @@ use crate::{
         ACKNOWLEDGEMENT_HIGH, ACKNOWLEDGEMENT_LOW, CLOSED, Connection, PASSES_PULSES_ON,
         PULSES_OFF, PULSES_ON, TRIGGER_OUTPUT_LOW, begun,
     },
-    picture,
+    inventory, picture,
 };
 
 /// With [`Pace::WhenTaken`], images of a camera that may wait before the next pulse.
@@ -109,6 +109,28 @@ impl CameraDriver for SimulatedDriver {
         }
     }
 
+    fn discover(self) -> Discovery {
+        let hardware = match Hardware::connect(self.script) {
+            Ok(hardware) => hardware,
+            Err(error) => {
+                return Discovery {
+                    found: Err(error),
+                    released: None,
+                };
+            }
+        };
+        // As on a real board, before the search can fail.
+        let safe = hardware.make_safe();
+        let found = hardware.call(Step::Discover, || {
+            let planned = hardware.script.inventory.clone();
+            Ok(planned.unwrap_or_else(inventory))
+        });
+        Discovery {
+            found,
+            released: Some(safe),
+        }
+    }
+
     fn clean_up(self) -> ReleaseReport {
         let connected = Hardware::connect(self.script).and_then(|hardware| {
             hardware.call(Step::CleanUp, || Ok(()))?;
@@ -144,7 +166,9 @@ struct Hardware {
 impl Hardware {
     fn connect(script: Script) -> Result<Self, CameraError> {
         let board = Connection::new(script.board.as_deref()).map_err(CameraError::failed)?;
-        board.claim().map_err(CameraError::failed)?;
+        if !script.board_is_shared {
+            board.claim().map_err(CameraError::failed)?;
+        }
         Ok(Self {
             happened: script.faults.iter().map(|_| AtomicU32::new(0)).collect(),
             script,
@@ -170,6 +194,7 @@ impl Hardware {
                 | Step::ReadFrontInput
                 | Step::ReadCounters
                 | Step::ReadLostImages { .. }
+                | Step::ReadWaitingImages { .. }
                 | Step::ReadLinkErrors { .. }
                 | Step::ReadPulseCount
         );
@@ -221,12 +246,15 @@ impl Hardware {
 
     fn make_safe(&self) -> ReleaseReport {
         // Opening a board that the previous process left behind stops its pulses.
-        self.board.note(PULSES_OFF);
-        self.board.note(ACKNOWLEDGEMENT_LOW);
-        self.board.note(TRIGGER_OUTPUT_LOW);
+        let safe = self.call(Step::MakeSafe, || {
+            self.board.note(PULSES_OFF);
+            self.board.note(ACKNOWLEDGEMENT_LOW);
+            self.board.note(TRIGGER_OUTPUT_LOW);
+            Ok(())
+        });
         ReleaseReport {
-            triggers_stopped: Ok(()),
-            acknowledgement_low: Ok(()),
+            triggers_stopped: safe.clone(),
+            acknowledgement_low: safe,
             released: Ok(()),
         }
     }
@@ -363,12 +391,7 @@ fn set_up(
     }
     let generator = cameras.keys().next().copied();
     let opened = Opened {
-        board: BoardFacts {
-            serial: "simulated".to_owned(),
-            model: "simulated".to_owned(),
-            applet: "simulated".to_owned(),
-            sdk_version: "0".to_owned(),
-        },
+        board: inventory().board,
         applied: Readback {
             frame_rate_hz: request.hardware.frame_rate_hz,
             pulse_width_us: request.hardware.pulse_width_us,
@@ -724,9 +747,11 @@ impl Cameras for SimulatedCameras {
     }
 
     fn waiting_images(&self, camera: CameraName) -> Result<u64, CameraError> {
-        let state = self.state();
-        let stream = state.streams.get(&camera);
-        Ok(stream.map_or(0, |stream| stream.waiting.len() as u64))
+        self.hardware.call(Step::ReadWaitingImages { camera }, || {
+            let state = self.state();
+            let stream = state.streams.get(&camera);
+            Ok(stream.map_or(0, |stream| stream.waiting.len() as u64))
+        })
     }
 
     fn lost_images(&self, camera: CameraName) -> Result<u64, CameraError> {

@@ -1,0 +1,150 @@
+//! Keeps the preview within its share of the processor and the memory.
+
+use rustix::{process, time};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// As low as possible, except for work that is only done on an idle computer.
+const NICENESS: i32 = 15;
+
+/// Gives this thread, and all that it starts, a low priority.
+///
+/// On Linux every thread has its own.
+pub(crate) fn lower_priority() -> io::Result<()> {
+    let current = process::getpriority_process(None)?;
+    Ok(process::setpriority_process(None, current.max(NICENESS))?)
+}
+
+/// The share of one processor that this thread may use.
+pub(crate) struct ProcessorShare {
+    percent: u32,
+}
+
+/// Work that is being measured.
+pub(crate) struct Work {
+    start: Instant,
+    used_before: Duration,
+}
+
+impl ProcessorShare {
+    /// The work is done by one thread, so more than 100 % is the same as 100 %.
+    pub(crate) fn new(percent: u8) -> Self {
+        Self {
+            percent: u32::from(percent).clamp(1, 100),
+        }
+    }
+
+    pub(crate) fn start(&self) -> Work {
+        Work {
+            start: Instant::now(),
+            used_before: used(),
+        }
+    }
+
+    /// How long to rest after this work.
+    pub(crate) fn rest(&self, work: &Work) -> Duration {
+        let used = used().saturating_sub(work.used_before);
+        self.rest_after(used, work.start.elapsed())
+    }
+
+    fn rest_after(&self, used: Duration, passed: Duration) -> Duration {
+        (used * 100 / self.percent).saturating_sub(passed)
+    }
+}
+
+/// The processor time of this thread.
+fn used() -> Duration {
+    let time = time::clock_gettime(time::ClockId::ThreadCPUTime);
+    Duration::try_from(time).unwrap_or_default()
+}
+
+/// The memory of all pictures that are made, shown or on their way.
+#[derive(Clone)]
+pub(crate) struct Memory {
+    used: Arc<AtomicU64>,
+    limit: u64,
+}
+
+/// A file that counts until the last answer with it was sent.
+pub(crate) struct Counted {
+    bytes: Vec<u8>,
+    memory: Memory,
+    counted: u64,
+}
+
+impl Memory {
+    pub(crate) fn new(limit: u64) -> Self {
+        Self {
+            used: Arc::default(),
+            limit,
+        }
+    }
+
+    /// Whether this much more would be within the limit. Only one thread adds
+    /// something, so it stays true until that happens.
+    pub(crate) fn has_room(&self, bytes: usize) -> bool {
+        self.used() + bytes as u64 <= self.limit
+    }
+
+    pub(crate) fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count(&self, mut bytes: Vec<u8>) -> Counted {
+        bytes.shrink_to_fit();
+        let counted = bytes.capacity() as u64;
+        self.used.fetch_add(counted, Ordering::Relaxed);
+        Counted {
+            bytes,
+            memory: self.clone(),
+            counted,
+        }
+    }
+}
+
+impl AsRef<[u8]> for Counted {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.memory.used.fetch_sub(self.counted, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_is_followed_by_enough_rest() {
+        let ms = Duration::from_millis;
+        let quarter = ProcessorShare::new(25);
+        assert_eq!(quarter.rest_after(ms(10), ms(10)), ms(30));
+        // Waiting for the processor counts as rest.
+        assert_eq!(quarter.rest_after(ms(10), ms(25)), ms(15));
+        assert_eq!(quarter.rest_after(ms(10), ms(50)), ms(0));
+        assert_eq!(ProcessorShare::new(200).rest_after(ms(10), ms(10)), ms(0));
+    }
+
+    #[test]
+    fn a_file_counts_until_its_last_user_is_done() {
+        let memory = Memory::new(100);
+        let file = Arc::new(memory.count(vec![0; 60]));
+        let other = Arc::clone(&file);
+        assert!(memory.has_room(40));
+        assert!(!memory.has_room(41));
+        drop(file);
+        assert!(!memory.has_room(41));
+        drop(other);
+        assert!(memory.has_room(100));
+    }
+}

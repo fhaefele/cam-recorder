@@ -1,0 +1,382 @@
+//! The page in a real browser. These tests need a Chromium and are run with
+//! `cargo test -p cam-recorder-preview --test live -- --ignored`.
+
+use crate::{
+    chromium::Chromium,
+    recorder::{Recorder, status},
+};
+use cam_recorder_events::RecordingSummary;
+use cam_recorder_model::{CameraName, PixelFormat};
+use cam_recorder_preview::{Ending, Outcome, Warning};
+use serde_json::{Value, json};
+
+/// The size and the samples of what each camera shows.
+pub const SHOWN: &str = "[...document.querySelectorAll('.card')].map(card => {
+    const canvas = card.querySelector('canvas');
+    if (canvas.hidden) return null;
+    const {width, height} = canvas;
+    const {data} = canvas.getContext('2d').getImageData(0, 0, width, height);
+    return {width, height, samples: [...data].filter((_, index) => index % 4 === 0)};
+  })";
+
+/// What is said about each camera instead of or beside its image.
+pub const GAPS: &str =
+    "[...document.querySelectorAll('.gap')].map(gap => gap.hidden ? '' : gap.textContent)";
+
+fn open(recorder: &Recorder, query: &str) -> Chromium {
+    let mut browser = Chromium::start();
+    browser.open(&format!("{}{query}", recorder.preview.url()));
+    browser
+}
+
+pub fn wait_for_images(browser: &mut Chromium) {
+    browser.wait_for(
+        "document.querySelector('.card') && [...document.querySelectorAll('.card')].every(card =>
+           !card.querySelector('canvas').hidden && card.querySelector('.gap').hidden)",
+    );
+}
+
+pub fn text(browser: &mut Chromium, selector: &str) -> String {
+    let text = browser.run(&format!("document.querySelector({selector:?}).textContent"));
+    text.as_str().unwrap().into()
+}
+
+/// The same in every group, so that a test can compare whole images.
+pub fn still(_: u64, camera: CameraName, x: usize, y: usize) -> u16 {
+    let mixed = camera as u64 * 7919 + y as u64 * 4099 + x as u64;
+    (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as u16
+}
+
+/// Where the sample at a place of the upright image is stored.
+fn stored(turn: u16, (width, height): (usize, usize), x: usize, y: usize) -> (usize, usize) {
+    match turn {
+        0 => (x, y),
+        90 => (y, height - 1 - x),
+        180 => (width - 1 - x, height - 1 - y),
+        _ => (width - 1 - y, x),
+    }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn images_are_upright_and_exact_however_the_camera_is_mounted() {
+    let cameras = [
+        (1, 48, 34, 0),
+        (2, 48, 34, 90),
+        (3, 48, 34, 180),
+        (4, 48, 34, 270),
+    ];
+    for format in [PixelFormat::Mono10, PixelFormat::Mono12] {
+        let recorder = Recorder::start(&cameras, format, "port = 0", still);
+        let mut browser = open(&recorder, "");
+        wait_for_images(&mut browser);
+        let shown = browser.run(SHOWN);
+        for (index, (_, width, height, turn)) in cameras.into_iter().enumerate() {
+            let size = (width as usize, height as usize);
+            let (columns, rows) = if turn % 180 == 0 {
+                size
+            } else {
+                (size.1, size.0)
+            };
+            let places = (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y)));
+            let samples = places.map(|(x, y)| {
+                let (x, y) = stored(turn, size, x, y);
+                let sample = still(0, CameraName::ALL[index], x, y) & format.max_sample();
+                sample >> (format.significant_bits() - 8)
+            });
+            let samples: Vec<_> = samples.collect();
+            let expected = json!({"width": columns, "height": rows, "samples": samples});
+            assert_eq!(shown[index], expected, "{format} {turn}");
+        }
+    }
+}
+
+/// The part that is visible is exact, and nothing else is shown.
+#[test]
+#[ignore = "needs a Chromium"]
+fn at_one_to_one_every_visible_pixel_is_a_sample() {
+    for turn in [0, 90, 180, 270] {
+        let cameras = [(1, 1600, 1500, turn), (2, 64, 64, 0)];
+        let recorder = Recorder::start(&cameras, PixelFormat::Mono12, "port = 0", still);
+        let mut browser = open(&recorder, "?layout=large");
+        wait_for_images(&mut browser);
+        browser.click("#native");
+        let size = if turn % 180 == 0 {
+            "1600,1500"
+        } else {
+            "1500,1600"
+        };
+        let card = "const canvas = document.querySelector('.card[data-selected] canvas');";
+        let is_drawn = |left: usize, top: usize| {
+            let expected: Vec<_> = (0..200)
+                .map(|index| {
+                    let (x, y) = stored(turn, (1600, 1500), left + index, top + index);
+                    (still(0, CameraName::Camera1, x, y) & 4095) >> 4
+                })
+                .collect();
+            format!(
+                "(() => {{ {card}
+                   if (`${{[canvas.width, canvas.height]}}` !== '{size}') return false;
+                   const {{data}} = canvas.getContext('2d').getImageData({left}, {top}, 200, 200);
+                   return {expected:?}.every((sample, index) => data[804 * index] === sample);
+                 }})()"
+            )
+        };
+        browser.run("document.querySelector('.card[data-selected] .view').scrollTo(0, 0)");
+        browser.wait_for(&is_drawn(0, 0));
+        browser.run("document.querySelector('.card[data-selected] .view').scrollTo(5000, 5000)");
+        let (width, height) = if turn % 180 == 0 {
+            (1600, 1500)
+        } else {
+            (1500, 1600)
+        };
+        browser.wait_for(&is_drawn(width - 200, height - 200));
+        // What is not visible any more is not kept. The canvas is opaque, so every
+        // fourth value says nothing.
+        browser.wait_for(&format!(
+            "(() => {{ {card}
+               const {{data}} = canvas.getContext('2d').getImageData(0, 0, 9, 9);
+               return data.every((sample, index) => index % 4 === 3 || sample === 0);
+             }})()"
+        ));
+        browser.click("#fit");
+        browser.wait_for(&format!(
+            "(() => {{ {card} return canvas.width < 640; }})()"
+        ));
+    }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_image_that_is_not_live_says_so() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    let mut recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    recorder.reporter.report(status("capturing_post"));
+    let mut browser = open(&recorder, "");
+    wait_for_images(&mut browser);
+    browser.wait_for("document.querySelector('#status').textContent.includes('capturing post')");
+    let expected = "Mode: RecordState: capturing postPublishing: 1Capacity: 2/3 in flight";
+    assert_eq!(text(&mut browser, "#status"), expected);
+    let live = "document.querySelector('#connection').dataset.state === 'connected'";
+    browser.wait_for(live);
+
+    recorder.stall(true);
+    browser.wait_for("document.querySelectorAll('.card[data-stale]').length === 2");
+    let gaps = browser.run(GAPS);
+    let gap = gaps[1].as_str().unwrap();
+    assert!(
+        gap.starts_with("Not live · no new images · last image "),
+        "{gap}"
+    );
+    assert_eq!(browser.run(live), true, "the recorder still answers");
+    recorder.stall(false);
+    wait_for_images(&mut browser);
+    assert_eq!(
+        browser.run("document.querySelectorAll('[data-stale]').length"),
+        0
+    );
+
+    let summary = RecordingSummary {
+        saved_valid: 3,
+        publication_failures: 1,
+        ..RecordingSummary::default()
+    };
+    let ending = Ending::HardwareFailure("the link of camera2 is lost".into());
+    recorder.finish().stop(Some(Outcome { ending, summary }));
+    browser.wait_for("document.querySelector('#connection').dataset.state === 'over'");
+    let end = text(&mut browser, "#status");
+    let expected = "Hardware failurethe link of camera2 is lost4 accepted · 3 saved valid · \
+                    0 saved invalid · 0 incomplete · 1 publication failure · 0 rejected/runs/run-7";
+    assert_eq!(end, expected);
+    let gap = browser.run(GAPS)[0].as_str().unwrap().to_owned();
+    assert!(gap.starts_with("Not live · the session is over"), "{gap}");
+    // The last images stay, and so does the outcome.
+    assert!(browser.run(SHOWN)[0].is_object());
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(text(&mut browser, "#status"), expected);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_lost_connection_claims_no_outcome_and_a_new_session_starts_afresh() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let port = recorder.port;
+    let mut browser = open(&recorder, "?layout=large");
+    wait_for_images(&mut browser);
+    // The next session does not have the part of the image that this shows.
+    browser.click("#native");
+    // Requests fail from now on, as after the end of the recorder's process.
+    browser
+        .run("window.realFetch = fetch; window.fetch = () => Promise.reject(TypeError('gone')); 0");
+    browser.wait_for("document.querySelector('#connection').dataset.state === 'lost'");
+    let status = text(&mut browser, "#status");
+    let expected = "Preview disconnected · Recording outcome unknown\
+                    Reconnecting… Check the recorder terminal or /runs/run-7/runtime.jsonl";
+    assert_eq!(status, expected);
+    let gap = browser.run(GAPS)[0].as_str().unwrap().to_owned();
+    assert!(
+        gap.starts_with("Not live · disconnected · last image "),
+        "{gap}"
+    );
+    // Another tab for a moment brings no news from the recorder.
+    browser.run(
+        "for (const isHidden of [true, false]) {
+           Object.defineProperty(document, 'hidden', {value: isHidden, configurable: true});
+           document.dispatchEvent(new Event('visibilitychange'));
+         } 0",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(text(&mut browser, "#status"), expected);
+    drop(recorder.finish());
+
+    let cameras = [(2, 32, 32, 0), (3, 32, 32, 0), (4, 32, 32, 0)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono8,
+        &format!("port = {port}"),
+        still,
+    );
+    // Its answer comes in two parts. The first one does not say whose it is.
+    browser.run(
+        "window.fetch = async (...request) => {
+           const answer = await (await window.realFetch(...request)).arrayBuffer();
+           const body = new ReadableStream({start(parts) {
+             parts.enqueue(new Uint8Array(answer.slice(0, 4)));
+             window.complete = () => {
+               parts.enqueue(new Uint8Array(answer.slice(4)));
+               parts.close();
+             };
+           }});
+           return new Response(body);
+         }; 0",
+    );
+    browser.wait_for("Boolean(window.complete)");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(text(&mut browser, "#status"), expected);
+    browser.run("window.complete(); 0");
+    browser.wait_for("document.querySelectorAll('.card').length === 3");
+    wait_for_images(&mut browser);
+    assert_eq!(
+        browser.run("document.querySelector('#stage').dataset.layout"),
+        "large"
+    );
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn display_settings_of_one_page_appear_on_the_other() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    // Dark, so that the automatic level is the highest.
+    let dark = |_, _, x: usize, _| x as u16 % 8;
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", dark);
+    let mut first = open(&recorder, "?panel=adjustments");
+    let mut second = open(&recorder, "?panel=adjustments");
+    for browser in [&mut first, &mut second] {
+        wait_for_images(browser);
+        browser.click(".card:nth-child(2) .view");
+        browser.wait_for("document.querySelector('#adjusted-camera').textContent === 'camera2'");
+    }
+    let has_histogram = "document.querySelector('#histogram').getContext('2d')
+                           .getImageData(0, 0, 256, 48).data.some(Boolean)";
+    first.wait_for(has_histogram);
+    first.click("#auto-hdr");
+    let field =
+        |name: &str, property: &str| format!("document.querySelector('[name={name}]').{property}");
+    second.wait_for(&field("hdrEnabled", "checked"));
+    assert_eq!(second.run(&field("hdrLevel", "value")), "6");
+    second.click("[name=edges]");
+    first.wait_for(&field("edges", "checked"));
+    assert_eq!(first.run(&field("hdrEnabled", "checked")), true);
+    // The images change, and those of the other camera do not.
+    let brightest = "Math.max(...document.querySelectorAll('canvas')[INDEX + 1].getContext('2d')
+                       .getImageData(0, 0, 64, 64).data.filter((_, index) => index % 4 === 0))";
+    first.wait_for(&format!("{} > 50", brightest.replace("INDEX", "1")));
+    assert_eq!(first.run(&brightest.replace("INDEX", "0")), 7);
+    assert_eq!(recorder.state()["display"]["camera1"], Value::Null);
+
+    second.click("#reset-display");
+    first.wait_for(&format!("!{}", field("edges", "checked")));
+    assert_eq!(text(&mut first, "#display-problem"), "");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn warnings_are_listed_and_counted() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    let mut recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = open(&recorder, "");
+    browser.click("#show-warnings");
+    assert_eq!(
+        browser.run("document.querySelector('#no-warnings').hidden"),
+        false
+    );
+    let mut now = status("armed");
+    now.warnings = (0..20)
+        .map(|number| Warning {
+            summary: format!("<b>Warning</b> {number}"),
+            context: Some("camera2".into()),
+            details: json!({"number": number}),
+        })
+        .collect();
+    recorder.reporter.report(now.clone());
+    browser.wait_for("document.querySelectorAll('#warning-list li').length === 16");
+    assert_eq!(text(&mut browser, "#warning-count"), "20");
+    let first = text(&mut browser, "#warning-list li");
+    assert_eq!(first, "<b>Warning</b> 4camera2Copy JSON");
+    browser.run("document.querySelector('#warning-list li:last-child').isSame = true");
+    now.warnings.push(now.warnings[0].clone());
+    recorder.reporter.report(now);
+    browser.wait_for("document.querySelector('#warning-count').textContent === '21'");
+    let kept = "document.querySelector('#warning-list li:nth-last-child(2)').isSame";
+    assert_eq!(browser.run(kept), true);
+    browser.press("Escape");
+    assert_eq!(
+        browser.run("document.querySelector('#warnings').hidden"),
+        true
+    );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_fifth_page_says_why_it_shows_nothing() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let mut pages: Vec<_> = (0..4).map(|_| open(&recorder, "")).collect();
+    for page in &mut pages {
+        wait_for_images(page);
+    }
+    let mut fifth = open(&recorder, "");
+    let refused = "document.querySelector('#status').textContent
+                     .startsWith('4 pages show the live images already')";
+    fifth.wait_for(refused);
+    pages.pop();
+    wait_for_images(&mut fifth);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_page_fits_a_narrow_window_and_keeps_its_theme() {
+    let cameras = [(1, 64, 64, 0), (3, 64, 64, 0), (4, 64, 64, 90)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = open(&recorder, "");
+    browser.resize(430, 800);
+    wait_for_images(&mut browser);
+    let fits = "document.documentElement.scrollWidth <= innerWidth
+                && document.querySelector('main').scrollWidth <= document.querySelector('main').clientWidth";
+    assert_eq!(browser.run(fits), true);
+    browser.click("#display");
+    assert_eq!(browser.run(fits), true);
+    let colour = "getComputedStyle(document.body).backgroundColor";
+    let before = browser.run(colour);
+    browser.click("#theme");
+    let after = browser.run(colour);
+    assert_ne!(before, after);
+    browser.reload();
+    assert_eq!(browser.run(colour), after);
+    assert_eq!(
+        browser.run("document.querySelector('#adjustments').hidden"),
+        false
+    );
+}

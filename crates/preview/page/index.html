@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Camera live viewer</title>
+<link rel="icon" href="/live/icon.svg">
+<link rel="stylesheet" href="/shared/style.css">
+<link rel="stylesheet" href="/live/live.css">
+<script src="/shared/startup.js"></script>
+<script type="module" src="/live/main.js"></script>
+</head>
+<body>
+<p id="startup">
+  <span>Starting Live… Reload this page if startup stalls.</span>
+  <noscript>Enable JavaScript to use Live.</noscript>
+</p>
+
+<nav id="rail" aria-label="View">
+  <a class="action" href="/" aria-current="page">
+    <svg viewBox="0 0 24 24"><rect x="3" y="6" width="12" height="12" rx="2"/><path d="m15 11 6-3v8l-6-3z"/></svg>
+    Live</a>
+  <hr>
+  <button class="action" id="grid" aria-label="Grid view">
+    <svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1"/></svg>
+    Grid</button>
+  <button class="action" id="large" aria-label="Large camera view">
+    <svg viewBox="0 0 24 24"><rect x="9" y="5" width="12" height="14" rx="1"/><path d="M3 5h3M3 12h3M3 19h3"/></svg>
+    Large</button>
+  <button class="action" id="fit" aria-label="Fit to window">
+    <svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>
+    Fit</button>
+  <button class="action" id="native" aria-label="1:1 pixels"
+    title="One pixel of the image on one pixel of the screen. Drag the image or use W, A, S and D to move it.">
+    <span class="ratio">1:1</span></button>
+  <button class="action" id="display" aria-label="Display adjustments" aria-controls="adjustments">
+    <svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+    Display</button>
+  <hr>
+  <span class="spring"></span>
+  <button class="action" id="show-warnings" aria-label="Warnings" aria-controls="warnings">
+    <svg viewBox="0 0 24 24"><path d="M12 4 3 19.5h18zM12 10v4.5M12 17v.2"/></svg>
+    Warnings<b id="warning-count" hidden></b></button>
+  <button class="action" id="theme" aria-label="Toggle dark mode">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path class="solid" d="M12 4a8 8 0 0 1 0 16z"/></svg>
+    Theme</button>
+</nav>
+
+<aside id="adjustments" class="panel" aria-label="Display adjustments" hidden>
+  <header><h2>Display</h2><button class="close" aria-label="Close sidebar panel">✕</button></header>
+  <p class="note"><strong id="adjusted-camera"></strong> · Shared by all live viewers. Recordings are unchanged.</p>
+  <form id="display-settings">
+    <section>
+      <h3>Histogram</h3>
+      <canvas id="histogram" width="256" height="48" role="img" aria-label="Brightness distribution"></canvas>
+    </section>
+    <section>
+      <h3>HDR</h3>
+      <label><input type="checkbox" name="hdrEnabled"> HDR</label>
+      <label class="level">HDR level <input type="range" name="hdrLevel" min="1" max="6" step="1" data-switch="hdrEnabled">
+        <output name="shownLevel"></output></label>
+      <button type="button" id="auto-hdr">Auto HDR</button>
+    </section>
+    <section>
+      <h3>CLAHE</h3>
+      <label><input type="checkbox" name="claheEnabled"> CLAHE</label>
+      <label class="level">CLAHE clip <input type="range" name="clipLimit" min="1" max="64" step="1" data-switch="claheEnabled">
+        <output name="shownLimit"></output></label>
+      <label class="level">CLAHE grid
+        <select name="tileGridSize" data-switch="claheEnabled">
+          <option value="8">8 × 8</option>
+          <option value="16">16 × 16</option>
+          <option value="32">32 × 32</option>
+          <option value="64">64 × 64</option>
+          <option value="128">128 × 128</option>
+          <option value="256">256 × 256</option>
+        </select></label>
+    </section>
+    <section>
+      <h3>Overlays</h3>
+      <label><input type="checkbox" name="clipping"> Clipping</label>
+      <label><input type="checkbox" name="edges"> Edges</label>
+    </section>
+    <button type="button" id="reset-display">Reset adjustments</button>
+  </form>
+  <p id="display-progress" class="note"></p>
+  <p id="display-problem" role="alert"></p>
+</aside>
+
+<aside id="warnings" class="panel" aria-label="Warnings" hidden>
+  <header><h2>Warnings</h2><button class="close" aria-label="Close sidebar panel">✕</button></header>
+  <p id="no-warnings">No warnings to show.</p>
+  <p id="omitted-warnings" class="note"></p>
+  <ul id="warning-list" aria-live="polite"></ul>
+</aside>
+
+<header id="status-bar">
+  <i id="connection" data-state="connecting"></i>
+  <span id="status" role="status">Connecting…</span>
+</header>
+
+<main>
+  <div id="stage"></div>
+</main>
+</body>
+</html>

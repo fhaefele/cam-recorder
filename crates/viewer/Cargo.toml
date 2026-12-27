@@ -14,10 +14,13 @@ cam-recorder-events.workspace = true
 cam-recorder-playback.workspace = true
 cam-recorder-web.workspace = true
 clap.workspace = true
-ctrlc.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# On other systems it brings packages without a licence text.
+[target.'cfg(windows)'.dependencies]
+ctrlc.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

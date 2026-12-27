@@ -5,10 +5,15 @@
 
 use std::{
     env, fs,
-    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::OnceLock,
 };
+
+#[path = "support/write.rs"]
+mod write;
+
+use write::write_program;
 
 const INSTALLER: &str = env!("CARGO_BIN_EXE_cam-recorder-install");
 const PACKAGER: &str = env!("CARGO_BIN_EXE_cam-recorder-package");
@@ -22,19 +27,70 @@ fn package(output: &Path, commit: &str, programs: &[&Path]) -> Output {
         .unwrap()
 }
 
+/// The installer as a release has it, without what only a debugger needs. Packing
+/// that would take most of the time of these tests.
+fn small_installer() -> &'static [u8] {
+    static PROGRAM: OnceLock<Vec<u8>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let directory = tempfile::tempdir().unwrap();
+        let small = directory.path().join("small");
+        let mut strip = Command::new("strip");
+        let is_done = cfg!(target_os = "linux")
+            && strip
+                .arg("-o")
+                .args([small.as_os_str(), INSTALLER.as_ref()])
+                .status()
+                .is_ok_and(|status| status.success());
+        fs::read(if is_done {
+            &small
+        } else {
+            Path::new(INSTALLER)
+        })
+        .unwrap()
+    })
+}
+
+/// The installer as if it was built from another commit. In a build for tests, it
+/// contains 40 zeros in the place of the commit.
+fn installer_from(directory: &Path, commit: &str) -> PathBuf {
+    let mut content = small_installer().to_vec();
+    let mut zeros = 0;
+    for at in 0..content.len() {
+        zeros = if content[at] == b'0' { zeros + 1 } else { 0 };
+        if zeros == 40 {
+            content[at - 39..=at].copy_from_slice(commit.repeat(40).as_bytes());
+            zeros = 0;
+        }
+    }
+    let program = directory
+        .join(format!("built-from-{commit}"))
+        .join(Path::new(INSTALLER).file_name().unwrap());
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    write_program(&program, content);
+    program
+}
+
 /// The path of a new archive with the installer.
 fn archive(output: &Path, commit: &str) -> PathBuf {
-    let done = package(output, commit, &[Path::new(INSTALLER)]);
+    let done = package(output, commit, &[&installer_from(output, commit)]);
     assert!(done.status.success(), "{done:?}");
     PathBuf::from(String::from_utf8(done.stdout).unwrap().trim())
 }
 
+#[test]
+fn programs_of_another_commit_are_not_packed() {
+    let directory = tempfile::tempdir().unwrap();
+    let error = error(&package(directory.path(), "a", &[Path::new(INSTALLER)]));
+    let expected = format!("was built from commit {} and not from", "0".repeat(40));
+    assert!(error.contains(&expected), "{error}");
+}
+
 /// A copy of the installer with something at its end.
 fn with_addition(directory: &Path, addition: &str) -> PathBuf {
-    let program = directory.join(Path::new(INSTALLER).file_name().unwrap());
-    fs::copy(INSTALLER, &program).unwrap();
-    let mut file = fs::OpenOptions::new().append(true).open(&program).unwrap();
-    file.write_all(addition.as_bytes()).unwrap();
+    let program = installer_from(directory, "0");
+    let mut content = fs::read(&program).unwrap();
+    content.extend(addition.as_bytes());
+    write_program(&program, content);
     program
 }
 
@@ -49,7 +105,7 @@ fn equal_programs_give_equal_archives() {
     let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let [first, second] = directories
         .each_ref()
-        .map(|directory| fs::read(archive(directory.path(), "a")).unwrap());
+        .map(|directory| fs::read(archive(directory.path(), "0")).unwrap());
     assert!(first == second);
 }
 
@@ -62,7 +118,7 @@ fn nothing_of_the_vendor_gets_into_an_archive() {
         let program = directory.path().join(name);
         let mut content = fs::read(INSTALLER).unwrap();
         content.extend(addition);
-        fs::write(&program, content).unwrap();
+        write_program(&program, content);
         let error = error(&package(&output, "a", &[&program]));
         assert!(error.contains(problem), "{error}");
     };
@@ -122,7 +178,8 @@ fn no_path_of_the_build_computer_gets_into_an_archive() {
 fn the_installer_prints_its_version() {
     let output = Command::new(INSTALLER).arg("--version").output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    let expected = concat!("cam-recorder-install ", env!("CARGO_PKG_VERSION"), "\n");
+    let version = concat!("cam-recorder-install ", env!("CARGO_PKG_VERSION"));
+    let expected = format!("{version}\ncommit {}\n", "0".repeat(40));
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
 }
 
@@ -130,7 +187,7 @@ fn the_installer_prints_its_version() {
 #[test]
 fn installing_is_refused_with_a_way_out() {
     for arguments in [
-        &["install", "release.tar.gz", "--without-camera-program"][..],
+        &["install", "release.tar.gz", "--no-cameras"][..],
         &["status"],
         &[],
     ] {
@@ -146,7 +203,9 @@ fn installing_is_refused_with_a_way_out() {
 #[cfg(target_os = "linux")]
 mod installed {
     use std::{
-        os::unix::fs::PermissionsExt,
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
         thread,
         time::{Duration, Instant},
     };
@@ -170,6 +229,358 @@ mod installed {
         String::from_utf8(output.stdout.clone()).unwrap()
     }
 
+    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh");
+    const FILE: &str = "cam-recorder-linux-x86_64.tar.gz";
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    /// A computer on which nothing is installed yet, with a directory in the place
+    /// of GitHub.
+    struct NewComputer {
+        directory: tempfile::TempDir,
+        /// How any commit relates to any other one, for the installer.
+        order: Arc<Mutex<&'static str>>,
+        api: String,
+    }
+
+    /// Answers every question how two commits relate to each other.
+    fn compare(listener: &TcpListener, order: &Mutex<&'static str>) {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let question = lines.next().unwrap().unwrap();
+            while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+            assert!(question.contains("/compare/"), "{question}");
+            let answer = format!("{{\"status\": \"{}\"}}", order.lock().unwrap());
+            let length = answer.len();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n");
+            write!(stream, "{head}Connection: close\r\n\r\n{answer}").unwrap();
+        }
+    }
+
+    impl NewComputer {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            fs::create_dir(directory.path().join("home")).unwrap();
+            let order = Arc::new(Mutex::new("ahead"));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            // It ends with the process of the tests.
+            thread::spawn({
+                let order = order.clone();
+                move || compare(&listener, &order)
+            });
+            Self {
+                directory,
+                order,
+                api,
+            }
+        }
+
+        fn path(&self, path: &str) -> PathBuf {
+            self.directory.path().join(path)
+        }
+
+        fn publish(&self, place: &str, commit: &str) {
+            let place = self.path("fhaefele/cam-recorder/releases").join(place);
+            fs::create_dir_all(&place).unwrap();
+            fs::copy(archive(self.directory.path(), commit), place.join(FILE)).unwrap();
+            fs::write(
+                place.join(format!("{FILE}.sha256")),
+                checksum(&place.join(FILE)),
+            )
+            .unwrap();
+        }
+
+        /// Lets `gh` have a build of the main branch.
+        fn build(&self, commit: &str) {
+            let build = archive(self.directory.path(), commit);
+            let script = format!(
+                "#!/bin/sh\ncase $* in\n'auth token'*) echo secret ;;\n*/runs\\?*) echo 7 ;;\n\
+                 */runs/7/artifacts*) echo '8 sha256:{}' ;;\n*) exit 1 ;;\nesac\n",
+                &checksum(&build)[..64],
+            );
+            self.gh(&script);
+            // GitHub itself is never asked. It gives the file to users that it knows.
+            let script = format!(
+                "#!/bin/sh\ncase $* in\n\
+                 *https://api.github.com/repos/fhaefele/cam-recorder/actions/artifacts/8/zip*)\n\
+                 [ \"$(cat)\" = 'Authorization: Bearer secret' ] || exit 22\n\
+                 while [ \"$1\" != -o ]; do shift; done\ncp '{}' \"$2\" ;;\n\
+                 *https://*) exit 6 ;;\n*) exec /usr/bin/curl \"$@\" ;;\nesac\n",
+                build.display()
+            );
+            write_program(&self.path("tools/curl"), script);
+        }
+
+        fn gh(&self, script: &str) {
+            let gh = self.path("tools/gh");
+            fs::create_dir_all(gh.parent().unwrap()).unwrap();
+            write_program(&gh, script);
+        }
+
+        /// Runs the script from its standard input, as after a download.
+        fn run(&self, shell: &str, arguments: &[&str]) -> Output {
+            self.run_script(shell, fs::File::open(SCRIPT).unwrap(), arguments)
+        }
+
+        fn run_script(&self, shell: &str, script: fs::File, arguments: &[&str]) -> Output {
+            let place = format!("file://{}", self.directory.path().display());
+            self.run_from(&place, shell, script, arguments)
+        }
+
+        fn run_from(
+            &self,
+            github: &str,
+            shell: &str,
+            script: fs::File,
+            arguments: &[&str],
+        ) -> Output {
+            let tools = format!("{}:/usr/bin:/bin", self.path("tools").display());
+            // A script that waits for ever fails.
+            Command::new("/usr/bin/timeout")
+                .args(["100", shell, "-s", "--", "--non-interactive"])
+                .args(arguments)
+                .stdin(script)
+                .env_clear()
+                .env("HOME", self.path("home"))
+                .env("TMPDIR", self.directory.path().join("home"))
+                .env("PATH", tools)
+                .env("CAM_RECORDER_GITHUB_API", &self.api)
+                .env("CAM_RECORDER_GITHUB", github)
+                .output()
+                .unwrap()
+        }
+
+        fn settings(&self) -> String {
+            let settings = ".local/share/cam-recorder-install/settings.json";
+            fs::read_to_string(self.path("home").join(settings)).unwrap()
+        }
+
+        fn names_in_home(&self) -> Vec<String> {
+            let entries = fs::read_dir(self.path("home")).unwrap();
+            let name = |entry: std::io::Result<fs::DirEntry>| {
+                entry.unwrap().file_name().into_string().unwrap()
+            };
+            entries.map(name).collect()
+        }
+    }
+
+    fn checksum(path: &Path) -> String {
+        text(&Command::new("sha256sum").arg(path).output().unwrap())
+    }
+
+    #[test]
+    fn one_command_installs_on_a_new_computer() {
+        for shell in ["sh", "bash"] {
+            let computer = NewComputer::new();
+            computer.publish("latest/download", "a");
+            computer.publish(&format!("download/v{VERSION}"), "b");
+            computer.build("c");
+            for (arguments, commit, channel) in [
+                (&["--completion", "bash"][..], "a", "stable"),
+                (&["--version", VERSION], "b", "stable"),
+                (
+                    &[&format!("--version=v{VERSION}"), "--channel=stable"],
+                    "b",
+                    "stable",
+                ),
+                (&["--channel", "main"], "c", "main"),
+            ] {
+                let done = computer.run(shell, arguments);
+                assert!(text(&done).contains(&commit.repeat(12)), "{done:?}");
+                let expected = format!("\"channel\": \"{channel}\"");
+                assert!(computer.settings().contains(&expected));
+            }
+            let mut left = computer.names_in_home();
+            left.sort();
+            assert_eq!(left, [".bashrc", ".local"]);
+        }
+    }
+
+    /// Somebody who follows the main branch runs the documented command again.
+    #[test]
+    fn the_same_command_again_keeps_the_channel_and_a_newer_version() {
+        let computer = NewComputer::new();
+        computer.publish("latest/download", "a");
+        computer.publish(&format!("download/v{VERSION}"), "d");
+        computer.build("b");
+        let says = |arguments: &[&str], commit: &str, note: &str| {
+            let done = text(&computer.run("sh", arguments));
+            let active = done.lines().next().unwrap();
+            assert!(active.contains(&commit.repeat(12)), "{done}");
+            assert!(done.contains(note), "{done}");
+        };
+        let main = "\"channel\": \"main\"";
+        says(&["--channel", "main"], "b", "");
+        let before = computer.settings();
+        says(&[], "b", "is already installed");
+        assert!(before.contains(main) && computer.settings() == before);
+        // Newer or older than the installed one, as GitHub says.
+        computer.build("c");
+        *computer.order.lock().unwrap() = "behind";
+        says(&[], "b", "older than the installed version");
+        *computer.order.lock().unwrap() = "ahead";
+        says(&[], "c", "");
+        assert!(computer.settings().contains(main));
+
+        *computer.order.lock().unwrap() = "behind";
+        says(
+            &["--channel", "stable"],
+            "c",
+            "older than the installed version",
+        );
+        assert!(!computer.settings().contains(main));
+        says(&["--version", VERSION], "d", "");
+        // Also if only the settings are left.
+        says(
+            &["--channel", "main"],
+            "d",
+            "older than the installed version",
+        );
+        let root = computer.path("home/.local/share/cam-recorder-install");
+        fs::remove_dir_all(root.join("versions")).unwrap();
+        fs::remove_file(root.join("current")).unwrap();
+        says(&[], "c", "");
+        assert!(computer.settings().contains(main));
+    }
+
+    /// The file and its checksum fit together, but they are those of another release.
+    #[test]
+    fn the_script_installs_no_other_release_than_the_named_one() {
+        let computer = NewComputer::new();
+        computer.publish("download/v0.9.0", "b");
+        let refused = || {
+            let error = error(&computer.run("sh", &["--version", "0.9.0"]));
+            let expected = format!("the files are version {VERSION} and not 0.9.0");
+            assert!(error.contains(&expected), "{error}");
+        };
+        refused();
+        assert!(computer.names_in_home().is_empty());
+        computer.publish("latest/download", "a");
+        text(&computer.run("sh", &[]));
+        let before = computer.settings();
+        refused();
+        let command = computer.path("home/.local/bin/cam-recorder-install");
+        let version = Command::new(command).arg("--version").output().unwrap();
+        assert!(text(&version).contains(&"a".repeat(40)));
+        assert_eq!(computer.settings(), before);
+    }
+
+    /// As after a download that broke off.
+    #[test]
+    fn a_part_of_the_script_does_nothing() {
+        let computer = NewComputer::new();
+        let script = fs::read(SCRIPT).unwrap();
+        let part = computer.path("part");
+        let last = script.trim_ascii_end().len();
+        for end in last - 60..last {
+            fs::write(&part, &script[..end]).unwrap();
+            // Whoever gets that far says that this channel does not exist.
+            for arguments in [&["--channel", "beta"][..], &[]] {
+                let done = computer.run_script("sh", fs::File::open(&part).unwrap(), arguments);
+                let errors = String::from_utf8(done.stderr).unwrap();
+                assert!(!errors.contains("install.sh: error"), "{end}: {errors}");
+            }
+        }
+        fs::write(&part, &script[..last]).unwrap();
+        let done =
+            computer.run_script("sh", fs::File::open(&part).unwrap(), &["--channel", "beta"]);
+        assert!(error(&done).contains("beta does not exist"));
+    }
+
+    #[test]
+    fn the_script_changes_nothing_if_something_is_wrong() {
+        let computer = NewComputer::new();
+        let refused = |arguments: &[&str], problem: &str| {
+            let error = error(&computer.run("sh", arguments));
+            assert!(error.contains(problem), "{error}");
+            assert!(computer.names_in_home().is_empty(), "{problem}");
+        };
+        refused(&[], "there is no such release");
+        refused(&["--channel", "beta"], "beta does not exist");
+        refused(&["--channel"], "needs a value");
+        for empty in [
+            &["--version", ""][..],
+            &["--version="],
+            &["--channel", ""],
+            &["--channel="],
+        ] {
+            refused(empty, "needs a value");
+        }
+        refused(
+            &["--channel", "main", "--version", "1.0.0"],
+            "names a release",
+        );
+        computer.gh("#!/bin/sh\nexit 1\n");
+        refused(&["--channel", "main"], "gh auth login");
+        computer.gh("#!/bin/sh\n[ \"$1\" = auth ]\n");
+        refused(&["--channel", "main"], "GitHub cannot be asked");
+        // As before the checks have stored any file.
+        computer.gh("#!/bin/sh\ncase $* in *artifacts*) ;; *) echo 7 ;; esac\n");
+        refused(&["--channel", "main"], "nothing to install at the moment");
+        computer.publish("latest/download", "a");
+        let file = "fhaefele/cam-recorder/releases/latest/download/";
+        fs::write(computer.path(file).join(FILE), "damaged").unwrap();
+        refused(&[], "right checksum");
+    }
+
+    /// The script waits a minute. Here, each of its minutes takes a second.
+    #[test]
+    fn the_script_does_not_wait_for_ever() {
+        let computer = NewComputer::new();
+        // It gets connections, but nobody answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", silent.local_addr().unwrap());
+        computer.gh("#!/bin/sh\n[ \"$1\" = auth ] || exec sleep 1000\n");
+        for tool in ["curl", "timeout"] {
+            let script = format!(
+                "#!/bin/sh\nfor word do\nshift\n[ \"$word\" != 60 ] || word=1\n\
+                 set -- \"$@\" \"$word\"\ndone\nexec /usr/bin/{tool} \"$@\"\n"
+            );
+            write_program(&computer.path("tools").join(tool), script);
+        }
+        for (channel, problem) in [
+            ("stable", "it cannot be reached"),
+            ("main", "GitHub cannot be asked"),
+        ] {
+            let script = fs::File::open(SCRIPT).unwrap();
+            let done = computer.run_from(&address, "sh", script, &["--channel", channel]);
+            let error = error(&done);
+            assert!(error.contains(problem), "{error}");
+            assert!(computer.names_in_home().is_empty());
+        }
+    }
+
+    #[test]
+    fn removing_needs_consent_and_previews_change_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let archive = archive(directory.path(), "a");
+        let run = |arguments: &[&str]| {
+            // The installed one as soon as it exists, as an operator does.
+            let installed = home.join(".local/bin/cam-recorder-install");
+            let program = if installed.exists() {
+                &installed
+            } else {
+                Path::new(INSTALLER)
+            };
+            installer(program, &home).args(arguments).output().unwrap()
+        };
+        let archive = archive.to_str().unwrap();
+        let plan = text(&run(&["install", archive, "--dry-run"]));
+        assert!(plan.starts_with("would install version"), "{plan}");
+        assert!(!home.exists());
+        text(&run(&["install", archive, "--non-interactive"]));
+        let refused = error(&run(&["uninstall", "--non-interactive"]));
+        assert!(refused.contains("Pass --yes"), "{refused}");
+        let plan = text(&run(&["uninstall", "--dry-run"]));
+        assert!(plan.contains("would remove"), "{plan}");
+        let refused = error(&run(&["update", "--check"]));
+        assert!(refused.contains("--channel"), "{refused}");
+        assert!(home.join(".local/bin/cam-recorder-install").exists());
+        text(&run(&["uninstall", "--yes"]));
+    }
+
     #[test]
     fn an_operator_installs_updates_and_uninstalls() {
         let directory = tempfile::tempdir().unwrap();
@@ -183,7 +594,7 @@ mod installed {
             (&command, "a", &archives[0]),
         ] {
             let done = installer(program, &home)
-                .arg("install")
+                .args(["install", "--non-interactive"])
                 .arg(archive)
                 .output()
                 .unwrap();
@@ -194,7 +605,7 @@ mod installed {
             assert!(status.contains("belongs to this installation"), "{status}");
         }
         let done = installer(&command, &home)
-            .arg("uninstall")
+            .args(["uninstall", "--yes"])
             .output()
             .unwrap();
         assert_eq!(text(&done), "active: none\n");
@@ -233,13 +644,13 @@ mod installed {
 
         fs::remove_file(home.join(".local/bin/cam-recorder-install")).unwrap();
         let (is_good, text) = status();
-        assert!(!is_good && text.contains("is missing. Install"), "{text}");
+        assert!(!is_good && text.contains("is missing. Restore"), "{text}");
         let active = home.join(".local/share/cam-recorder-install/current");
         let license = active.join("LICENSE");
         let intact = fs::read(&license).unwrap();
         fs::write(&license, "changed").unwrap();
         let (is_good, text) = status();
-        let next = "Install the release again to repair it, with --camera-program";
+        let next = "Restore it with `cam-recorder-install repair`";
         assert!(!is_good && text.contains(next), "{text}");
         fs::write(&license, intact).unwrap();
         let manifest = active.join("manifest.json");
@@ -256,7 +667,10 @@ mod installed {
         let settings = home.join(".local/share/cam-recorder-install/settings.json");
         fs::write(settings, "{").unwrap();
         let (is_good, text) = status();
-        assert!(!is_good && text.contains("commands: unknown"), "{text}");
+        assert!(
+            !is_good && text.contains("commands, channel, cameras and shells: unknown"),
+            "{text}"
+        );
         assert!(
             text.contains("other version: ") && text.contains("Delete it"),
             "{text}"
@@ -272,7 +686,7 @@ mod installed {
         );
         let directory = tempfile::tempdir().unwrap();
         let program = with_addition(directory.path(), "\0/home/somebody/source.rs\0");
-        let done = package(directory.path(), "a", &[&program]);
+        let done = package(directory.path(), "0", &[&program]);
         let archive = String::from_utf8(done.stdout).unwrap();
         let busybox = directory.path().join("busybox");
         fs::create_dir(&busybox).unwrap();
@@ -348,6 +762,24 @@ mod installed {
         (checksum, path.metadata().unwrap().len().to_string())
     }
 
+    #[test]
+    fn an_archive_has_the_licences_of_everything_in_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = archive(directory.path(), "a");
+        let read = |name: &str| {
+            let mut tar = Command::new("tar");
+            tar.args(["-xzOf"]).arg(&archive).arg("--wildcards");
+            text(&tar.arg(format!("*/{name}")).output().unwrap())
+        };
+        let packages = read("LICENSE-DEPENDENCIES");
+        for name in ["clap ", "serde_json ", "zlib-rs ", "LLVM-exception, which"] {
+            assert!(packages.contains(&format!("\n{name}")), "{name}");
+        }
+        // Only the tests need it.
+        assert!(!packages.contains("\nproptest "));
+        assert!(read("LICENSE-RUST-LIBRARY.html").contains("Rust Standard Library"));
+    }
+
     /// Ctrl+C reaches only the installer, and nothing can react to a kill.
     #[test]
     fn a_program_that_hangs_ends_with_the_installer() {
@@ -360,13 +792,14 @@ mod installed {
             // The packager also asks for the version.
             let script = format!(
                 "#!/bin/sh\n\
-                 [ -n \"$HANGS\" ] || {{ echo 'cam-recorder-install 1.0.0'; exit; }}\n\
+                 [ -n \"$HANGS\" ] || {{ echo 'cam-recorder-install 1.0.0'; \
+                 echo 'commit {}'; exit; }}\n\
                  echo $$ >'{shown}.new'\n\
                  mv '{shown}.new' '{shown}'\n\
-                 exec sleep 600\n"
+                 exec sleep 600\n",
+                "a".repeat(40)
             );
-            fs::write(&program, script).unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            write_program(&program, script);
             let done = package(directory.path(), "a", &[&program]);
             assert!(done.status.success(), "{done:?}");
             let archive = String::from_utf8(done.stdout).unwrap();

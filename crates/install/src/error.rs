@@ -35,7 +35,16 @@ pub enum Error {
     },
     /// The installed version has a program that the release lacks.
     MissingProgram(String),
-    CameraProgramNeeded,
+    /// GitHub has no suitable build or cannot be asked.
+    Online(String),
+    /// Something that was asked for makes no sense for this installation.
+    Choice(String),
+    CameraBuild(String),
+    /// The startup file of a shell cannot be changed.
+    ShellFile {
+        path: PathBuf,
+        problem: String,
+    },
     /// The name of a command belongs to somebody else.
     ForeignCommand {
         path: PathBuf,
@@ -117,8 +126,9 @@ impl Error {
 }
 
 /// How the installer learns again where its commands are.
-const FIND_COMMANDS: &str = "install the release again and name the directory that has the \
-                             commands with --command-directory, usually ~/.local/bin";
+const FIND_COMMANDS: &str = "install again and name the directory that has the commands with \
+                             --command-directory, usually ~/.local/bin. Also pass the same \
+                             --channel and --cameras as before";
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -146,11 +156,13 @@ impl fmt::Display for Error {
                 "the release has no {name}, which is installed now. Remove the installation \
                  first if you no longer need it"
             ),
-            Self::CameraProgramNeeded => f.write_str(
-                "the installed version can use cameras, but no camera program was given for the \
-                 new one. Build it from the source of the release and pass it with \
-                 --camera-program, or pass --without-camera-program",
-            ),
+            Self::Online(problem) | Self::Choice(problem) => f.write_str(problem),
+            Self::CameraBuild(problem) => {
+                write!(f, "the camera program cannot be built: {problem}")
+            }
+            Self::ShellFile { path, problem } => {
+                write!(f, "{} cannot be changed: {problem}", path.display())
+            }
             Self::ForeignCommand {
                 path,
                 owner,

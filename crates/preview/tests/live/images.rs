@@ -1,0 +1,198 @@
+//! What is in the pictures.
+
+use crate::recorder::{Page, Recorder, get, post};
+use cam_recorder_model::{CameraName, PixelFormat};
+use serde_json::json;
+
+/// Differs between groups, cameras and neighbouring pixels in all bits.
+fn sample(group: u64, camera: CameraName, x: usize, y: usize) -> u16 {
+    let mixed = group * 1_000_003 + camera as u64 * 7919 + y as u64 * 4099 + x as u64;
+    (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as u16
+}
+
+struct Picture {
+    width: usize,
+    samples: Vec<u8>,
+}
+
+fn decode(file: &[u8], channels: usize) -> Picture {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(file))
+        .read_info()
+        .unwrap();
+    let mut samples = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut samples).unwrap();
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    assert_eq!(info.color_type.samples(), channels);
+    Picture {
+        width: info.width as usize,
+        samples,
+    }
+}
+
+/// The group whose samples these are.
+fn group_of(picture: &Picture, expected: impl Fn(u64, usize, usize) -> u8) -> Option<u64> {
+    (0..10).find(|&group| {
+        picture.samples.iter().enumerate().all(|(index, &sample)| {
+            sample == expected(group, index % picture.width, index / picture.width)
+        })
+    })
+}
+
+#[test]
+fn every_pixel_is_the_upper_part_of_its_sample() {
+    // camera1 is reduced by 3 because of its width, camera4 by 2 because of its
+    // height.
+    let cameras = [(1, 304, 50, 90), (4, 48, 98, 0)];
+    let limits = "port = 0\nmax_width = 102\nmax_height = 50";
+    for format in PixelFormat::ALL {
+        let recorder = Recorder::start(&cameras, format, limits, sample);
+        let shift = format.significant_bits() - 8;
+        let eight = move |group, camera, x, y| {
+            ((sample(group, camera, x, y) & format.max_sample()) >> shift) as u8
+        };
+        let mut page = Page::new(recorder.port, "a");
+        let (header, files) = page.images();
+        let cameras = header["cameras"].as_array().unwrap();
+        assert_eq!(cameras[0]["name"], "camera1");
+        assert_eq!(cameras[0]["step"], 3);
+        assert_eq!(cameras[1]["name"], "camera4");
+        assert_eq!(cameras[1]["step"], 2);
+        let whole = json!({"x": 0, "y": 0, "width": 304, "height": 50});
+        assert_eq!(cameras[0]["region"], whole);
+
+        let pictures = [decode(&files[0], 1), decode(&files[1], 1)];
+        assert_eq!(pictures.each_ref().map(|picture| picture.width), [102, 24]);
+        assert_eq!(pictures[0].samples.len(), 102 * 17);
+        let first = group_of(&pictures[0], |group, x, y| {
+            eight(group, CameraName::Camera1, 3 * x, 3 * y)
+        });
+        let second = group_of(&pictures[1], |group, x, y| {
+            eight(group, CameraName::Camera4, 2 * x, 2 * y)
+        });
+        assert!(first.is_some(), "{format}");
+        assert_eq!(first, second, "both images are of the same group");
+
+        // Parts of the large image, pixel by pixel, up to its last corner.
+        for (x, y, width, height) in [
+            (0, 0, 40, 30),
+            (264, 20, 40, 30),
+            (303, 49, 1, 1),
+            (0, 0, 304, 50),
+        ] {
+            page.wish = format!("&crop=camera1:{x},{y},{width},{height}");
+            let (header, files) = page.images();
+            let camera = &header["cameras"][0];
+            assert_eq!(camera["step"], 1);
+            let region = json!({"x": x, "y": y, "width": width, "height": height});
+            assert_eq!(camera["region"], region);
+            let picture = decode(&files[0], 1);
+            assert_eq!(
+                (picture.width, picture.samples.len()),
+                (width, width * height)
+            );
+            let group = group_of(&picture, |group, column, row| {
+                eight(group, CameraName::Camera1, x + column, y + row)
+            });
+            assert!(group.is_some(), "{format} {region}");
+            assert_eq!(header["cameras"][1]["step"], 2);
+        }
+    }
+}
+
+#[test]
+fn display_settings_hold_for_all_pages_and_one_camera() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    // Clipped in the upper half.
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono12, "port = 0", |_, _, _, y| {
+        if y < 32 { 4090 } else { 1600 }
+    });
+    let port = recorder.port;
+    let mut pages = [Page::new(port, "a"), Page::new(port, "b")];
+    for page in &mut pages {
+        page.wish = "&histogram=camera2".into();
+        let (header, files) = page.images();
+        assert_eq!(decode(&files[1], 1).samples[0], 255);
+        assert!(header["cameras"][0].get("histogram").is_none());
+        let histogram = &header["cameras"][1]["histogram"];
+        assert_eq!(
+            (&histogram[255], &histogram[100]),
+            (&json!(2048), &json!(2048))
+        );
+    }
+
+    let settings = "{%22clipping%22:true,%22hdrLevel%22:2}";
+    let session = pages[0].state_session();
+    let target = format!("/api/display?session={session}&camera=camera2&settings={settings}");
+    let answer = post(port, &target);
+    assert_eq!(answer.status, 200);
+    let version = answer.json()["version"].as_u64().unwrap();
+    for page in &mut pages {
+        while page.state["version"].as_u64() < Some(version) {
+            page.ask();
+        }
+        let expected = json!({"camera2": {"clipping": true, "hdrLevel": 2}});
+        assert_eq!(page.state["display"], expected);
+        // The one after an image that was in work already.
+        page.images();
+        let (header, files) = page.images();
+        assert!(header["display_version"].as_u64() >= Some(version));
+        assert_eq!(decode(&files[0], 1).samples[0], 255);
+        let colours = decode(&files[1], 3).samples;
+        assert_eq!(colours[..3], [255, 40, 40]);
+        assert_eq!(colours[3 * 64 * 40..][..3], [100, 100, 100]);
+        // The histogram is that of the image without the settings.
+        assert_eq!(header["cameras"][1]["histogram"][255], 2048);
+    }
+}
+
+#[test]
+fn impossible_wishes_are_refused_and_change_nothing() {
+    let cameras = [(1, 4000, 2200, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", |_, _, _, _| 9);
+    let port = recorder.port;
+    for wish in [
+        "",
+        "client=",
+        "client=a&seen=-1",
+        "client=a&version=x",
+        "client=a&crop=camera2",
+        "client=a&crop=camera2:0,0,65,1",
+        "client=a&crop=camera2:0,0,0,1",
+        "client=a&crop=camera2:0,0,1",
+        "client=a&crop=camera3:0,0,1,1",
+        // More than a screen can show.
+        "client=a&crop=camera1:0,0,4000,2200",
+        "client=a&histogram=camera9",
+    ] {
+        assert_eq!(
+            get(port, &format!("/api/live?{wish}")).status,
+            422,
+            "{wish}"
+        );
+    }
+    let session = recorder.state()["session"].as_str().unwrap().to_owned();
+    for wish in [
+        "camera=camera1&settings={}".to_owned(),
+        "session=old&camera=camera1&settings={}".to_owned(),
+        format!("session={session}&settings={{}}"),
+        format!("session={session}&camera=camera3&settings={{}}"),
+        format!("session={session}&camera=camera1"),
+        format!("session={session}&camera=camera1&settings={{%22hdrLevel%22:9}}"),
+    ] {
+        assert_eq!(
+            post(port, &format!("/api/display?{wish}")).status,
+            422,
+            "{wish}"
+        );
+    }
+    assert_eq!(recorder.state()["display"], json!({}));
+    assert_eq!(get(port, "/api/display").status, 405);
+    assert_eq!(post(port, "/api/live?client=a").status, 405);
+    assert_eq!(get(port, "/live/../Cargo.toml").status, 404);
+}
+
+impl Page {
+    fn state_session(&mut self) -> String {
+        self.ask().0["session"].as_str().unwrap().into()
+    }
+}

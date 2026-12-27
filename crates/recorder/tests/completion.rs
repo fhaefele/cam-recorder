@@ -16,7 +16,22 @@ fn shells_complete_commands_options_values_and_paths() {
             ("check --config syn", &["synthetic.h5"], &[]),
             ("inspect --", &["--json", "--effective-toml"], &["--config"]),
             ("inspect syn", &["synthetic.h5", "synthetic-session"], &[]),
-            ("self ", &["completion", "update"], &["record"]),
+            (
+                "self ",
+                &["completion", "repair", "status", "uninstall", "update"],
+                &["record", "rollback"],
+            ),
+            (
+                "self update --",
+                &["--channel", "--check", "--dry-run", "--version"],
+                &["--config"],
+            ),
+            (
+                "self update --channel ",
+                &["main", "stable"],
+                &["synthetic.h5"],
+            ),
+            ("self uninstall --", &["--dry-run", "--yes"], &["--channel"]),
             ("self completion ", &shells, &["synthetic.h5"]),
             ("help ", &["record", "self"], &["synthetic.h5", "ls"]),
             ("help --color=al", &["always"], &["never"]),

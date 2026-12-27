@@ -37,10 +37,9 @@ fn refused(arguments: &[&str]) -> String {
 fn version_names_the_command_and_release() {
     let output = viewer(&["--version"]);
     assert!(output.status.success());
-    assert_eq!(
-        text(&output.stdout),
-        concat!("cam-recorder-viewer ", env!("CARGO_PKG_VERSION"), "\n")
-    );
+    let version = concat!("cam-recorder-viewer ", env!("CARGO_PKG_VERSION"));
+    let expected = format!("{version}\ncommit {}\n", "0".repeat(40));
+    assert_eq!(text(&output.stdout), expected);
 }
 
 #[test]
@@ -112,17 +111,30 @@ fn a_directory_cannot_have_an_embedded_session_file() {
 }
 
 #[test]
-fn commands_without_their_work_fail_and_say_so() {
-    for arguments in [&["self", "update"][..], &["update"]] {
-        let output = viewer(arguments);
+fn an_update_needs_an_installation() {
+    let home = tempfile::tempdir().unwrap();
+    let expected = if cfg!(target_os = "linux") {
+        "no version is installed in "
+    } else {
+        "Replace its file with the one of the new release"
+    };
+    for arguments in [
+        &["self", "update"][..],
+        &["update", "--check"],
+        &["self", "repair"],
+    ] {
+        let mut command = command(arguments);
+        command.env("HOME", home.path()).env_remove("XDG_DATA_HOME");
+        let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{arguments:?}");
         assert!(output.stdout.is_empty());
         let errors = text(&output.stderr);
-        assert!(errors.starts_with("cam-recorder-viewer"), "{errors}");
         assert!(
-            errors.contains("there is no release source yet"),
+            errors.starts_with("cam-recorder-viewer self: error: "),
             "{errors}"
         );
+        assert!(errors.contains(expected), "{errors}");
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
     }
 }
 
@@ -442,7 +454,7 @@ fn a_port_in_use_is_named() {
 #[cfg(unix)]
 #[test]
 fn being_stopped_is_a_normal_end() {
-    for signal in ["INT", "TERM"] {
+    for signal in ["INT", "TERM", "HUP"] {
         let mut serving = Serving::start(&[&recording("valid.h5")]);
         serving.signal(signal);
         assert_eq!(serving.process.wait().unwrap().code(), Some(0), "{signal}");
@@ -461,7 +473,7 @@ fn a_viewer_that_ignores_the_end_of_its_terminal_stays() {
     ]);
     let mut serving = Serving::of_command(command.arg("--no-browser"));
     serving.signal("HUP");
-    // The signal is handled on a thread of its own.
+    // A signal that ends the process needs a moment.
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(serving.process.try_wait().unwrap(), None);
     let list = serving.request("GET /api/collection");

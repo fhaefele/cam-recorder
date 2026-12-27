@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, FailedImage, FrameFacts, MonotonicNanos, OpenRequest, Opened,
-    ReleaseReport,
+    CameraCounters, CameraError, Discovery, FailedImage, FrameFacts, MonotonicNanos, OpenRequest,
+    Opened, ReleaseReport,
 };
 use cam_recorder_model::CameraName;
 
@@ -10,7 +10,7 @@ use crate::link_errors::LinkErrorCounts;
 
 /// Access to a frame grabber that was not opened yet.
 ///
-/// Both methods use it up, because a process can open the board only once.
+/// Each method uses it up, because a process can open the board only once.
 pub trait CameraDriver: Send + 'static {
     type Cameras: Cameras;
 
@@ -20,8 +20,9 @@ pub trait CameraDriver: Send + 'static {
 
     /// Finds the board and the cameras and applies all settings.
     ///
-    /// Stopping the pulses and lowering the acknowledgement comes first, before it
-    /// looks for the cameras, because an earlier process may have left both on. If the
+    /// Stopping the pulses and lowering the acknowledgement is the first thing that it does
+    /// with the board, before it looks for the cameras, because an earlier process may have
+    /// left both on. Only what cannot be asked while the board is open comes before. If the
     /// recorder ends in the meantime, the process waits for this call up to
     /// [`LONGEST_OPENING`](Self::LONGEST_OPENING).
     ///
@@ -34,6 +35,12 @@ pub trait CameraDriver: Send + 'static {
     /// Opens the board without cameras, stops the generator, lowers all outputs
     /// and gives the board back. Each step is tried even if another one fails.
     fn clean_up(self) -> ReleaseReport;
+
+    /// Opens the board with all cameras that answer, reads how they are set and
+    /// gives the board back. It writes no setting of a camera, but opening stops the
+    /// pulses, lowers the outputs and resets the trigger settings of the board. A board
+    /// without cameras is no error.
+    fn discover(self) -> Discovery;
 }
 
 /// The cameras could not be set up, and the board was given back.

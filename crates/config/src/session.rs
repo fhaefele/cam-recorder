@@ -287,14 +287,14 @@ impl Session {
     }
 
     /// Whether a session file with these settings needs no change to give the `other`
-    /// ones.
+    /// ones, and the other way round.
     ///
-    /// This is equality, but for a frame rate that [`Self::can_have_frame_rate`].
+    /// This is equality, but for a frame rate that [`Self::has_frame_rate`].
     pub fn has_same_settings(&self, other: &Self) -> bool {
         if self.canonical_json == other.canonical_json {
             return true;
         }
-        if !other.can_have_frame_rate(self.settings.hardware.frame_rate_hz) {
+        if !other.has_frame_rate(self.settings.hardware.frame_rate_hz) {
             return false;
         }
         let mut settings = self.settings.clone();
@@ -302,14 +302,17 @@ impl Session {
         render::canonical_json(&settings, &self.directory_text()) == other.canonical_json
     }
 
-    /// Whether a session file can give these settings with the frame rate `rate`.
+    /// Whether these settings are the same ones with the frame rate `rate`.
     ///
     /// It must differ only by the noise of a calculation: a board that was set to
-    /// 59.94 Hz reports 59.939999999999976 Hz. And it must break no timing limit that is
-    /// met now, because the next recording could not start with that file.
-    pub fn can_have_frame_rate(&self, rate: f64) -> bool {
+    /// 59.94 Hz reports 59.939999999999976 Hz. And each timing limit must be met by both
+    /// rates or by none, because only one of them could start a recording otherwise.
+    ///
+    /// This is the one rule for a change of the rate, for a session file as well as for
+    /// a draft. It makes no difference which of the two rates these settings have.
+    pub fn has_frame_rate(&self, rate: f64) -> bool {
         let own = self.settings.hardware.frame_rate_hz;
-        if (own - rate).abs() > own.abs() * FRAME_RATE_NOISE {
+        if (own - rate).abs() > own.abs().max(rate.abs()) * FRAME_RATE_NOISE {
             return false;
         }
         let mut other = self.settings.clone();
@@ -317,7 +320,7 @@ impl Session {
         let limits = self.settings.timing_limits().into_iter();
         limits
             .zip(other.timing_limits())
-            .all(|(now, then)| then.is_met() || !now.is_met())
+            .all(|(now, then)| then.is_met() == now.is_met())
     }
 
     /// Every key of a session file with the value that it has here, all defaults

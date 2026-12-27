@@ -264,9 +264,15 @@ fn a_release_for_another_computer_is_refused() {
 fn a_program_that_fails_or_has_another_version_is_refused() {
     let scene = Scene::with_old();
     let options = Options::default();
+    let other_commit = version_script("cam-recorder", NEW).replace(&commit(NEW), &commit(OLD));
     for (script, problem) in [
         ("#!/bin/sh\necho 'cam-recorder 9.9.9'\n", "instead of"),
         ("#!/bin/sh\necho broken\nexit 3\n", "printed \"broken\""),
+        (&other_commit, &format!("from commit {}", commit(OLD))),
+        (
+            &format!("#!/bin/sh\necho 'cam-recorder {NEW}'\n"),
+            "from commit unknown",
+        ),
     ] {
         let release = scene.release(NEW);
         write_program(&release.join("cam-recorder"), script);
@@ -324,7 +330,7 @@ fn a_camera_program_must_fit_the_recorder() {
     let scene = Scene::with_old();
     let release = scene.release(NEW);
     let with = |path: PathBuf| Options {
-        camera_program: Some(path),
+        cameras: Cameras::Ready(path),
         ..Options::default()
     };
     let refuse = |options: &Options, problem: &str| {
@@ -345,7 +351,7 @@ fn a_camera_program_must_fit_the_recorder() {
     refuse(&with(scene.path("nowhere")), "cannot be read");
     let other = scene.camera_program(NEW, "5.12");
     let script = fs::read_to_string(&other).unwrap();
-    write_program(&other, &script.replace(&commit(NEW), &commit("other")));
+    write_program(&other, script.replace(&commit(NEW), &commit("other")));
     refuse(&with(other), "it was built from commit");
 
     let viewer = scene.release_with("2.0.0", &["cam-recorder-viewer"]);
@@ -369,10 +375,10 @@ fn a_camera_program_that_needs_files_beside_it_is_refused() {
     let program = scene.camera_program(NEW, "5.11");
     let script = fs::read_to_string(&program).unwrap();
     let needs = "#!/bin/sh\n. \"$(dirname \"$0\")/beside\" || exit 1\n";
-    write_program(&program, &script.replacen("#!/bin/sh\n", needs, 1));
+    write_program(&program, script.replacen("#!/bin/sh\n", needs, 1));
     fs::write(program.with_file_name("beside"), "").unwrap();
     let options = Options {
-        camera_program: Some(program),
+        cameras: Cameras::Ready(program),
         ..Options::default()
     };
     let release = scene.release(NEW);

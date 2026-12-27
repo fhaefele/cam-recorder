@@ -27,7 +27,7 @@ use rustix::{
     process::{Pid, Signal, kill_process},
 };
 
-use crate::support::{Bench, PATIENCE, PROGRAM, START, eventually, pool};
+use crate::support::{PATIENCE, PROGRAM, START, eventually, pool};
 
 /// Much more often than needed, so that a busy machine does not matter.
 const ALIVE_INTERVAL: Duration = Duration::from_millis(100);
@@ -339,17 +339,4 @@ pub fn accept(pool: &ImagePool, group: CompletedGroup) -> (CompletedGroupFacts, 
     let images = pool.accept(slot).unwrap();
     let facts = CompletedGroupFacts { frames };
     (facts, images)
-}
-
-impl Bench {
-    /// Lets the board be as a killed process left it.
-    pub fn leave_outputs_on(&self) {
-        let board = self.script().board.unwrap();
-        std::fs::write(
-            board,
-            "pulses on\nacknowledgement high\ntrigger output follows the pulses\n",
-        )
-        .unwrap();
-        assert!(!self.board().is_safe());
-    }
 }

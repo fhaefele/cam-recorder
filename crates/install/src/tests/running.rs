@@ -36,11 +36,11 @@ fn stay() {
     thread::sleep(Duration::from_secs(600));
 }
 
-struct Recorder(Child);
+pub(super) struct Recorder(Child);
 
 impl Recorder {
     /// Starts a program in the directory of a version.
-    fn start(version: &Path, is_hidden: bool) -> Self {
+    pub fn start(version: &Path, is_hidden: bool) -> Self {
         // A script would run as the shell, so this is a real program.
         let program = version.join("cam-recorder-stay");
         fs::copy(env::current_exe().unwrap(), &program).unwrap();
@@ -54,13 +54,7 @@ impl Recorder {
         if is_hidden {
             command.env(HIDDEN, "");
         }
-        let mut recorder = loop {
-            match command.spawn() {
-                Ok(child) => break Self(child),
-                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {}
-                Err(error) => panic!("{error}"),
-            }
-        };
+        let mut recorder = Self(super::start(&mut command));
         while !ready.exists() {
             assert!(recorder.0.try_wait().unwrap().is_none(), "it ended");
             thread::sleep(Duration::from_millis(5));
@@ -300,7 +294,12 @@ fn a_named_pipe_stops_nothing() {
 
     // In a place that is used, it stops the change.
     let scene = Scene::with_old();
-    for name in ["lock", "settings.json", "settings.json.new", "current.new"] {
+    for name in [
+        "lock",
+        "settings.json",
+        "settings.json.cam-recorder-new",
+        "current.new",
+    ] {
         let pipe = scene.root().join(name);
         let kept = scene.path("kept");
         let is_replaced = fs::rename(&pipe, &kept).is_ok();

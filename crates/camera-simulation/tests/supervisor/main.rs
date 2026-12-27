@@ -1,5 +1,6 @@
 //! The supervisor with simulated cameras and with programs that break the rules.
 
+mod discovery;
 mod limits;
 mod recorder;
 mod rule_breaker;
@@ -25,7 +26,10 @@ use cam_recorder_camera_supervisor::{
 };
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 use proptest::prelude::*;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::{
+    fs::OFlags,
+    process::{Pid, Signal, kill_process},
+};
 
 use crate::{
     recorder::has_ended,
@@ -94,6 +98,7 @@ fn a_session_with_two_pools_ends_as_asked() {
         loop {
             match next(&mut process).unwrap() {
                 Event::Group(_) => pulse += 1,
+                Event::Started(Ok(_)) => {}
                 Event::Stopped(Ok(end)) => {
                     assert_eq!(
                         end.boundaries.later.cameras[&Camera1].received,
@@ -882,6 +887,8 @@ fn ending_during_a_stop_still_gets_all_groups() {
     // It would get no more slots then.
     let refused = Err(RequestError::NotAnsweredYet(Operation::Stop));
     assert_eq!(process.request_pool(), refused);
+    // Until then more images can come than there are slots.
+    bench.wait_for_board("the end of the pulses", |board| !board.pulses_running);
     // The process has asked for a slot in vain by now.
     std::thread::sleep(Duration::from_millis(50));
     drop(held);
@@ -967,6 +974,11 @@ fn a_program_that_is_no_camera_program_is_refused() {
         "the camera program did not answer: the camera process ended with code 5\n\
          no \u{fffd}[31mlibrary\u{fffd}"
     );
+    // What the system does if the SDK of the vendor is not installed.
+    let error = start("echo 'libsynthetic.so: cannot open' >&2; exit 127").to_string();
+    let advice = "a library is missing: install the version of the Framegrabber SDK";
+    assert!(error.contains(advice) && error.ends_with("\nlibsynthetic.so: cannot open"));
+
     let error = start("printf CRCAM >&0; sleep 1000");
     assert!(matches!(
         error,
@@ -978,6 +990,7 @@ fn a_program_that_is_no_camera_program_is_refused() {
 
     let mut missing = bench.supervisor(simulated(Script::default()), long_limits());
     assert!(missing.start().is_ok());
+    drop(missing);
     let program = CameraProgram {
         path: bench.path("missing"),
         ..Default::default()
@@ -987,26 +1000,26 @@ fn a_program_that_is_no_camera_program_is_refused() {
 }
 
 #[test]
-fn the_process_gets_nothing_of_the_recorder_but_its_socket() {
+fn the_process_gets_nothing_of_the_recorder_but_its_socket_and_the_device_file() {
     let bench = Bench::new();
     let secret = fs::File::create(bench.path("secret")).unwrap();
     // This one stays open in every child that does not close it.
     let inherited = rustix::io::dup(&secret).unwrap();
     assert!(fs::exists(format!("/proc/self/fd/{}", inherited.as_raw_fd())).unwrap());
-    let script = "ls -l /proc/$$/fd; cat /proc/$$/stat; echo $$ $SYNTHETIC; exit 1";
+    let script = "ls -lv /proc/$$/fd; cat /proc/$$/stat; echo $$ $SYNTHETIC; exit 1";
     let file = bench.path("unused");
     let mut supervisor = bench.supervisor(shell(script, &file), long_limits());
     let Err(StartError::NoAnswer { output, .. }) = supervisor.start() else {
         panic!("it answered");
     };
     let text = output.text;
-    assert!(
-        !text.contains("secret") && !text.contains("device"),
-        "{text}"
-    );
+    assert!(!text.contains("secret"), "{text}");
     let open: Vec<_> = text.lines().filter(|line| line.contains(" -> ")).collect();
-    assert_eq!(open.len(), 3, "{text}");
-    assert!(open[0].contains("socket:") && open[1..].iter().all(|line| line.contains("pipe:")));
+    let [socket, output, errors, device] = open[..] else {
+        panic!("{text}");
+    };
+    assert!(socket.contains("socket:") && output.contains("pipe:") && errors.contains("pipe:"));
+    assert!(device.ends_with("/device"), "{text}");
     let id = text.lines().last().unwrap();
     let id = id.strip_suffix(" for the program").unwrap();
     // Its own process group and session, and no terminal.
@@ -1069,6 +1082,51 @@ fn the_device_file_is_open_from_before_the_start_until_after_the_cleanup() {
     let board = bench.board();
     assert!(!board.pulses_running);
     assert!(board.has_begun(Step::CleanUp));
+}
+
+/// Opening the board would stop the pulses of the recording.
+#[test]
+fn nobody_else_gets_the_board_during_a_recording() {
+    let bench = Bench::new();
+    let script = Script {
+        board_is_shared: true,
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script.clone()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    let device = bench.path("device");
+    let second = Supervisor::new(simulated(script), &device, long_limits());
+    let error = second.unwrap_err();
+    assert!(error.is_in_use());
+    let text = error.to_string();
+    assert!(text.contains("in use by another recording"), "{text}");
+    assert!(bench.board().pulses_running);
+    group(&mut process).unwrap();
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+}
+
+/// It has the lock of the device file, but none of the programs that it starts may keep it.
+#[test]
+fn a_camera_process_has_the_device_file_for_itself() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    open(&mut process, &request(2)).unwrap();
+    const CLOSED_BY_EXEC: i32 = OFlags::CLOEXEC.bits() as i32;
+    let directory = format!("/proc/{}", process.id());
+    let files = fs::read_dir(format!("{directory}/fd")).unwrap();
+    let flags = files.filter_map(|file| {
+        let file = file.unwrap();
+        let is_device = fs::read_link(file.path()).ok()? == bench.path("device");
+        let number = file.file_name().into_string().unwrap();
+        let info = fs::read_to_string(format!("{directory}/fdinfo/{number}")).ok()?;
+        let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+        let flags = i32::from_str_radix(flags.unwrap().trim(), 8).unwrap();
+        is_device.then_some(flags & CLOSED_BY_EXEC)
+    });
+    assert_eq!(flags.collect::<Vec<_>>(), [CLOSED_BY_EXEC]);
 }
 
 #[test]
