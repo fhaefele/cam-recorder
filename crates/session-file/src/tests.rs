@@ -1002,11 +1002,15 @@ fn a_directory_that_must_not_be_entered_is_a_problem_of_the_path() {
     let file = SessionFile::read(&link).unwrap();
     let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
     fs::set_permissions(&private, Permissions::from_mode(0o000)).unwrap();
+    // A privileged process can still traverse this directory.
+    let accessible = fs::canonicalize(&link).is_ok();
     let result = file.save(&applied, at());
     let reload = file.reload();
     fs::set_permissions(&private, Permissions::from_mode(0o755)).unwrap();
-    // Root can enter every directory.
-    let Err(error) = result else { return };
+    if accessible {
+        return;
+    }
+    let error = result.unwrap_err();
     assert!(matches!(error.problem, SaveProblem::Path(_)), "{error:?}");
     let reload = reload.unwrap_err();
     let prefix = format!("{}: ", link.display());
