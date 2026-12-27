@@ -16,10 +16,33 @@ if [[ -n $(git status --porcelain) ]]; then
     exit 1
 fi
 
-# Otherwise Windows needs the Visual C++ runtime, which not every computer has.
-export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
-[[ $target == *-windows-* ]] && suffix=.exe || suffix=
-release=${CARGO_TARGET_DIR:-target}/$target/release
+# As the compiler sees the path of a directory.
+path_of() {
+    (cd "$1" && if [[ $target == *-windows-* ]]; then pwd -W | sed 's,/,\\,g'; else pwd; fi)
+}
+
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+mkdir -p "$cargo_home" "${CARGO_TARGET_DIR:=target}"
+export CARGO_TARGET_DIR
+# Programs contain the paths of their source, for messages about errors. Those of
+# this computer would tell the name of its user, and make every archive different.
+# The last one that fits counts.
+flags=(
+    "--remap-path-prefix=$(path_of "$(rustc --print sysroot)")=/rust"
+    "--remap-path-prefix=$(path_of "$cargo_home")=/cargo"
+    "--remap-path-prefix=$(path_of .)=/cam-recorder"
+    "--remap-path-prefix=$(path_of "$CARGO_TARGET_DIR")=/target"
+)
+suffix=
+if [[ $target == *-windows-* ]]; then
+    suffix=.exe
+    # Otherwise it needs the Visual C++ runtime, which not every computer has.
+    flags+=(-C target-feature=+crt-static)
+fi
+# Unlike RUSTFLAGS, this allows spaces in paths.
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f' && printf %s "${flags[*]}")
+export CARGO_ENCODED_RUSTFLAGS
+release=$CARGO_TARGET_DIR/$target/release
 
 packages=() files=()
 for program in "$@"; do
