@@ -460,6 +460,17 @@ fn a_wrong_time_base_blames_no_camera_and_proves_nothing() {
 }
 
 #[test]
+fn a_wrong_time_base_confirms_no_group_that_was_still_waiting() {
+    let end = START + 5;
+    let camera = Camera::steady(end + 9).delayed(0, vec![4_700_000; end]);
+    // Camera 1 is on time again when camera 0 shows that the time was wrong.
+    let waiting = camera.clone().delayed(end - 1, [7_500_000, 3 * MS]);
+    let (run, _, fault) = play(&Rig::at(200.0, vec![camera, waiting]));
+    assert_eq!(fault.unwrap().cause, PairingFaultCause::WrongTimeBase);
+    assert_eq!(confirmed(&run), START..end - 1);
+}
+
+#[test]
 fn a_fault_refutes_what_was_not_compared_whatever_is_counted_later() {
     // Nothing is skipped, but both cameras are late for longer than tolerated.
     let camera = Camera::steady(60).delayed(0, vec![4_700_000; START + 5]);
@@ -845,13 +856,19 @@ fn frames_that_were_lost_or_not_observed_do_not_refute_the_run() {
     let rig = Rig::at(200.0, vec![Camera::steady(all); 2]);
     // The program took the last frames from the driver but stopped before it had
     // observed them.
-    let mut run = rig.begin();
-    for group in &rig.groups()[..all - 5] {
-        run.observe(group).unwrap();
+    for (rig, proof) in [
+        (rig.clone(), SegmentProof::Proven),
+        // It could be any groups that are missing.
+        (without_readings(rig.clone()), SegmentProof::Open),
+    ] {
+        let mut run = rig.begin();
+        for group in &rig.groups()[..all - 5] {
+            run.observe(group).unwrap();
+        }
+        rig.stop(&mut run);
+        assert!(!run.has_contradiction());
+        assert_eq!(judge(segment.clone(), &run), proof);
     }
-    rig.stop(&mut run);
-    assert!(!run.has_contradiction());
-    assert_eq!(judge(segment.clone(), &run), SegmentProof::Proven);
 
     // The driver lost a frame of camera 1, and later groups are still observed.
     let lost = START + 12;
@@ -1362,8 +1379,10 @@ fn cameras_that_may_have_skipped_equally_many_pulses_are_not_called_different() 
     // Both skip ten. The second frame after them is so late that it could be eleven.
     let camera = Camera::steady(33).skipping(&Vec::from_iter(20..30));
     let deviating = camera.clone().deviating(31, 2_495_000);
-    let fault = fault(&Rig::at(200.0, vec![camera, deviating]));
-    assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+    let equal = Rig::at(200.0, vec![camera.clone(), deviating]);
+    assert_eq!(fault(&equal).cause, PairingFaultCause::UnexplainedInterval);
+    let more = Rig::at(200.0, vec![camera.clone(), camera.skipping(&[30])]);
+    assert_eq!(fault(&more).cause, different(&[0, 1]));
 }
 
 #[test]
