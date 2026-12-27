@@ -327,7 +327,12 @@ impl Rig {
             if child.try_wait().unwrap().is_some() || start.elapsed() > limit {
                 let _ = child.kill();
                 child.wait().unwrap();
-                panic!("missing {message}: {}", self.output("stderr"));
+                let events = fs::read_to_string(&log).unwrap_or_default();
+                let tail: Vec<_> = events.lines().rev().take(20).collect();
+                panic!(
+                    "missing {message}: {}\nLatest events: {tail:#?}",
+                    self.output("stderr")
+                );
             }
             thread::sleep(interval);
         }

@@ -72,6 +72,7 @@ impl Recovery {
         // returns it only after the previous process has stopped using it.
         let mut pool = None;
         let mut retry = None;
+        let mut failed_open = None;
         let mut schedule = Schedule::default();
         loop {
             *outputs = ended.process.outputs;
@@ -86,7 +87,14 @@ impl Recovery {
                     .status
                     .camera_output(&end.output.text, !end.is_complete());
             }
-            let Ok(returned) = session.retire(&mut ended, cleanup) else {
+            let retired = session.retire(&mut ended, cleanup);
+            // A failed release takes precedence over an ordinary open error.
+            // Report both even if a separate cleanup made the outputs safe.
+            if let Some(error) = failed_open.take() {
+                fail(session, ErrorType::Acquisition, error);
+                break;
+            }
+            let Ok(returned) = retired else {
                 break;
             };
             if !continuing(session, controls) {
@@ -151,7 +159,7 @@ impl Recovery {
                         retry = Some(error.to_string());
                         pool = Some(images);
                     } else if matches!(error, CameraError::Failed(_)) {
-                        fail(session, ErrorType::Acquisition, error);
+                        failed_open = Some(error);
                     } else {
                         fail(session, ErrorType::Hardware, error);
                     }
@@ -180,6 +188,11 @@ impl Recovery {
         opened: Opened,
         images: ImagePool,
     ) -> bool {
+        // Drain writer answers before taking the capacity snapshot. No other
+        // service turn may release a slot before this startup is logged.
+        if !continuing(session, controls) {
+            return false;
+        }
         let verified = startup::read_back(&self.loaded, &opened, &images).and_then(|applied| {
             self.facts
                 .replacement(&applied, &opened, session.capacity())
@@ -191,7 +204,7 @@ impl Recovery {
                 return false;
             }
         };
-        if !continuing(session, controls) || session.restart(&opened, process, &route).is_err() {
+        if session.restart(&opened, process, &route).is_err() {
             return false;
         }
         for event in events {

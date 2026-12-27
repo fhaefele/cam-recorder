@@ -258,3 +258,28 @@ fn a_failed_camera_close_ends_recovery_before_reopening() {
     ));
     terminal(rig, 3, "hardware_unavailable", 0);
 }
+
+#[test]
+fn a_failed_release_takes_precedence_over_the_failed_open() {
+    let mut rig = Rig::damaged_image();
+    rig.reopen(Script {
+        faults: vec![
+            PlannedFault::new(Step::Open, Fault::Fail("opening failed after use".into()))
+                .after_effect(),
+        ],
+        ..Script::default()
+    });
+    let child = rig.start();
+    let last = rig.finish(child, 3);
+    assert_eq!(last["code"], "hardware_unavailable", "{last}");
+    let log = rig.log();
+    assert!(
+        one(&log, "cleanup-failure")
+            .to_string()
+            .contains("opening failed after use"),
+        "{log:?}"
+    );
+    assert!(rig.board().has_begun(Step::CleanUp));
+    assert_eq!(rig.board().calls(Step::StartTriggers), 1);
+    assert!(events(&log, "recovery-retry").is_empty());
+}
