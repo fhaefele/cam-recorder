@@ -1,7 +1,7 @@
 //! The outcome of a segment can change until it is published.
 
 use crate::rig::*;
-use cam_recorder_events::Fault;
+use cam_recorder_events::{DeviceNanos, Fault};
 use cam_recorder_segments::*;
 use cam_recorder_timing::{PulseReading, Refused};
 use std::time::Duration;
@@ -303,6 +303,47 @@ fn a_group_after_a_fault_can_show_a_contradiction() {
     assert!(faults[0].reason.starts_with(CONTRADICTION));
     let refusal = rig.selector.clear_for_publication(slot, &valid);
     assert!(matches!(refusal, Err(NotCleared::Changed { .. })));
+}
+
+/// Nobody knows which cameras its frames are from. So they neither prove the segment
+/// before it nor contradict the counts of the end.
+#[test]
+fn a_group_with_a_wrong_number_of_frames_is_no_evidence() {
+    // The second camera skips a pulse in the last group of the segment. Another frame in
+    // its place comes in time.
+    let mut rig = Rig::without_recovery(2, 1, 1, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.skipped[1] = 1;
+    rig.groups(1);
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    let mut group = rig.next();
+    let red = group.frames[0].as_ref().unwrap();
+    let DeviceNanos(ended_ns) = red.timestamp_ns.unwrap();
+    let extra = Frame {
+        frame_id: group.frames[1].as_ref().unwrap().frame_id,
+        timestamp_ns: Some(DeviceNanos(ended_ns + 10_000)),
+        received_ns: red.received_ns,
+        image: Err(damage(DamageKind::Corrupt)),
+    };
+    group.frames.insert(1, Some(extra));
+    let mut faults = rig.observe_group(group).faults.into_iter();
+    assert!(faults.any(|fault| fault.reason == "expected frames of 2 cameras but got 3"));
+    assert_eq!(rig.selector.boundary(), None);
+    let _ = rig.end();
+    assert!(!rig.publish().1.is_valid());
+
+    // A frame is missing, but the driver has counted it.
+    let mut rig = Rig::without_recovery(2, 1, 1, 1);
+    let (slot, valid) = written(&mut rig);
+    let mut group = rig.next();
+    drop(group.frames.remove(0));
+    let faults = rig.observe_group(group).faults;
+    assert_eq!(faults.len(), 1);
+    assert_eq!(faults[0].reason, "expected frames of 2 cameras but got 1");
+    assert!(!rig.end());
+    let clearance = rig.selector.clear_for_publication(slot, &valid);
+    assert_eq!(clearance.unwrap().outcome(), &SegmentOutcome::Valid);
 }
 
 /// The first segment is at the writer, the second one waits for its acknowledgement

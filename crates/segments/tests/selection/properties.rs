@@ -18,6 +18,8 @@ use std::{
 #[derive(Clone, Debug)]
 enum Step {
     Group(Arrival),
+    /// A group with a frame too few or too many.
+    WrongGroup(WrongGroup),
     Request {
         old: bool,
         early: bool,
@@ -142,6 +144,14 @@ enum DecisionEnd {
     NoName,
 }
 
+/// The camera whose frame is missing, or before whose frame another one is put.
+#[derive(Clone, Copy, Debug)]
+enum WrongGroup {
+    Without(prop::sample::Index),
+    /// It has the next number of that camera and comes in time.
+    WithAnother(prop::sample::Index),
+}
+
 /// What the simulation knows about an accepted segment.
 struct Expected {
     acquisition: u64,
@@ -195,6 +205,8 @@ struct Incidents {
     impossible: bool,
     /// The contradictions that were reported.
     contradictions: Vec<String>,
+    /// The program could not use the frames of a group that the driver has counted.
+    has_wrong_group: bool,
     /// How the acquisition ended, if it is over.
     ended: Option<Counts>,
     /// Cameras whose number of frames is known since the end. It does not contain
@@ -280,6 +292,9 @@ impl Session {
         }
         match step {
             Step::Group(arrival) => self.group(&arrival),
+            Step::WrongGroup(wrong) => {
+                self.group_after(&[Incident::Nothing; 4], Some(wrong), |_| {});
+            }
             Step::Request {
                 old,
                 early,
@@ -359,12 +374,17 @@ impl Session {
     }
 
     fn group(&mut self, arrival: &Arrival) {
-        self.group_after(arrival, |_| {});
+        self.group_after(arrival, None, |_| {});
     }
 
     /// `before` happens after the frames were delivered and before the group is
     /// observed.
-    fn group_after(&mut self, arrival: &Arrival, before: impl FnOnce(&mut Self)) {
+    fn group_after(
+        &mut self,
+        arrival: &Arrival,
+        wrong: Option<WrongGroup>,
+        before: impl FnOnce(&mut Self),
+    ) {
         let index = self.rig.next_group;
         // Late, lost or damaged in this group.
         let mut local = 0;
@@ -449,6 +469,11 @@ impl Session {
                 incidents.has_time[camera] |= frame.timestamp_ns.is_some();
             }
         }
+        if let Some(wrong) = wrong {
+            incidents.has_wrong_group = true;
+            incidents.losses.push(index);
+            wrong.apply(&mut group.frames);
+        }
         let pulses = self.rig.skipped.iter().map(|skipped| index + skipped);
         let pulses = pulses.collect();
         let incidents = self.incidents();
@@ -466,6 +491,7 @@ impl Session {
         self.rig.count_silent(&group);
         let mut counted = self.incidents().counted.iter().zip(&group.frames);
         let is_uncounted = counted.any(|(counted, frame)| *counted && frame.is_some());
+        let is_uncounted = is_uncounted && !self.incidents().has_wrong_group;
         before(self);
         let observed = self.rig.observe_counted(group);
         self.incidents().refused &= !self.rig.reads;
@@ -473,7 +499,9 @@ impl Session {
         let is_impossible = self.note_contradictions(&observed.faults);
         // Only a frame that came too early can contradict its own reading.
         let incidents = self.incidents();
-        assert!(!is_impossible || incidents.unclear || is_uncounted);
+        let may_be_uncounted =
+            is_uncounted || incidents.has_wrong_group && incidents.ended.is_some();
+        assert!(!is_impossible || incidents.unclear || may_be_uncounted);
         assert!(incidents.impossible || !is_uncounted);
         if observed.window_complete {
             assert!(self.usable && self.capturing);
@@ -499,6 +527,9 @@ impl Session {
             for camera in &went_back {
                 assert!(clock[0].reason.contains(camera));
             }
+            let count = |fault: &&Fault| fault.reason.starts_with("expected frames of");
+            let count = faults.iter().filter(count).count();
+            assert_eq!(count, usize::from(wrong.is_some()));
             for camera in &untimed {
                 let names = |fault: &Fault| {
                     fault.reason.contains("FG timestamp") && fault.reason.contains(camera)
@@ -506,13 +537,16 @@ impl Session {
                 assert_eq!(faults.iter().filter(|fault| names(fault)).count(), 1);
             }
         }
-        let is_expected =
-            !silent.is_empty() || !untimed.is_empty() || !went_back.is_empty() || may_mispair;
+        let is_expected = !silent.is_empty()
+            || !untimed.is_empty()
+            || !went_back.is_empty()
+            || wrong.is_some()
+            || may_mispair;
         assert!(others == 0 || is_expected, "{faults:?}");
         // The end has closed admission, and the next acquisition starts afresh.
         if !faults.is_empty() && self.incidents().ended.is_none() {
-            let has_no_clock = self.usable && !went_back.is_empty();
-            self.close(if has_no_clock {
+            let is_impossible_group = !went_back.is_empty() || wrong.is_some();
+            self.close(if self.usable && is_impossible_group {
                 AfterFault::Stop
             } else if self.auto_recovery {
                 AfterFault::Recover
@@ -923,7 +957,7 @@ impl Session {
         match late {
             None => self.end(counts, false),
             Some((arrival, LateGroup::Counted)) if counts != Counts::TooFewFrames => {
-                self.group_after(&arrival, |session| session.end(counts, true));
+                self.group_after(&arrival, None, |session| session.end(counts, true));
             }
             Some((arrival, _)) => {
                 self.end(counts, false);
@@ -941,8 +975,10 @@ impl Session {
     /// The counts of the end. If a group is still to come, its frames seem to be missing.
     fn end(&mut self, counts: Counts, is_early: bool) {
         let pulses = self.rig.pulses();
-        let has_too_few =
-            counts == Counts::TooFewFrames && self.rig.next_group > self.rig.silent[0];
+        let is_short = counts == Counts::TooFewFrames;
+        let has_too_few = is_short
+            && self.rig.next_group > self.rig.silent[0]
+            && !self.incidents().has_wrong_group;
         let fault = match counts {
             Counts::Right => self.rig.end_after(pulses),
             Counts::Unread => {
@@ -959,7 +995,7 @@ impl Session {
         };
         let has_new = self.note_contradictions(fault.as_slice());
         let incidents = self.incidents.last_mut().unwrap();
-        assert!(!has_new || incidents.skipped.is_some() || has_too_few || is_early);
+        assert!(!has_new || incidents.skipped.is_some() || is_short || is_early);
         assert!(incidents.impossible || !has_too_few);
         incidents.ended = Some(counts);
         // No reading may follow.
@@ -1037,6 +1073,30 @@ impl Session {
     }
 }
 
+impl WrongGroup {
+    fn apply(self, frames: &mut Vec<Option<Frame<Image>>>) {
+        match self {
+            Self::Without(index) => drop(frames.remove(index.index(frames.len()))),
+            Self::WithAnother(index) => {
+                let camera = index.index(frames.len());
+                let own = frames[camera].as_ref().unwrap();
+                let first = frames
+                    .iter()
+                    .flatten()
+                    .filter_map(|frame| frame.timestamp_ns);
+                let DeviceNanos(first) = first.min().unwrap();
+                let another = Frame {
+                    frame_id: own.frame_id,
+                    timestamp_ns: Some(DeviceNanos(first + 10_000)),
+                    received_ns: own.received_ns,
+                    image: Err(damage(DamageKind::Corrupt)),
+                };
+                frames.insert(camera, Some(another));
+            }
+        }
+    }
+}
+
 /// The program gets some groups only together with the next one.
 const fn comes_with_next(group: u64) -> bool {
     group % 3 == 1
@@ -1085,6 +1145,14 @@ fn arrival() -> BoxedStrategy<Arrival> {
         1 => prop::array::uniform4(busy),
     ]
     .boxed()
+}
+
+fn wrong_group() -> impl Strategy<Value = WrongGroup> {
+    let index = any::<prop::sample::Index>;
+    prop_oneof![
+        index().prop_map(WrongGroup::Without),
+        index().prop_map(WrongGroup::WithAnother),
+    ]
 }
 
 fn after_fault() -> impl Strategy<Value = AfterFault> {
@@ -1165,6 +1233,7 @@ fn last_data() -> BoxedStrategy<LastData> {
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         160 => arrival().prop_map(Step::Group),
+        2 => wrong_group().prop_map(Step::WrongGroup),
         50 => request(),
         40 => prop::bool::weighted(0.03).prop_map(|fails| Step::High { fails }),
         40 => prop::bool::weighted(0.03).prop_map(|fails| Step::Low { fails }),

@@ -1,6 +1,6 @@
 //! The only place that asks `cam-recorder-timing` about the pairing of frames.
 
-use crate::{AcquisitionStart, EndRefused, Frame, Group, NoFinalCounts};
+use crate::{AcquisitionStart, EndRefused, Frame, Group, NoFinalCounts, group::InvalidGroup};
 use cam_recorder_events::{CorrespondenceFault, DeviceNanos, Fault, FaultEvidence, HostNanos};
 use cam_recorder_timing::{
     CaptureGroups, CaptureId, Contradiction, Delivery, FrameEvidence, GroupEvidence, OtherCapture,
@@ -120,27 +120,32 @@ impl Pairing {
     /// Judges the next group. The run counts every frame, also after its first
     /// fault. That fault is returned once.
     ///
-    /// Without `has_right_times` nobody knows when the program had these frames.
+    /// `invalid` says why the group cannot follow the ones before it.
     pub fn observe<H>(
         &mut self,
         group: &Group<H>,
-        has_right_times: bool,
+        invalid: Option<&InvalidGroup>,
         camera_ids: &[String],
     ) -> Result<JudgedGroup, OtherCapture> {
         let had_fault = self.run().fault().is_some();
-        let deliveries = group.frames.iter().map(|frame| {
+        let frames = match invalid {
+            // Nobody knows which cameras these frames are from.
+            Some(InvalidGroup::CameraCount { .. }) => &[],
+            Some(InvalidGroup::ReceiveTime { .. }) | None => group.frames.as_slice(),
+        };
+        let deliveries = frames.iter().map(|frame| {
             frame.as_ref().map(|frame| Delivery {
                 number: frame.frame_id,
                 timestamp_ns: frame.timestamp_ns,
             })
         });
         let mut deliveries: Vec<_> = deliveries.collect();
-        // A group with another number of cameras ends the session anyway.
         deliveries.resize(camera_ids.len(), None);
-        let last_received = if has_right_times {
-            group.received_ns().max(Some(self.last_received))
-        } else {
-            None
+        let last_received = match invalid {
+            Some(InvalidGroup::ReceiveTime { .. }) => None,
+            Some(InvalidGroup::CameraCount { .. }) | None => {
+                group.received_ns().max(Some(self.last_received))
+            }
         };
         // A frame that seems to have come too early could make a later reading prove a wrong
         // group. After the latest possible time no later reading proves anything.
@@ -151,7 +156,7 @@ impl Pairing {
         self.last_received = last_received;
         let fault = status.err().filter(|_| !had_fault);
         Ok(JudgedGroup {
-            untimed: self.untimed(&group.frames, name.numbers().start, camera_ids),
+            untimed: self.untimed(frames, name.numbers().start, camera_ids),
             contradiction: contradiction.map(|found| self.contradiction_fault(&found, camera_ids)),
             name,
             end: fault.map(|fault| PairingEnd::of(&fault, camera_ids)),

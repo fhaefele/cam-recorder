@@ -142,9 +142,8 @@ impl<H> Acquisition<H> {
     ) -> Result<(CaptureGroups, Option<Findings>), OtherCapture> {
         let is_usable = self.is_usable();
         let invalid = self.check(group);
-        let has_right_times = !matches!(invalid, Some(InvalidGroup::ReceiveTime { .. }));
         let pairing = &mut self.evidence.pairing;
-        let judged = pairing.observe(group, has_right_times, camera_ids)?;
+        let judged = pairing.observe(group, invalid.as_ref(), camera_ids)?;
         let JudgedGroup {
             name,
             end,
@@ -235,12 +234,16 @@ impl<H> Acquisition<H> {
     }
 
     fn advance(&mut self, group: &Group<H>, name: &CaptureGroups) {
+        self.received_groups = name.numbers().end;
+        self.boundary = None;
+        if group.frames.len() != self.last_frames.len() {
+            return;
+        }
         for (last, frame) in self.last_frames.iter_mut().zip(&group.frames) {
             if let Some(frame) = frame {
                 *last = Some((frame.frame_id, frame.received_ns));
             }
         }
-        self.received_groups = name.numbers().end;
         self.boundary = Boundary::of(group, name);
     }
 
