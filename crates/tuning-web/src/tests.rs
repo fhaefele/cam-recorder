@@ -303,10 +303,46 @@ fn a_full_mailbox_and_a_suspended_reader_cannot_hold_up_the_owner() {
 fn malformed_commands_do_not_enter_the_mailbox() {
     let r = Recorder::new();
     let valid = r.command("id", json!("apply")).to_string();
-    let draft = r
-        .command("id", json!({"stage":r.status("")["draft"]}))
-        .to_string();
+    let stage = r.command("id", json!({"stage":r.status("")["draft"]}));
+    let draft = stage.to_string();
+    assert!(protocol::parse(draft.as_bytes()).is_some());
+
+    // All values have the right types. Even swapping gain and black level
+    // leaves a plausible camera, so the field names are essential.
+    let positional = |path: &str, fields: &[&str]| {
+        let mut command = stage.clone();
+        let value = command.pointer_mut(path).unwrap();
+        *value = Value::Array(fields.iter().map(|field| value[*field].clone()).collect());
+        command.to_string()
+    };
     for body in [
+        positional("", &["client", "id", "version", "lease", "request"]),
+        positional("/version", &["run", "number"]),
+        positional("/lease", &["run", "number"]),
+        positional(
+            "/request/stage",
+            &[
+                "pixel_format",
+                "frame_rate_hz",
+                "pre_trigger_frames",
+                "post_trigger_frames",
+                "cameras",
+            ],
+        ),
+        positional(
+            "/request/stage/cameras/camera1",
+            &[
+                "roi",
+                "exposure_time_us",
+                "black_level",
+                "gain_db",
+                "gamma",
+                "reverse_horizontal",
+                "reverse_vertical",
+                "orientation_degrees",
+            ],
+        ),
+        draft.replace("\"gain_db\":", "\"gain_db\":1,\"gain_db\":"),
         valid.replace("tab-a", &"å".repeat(33)),
         valid.replace("tab-a", ""),
         valid.replace("\"id\":", "\"id\":\"x\",\"id\":"),
