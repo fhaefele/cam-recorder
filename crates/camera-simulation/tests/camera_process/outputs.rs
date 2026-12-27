@@ -331,6 +331,62 @@ fn pulses_that_run_after_a_failed_start_are_stopped() {
     close(recorder);
 }
 
+#[test]
+fn a_failed_start_with_a_failed_stop_forbids_another_start_and_survives_close() {
+    for more_failures in [false, true] {
+        let bench = Bench::new();
+        let mut faults = vec![
+            fail(Step::StartTriggers, "start refused").times(1),
+            fail(Step::StopAcquisition, "still acquiring").times(1),
+        ];
+        if more_failures {
+            faults.push(fail(
+                Step::StopAcquisition,
+                &format!("retry failed {}", "界".repeat(900)),
+            ));
+            faults.push(fail(Step::Close, "close failed"));
+        }
+        let mut recorder = with_faults(&bench, faults);
+        let _pool = recorder.default_capture(&request(2));
+        assert_eq!(
+            recorder.next(),
+            FromCameras::Started(
+                1,
+                Err(CameraError::failed(
+                    "start refused, and then still acquiring"
+                ))
+            )
+        );
+        recorder.begin_capture(START);
+        assert!(matches!(
+            recorder.next(),
+            FromCameras::Started(2, Err(CameraError::NotPossibleNow(_)))
+        ));
+        let board = bench.board();
+        assert_eq!(board.calls(Step::StartAcquisition), 1);
+        assert_eq!(board.calls(Step::StopAcquisition), 1);
+
+        recorder.send(ToCameras::Close);
+        let messages = recorder.until_end();
+        let report = closed(&messages);
+        assert!(report.outputs_are_safe());
+        assert_eq!(recorder.reason(), Some(ExitReason::Finished));
+        let board = bench.board();
+        assert_eq!(board.calls(Step::StopAcquisition), 2);
+        assert_eq!(board.calls(Step::Close), 1);
+        assert!(board.is_safe());
+        if more_failures {
+            let error = report.released.as_ref().unwrap_err().to_string();
+            for detail in ["still acquiring", "retry failed", "close failed"] {
+                assert!(error.contains(detail), "{error}");
+            }
+        } else {
+            assert!(board.closed);
+            assert_eq!(report.released, Err(CameraError::failed("still acquiring")));
+        }
+    }
+}
+
 /// The first image fails before the call that starts the pulses has returned.
 #[test]
 fn a_capture_that_fails_while_the_pulses_start_is_an_error_of_the_start() {

@@ -40,6 +40,33 @@ fn untimed(result: Result<Switched, SwitchError>) -> Result<(), CameraError> {
     result.map(drop).map_err(|failure| failure.error)
 }
 
+/// A report has one result for several driver calls. Keep an individual error
+/// intact. When more fail, leave room for every step even with long vendor text.
+fn release_result<const N: usize>(
+    steps: [(&str, Result<(), CameraError>); N],
+) -> Result<(), CameraError> {
+    let mut failures = steps
+        .into_iter()
+        .filter_map(|(step, result)| result.err().map(|error| (step, error)))
+        .peekable();
+    let Some((step, error)) = failures.next() else {
+        return Ok(());
+    };
+    if failures.peek().is_none() {
+        return Err(error);
+    }
+    // At most three calls share a 2000-byte error field.
+    let messages = std::iter::once((step, error))
+        .chain(failures)
+        .map(|(step, error)| {
+            let mut text = error.to_string();
+            text.truncate(text.floor_char_boundary(600));
+            format!("{step}: {text}")
+        })
+        .collect::<Vec<_>>();
+    Err(CameraError::failed(messages.join(", ")))
+}
+
 /// What the main thread does, in the order it was asked.
 #[derive(Debug)]
 pub enum Work {
@@ -225,8 +252,9 @@ struct Open<C: Cameras> {
 /// What the cameras do, as far as a start and a stop are concerned.
 enum Acquisition<C: Cameras> {
     Stopped,
-    /// It could not be stopped after a start that failed. Nobody takes its images.
-    Abandoned,
+    /// A failed start left no reader, but stopping the acquisition failed.
+    /// Only release may retry. A later success cannot undo this failure.
+    Abandoned(CameraError),
     /// It runs for this capture, or could not be stopped after it.
     Captured(Box<Capture<C>>),
 }
@@ -356,8 +384,14 @@ impl<D: CameraDriver> Session<D> {
     fn start(&mut self, id: u64, request: StartCapture) -> Result<(), CameraError> {
         let shared = Arc::clone(&self.shared);
         let open = self.opened()?;
-        if let Acquisition::Captured(_) = open.acquisition {
-            return Err(not_now("a capture is running already"));
+        match open.acquisition {
+            Acquisition::Stopped => {}
+            Acquisition::Captured(_) => return Err(not_now("a capture is running already")),
+            Acquisition::Abandoned(_) => {
+                return Err(not_now(
+                    "acquisition failed to stop after the previous start",
+                ));
+            }
         }
         let pool = shared
             .slots
@@ -394,9 +428,6 @@ impl<D: CameraDriver> Session<D> {
                 "a time of {interval:?} between two readings of the pulses is too short, \
                  {shortest:?} is the shortest"
             )));
-        }
-        if let Acquisition::Abandoned = open.acquisition {
-            open.stop_acquisition()?;
         }
         let started = open.start_capture(&shared, pool, id, request);
         // Only a successful stop preserves permission to retry an unsettled baseline.
@@ -466,9 +497,14 @@ impl<D: CameraDriver> Session<D> {
         // First, because everything else can take long. A request to close has done this
         // already.
         let _ = self.shared.acknowledgement.send(Command::End);
-        if let Acquisition::Captured(capture) = &open.acquisition {
-            capture.expect_silence();
-        }
+        let earlier_stop = match &open.acquisition {
+            Acquisition::Stopped => Ok(()),
+            Acquisition::Abandoned(error) => Err(error.clone()),
+            Acquisition::Captured(capture) => {
+                capture.expect_silence();
+                Ok(())
+            }
+        };
         let triggers_stopped = untimed(outputs.turn_off(Output::Pulses));
         let grounded = untimed(outputs.turn_off(Output::ExportedPulses));
         let acquisition = open.abandon_capture();
@@ -491,9 +527,16 @@ impl<D: CameraDriver> Session<D> {
         };
         let released = cameras.close();
         Some(ReleaseReport {
-            triggers_stopped: triggers_stopped.and(grounded),
+            triggers_stopped: release_result([
+                ("stop triggers", triggers_stopped),
+                ("ground trigger output", grounded),
+            ]),
             acknowledgement_low,
-            released: acquisition.and(released),
+            released: release_result([
+                ("stop after failed start", earlier_stop),
+                ("stop on release", acquisition),
+                ("close cameras", released),
+            ]),
         })
     }
 }
@@ -586,11 +629,13 @@ impl<C: Cameras> Open<C> {
     /// Ends a capture whose counts nobody needs, and the acquisition.
     fn abandon_capture(&mut self) -> Result<(), CameraError> {
         if let Acquisition::Captured(mut capture) =
-            mem::replace(&mut self.acquisition, Acquisition::Abandoned)
+            mem::replace(&mut self.acquisition, Acquisition::Stopped)
         {
             capture.end();
         }
-        self.stop_acquisition()
+        self.cameras.stop_acquisition().inspect_err(|error| {
+            self.acquisition = Acquisition::Abandoned(error.clone());
+        })
     }
 
     /// After an error everything stays as it is, so that this can be tried again. No thread
