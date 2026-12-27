@@ -28,7 +28,9 @@ use std::{
 ///
 /// For a session it is also 1 if a recording is missing or failed without a
 /// file, or if a fault can concern one that calls itself valid. It is 0 for a
-/// session that has no end yet. Read `outcome` and `requests` in its JSON report.
+/// session that has no end yet, and for a directory without a `runtime.jsonl`,
+/// which is not the directory of a session. Read `outcome` and `requests` in its
+/// JSON report.
 #[derive(Debug, Args)]
 pub struct Arguments {
     /// A recording file, or the directory of one session

@@ -470,7 +470,8 @@ impl Log {
             Ok(opened) => opened,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 problems.warning(format!(
-                    "There is no {LOG_NAME}, so nothing tells what should be here"
+                    "There is no {LOG_NAME}. This is not the directory of a session, or its log \
+                     was removed. Give the directory that has {LOG_NAME}"
                 ));
                 return absent(Absence::Missing);
             }

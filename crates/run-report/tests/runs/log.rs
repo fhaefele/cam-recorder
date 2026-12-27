@@ -383,6 +383,9 @@ fn a_directory_without_a_log_proves_nothing() {
     let roles = report.recordings().iter().map(|file| file.role.as_str());
     assert_eq!(roles.collect::<Vec<_>>(), ["unexplained", "unexplained"]);
     assert_eq!(document(&report)["runtime"]["available"], false);
+    let advice = "This is not the directory of a session, or its log was removed. Give the \
+                  directory that has runtime.jsonl";
+    assert!(report.text().contains(advice), "{}", report.text());
 }
 
 #[test]
