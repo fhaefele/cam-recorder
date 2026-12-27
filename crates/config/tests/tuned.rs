@@ -146,6 +146,20 @@ fn the_same_settings_differ_at_most_in_the_noise_of_the_rate() {
     ] {
         assert!(!session.has_same_settings(&other));
     }
+
+    // An exposure of 10000 us fits only into the period of the slower rate.
+    let with_rate = |rate| {
+        let mut values = session.tuned_values();
+        values.frame_rate_hz = rate;
+        for camera in values.cameras.values_mut() {
+            camera.exposure_time_us = 10_000.0;
+        }
+        session.with_tuned_values(&values).unwrap()
+    };
+    let (fits, does_not) = (with_rate(99.999_999_95), with_rate(100.0));
+    assert!(!fits.has_same_settings(&does_not) && !does_not.has_same_settings(&fits));
+    // Both fit, or none does.
+    assert!(does_not.has_same_settings(&with_rate(100.000_000_05)));
 }
 
 #[test]

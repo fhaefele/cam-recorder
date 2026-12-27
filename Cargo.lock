@@ -364,7 +364,9 @@ dependencies = [
  "cam-recorder-config",
  "cam-recorder-events",
  "cam-recorder-model",
+ "cam-recorder-session-file",
  "proptest",
+ "tempfile",
 ]
 
 [[package]]

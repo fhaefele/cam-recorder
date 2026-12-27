@@ -117,7 +117,7 @@ impl FromStr for Field {
 /// A changed [`Field::PixelFormat`] concerns every camera. The orientation and the
 /// frames of a recording change nothing in a camera.
 pub fn changes(before: &Session, after: &Session) -> BTreeSet<Field> {
-    let is_same_rate = after.can_have_frame_rate(before.settings().hardware.frame_rate_hz);
+    let is_same_rate = after.has_frame_rate(before.settings().hardware.frame_rate_hz);
     let (before, after) = (before.tables(), after.tables());
     Field::all()
         .filter(|field| {

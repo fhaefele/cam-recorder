@@ -1,10 +1,11 @@
 //! Which settings fit the cameras, and what an attempt with them means.
 
-use cam_recorder_config::RequestedSession;
+use cam_recorder_config::{AppliedSession, CameraReadback, Readback, RequestedSession};
 use cam_recorder_model::{
     CameraName::{self, *},
     Orientation, PixelFormat, ReadoutRegion,
 };
+use cam_recorder_session_file::SessionFile;
 use cam_recorder_tuning::{
     CameraField, CameraOutcome, CameraSpeed, Conflict, Field, Problem, Suggestion, SuggestionKind,
     Trial, changes, check_draft, check_exposure, check_rate, from_upright, judge, nearest_region,
@@ -115,6 +116,100 @@ fn an_apply_changes_only_what_the_operator_changed() {
     );
     assert_eq!("camera4.roi".parse(), Ok(changed[2]));
     assert!("camera4.hardware_id".parse::<Field>().is_err());
+}
+
+#[test]
+fn a_rate_that_decides_about_a_timing_limit_is_a_change_in_both_directions() {
+    // A pulse of 10000 us fits only into the period of the slower rate.
+    let fast = session_with_pulse(10_000.0);
+    let mut values = fast.tuned_values();
+    values.frame_rate_hz = 99.999_999_95;
+    let slow = fast.with_tuned_values(&values).unwrap();
+    assert_eq!(slow.settings().timing_errors(), []);
+    assert_eq!(fast.settings().timing_errors().len(), 1);
+    let expected = [Field::FrameRate].into();
+    assert_eq!(changes(&slow, &fast), expected);
+    assert_eq!(changes(&fast, &slow), expected);
+}
+
+proptest! {
+    /// The file is written exactly if a page shows a change.
+    #[test]
+    fn a_save_and_a_draft_agree_about_changes(
+        rate in prop_oneof![1.0..900.0_f64, (1..900_u32).prop_map(f64::from)],
+        noise in prop_oneof![
+            -0.99e-9..0.99e-9_f64,
+            Just(1e-9),
+            Just(-1e-9),
+            -1e-15..1e-15_f64,
+            1.01e-9..2e-9_f64,
+        ],
+        which_period in any::<[bool; 2]>(),
+        near in proptest::array::uniform2(0..4_u8),
+        gain_db in prop_oneof![4 => Just(0.0), 1 => Just(2.0)],
+    ) {
+        let other_rate = rate * (1.0 + noise);
+        let time = |at: usize| {
+            let period = 1e6 / if which_period[at] { rate } else { other_rate };
+            match near[at] {
+                0 => period,
+                1 => period.next_down(),
+                2 => period.next_up(),
+                _ => period / 2.0,
+            }
+        };
+        let text = |rate: f64, gain_db: f64| {
+            format!(
+                "schema_version = 2\n[hardware]\nboard_serial = \"b\"\n\
+                 frame_rate_hz = {rate:?}\npulse_width_us = {:?}\n\
+                 [recording]\ndirectory = \"/srv/data\"\n\
+                 pre_trigger_frames = 3\npost_trigger_frames = 7\n\
+                 [camera]\nroi = [0, 0, 128, 64]\n\
+                 [camera1]\nhardware_id = \"cam-1\"\nexposure_time_us = {:?}\n\
+                 gain_db = {gain_db:?}\n\
+                 [camera2]\nhardware_id = \"cam-2\"\ngain_db = {gain_db:?}\n",
+                time(0),
+                time(1),
+            )
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.toml");
+        for (rate, other_rate) in [(rate, other_rate), (other_rate, rate)] {
+            let old = text(rate, 0.0);
+            std::fs::write(&path, &old).unwrap();
+            let file = SessionFile::read(&path).unwrap();
+            let applied = with_exact_readback(file.session(), other_rate, gain_db);
+            let is_same = changes(file.session(), &applied).is_empty();
+            prop_assert_eq!(changes(&applied, file.session()).is_empty(), is_same);
+            prop_assert_eq!(file.has(&applied), is_same);
+            prop_assert!(!is_same || (noise.abs() < 1.001e-9 && gain_db == 0.0));
+
+            let saved = file.save(&applied, std::time::SystemTime::now()).unwrap().file;
+            prop_assert_eq!(std::fs::read_to_string(&path).unwrap() == old, is_same);
+            prop_assert!(saved.has(&applied));
+            prop_assert!(changes(saved.session(), &applied).is_empty());
+        }
+    }
+}
+
+/// What a session has if the hardware takes this rate and this gain as they are.
+fn with_exact_readback(session: &RequestedSession, rate: f64, gain_db: f64) -> AppliedSession {
+    let settings = session.settings();
+    let cameras = settings.cameras.values().map(|camera| {
+        let mut own = camera.settings.clone();
+        own.gain_db = gain_db;
+        let readback = CameraReadback {
+            pixel_format: settings.pixel_format,
+            settings: own,
+        };
+        (camera.hardware_id.clone(), readback)
+    });
+    let readback = Readback {
+        frame_rate_hz: rate,
+        pulse_width_us: settings.hardware.pulse_width_us,
+        cameras: cameras.collect(),
+    };
+    session.applied(&readback).unwrap()
 }
 
 fn exposure_conflict(rate: f64, exposures: [f64; 3]) -> Option<Conflict> {

@@ -14,7 +14,9 @@ cam-recorder-events.workspace = true
 cam-recorder-model.workspace = true
 
 [dev-dependencies]
+cam-recorder-session-file.workspace = true
 proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
