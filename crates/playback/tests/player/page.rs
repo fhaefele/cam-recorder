@@ -1241,6 +1241,30 @@ fn a_tab_whose_recording_cannot_be_opened_opens_no_other() {
     assert_eq!(browser.run(selected), "Choose recording");
 }
 
+/// It does not know then which recording was selected last.
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_new_tab_that_gets_no_answer_selects_nothing() {
+    let change = "async (url, load) => (
+        url.startsWith('/api/recording?') && sessionStorage.getItem('fails')
+          ? failure('it is damaged') : load())";
+    let recordings = [Recording::simple(0), Recording::simple(120)];
+    let (_directory, mut browser) = start(|browser| with_answers(browser, change), &recordings);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    select_elsewhere(&mut browser, "clip-1.h5");
+    browser.run("sessionStorage.setItem('fails', 'yes')");
+    browser.run("history.replaceState(null, '')");
+    browser.reload();
+    browser.wait_for("document.querySelector('#recordings').options.length === 3");
+    thread::sleep(std::time::Duration::from_millis(500));
+    status(&mut browser, "Cannot display recording: it is damaged");
+    let selections = "window.asked.filter(url => url.startsWith('/api/selection')).length";
+    assert_eq!(browser.run(selections), 0);
+    browser.run("sessionStorage.removeItem('fails')");
+    browser.reload();
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+}
+
 /// Playback has gone on in the meantime, but nothing follows a failure.
 #[test]
 #[ignore = "needs a Chromium"]

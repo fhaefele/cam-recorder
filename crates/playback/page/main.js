@@ -375,12 +375,14 @@ say('Waiting for completed recordings');
 // A reload stays with its recording, a new tab takes the one selected last.
 const {collection_id, recording_id} = history.state?.recording ?? {};
 const isBound = recording_id !== undefined;
+let isNoneSelected = false;
 try {
   const first = await getJson('/api/recording', isBound ? {collection_id, recording_id} : {});
+  isNoneSelected = first === null;
   if (first) openRecording(first);
 } catch (problem) {
   if (isBound) showMissing(problem);
   else complain(`Cannot display recording: ${problem.message}`);
 }
-await collection.start(recording, {opensFirst: !isBound});
+await collection.start(recording, {opensFirst: isNoneSelected});
 $('startup').remove();
