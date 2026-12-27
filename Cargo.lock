@@ -499,6 +499,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-tuning-web"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "cam-recorder-session-file",
+ "cam-recorder-tuning",
+ "cam-recorder-web",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-viewer"
 version = "1.0.0-dev"
 dependencies = [
