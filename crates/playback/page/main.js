@@ -32,6 +32,8 @@ const stage = new Stage($('stage'), () => {
 const playhead = new Playhead({
   draw: frame => stage.draw(frame, playhead.source.order),
   changed: showPosition,
+  // Often the file was replaced, and then the list has a new entry for it.
+  failed: () => collection.refresh(),
 });
 const collection = new Collection({
   previous: $('previous-recording'),

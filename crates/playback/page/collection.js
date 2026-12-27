@@ -16,17 +16,20 @@ export class Collection {
     this.selected = null;
     this.entries = [];
     this.isOpening = false;
+    /** They are not opened again without being asked for. */
+    this.refused = new Set();
     this.timer = null;
     list.addEventListener('change', () => this.select(list.value));
     previous.addEventListener('click', () => this.select(this.neighbour(-1).id));
     next.addEventListener('click', () => this.select(this.neighbour(1).id));
-    document.addEventListener('visibilitychange', () => this.refresh());
   }
 
   /** `opened` is the recording that is shown already, or `null`. */
   async start(opened) {
     this.selected = opened?.recording_id ?? null;
     this.id = opened?.collection_id ?? null;
+    // Not before the open recording is known, or another one would be opened.
+    document.addEventListener('visibilitychange', () => this.refresh());
     await this.refresh();
   }
 
@@ -41,17 +44,22 @@ export class Collection {
   async select(id) {
     if (this.isOpening) return;
     this.isOpening = true;
+    let isOpen = false;
     this.arrange();
     try {
       const recording = await getJson('/api/selection', {id, collection_id: this.id}, {method: 'POST'});
       this.selected = recording.recording_id;
       this.error.textContent = '';
       this.open(recording);
+      isOpen = true;
     } catch (problem) {
+      this.refused.add(id);
       this.error.textContent = `Cannot open recording: ${problem.message}`;
     }
     this.isOpening = false;
     this.arrange();
+    // Often the file was replaced, and then the list has a new entry for it.
+    if (!isOpen) this.refresh();
   }
 
   /** Asks again as long as something can change and somebody is looking. */
@@ -83,7 +91,7 @@ export class Collection {
     this.arrange();
     const open = entries.find(({id}) => id === this.selected);
     if (open) this.rename(open.label);
-    const first = entries.find(({state}) => state === 'ready');
+    const first = entries.find(({id, state}) => state === 'ready' && !this.refused.has(id));
     if (this.selected === null && first) this.select(first.id);
   }
 

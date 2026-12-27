@@ -284,6 +284,52 @@ fn a_failure_stays_on_the_screen_if_an_adjustment_was_changed_just_before() {
     );
 }
 
+/// A file is copied again over the one that is listed.
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_replaced_recording_can_be_chosen_again_without_watching() {
+    let recordings = [Recording::simple(0), Recording::simple(50)];
+    let directory = tempfile::tempdir().unwrap();
+    let sources = write(directory.path(), &recordings);
+    let files = sources.files.clone();
+    let mut browser = Chromium::start();
+    browser.open(&serve(sources));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    // Nothing asks for the list any more after both are checked.
+    browser.wait_for("!document.querySelector('#recordings').textContent.includes('checking')");
+    let replace = |file: &Path, recording: &Recording| {
+        let new = file.with_extension("new");
+        recording.write(&new);
+        std::fs::write(file.with_file_name("runtime.jsonl"), recording.log(&new)).unwrap();
+        std::fs::rename(new, file).unwrap();
+    };
+    replace(&files[1], &Recording::simple(90));
+    browser.click("#next-recording");
+    let error = "document.querySelector('#collection-error').textContent";
+    browser.wait_for(&format!("{error}.includes('has replaced this recording')"));
+    browser.wait_for("!document.querySelector('#next-recording').disabled");
+    thread::sleep(std::time::Duration::from_millis(100));
+    browser.click("#next-recording");
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let first = image(&recordings[0].cameras[0], 90, 0);
+    assert_eq!(browser.run(SHOWN)[0], first);
+    assert_eq!(browser.run(error), "");
+
+    // Now the one that is open is overwritten, and every step says why.
+    let content = std::fs::read(&files[0]).unwrap();
+    std::fs::write(&files[1], content).unwrap();
+    for _ in 0..3 {
+        browser.press("ArrowRight");
+        browser.wait_for(
+            "/^Cannot display position \\d+: .*replaced/
+             .test(document.querySelector('#status').textContent)",
+        );
+    }
+    let open = "document.querySelector('#recordings').selectedOptions[0].text";
+    browser.wait_for(&format!("{open} === 'Choose recording'"));
+}
+
 #[test]
 #[ignore = "needs a Chromium"]
 fn a_single_image_is_not_played() {
@@ -725,4 +771,34 @@ fn nothing_comes_from_elsewhere_and_nothing_is_out_of_reach() {
             assert_eq!(browser.run(hidden), json!([]), "{width} {layout}");
         }
     }
+}
+
+/// Somebody looks at the tab again before it knows its recording.
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_restored_tab_keeps_its_recording() {
+    let recordings = [Recording::simple(0), Recording::simple(120)];
+    let directory = tempfile::tempdir().unwrap();
+    let url = serve(write(directory.path(), &recordings));
+    let mut browser = Chromium::start();
+    browser.prepare(
+        "const load = window.fetch;
+         window.asked = [];
+         window.fetch = async (url, options) => {
+           window.asked.push(url);
+           if (url.startsWith('/api/recording')) {
+             document.dispatchEvent(new Event('visibilitychange'));
+             await new Promise(done => setTimeout(done, 300));
+           }
+           return load(url, options);
+         };",
+    );
+    browser.open(&url);
+    browser.click("#next-recording");
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+    browser.reload();
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let selections = "window.asked.filter(url => url.startsWith('/api/selection')).length";
+    assert_eq!(browser.run(selections), 0);
 }

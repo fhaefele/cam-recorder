@@ -13,10 +13,14 @@ const MAX_LOADING = 3;
  * is kept.
  */
 export class Playhead {
-  /** `draw(frame)` puts a frame on the screen. */
-  constructor({draw, changed}) {
+  /**
+   * `draw(frame)` puts a frame on the screen, and `failed()` is called when one
+   * could not be loaded.
+   */
+  constructor({draw, changed, failed}) {
     this.draw = draw;
     this.changed = changed;
+    this.failed = failed;
     this.rate = 30;
     this.close();
   }
@@ -167,6 +171,7 @@ export class Playhead {
     this.wanted = this.requested = position;
     this.failure = {position, message: problem.message};
     this.changed();
+    this.failed();
   }
 
   commit(frame, look) {
