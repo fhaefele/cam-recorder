@@ -8,13 +8,15 @@ use std::{
 use cam_recorder_camera_protocol::{FromCameras, ReleaseReport, Role};
 
 use crate::{
-    CameraProgram, Exit, Limits, Output, StartError,
+    CameraProgram, Exit, LaunchId, Limits, Output, StartError,
     child::{Child, Stuck},
 };
 
 /// What the cleanup after a camera process has reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CleanUpEnd {
+    /// The camera process this report follows, if any. Discovery has no capture.
+    pub launch: Option<LaunchId>,
     /// Without a report, the reason for the operator.
     pub report: Result<ReleaseReport, String>,
     pub output: Output,
@@ -39,6 +41,7 @@ impl CleanUpEnd {
 
     pub(crate) fn failed(reason: String) -> Self {
         Self {
+            launch: None,
             report: Err(reason),
             output: Output::default(),
         }
@@ -55,11 +58,16 @@ impl CleanUp {
         program: &CameraProgram,
         limits: &Limits,
         device: &Arc<File>,
+        launch: Option<LaunchId>,
     ) -> Result<Self, Box<CleanUpEnd>> {
         let (program, limits, device) = (program.clone(), limits.clone(), Arc::clone(device));
         let thread = thread::Builder::new().name("camera cleanup".to_owned());
         thread
-            .spawn(move || clean_up(&program, &limits, &device))
+            .spawn(move || {
+                let (mut end, stuck) = clean_up(&program, &limits, &device);
+                end.launch = launch;
+                (end, stuck)
+            })
             .map(Self)
             .map_err(|error| {
                 Box::new(CleanUpEnd::failed(format!(
@@ -97,6 +105,7 @@ fn clean_up(
         _ => Err(answer.failure("the cleanup of the cameras")),
     };
     let end = CleanUpEnd {
+        launch: None,
         report,
         output: child.output(),
     };

@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 use cam_recorder_camera_protocol::{BoundaryReading, CameraError, CaptureEnd};
 use cam_recorder_events::{
     AcquisitionStopped, ErrorType, EventBody, Fault, FaultEvidence, FrameIdSource, Lifecycle,
-    LifecycleState, RequestGate, SkippedFrameTriggers,
+    LifecycleState, RequestGate, SkippedFrameTriggers, StopReason,
 };
 use cam_recorder_segments::NoFinalCounts;
 use cam_recorder_timing::QuietBoundary;
 
 use super::{Phase, acquisition_error, lost_images};
 use crate::{
-    core::{Closed, Core, Problem, faults::Found},
+    core::{Closed, Core, Disposition, Problem, faults::Found},
     counters::events_since,
     resources,
 };
@@ -25,7 +25,14 @@ impl Core {
         }
         match result {
             Ok(end) => {
-                if end.triggers_stopped.is_err() || end.acquisition_stopped.is_err() {
+                if let Err(error) = end
+                    .triggers_stopped
+                    .as_ref()
+                    .and(end.acquisition_stopped.as_ref())
+                {
+                    if self.managed {
+                        self.fail(ErrorType::Hardware, format!("Camera stop failed: {error}"));
+                    }
                     self.shorten_pulse();
                 }
                 self.capture_ended(&end);
@@ -39,6 +46,9 @@ impl Core {
             // There was nothing to stop, because the start had failed.
             Err(error) => {
                 self.capture.early.clear();
+                if self.managed {
+                    self.fail(ErrorType::Hardware, error.to_string());
+                }
                 self.end_acquisition(Err(error.to_string()), Vec::new());
             }
         }
@@ -63,6 +73,10 @@ impl Core {
     /// Judges what the pulses, the images and the board have counted.
     fn capture_ended(&mut self, end: &CaptureEnd) {
         self.capture.early.clear();
+        if !self.capture.selecting {
+            self.capture.phase = Phase::Ended;
+            return;
+        }
         let mut found = Vec::new();
         let unread = if end.has_last_counters {
             self.capture.counters.unread(&self.cameras)
@@ -87,6 +101,9 @@ impl Core {
     fn end_acquisition(&mut self, counts: Result<QuietBoundary, String>, mut found: Vec<Found>) {
         self.capture.phase = Phase::Ended;
         let capture = self.capture.id;
+        if !self.capture.selecting {
+            return;
+        }
         let Some(selector) = &mut self.selector else {
             return;
         };
@@ -167,7 +184,7 @@ impl Core {
             let misses_answers = self.capture.counters.misses_answers(index);
             if delivered >= generated {
                 if misses_answers && self.capture.deliveries.losses[index] == 0 {
-                    self.notices.push(format!(
+                    self.acquisition_notice(format!(
                         "Camera {id} did not confirm every Frame Trigger, but every image of it \
                          came. Check its cable, connector and port."
                     ));
@@ -200,12 +217,22 @@ impl Core {
 
     /// The camera process does not answer any more. What it had sent decides about the
     /// recordings, so nothing is judged before all of it was read.
-    pub(in crate::core) fn capture_lost(&mut self, reason: &str) {
-        self.capture.lost.get_or_insert_with(|| reason.to_owned());
+    pub(in crate::core) fn capture_lost(&mut self, reason: &str, delivery: bool) {
+        if self.can_recover() && delivery && self.capture.phase == Phase::Running {
+            self.disposition = Disposition::Recovering;
+            self.ready_since = None;
+        } else if self.managed {
+            self.fail(ErrorType::Hardware, reason.to_owned());
+        } else {
+            self.close_gate();
+        }
+        self.capture
+            .lost
+            .get_or_insert_with(|| (self.now, reason.to_owned()));
     }
 
     pub(in crate::core) fn capture_closed(&mut self, closed: Closed) {
-        let reason = self.capture.lost.clone();
+        let reason = self.capture.lost.clone().map(|(_, reason)| reason);
         if !self.capture.has_ended() {
             let reason = reason.unwrap_or_else(|| "the cameras were closed too early".into());
             // Without the start nobody knows what these belong to.
@@ -217,21 +244,29 @@ impl Core {
             self.found(vec![fault]);
             // Nobody could tell the camera process to stop, but its images have ended. Without
             // this the comparison would wait for more of them.
-            if let Some(selector) = &mut self.selector {
+            if let Some(selector) = self.selector.as_mut().filter(|_| self.capture.selecting) {
                 selector.stop_generator(self.now, || ());
             }
             self.end_acquisition(Err(reason), Vec::new());
         } else if let Some(reason) = reason {
+            self.request_shutdown(StopReason::IntegrityFault);
             self.fail(
                 ErrorType::Hardware,
                 format!("The cameras could not be closed as usual: {reason}"),
             );
         }
-        self.close_gate();
+        if self.disposition != Disposition::Recovering {
+            self.close_gate();
+        }
         self.refuse_pending();
-        self.end_pulse();
+        self.end_pulse(&closed);
         self.log_acquisition_stopped(&closed);
+        self.set_outputs(closed);
+    }
+
+    pub(in crate::core) fn set_outputs(&mut self, closed: Closed) {
         if !closed.is_safe() {
+            self.close_gate();
             self.outputs_unsafe();
         }
         self.closed = Some(closed);
@@ -249,7 +284,7 @@ impl Core {
         let kind = ErrorType::Hardware;
         self.problem = Some(Problem { kind, message });
         // No advice about lost images takes its place.
-        self.has_advice = true;
+        self.fault_needs_advice = false;
     }
 
     fn log_acquisition_stopped(&mut self, closed: &Closed) {

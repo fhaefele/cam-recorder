@@ -7,18 +7,19 @@
 
 mod acknowledgement;
 mod acquisition;
-mod faults;
+pub(crate) mod faults;
 mod publication;
+mod recovery;
 mod requests;
 
 use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
 
-use cam_recorder_camera_protocol::{CameraError, StartCapture, StopCapture, SwitchError};
+use cam_recorder_camera_protocol::{CameraError, Opened, StartCapture, StopCapture, SwitchError};
 use cam_recorder_camera_supervisor::Event as CameraEvent;
 use cam_recorder_events::{
     AcknowledgementOutput, CameraTiming, Capacity, ErrorType, Event, EventBody, Fault, HostNanos,
-    Lifecycle, LifecycleState, PublicationMonitor, RecordingSummary, RequestGate, SessionFailure,
-    ShutdownComplete, ShutdownRequested, StopReason, Stopped, TriggerEligibility,
+    Lifecycle, LifecycleState, Notice, PublicationMonitor, RecordingSummary, RequestGate,
+    SessionFailure, ShutdownComplete, ShutdownRequested, StopReason, Stopped, TriggerEligibility,
 };
 use cam_recorder_requests::{Input, StopCause};
 use cam_recorder_segments::{Selector, State};
@@ -80,13 +81,21 @@ pub(crate) struct Closed {
 }
 
 impl Closed {
+    pub fn unknown() -> Self {
+        Self {
+            frame_triggers_stopped: None,
+            acknowledgement: AcknowledgementOutput::Unknown,
+        }
+    }
+
     /// Whether nothing is switched on any more, or never was.
     pub fn is_safe(&self) -> bool {
-        match self.acknowledgement {
-            AcknowledgementOutput::NotOpened => true,
-            AcknowledgementOutput::Low => self.frame_triggers_stopped == Some(true),
-            _ => false,
-        }
+        self.acknowledgement == AcknowledgementOutput::NotOpened || self.outputs_off()
+    }
+
+    fn outputs_off(&self) -> bool {
+        self.acknowledgement == AcknowledgementOutput::Low
+            && self.frame_triggers_stopped == Some(true)
     }
 }
 
@@ -96,17 +105,25 @@ pub struct Outcome {
     pub summary: RecordingSummary,
     /// The valid and invalid recordings in the order of their acceptance.
     pub recordings: Vec<String>,
-    /// The first thing that went wrong with the session itself.
+    /// The failure that determines the session status.
     pub problem: Option<Problem>,
-    /// What the operator should know, although the recordings do not depend on it.
+    /// Warnings still to show at shutdown, including every late invalidation.
     pub notices: Vec<String>,
     /// Recordings that nobody has finished, with the paths of their files.
     pub unfinished: Vec<String>,
     pub pauses: Pauses,
 }
 
+/// What the caller should do after capture and while the cameras are closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    Recording,
+    Recovering,
+    Stopping,
+}
+
 pub(crate) struct Core {
-    plan: Plan,
+    pub(crate) plan: Plan,
     cameras: Cameras,
     /// This program and the camera process.
     processes: Vec<u32>,
@@ -138,15 +155,26 @@ pub(crate) struct Core {
 
     /// The faults of this acquisition, each once.
     faults: Vec<Fault>,
-    /// No request is accepted any more.
-    is_closed: bool,
+    /// Last acquisition for which we logged a shutdown request. A process loss closes
+    /// the gate earlier, while its queued events still have to be judged.
+    shutdown_requested: Option<NonZeroU64>,
+    pub disposition: Disposition,
+    /// The caller can replace an acquisition and wants interrupted windows cut.
+    pub managed: bool,
+    recovery: Option<recovery::Recovery>,
+    /// The operator ended an episode while more camera evidence could still arrive.
+    recovery_cancelled: bool,
     /// The first reason was a recording that could not be written.
     writer_failed: bool,
+    /// Starts when the cameras close. A recovery keeps the same wait until it rearms.
+    writer_wait_since: Option<HostNanos>,
+    check_writers_at: HostNanos,
     problem: Option<Problem>,
     notices: Vec<String>,
-    /// Whether `problem` is about a fault, and whether it says what to do.
-    is_fault_shown: bool,
-    has_advice: bool,
+    /// One warning per published or possibly published recording refuted later.
+    invalidated: Vec<String>,
+    /// A later explanation can improve the first fault, never another failure.
+    fault_needs_advice: bool,
     pauses: Pauses,
     input_pauses: InputPauses,
 
@@ -155,7 +183,9 @@ pub(crate) struct Core {
     /// while they are collected, whatever else the session does in that time.
     ready_since: Option<HostNanos>,
     eligible: bool,
-    closed: Option<Closed>,
+    /// The last retirement, superseded while a replacement is opening.
+    pub(crate) closed: Option<Closed>,
+    pub(crate) opening: bool,
     is_over: bool,
 }
 
@@ -189,18 +219,25 @@ impl Core {
             kept: Vec::new(),
             summary: RecordingSummary::default(),
             faults: Vec::new(),
-            is_closed: false,
+            shutdown_requested: None,
+            disposition: Disposition::Recording,
+            managed: false,
+            recovery: None,
+            recovery_cancelled: false,
             writer_failed: false,
+            writer_wait_since: None,
+            check_writers_at: now,
             problem: None,
             notices: Vec::new(),
-            is_fault_shown: false,
-            has_advice: false,
+            invalidated: Vec::new(),
+            fault_needs_advice: false,
             pauses: Pauses::default(),
             input_pauses: InputPauses::default(),
             shown: None,
             ready_since: None,
             eligible: false,
             closed: None,
+            opening: false,
             is_over: false,
         })
     }
@@ -223,9 +260,9 @@ impl Core {
 
     /// The camera process is of no use any more. What it had sent can still come, until
     /// [`cameras_closed`](Self::cameras_closed).
-    pub fn camera_failed(&mut self, reason: &str, now: HostNanos) {
+    pub fn camera_failed(&mut self, reason: &str, delivery: bool, now: HostNanos) {
         self.advance(now);
-        self.capture_lost(reason);
+        self.capture_lost(reason, delivery);
         self.settle();
     }
 
@@ -241,7 +278,7 @@ impl Core {
             }
             // The pulse ends by itself, and the request has a deadline.
             CameraOrder::LowerAcknowledgement | CameraOrder::FindBoundary(_) => {}
-            CameraOrder::Start(_) | CameraOrder::Stop(_) => self.capture_lost(&reason),
+            CameraOrder::Start(_) | CameraOrder::Stop(_) => self.capture_lost(&reason, false),
         }
         self.settle();
     }
@@ -250,7 +287,48 @@ impl Core {
     pub fn cameras_closed(&mut self, closed: Closed, now: HostNanos) {
         self.advance(now);
         self.capture_closed(closed);
+        self.writer_wait_since.get_or_insert(self.now);
         self.settle();
+        if self.disposition == Disposition::Recovering {
+            self.replacing();
+        }
+    }
+
+    /// An unsuccessful open has no acquisition or recordings of its own.
+    pub fn opening_closed(&mut self, closed: Closed, now: HostNanos) {
+        self.advance(now);
+        self.opening = false;
+        self.set_outputs(closed);
+        self.settle();
+    }
+
+    pub fn restart(
+        &mut self,
+        opened: &Opened,
+        process: u32,
+        request: Option<&cam_recorder_camera_protocol::OpenRequest>,
+        route: &cam_recorder_events::AcknowledgementRoute,
+        now: HostNanos,
+    ) -> Result<(), PlanError> {
+        self.advance(now);
+        if self.disposition != Disposition::Recovering || !self.opening {
+            return Err(PlanError::NotRecovering);
+        }
+        if !route.validated || route != &self.plan.route {
+            return Err(PlanError::ChangedHardware);
+        }
+        self.plan.revision.check_request(request)?;
+        self.cameras = Cameras::reopened(&self.plan.revision, &self.plan.opened, opened)?;
+        self.processes[1] = process;
+        let id = CaptureId(self.capture.id.0 + 1);
+        self.capture = Capture::new(id, &self.cameras, self.plan.revision.settings(), self.now);
+        self.pauses.last_group = None;
+        self.faults.clear();
+        self.kept.clear();
+        self.shown = None;
+        self.opening = false;
+        self.closed = None;
+        Ok(())
     }
 
     pub fn input(&mut self, input: Input, now: HostNanos) {
@@ -286,6 +364,16 @@ impl Core {
     pub fn writer(&mut self, number: u64, answer: WriterAnswer, now: HostNanos) {
         self.advance(now);
         self.writer_answered(number, answer);
+        // An older writer can finish while a stopped session still collects images.
+        if let Some(since) = &mut self.writer_wait_since {
+            *since = self.now;
+        }
+        self.settle();
+    }
+
+    /// A turn between acquisitions, with no camera queue to drain.
+    pub fn service(&mut self, now: HostNanos) {
+        self.advance(now);
         self.settle();
     }
 
@@ -297,10 +385,12 @@ impl Core {
         self.advance(now);
         // A request whose time is over must not be accepted although everything is there now.
         self.expire_pending();
+        self.watch_writers();
         // The stop flag may precede the stop message. Keep servicing deadlines
         // (including the last acknowledgement) even while acceptance is blocked.
         if can_commit {
             self.start_if_waiting();
+            self.reopen();
             self.decide_pending();
         }
         self.settle();
@@ -324,6 +414,16 @@ impl Core {
         self.settle();
     }
 
+    pub fn may_start(&self, process: u32) -> bool {
+        self.closed.is_none()
+            && self.processes[1] == process
+            && (self.capture.waiting() || self.is_stopping())
+    }
+
+    pub fn camera_lost(&self) -> bool {
+        self.capture.is_lost()
+    }
+
     /// Whether the cameras are needed no longer.
     pub fn can_close_cameras(&self) -> bool {
         let is_captured = |one: &Recording| matches!(one.stage, Stage::Captured(_));
@@ -343,8 +443,33 @@ impl Core {
         self.recordings.iter().filter(|r| !r.has_result()).count()
     }
 
+    pub fn writer_time_left(&self, now: HostNanos) -> Option<Duration> {
+        let since = self.writer_wait_since?;
+        let elapsed = Duration::from_nanos(now.0.saturating_sub(since.0));
+        let limits = &self.plan.limits;
+        let seconds = self.unwritten_bytes() / limits.written_bytes_per_second.max(1);
+        (limits.writers + Duration::from_secs(seconds)).checked_sub(elapsed)
+    }
+
+    fn watch_writers(&mut self) {
+        if self.recordings.is_empty() || self.disposition == Disposition::Recording {
+            self.writer_wait_since = None;
+        } else if self.disposition == Disposition::Recovering
+            && self.writer_wait_since.is_some()
+            && self.now >= self.check_writers_at
+        {
+            self.check_writers_at = HostNanos(self.now.0.saturating_add(1_000_000_000));
+            if self.writer_time_left(self.now).is_none() {
+                self.fail(
+                    ErrorType::Publication,
+                    "The writers made no progress during recovery.".into(),
+                );
+            }
+        }
+    }
+
     /// Bytes of images that are not written yet.
-    pub fn unwritten_bytes(&self) -> u64 {
+    fn unwritten_bytes(&self) -> u64 {
         let settings = self.plan.revision.settings();
         let format = settings.pixel_format;
         let images = settings.cameras.values().map(|camera| {
@@ -393,37 +518,52 @@ impl Core {
             self.fail(ErrorType::Publication, reason);
         }
         self.report_handoffs();
-        if let Some(Problem { kind, message }) = self.problem.clone() {
+        if let Some(Problem { kind, message }) = self.terminal_problem() {
             self.log(EventBody::Failure(SessionFailure {
                 error_type: kind,
                 message,
                 diagnostic: None,
             }));
         }
-        let closed = self.closed.clone();
         self.log(EventBody::ShutdownComplete(ShutdownComplete {
             summary: self.summary,
-            stopped: Stopped {
-                acknowledgement_output: closed
-                    .as_ref()
-                    .map_or(AcknowledgementOutput::Unknown, |closed| {
-                        closed.acknowledgement.clone()
-                    }),
-                frame_triggers_stopped: closed.and_then(|closed| closed.frame_triggers_stopped),
-                outstanding_segments: unfinished.len() as u64,
-            },
+            stopped: self.stopped_outputs(unfinished.len()),
         }));
         self.is_over = true;
         self.unfinished = unfinished;
     }
 
+    fn stopped_outputs(&self, outstanding: usize) -> Stopped {
+        let closed = self.closed.as_ref();
+        Stopped {
+            acknowledgement_output: closed.map_or(AcknowledgementOutput::Unknown, |one| {
+                one.acknowledgement.clone()
+            }),
+            frame_triggers_stopped: closed.and_then(|one| one.frame_triggers_stopped),
+            outstanding_segments: outstanding as u64,
+        }
+    }
+
+    /// A late invalidation matters even after successful recovery. It must not
+    /// hide a later failure, including one while writing the last log events.
+    fn terminal_problem(&self) -> Option<Problem> {
+        self.problem.clone().or_else(|| {
+            self.invalidated.first().map(|message| Problem {
+                kind: ErrorType::Acquisition,
+                message: message.clone(),
+            })
+        })
+    }
+
     pub fn outcome(mut self) -> Outcome {
+        let problem = self.terminal_problem();
+        self.notices.extend(self.invalidated);
         self.notices.extend(self.input_pauses.notice());
         self.stored.sort();
         Outcome {
             summary: self.summary,
             recordings: self.stored.into_iter().map(|(_, path)| path).collect(),
-            problem: self.problem,
+            problem,
             notices: self.notices,
             unfinished: self.unfinished,
             pauses: self.pauses,
@@ -433,6 +573,16 @@ impl Core {
     /// Time does not go back for the events of a session.
     fn advance(&mut self, now: HostNanos) {
         self.now = self.now.max(now);
+    }
+
+    /// A managed session can replace cameras indefinitely. Report their advice
+    /// in its own acquisition instead of collecting it until the last shutdown.
+    fn acquisition_notice(&mut self, message: String) {
+        if self.managed {
+            self.log(EventBody::Notice(Notice { message }));
+        } else {
+            self.notices.push(message);
+        }
     }
 
     /// Nothing comes after `shutdown-complete`.
@@ -451,41 +601,76 @@ impl Core {
     /// No further request is accepted. An open capture goes on. Only the first reason
     /// counts.
     fn stop(&mut self, reason: StopReason) {
-        if self.is_closed {
+        if self.is_stopping() {
             return;
         }
-        self.log(EventBody::ShutdownRequested(ShutdownRequested { reason }));
         self.close_gate();
+        self.cancel_recovery(&reason);
+        self.request_shutdown(reason);
+    }
+
+    fn request_shutdown(&mut self, reason: StopReason) {
+        if self.shutdown_requested != Some(self.acquisition) {
+            self.shutdown_requested = Some(self.acquisition);
+            self.log(EventBody::ShutdownRequested(ShutdownRequested { reason }));
+        }
+    }
+
+    fn can_recover(&self) -> bool {
+        self.managed && self.plan.revision.settings().recording.auto_recovery && !self.is_stopping()
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.disposition == Disposition::Stopping
+    }
+
+    fn gate_closed(&self) -> bool {
+        self.disposition != Disposition::Recording
     }
 
     fn close_gate(&mut self) {
-        self.is_closed = true;
+        self.disposition = Disposition::Stopping;
+        self.ready_since = None;
         if let Some(selector) = &mut self.selector {
             selector.stop();
         }
     }
 
-    /// Ends the session because of something that no reason of a stop names.
+    /// Stop accepting requests and retain any secondary errors for the operator.
     fn fail(&mut self, kind: ErrorType, message: String) {
         self.close_gate();
-        if self.problem.is_none() {
-            self.problem = Some(Problem { kind, message });
-        } else {
+        // A failed publication determines the status even if another error
+        // stopped the cameras first. Unknown outputs still require attention.
+        let unsafe_outputs = self.closed.as_ref().is_some_and(|end| !end.is_safe());
+        if let Some(earlier) = &self.problem
+            && (kind != ErrorType::Publication
+                || earlier.kind == ErrorType::Publication
+                || unsafe_outputs)
+        {
             self.notices.push(message);
+            return;
         }
+        if let Some(earlier) = self.problem.replace(Problem { kind, message }) {
+            self.notices.push(earlier.message);
+        }
+        self.fault_needs_advice = false;
     }
 
     /// Does everything that has become possible.
     fn settle(&mut self) {
-        if self.is_closed {
+        if self.gate_closed() {
             self.refuse_pending();
         }
         self.expire_pending();
-        self.stop_pulses_if_done();
+        if self.is_stopping() {
+            self.stop_pulses();
+        }
         self.check_last_pulse();
         self.hand_over();
         self.permit();
         self.free_slots();
+        self.watch_writers();
+        self.check_recovery();
         self.watch_history();
         self.show_state();
         self.report_handoffs();
@@ -494,6 +679,10 @@ impl Core {
     /// Notes since when requests count. The state that is shown does not tell this, because
     /// a full session is busy for the operator whether or not its history is full.
     fn watch_history(&mut self) {
+        if self.gate_closed() {
+            self.ready_since = None;
+            return;
+        }
         match self.selector.as_ref().map(Selector::state) {
             Some(State::Armed) if self.capture.watches_input() => {
                 self.ready_since.get_or_insert(self.now);
@@ -504,7 +693,7 @@ impl Core {
         }
     }
 
-    fn capacity(&self) -> Capacity {
+    pub fn capacity(&self) -> Capacity {
         match &self.selector {
             Some(selector) => selector.capacity(),
             None => {
@@ -518,7 +707,14 @@ impl Core {
     }
 
     fn state(&self) -> Option<LifecycleState> {
-        if self.is_closed || !self.capture.is_wanted() {
+        if self.filling() {
+            return Some(if self.waiting_for_slot() {
+                LifecycleState::WriterBusy
+            } else {
+                LifecycleState::Arming
+            });
+        }
+        if self.gate_closed() || !self.capture.is_wanted() {
             return None;
         }
         let Some(selector) = &self.selector else {
@@ -544,7 +740,11 @@ impl Core {
             && self.shown.as_ref() != Some(&state)
         {
             self.shown = Some(state.clone());
-            let gate = (state == LifecycleState::Armed).then_some(RequestGate::Open);
+            let gate = match state {
+                LifecycleState::Armed => Some(RequestGate::Open),
+                _ if self.filling() => Some(RequestGate::Closed),
+                _ => None,
+            };
             self.log(EventBody::Lifecycle(Lifecycle {
                 state,
                 request_gate: gate,
@@ -553,7 +753,7 @@ impl Core {
         let recording = &self.plan.revision.settings().recording;
         let has_input = recording.keyboard_enabled || recording.front_gpio_enabled;
         let selector = self.selector.as_ref();
-        let is_ready = !self.is_closed && self.capture.watches_input();
+        let is_ready = !self.gate_closed() && self.capture.watches_input();
         let eligible = is_ready && selector.is_some_and(Selector::is_eligible);
         if has_input && eligible != self.eligible {
             self.eligible = eligible;

@@ -189,6 +189,12 @@ impl<H> Selector<H> {
         }
     }
 
+    /// Whether settling and the fresh pre-trigger window are complete, even
+    /// while admission is closed for recovery.
+    pub fn history_ready(&self) -> bool {
+        self.acquisition.is_ready()
+    }
+
     /// Whether a request that is detected now would be admitted.
     pub fn is_eligible(&self) -> bool {
         self.obstacle(None).is_none()

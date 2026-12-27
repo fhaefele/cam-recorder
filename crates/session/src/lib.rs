@@ -56,7 +56,12 @@
 //! # Faults
 //!
 //! The pulses are stopped at the first fault. What was accepted and can be proven is finished,
-//! and the session ends. To start the cameras again instead is not possible yet.
+//! and the session ends by default. With [recovery enabled](Session::enable_recovery),
+//! [retire](Session::retire) each acquisition after cleanup. While waiting to open, call
+//! [service](Session::service). Register each process with [opening](Session::opening)
+//! before asking it to open cameras. Check [disposition](Session::disposition) before every open
+//! and start. [Restart](Session::restart) checks the replacement before pool handover.
+//! [Finish](Session::finish_retired) once after the final retirement.
 //!
 //! # What connects here later
 //!
@@ -75,7 +80,7 @@ mod resources;
 mod run;
 mod writers;
 
-pub use core::{Outcome, Pauses, Problem};
+pub use core::{Disposition, Outcome, Pauses, Problem};
 pub use plan::{Limits, Plan, PlanError, Revision};
 pub use run::{Ended, EventSink, Report, Session};
 

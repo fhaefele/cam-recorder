@@ -10,7 +10,11 @@ pub(crate) struct Trouble {
 /// consistent all the same.
 #[derive(Default)]
 pub(super) struct Troubles {
-    /// The first error with which the session says it ended.
+    /// The operator may have to switch the board off.
+    outputs: Option<Trouble>,
+    /// A failed publication takes precedence over an interrupted recovery.
+    publication: Option<Trouble>,
+    /// The first other error with which the session says it ended.
     error: Option<Trouble>,
     /// Why the session stopped, if something could not be written or if nobody but
     /// itself ended its recovery.
@@ -30,20 +34,37 @@ impl Troubles {
             ErrorType::Resources => Outcome::ResourcesUnavailable,
             _ => Outcome::RecordingFailed,
         };
-        self.error.get_or_insert_with(|| Trouble {
+        let error = Trouble {
             outcome,
+            reason: format!("the session ended with an error: {message}"),
+        };
+        if outcome == Outcome::PublicationFailed {
+            self.publication = Some(error);
+        } else {
+            self.error.get_or_insert(error);
+        }
+    }
+
+    /// The episode has no error type. A terminal failure can say what ended it.
+    pub fn recovery_failed(&mut self, message: &str) {
+        self.stop.get_or_insert_with(|| Trouble {
+            outcome: Outcome::AcquisitionFailed,
             reason: format!("the session ended with an error: {message}"),
         });
     }
 
     /// Only a recording or the log that could not be written is trouble.
     pub fn stop_with(&mut self, reason: &StopReason) {
-        let (outcome, what) = match reason {
-            StopReason::WriterFailure => (Outcome::PublicationFailed, "a recording"),
-            StopReason::LogFailure => (Outcome::RecordingFailed, "its log"),
+        let (slot, outcome, what) = match reason {
+            StopReason::WriterFailure => (
+                &mut self.publication,
+                Outcome::PublicationFailed,
+                "a recording",
+            ),
+            StopReason::LogFailure => (&mut self.stop, Outcome::RecordingFailed, "its log"),
             _ => return,
         };
-        self.stop.get_or_insert_with(|| Trouble {
+        slot.get_or_insert_with(|| Trouble {
             outcome,
             reason: format!("the session stopped because {what} could not be written"),
         });
@@ -64,6 +85,13 @@ impl Troubles {
         });
     }
 
+    pub fn outputs_unsafe(&mut self, reason: String) {
+        self.outputs.get_or_insert(Trouble {
+            outcome: Outcome::RecordingFailed,
+            reason,
+        });
+    }
+
     pub fn shut_down_with(&mut self, reason: String) {
         self.shutdown.get_or_insert(Trouble {
             outcome: Outcome::RecordingFailed,
@@ -74,7 +102,14 @@ impl Troubles {
     /// What explains the most. A session that stopped because of a disk had no
     /// time to recover its cameras.
     pub fn first(&self) -> Option<&Trouble> {
-        let all = [&self.error, &self.stop, &self.fault, &self.shutdown];
+        let all = [
+            &self.outputs,
+            &self.publication,
+            &self.error,
+            &self.stop,
+            &self.fault,
+            &self.shutdown,
+        ];
         all.into_iter().find_map(Option::as_ref)
     }
 }
