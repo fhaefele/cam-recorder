@@ -360,6 +360,29 @@ fn a_failed_camera_close_ends_recovery_before_reopening() {
 }
 
 #[test]
+fn an_unsafe_close_preserves_the_missing_camera_reason_without_retrying() {
+    let mut rig = Rig::damaged_image();
+    let missing = vec!["synthetic-1".into()];
+    rig.reopen(Script {
+        absent: missing.clone(),
+        faults: vec![PlannedFault::new(
+            Step::MakeSafe,
+            Fault::Fail("could not stop outputs".into()),
+        )],
+        ..Script::default()
+    });
+    terminal(&rig, 3, "hardware_unavailable", 1);
+    let reason = CameraError::CamerasMissing { missing }.to_string();
+    let log = rig.log();
+    assert!(
+        events(&log, "notice")
+            .iter()
+            .any(|e| e["message"] == reason),
+        "{log:?}"
+    );
+}
+
+#[test]
 fn a_failed_release_takes_precedence_over_the_failed_open() {
     let mut rig = Rig::damaged_image();
     rig.reopen(Script {

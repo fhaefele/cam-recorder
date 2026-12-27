@@ -114,12 +114,16 @@ impl Recovery {
                 Opening::Retry(reason) => Some(reason),
                 _ => None,
             };
-            let Ok(returned) = retired else {
-                break;
+            let returned = match retired {
+                Ok(images) if continuing(session, controls) => images,
+                _ => {
+                    // There will be no retry event to carry the open error.
+                    if let Some(message) = retry {
+                        session.announce(EventBody::Notice(Notice { message }));
+                    }
+                    break;
+                }
             };
-            if !continuing(session, controls) {
-                break;
-            }
             let Some(images) = returned.or(pool.take()) else {
                 fail(
                     session,
