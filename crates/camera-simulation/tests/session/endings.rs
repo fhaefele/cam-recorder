@@ -3,7 +3,7 @@
 use std::{fs, time::Duration};
 
 use cam_recorder_camera_simulation::{Fault, PlannedFault, Step};
-use cam_recorder_events::{ErrorType, EventBody, StopReason};
+use cam_recorder_events::{AcknowledgementPhase, ErrorType, EventBody, StopReason};
 use cam_recorder_requests::{Input, StopCause};
 use cam_recorder_session::Limits;
 
@@ -43,6 +43,44 @@ fn every_reason_to_stop_finishes_the_open_recording_and_is_logged_as_itself() {
         let complete = done.position("capture", |body| body.name() == "capture-complete");
         assert!(stop < complete);
     }
+}
+
+#[test]
+fn a_stop_preserves_the_full_acknowledgement_even_when_the_raise_is_slow() {
+    let delay = Duration::from_millis(50);
+    let setup = Setup {
+        post: 1,
+        pulse_ms: 100,
+        faults: vec![PlannedFault::new(
+            Step::RaiseAcknowledgement,
+            Fault::Slow(delay),
+        )],
+        ..Setup::default()
+    };
+    let length = Duration::from_millis(setup.pulse_ms.into());
+    let done = setup.run(|operator| {
+        operator.wait_until_armed();
+        operator.press();
+        operator.wait_for("request");
+        operator.stop(StopCause::CtrlC);
+    });
+    done.assert_sound();
+    assert_eq!(done.outcome.problem, None);
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    let pulse = done
+        .events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::Acknowledgement(pulse) if pulse.phase == AcknowledgementPhase::Completed => {
+                Some(pulse)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(pulse.failure, None);
+    let raised = pulse.high_completed_ns.0;
+    assert!(Duration::from_nanos(raised - pulse.high_started_ns.0) >= delay);
+    assert!(Duration::from_nanos(pulse.low_started_ns.unwrap().0 - raised) >= length);
 }
 
 #[test]

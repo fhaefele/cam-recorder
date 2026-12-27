@@ -325,8 +325,9 @@ impl Cameras {
                     started: MonotonicNanos(now + 10_000),
                     completed: MonotonicNanos(now + 20_000),
                 };
+                self.pulse_low_at =
+                    Some(times.completed.0.saturating_add(length.as_nanos() as u64));
                 self.send(now + 30_000, CameraEvent::AcknowledgementRaised(Ok(times)));
-                self.pulse_low_at = Some(now + length.as_nanos() as u64);
             }
             CameraOrder::FindBoundary(request) => {
                 if let Some(running) = &mut self.running {

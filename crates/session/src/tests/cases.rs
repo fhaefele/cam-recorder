@@ -776,6 +776,42 @@ fn a_skipped_trigger_is_found_at_every_place_of_a_window() {
     }
 }
 
+#[test]
+fn a_pulse_longer_than_the_shutdown_wait_is_cut_short_and_the_recording_is_invalid() {
+    let story = Story {
+        post: 1,
+        acknowledgement_ms: 18_446_744_073_709,
+        requests_ms: vec![400],
+        stop_ms: 450,
+        ..Story::default()
+    };
+    let done = play(&story);
+    let stop = time_of(&done, "shutdown-requested");
+    let waited = time_of(&done, "acquisition-stopped") - stop;
+    let limit = crate::Limits::default().final_counts.as_nanos() as u64;
+    assert!((limit..limit + 10_000_000).contains(&waited), "{waited}");
+    assert_eq!(done.outcome.summary.saved_invalid, 1, "{}", done.log());
+    assert_eq!(done.report.count(RequestState::Invalid), 1);
+    assert!(done.events.iter().any(|event| matches!(&event.body,
+        EventBody::Acknowledgement(pulse) if pulse.failure.is_some() && pulse.low_completed_ns.is_some()
+    )));
+}
+
+#[test]
+fn a_fault_that_spoils_the_recording_ends_the_shutdown_wait_for_its_pulse() {
+    let done = play(&Story {
+        post: 1,
+        acknowledgement_ms: 10_000,
+        requests_ms: vec![400],
+        stop_ms: 450,
+        accused_ms: Some(480),
+        ..Story::default()
+    });
+    let fault = time_of(&done, "integrity-fault");
+    assert!(time_of(&done, "acquisition-stopped") < fault + 10_000_000);
+    assert_eq!(done.outcome.summary.saved_invalid, 1, "{}", done.log());
+}
+
 /// Its window is full, but the acknowledgement is still high, so no writer has it yet. The log
 /// has to say that it is full before it tells of the fault, or a reader takes the recording
 /// for a spoiled one.

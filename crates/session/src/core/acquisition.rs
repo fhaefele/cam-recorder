@@ -22,7 +22,7 @@ use cam_recorder_timing::{
     BoundaryReading, CameraDeliveries, CaptureId, PulseReading, QuietBoundary,
 };
 
-use super::{CameraOrder, Core, Effect, faults::Found};
+use super::{CameraOrder, Core, Effect, faults::Found, since};
 use crate::{
     counters::Counters,
     groups::{self, Deliveries},
@@ -251,7 +251,9 @@ impl Core {
         match self.capture.phase {
             Phase::Waiting => self.capture.phase = Phase::Ended,
             Phase::Starting | Phase::Running => {
-                self.shorten_pulse();
+                if !self.pulse.is_idle() {
+                    self.waiting_for_pulse = Some(self.now);
+                }
                 self.capture.phase = Phase::Stopping;
                 self.order_stop();
             }
@@ -636,10 +638,6 @@ fn acquisition_error(reason: String, error_type: ErrorType) -> Fault {
         reason,
         evidence: FaultEvidence::AcquisitionError { error_type },
     }
-}
-
-fn since(earlier: HostNanos, now: HostNanos) -> Duration {
-    Duration::from_nanos(now.0.saturating_sub(earlier.0))
 }
 
 #[cfg(test)]

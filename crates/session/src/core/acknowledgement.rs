@@ -8,7 +8,7 @@ use cam_recorder_events::{
 };
 use cam_recorder_segments::OutputSwitch;
 
-use super::{CameraOrder, Core, Effect};
+use super::{CameraOrder, Core, Effect, since};
 
 /// The acknowledgement of the newest recording, until the output is low again.
 #[derive(Debug)]
@@ -35,11 +35,15 @@ fn failed_switch(failure: String) -> OutputSwitch {
 }
 
 impl Core {
+    fn pulse_length(&self) -> Duration {
+        // The session file was checked against the camera protocol's range.
+        let recording = &self.plan.revision.settings().recording;
+        Duration::from_secs_f64(recording.acknowledgement_pulse_ms / 1000.0)
+    }
+
     /// The boundary of the recording is committed and its acceptance is logged.
     pub(super) fn acknowledge(&mut self, segment: SegmentRef) {
-        let recording = &self.plan.revision.settings().recording;
-        let length = recording.acknowledgement_pulse_ms / 1000.0;
-        let length = Duration::try_from_secs_f64(length).unwrap_or_default();
+        let length = self.pulse_length();
         self.pulse = Pulse::Raising(segment);
         let order = CameraOrder::RaiseAcknowledgement(length);
         self.effects.push_back(Effect::Cameras(order));
@@ -69,7 +73,7 @@ impl Core {
         self.lowered_with(low);
     }
 
-    fn lowered_with(&mut self, low: OutputSwitch) {
+    fn lowered_with(&mut self, mut low: OutputSwitch) {
         let (segment, high) = match mem::replace(&mut self.pulse, Pulse::Idle) {
             Pulse::High(segment, high) => (segment, high),
             // The process has to answer in order.
@@ -78,6 +82,16 @@ impl Core {
                 return;
             }
         };
+        self.waiting_for_pulse = None;
+        if high.failure.is_none() && low.failure.is_none() {
+            let length = self.pulse_length();
+            let held = since(high.completed_ns, low.started_ns);
+            if held < length {
+                low.failure = Some(format!(
+                    "the acknowledgement was lowered after {held:?}, before its {length:?} pulse ended"
+                ));
+            }
+        }
         if let Some(selector) = &mut self.selector {
             let _ = selector.acknowledged_low(low.clone());
         }
@@ -103,9 +117,27 @@ impl Core {
         }
     }
 
-    /// A stop need not wait for the length of the pulse.
+    /// Frame triggers stop independently of the last acknowledgement. Its timer runs in
+    /// the camera process, from the end of the raise. The supervisor bounds both switches.
+    pub(super) fn check_last_pulse(&mut self) {
+        let Some(stopping) = self.waiting_for_pulse else {
+            return;
+        };
+        // A later frame loss need not spoil an already complete recording.
+        let spoiled = self.recordings.last().is_some_and(|one| one.is_spoiled);
+        let failed = self.writer_failed || self.problem.is_some() && self.faults.is_empty();
+        if spoiled || failed {
+            self.shorten_pulse();
+        } else if let Pulse::High(_, high) = &self.pulse {
+            let waited = since(stopping.max(high.completed_ns), self.now);
+            if high.failure.is_some() || waited >= self.plan.limits.final_counts {
+                self.shorten_pulse();
+            }
+        }
+    }
+
     pub(super) fn shorten_pulse(&mut self) {
-        if !self.pulse.is_idle() {
+        if self.waiting_for_pulse.take().is_some() {
             let order = CameraOrder::LowerAcknowledgement;
             self.effects.push_back(Effect::Cameras(order));
         }

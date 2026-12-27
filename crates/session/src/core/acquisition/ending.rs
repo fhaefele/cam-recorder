@@ -34,6 +34,9 @@ impl Core {
                 self.start_capture();
             }
             (Phase::Stopping, Ok(end)) => {
+                if end.triggers_stopped.is_err() || end.acquisition_stopped.is_err() {
+                    self.shorten_pulse();
+                }
                 self.capture_ended(&end);
                 if let Err(error) = &end.acquisition_stopped {
                     // Closing the cameras is the next step anyway, and it tries this again.
