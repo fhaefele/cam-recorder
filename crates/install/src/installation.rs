@@ -9,7 +9,6 @@ use std::{
 
 use rustix::fs::{Access, access};
 use semver::Version as Semver;
-use tempfile::TempDir;
 
 use crate::{
     BlockState, Channel, Error, Owner, Running, Sdk, Shell, ShellSetup, camera,
@@ -26,6 +25,7 @@ use crate::{
     settings::Settings,
     shell::{self, Block},
     versions::{Removal, Versions, is_unfinished_version, parts_of_name, read_manifest},
+    work::{self, Work},
 };
 
 /// The directory below that of the data of all programs. It is not called
@@ -200,15 +200,6 @@ impl Installation {
             computer: &self.computer,
             limit,
         }
-    }
-
-    /// A directory for downloads and builds that is removed at the end.
-    fn work_directory(&self) -> Result<TempDir, Error> {
-        let parent = &self.computer.temporary;
-        tempfile::Builder::new()
-            .prefix("cam-recorder-install-")
-            .tempdir_in(parent)
-            .map_err(|error| Error::disk("create a directory in", parent, error))
     }
 
     fn versions(&self) -> Versions<'_> {
@@ -391,8 +382,7 @@ impl Installation {
     /// Installs a newer version from the channel of the installation, or the
     /// version that is named.
     pub fn update(&self, version: Option<String>, options: &Options) -> Result<Change, Error> {
-        let _lock = self.lock()?;
-        let before = self.check()?;
+        let (_lock, before) = self.begin()?;
         if self.installed(before.as_deref())?.is_empty() {
             return Err(self.not_installed());
         }
@@ -409,7 +399,7 @@ impl Installation {
         self.disk.create_directories(&self.root)?;
         let _lock = self.lock()?;
         let result = self
-            .check()
+            .check_and_clean()
             .and_then(|before| self.change_version(before.as_deref(), install));
         if !matches!(result, Ok(_) | Err(Error::Incomplete { .. })) && self.is_unused() {
             // What stays is no reason to hide the first error.
@@ -531,8 +521,8 @@ impl Installation {
         options: &Options,
         before: Option<&str>,
     ) -> Result<Change, Error> {
-        let work = self.work_directory()?;
-        let archive = work.path().join("release.tar.gz");
+        let work = Work::create(&self.disk, &self.root, work::LOADED)?;
+        let archive = work.path.join("release.tar.gz");
         github.load(build, &archive)?;
         let release = Release::open(&archive)?;
         let manifest = release.manifest();
@@ -729,11 +719,12 @@ impl Installation {
         commands.check(manifest.commands())?;
         // Its files are needed until they are copied.
         let work;
+        let is_built = settings.cameras && !matches!(options.cameras, Cameras::Ready(_));
         let camera_program = match &options.cameras {
             Cameras::Ready(program) => Some(program.clone()),
-            _ if settings.cameras => {
-                work = self.work_directory()?;
-                Some(self.build_camera_program(&manifest, work.path())?)
+            _ if is_built => {
+                work = Work::create(&self.disk, &self.root, work::BUILT)?;
+                Some(self.build_camera_program(&manifest, &work.path)?)
             }
             _ => None,
         };
@@ -764,6 +755,10 @@ impl Installation {
         let name = versions.add(&staged)?;
         if let Some(program) = &camera_program {
             check_copy(program, &versions.path(&name), &manifest)?;
+        }
+        if is_built {
+            // A recording can have been started since.
+            versions.check_nothing_runs()?;
         }
         let is_new = before != Some(&*name);
         self.switch(&name, is_new, &manifest, &settings)?;
@@ -825,7 +820,10 @@ impl Installation {
         // recording images.
         self.versions().check_nothing_runs()?;
         let github = self.github(PATIENCE);
-        camera::build(&self.computer, &github, manifest, work)
+        let program = camera::build(&self.computer, &github, manifest, work)?;
+        // Before the new programs are asked for their version.
+        self.versions().check_nothing_runs()?;
+        Ok(program)
     }
 
     fn set_up_shells(&self, setups: &[ShellSetup], settings: &mut Settings) -> Vec<String> {
@@ -879,8 +877,7 @@ impl Installation {
     /// Restores the files of the active version, its commands and what was written
     /// into the startup files of the shells.
     pub fn repair(&self) -> Result<Change, Error> {
-        let _lock = self.lock()?;
-        let active = self.check()?;
+        let (_lock, active) = self.begin()?;
         let is_active = active.is_some();
         let name = self.version_to_repair(active)?;
         let settings = self.usable_settings()?;
@@ -1057,8 +1054,7 @@ impl Installation {
     /// Removes all versions and commands and the setup of the shells. Files that no
     /// installer created stay.
     pub fn uninstall(&self) -> Result<Change, Error> {
-        let _lock = self.lock()?;
-        let active = self.check()?;
+        let (_lock, active) = self.begin()?;
         let versions = self.versions();
         // Fails here if it is not known where the commands are, before anything is
         // changed.
@@ -1322,7 +1318,21 @@ impl Installation {
     /// that it stops before it begins. Returns the active version.
     fn check(&self) -> Result<Option<String>, Error> {
         Settings::check(&self.root.join(SETTINGS))?;
+        work::check(&self.root)?;
         self.versions().check()
+    }
+
+    /// The same before a change. Also removes what a killed installer loaded or built.
+    fn check_and_clean(&self) -> Result<Option<String>, Error> {
+        let active = self.check()?;
+        work::remove_all(&self.disk, &self.root)?;
+        Ok(active)
+    }
+
+    /// Begins to change an installation that exists. Returns the active version.
+    fn begin(&self) -> Result<(HeldLock, Option<String>), Error> {
+        let lock = self.lock()?;
+        Ok((lock, self.check_and_clean()?))
     }
 
     /// The same for a preview, which creates nothing. Without the file for the lock,

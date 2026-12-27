@@ -21,6 +21,7 @@ use crate::{
     computer::Computer,
     github::GitHub,
     manifest::{CAMERA_PROGRAM, Manifest},
+    process,
 };
 
 const SDK_NAME: &str = "FramegrabberSDK";
@@ -54,9 +55,17 @@ impl Sdk {
             let version = name.strip_prefix(SDK_NAME)?;
             (!version.is_empty()).then(|| version.to_owned())
         };
+        // A link can lead to another SDK later, and the program must stay with the one
+        // that it was built with. The camera program finds out its version in the same
+        // way, from the name of the directory that it is built with.
+        let directory = directory
+            .canonicalize()
+            .ok()
+            .filter(|real| version(real).is_some())
+            .unwrap_or_else(|| directory.to_owned());
         is_complete.then(|| Self {
-            directory: directory.to_owned(),
-            version: version(directory).or_else(|| version(&directory.canonicalize().ok()?)),
+            version: version(&directory),
+            directory,
         })
     }
 }
@@ -70,7 +79,7 @@ fn numbers(version: &str) -> Vec<u64> {
 }
 
 /// Builds the camera program for the recorder of this manifest and returns its
-/// path in `work`, an empty directory.
+/// path in `work`, a directory where nobody else can write.
 pub(crate) fn build(
     computer: &Computer,
     github: &GitHub<'_>,
@@ -92,9 +101,12 @@ pub(crate) fn build(
     let archive = work.join("source.tar.gz");
     github.load_source(&manifest.commit, &archive)?;
     let source = unpack(&archive, &manifest.commit, &work.join("source"))?;
-    check_toolchain(computer, &source)?;
+    let toolchain = check_toolchain(computer, &source)?;
     let target = work.join("target");
-    let status = cargo(computer, &source)
+    let mut build = cargo(computer, Path::new("/"));
+    build
+        // It does not find the file with the toolchain from there.
+        .env("RUSTUP_TOOLCHAIN", toolchain)
         .args([
             "rustc",
             "--locked",
@@ -103,21 +115,25 @@ pub(crate) fn build(
             CAMERA_PROGRAM,
         ])
         .args(["--bin", CAMERA_PROGRAM, "--features", "sdk"])
-        .arg("--target-dir")
+        .arg("--manifest-path")
+        .arg(source.join("Cargo.toml"))
+        // Not another kind of computer, which the settings of the operator can name.
+        .args(["--target", "host-tuple", "--target-dir"])
         .arg(&target)
         // Then the program finds the libraries, and these find each other,
         // whatever the environment is when the recorder starts it.
         .args(["--", "-C"])
         .arg(format!(
             "link-arg=-Wl,--disable-new-dtags,-rpath,{}",
-            sdk.directory.join("lib64").display()
+            real(&sdk.directory.join("lib64")).display()
         ))
         .env("BASLER_FG_SDK_DIR", &sdk.directory)
-        .env("CAM_RECORDER_COMMIT", &manifest.commit)
-        .status()
-        .map_err(|error| failed(format!("cargo does not start: {error}")))?;
+        .env("CAM_RECORDER_COMMIT", &manifest.commit);
+    let status = process::run_visibly(&mut build)
+        .map_err(not_started)?
+        .status;
     if status.success() {
-        Ok(target.join("release").join(CAMERA_PROGRAM))
+        find_built(&target)
     } else {
         Err(failed(format!(
             "cargo ended with {status}. Its messages above say why"
@@ -125,13 +141,33 @@ pub(crate) fn build(
     }
 }
 
+fn real(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+/// The program in the directory for the kind of this computer, whose name only Cargo
+/// knows.
+fn find_built(target: &Path) -> Result<PathBuf, Error> {
+    let entries = fs::read_dir(target).map_err(|error| Error::disk("read", target, error))?;
+    entries
+        .filter_map(|entry| Some(entry.ok()?.path().join("release").join(CAMERA_PROGRAM)))
+        .find(|path| path.is_file())
+        .ok_or_else(|| failed("cargo did not say where it put the program"))
+}
+
+fn not_started(error: std::io::Error) -> Error {
+    failed(format!("cargo does not start: {error}"))
+}
+
 /// Cargo with nothing from the environment that would change the result. What it
 /// prints goes to the operator, because a build takes minutes.
-pub(crate) fn cargo(computer: &Computer, source: &Path) -> Command {
+///
+/// It also reads settings in all directories above `place`.
+pub(crate) fn cargo(computer: &Computer, place: &Path) -> Command {
     let mut command = computer.command("nice");
     command
         .args(["-n", "19", "cargo"])
-        .current_dir(source)
+        .current_dir(place)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     for name in [
@@ -148,8 +184,8 @@ pub(crate) fn cargo(computer: &Computer, source: &Path) -> Command {
 }
 
 /// Refuses a Cargo that does not follow the file with the toolchain, as one from
-/// a distribution does not.
-fn check_toolchain(computer: &Computer, source: &Path) -> Result<(), Error> {
+/// a distribution does not. Returns the name of the toolchain.
+fn check_toolchain(computer: &Computer, source: &Path) -> Result<String, Error> {
     let path = source.join("rust-toolchain.toml");
     let text = fs::read_to_string(&path).map_err(|error| Error::disk("read", &path, error))?;
     let wanted = text
@@ -157,17 +193,15 @@ fn check_toolchain(computer: &Computer, source: &Path) -> Result<(), Error> {
         .find_map(|line| line.strip_prefix("channel")?.trim().strip_prefix('='))
         .map(|value| value.trim().trim_matches('"'))
         .ok_or_else(|| failed("its source does not name a toolchain"))?;
-    // Installs the toolchain if it is missing, which can take a while.
-    let answer = cargo(computer, source)
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|error| failed(format!("cargo does not start: {error}")))?;
+    // Installs the toolchain if it is missing, which can take a while. For that it has
+    // to run where the file is. It runs nothing that the settings there name.
+    let mut question = cargo(computer, source);
+    question.arg("--version").stdout(Stdio::piped());
+    let answer = process::run_visibly(&mut question).map_err(not_started)?;
     let answer = String::from_utf8_lossy(&answer.stdout);
     let found = answer.split(' ').nth(1).unwrap_or("none").trim();
     if found == wanted {
-        Ok(())
+        Ok(wanted.to_owned())
     } else {
         Err(failed(format!(
             "it needs Rust {wanted}, but cargo has {found}. Install Rust from https://rustup.rs, \

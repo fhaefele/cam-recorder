@@ -5,7 +5,7 @@ use std::{
     io::{self, ErrorKind, Read},
     os::unix::{ffi::OsStrExt, process::CommandExt},
     path::Path,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     ptr,
     sync::mpsc::{self, Receiver},
     thread,
@@ -48,6 +48,13 @@ pub(crate) fn run_into(
 ) -> Result<Finished, Failure> {
     prepare(command, output);
     wait_for(command, limit)
+}
+
+/// Runs a program that the operator watches, without a time limit. Ctrl+C reaches it
+/// as well. If this process ends in another way, the program ends too.
+pub(crate) fn run_visibly(command: &mut Command) -> io::Result<Output> {
+    end_with_this_thread(command);
+    command.spawn()?.wait_with_output()
 }
 
 /// Asks a program for its version, like [`run`].
@@ -136,8 +143,8 @@ fn start(command: &mut Command, deadline: Instant) -> io::Result<Child> {
     }
 }
 
-/// Lets the system end the program when the thread ends that starts it, because
-/// Ctrl+C does not reach another process group. The thread has to wait for it.
+/// Lets the system end the program when the thread ends that starts it, also if this
+/// process is killed. The thread has to wait for the program.
 fn end_with_this_thread(command: &mut Command) {
     let parent = getpid();
     let prepare = move || {

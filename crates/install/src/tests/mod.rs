@@ -69,7 +69,6 @@ impl Scene {
             zsh: home.to_owned(),
             configuration: home.join("config"),
             search: format!("{}:/usr/bin:/bin", tools.display()).into(),
-            temporary: home.to_owned(),
             sdk: None,
             sdk_parent: home.join("vendor"),
             api: "http://127.0.0.1:9".to_owned(),

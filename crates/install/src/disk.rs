@@ -2,9 +2,9 @@
 
 use std::{
     fmt,
-    fs::{self, File, OpenOptions, Permissions},
+    fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, ErrorKind, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -108,6 +108,13 @@ impl Disk {
     /// Creates a directory that must not exist yet.
     pub fn create_directory(&self, path: &Path) -> Result<(), Error> {
         self.step(Step::CreateDirectory, path, || fs::create_dir(path))
+    }
+
+    /// The same, and only this user can read it or write to it.
+    pub fn create_private_directory(&self, path: &Path) -> Result<(), Error> {
+        self.step(Step::CreateDirectory, path, || {
+            DirBuilder::new().mode(0o700).create(path)
+        })
     }
 
     /// Creates a directory and those above it, so that they survive a power
@@ -326,6 +333,38 @@ impl Disk {
             }
             Ok(!exists(path))
         })
+    }
+
+    /// Removes a directory with everything in it, but only if it is `is_own` right
+    /// before that. The file `last` proves that, so it stays until the end.
+    pub fn remove_tree(
+        &self,
+        directory: &Path,
+        last: &str,
+        is_own: impl Fn(&Path) -> bool,
+    ) -> Result<(), Error> {
+        let is_removed = self.step(Step::Remove, directory, || {
+            if !is_own(directory) {
+                return Ok(false);
+            }
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                if entry.file_name() == last {
+                    continue;
+                }
+                if entry.file_type()?.is_dir() {
+                    fs::remove_dir_all(entry.path())?;
+                } else {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+            fs::remove_dir_all(directory).map(|()| true)
+        })?;
+        if is_removed {
+            Ok(())
+        } else {
+            Err(Error::Unexpected(directory.to_owned()))
+        }
     }
 
     /// Removes a directory unless it still contains something. Returns whether it

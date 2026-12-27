@@ -20,9 +20,10 @@ pub enum Maintenance {
     /// active. Programs that are running keep their version until they end.
     ///
     /// On a computer with cameras, the camera program is first built from the
-    /// source of the new version. That can take some minutes and needs Rust and the
-    /// Framegrabber SDK. It is refused while a program of cam-recorder runs, because
-    /// it could disturb a recording.
+    /// source of the new version. That can take some minutes and needs Rust, the
+    /// Framegrabber SDK and some hundred megabytes below ~/.local/share for as long
+    /// as it takes. It is refused while a program of cam-recorder runs, because it
+    /// could disturb a recording.
     Update(UpdateArguments),
     /// Restore programs, commands and shell setup of the installed version
     ///

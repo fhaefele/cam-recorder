@@ -11,6 +11,7 @@
 //!     versions/1.0.0-0123456789ab-ba9876543210/   programs and manifest.json
 //!     current -> versions/1.0.0-0123456789ab-ba9876543210
 //!     settings.json                               commands, channel, cameras, shells
+//!     loaded, built                               only while something is loaded or built
 //!     lock
 //! ~/.local/bin/cam-recorder -> ~/.local/share/cam-recorder-install/current/cam-recorder
 //! ```
@@ -32,6 +33,7 @@
 //! | Which lines a startup file got | `settings.json` | They stay and are named. | Lines that a person changed stay and are named. |
 //! | Which commands there are | the links in that directory, by name and absolute target | A repair or the next installation creates them. Uninstalling says that there were none. | A name that belongs to somebody else: a change that needs it is refused, others leave it alone. |
 //! | What an interrupted installation left | names with `.new`, and permissions that nobody else gives a file | An unfinished file whose permissions were changed is one of somebody else. It stays and is named. | The same. |
+//! | What was being loaded or built | the directories `loaded` and `built` with the mark of the installer. The next change removes them. | Without the mark they are somebody else's: every change is refused. | The same. |
 //!
 //! # What is protected
 //!
@@ -57,6 +59,11 @@
 //! - The camera program is built before anything changes, from the source of the
 //!   commit that the new version comes from. Without it, the installed version
 //!   stays on a computer with cameras.
+//! - Only the source of the commit and the settings of this user and of the
+//!   administrator decide what is built. Cargo runs in `/`, because it also reads
+//!   settings from all directories above the one it runs in.
+//! - Cargo ends with the installer. A compiler that it has started finishes its
+//!   package first.
 //! - In the startup files of the shells, only the exact text that the installer
 //!   wrote is changed or removed, and only if nobody else changes the file at the
 //!   same moment.
@@ -82,8 +89,6 @@
 //! - The checksums find damage. They do not prove who made a release. Whoever can
 //!   publish releases of the repository or change its main branch decides what is
 //!   installed.
-//! - If the installer is killed while it loads or builds something, the directory
-//!   for that stays in `TMPDIR` or `/var/tmp`.
 //! - In the moment in which an update deletes the old version, a program that is
 //!   just being started through the old link may not be found.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
@@ -128,6 +133,8 @@ mod settings;
 mod shell;
 #[cfg(target_os = "linux")]
 mod versions;
+#[cfg(target_os = "linux")]
+mod work;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;

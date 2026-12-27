@@ -199,12 +199,8 @@ fn releases_are_followed() {
     update(&online).unwrap();
     online.scene.assert_runs(NEW);
     // Loaded files do not stay.
-    let names = names(online.scene.home.path());
-    assert!(
-        !names
-            .iter()
-            .any(|name| name.starts_with("cam-recorder-install-"))
-    );
+    let left = ["current", "lock", "settings.json", "versions"];
+    assert_eq!(names(&online.scene.root()), left);
 }
 
 #[test]

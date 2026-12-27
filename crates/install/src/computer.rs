@@ -19,8 +19,6 @@ pub(crate) struct Computer {
     pub configuration: PathBuf,
     /// The directories in which programs are looked for.
     pub search: OsString,
-    /// For downloads and builds. Not in memory, because a build needs much space.
-    pub temporary: PathBuf,
     /// The SDK that the operator names.
     pub sdk: Option<PathBuf>,
     /// Where the SDK is installed by default.
@@ -42,7 +40,6 @@ impl Computer {
             zsh: absolute("ZDOTDIR").unwrap_or_else(|| home.clone()),
             configuration: absolute("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")),
             search,
-            temporary: absolute("TMPDIR").unwrap_or_else(|| "/var/tmp".into()),
             sdk: absolute("BASLER_FG_SDK_DIR"),
             sdk_parent: "/opt/Basler".into(),
             api: env::var("CAM_RECORDER_GITHUB_API")

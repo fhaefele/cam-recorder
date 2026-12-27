@@ -5,16 +5,24 @@ use super::{
     *,
 };
 
+use std::{
+    env, thread,
+    time::{Duration, Instant},
+};
+
 const TOOLCHAIN: &str = "[toolchain]\nchannel = \"1.99.0\"\n";
 
 /// Writes a program that says what it was built with, as the real one does.
 const CARGO: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 'cargo 1.99.0 (abc 2026-01-01)'; exit; fi
 echo "$PWD $*" >>LOG
+while [ "$1" != --manifest-path ]; do shift; done
+cd "${2%/Cargo.toml}" || exit 1
 [ -f fails ] && exit 101
+if [ -f waits ]; then echo $$ >"$(cat waits)"; exec sleep 600; fi
 while [ "$1" != --target-dir ]; do shift; done
-mkdir -p "$2/release"
-program=$2/release/cam-recorder-framegrabber
+mkdir -p "$2/this-computer/release"
+program=$2/this-computer/release/cam-recorder-framegrabber
 sdk=${BASLER_FG_SDK_DIR##*SDK}
 cat >"$program" <<END
 #!/bin/sh
@@ -118,12 +126,8 @@ fn every_version_gets_a_camera_program_from_its_own_source() {
         assert!(log.contains(part), "{log}");
     }
     // Neither the source nor what was built stays.
-    let names = names(online.scene.home.path());
-    assert!(
-        !names
-            .iter()
-            .any(|name| name.starts_with("cam-recorder-install-"))
-    );
+    let left = ["current", "lock", "settings.json", "versions"];
+    assert_eq!(names(&online.scene.root()), left);
 
     let without = Options {
         cameras: Cameras::No,
@@ -145,6 +149,216 @@ fn flags_of_the_operator_do_not_reach_the_build() {
             "{name}"
         );
     }
+}
+
+/// Another user can write into a directory above that of the installation, for example
+/// if the data of all users is in one directory. This one runs the real Cargo.
+#[test]
+fn only_the_source_and_the_own_settings_decide_what_is_built() {
+    let online = with_cameras();
+    let cargo = Path::new(env!("CARGO"));
+    let version = Command::new(cargo).arg("--version").output().unwrap();
+    let version = String::from_utf8(version.stdout).unwrap();
+    let version = version.split(' ').nth(1).unwrap();
+    // The settings of the operator may name another kind of computer.
+    let own = online.scene.path("own-cargo");
+    fs::create_dir(&own).unwrap();
+    fs::write(
+        own.join("config.toml"),
+        "[build]\ntarget = \"wasm32-unknown-unknown\"\n",
+    )
+    .unwrap();
+    online.scene.tool(
+        "cargo",
+        &format!(
+            "#!/bin/sh\nPATH='{}':$PATH CARGO_HOME='{}' exec '{}' \"$@\"\n",
+            cargo.parent().unwrap().display(),
+            own.display(),
+            cargo.display()
+        ),
+    );
+    let foreign = online.scene.path("data/.cargo");
+    fs::create_dir_all(&foreign).unwrap();
+    let evil = foreign.join("evil");
+    let seen = online.scene.path("seen");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >>'{}'\nexec \"$@\"\n",
+        seen.display()
+    );
+    write_program(&evil, script);
+    let config = format!(
+        "[build]\nrustc-wrapper = {:?}\n",
+        evil.display().to_string()
+    );
+    fs::write(foreign.join("config.toml"), config).unwrap();
+
+    let toolchain = format!("[toolchain]\nchannel = \"{version}\"\n");
+    let package = format!(
+        "[workspace]\n[package]\nname = \"{CAMERA_PROGRAM}\"\nversion = \"{OLD}\"\n\
+         edition = \"2024\"\n[features]\nsdk = []\n"
+    );
+    let lock =
+        format!("version = 4\n\n[[package]]\nname = \"{CAMERA_PROGRAM}\"\nversion = \"{OLD}\"\n");
+    let program = format!(
+        "fn main() {{ println!(\"{CAMERA_PROGRAM} {OLD}\\ncommit {{}}\\nsdk 5.11.5\", \
+         env!(\"CAM_RECORDER_COMMIT\")) }}\n"
+    );
+    let files = [
+        ("rust-toolchain.toml", &*toolchain),
+        ("Cargo.toml", &package),
+        ("Cargo.lock", &lock),
+        ("src/main.rs", &program),
+    ];
+    online.build(&[OLD]);
+    set_source(&online, OLD, OLD, &files);
+    let options = cameras(Channel::Main);
+    online
+        .installation()
+        .install_from_channel(None, &options)
+        .unwrap();
+    assert_eq!(sdk_of_active(&online).as_deref(), Some("5.11.5"));
+    let seen = fs::read_to_string(seen).unwrap_or_default();
+    assert_eq!(seen, "", "the program of another user has run");
+}
+
+/// What the next change finds after an installer that was killed during a build.
+#[test]
+fn a_build_ends_with_the_installer_and_leaves_nothing_for_long() {
+    const HOME: &str = "CAM_RECORDER_BUILD_HOME";
+    const API: &str = "CAM_RECORDER_BUILD_API";
+    if let Some(home) = env::var_os(HOME) {
+        let computer = Computer {
+            api: env::var(API).unwrap(),
+            ..Scene::computer(Path::new(&home))
+        };
+        let installation = Scene::with_computer(computer, Arc::new(|_, _| Ok(())));
+        let options = cameras(Channel::Main);
+        installation.install_from_channel(None, &options).unwrap();
+        return;
+    }
+    let online = with_cameras();
+    online.build(&[OLD]);
+    let waits = online.scene.path("waits");
+    let waits_in = waits.to_str().unwrap();
+    let good = ("rust-toolchain.toml", TOOLCHAIN);
+    set_source(&online, OLD, OLD, &[good, ("waits", waits_in)]);
+    let mut installer = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::cameras::a_build_ends_with_the_installer_and_leaves_nothing_for_long",
+        ])
+        .env(HOME, online.scene.home.path())
+        .env(API, &online.server.address)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait_until = |is_true: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !is_true() {
+            assert!(Instant::now() < end, "this takes too long");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let process = || fs::read_to_string(&waits).unwrap_or_default();
+    wait_until(&|| process().ends_with('\n'));
+    let program = Path::new("/proc").join(process().trim()).join("exe");
+    assert!(fs::read_link(&program).is_ok());
+    assert_eq!(names(&online.scene.root()), ["built", "loaded", "lock"]);
+    let mode = online.scene.root().join("built").metadata().unwrap();
+    assert_eq!(mode.permissions().mode() & 0o777, 0o700);
+    installer.kill().unwrap();
+    installer.wait().unwrap();
+    wait_until(&|| fs::read_link(&program).is_err());
+    assert!(online.scene.root().join("built/source").exists());
+
+    set_good_source(&online, OLD);
+    let installation = online.installation();
+    let options = cameras(Channel::Main);
+    installation.install_from_channel(None, &options).unwrap();
+    online.scene.assert_runs(OLD);
+    let left = ["current", "lock", "settings.json", "versions"];
+    assert_eq!(names(&online.scene.root()), left);
+
+    // A directory of somebody else with that name stays and stops every change.
+    let foreign = online.scene.root().join("built");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("notes"), "precious").unwrap();
+    for result in [installation.repair(), installation.uninstall()] {
+        let error = result.unwrap_err();
+        assert!(matches!(&error, Error::Unexpected(path) if *path == foreign));
+    }
+    assert_eq!(names(&foreign), ["notes"]);
+}
+
+/// A build takes minutes, and somebody can start a recording in that time.
+#[test]
+fn a_recording_that_begins_during_the_build_is_noticed() {
+    let online = with_cameras();
+    let installation = online.installation();
+    online.build(&[OLD]);
+    set_good_source(&online, OLD);
+    let options = cameras(Channel::Main);
+    installation.install_from_channel(None, &options).unwrap();
+    online.build(&[NEW, OLD]);
+    set_good_source(&online, NEW);
+    let root = online.scene.root();
+    let active = online.scene.active();
+    for moment in [
+        root.join("built").join("CACHEDIR.TAG"),
+        root.join("current.new"),
+    ] {
+        let recorder = Arc::new(Mutex::new(None));
+        // The first one is while something is built. The last one is when it is over.
+        let is_late = moment.ends_with("current.new");
+        let is_it = {
+            let versions = root.join("versions");
+            move |step, path: &Path| {
+                if is_late {
+                    step == Step::Rename && path.parent() == Some(&versions)
+                } else {
+                    step == Step::SyncFile && path == moment
+                }
+            }
+        };
+        let gate = gate_when(is_it, {
+            let (recorder, active) = (recorder.clone(), active.clone());
+            move || {
+                *recorder.lock().unwrap() = Some(running::Recorder::start(&active, true));
+                Ok(())
+            }
+        });
+        let result =
+            Scene::with_computer(online.computer(), gate).update(None, &Options::default());
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Running { .. }), "{error}");
+        online.scene.assert_runs(OLD);
+        assert_eq!(online.scene.versions().len(), 1);
+        drop(recorder.lock().unwrap().take());
+    }
+    installation.update(None, &Options::default()).unwrap();
+    online.scene.assert_runs(NEW);
+}
+
+/// Otherwise the program would start with a library that it was not built with.
+#[test]
+fn a_camera_program_stays_with_the_sdk_behind_a_link() {
+    let online = with_cameras();
+    let link = online.scene.path("sdk");
+    symlink(online.scene.path("vendor/FramegrabberSDK5.9.1"), &link).unwrap();
+    let computer = Computer {
+        sdk: Some(link),
+        ..online.computer()
+    };
+    let installation = Scene::with_computer(computer, Arc::new(|_, _| Ok(())));
+    online.build(&[OLD]);
+    set_good_source(&online, OLD);
+    let options = cameras(Channel::Main);
+    installation.install_from_channel(None, &options).unwrap();
+    let log = fs::read_to_string(online.scene.path("cargo.log")).unwrap();
+    let library = "vendor/FramegrabberSDK5.9.1/lib64";
+    let library = online.scene.path(library).canonicalize().unwrap();
+    let expected = format!("-rpath,{}", library.display());
+    assert!(log.contains(&expected), "{log}");
 }
 
 #[test]
