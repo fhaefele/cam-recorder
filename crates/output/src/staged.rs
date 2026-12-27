@@ -34,7 +34,7 @@ pub enum PublishStep {
     Confirm,
 }
 
-type Failure = (PublishStep, io::Error);
+pub(crate) type Failure = (PublishStep, io::Error);
 
 fn at(step: PublishStep) -> impl FnOnce(io::Error) -> Failure {
     move |error| (step, error)
@@ -144,20 +144,24 @@ impl Staged {
     /// Looks at the file once. The result and everything that is said about it
     /// come from this look.
     pub fn conclude(&self, goal: Goal, result: Result<(), Failure>) -> Result<PathBuf, NotStored> {
+        result.map_err(|failure| self.not_stored(failure))?;
         let (state, directory) = self.state();
-        let (step, source) = match result {
-            Err(failure) => failure,
-            Ok(()) => match self.confirm(goal, &state) {
-                Ok(path) => return Ok(path),
-                Err(source) => (PublishStep::Confirm, source),
-            },
-        };
-        Err(NotStored {
-            step,
+        self.confirm(goal, &state).map_err(|source| NotStored {
+            step: PublishStep::Confirm,
             source,
             state,
             directory,
         })
+    }
+
+    pub fn not_stored(&self, (step, source): Failure) -> NotStored {
+        let (state, directory) = self.state();
+        NotStored {
+            step,
+            source,
+            state,
+            directory,
+        }
     }
 
     fn confirm(&self, goal: Goal, state: &FileState) -> io::Result<PathBuf> {
@@ -181,7 +185,12 @@ impl Staged {
     /// The steps of [`publish`](Self::publish).
     pub fn give_final_name(&mut self) -> Result<(), Failure> {
         self.store()?;
-        self.link().map_err(at(PublishStep::Link))?;
+        self.link()?;
+        self.settle()
+    }
+
+    /// The steps after [`link`](Self::link).
+    pub fn settle(&mut self) -> Result<(), Failure> {
         self.directory
             .sync()
             .map_err(at(PublishStep::SyncFinalName))?;
@@ -224,7 +233,9 @@ impl Staged {
             .inspect_err(|_| self.sync_failed = true)
     }
 
-    fn link(&mut self) -> io::Result<()> {
+    /// Gives the file its final name. This is one system call and does not wait
+    /// for the data.
+    pub fn link(&mut self) -> Result<(), Failure> {
         // From here on nobody may write to the file, whatever happens. A server
         // can create the link, lose the answer and refuse the repeated request,
         // and somebody can open the finished recording and move its name away
@@ -232,7 +243,7 @@ impl Staged {
         self.published = Published::Failed;
         let result = self.directory.link(&self.file, &self.final_name.text);
         if result.is_err() && self.name_state(&self.final_name) != NameState::ThisFile {
-            return result;
+            return result.map_err(at(PublishStep::Link));
         }
         self.published = Published::Yes;
         self.published_file = self

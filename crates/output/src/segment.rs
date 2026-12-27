@@ -18,7 +18,7 @@ use cam_recorder_config::FilenameTemplate;
 use crate::{
     directory::{self, Directory, NameState, NotCreated, Retained, write_retained},
     run::KeptReason,
-    staged::{NotStored, PublishStep, Staged},
+    staged::{Failure, Goal, NotStored, PublishStep, Staged},
     state::{DataLocation, FileState, Published},
 };
 
@@ -325,9 +325,19 @@ impl SegmentFile {
     /// The temporary name stays if the final one does not lead to the file any
     /// more, and success means that it still did at the end. The returned path
     /// differs from [`path`](Self::path) if the run directory was moved.
-    pub fn publish(mut self) -> Result<PathBuf, PublishError> {
-        let result = self.staged.publish();
-        self.finish(result)
+    ///
+    /// [`sync`](Self::sync) does the same in steps.
+    pub fn publish(self) -> Result<PathBuf, PublishError> {
+        self.sync()?.give_final_name().finish()
+    }
+
+    /// Does what [`publish`](Self::publish) has to do before the file gets its
+    /// final name. Only this waits for all of the data.
+    pub fn sync(mut self) -> Result<SyncedSegment, PublishError> {
+        match self.staged.store() {
+            Ok(()) => Ok(SyncedSegment(self)),
+            Err(failure) => Err(self.not_stored(failure)),
+        }
     }
 
     /// Stores a recording that stays unfinished under its temporary name and
@@ -336,24 +346,11 @@ impl SegmentFile {
     /// The data is synced even if this fails because of the name.
     pub fn keep_incomplete(mut self) -> Result<PathBuf, PublishError> {
         let result = self.staged.keep();
-        self.finish(result)
+        result.map_err(|problem| PublishError::new(problem, self))
     }
 
-    fn finish(self, result: Result<PathBuf, NotStored>) -> Result<PathBuf, PublishError> {
-        result.map_err(
-            |NotStored {
-                 step,
-                 source,
-                 state,
-                 directory,
-             }| PublishError {
-                step,
-                source,
-                state,
-                directory,
-                segment: Box::new(self),
-            },
-        )
+    fn not_stored(self, failure: Failure) -> PublishError {
+        PublishError::new(self.staged.not_stored(failure), self)
     }
 }
 
@@ -362,6 +359,58 @@ impl fmt::Debug for SegmentFile {
         f.debug_struct("SegmentFile")
             .field("path", &self.path())
             .finish_non_exhaustive()
+    }
+}
+
+/// A finished recording that is on the disk and lacks only its final name.
+///
+/// Dropping it closes the file and leaves it under its temporary name.
+#[derive(Debug)]
+pub struct SyncedSegment(SegmentFile);
+
+impl SyncedSegment {
+    /// Gives the file its final name with a single system call. A failure is
+    /// reported by [`NamedSegment::finish`].
+    ///
+    /// Whether a recording may be published can depend on something that changes
+    /// at any time. This step is short enough to be done together with that
+    /// decision.
+    pub fn give_final_name(mut self) -> NamedSegment {
+        let linked = self.0.staged.link();
+        NamedSegment {
+            segment: self.0,
+            linked,
+        }
+    }
+
+    /// Gives back the file to change it once more.
+    pub fn into_file(self) -> SegmentFile {
+        self.0
+    }
+}
+
+/// A recording that has got its final name or could not get it.
+///
+/// Call [`finish`](Self::finish) in any case. Without it the name may not
+/// survive a power failure and the temporary one stays.
+#[derive(Debug)]
+#[must_use = "only `finish` tells whether the recording is published"]
+pub struct NamedSegment {
+    segment: SegmentFile,
+    linked: Result<(), Failure>,
+}
+
+impl NamedSegment {
+    /// Makes the final name survive a power failure, takes the temporary one
+    /// away and returns where the recording is.
+    pub fn finish(self) -> Result<PathBuf, PublishError> {
+        let Self {
+            mut segment,
+            linked,
+        } = self;
+        let result = linked.and_then(|()| segment.staged.settle());
+        let result = segment.staged.conclude(Goal::Publish, result);
+        result.map_err(|problem| PublishError::new(problem, segment))
     }
 }
 
@@ -379,6 +428,22 @@ pub struct PublishError {
 }
 
 impl PublishError {
+    fn new(problem: NotStored, segment: SegmentFile) -> Self {
+        let NotStored {
+            step,
+            source,
+            state,
+            directory,
+        } = problem;
+        Self {
+            step,
+            source,
+            state,
+            directory,
+            segment: Box::new(segment),
+        }
+    }
+
     /// Gives back the open file, for example to mark the recording as failed.
     /// `None` once the recorder has tried to give it its final name, whatever
     /// came of it.
