@@ -252,6 +252,7 @@ impl Installation {
         let existing = versions.names()?;
         let path = self.root.join(SETTINGS);
         let saved = Settings::read(&path)?;
+        let was_installed = before.is_some() || !versions.complete()?.is_empty();
         let result = self.install_from(release, options, before);
         // After an incomplete change, a power failure could return to the version
         // before.
@@ -261,6 +262,12 @@ impl Installation {
                 !is_unfinished_version(name) && existing.contains(&name.into())
             });
             let _ = match saved {
+                // A new version that a program holds stays, and needs them.
+                None if !was_installed
+                    && !versions.complete().is_ok_and(|names| names.is_empty()) =>
+                {
+                    Ok(())
+                }
                 None => Settings::remove(&self.disk, &path),
                 Some(saved) if Settings::read(&path).ok().flatten().as_ref() != Some(&saved) => {
                     saved.write(&self.disk, &path)

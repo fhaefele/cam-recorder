@@ -358,6 +358,40 @@ fn a_directory_for_the_commands_that_is_the_wrong_one() {
     }
 }
 
+/// Otherwise they would be missing for a version that is complete.
+#[test]
+fn settings_of_a_first_version_that_stays_after_a_failure() {
+    for is_held in [true, false] {
+        let scene = Scene::new();
+        let program = Arc::new(Mutex::new(None));
+        let gate = gate_when(
+            |step, path| step == Step::Rename && path.ends_with("current"),
+            {
+                let (program, versions) = (program.clone(), scene.root().join("versions"));
+                move || {
+                    if is_held {
+                        let version = fs::File::open(versions.join(&names(&versions)[0]))?;
+                        version.lock_shared()?;
+                        *program.lock().unwrap() = Some(version);
+                    }
+                    Err(io::ErrorKind::StorageFull.into())
+                }
+            },
+        );
+        Scene::with_gate(scene.home.path(), gate)
+            .install(&scene.release(OLD), &default())
+            .unwrap_err();
+        assert_eq!(scene.root().exists(), is_held);
+        *program.lock().unwrap() = None;
+        let installation = scene.installation();
+        installation
+            .install(&scene.release(NEW), &default())
+            .unwrap();
+        scene.assert_runs(NEW);
+        assert_eq!(scene.versions().len(), 1);
+    }
+}
+
 /// Also what is left of an installation is not removed by an attempt that fails.
 #[test]
 fn a_failed_attempt_leaves_the_facts_that_are_left() {
