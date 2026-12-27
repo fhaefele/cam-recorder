@@ -7,11 +7,12 @@
 
 use cam_recorder_events::{
     Acknowledgement, AcknowledgementPhase, Capacity, Decision, EventBody, EventId, HostNanos,
-    LogReader, ReadLimits, Record, RejectionReason, RequestSource, SessionEnd,
+    LogReader, ReadLimits, Record, RejectionReason, Request, RequestRoute, RequestSource,
+    SessionEnd,
 };
 use serde_json::{Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     fs::File,
     io::{BufRead, BufReader},
@@ -49,6 +50,7 @@ impl Counts {
 
 #[derive(Default)]
 struct Matrix {
+    runs: HashSet<String>,
     keyboard: Counts,
     gpio: Counts,
 }
@@ -82,6 +84,7 @@ impl Pending {
     fn acknowledge(
         &mut self,
         ack: Acknowledgement,
+        now: HostNanos,
         counts: &mut Counts,
     ) -> Result<(), &'static str> {
         let start = ack.high_started_ns;
@@ -90,6 +93,7 @@ impl Pending {
             (Progress::Accepted, AcknowledgementPhase::CommandIssued)
                 if self.committed <= start
                     && start <= end
+                    && end <= now
                     && ack.low_started_ns.is_none()
                     && ack.low_completed_ns.is_none() =>
             {
@@ -101,7 +105,7 @@ impl Pending {
                 let (Some(low), Some(done)) = (ack.low_started_ns, ack.low_completed_ns) else {
                     return Err("missing low command times");
                 };
-                if low < end || done < low {
+                if low < end || done < low || done > now {
                     return Err("reversed acknowledgement times");
                 }
                 let hold = low.0 - end.0;
@@ -120,12 +124,58 @@ impl Pending {
     }
 }
 
-fn settings(config: &Map<String, Value>) -> Option<(u64, Duration)> {
-    let recording = config.get("recording")?;
-    let capacity = recording.get("recording_capacity")?.as_u64()?;
-    let ms = recording.get("acknowledgement_pulse_ms")?.as_f64()?;
-    let pulse = Duration::try_from_secs_f64(ms / 1000.0).ok()?;
-    (capacity > 0 && ms >= 1.0).then_some((capacity, pulse))
+#[derive(PartialEq)]
+struct Settings {
+    limit: u64,
+    pulse: Duration,
+    keyboard: Option<String>,
+    gpio: Option<&'static str>,
+}
+
+impl Settings {
+    fn read(config: &Map<String, Value>) -> Option<Self> {
+        let recording = config.get("recording")?;
+        let limit = recording.get("recording_capacity")?.as_u64()?;
+        let ms = recording.get("acknowledgement_pulse_ms")?.as_f64()?;
+        let pulse = Duration::try_from_secs_f64(ms / 1000.0).ok()?;
+        let binding = recording.get("keyboard_binding")?.as_str()?;
+        let keyboard = recording
+            .get("keyboard_enabled")?
+            .as_bool()?
+            .then(|| binding.to_owned());
+        let edge = match recording.get("front_gpio_active_edge")?.as_str()? {
+            "rising" => "rising-edge",
+            "falling" => "falling-edge",
+            _ => return None,
+        };
+        let gpio = recording
+            .get("front_gpio_enabled")?
+            .as_bool()?
+            .then_some(edge);
+        (limit > 0 && ms >= 1.0 && !binding.is_empty()).then_some(Self {
+            limit,
+            pulse,
+            keyboard,
+            gpio,
+        })
+    }
+
+    fn check(&self, request: &Request, now: HostNanos) -> Result<(), &'static str> {
+        let input = match request.source {
+            RequestSource::Keyboard => self.keyboard.as_deref(),
+            RequestSource::FrontGpi0 => self.gpio,
+            _ => None,
+        };
+        if input != Some(request.configured_input.as_str()) {
+            return Err("request does not match an enabled input");
+        }
+        if request.detected_ns > request.decision_timestamp_ns
+            || request.decision_timestamp_ns > now
+        {
+            return Err("decision outside request interval");
+        }
+        Ok(())
+    }
 }
 
 fn occupancy(capacity: Capacity, limit: u64, pending: usize) -> Result<(), &'static str> {
@@ -149,7 +199,11 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
     };
     let mut log = LogReader::with_limits(input, limits);
     let mut pending = HashMap::<EventId, Pending>::new();
-    let mut applied = None;
+    // A refusal can belong to an older revision. A recovery repeats startup
+    // within the same run and requires a fresh acknowledgement announcement.
+    let mut revisions = HashMap::<u64, Settings>::new();
+    let mut announced = None;
+    let mut last_commit = HostNanos(0);
     // The acknowledgement output is shared even when several writers are busy.
     let mut low_since = Some(HostNanos(0));
     for entry in log.by_ref() {
@@ -159,32 +213,58 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
             .and_then(Record::into_event)
             .ok_or("damaged, unsupported or oversized log")?;
         let now = event.monotonic_ns;
+        let revision = event.configuration_revision;
+        let acquisition = event.acquisition_index;
         match event.body {
             EventBody::Startup(startup) => {
-                applied = settings(&startup.resolved_configuration);
-                let (limit, _) = applied.ok_or("missing or invalid recording settings")?;
-                occupancy(startup.capacity, limit, pending.len())?;
+                if revisions.is_empty() && !totals.runs.insert(startup.run_id) {
+                    return Err("duplicate run across logs");
+                }
+                let settings = Settings::read(&startup.resolved_configuration)
+                    .ok_or("missing or invalid recording settings")?;
+                if settings.keyboard != startup.keyboard_binding
+                    || settings.gpio.is_some() != startup.front_gpio_enabled
+                    || revisions
+                        .get(&revision)
+                        .is_some_and(|before| *before != settings)
+                {
+                    return Err("startup disagrees with applied settings");
+                }
+                occupancy(startup.capacity, settings.limit, pending.len())?;
+                revisions.insert(revision, settings);
             }
+            EventBody::AcknowledgementStartup(route) => announced = Some((acquisition, route)),
             EventBody::ConfigurationApplied(change) => {
-                applied = settings(&change.resolved_configuration);
+                let settings = Settings::read(&change.resolved_configuration)
+                    .ok_or("missing or invalid recording settings")?;
+                revisions.insert(revision, settings);
             }
             EventBody::Request(request) => {
-                let (limit, pulse) = applied.ok_or("missing or invalid recording settings")?;
+                let settings = revisions.get(&revision).ok_or("request without settings")?;
+                settings.check(&request, now)?;
+                let limit = settings.limit;
                 let counts = totals.source(&request.source)?;
                 match request.decision {
                     Decision::Accepted {
                         segment,
                         boundary_committed_ns: committed,
                     } => {
-                        if request.detected_ns > request.decision_timestamp_ns
-                            || request.decision_timestamp_ns > committed
-                            || committed > now
+                        let Some((index, route)) = &announced else {
+                            return Err("missing acknowledgement route");
+                        };
+                        if *index != acquisition
+                            || !route.validated
+                            || matches!(&request.route, RequestRoute::Changed(new) if new.as_ref() != Some(route))
                         {
+                            return Err("unconfirmed acknowledgement route");
+                        }
+                        if request.decision_timestamp_ns > committed || committed > now {
                             return Err("boundary commitment outside request interval");
                         }
                         if low_since.take().is_none_or(|low| committed < low) {
                             return Err("overlapping acknowledgements");
                         }
+                        last_commit = committed;
                         counts.accepted += 1;
                         pending.insert(
                             segment.event_id,
@@ -192,7 +272,7 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                                 source: request.source,
                                 detected: request.detected_ns,
                                 committed,
-                                pulse,
+                                pulse: settings.pulse,
                                 progress: Progress::Accepted,
                             },
                         );
@@ -201,7 +281,9 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                         reason: RejectionReason::WriterBusy,
                         ..
                     } => {
-                        if pending.len() as u64 != limit {
+                        if pending.len() as u64 != limit
+                            || request.decision_timestamp_ns < last_commit
+                        {
                             return Err("writer busy without full capacity");
                         }
                         counts.full += 1;
@@ -214,10 +296,15 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                 let segment = pending
                     .get_mut(&ack.segment.event_id)
                     .ok_or("orphan acknowledgement")?;
-                segment.acknowledge(ack, totals.source(&segment.source)?)?;
+                segment.acknowledge(ack, now, totals.source(&segment.source)?)?;
                 if let Progress::Completed(done) = segment.progress {
                     low_since = Some(done);
                 }
+            }
+            EventBody::WriterStart(writer)
+                if writer.outstanding_segments != pending.len() as u64 =>
+            {
+                return Err("writer slot count disagrees with accepted requests");
             }
             EventBody::WriterComplete(writer) => {
                 let segment = pending
@@ -239,8 +326,8 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                 if !matches!(segment.progress, Progress::Published(time) if time <= now) {
                     return Err("release before publication");
                 }
-                let (limit, _) = applied.ok_or("missing or invalid recording settings")?;
-                occupancy(release.capacity, limit, pending.len())?;
+                let settings = revisions.get(&revision).ok_or("release without settings")?;
+                occupancy(release.capacity, settings.limit, pending.len())?;
             }
             _ => {}
         }
@@ -292,7 +379,12 @@ mod tests {
     use serde_json::json;
 
     fn trial(source: &str, valid: bool) -> Recorder {
-        let mut recorder = Recorder::new();
+        let (run, input) = match source {
+            "keyboard" => (1, "Ctrl+R"),
+            "front-gpi0" => (2, "rising-edge"),
+            _ => unreachable!(),
+        };
+        let mut recorder = Recorder::of_run(run);
         recorder.open();
         let request = recorder.events.len();
         recorder.accept();
@@ -308,9 +400,14 @@ mod tests {
                 let recording = &mut event["resolved_configuration"]["recording"];
                 recording["recording_capacity"] = json!(1);
                 recording["acknowledgement_pulse_ms"] = json!(1.25);
+                recording["keyboard_enabled"] = json!(true);
+                recording["keyboard_binding"] = json!("Ctrl+R");
+                recording["front_gpio_enabled"] = json!(true);
+                recording["front_gpio_active_edge"] = json!("rising");
             }
             if event["event"] == "request" {
                 event["source"] = json!(source);
+                event["configured_input"] = json!(input);
                 if event["decision"] == "accepted" {
                     event["detected_ns"] = json!(5000);
                     event["decision_timestamp_ns"] = json!(5100);
@@ -378,6 +475,90 @@ mod tests {
     }
 
     #[test]
+    fn one_run_cannot_supply_two_contradictory_logs() {
+        let mut totals = Matrix::default();
+        let keyboard = trial("keyboard", true);
+        audit(keyboard.log().as_bytes(), &mut totals).unwrap();
+        let mut gpio = trial("front-gpi0", true);
+        let startup = gpio.place("startup");
+        gpio.events[startup]["run_id"] = keyboard.last("startup")["run_id"].clone();
+        assert_eq!(
+            audit(gpio.log().as_bytes(), &mut totals),
+            Err("duplicate run across logs")
+        );
+    }
+
+    #[test]
+    fn both_decisions_must_use_the_enabled_input() {
+        for (source, wrong) in [("keyboard", "rising-edge"), ("front-gpi0", "Ctrl+R")] {
+            for accepted in [true, false] {
+                let mut session = trial(source, true);
+                let request = session
+                    .events
+                    .iter_mut()
+                    .find(|e| e["event"] == "request" && (e["decision"] == "accepted") == accepted)
+                    .unwrap();
+                request["configured_input"] = json!(wrong);
+                fails(&session);
+            }
+        }
+        let mut session = trial("front-gpi0", true);
+        let startup = session.place("startup");
+        session.events[startup]["front_gpio_enabled"] = json!(false);
+        fails(&session);
+        session.events[startup]["resolved_configuration"]["recording"]["front_gpio_enabled"] =
+            json!(false);
+        fails(&session);
+        let mut session = trial("keyboard", true);
+        let startup = session.place("startup");
+        session.events[startup]["keyboard_binding"] = Value::Null;
+        fails(&session);
+        session.events[startup]["resolved_configuration"]["recording"]["keyboard_enabled"] =
+            json!(false);
+        fails(&session);
+    }
+
+    #[test]
+    fn an_accepted_request_needs_the_announced_route() {
+        let mut session = trial("keyboard", true);
+        let request = session
+            .events
+            .iter_mut()
+            .find(|e| e["decision"] == "accepted")
+            .unwrap();
+        request["acknowledgement_route_startup"] = Value::Null;
+        fails(&session);
+        let mut session = trial("keyboard", true);
+        let announcement = session.place("acknowledgement-startup");
+        session.events.remove(announcement);
+        fails(&session);
+    }
+
+    #[test]
+    fn command_completion_cannot_follow_its_log_event() {
+        for (phase, early) in [("command-issued", 5499), ("completed", 1_255_599)] {
+            let mut session = trial("keyboard", true);
+            let ack = session
+                .events
+                .iter_mut()
+                .find(|e| e["event"] == "acknowledgement" && e["phase"] == phase)
+                .unwrap();
+            ack["monotonic_ns"] = json!(early);
+            fails(&session);
+        }
+    }
+
+    #[test]
+    fn the_decision_requires_a_full_slot_even_if_detection_was_earlier() {
+        let mut session = trial("keyboard", true);
+        let refused = session.place("request");
+        session.events[refused]["detected_ns"] = json!(5000);
+        audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
+        session.events[refused]["decision_timestamp_ns"] = json!(5199);
+        fails(&session);
+    }
+
+    #[test]
     fn incomplete_or_contradictory_evidence_fails() {
         fails(&trial("keyboard", false));
         let mut missing = trial("keyboard", true);
@@ -403,6 +584,9 @@ mod tests {
             ("acknowledgement", "low_started_ns", json!(1_255_499)),
             ("acknowledgement", "low_completed_ns", json!(0)),
             ("request", "outstanding_segments", json!(0)),
+            ("request", "detected_ns", json!(1_300_101)),
+            ("request", "decision_timestamp_ns", json!(3_000_000)),
+            ("writer-start", "outstanding_segments", json!(0)),
             ("capacity-released", "outstanding_segments", json!(1)),
             (
                 "shutdown-complete",
