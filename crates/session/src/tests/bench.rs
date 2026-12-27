@@ -12,7 +12,7 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{BoardFacts, CameraFacts, OpenRequest, Opened};
-use cam_recorder_config::{CameraReadback, DeclaredSession, Readback};
+use cam_recorder_config::{CameraReadback, DeclaredSession, Readback, RequestedSession};
 use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, Decision, Event, EventBody, FrontGpio,
     HardwareConfiguration, HostNanos, Machine, RouteDetails, SessionLog, SessionStart, Startup,
@@ -192,14 +192,11 @@ struct Bench {
 
 const START: u64 = 5_000_000 * MS;
 
-pub fn play(story: &Story) -> Done {
-    let root = tempfile::tempdir().unwrap();
-    let base = fs::canonicalize(root.path()).unwrap();
-    let takes = base.join("takes");
-    let declared = DeclaredSession::parse(story.toml(&takes).as_bytes()).unwrap();
-    let requested = declared.with_directory(&takes).unwrap();
+/// What was asked for, and what the cameras have reported.
+pub fn settings(story: &Story, takes: &Path) -> (RequestedSession, Readback) {
+    let declared = DeclaredSession::parse(story.toml(takes).as_bytes()).unwrap();
+    let requested = declared.with_directory(takes).unwrap();
     let settings = requested.settings();
-    let names: Vec<_> = settings.cameras.keys().copied().collect();
     let cameras = settings.cameras.values().map(|camera| {
         let readback = CameraReadback {
             pixel_format: settings.pixel_format,
@@ -212,8 +209,17 @@ pub fn play(story: &Story) -> Done {
         pulse_width_us: 10.0,
         cameras: cameras.collect(),
     };
+    (requested, readback)
+}
+
+pub fn play(story: &Story) -> Done {
+    let root = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(root.path()).unwrap();
+    let takes = base.join("takes");
+    let (requested, readback) = settings(story, &takes);
+    let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
     let applied = requested.applied(&readback).unwrap();
-    let request = OpenRequest::from(settings);
+    let request = OpenRequest::from(requested.settings());
     let layout = request.slot_layout(&readback).unwrap();
     // Far more than a session needs, so a group never waits for a slot.
     let slots = u32::try_from(story.capacity * (story.pre + story.post) + 400).unwrap();
@@ -576,7 +582,7 @@ impl Done {
     }
 }
 
-fn opened(names: &[CameraName], applied: Readback) -> Opened {
+pub fn opened(names: &[CameraName], applied: Readback) -> Opened {
     let text = || "synthetic".to_owned();
     let facts = |channel| CameraFacts {
         model: text(),

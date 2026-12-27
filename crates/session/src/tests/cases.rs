@@ -6,10 +6,11 @@ use cam_recorder_events::{Decision, EventBody, RejectionReason};
 use cam_recorder_run_report::{Outcome as RunOutcome, RequestState};
 
 use super::{
-    bench::{DiskTurn, Done, Fate, Story, play},
+    bench::{DiskTurn, Done, Fate, Story, opened, play, settings},
     camera::Trouble,
     random::check,
 };
+use crate::plan::{Cameras, PlanError, Revision};
 
 fn rejections(done: &Done) -> Vec<RejectionReason> {
     let decisions = done.events.iter().filter_map(|event| match &event.body {
@@ -554,4 +555,20 @@ fn a_loss_before_the_first_image_of_a_camera_is_told() {
         check(&story, &done);
         assert_eq!(done.count("frame-loss"), 1, "{}", done.log());
     }
+}
+
+/// A recording would name a gain that its images do not have.
+#[test]
+fn settings_that_the_open_cameras_do_not_have_are_refused() {
+    let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
+    let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
+    let revision = Revision::new(0, requested.clone(), requested.applied(&readback).unwrap());
+    let revision = revision.unwrap();
+    assert!(Cameras::new(&revision, &opened(&names, readback.clone())).is_ok());
+
+    let mut other = readback;
+    let camera = other.cameras.values_mut().next().unwrap();
+    camera.settings.gain_db += 1.0;
+    let refused = Cameras::new(&revision, &opened(&names, other));
+    assert!(matches!(refused, Err(PlanError::OtherSettings)));
 }

@@ -147,7 +147,7 @@ impl Core {
         camera_process: u32,
         now: HostNanos,
     ) -> Result<Self, PlanError> {
-        let cameras = Cameras::new(plan.revision.settings(), &plan.opened)?;
+        let cameras = Cameras::new(&plan.revision, &plan.opened)?;
         Ok(Self {
             capture: Capture::new(CaptureId(1), &cameras, plan.revision.settings(), now),
             plan,

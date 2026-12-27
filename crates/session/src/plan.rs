@@ -18,6 +18,7 @@ use cam_recorder_writer::{SessionRecord, UnstorableSession};
 #[derive(Clone, Debug)]
 pub struct Revision {
     pub(crate) number: u64,
+    requested: Arc<RequestedSession>,
     pub(crate) applied: Arc<AppliedSession>,
     pub(crate) record: Arc<SessionRecord>,
 }
@@ -29,12 +30,19 @@ impl Revision {
         requested: RequestedSession,
         applied: AppliedSession,
     ) -> Result<Self, UnstorableSession> {
-        let record = SessionRecord::new(number, requested, applied.clone())?;
+        let record = SessionRecord::new(number, requested.clone(), applied.clone())?;
         Ok(Self {
             number,
+            requested: Arc::new(requested),
             applied: Arc::new(applied),
             record: Arc::new(record),
         })
+    }
+
+    /// Whether these are the settings that the open cameras have reported.
+    fn is_of(&self, opened: &Opened) -> bool {
+        let reported = self.requested.applied(&opened.applied);
+        reported.is_ok_and(|reported| reported == *self.applied)
     }
 
     pub(crate) fn settings(&self) -> &Settings {
@@ -104,7 +112,8 @@ pub(crate) struct Cameras {
 }
 
 impl Cameras {
-    pub fn new(settings: &Settings, opened: &Opened) -> Result<Self, PlanError> {
+    pub fn new(revision: &Revision, opened: &Opened) -> Result<Self, PlanError> {
+        let settings = revision.settings();
         let rate = FrameRate::from_hz(settings.hardware.frame_rate_hz)?;
         let mut cameras = Self {
             names: Vec::new(),
@@ -139,6 +148,9 @@ impl Cameras {
         if !cameras.names.contains(&opened.generator) {
             return Err(PlanError::OtherCameras(opened.generator));
         }
+        if !revision.is_of(opened) {
+            return Err(PlanError::OtherSettings);
+        }
         let deadline = capture_deadline(rate, &cameras.timings);
         cameras.deadline = deadline.max(opened.shortest_group_limit());
         Ok(cameras)
@@ -159,6 +171,8 @@ pub enum PlanError {
     Timing(InvalidTiming),
     /// The settings and the open cameras do not both have this one.
     OtherCameras(CameraName),
+    /// The recordings would be described with settings that the cameras do not have.
+    OtherSettings,
     /// A thread of the session could not be started.
     Thread(std::io::Error),
 }
@@ -169,6 +183,9 @@ impl std::fmt::Display for PlanError {
             Self::Timing(error) => error.fmt(f),
             Self::OtherCameras(camera) => {
                 write!(f, "{camera} is not both in the settings and open")
+            }
+            Self::OtherSettings => {
+                f.write_str("the settings are not those that the open cameras have reported")
             }
             Self::Thread(error) => write!(f, "cannot start a thread: {error}"),
         }
