@@ -258,6 +258,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-segments"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-budget",
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "cam-recorder-timing",
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
 name = "cam-recorder-simulated"
 version = "1.0.0-dev"
 dependencies = [
