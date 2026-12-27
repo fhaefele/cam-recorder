@@ -294,19 +294,20 @@ fn capture(
     if let Some(message) = cleanup.and_then(problem) {
         session.announce(EventBody::Notice(Notice { message }));
     }
+    let mut wait = Saving::default();
+    let report = session.finish_until(&ended, cleanup, |log, count| {
+        wait.give_up(log, count, controls)
+    });
+    // Keyboard also restores the terminal on unwind, with the same time limit.
     if let Some(keyboard) = keyboard
         && let Err(error) = keyboard.close()
     {
-        session.announce(EventBody::CleanupFailure(CleanupFailure {
+        log.emit(EventBody::CleanupFailure(CleanupFailure {
             stage: CleanupStage::TerminalRestore,
             error_type: ErrorType::Io,
             message: error_text(&error),
         }));
     }
-    let mut wait = Saving::default();
-    let report = session.finish_until(&ended, cleanup, |log, count| {
-        wait.give_up(log, count, controls)
-    });
     log.end(&ended.process);
     if let Some(end) = cleanup {
         log.status.camera_output(&end.output.text);

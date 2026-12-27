@@ -432,7 +432,8 @@ impl Rig {
             Some(what) => self.with_stall(command, what),
             None => self.spawn(command),
         };
-        let mut shown = Vec::new();
+        // The parent terminal already requested the extended keyboard protocol.
+        let mut shown = b"\x1b[=7u".to_vec();
         let mut buffer = [0; 4096];
         for _ in 0..2 {
             loop {
@@ -448,6 +449,25 @@ impl Rig {
         assert_ne!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
         (screen, terminal, child, before)
     }
+}
+
+#[test]
+fn keyboard_ctrl_c_works_until_the_writer_wait_ends() {
+    let rig = Rig::recording();
+    let (mut screen, terminal, mut child, before) = rig.armed_keyboard(Some("publish"));
+    let ctrl_c = |screen: &mut File| screen.write_all(b"\x1b[99;5u\x1b[99;1:3u").unwrap();
+    press(&mut screen);
+    wait_for(&rig.session, "writer-start");
+    ctrl_c(&mut screen);
+    wait_for(&rig.session, "publication-monitor");
+    ctrl_c(&mut screen);
+    rig.wait_for_message("Ctrl+C again", &mut child);
+    thread::sleep(Duration::from_secs(1));
+    ctrl_c(&mut screen);
+    let last = rig.finish(child, 1);
+    assert_eq!(last["code"], "publication_failed");
+    assert!(rig.output("stderr").contains("clip-0001.incomplete.h5"));
+    assert_eq!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
 }
 
 #[test]
