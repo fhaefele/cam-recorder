@@ -313,6 +313,10 @@ fn finish_roles(
                 Severity::Error,
                 format!("{name} is not in the log of this run"),
             ),
+            FileRole::Unexplained if looks_finished => (
+                Severity::Error,
+                format!("{name} is the name of a finished recording, but the file is incomplete"),
+            ),
             FileRole::Unexplained => (
                 Severity::Warning,
                 format!("The log does not tell whether {name} belongs to this run"),

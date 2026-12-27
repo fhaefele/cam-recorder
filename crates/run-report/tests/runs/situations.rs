@@ -747,3 +747,17 @@ fn stored_as(cause: &str) -> Run {
     run.write(name, &changed(&content, change));
     run
 }
+
+/// The file shows that its name is wrong, whatever the log lacks.
+#[test]
+fn an_incomplete_recording_with_a_finished_name_is_an_error_without_its_request() {
+    let run = Run::start();
+    run.store("one", End::Incomplete);
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Unknown);
+    assert!(!report.has_errors(), "{:?}", report.errors());
+    run.rename("one.incomplete.h5", "one.h5");
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Unknown);
+    assert!(report.has_errors());
+}
