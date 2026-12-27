@@ -180,7 +180,8 @@ impl Clip {
         self.recording.contents()
     }
 
-    /// What contradicts itself in the file, apart from its images.
+    /// What is damaged or contradicts itself in the file. This can concern single
+    /// images, which are refused when they are read.
     pub fn problems(&self) -> Vec<String> {
         let errors = self.recording.findings().errors();
         errors.map(ToString::to_string).collect()

@@ -126,7 +126,7 @@ fn four_full_images_of_pure_noise_are_shown_with_every_adjustment() {
 }
 
 #[test]
-fn a_damaged_image_withholds_its_whole_position_and_no_other() {
+fn a_damaged_image_is_withheld_with_a_reason_and_no_other() {
     let recording = Recording::simple(5);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("clip.h5");
@@ -148,8 +148,17 @@ fn a_damaged_image_withholds_its_whole_position_and_no_other() {
         .as_str()
         .unwrap()
         .to_owned();
-    let error = browser.frame(&id, 4, "timestamps").err().unwrap();
-    assert!(error.contains("position 4: camera2: "), "{error}");
+    let shown = browser.frame(&id, 4, "timestamps").unwrap();
+    assert_eq!(
+        shown.picture(0).unwrap().samples,
+        recording.cameras[0].samples(5, 4)
+    );
+    assert_eq!(shown.picture(1).unwrap_err(), "unreadable");
+    let error = shown.header["cameras"][1]["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("stored image 4, counted from 0, "),
+        "{error}"
+    );
     for position in [3, 5] {
         let shown = browser.frame(&id, position, "timestamps").unwrap();
         assert!(shown.picture(1).is_ok(), "{position}");

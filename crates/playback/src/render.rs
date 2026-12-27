@@ -16,19 +16,22 @@ const MAX_ANSWERS: usize = 4;
 /// How long a request waits for its turn.
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
-/// The images of all cameras at one position as PNG files, or nothing if one of
-/// them cannot be read. Each camera has its own thread.
+/// The images of all cameras at one position as PNG files, or why one cannot be
+/// read. Each camera has its own thread.
 pub(crate) fn images(
     clip: &Clip,
     cells: &[Cell],
     settings: &Settings,
     reduction: Reduction,
-) -> Result<Vec<Option<Vec<u8>>>, String> {
+) -> Vec<Result<Option<Vec<u8>>, String>> {
     let render = |(camera, cell): (usize, &Cell)| {
         let Cell::Image(image) = *cell else {
             return Ok(None);
         };
-        let samples = clip.read_image(camera, image)?;
+        // The page counts positions from 1, so it is said what this counts.
+        let samples = clip.read_image(camera, image).map_err(|problem| {
+            format!("stored image {image}, counted from 0, cannot be read: {problem}")
+        })?;
         let camera = &clip.cameras()[camera];
         let image = Image {
             width: camera.width as usize,
@@ -43,7 +46,7 @@ pub(crate) fn images(
         };
         Ok(Some(png(&image, settings, reduction)))
     };
-    let results: Vec<Result<_, String>> = thread::scope(|scope| {
+    thread::scope(|scope| {
         let threads: Vec<_> = cells
             .iter()
             .enumerate()
@@ -59,11 +62,7 @@ pub(crate) fn images(
             Err(error) => Err(format!("cannot start a thread: {error}")),
         });
         results.collect()
-    });
-    let results = clip.cameras().iter().zip(results);
-    results
-        .map(|(camera, result)| result.map_err(|problem| format!("{}: {problem}", camera.name)))
-        .collect()
+    })
 }
 
 /// Limits the memory of all answers together.

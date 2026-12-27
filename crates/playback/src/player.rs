@@ -162,10 +162,7 @@ impl Player {
             .map(|camera| positions.cell(camera, position))
             .collect();
         let cells = cells.ok_or("frame position outside recording")?;
-        let images = render::images(&clip, &cells, &settings.unwrap_or_default(), reduction)
-            .map_err(|problem| {
-                format!("corrupt or unreadable frame at position {position}: {problem}")
-            })?;
+        let images = render::images(&clip, &cells, &settings.unwrap_or_default(), reduction);
 
         let mut files = Vec::new();
         let cameras: Vec<_> = clip
@@ -173,21 +170,17 @@ impl Player {
             .iter()
             .zip(cells.iter().zip(images))
             .map(|(camera, (cell, image))| {
+                let (state, image, error) = match (cell, image) {
+                    (_, Err(problem)) => ("unreadable", None, Some(problem)),
+                    (Cell::Image(_), Ok(image)) => ("image", image, None),
+                    (Cell::Missing, _) => ("missing", None, None),
+                    (Cell::Uncertain, _) => ("uncertain", None, None),
+                };
                 let part = image.map(|image| {
                     files.push(image);
                     files.len() - 1
                 });
-                let (state, number) = match cell {
-                    Cell::Image(number) => ("image", Some(number)),
-                    Cell::Missing => ("missing", None),
-                    Cell::Uncertain => ("uncertain", None),
-                };
-                json!({
-                    "name": camera.name,
-                    "state": state,
-                    "image": part,
-                    "image_number": number,
-                })
+                json!({ "name": camera.name, "state": state, "image": part, "error": error })
             })
             .collect();
         let header = json!({
@@ -255,7 +248,7 @@ struct RecordingDocument<'a> {
     configured_rate_hz: Option<f64>,
     valid: Option<bool>,
     losses: Option<&'a [String]>,
-    /// Contradictions in the file that do not concern its images.
+    /// Contradictions in the file.
     problems: Vec<String>,
     cameras: Vec<CameraDocument<'a>>,
     /// What to show unless somebody asks for something else.
