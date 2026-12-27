@@ -134,8 +134,9 @@
 //!     acquisition. Apply leaves tuning unlocked. Lock needs a separate restart
 //!     with the same revision. Report the full fresh pre-trigger count on
 //!     `tuning-locked`, including zero for a zero-length window.
-//!     A failed open gets `tuning-operation-failed`
-//!     and real stop evidence for any cameras used, without an invented start.
+//!     A failed open gets `tuning-operation-failed` with action `apply`,
+//!     `lock` or `restore`. If it used any cameras, stop them and write another
+//!     restart before the next attempt. A file error cannot end a camera attempt.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod camera_output;

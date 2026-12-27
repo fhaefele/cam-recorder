@@ -246,8 +246,8 @@ impl Run {
             EventBody::TuningUnlocked(event) => self.unlock(event.explicit_restarts),
             EventBody::TuningRestarting(event) => self.restart_for_tuning(event),
             EventBody::TuningLocked(locked) => self.lock(locked),
-            EventBody::TuningOperationFailed(_) => {
-                self.tuning.failed_open();
+            EventBody::TuningOperationFailed(failure) => {
+                self.tuning.failed_open(self.cameras, &failure.action);
                 Ok(())
             }
             EventBody::FrontGpioStartup(_) => {
@@ -434,6 +434,7 @@ impl Run {
             self.cameras,
             Cameras::Unopened | Cameras::FrontGpio | Cameras::Opening
         );
+        let matches_snapshot = self.tuning.start(self.cameras, startup);
         self.cameras = Cameras::Running;
         self.has_used_cameras = true;
         let before = self.settings.take();
@@ -454,7 +455,6 @@ impl Run {
                 && hardware.is_none_or(|ids| settings.has_cameras(&ids))
         });
         // Also if something else is wrong.
-        let matches_snapshot = self.tuning.start(startup);
         let compared = self.compare_hardware(acquisition, is_same && matches_snapshot);
         self.has_directory(&startup.run_directory)?;
         self.contains(&startup.effective_configuration_path)?;
@@ -504,16 +504,13 @@ impl Run {
             | LifecycleState::HardwareReady
             | LifecycleState::Armed
             | LifecycleState::CapturingPost
-            | LifecycleState::WriterBusy => {
-                self.note_camera_use();
-                if lifecycle.state == LifecycleState::Armed {
-                    fits(!self.tuning.unlocked())?;
-                }
-            }
+            | LifecycleState::WriterBusy => self.note_camera_use(),
             // The cameras can still be closed.
             LifecycleState::Arming | LifecycleState::TuningDraining | LifecycleState::Other(_) => {}
         }
-        Ok(())
+        let admits = lifecycle.state == LifecycleState::Armed
+            || lifecycle.request_gate == Some(crate::RequestGate::Open);
+        fits(!admits || !self.tuning.unlocked())
     }
 
     fn change_settings(

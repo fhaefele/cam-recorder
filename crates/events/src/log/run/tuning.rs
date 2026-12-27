@@ -30,6 +30,9 @@ enum Phase {
     Started(Restart),
     Hardware(Restart),
     Confirmed,
+    /// A refusal before camera use permits another attempt under the same marker.
+    Refused,
+    /// Camera use during a failed attempt requires a stop and a new marker.
     Failed,
 }
 
@@ -103,7 +106,7 @@ impl Tuning {
     }
 
     pub fn apply(&mut self, cameras: Cameras, applied: &ConfigurationApplied) -> bool {
-        if self.phase != Phase::Restarting {
+        if !matches!(self.phase, Phase::Restarting | Phase::Refused) {
             return cameras == Cameras::Running && self.legacy().is_ok();
         }
         self.phase = Phase::Applied;
@@ -116,7 +119,7 @@ impl Tuning {
         cameras == Cameras::Unopened
     }
 
-    pub fn start(&mut self, startup: &Startup) -> bool {
+    pub fn start(&mut self, cameras: Cameras, startup: &Startup) -> bool {
         if self.phase == Phase::Legacy {
             return true;
         }
@@ -132,7 +135,9 @@ impl Tuning {
         }
         let restart = match self.phase {
             Phase::Restarting => Some(Restart::Unchanged),
-            Phase::Applied | Phase::Failed => Some(Restart::ApplyOrRestore),
+            Phase::Failed => return false,
+            Phase::Refused if cameras == Cameras::Opening => return false,
+            Phase::Applied | Phase::Refused => Some(Restart::ApplyOrRestore),
             _ => None,
         };
         if let Some(restart) = restart {
@@ -150,7 +155,7 @@ impl Tuning {
         } else {
             fits(!matches!(
                 self.phase,
-                Phase::Restarting | Phase::Applied | Phase::Failed
+                Phase::Restarting | Phase::Applied | Phase::Refused | Phase::Failed
             ))?;
         }
         Ok(())
@@ -165,15 +170,26 @@ impl Tuning {
         } else {
             fits(!matches!(
                 self.phase,
-                Phase::Restarting | Phase::Applied | Phase::Started(_) | Phase::Failed
+                Phase::Restarting
+                    | Phase::Applied
+                    | Phase::Started(_)
+                    | Phase::Refused
+                    | Phase::Failed
             ))?;
         }
         Ok(())
     }
 
-    pub fn failed_open(&mut self) {
-        if self.phase == Phase::Restarting {
-            self.phase = Phase::Failed;
+    pub fn failed_open(&mut self, cameras: Cameras, action: &str) {
+        // A delayed Save or export failure says nothing about the camera attempt.
+        if matches!(action, "apply" | "lock" | "restore")
+            && matches!(self.phase, Phase::Restarting | Phase::Refused)
+        {
+            self.phase = if cameras == Cameras::Unopened {
+                Phase::Refused
+            } else {
+                Phase::Failed
+            };
         }
     }
 

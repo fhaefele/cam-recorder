@@ -232,3 +232,44 @@ fn explicit_lock_reports_the_full_fresh_window_even_when_it_is_empty() {
     run.accept();
     verify(&run.stop().events, Some(Outcome::Ok));
 }
+
+#[test]
+fn an_open_that_used_cameras_must_stop_before_restoring_settings() {
+    for (used, stopped) in [(false, false), (true, false), (true, true)] {
+        let mut run = unlocked();
+        restart(&mut run);
+        if used {
+            run.emit("integrity-counters", json!({}));
+        }
+        run.emit("tuning-operation-failed", json!({"action": "apply"}));
+        if stopped {
+            restart(&mut run);
+        }
+        start(&mut run);
+        // A restoration by itself leaves recording disabled.
+        let expected = (!used || stopped).then_some(Outcome::Ok);
+        verify(&run.stop().events, expected);
+    }
+}
+
+#[test]
+fn unrelated_failures_cannot_explain_why_the_camera_restart_never_finished() {
+    for action in ["save", "export", "reload", "unknown"] {
+        let mut run = unlocked();
+        restart(&mut run);
+        run.emit("tuning-operation-failed", json!({"action": action}));
+        verify(&run.end_closed().events, None);
+    }
+}
+
+#[test]
+fn an_open_request_gate_while_tuning_is_a_contradiction_even_during_arming() {
+    for state in ["arming", "hardware-ready", "tuning-draining"] {
+        let mut run = applied();
+        run.emit("lifecycle", json!({"state": "hardware-ready"}));
+        let line = run.events.last_mut().unwrap();
+        line["state"] = json!(state);
+        line["request_gate"] = json!("open");
+        verify(&run.stop().events, None);
+    }
+}
