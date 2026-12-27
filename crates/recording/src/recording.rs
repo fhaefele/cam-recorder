@@ -160,8 +160,9 @@ impl Recording {
             file_bytes: Some(file.bytes()),
             problem,
         })?;
-        if file.require_unchanged().is_err() {
-            let problem = "artifact changed during inspection; evidence may be partial";
+        if let Err(problem) = file.require_unchanged() {
+            let problem =
+                format!("artifact changed during inspection; evidence may be partial: {problem}");
             findings.add(Impact::Images, "", problem);
         }
         let is_complete = contents.completion_state() == Some(CompletionState::Complete);
@@ -226,9 +227,10 @@ impl Recording {
         let (images, camera) = found.ok_or(FrameError::from("there is no such camera"))?;
         let format = camera.pixel_format();
         let format = format.ok_or(FrameError::from("the pixel format is unknown"))?;
-        let samples = images.read(&self.container, image, format)?;
+        let samples = images.read(&self.container, image, format);
+        // A change can also be the reason of an error.
         self.file.require_unchanged()?;
-        Ok(samples)
+        samples
     }
 
     /// The exact session file with which the recording can be repeated. Fails if
@@ -375,12 +377,13 @@ mod tests {
         let writer = std::fs::File::options().write(true).open(&path).unwrap();
         writer.set_modified(std::time::UNIX_EPOCH).unwrap();
         let recording = Recording::of_file(file, false).unwrap();
-        let problem = "artifact changed during inspection; evidence may be partial";
-        assert_eq!(recording.playback(), &Playback::Refused(problem.into()));
+        let change = "the recording changed after it was opened, open it again";
+        let problem =
+            format!("artifact changed during inspection; evidence may be partial: {change}");
+        assert_eq!(recording.playback(), &Playback::Refused(problem.clone()));
         let error = recording.read_image(0, 0).unwrap_err();
         assert_eq!(error.to_string(), problem);
-        let problem = "the recording changed after it was opened, open it again";
-        assert_eq!(recording.effective_toml().unwrap_err(), problem);
+        assert_eq!(recording.effective_toml().unwrap_err(), change);
     }
 
     /// As if somebody changed the link after it was followed.
