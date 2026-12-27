@@ -292,15 +292,19 @@ fn images_that_are_still_on_their_way_are_not_lost() {
 }
 
 /// A camera that skips pulses makes each stop a little longer, but the counts are final
-/// long before the limit.
+/// long before the limit. An image that the driver lost has answered its pulse.
 #[test]
 fn a_stop_waits_only_for_a_missing_image_and_not_for_long() {
-    let skipped = Incident::SkippedPulse {
-        camera: Camera2,
-        pulse: 4,
-    };
+    let (camera, pulse) = (Camera2, 4);
+    let skipped = Incident::SkippedPulse { camera, pulse };
+    // With only one, an image of the other camera would wait for its partner.
+    let lost = [Camera1, Camera2].map(|camera| Incident::LostImage { camera, pulse });
     let latest = QuietBoundaries::LATEST_IMAGE;
-    for (incidents, missing) in [(vec![], 0), (vec![skipped], 1)] {
+    for (incidents, missing, waits) in [
+        (vec![], 0, false),
+        (lost.into(), 1, false),
+        (vec![skipped], 1, true),
+    ] {
         let mut recorder = Recorder::start(Script {
             incidents,
             ..Script::default()
@@ -324,7 +328,7 @@ fn a_stop_waits_only_for_a_missing_image_and_not_for_long() {
             }
         };
         let took = begin.elapsed();
-        assert_eq!(took >= latest, missing > 0, "{took:?}");
+        assert_eq!(took >= latest, waits, "{took:?}");
         assert!(took < STOP.limit / 2, "{took:?}");
         assert!(end.boundaries.is_complete && end.boundaries.is_none_on_its_way);
         let received = end.boundaries.later.cameras[&Camera2].received;
@@ -364,6 +368,45 @@ fn an_acquisition_that_does_not_stop_can_be_stopped_again() {
     recorder.send(ToCameras::Start(START));
     assert_eq!(numbers(&recorder.group(&pool).0.frames), [1, 1]);
     close(recorder);
+}
+
+/// The driver may have forgotten its counts when it was asked to stop, so they are not read
+/// again. Here a second reading would call them settled, which the first one could not.
+#[test]
+fn another_stop_repeats_the_last_counts() {
+    let skipped = Incident::SkippedPulse {
+        camera: Camera1,
+        pulse: 2,
+    };
+    let fail = Fault::Fail("still acquiring".to_owned());
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![skipped],
+        faults: vec![PlannedFault::new(Step::StopAcquisition, fail).times(1)],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(1));
+    for _ in 0..3 {
+        recorder.group(&pool);
+    }
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let first = loop {
+        match recorder.next() {
+            FromCameras::Stopped(end) => break end.unwrap(),
+            FromCameras::Group(group) => {
+                drop(accept(&pool, group));
+                recorder.grant(&pool);
+            }
+            FromCameras::Started(Ok(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(first.boundaries.is_complete && !first.boundaries.settled());
+    let (_, second) = stop(&mut recorder, &pool);
+    let stopped = CaptureEnd {
+        acquisition_stopped: Ok(()),
+        ..first
+    };
+    assert_eq!(second, stopped);
 }
 
 /// Nobody can ask for a stop of a capture that did not start.
