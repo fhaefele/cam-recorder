@@ -1486,3 +1486,29 @@ fn a_failure_counts_only_until_the_same_position_is_shown() {
     status(&mut browser, "Paused · position 2 · trigger-relative -1");
     assert_eq!(browser.run(SHOWN), second);
 }
+
+/// Playback at one image per second, while the same image is drawn many times.
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_image_that_is_drawn_again_does_not_count_as_viewed() {
+    let (_directory, mut browser) = open(&[Recording::simple(0)]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let fastest = browser.run(
+        "(async () => {
+           const [fps, hdr] = [document.querySelector('#fps'), document.querySelector('#hdr')];
+           fps.value = 1;
+           fps.dispatchEvent(new Event('input'));
+           document.querySelector('#play').click();
+           let fastest = 0;
+           for (let count = 0; count < 25; count++) {
+             hdr.click();
+             await new Promise(done => setTimeout(done, 100));
+             const text = document.querySelector('.rate').textContent;
+             fastest = Math.max(fastest, Number(text.match(/Viewing ([\\d.]+) fps/)[1]));
+           }
+           return fastest;
+         })()",
+    );
+    let fastest = fastest.as_f64().unwrap();
+    assert!((0.5..2.0).contains(&fastest), "{fastest}");
+}

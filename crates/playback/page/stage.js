@@ -18,12 +18,13 @@ export class Stage {
     this.isNative = false;
     /** How much smaller the images on the screen are, or `null` without any. */
     this.shownReductions = null;
+    this.shownPlace = null;
     this.sizes = new ResizeObserver(changed);
     this.watchScale();
   }
 
   open(cameras) {
-    this.shownReductions = null;
+    this.shownReductions = this.shownPlace = null;
     this.cards = cameras.map(camera => new Card(camera, () => this.select(camera.name)));
     this.element.replaceChildren(...this.cards.map(card => card.element));
     this.sizes.disconnect();
@@ -73,7 +74,10 @@ export class Stage {
     const ready = this.cards.map((card, index) => card.prepare(frame.cameras[index], GAPS[alignment]));
     for (const show of ready) show();
     this.shownReductions = frame.reductions;
-    for (const card of this.cards) card.count();
+    // The same images in another way are no progress.
+    const place = `${alignment} ${frame.position}`;
+    if (place !== this.shownPlace) for (const card of this.cards) card.count();
+    this.shownPlace = place;
   }
 
   showRates(target, isPlaying) {
