@@ -400,5 +400,10 @@ mod tests {
         let recording = Recording::open_resolved(&link, &unfinished).unwrap();
         assert!(!recording.is_published());
         assert!(matches!(recording.playback(), Playback::Unpublished(_)));
+
+        let link = directory.path().join("link.incomplete.h5");
+        std::os::unix::fs::symlink(&finished, &link).unwrap();
+        assert!(!Recording::open(&link).unwrap().is_published());
+        assert!(Recording::open(&finished).unwrap().is_published());
     }
 }

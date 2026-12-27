@@ -203,6 +203,16 @@ mod tests {
         assert_eq!(file.require_unchanged(), problem, "another time");
         set_time(1_000_000_000);
         assert_eq!(file.require_unchanged(), problem, "it has changed before");
+        // The last look at a deleted file says nothing about other changes.
+        #[cfg(unix)]
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            file.require_unchanged(),
+            problem,
+            "it was changed and deleted"
+        );
+        std::fs::write(&path, "checked").unwrap();
+        set_time(1_000_000_000);
 
         let file = PinnedFile::open(&path).unwrap();
         std::fs::write(&path, "checked again").unwrap();
