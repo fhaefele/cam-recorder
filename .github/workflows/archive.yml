@@ -25,7 +25,7 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             file: cam-recorder-linux-x86_64.tar.gz
-            programs: cam-recorder-viewer cam-recorder-install
+            programs: cam-recorder cam-recorder-viewer cam-recorder-install
           - os: macos-15
             target: aarch64-apple-darwin
             file: cam-recorder-viewer-macos-aarch64.tar.gz
@@ -66,15 +66,15 @@ jobs:
           cd ../archive/unpacked/*/
           ./cam-recorder-viewer --version
       # The container has nothing but busybox, so the programs must bring
-      # everything themselves. The other commit makes it another version.
+      # everything themselves. An empty commit makes it another version, which only
+      # this computer has.
       - name: Install, update and uninstall in an empty container
         if: runner.os == 'Linux'
         run: |
-          release="target/$TARGET/release"
           read -ra programs <<< "$PROGRAMS"
-          mkdir ../archive/old
-          "$release/cam-recorder-package" --commit "$(printf '0%.0s' {1..40})" \
-            --output ../archive/old "${programs[@]/#/$release/}"
+          git -c user.name=CI -c user.email=ci@example.invalid \
+            commit --quiet --allow-empty --message "Another version"
+          scripts/build-archive.sh "$TARGET" ../archive/old "${programs[@]}"
           docker run --rm --network none \
             --volume "$PWD/../archive:/archive:ro" --volume "$PWD/scripts:/scripts:ro" \
             busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028 \
