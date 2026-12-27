@@ -14,12 +14,13 @@ const EVENT_ID_SHA256: &str = "event_id_sha256";
 
 /// When and where the event happened, and the result that it reports. These
 /// values have a bounded size, so they always fit.
-const VERDICT: [&str; 10] = [
+const VERDICT: [&str; 11] = [
     "command_version",
     "code",
     "severity",
     "exit_code",
     "summary",
+    "stderr_incomplete",
     "monotonic_ns",
     "acquisition_index",
     "capture_acquisition_index",
@@ -581,6 +582,27 @@ mod tests {
             assert_eq!(short["exit_code"], 1);
             assert_eq!(short["message"], "Recording failed: disk full");
         }
+    }
+
+    #[test]
+    fn the_verdict_and_a_reason_fit_into_the_smallest_pipe() {
+        let error = json!({"event": "error", "event_version": 2, "command_version": 1,
+            "code": "resources_unavailable", "severity": "error", "exit_code": 1,
+            "stderr_incomplete": true, "message": "no room ".repeat(100),
+            "summary": {"accepted": u64::MAX, "saved_valid": u64::MAX,
+                "saved_invalid": u64::MAX, "incomplete": u64::MAX,
+                "publication_failures": u64::MAX, "rejected": u64::MAX}});
+        let short = shortened(&error, 511);
+        for key in ["code", "exit_code", "stderr_incomplete", "summary"] {
+            assert_eq!(short[key], error[key], "{key}");
+        }
+        assert!(short["message"].as_str().unwrap().starts_with("no room"));
+
+        // Without room for a reason, the whole verdict is still there.
+        let mut verdict = short;
+        verdict.as_object_mut().unwrap().remove("message");
+        let limit = verdict.to_string().len();
+        assert_eq!(shortened(&error, limit), verdict);
     }
 
     #[test]
