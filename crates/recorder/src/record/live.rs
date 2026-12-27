@@ -36,6 +36,7 @@ pub(super) struct Live {
     changed: bool,
     last: Option<Instant>,
     phase: Phase,
+    recovery_failed: bool,
     withdrawing: bool,
     failed: bool,
     failure: Option<PreviewFailure>,
@@ -61,6 +62,7 @@ impl Live {
             changed: false,
             last: None,
             phase: Phase::Recording,
+            recovery_failed: false,
             withdrawing: false,
             failed: false,
             failure: None,
@@ -212,6 +214,7 @@ impl Live {
                 self.phase = Phase::Stopping(cancelled.reason.clone());
             }
             EventBody::RecoveryFailed(failure) => {
+                self.recovery_failed = true;
                 self.phase = Phase::Stopping(StopReason::IntegrityFault);
                 status.warn(&failure.message, event.name());
             }
@@ -345,6 +348,9 @@ impl Live {
             Err(error) => {
                 let cause = error.reason.clone();
                 match error.problem {
+                    RecordProblem::Acquisition if self.recovery_failed => {
+                        Ending::RecoveryFailed(cause)
+                    }
                     RecordProblem::Acquisition => Ending::AcquisitionFailed(cause),
                     RecordProblem::Hardware | RecordProblem::HardwareFault => {
                         Ending::HardwareFailure(cause)

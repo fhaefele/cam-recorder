@@ -73,13 +73,39 @@ fn check_run(log: &[Value]) {
     assert_eq!(log[boundary]["next_acquisition_index"], 2);
 }
 
-#[test]
-fn live_follows_the_gate_and_new_images_across_a_replacement() {
+fn live_with_fault(pulse: u64) -> Rig {
     let mut rig = live::configured("port = 0");
     rig.script.incidents.push(Incident::CorruptImage {
         camera: CameraName::ALL[0],
-        pulse: 300,
+        pulse,
     });
+    rig
+}
+
+#[test]
+fn live_reports_the_failure_to_recover_and_its_cause() {
+    let mut rig = live_with_fault(80);
+    let cause = "could not reopen the camera";
+    rig.reopen(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Fail(cause.into()))],
+        ..Script::default()
+    });
+    let child = rig.start();
+    let mut page = live::watch(&rig);
+    while page.state["is_over"] != true {
+        page.ask();
+    }
+    let last = rig.finish(child, 1);
+    assert_eq!(last["code"], "acquisition_failed");
+    assert_eq!(one(&rig.log(), "recovery-failed")["message"], cause);
+    let outcome = &page.state["outcome"];
+    assert_eq!(outcome["title"], "Acquisition recovery failed");
+    assert_eq!(outcome["cause"], cause);
+}
+
+#[test]
+fn live_follows_the_gate_and_new_images_across_a_replacement() {
+    let mut rig = live_with_fault(300);
     rig.reopen(Script {
         pace: Pace::RealTime,
         faults: vec![PlannedFault::new(
