@@ -122,15 +122,18 @@ impl Player {
 
     fn recording(&self, query: &Query) -> Result<Response> {
         self.check_collection(query)?;
-        let id = match recording_id(query, "recording_id")? {
-            Some(id) => id,
-            None => match self.collection.selected() {
-                Some(id) => id,
-                None => return Ok(Response::json(&Value::Null)),
-            },
+        let requested = recording_id(query, "recording_id")?;
+        let Some(id) = requested.or_else(|| self.collection.selected()) else {
+            return Ok(Response::json(&Value::Null));
         };
-        let clip = self.collection.clip_with_log(id)?;
-        Ok(self.describe(id, &clip))
+        match self.collection.clip_with_log(id) {
+            Ok(clip) => Ok(self.describe(id, &clip)),
+            // Opening it can discover an overwrite and clear the selection.
+            Err(_) if requested.is_none() && self.collection.selected().is_none() => {
+                Ok(Response::json(&Value::Null))
+            }
+            Err(problem) => Err(problem.into()),
+        }
     }
 
     fn frame(&self, query: &Query) -> Result<Response> {

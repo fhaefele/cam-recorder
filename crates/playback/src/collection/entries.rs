@@ -207,6 +207,9 @@ impl Entries {
                 self.push_changed(entry, found);
             }
             self.all.extend(others);
+            if self.selected == Some(id) && self.entry(id).is_none() {
+                self.selected = None;
+            }
         }
         let next_id = RecordingId(self.last_id + 1);
         let entry = self.all.iter_mut().find(|entry| entry.id == id);
@@ -221,6 +224,7 @@ impl Entries {
                 // Somebody wrote to the file and hid it.
                 (entry.id, self.last_id) = (next_id, next_id.0);
                 entry.alignment = None;
+                self.close(id);
                 Err(REPLACED.into())
             }
             // It stays pending and is tried again.

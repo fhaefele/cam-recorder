@@ -257,6 +257,28 @@ fn a_recording_that_is_overwritten_while_it_is_open_is_not_shown_any_more() {
     assert_eq!(shade(&browser, &browser.ids("a.h5")[0]), Ok(2));
 }
 
+#[test]
+fn overwriting_the_selection_leaves_no_default_recording() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.h5");
+    Recording::simple(1).write(&path);
+    let browser = Browser::of_files(&[&path]);
+    let old = browser.recording()["recording_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    overwrite(&path, 2);
+    assert!(browser.recording().is_null());
+    assert!(browser.recording().is_null());
+    assert!(browser.select(&old).is_err());
+    let new = &browser.ids("a.h5")[0];
+    assert_eq!(shade(&browser, new), Ok(2));
+    browser.select(new).unwrap();
+    fs::write(&path, "partial copy").unwrap();
+    assert!(browser.recording().is_null());
+}
+
 /// The images of camera 2 belong to other pulses then, and nothing else shows it.
 #[cfg(unix)]
 #[test]
