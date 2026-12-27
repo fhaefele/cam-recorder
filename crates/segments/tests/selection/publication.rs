@@ -427,3 +427,43 @@ fn the_newest_frame_of_a_group_is_compared_with_the_counter() {
         assert_eq!(rig.read_pulses(count).is_none(), is_late);
     }
 }
+
+/// The program cannot have had these frames before the last ones, so the order of the
+/// frames and the readings is not known.
+#[test]
+fn a_receive_time_that_went_back_proves_nothing() {
+    let mut rig = unproven();
+    let mut group = rig.next();
+    let frame = group.frames[1].as_mut().unwrap();
+    frame.received_ns.0 -= 30_000_000;
+    assert_eq!(rig.observe_group(group).faults.len(), 1);
+    rig.reads = true;
+    rig.groups(3);
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    assert!(!rig.end());
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
+/// The program takes the reading before it stops the pulses and passes it on later.
+#[test]
+fn a_reading_from_before_the_stop_command_is_still_compared() {
+    for is_before in [true, false] {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        rig.reads = false;
+        let count = rig.next_group;
+        assert_eq!(rig.observe().faults, []);
+        let mut time = rig.host_now();
+        rig.stop_generator();
+        if is_before {
+            time.0 -= 1;
+        }
+        let reading = PulseReading {
+            capture: rig.capture(),
+            pulse_count: count,
+            began: time,
+            ended: time,
+        };
+        let fault = rig.selector.read_pulses(reading).unwrap();
+        assert_eq!(fault.is_some(), is_before);
+    }
+}

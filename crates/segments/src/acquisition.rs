@@ -141,7 +141,10 @@ impl<H> Acquisition<H> {
         camera_ids: &[String],
     ) -> Result<(CaptureGroups, Option<Findings>), OtherCapture> {
         let is_usable = self.is_usable();
-        let judged = self.evidence.pairing.observe(group, camera_ids)?;
+        let invalid = self.check(group);
+        let has_right_times = !matches!(invalid, Some(InvalidGroup::ReceiveTime { .. }));
+        let pairing = &mut self.evidence.pairing;
+        let judged = pairing.observe(group, has_right_times, camera_ids)?;
         let JudgedGroup {
             name,
             end,
@@ -165,6 +168,11 @@ impl<H> Acquisition<H> {
             findings.faults.push(fault);
         }
         if is_usable {
+            if let Some(invalid) = invalid {
+                let fault = invalid.to_fault(camera_ids);
+                self.report(&mut findings, fault, index, Rest::Impossible);
+                findings.cuts.push((index, Vec::new()));
+            }
             self.judge_frames(group, index, untimed, camera_ids, &mut findings);
         }
         self.advance(group, &name);
@@ -180,15 +188,6 @@ impl<H> Acquisition<H> {
         camera_ids: &[String],
         findings: &mut Findings,
     ) {
-        if let Some(invalid) = self.check(group) {
-            self.report(
-                findings,
-                invalid.to_fault(camera_ids),
-                index,
-                Rest::Impossible,
-            );
-            findings.cuts.push((index, Vec::new()));
-        }
         if group.frames.len() != camera_ids.len() {
             // Nobody knows which cameras these frames are from.
             return;

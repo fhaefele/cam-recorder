@@ -18,7 +18,7 @@ pub(crate) struct Pairing {
     period_ns: i64,
     /// The last known time of each camera.
     last_times: Vec<Option<DeviceNanos>>,
-    /// When the program had the newest frame.
+    /// When the program had the newest frame, or later than that.
     last_received: HostNanos,
     /// Why there are no counts of the end.
     counts_failed: Option<String>,
@@ -127,9 +127,12 @@ impl Pairing {
 
     /// Judges the next group. The run counts every frame, also after its first
     /// fault. That fault is returned once.
+    ///
+    /// Without `has_right_times` nobody knows when the program had these frames.
     pub fn observe<H>(
         &mut self,
         group: &Group<H>,
+        has_right_times: bool,
         camera_ids: &[String],
     ) -> Result<JudgedGroup, OtherCapture> {
         let had_fault = self.run().fault().is_some();
@@ -142,10 +145,14 @@ impl Pairing {
         let mut deliveries: Vec<_> = deliveries.collect();
         // A group with another number of cameras ends the session anyway.
         deliveries.resize(camera_ids.len(), None);
-        // A time that went back ends the session. Until then it must not make a frame
-        // look earlier than it was.
-        let times = group.frames.iter().flatten().map(|frame| frame.received_ns);
-        let last_received = times.fold(self.last_received, HostNanos::max);
+        let last_received = if has_right_times {
+            group.received_ns().max(Some(self.last_received))
+        } else {
+            None
+        };
+        // A frame that seems to have come too early could prove a wrong group. After the
+        // latest possible time, neither this group nor a later one is a proof.
+        let last_received = last_received.unwrap_or(HostNanos(u64::MAX));
         let run = self.run_mut();
         let received = run.observe(group.capture, &deliveries, last_received)?;
         self.last_received = last_received;
