@@ -1219,6 +1219,50 @@ fn restart_requires_the_same_board_cameras_and_readback() {
 }
 
 #[test]
+fn link_error_rises_belong_to_the_camera_and_acquisition_that_reported_them() {
+    let done = play(&Story {
+        troubles: vec![
+            Trouble::LinkErrors {
+                camera: 0,
+                count: 3,
+            },
+            Trouble::Lose {
+                camera: 1,
+                pulse: 70,
+            },
+        ],
+        replacements: vec![vec![Trouble::LinkErrors {
+            camera: 1,
+            count: 1,
+        }]],
+        requests_ms: vec![1200],
+        stop_ms: 1800,
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(done.count("recovery-complete"), 1);
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    let links: Vec<_> = done
+        .report
+        .incidents()
+        .iter()
+        .filter(|item| {
+            item.event == "acquisition-stopped" && item.description.contains("link error")
+        })
+        .map(|item| (item.acquisition.get(), item.description.as_str()))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (1, "camera SYN-0 counted 3 link errors (Crc)"),
+            (2, "camera SYN-1 counted 1 link error (Crc)"),
+        ]
+    );
+    assert!(!done.log().contains("link_error_rise.Unavailable"));
+    assert!(!done.log().contains("link_error_rise.TooLarge"));
+}
+
+#[test]
 fn recurring_camera_advice_is_reported_in_its_own_acquisition() {
     let faults = vec![
         Trouble::UnsettledStart { starts: 1 },

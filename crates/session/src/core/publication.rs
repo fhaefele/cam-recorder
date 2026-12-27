@@ -227,9 +227,8 @@ impl Core {
                 };
             }
             (WriterAnswer::Finished(publication), Stage::Permitted(permission)) => {
-                let outcome = permission.clearance().outcome().clone();
-                recording.stage = Stage::Published(permission);
-                self.published(index, &outcome, publication);
+                recording.stage = Stage::Published(Arc::clone(&permission));
+                self.published(index, permission.clearance().outcome(), publication);
             }
             (WriterAnswer::Failed(failure), stage) => {
                 recording.stage = match stage {
@@ -496,12 +495,107 @@ impl Core {
 
 /// The verdict about a full window.
 fn losses(segment: SegmentRef, outcome: &SegmentOutcome) -> SegmentLosses {
-    let all: Vec<&Loss> = outcome.losses().collect();
+    // The log and status both encode this on the acquisition thread. Bound
+    // both the number formatted and the text they receive. The writer has
+    // already recorded the evidence from the original outcome.
+    const MAX_DESCRIPTIONS: usize = 32;
+    const MAX_BYTES: usize = 16 * 1024;
+    let total = match outcome {
+        SegmentOutcome::Valid => 0,
+        SegmentOutcome::Invalid { further, .. } => 1 + further.len(),
+        SegmentOutcome::Incomplete { losses, .. } => losses.len(),
+    };
+    let mut descriptions = Vec::new();
+    let mut remaining = MAX_BYTES;
+    for loss in outcome.losses().take(MAX_DESCRIPTIONS) {
+        let text = loss.to_string();
+        if text.len() > remaining {
+            break;
+        }
+        remaining -= text.len();
+        descriptions.push(text);
+    }
     SegmentLosses {
         segment,
         valid: outcome.is_valid(),
-        losses: all.iter().map(ToString::to_string).collect(),
-        losses_omitted: 0,
-        repeated_failure: matches!(all[..], [Loss::Acknowledgement { .. }]),
+        losses_omitted: (total - descriptions.len()) as u64,
+        losses: descriptions,
+        repeated_failure: total == 1
+            && matches!(outcome.losses().next(), Some(Loss::Acknowledgement { .. })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_recorder_events::{Event, EventId, LogReader, SessionLog};
+    use std::{num::NonZeroU64, time::Duration};
+
+    fn segment() -> SegmentRef {
+        SegmentRef {
+            event_id: EventId::new("clip-0001.h5").unwrap(),
+            capture_acquisition_index: NonZeroU64::MIN,
+            configuration_revision: 0,
+        }
+    }
+
+    #[test]
+    fn a_large_loss_summary_keeps_the_first_losses_and_counts_the_rest_once() {
+        let outcome = SegmentOutcome::Invalid {
+            first: Box::new(Loss::Acknowledgement {
+                failure: "no answer".into(),
+            }),
+            further: (1..200_000)
+                .map(|id| Loss::Skipped {
+                    camera_id: "left".into(),
+                    position: id,
+                    frame_id: id,
+                    previous_frame_id: id - 1,
+                    next_frame_id: id + 1,
+                })
+                .collect(),
+        };
+        let summary = losses(segment(), &outcome);
+        assert!(!summary.valid && !summary.repeated_failure);
+        assert_eq!(summary.losses.len(), 32);
+        assert_eq!(summary.losses_omitted, 200_000 - 32);
+        for (text, loss) in summary.losses.iter().zip(outcome.losses()) {
+            assert_eq!(text, &loss.to_string());
+        }
+        let event = Event {
+            monotonic_ns: HostNanos(1),
+            acquisition_index: NonZeroU64::MIN,
+            configuration_revision: 0,
+            body: EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)),
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let log = SessionLog::start(file.reopen().unwrap()).unwrap();
+        log.append(&event).unwrap();
+        assert!(log.close(Duration::from_secs(10)).failure.is_none());
+        let bytes = std::fs::read(file.path()).unwrap();
+        let line = LogReader::new(&bytes[..]).next().unwrap().content.unwrap();
+        assert_eq!(line.into_event().unwrap(), event);
+    }
+
+    #[test]
+    fn only_a_lone_acknowledgement_failure_is_a_repeat() {
+        let with_acknowledgement = |further| {
+            losses(
+                segment(),
+                &SegmentOutcome::Invalid {
+                    first: Box::new(Loss::Acknowledgement {
+                        failure: "no answer".into(),
+                    }),
+                    further,
+                },
+            )
+        };
+        let summary = with_acknowledgement(Vec::new());
+        assert!(summary.repeated_failure);
+        assert_eq!(summary.losses_omitted, 0);
+        let summary = with_acknowledgement(vec![Loss::Correspondence("x".repeat(16 * 1024))]);
+        assert!(!summary.repeated_failure);
+        assert_eq!(summary.losses.len(), 1);
+        assert_eq!(summary.losses_omitted, 1);
     }
 }
