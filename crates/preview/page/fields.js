@@ -1,0 +1,219 @@
+// Fields are keyed like the session file. Reset and Copy are recorder
+// commands so that two tabs always see the same draft.
+const common = {
+  'camera.pixel_format': 'Pixel format',
+  'hardware.frame_rate_hz': 'Frame rate (Hz)',
+  'recording.pre_trigger_frames': 'Pre-trigger frames',
+  'recording.post_trigger_frames': 'Post-trigger frames',
+};
+const individual = {
+  exposure_time_us: 'Exposure (µs)',
+  gain_db: 'Gain (dB)',
+  black_level: 'Black level',
+  gamma: 'Gamma',
+  reverse_horizontal: 'Reverse horizontally',
+  reverse_vertical: 'Reverse vertically',
+  orientation_degrees: 'Orientation (°)',
+};
+const axes = ['offset_x', 'offset_y', 'width', 'height'];
+const components = ['x', 'y', 'width', 'height'];
+const labels = ['X offset', 'Y offset', 'Width', 'Height'];
+
+function node(tag, properties = {}) {
+  return Object.assign(document.createElement(tag), properties);
+}
+
+function control(key, value, range, formats) {
+  const name = key.split('.').at(-1);
+  if (name === 'orientation_degrees' || name === 'pixel_format') {
+    const choices = name === 'pixel_format' ? formats : [0, 90, 180, 270];
+    const select = node('select', {name: key});
+    for (const choice of choices) select.add(new Option(choice, choice));
+    return select;
+  }
+  if (typeof value === 'boolean') return node('input', {type: 'checkbox', name: key});
+  const input = node('input', {type: 'number', name: key, step: 'any', required: true});
+  if (range) {
+    input.title = `${range.lowest} – ${range.highest}` + (range.step ? ` · step ${range.step}` : '');
+  }
+  return input;
+}
+
+function read(input) {
+  if (input.type === 'checkbox') return input.checked;
+  if (input.name === 'camera.pixel_format') return input.value;
+  return input.value === '' ? NaN : Number(input.value);
+}
+
+function write(input, value) {
+  if (input.type === 'checkbox') input.checked = value;
+  else {
+    // A reloaded file can name a format outside the common list.
+    if (input.tagName === 'SELECT' && ![...input.options].some(o => o.value === String(value))) {
+      input.add(new Option(value, value));
+    }
+    input.value = value;
+  }
+}
+
+function show(value) {
+  if (Array.isArray(value)) return value.join(', ');
+  if (typeof value === 'boolean') return value ? 'on' : 'off';
+  return String(value);
+}
+
+class Field {
+  constructor(parent, title, camera, key, status, send) {
+    this.camera = camera;
+    this.name = key.split('.').at(-1);
+    const limits = camera ? status.limits.cameras[camera] : status.limits;
+    const value = this.values(status.draft)[this.name];
+    const values = Array.isArray(value) ? value : [value];
+    const block = node('div', {className: 'field'});
+    const row = node('div', {className: Array.isArray(value) ? 'coordinates' : 'value'});
+    if (this.name === 'roi') block.append(node('h3', {textContent: title}));
+    this.inputs = values.map((value, i) => {
+      const isPart = this.name === 'roi';
+      const range = limits?.[isPart ? axes[i] : this.name];
+      const input = control(isPart ? `${key}.${components[i]}` : key, value, range,
+        this.name === 'pixel_format' ? formats(status.limits.cameras) : null);
+      const label = node('label');
+      label.append(isPart ? labels[i] : title, input);
+      row.append(label);
+      return input;
+    });
+    this.note = node('span', {className: 'note'});
+    const tools = node('div', {className: 'tools'});
+    tools.append(this.note);
+    this.actions = [];
+    const action = (verb, name, description) => {
+      const button = node('button', {textContent: name, title: description, ariaLabel: description});
+      button.addEventListener('click', () => send({[verb]: key}));
+      this.actions.push(button);
+      tools.append(button);
+    };
+    if (camera) action('copy', 'Copy', `Copy ${title} from ${camera} to all cameras`);
+    action('reset', 'Reset', `Reset ${title} to the saved value`);
+    block.append(row, tools);
+    parent.append(block);
+  }
+
+  values(draft) {
+    return this.camera ? draft.cameras[this.camera] : draft;
+  }
+
+  get value() {
+    return this.name === 'roi' ? this.inputs.map(read) : read(this.inputs[0]);
+  }
+
+  set value(value) {
+    if (this.name === 'roi') this.inputs.forEach((input, i) => write(input, value[i]));
+    else write(this.inputs[0], value);
+  }
+
+  sync(status, keep) {
+    const value = source => this.values(source)[this.name];
+    if (!keep) this.value = value(status.draft);
+    const applied = show(value(status.applied));
+    const saved = show(value(status.saved));
+    this.note.textContent = applied === saved
+      ? `Applied & saved ${applied}` : `Applied ${applied} · saved ${saved}`;
+  }
+}
+
+function formats(cameras) {
+  const limits = Object.values(cameras);
+  return ['Mono8', 'Mono10', 'Mono12'].filter(name =>
+    limits.every(camera => camera.pixel_formats.includes(name)));
+}
+
+export class Fields {
+  fields = [];
+  cameras = new Map();
+  editedAt = null;
+  selected = null;
+
+  constructor({commonFields, cameraFields, regionFields, choices}, status, send, changed, select) {
+    const add = (...args) => {
+      const field = new Field(...args, status, send);
+      this.fields.push(field);
+      return field;
+    };
+    this.choices = choices;
+    this.changed = changed;
+    for (const [key, title] of Object.entries(common)) add(commonFields, title, null, key);
+    for (const name of Object.keys(status.draft.cameras)) {
+      choices.add(new Option(name, name));
+      const group = node('div', {hidden: true});
+      const region = node('div', {hidden: true});
+      cameraFields.append(group);
+      regionFields.append(region);
+      for (const [key, title] of Object.entries(individual)) add(group, title, name, `${name}.${key}`);
+      const roi = add(region, 'Region in sensor pixels', name, name + '.roi');
+      this.cameras.set(name, {group, region, roi});
+    }
+    choices.addEventListener('change', () => select(choices.value));
+    for (const container of [commonFields, cameraFields, regionFields]) {
+      container.addEventListener('input', () => this.edit());
+    }
+    this.select(choices.value);
+  }
+
+  select(name) {
+    if (!this.cameras.has(name) || name === this.selected) return;
+    this.selected = this.choices.value = name;
+    for (const [camera, {group, region}] of this.cameras) group.hidden = region.hidden = camera !== name;
+  }
+
+  get region() {
+    return this.cameras.get(this.selected).roi.value;
+  }
+
+  edit(region) {
+    if (region) this.cameras.get(this.selected).roi.value = region;
+    // Keep an incomplete number in its original field. If anything changes
+    // under it the operator must undo and review, never silently rebase.
+    this.editedAt ??= this.version;
+    this.changed();
+  }
+
+  sync(status) {
+    if (this.version === status.version.number) return;
+    this.version = status.version.number;
+    for (const field of this.fields) field.sync(status, this.dirty);
+  }
+
+  get dirty() {
+    return this.editedAt !== null;
+  }
+
+  get stale() {
+    return this.dirty && this.editedAt !== this.version;
+  }
+
+  undo() {
+    this.editedAt = this.version = null;
+    this.changed();
+  }
+
+  enable(editable) {
+    for (const field of this.fields) {
+      for (const input of field.inputs) input.disabled = !editable;
+      for (const button of field.actions) button.disabled = !editable || this.dirty;
+    }
+  }
+
+  draft(status, select) {
+    const draft = structuredClone(status.draft);
+    for (const field of this.fields) {
+      for (const input of field.inputs) {
+        if (input.checkValidity()) continue;
+        if (field.camera) select(field.camera);
+        input.reportValidity();
+        return null;
+      }
+      field.values(draft)[field.name] = field.value;
+    }
+    return draft;
+  }
+}

@@ -1,0 +1,32 @@
+#settings { width: min(386px, 42vw); padding: 14px 16px 24px; }
+#settings header { margin-bottom: 6px; }
+#settings .row, #settings .tools { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+#settings .row > button { flex: 1 1 auto; }
+#settings button:not(.close) { padding: 5px 8px; }
+#settings :is(#apply, #stage-edits, #claim):enabled {
+  background: var(--accent); color: var(--on-accent); border-color: var(--accent);
+}
+#settings :is(#apply, #stage-edits, #claim):enabled:hover { filter: brightness(1.12); }
+#settings .field { padding: 7px 0; border-top: 1px solid var(--line); }
+#settings .field:first-child { border-top: 0; padding-top: 0; }
+#settings label { justify-content: space-between; }
+#settings .camera-choice { font-weight: 600; }
+#settings :is(input[type="number"], select) { width: 45%; min-width: 0; padding: 4px; }
+#settings input[type="checkbox"] { width: 16px; height: 16px; }
+#settings input:disabled { color: var(--muted); background: var(--page); }
+#settings .tools { margin-top: 4px; }
+#settings .tools .note { flex: 1 1 100px; }
+#settings .tools button { padding: 3px 6px; font-size: 12px; }
+#settings .coordinates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+#settings .coordinates label { display: grid; gap: 2px; grid-template-columns: minmax(0, 1fr); }
+#settings .coordinates input { width: 100%; }
+#settings #region { width: 100%; height: auto; background: var(--dark); border-radius: 4px; }
+#settings #region[data-editable] { cursor: crosshair; touch-action: none; }
+#settings :is(#field-errors, #command-error, #export-error) { color: var(--problem); }
+#settings :is(#settings-link, #local-changes, #rounded, [data-warning]) { color: var(--warning); }
+#settings #settings-state { display: grid; gap: 3px; }
+#settings #suggestions { display: grid; gap: 4px; }
+#settings #suggestions:empty { display: none; }
+@media (max-width: 800px) {
+  #settings { width: min(386px, calc(100vw - var(--rail))); padding: 12px; }
+}
