@@ -697,6 +697,32 @@ fn a_missing_timestamp_is_never_accepted() {
     }
 }
 
+/// Both cameras are 3 ms late from the start on. When camera 0 skips a pulse, its next frame has
+/// no delay any more, so it comes only 2 ms later than expected.
+#[test]
+fn a_frame_of_a_later_pulse_is_not_called_on_time() {
+    let skip = START + 3;
+    let rig = Rig::at(
+        200.0,
+        vec![
+            Camera::steady(30)
+                .delayed(0, vec![3 * MS; skip])
+                .skipping(&[skip]),
+            Camera::steady(30).delayed(0, vec![3 * MS; 30]),
+        ],
+    );
+    let mut groups = rig.groups();
+    groups[skip][1].as_mut().unwrap().timestamp_ns = None;
+    let mut run = rig.begin();
+    for group in &groups[..skip] {
+        run.observe(group).unwrap();
+    }
+    assert_eq!(run.compared_groups() as usize, skip);
+    let fault = run.observe(&groups[skip]).unwrap_err();
+    assert!(rig.is_torn(skip));
+    assert_eq!(on_time(&fault), [(skip, vec![false, false])]);
+}
+
 #[test]
 fn nothing_is_called_on_time_before_the_time_is_known() {
     // Camera 0 skips the first pulse. Camera 1 is almost as late in its first

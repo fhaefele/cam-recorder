@@ -332,7 +332,13 @@ proptest! {
 
     #[test]
     fn no_later_failure_proves_a_skip_that_was_hidden(trouble in hidden_skip()) {
-        let (mut run, _) = trouble.play();
+        let (mut run, fault) = trouble.play();
+        for evidence in fault.iter().flat_map(|fault| &fault.groups) {
+            let group = evidence.group as usize;
+            for (camera, frame) in evidence.frames.iter().enumerate() {
+                prop_assert!(!frame.on_time || trouble.frames(camera)[group].0 == group);
+            }
+        }
         let torn = |group: &u64| trouble.is_torn(*group as usize);
         let torn: Vec<_> = run.confirmed().filter(torn).collect();
         for group in &torn {

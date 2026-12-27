@@ -84,7 +84,7 @@ pub struct FrameEvidence {
     pub lag_ns: Option<i64>,
     /// The frame is known to show the pulse of its group. `false` also covers frames
     /// about which nothing is known, which are all while settling. It needs the comparison
-    /// with the pulse counter for all earlier frames of the camera.
+    /// with the pulse counter for this frame or a later one of the camera.
     pub on_time: bool,
 }
 
@@ -399,14 +399,14 @@ impl PairingMonitor {
         self.fault.as_ref()
     }
 
-    /// Takes the word of the timestamps back that a frame shows the pulse of its group, if
-    /// one before it from the same camera has not been compared. `shown` holds the number
-    /// of first frames of each camera that have.
+    /// Takes the word of the timestamps back that a frame shows the pulse of its group, unless
+    /// the comparison has shown it too. `shown` holds the number of first frames of each camera
+    /// for which it has.
     pub(crate) fn trust_only(&mut self, shown: impl Iterator<Item = u64> + Clone) {
         let groups = self.fault.iter_mut().flat_map(|fault| &mut fault.groups);
         for group in groups {
             for (frame, shown) in group.frames.iter_mut().zip(shown.clone()) {
-                frame.on_time &= shown >= group.group;
+                frame.on_time &= shown > group.group;
             }
         }
     }
