@@ -654,8 +654,12 @@ impl Cameras {
         let mut no_reports = u64::MAX;
         for trouble in &self.troubles {
             match trouble {
-                Trouble::NoPulseReadings { ms } => no_readings = running.first_pulse + ms * MS,
-                Trouble::NoReports { ms } => no_reports = running.first_pulse + ms * MS,
+                Trouble::NoPulseReadings { ms } => {
+                    no_readings = no_readings.min(running.first_pulse + ms * MS);
+                }
+                Trouble::NoReports { ms } => {
+                    no_reports = no_reports.min(running.first_pulse + ms * MS);
+                }
                 _ => {}
             }
         }
