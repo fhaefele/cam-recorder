@@ -484,14 +484,66 @@ fn after_a_count_that_cannot_be_true_the_next_one_is_compared_again() {
 fn two_counts_in_a_row_that_cannot_be_true_end_the_comparison() {
     let mut rig = unproven();
     let count = rig.pulses() + 1000;
-    for count in [count, count + 1, rig.pulses()] {
-        assert!(matches!(rig.try_reading(count), Err(Refused::Failed(_))));
+    for (count, is_found) in [(count, false), (count + 1, true), (rig.pulses(), false)] {
+        match rig.try_reading(count) {
+            Ok(fault) => assert!(is_found && fault.is_some()),
+            Err(refused) => assert!(!is_found && matches!(refused, Refused::Failed(_))),
+        }
     }
     assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
     assert!(!rig.end());
     let outcome = rig.publish().1;
     assert!(loss_texts(&outcome)[0].contains("could not be confirmed"));
     assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+}
+
+/// Nothing would prove the later recordings, so the session must not go on as if it did. The
+/// frames are good, and the last reading proves some of them.
+#[test]
+fn a_lost_counter_is_a_fault_and_only_a_restart_counts_again() {
+    let lose_counter = |rig: &mut Rig| {
+        rig.reads = false;
+        let count = rig.pulses() + 1000;
+        assert!(matches!(rig.try_reading(count), Err(Refused::Failed(_))));
+        let fault = rig.try_reading(count).unwrap().unwrap();
+        let lost = "imaWorx Frame Triggers can no longer be counted: pulse count rose by 1000, ";
+        assert!(fault.reason.starts_with(lost), "{fault:?}");
+        // It is reported once.
+        assert!(rig.try_reading(count).is_err());
+    };
+
+    let mut rig = Rig::new(2, 1, 2, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    lose_counter(&mut rig);
+    assert_eq!(rig.selector.state(), State::Recovering);
+    rig.groups(1);
+    assert!(!rig.end());
+    let outcome = rig.publish().1;
+    assert!(matches!(outcome, SegmentOutcome::Incomplete { .. }));
+    rig.restart(window(1, 2)).unwrap();
+    rig.reads = true;
+    rig.settle();
+    rig.groups(1);
+    // The slot of the last segment.
+    rig.release_published();
+    let now = rig.now();
+    rig.selector.reopen(now).unwrap();
+    rig.trigger();
+    rig.groups(2);
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+
+    let mut rig = Rig::without_recovery(2, 1, 2, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    lose_counter(&mut rig);
+    assert_eq!(rig.selector.state(), State::Stopping);
+    assert!(rig.selector.is_capturing());
+    rig.groups(1);
+    assert!(!rig.end());
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
 }
 
 /// The frames were on their way when the generator was told to stop.

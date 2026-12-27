@@ -133,11 +133,12 @@ impl<H> Selector<H> {
     /// check has settled and the pre-trigger window is full. Those that were
     /// detected before `now` are refused.
     ///
-    /// With `auto_recovery` a fault that a group shows ends an open capture and
+    /// With `auto_recovery` a fault that a group or a reading shows ends an open capture and
     /// leads to a recovery. Without it the session ends, but first the open
     /// capture goes on for as long as every camera delivers a frame for every
     /// group and nothing shows that they belong to different Frame Triggers. So
-    /// lost images and gaps make a segment invalid, and everything else ends it.
+    /// lost images and gaps make a segment invalid, a lost pulse counter does so unless
+    /// an earlier reading proves the segment, and everything else ends it.
     ///
     /// # Panics
     ///
@@ -260,24 +261,30 @@ impl<H> Selector<H> {
     /// were received after it, and all of them before the end. A reading that comes
     /// after a group with a fault proves nothing any more.
     ///
-    /// Returns a fault if this reading is the first to show that pulses and frames
-    /// contradict each other. It is already applied, and no segment of this acquisition
-    /// is valid that is not published yet. A count that cannot be true is an error. It
-    /// proves nothing, and the next one is compared again. After two of them in a row the
-    /// counter may have started again. Then every later reading is an error too, and what
-    /// is not proven yet can only end as invalid.
+    /// A count that cannot be true is an error. It proves nothing, and the next one is
+    /// compared again.
+    ///
+    /// Returns a fault, which is already applied, if this reading is the first to show one
+    /// of these:
+    ///
+    /// - Pulses and frames contradict each other. No segment of this acquisition is valid
+    ///   that is not published yet.
+    /// - The counter is lost, because two counts in a row cannot be true or because it was
+    ///   not read for so long that it may have wrapped unnoticed. Every later reading of
+    ///   this acquisition is an error, and what earlier ones do not prove can only end as
+    ///   invalid. The next [`restart`](Self::restart) takes a new baseline.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
     ) -> Result<Option<Fault>, Refused<PulseCountError>> {
         let pairing = &mut self.acquisition.evidence.pairing;
-        let Some(contradiction) = pairing.read_pulses(reading, &self.camera_ids)? else {
+        let Some((fault, rest)) = pairing.read_pulses(reading, &self.camera_ids)? else {
             return Ok(None);
         };
         let findings = Findings {
-            faults: vec![contradiction],
+            faults: vec![fault],
             cuts: Vec::new(),
-            rest: Rest::Useless,
+            rest,
         };
         Ok(self.apply(findings).pop())
     }

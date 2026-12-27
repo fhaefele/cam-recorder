@@ -14,8 +14,7 @@ pub enum AfterFault {
     Recover,
     /// End an open capture and the session.
     Stop,
-    /// Fill the window of an open capture, which stays invalid, and end the
-    /// session.
+    /// Fill the window of an open capture and end the session.
     FinishThenStop,
 }
 

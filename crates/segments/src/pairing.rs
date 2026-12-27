@@ -2,9 +2,12 @@
 
 use crate::{
     AcquisitionStart, EndRefused, Group, NoFinalCounts, Received,
+    acquisition::Rest,
     group::{Facts, InvalidGroup, LastFrame},
 };
-use cam_recorder_events::{CorrespondenceFault, DeviceNanos, Fault, FaultEvidence, HostNanos};
+use cam_recorder_events::{
+    CorrespondenceFault, DeviceNanos, ErrorType, Fault, FaultEvidence, HostNanos,
+};
 use cam_recorder_timing::{
     CaptureGroups, CaptureId, Contradiction, Delivery, FrameEvidence, GroupEvidence, OtherCapture,
     PairingFault, PairingFaultCause, PulseCountError, PulseReading, PulseRun, QuietBoundary,
@@ -23,8 +26,19 @@ pub(crate) struct Pairing {
     last_times: Vec<Option<DeviceNanos>>,
     /// When the program had the newest frame, or later than that.
     last_received: HostNanos,
+    counter: Counter,
     /// Why there are no counts of the end.
     counts_failed: Option<String>,
+}
+
+/// How far the readings of the pulse counter can be trusted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Counter {
+    Good,
+    /// The last value could not be true. The next one is compared again.
+    Doubtful,
+    /// No later value tells how many pulses there were.
+    Lost,
 }
 
 enum Run {
@@ -80,6 +94,7 @@ impl Pairing {
                 baseline_read,
             )?)),
             last_received: baseline_read,
+            counter: Counter::Good,
             counts_failed: None,
         })
     }
@@ -240,14 +255,44 @@ impl Pairing {
     }
 
     /// Compares a reading of the pulse counter with the frames. Returns a
-    /// contradiction that was not known before.
+    /// contradiction or the loss of the counter if it was not known before, and what the
+    /// frames after it are worth.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
         camera_ids: &[String],
-    ) -> Result<Option<Fault>, Refused<PulseCountError>> {
-        let (_, found) = self.run_mut().read_pulses(reading)?.into_parts();
-        Ok(found.map(|found| self.contradiction_fault(&found, camera_ids)))
+    ) -> Result<Option<(Fault, Rest)>, Refused<PulseCountError>> {
+        let error = match self.run_mut().read_pulses(reading) {
+            Ok(counted) => {
+                self.counter = Counter::Good;
+                let (_, found) = counted.into_parts();
+                let fault = found.map(|found| self.contradiction_fault(&found, camera_ids));
+                return Ok(fault.map(|fault| (fault, Rest::Useless)));
+            }
+            Err(Refused::Failed(error)) => error,
+            Err(other) => return Err(other),
+        };
+        // The run refuses every value after two in a row that cannot be true, and after a time
+        // in which the counter may have wrapped.
+        let is_lost =
+            self.counter != Counter::Good || matches!(error, PulseCountError::AmbiguousGap { .. });
+        let now = if is_lost {
+            Counter::Lost
+        } else {
+            Counter::Doubtful
+        };
+        let before = std::mem::replace(&mut self.counter, now);
+        if !is_lost || before == Counter::Lost {
+            return Err(Refused::Failed(error));
+        }
+        let fault = Fault {
+            reason: format!("imaWorx Frame Triggers can no longer be counted: {error}"),
+            evidence: FaultEvidence::AcquisitionError {
+                error_type: ErrorType::Hardware,
+            },
+        };
+        // It says nothing against the frames, and an earlier reading may still prove them.
+        Ok(Some((fault, Rest::Fits)))
     }
 
     /// `began` is a time before the generator is told to stop.

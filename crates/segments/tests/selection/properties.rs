@@ -199,7 +199,7 @@ struct Incidents {
     stuck: bool,
     /// The last count could not be true.
     refused: bool,
-    /// Two counts in a row could not be true.
+    /// Two counts in a row could not be true, which is a fault.
     lost: bool,
     /// The counter has shown a count that can be true.
     was_read: bool,
@@ -614,15 +614,21 @@ impl Session {
             true if self.rig.last_count > 0 => self.rig.last_count - 1,
             _ => self.rig.pulses() + 1000,
         };
-        self.refused_count(count);
         // The rig reads a right count with every group.
-        self.incidents().lost |= self.incidents().refused;
-        self.incidents().refused = true;
-        if self.incidents().lost {
-            self.rig.reads = false;
-            self.incidents().stuck = true;
-            self.incidents().unread = true;
+        let is_second = std::mem::replace(&mut self.incidents().refused, true);
+        if self.incidents().lost || !is_second {
+            return self.refused_count(count);
         }
+        let fault = self.rig.try_reading(count).unwrap().unwrap();
+        assert!(fault.reason.contains("can no longer be counted"));
+        self.rig.reads = false;
+        let incidents = self.incidents();
+        (incidents.lost, incidents.stuck, incidents.unread) = (true, true, true);
+        self.close(if self.auto_recovery {
+            AfterFault::Recover
+        } else {
+            AfterFault::FinishThenStop
+        });
     }
 
     fn refused_count(&mut self, count: u64) {

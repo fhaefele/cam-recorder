@@ -112,7 +112,11 @@ fn a_pulse_count_that_was_lost_on_the_way_proves_nothing() {
             began: now,
             ended: now,
         };
-        assert_eq!(rig.selector.read_pulses(reading).is_ok(), proven);
+        let fault = rig.selector.read_pulses(reading).unwrap();
+        let lost = "imaWorx Frame Triggers can no longer be counted: pulse count was not read for \
+                    3600.0 s and may have wrapped more than once";
+        let reason = fault.map(|fault| fault.reason);
+        assert_eq!(reason.as_deref(), (!proven).then_some(lost));
         assert!(!rig.end());
         assert_eq!(rig.publish().1.is_valid(), proven);
     }
