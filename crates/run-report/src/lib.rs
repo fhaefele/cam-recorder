@@ -196,10 +196,13 @@ impl RunReport {
 
     fn with(path: &Path, limits: Limits, mut reached: impl FnMut(Moment)) -> Self {
         let mut problems = Problems::default();
+        let list = || Listing::of(path, limits.entries);
+        // A long log takes a while to read.
+        let before = list();
         let log = Log::read(&path.join(LOG_NAME), limits, &mut problems);
         reached(Moment::LogRead);
-        let list = || Listing::of(path, limits.entries);
         let listing = list();
+        let was_same = before.is_ok_and(|before| listing.as_ref().is_ok_and(|now| *now == before));
         if let Err(error) = &listing {
             problems.error(format!("The directory cannot be read: {error}"));
         }
@@ -219,7 +222,8 @@ impl RunReport {
         let has_vanished = |file: &Candidate| file.condition == Condition::Vanished;
         // A directory that was never listed cannot be compared.
         let changed = is_listed
-            && (!log.is_listed(&listing)
+            && (!was_same
+                || !log.is_listed(&listing)
                 || candidates.iter().any(has_vanished)
                 || !list().is_ok_and(|now| now == listing));
         if changed {
@@ -924,6 +928,24 @@ mod tests {
             assert_eq!(has(report.errors()), is_error, "{:?}", report.errors());
             assert_eq!(has(report.warnings()), !is_error);
         }
+    }
+
+    /// The log is read first, and a long one takes a while.
+    #[test]
+    fn a_file_that_vanishes_while_the_log_is_read_is_noticed() {
+        let run = run();
+        fs::write(run.path().join(LOG_NAME), failed_session()).unwrap();
+        fs::write(run.path().join("1.incomplete.h5"), "no recording").unwrap();
+        let report = changed_at(Moment::LogRead, run.path(), |run| {
+            fs::remove_file(run.join("1.incomplete.h5")).unwrap();
+        });
+        assert_eq!(report.outcome(), Outcome::Unknown);
+        assert!(!are_states_final(&report));
+        let says_changed = |one: &String| one.starts_with("Files changed");
+        assert!(report.warnings().iter().any(says_changed));
+        let is_about_it = |one: &String| one.starts_with("1.h5: failed");
+        assert!(report.warnings().iter().any(is_about_it));
+        assert!(!report.errors().iter().any(is_about_it));
     }
 
     /// The log itself is whole here, so only what was left out is not known.
