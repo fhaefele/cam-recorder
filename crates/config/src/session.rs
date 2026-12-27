@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
@@ -16,7 +17,8 @@ use crate::{
     error::ConfigError,
     filename::StemValues,
     number::Number,
-    parse, render,
+    parse,
+    render::{self, Tables},
     settings::{CameraSettings, Settings},
     table::FloatLimits,
 };
@@ -122,8 +124,7 @@ impl RequestedSession {
             formats.insert(camera.hardware_id.clone(), reported.pixel_format);
         }
         settings.pixel_format = common_format(formats)?;
-        check_filename(&settings)?;
-        Ok(AppliedSession(Session::new(settings, &self.0.directory)?))
+        Ok(AppliedSession(self.0.with_settings(settings)?.0))
     }
 }
 
@@ -270,8 +271,34 @@ impl Session {
         })
     }
 
+    /// The same session with other settings.
+    pub(crate) fn with_settings(
+        &self,
+        settings: Settings,
+    ) -> Result<RequestedSession, ConfigError> {
+        check_filename(&settings)?;
+        Self::new(settings, &self.directory).map(RequestedSession)
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Every key of a session file with the value that it has here, all defaults
+    /// included and repeated for each camera.
+    pub fn tables(&self) -> Tables {
+        render::tables(&self.settings, &self.directory_text())
+    }
+
+    /// The same values as in [`Self::tables`], but one that more than half of the
+    /// cameras share is only in the table `camera`.
+    pub fn compact_tables(&self) -> Tables {
+        render::compact_tables(&self.settings, &self.directory_text())
+    }
+
+    fn directory_text(&self) -> Cow<'_, str> {
+        // The path was checked to be UTF-8.
+        self.directory.to_string_lossy()
     }
 
     /// The absolute recording directory. It need not exist.
