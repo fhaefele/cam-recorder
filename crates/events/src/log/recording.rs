@@ -2,67 +2,71 @@
 
 use super::session::{Conflict, agree};
 use crate::{AcknowledgementPhase, EventBody, FrameLoss, PerCamera, SegmentRef, Validity};
+use std::{mem, num::NonZeroU64};
 
 /// What the events prove about a recording.
 ///
-/// It is valid only by a complete chain. Every link comes once and in this
-/// order, and says what the last column asks for:
+/// The accepted `request` comes first and the result last. A recording is stored
+/// as valid only if each of these facts comes exactly once in between, in any
+/// order, because several threads report them:
 ///
-/// | Step after it | Event | What it has to say |
-/// |---|---|---|
-/// | `Accepted` | `request` | see [`Run`](super::run::Run) |
-/// | `Signalled` | `acknowledgement` command-issued | no failure |
-/// | `Captured` | `capture-complete` | exactly the cameras and frames of the settings, while its acquisition runs |
-/// | `Acknowledged` | `acknowledgement` completed | no failure, and when the output was low again |
-/// | `Judged` | `frame-loss` segment-summary | valid, without any loss, while its acquisition runs |
-/// | `Writing` | `writer-start` | the accepted path |
-/// | `Settled` | `writer-complete` | the accepted path and the same verdict |
-/// | `Settled` | `capacity-released`, `publication-continuity`, `publication-drained` | nothing more |
+/// | Event | What it has to say |
+/// |---|---|
+/// | `acknowledgement` command-issued | no failure |
+/// | `capture-complete` | exactly the cameras and frames of the settings |
+/// | `acknowledgement` completed | no failure, and when the output was low again |
+/// | `frame-loss` segment-summary | valid, without any loss |
+/// | `writer-start` | the accepted path |
 ///
-/// An `integrity-fault` before `Writing`, a low-failed `acknowledgement` before
-/// `Judged` and every link that says something else are doubt. A doubtful
-/// recording goes on, but only as an invalid or an incomplete one:
+/// A fact that says something else is doubt. So are an `integrity-fault` that
+/// names the recording, a low-failed `acknowledgement`,
+/// `segment-incomplete-queued` and a fault of its acquisition before
+/// `capture-complete`. No event may call a doubtful recording valid, neither
+/// before nor after the doubt. The results are:
 ///
-/// | Step before | Event | What it has to say |
-/// |---|---|---|
-/// | `Signalled` | `acknowledgement` completed | nothing, the capture was cut off |
-/// | `Acknowledged` | `writer-start` | the accepted path |
-/// | `Writing` | `segment-incomplete-queued` | the path of the unfinished file, and no verdict before |
-/// | `Acknowledged`, `Writing`, a failure | `segment-incomplete` | the same |
-/// | `Acknowledged`, `Writing` | `writer-failure` | nothing |
+/// | Event | What it needs |
+/// |---|---|
+/// | `writer-complete` | all five facts, the accepted path and the verdict of the summary |
+/// | `segment-incomplete` | both facts of the acknowledgement, the path of the unfinished file and no summary |
+/// | `writer-failure` | both facts of the acknowledgement |
 ///
-/// Everything else contradicts the events before it, which is doubt too. A file
-/// is only known to exist if an event says so with the path that the recording
-/// has to have. All events repeat the acquisition and the settings of the
-/// acceptance.
+/// Everything else contradicts the other events. A file is only known to exist if
+/// an event says so with the path that the recording has to have. All events
+/// repeat the acquisition and the settings of the acceptance.
+/// `capacity-released`, `publication-continuity` and `publication-drained` prove
+/// nothing more.
 pub(super) struct Recording {
     /// Counts from 0 in the order of the acceptance.
     pub number: usize,
     pub segment: SegmentRef,
-    /// The frames that a whole capture has, if the settings are known.
+    /// The frames that a whole capture has. Without known settings, it is disputed.
     expected: Option<PerCamera<u64>>,
-    step: Step,
+    /// By [`Fact`].
+    known: [bool; 5],
+    /// A fact speaks against it.
     is_doubtful: bool,
+    /// An event about it contradicts the others.
+    is_disputed: bool,
     /// Of the segment summary.
     verdict: Option<bool>,
     pub result: Option<RecordingResult>,
 }
 
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
-enum Step {
-    Accepted,
+#[derive(Clone, Copy)]
+enum Fact {
     Signalled,
     Captured,
     Acknowledged,
     Judged,
     Writing,
-    Settled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum RecordingResult {
     Valid,
-    /// It is stored, and nothing proves that it is valid.
+    /// It is stored as valid, but the events do not prove that.
+    Unproven,
+    /// It is stored, and an event speaks against it.
     Invalid,
     Incomplete,
     Failed,
@@ -74,140 +78,136 @@ impl Recording {
             number,
             segment: segment.clone(),
             expected,
-            step: Step::Accepted,
+            known: [false; 5],
             is_doubtful: false,
+            is_disputed: false,
             verdict: None,
             result: None,
         }
     }
 
-    /// Whether the cameras still work for it.
-    pub fn is_captured(&self) -> bool {
-        self.step >= Step::Judged
+    /// Whether the cameras of this acquisition still work for it.
+    pub fn is_captured_in(&self, acquisition: NonZeroU64) -> bool {
+        self.segment.capture_acquisition_index == acquisition
+            && !self.known[Fact::Captured as usize]
+            && self.result.is_none()
     }
 
-    pub fn doubt(&mut self) {
+    pub fn doubt(&mut self) -> Result<(), Conflict> {
         self.is_doubtful = true;
-        if self.result == Some(RecordingResult::Valid) {
+        if let Some(RecordingResult::Valid | RecordingResult::Unproven) = self.result {
             self.result = Some(RecordingResult::Invalid);
+        }
+        agree(self.verdict != Some(true), Conflict::Verdict)
+    }
+
+    pub fn dispute(&mut self) {
+        self.is_disputed = true;
+        if self.result == Some(RecordingResult::Valid) {
+            self.result = Some(RecordingResult::Unproven);
         }
     }
 
-    /// `is_running` tells whether the cameras can still deliver its frames.
-    pub fn observe(&mut self, body: &EventBody, is_running: bool) -> Result<(), Conflict> {
-        let judged = self.advance(body, is_running);
+    pub fn observe(&mut self, body: &EventBody) -> Result<(), Conflict> {
+        let judged = self.take(body);
         if judged.is_err() {
-            self.doubt();
+            self.dispute();
         }
         judged
     }
 
-    fn advance(&mut self, body: &EventBody, is_running: bool) -> Result<(), Conflict> {
-        let step = self.step;
-        // The chain of a capture that was cut off or not whole.
-        let is_lost = self.is_doubtful && self.verdict.is_none();
-        let can_be_written = step == Step::Judged || step == Step::Acknowledged && is_lost;
+    fn take(&mut self, body: &EventBody) -> Result<(), Conflict> {
         match body {
             EventBody::Acknowledgement(event) => {
                 let is_fine = event.failure.is_none() && !event.repeated_failure;
                 match event.phase {
-                    AcknowledgementPhase::CommandIssued => {
-                        self.doubt_unless(is_fine);
-                        self.go_to(Step::Signalled, step == Step::Accepted)
-                    }
+                    AcknowledgementPhase::CommandIssued => self.note(Fact::Signalled, is_fine),
                     AcknowledgementPhase::Completed => {
-                        self.doubt_unless(is_fine && event.low_completed_ns.is_some());
-                        let is_due = step == Step::Captured || step == Step::Signalled && is_lost;
-                        self.go_to(Step::Acknowledged, is_due)
+                        let is_over = event.low_completed_ns.is_some();
+                        self.note(Fact::Acknowledged, is_fine && is_over)
                     }
-                    AcknowledgementPhase::LowFailed => {
-                        self.doubt();
-                        agree(self.verdict != Some(true), Conflict::Verdict)
-                    }
-                    AcknowledgementPhase::Other(_) => Err(Conflict::Place),
+                    AcknowledgementPhase::LowFailed => self.doubt(),
+                    // A later version can add some.
+                    AcknowledgementPhase::Other(_) => Ok(()),
                 }
             }
-            EventBody::IntegrityFault(_) => {
-                self.doubt();
-                agree(self.verdict != Some(true), Conflict::Verdict)?;
-                agree(step < Step::Writing, Conflict::Place)
-            }
+            EventBody::IntegrityFault(_) => self.doubt(),
             EventBody::CaptureComplete(event) => {
-                self.doubt_unless(self.expected.as_ref() == Some(&event.frame_counts));
-                self.go_to(Step::Captured, is_running && step == Step::Signalled)
+                let expected = self.expected.as_ref();
+                let is_whole = expected.is_none_or(|it| *it == event.frame_counts);
+                self.note(Fact::Captured, is_whole)
             }
             EventBody::FrameLoss(FrameLoss::SegmentSummary(event)) => {
                 let is_whole = event.losses.is_empty() && event.losses_omitted == 0;
-                self.doubt_unless(event.valid && is_whole && !event.repeated_failure);
+                let is_sound = is_whole && !event.repeated_failure && !self.is_doubtful;
                 self.verdict.get_or_insert(event.valid);
-                self.go_to(Step::Judged, is_running && step == Step::Acknowledged)?;
-                agree(event.valid != self.is_doubtful, Conflict::Verdict)
+                self.note(Fact::Judged, event.valid && is_sound)
             }
             EventBody::WriterStart(event) => {
-                self.go_to(Step::Writing, can_be_written)?;
+                self.note(Fact::Writing, true)?;
                 self.has_path(&event.path)
             }
             EventBody::WriterComplete(event) => {
                 let valid = event.validity == Validity::Valid;
-                let has_path = self.has_path(&event.path);
-                let is_agreed = self.verdict == Some(valid);
-                self.doubt_unless(valid);
-                if has_path.is_ok() {
-                    self.settle(if self.is_doubtful {
-                        RecordingResult::Invalid
-                    } else {
-                        RecordingResult::Valid
-                    });
-                }
-                self.go_to(Step::Settled, step == Step::Writing)?;
-                has_path?;
-                agree(is_agreed, Conflict::Verdict)
+                let is_agreed = agree(self.verdict == Some(valid), Conflict::Verdict);
+                let is_whole = agree(self.known == [true; 5], Conflict::Place);
+                let evidence = is_whole.and(is_agreed);
+                let result = if !valid || self.is_doubtful {
+                    RecordingResult::Invalid
+                } else if self.is_disputed || evidence.is_err() {
+                    RecordingResult::Unproven
+                } else {
+                    RecordingResult::Valid
+                };
+                self.settle(result, self.has_path(&event.path))?;
+                evidence
             }
             EventBody::WriterFailure(_) => {
-                self.settle(RecordingResult::Failed);
-                self.go_to(Step::Settled, step == Step::Writing || can_be_written)
+                self.settle(RecordingResult::Failed, Ok(()))?;
+                self.is_answered()
             }
             EventBody::SegmentIncompleteQueued(event) => {
-                self.go_to(Step::Writing, step == Step::Writing && is_lost)?;
+                self.doubt()?;
                 self.has_incomplete_path(&event.path)
             }
             EventBody::SegmentIncomplete(event) => {
-                let has_failed = self.result == Some(RecordingResult::Failed);
-                let is_due = step == Step::Writing || can_be_written || has_failed;
                 let has_path = self.has_incomplete_path(&event.path);
-                if has_path.is_ok() {
-                    self.settle(RecordingResult::Incomplete);
-                }
-                self.go_to(Step::Settled, is_due && is_lost)?;
-                has_path
+                self.settle(RecordingResult::Incomplete, has_path)?;
+                agree(self.verdict.is_none(), Conflict::Verdict)?;
+                self.is_answered()
             }
-            EventBody::CapacityReleased(_)
-            | EventBody::PublicationContinuity(_)
-            | EventBody::PublicationDrained(_) => agree(step == Step::Settled, Conflict::Place),
-            _ => Err(Conflict::Place),
+            _ => Ok(()),
         }
     }
 
-    fn doubt_unless(&mut self, proof: bool) {
-        if !proof {
-            self.doubt();
-        }
+    /// Nothing can come after the result.
+    fn is_open(&self) -> Result<(), Conflict> {
+        agree(self.result.is_none(), Conflict::Place)
     }
 
-    /// The step is taken in any case, so that the events after it are judged by
-    /// themselves.
-    fn go_to(&mut self, next: Step, is_due: bool) -> Result<(), Conflict> {
-        if self.step < next {
-            self.step = next;
-        }
-        agree(is_due, Conflict::Place)
+    /// The acknowledgement ends also if the capture is cut off.
+    fn is_answered(&self) -> Result<(), Conflict> {
+        let is_known = |fact| self.known[fact as usize];
+        let is_over = is_known(Fact::Signalled) && is_known(Fact::Acknowledged);
+        agree(is_over, Conflict::Place)
     }
 
-    /// Only a failure can still turn into something else.
-    fn settle(&mut self, result: RecordingResult) {
-        if matches!(self.result, None | Some(RecordingResult::Failed)) {
-            self.result = Some(result);
-        }
+    fn note(&mut self, fact: Fact, is_sound: bool) -> Result<(), Conflict> {
+        let is_new = !mem::replace(&mut self.known[fact as usize], true);
+        let is_due = self.is_open().and(agree(is_new, Conflict::Place));
+        is_due.and(if is_sound { Ok(()) } else { self.doubt() })
+    }
+
+    /// The first result stays.
+    fn settle(
+        &mut self,
+        result: RecordingResult,
+        has_path: Result<(), Conflict>,
+    ) -> Result<(), Conflict> {
+        self.is_open()?;
+        has_path?;
+        self.result = Some(result);
+        Ok(())
     }
 
     fn has_path(&self, path: &str) -> Result<(), Conflict> {

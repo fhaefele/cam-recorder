@@ -2,33 +2,34 @@
 //!
 //! A session is a success only if its events prove it. So every change of a
 //! single event has to make it a failure, unless a list here says why not:
-//! [`INFORMATION`], [`HARMLESS`] or [`UNORDERED`].
+//! [`INFORMATION`] or [`HARMLESS`]. Its events can come
+//! in any order, but none before one that causes it, see [`CAUSES`].
 
 mod common;
 
-use cam_recorder_events::{
-    Decision, Event, EventBody, EventRenderer, LogReader, Outcome, RecordStatus, SessionEnd,
-    StatusStream, Style,
-};
-use common::{Recorder, SESSION, text};
+use cam_recorder_events::{Event, Outcome};
+use common::{Recorder, SESSION, judge, judge_log, read};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 /// These events only inform the operator. Nothing follows from them, so they can
-/// be missing, come more than once and in any order, and say anything.
+/// be missing, come more than once and say anything. Only the first three may not
+/// come after the cameras have stopped.
 const INFORMATION: &[&str] = &[
     // What the cameras and the computer can do and measure.
-    "resource-preflight",
     "front-gpio-startup",
     "camera-timing",
     "integrity-counters",
+    "resource-preflight",
     "publication-monitor",
     // What the operator sees and can do.
     "preview-ready",
     "trigger-eligibility",
     "tuning-unlocked",
-    // Every loss comes with an `integrity-fault`, which is needed.
-    "frame-loss observed",
+    "tuning-locked",
+    "lifecycle hardware-ready",
+    "lifecycle armed",
+    "lifecycle tuning-draining",
     // Another attempt to open the cameras. Only the last one counts.
     "recovery-retry",
 ];
@@ -81,11 +82,7 @@ const HARMLESS: &[(&[&str], &[&str], &str)] = &[
         "No camera and no number of frames depends on them.",
     ),
     (
-        &[
-            "hardware-configuration",
-            "acknowledgement-startup",
-            "lifecycle hardware-ready",
-        ],
+        &["hardware-configuration", "acknowledgement-startup"],
         &["removed", "repeated"],
         "`startup` says already that the cameras are open, and which.",
     ),
@@ -95,27 +92,8 @@ const HARMLESS: &[(&[&str], &[&str], &str)] = &[
         "They describe the hardware.",
     ),
     (
-        &["lifecycle armed"],
-        &["removed"],
-        "It is needed only before a request that is accepted.",
-    ),
-    (
-        &[
-            "lifecycle armed",
-            "lifecycle tuning-draining",
-            "tuning-locked",
-        ],
-        &["repeated", "/request_gate"],
-        "It says again what the state or the event before says.",
-    ),
-    (
-        &["lifecycle tuning-draining"],
-        &["/state"],
-        "Other states close the gate too.",
-    ),
-    (
         &["lifecycle frame-triggers-stopped"],
-        &["removed", "/request_gate"],
+        &["removed", "repeated", "/request_gate"],
         "`acquisition-stopped` has to prove it.",
     ),
     (
@@ -139,7 +117,6 @@ const HARMLESS: &[(&[&str], &[&str], &str)] = &[
     (
         &[
             "startup",
-            "tuning-locked",
             "request accepted",
             "request rejected",
             "writer-start",
@@ -195,7 +172,6 @@ const HARMLESS: &[(&[&str], &[&str], &str)] = &[
     (
         &["integrity-fault"],
         &[
-            "repeated",
             "/kind",
             "/reason",
             "/frame_ids",
@@ -215,9 +191,37 @@ const HARMLESS: &[(&[&str], &[&str], &str)] = &[
         "They tell again what the recovery is for, and how long it takes.",
     ),
     (
-        &["recovery-started"],
+        &["acquisition-stopped"],
+        &["repeated"],
+        "Nothing can use the cameras after the first one.",
+    ),
+    (
+        &["writer-start doubtful"],
         &["removed"],
-        "The operator can cancel a recovery before it starts.",
+        "An unfinished file is known by its own event.",
+    ),
+    (
+        &["recovery-cancelled"],
+        &["repeated"],
+        "Before the recovery has started, it changes nothing.",
+    ),
+    (
+        &["integrity-fault", "frame-loss observed"],
+        &["removed", "repeated"],
+        "Each of them tells of the fault, and the reason to stop does too.",
+    ),
+    (
+        &["frame-loss observed"],
+        &[
+            "/camera_id",
+            "/error_code",
+            "/error_description",
+            "/frame_id",
+            "/source",
+            "/status",
+            "/timestamp_ns",
+        ],
+        "Every loss is one.",
     ),
     (
         &["recovery-complete"],
@@ -250,63 +254,66 @@ const HARMLESS: &[(&[&str], &[&str], &str)] = &[
     ),
 ];
 
-/// Pairs of events of which either can come first, and why.
+/// Events that others need before them. All others can come in any order, because
+/// several threads report them.
 ///
-/// Other events have an order if both are about the cameras or both about the
-/// same recording. A writer stores a recording while the cameras go on.
-const UNORDERED: &[(&[&str], &[&str], &str)] = &[
+/// Those of one recording count only for each other.
+const CAUSES: &[(&[&str], &[&str])] = &[
+    (&["session-start"], &["any"]),
+    (&["any"], &["shutdown-complete"]),
     (
+        &["startup"],
         &[
-            "hardware-configuration",
-            "acknowledgement-startup",
-            "lifecycle hardware-ready",
-        ],
-        &[
-            "hardware-configuration",
-            "acknowledgement-startup",
-            "lifecycle hardware-ready",
-            "lifecycle armed",
-            "lifecycle tuning-draining",
+            "configuration-applied",
+            "request accepted",
+            "acquisition-stopped",
             "recovery-history-ready",
-            "recovery-complete",
         ],
-        "They describe open cameras while no request can be accepted.",
+    ),
+    (&["configuration-applied"], &["request accepted"]),
+    (
+        &["request accepted"],
+        &[
+            "acknowledgement command-issued",
+            "acknowledgement completed",
+            "capture-complete",
+            "frame-loss segment-summary",
+            "writer-start",
+            "segment-incomplete-queued",
+            "acquisition-stopped",
+            "lifecycle frame-triggers-stopped",
+        ],
     ),
     (
-        &["lifecycle armed"],
-        &["recovery-history-ready", "recovery-complete"],
-        "A request can be accepted only after all of them.",
+        &[
+            "acknowledgement command-issued",
+            "acknowledgement completed",
+            "capture-complete",
+            "frame-loss segment-summary",
+            "writer-start",
+        ],
+        &["writer-complete"],
     ),
     (
-        &["integrity-fault"],
-        &["acknowledgement command-issued"],
-        "A frame can be lost before the acknowledgement is reported.",
+        &[
+            "acknowledgement command-issued",
+            "acknowledgement completed",
+            "writer-start",
+        ],
+        &["segment-incomplete"],
     ),
     (
-        &["integrity-fault"],
-        &["recovery-started"],
-        "The observed loss before it needs the recovery too.",
+        &["camera-timing", "integrity-counters", "front-gpio-startup"],
+        &["acquisition-stopped"],
     ),
     (
-        &["integrity-fault", "recovery-started", "recovery-cancelled"],
-        &["lifecycle frame-triggers-stopped", "acquisition-stopped"],
-        "The cameras stop while the reason is reported.",
+        &["acquisition-stopped", "recovery-started"],
+        &["recovery-acquisition-stopped"],
     ),
-];
-
-const CAMERAS: &[&str] = &[
-    "startup",
-    "hardware-configuration",
-    "acknowledgement-startup",
-    "lifecycle",
-    "configuration-applied",
-    "tuning-locked",
-    "request accepted",
-    "capture-complete",
-    "frame-loss segment-summary",
-    "integrity-fault",
-    "acquisition-stopped",
-    "recovery",
+    (&["recovery-started"], &["recovery-cancelled"]),
+    (&["recovery-acquisition-stopped"], &["recovery-restarting"]),
+    (&["recovery-restarting"], &["startup"]),
+    (&["recovery-history-ready"], &["recovery-complete"]),
 ];
 
 fn sound_sessions() -> [(&'static str, Recorder); 5] {
@@ -350,48 +357,176 @@ fn sound_sessions() -> [(&'static str, Recorder); 5] {
     ]
 }
 
-/// The verdict on the log. `CaptureInvalid` is a success too.
-fn judge_log(events: &[Value]) -> Option<Outcome> {
-    let log = text(events);
-    let mut reader = LogReader::new(log.as_bytes());
-    reader.by_ref().for_each(drop);
-    match reader.session_end() {
-        SessionEnd::Stopped(summary) if reader.reported_trouble().is_none() => {
-            Some(Outcome::of_session(&summary))
-        }
-        _ => None,
-    }
-}
+/// Several threads report what happens. Each of these sessions has another order
+/// than [`sound_sessions`] that comes from that, and is as good.
+fn unusual_sessions() -> [(&'static str, Outcome, Recorder); 16] {
+    use Outcome::{CaptureInvalid, Ok};
+    let opened = || {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        recorder
+    };
+    let recorded = || {
+        let mut recorder = opened();
+        recorder.accept();
+        recorder.capture(true);
+        recorder.finish(None);
+        recorder
+    };
 
-/// The same verdict while the session runs, which needs no text.
-fn judge(events: &[Event]) -> Option<Outcome> {
-    let (mut run, mut accepted, mut stored) = (None, Vec::new(), Vec::new());
-    let [output, errors] = [(); 2].map(|()| StatusStream::disabled());
-    let renderer = EventRenderer::new(Style::PLAIN, false);
-    let mut status = RecordStatus::text(output, errors, renderer, Style::PLAIN);
-    for event in events {
-        status.event(event);
-        match &event.body {
-            EventBody::SessionStart(start) => run = Some(start.run_directory.clone()),
-            EventBody::Request(request) => {
-                if let Decision::Accepted { segment, .. } = &request.decision {
-                    accepted.push(segment.event_id.to_string());
-                }
-            }
-            EventBody::WriterComplete(complete) => stored.push(complete.path.clone()),
-            _ => {}
-        }
-    }
-    accepted.retain(|path| stored.contains(path));
-    let outcome = status.finished(run.as_deref(), &accepted);
-    matches!(outcome, Outcome::Ok | Outcome::CaptureInvalid).then_some(outcome)
-}
+    let mut next_request = opened();
+    let first = next_request.accept();
+    next_request.deliver();
+    next_request.accept();
+    next_request.judge(&first, true);
+    next_request.start_writing(first, "valid");
 
-/// Nothing if this version knows no such event or cannot read its facts.
-fn read(event: &Value) -> Option<Event> {
-    let line = format!("{event}\n");
-    let record = LogReader::new(line.as_bytes()).next()?.content.ok()?;
-    record.into_event()
+    let mut late_proof = recorded();
+    late_proof.move_before("frame-loss", "writer-complete");
+
+    let mut final_counts = opened();
+    let last = final_counts.accept();
+    final_counts.deliver();
+    final_counts.close(false);
+    final_counts.judge(&last, true);
+    final_counts.start_writing(last, "valid");
+    final_counts.finish(None);
+
+    let mut later_fault = opened();
+    let whole = later_fault.accept();
+    later_fault.deliver();
+    later_fault.fail();
+    later_fault.judge(&whole, true);
+    later_fault.start_writing(whole, "valid");
+    later_fault.restart();
+    later_fault.open();
+
+    let mut short_pulse = recorded();
+    short_pulse.move_before("acknowledgement", "capture-complete");
+
+    let mut late_cancel = opened();
+    late_cancel.fail();
+    late_cancel.restart();
+    late_cancel.events.pop();
+    late_cancel.emit("front-gpio-startup", json!({}));
+    late_cancel.emit("recovery-retry", json!({}));
+    late_cancel.emit("recovery-cancelled", json!({}));
+
+    let mut late_writer = opened();
+    late_writer.accept();
+    late_writer.recover();
+    late_writer.accept();
+    late_writer.finish(None);
+    let accepted = late_writer.place("request");
+    let start = late_writer.place("writer-start");
+    let mut start = late_writer.events.remove(start);
+    start["acquisition_index"] = json!(2);
+    late_writer.events.insert(accepted, start);
+
+    let mut stop_and_request = recorded();
+    let stop = json!({"reason": "ctrl-c"});
+    stop_and_request.emit("shutdown-requested", stop);
+    stop_and_request.move_before("shutdown-requested", "request");
+
+    let mut tuning_and_request = opened();
+    tuning_and_request.emit("lifecycle", json!({"state": "tuning-draining"}));
+    tuning_and_request.accept();
+
+    let mut early_request = opened();
+    early_request.fail();
+    early_request.restart();
+    early_request.open();
+    early_request.accept();
+    early_request.move_before("request", "recovery-complete");
+
+    let mut second_fault = opened();
+    second_fault.accept();
+    second_fault.fail();
+    second_fault.emit_unnamed_fault();
+    second_fault.move_before("integrity-fault", "acquisition-stopped");
+    second_fault.restart();
+    second_fault.open();
+    second_fault.finish(None);
+
+    let mut early_fault = Recorder::new();
+    early_fault.open();
+    early_fault.fail();
+    early_fault.move_before("integrity-fault", "startup");
+    early_fault.restart();
+    early_fault.open();
+    early_fault.accept();
+
+    let mut cut_off = opened();
+    let last = cut_off.interrupt();
+    cut_off.close(false);
+    cut_off.start_writing(last, "incomplete");
+
+    let mut fault_while_writing = opened();
+    fault_while_writing.accept();
+    fault_while_writing.capture(false);
+    let named = fault_while_writing.last("writer-start");
+    let named = json!({"event_id": named["event_id"], "capture_acquisition_index": 1});
+    fault_while_writing.emit("integrity-fault", named);
+    fault_while_writing.fail();
+    fault_while_writing.finish(None);
+    fault_while_writing.restart();
+    fault_while_writing.open();
+
+    let mut late_triggers = recorded();
+    late_triggers.close(false);
+    late_triggers.move_before("acquisition-stopped", "lifecycle");
+
+    let mut later_words = recorded();
+    let word = |mut event: Value, key: &str| {
+        event[key] = json!("warming-up");
+        event
+    };
+    let state = word(later_words.last("lifecycle"), "state");
+    let phase = word(later_words.last("acknowledgement"), "phase");
+    later_words.events.extend([state, phase]);
+
+    [
+        (
+            "the next request before the summary",
+            Ok,
+            next_request.stop(),
+        ),
+        ("the summary after the writer began", Ok, late_proof.stop()),
+        (
+            "the summary after the last frame",
+            Ok,
+            final_counts.end_closed(),
+        ),
+        ("a fault after a whole capture", Ok, later_fault.stop()),
+        ("a pulse shorter than the capture", Ok, short_pulse.stop()),
+        ("cancelled after a retry", Ok, late_cancel.end(json!({}))),
+        ("a late writer", CaptureInvalid, late_writer.stop()),
+        ("a stop before a request", Ok, stop_and_request.stop()),
+        ("tuning before a request", Ok, tuning_and_request.stop()),
+        (
+            "a request before the end of a recovery",
+            Ok,
+            early_request.stop(),
+        ),
+        ("a second fault", CaptureInvalid, second_fault.stop()),
+        ("a fault before the startup", Ok, early_fault.stop()),
+        (
+            "a capture that the stop cut off",
+            CaptureInvalid,
+            cut_off.end_closed(),
+        ),
+        (
+            "a named fault while writing",
+            CaptureInvalid,
+            fault_while_writing.stop(),
+        ),
+        (
+            "the triggers after the cameras",
+            Ok,
+            late_triggers.end_closed(),
+        ),
+        ("words of a later version", Ok, later_words.stop()),
+    ]
 }
 
 /// A sound session and the changes that it survived.
@@ -473,30 +608,17 @@ impl Trial {
         self.used.extend(reasons);
     }
 
-    /// Allows another order only of events that have none.
-    fn survive_order(&mut self, moved: usize, passed: usize) {
-        let has_order =
-            |at: usize| !self.is_information(at) && self.names[at] != "request rejected";
-        let is_about_cameras =
-            |at: usize| CAMERAS.iter().any(|name| self.names[at].starts_with(name));
+    /// Allows any order but an effect before its cause.
+    fn survive_order(&mut self, first: usize, second: usize) {
         let id = |at: usize| self.values[at]["event_id"].as_str();
-        let is_ordered = has_order(moved)
-            && has_order(passed)
-            && (is_about_cameras(moved) && is_about_cameras(passed)
-                || id(moved).is_some() && id(moved) == id(passed));
-        if !is_ordered {
-            return;
-        }
-        let [moved, passed] = [moved, passed].map(|at| self.names[at].clone());
+        let [effect, cause] = [first, second].map(|at| &self.names[at]);
         let is_one_of = |names: &[&str], name: &str| names.iter().any(|it| is_named(name, it));
-        let reason = UNORDERED.iter().find(|(some, others, _)| {
-            is_one_of(some, &moved) && is_one_of(others, &passed)
-                || is_one_of(some, &passed) && is_one_of(others, &moved)
-        });
-        if let Some((_, _, reason)) = reason {
-            self.used.insert(reason.to_string());
-        } else {
-            self.unexpected.insert(format!("{moved} past {passed}"));
+        let is_wrong = CAUSES
+            .iter()
+            .any(|(causes, effects)| is_one_of(causes, cause) && is_one_of(effects, effect));
+        let is_unrelated = id(first).is_some() && id(second).is_some() && id(first) != id(second);
+        if is_wrong && !is_unrelated {
+            self.unexpected.insert(format!("{effect} before {cause}"));
         }
     }
 
@@ -530,12 +652,8 @@ impl Trial {
                 if outcome.is_some_and(|outcome| outcome != self.outcome) {
                     self.compare(at, "moved", outcome);
                 } else if outcome.is_some() {
-                    let passed = if place < at {
-                        place..at
-                    } else {
-                        at + 1..place + 1
-                    };
-                    passed.for_each(|passed| self.survive_order(at, passed));
+                    (place..at).for_each(|passed| self.survive_order(at, passed));
+                    (at + 1..=place).for_each(|passed| self.survive_order(passed, at));
                 }
             }
         }
@@ -652,6 +770,65 @@ fn others(field: &str, value: &Value, known: &[Value]) -> Vec<Value> {
 }
 
 #[test]
+fn a_session_can_have_every_order_that_its_threads_make() {
+    for (name, outcome, session) in unusual_sessions() {
+        let events: Vec<_> = session.events.iter().filter_map(read).collect();
+        assert_eq!(judge(&events), Some(outcome), "{name}, live");
+        assert_eq!(judge_log(&session.events), Some(outcome), "{name}, log");
+    }
+}
+
+/// Also if the request comes after the fault, and whatever tells of it. The
+/// session itself recovers.
+#[test]
+fn a_fault_spoils_what_is_being_captured() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    let recording = recorder.accept();
+    recorder.capture(true);
+    let mut faults = Recorder::new();
+    faults.emit_unnamed_fault();
+    faults.emit("frame-loss", json!({"phase": "observed"}));
+    faults.emit_for(&recording, "integrity-fault", json!({}));
+    let faults = faults.events.split_off(1);
+    let [request, whole, summary] =
+        ["request", "capture-complete", "frame-loss"].map(|name| recorder.place(name));
+    recorder.recover();
+    let session = recorder.stop().events;
+    for (fault, is_named) in faults.iter().zip([false, false, true]) {
+        // One that names the recording speaks against it at any time.
+        for place in request..=summary {
+            let mut events = session.clone();
+            events.insert(place, fault.clone());
+            let outcome = (place > whole && !is_named).then_some(Outcome::Ok);
+            assert_eq!(judge_log(&events), outcome, "{place} {fault}");
+            let events: Vec<_> = events.iter().filter_map(read).collect();
+            assert_eq!(judge(&events), outcome, "{place} {fault}, live");
+        }
+    }
+}
+
+/// An earlier recovery does not make it one that the operator could give up.
+#[test]
+fn a_fault_after_a_recovery_is_not_over() {
+    for is_early in [false, true] {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        recorder.recover();
+        recorder.emit_unnamed_fault();
+        if is_early {
+            recorder.move_before("integrity-fault", "recovery-complete");
+        }
+        recorder.emit("recovery-cancelled", json!({}));
+        recorder.close(true);
+        let events = recorder.end(json!({})).events;
+        assert_eq!(judge_log(&events), None, "{is_early}");
+        let events: Vec<_> = events.iter().filter_map(read).collect();
+        assert_eq!(judge(&events), None, "{is_early}, live");
+    }
+}
+
+#[test]
 fn every_change_of_a_sound_session_is_a_failure_or_is_listed() {
     let trials = std::thread::scope(|scope| {
         let threads = sound_sessions().map(|(_, session)| {
@@ -670,11 +847,8 @@ fn every_change_of_a_sound_session_is_a_failure_or_is_listed() {
         unexpected.extend(trial.unexpected);
         used.extend(trial.used);
     }
-    let lists = HARMLESS
-        .iter()
-        .chain(UNORDERED)
-        .map(|(_, _, reason)| *reason);
-    let unused: Vec<_> = lists
+    let reasons = HARMLESS.iter().map(|(_, _, reason)| *reason);
+    let unused: Vec<_> = reasons
         .chain(INFORMATION.iter().copied())
         .filter(|entry| !used.contains(*entry))
         .collect();

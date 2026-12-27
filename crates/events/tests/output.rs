@@ -402,7 +402,7 @@ fn a_session_that_its_events_do_not_confirm_has_failed() {
             without("writer-complete"),
             run,
             &both,
-            "does not fit to what the lines before it tell",
+            "counts 1 valid recording,",
         ),
         (wrong_total, run, &both, "counts 2 valid recordings"),
         (with(0, last()), run, &both, "goes on after the end"),
@@ -578,19 +578,15 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
         // After that, no step of a recovery can come.
         (&[cancelled.clone(), started.clone()], "did not recover"),
         (
-            &[fault.clone(), cancelled.clone(), body("recovery-retry")],
-            "did not recover",
-        ),
-        (
             &[
                 fault.clone(),
+                started.clone(),
                 cancelled.clone(),
                 body("recovery-history-ready"),
             ],
             "did not recover",
         ),
-        // Every step of a recovery says that one is needed.
-        (&[body("recovery-retry")], "did not recover"),
+        // It says that a recovery is needed.
         (&[body("recovery-acquisition-stopped")], "did not recover"),
         (&[body("recovery-history-ready")], "did not recover"),
         (&[drained_by_failure], "a recording could not"),
@@ -604,7 +600,7 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
     }
     for added in [
         &[cleanup(CleanupStage::TerminalRestore)][..],
-        &[fault.clone(), cancelled.clone()],
+        &[fault.clone(), started.clone(), cancelled.clone()],
         &[
             fault.clone(),
             started.clone(),
@@ -612,8 +608,16 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
             lost,
             fault.clone(),
         ],
-        &[fault.clone(), cancelled_by(StopReason::Sighup)],
-        &[fault.clone(), cancelled_by(StopReason::TerminalClosed)],
+        &[
+            fault.clone(),
+            started.clone(),
+            cancelled_by(StopReason::Sighup),
+        ],
+        &[
+            fault.clone(),
+            started.clone(),
+            cancelled_by(StopReason::TerminalClosed),
+        ],
         &[stop(StopReason::CtrlC)],
         &[stop(StopReason::Other("tests are over".into()))],
         &[body("preview-failure"), body("tuning-operation-failed")],
@@ -628,6 +632,12 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
             diagnostic: None,
         })
     };
+    // The operator did not wait for the recovery, so the fault was not over.
+    for ending in [cancelled.clone(), stop(StopReason::CtrlC)] {
+        let outcome = is_told(with(&[fault.clone(), ending]), "did not recover");
+        assert_eq!(outcome, Outcome::AcquisitionFailed);
+        assert_eq!(outcome.exit_code(), 1);
+    }
     // The code is that of a session that ends with such an error.
     for (trouble, outcome) in [
         (fault.clone(), Outcome::AcquisitionFailed),
@@ -774,7 +784,6 @@ fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
     let unproven = counts(0, 2);
     for (events, expected) in [
         (without("session-start"), &proven),
-        (without("lifecycle"), &unproven),
         (without("startup"), &unproven),
         (without("frame-loss"), &unproven),
         (without("capture-complete"), &unproven),
@@ -785,7 +794,7 @@ fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
         let (summary, errors) = totals(&events);
         assert_eq!(summary, *expected, "{errors}");
         assert!(errors.contains("clip-000005.h5: not stored"), "{errors}");
-        let is_named = errors.contains("clip-000002.h5: invalid");
+        let is_named = errors.contains("clip-000002.h5: not proven valid");
         assert_eq!(is_named, expected == &unproven, "{errors}");
         assert!(!errors.contains(" in \n"), "{errors}");
     }
@@ -816,10 +825,15 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
     };
     let (judged, stored) = (place_of("frame-loss"), place_of("writer-complete"));
     let anywhere = [judged, stored, stored + 1, last];
-    let cases: [(Value, &[usize]); 14] = [
+    const LOG: &str = "not proven valid";
+    let cases: [(Value, &str, &[usize]); 15] = [
         // Two requests for one file.
-        (about("request", "clip-000001"), &anywhere),
-        (about("integrity-fault", "clip-000003"), &anywhere),
+        (about("request", "clip-000001"), LOG, &anywhere),
+        (
+            about("integrity-fault", "clip-000003"),
+            "invalid",
+            &anywhere,
+        ),
         // The capture was already complete with 200 frames.
         (
             changed(
@@ -827,35 +841,57 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
                 "frame_counts",
                 json!({"SYN-LEFT": 199, "SYN-RIGHT": 199}),
             ),
+            "invalid",
             &anywhere,
         ),
-        (queued, &anywhere),
-        (other_start, &anywhere),
-        (other_acquisition, &anywhere),
+        (queued, "invalid", &anywhere),
+        (other_start, LOG, &anywhere),
+        (other_acquisition, LOG, &anywhere),
         (
             changed(failed.clone(), "failure", json!("stayed high")),
+            "invalid",
             &anywhere,
         ),
-        (failed, &anywhere),
-        (about("frame-loss", "clip-000002"), &anywhere),
-        (changed(summary, "losses", json!(["one frame"])), &anywhere),
-        (about("writer-complete", "clip-000002"), &anywhere),
-        (other_path, &anywhere),
-        (about("writer-failure", "clip-000004"), &anywhere),
-        // Before that, only the unfinished file is known to be there.
+        (failed, "invalid", &anywhere),
+        (about("frame-loss", "clip-000002"), "invalid", &anywhere),
+        (
+            changed(summary, "losses", json!(["one frame"])),
+            "invalid",
+            &anywhere,
+        ),
+        // The first one counts.
+        (
+            about("writer-complete", "clip-000002"),
+            "invalid",
+            &[judged, stored],
+        ),
+        (
+            about("writer-complete", "clip-000002"),
+            LOG,
+            &[stored + 1, last],
+        ),
+        (other_path, LOG, &anywhere),
+        // Before that, they are the result.
+        (
+            about("writer-failure", "clip-000004"),
+            LOG,
+            &[stored + 1, last],
+        ),
         (
             about("segment-incomplete", "clip-000003"),
+            LOG,
             &[stored + 1, last],
         ),
     ];
-    for (evidence, places) in cases {
+    for (evidence, word, places) in cases {
         for &place in places {
             let mut events = session.clone();
             events.splice(place..place, common::events(&format!("{evidence}\n")));
             let (summary, errors) = totals(&events);
             let counts = (&summary["saved_valid"], &summary["saved_invalid"]);
             assert_eq!(counts, (&json!(1), &json!(1)), "{place} {evidence}");
-            assert!(errors.contains("\n  clip-000002.h5: invalid\n"), "{errors}");
+            let named = format!("\n  clip-000002.h5: {word}\n");
+            assert!(errors.contains(&named), "{place} {evidence}\n{errors}");
         }
     }
 }
@@ -938,7 +974,10 @@ fn a_whole_chain_of_another_acquisition_is_no_proof() {
     );
     let (summary, errors) = totals(&events(&log));
     assert_eq!(summary["saved_valid"], 0);
-    assert!(errors.contains("\n  clip-000001.h5: invalid\n"), "{errors}");
+    assert!(
+        errors.contains("\n  clip-000001.h5: not proven valid\n"),
+        "{errors}"
+    );
 }
 
 /// Without an event that names the path of the recording, no file is known.
@@ -981,7 +1020,10 @@ fn a_recording_of_another_acquisition_is_not_the_accepted_one() {
         }
         let (summary, errors) = totals(&events);
         assert_eq!(summary["saved_valid"], 0);
-        assert!(errors.contains("\n  clip-000001.h5: invalid\n"), "{errors}");
+        assert!(
+            errors.contains("\n  clip-000001.h5: not proven valid\n"),
+            "{errors}"
+        );
     }
 }
 

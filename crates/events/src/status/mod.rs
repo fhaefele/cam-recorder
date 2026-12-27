@@ -264,7 +264,11 @@ impl RecordStatus {
             .filter(|(_, result)| {
                 matches!(
                     result,
-                    Some(RecordingResult::Valid | RecordingResult::Invalid)
+                    Some(
+                        RecordingResult::Valid
+                            | RecordingResult::Unproven
+                            | RecordingResult::Invalid
+                    )
                 )
             })
             .map(|(path, _)| path);
@@ -335,6 +339,7 @@ impl RecordStatus {
             .filter_map(|(path, result)| {
                 let problem = match result {
                     Some(RecordingResult::Valid) => return None,
+                    Some(RecordingResult::Unproven) => "not proven valid",
                     Some(RecordingResult::Invalid) => "invalid",
                     Some(RecordingResult::Incomplete) => "incomplete",
                     Some(RecordingResult::Failed) => "not stored",
