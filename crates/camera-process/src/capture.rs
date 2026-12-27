@@ -409,7 +409,6 @@ impl<C: Cameras> Context<C> {
             failures.images.insert(camera, image.clone());
             frames.insert(camera, Frame::Failed(image));
         }
-        let slot = slot.finish();
         for (_, image) in images {
             if let Err(error) = image.release() {
                 failures.add(error);
@@ -422,11 +421,12 @@ impl<C: Cameras> Context<C> {
             .collect();
         let mut sent = self.sent();
         if sent.is_final {
-            // The images stay in hand, which is what the last counts say.
+            // The images stay in hand, which is what the last counts say. The slot
+            // was not finished, so the next capture can fill it.
             return failures.into_result().map(|()| false);
         }
         self.shared.out.send(FromCameras::Group(CompletedGroup {
-            slot,
+            slot: slot.finish(),
             frames,
             pulse_count,
             finished: MonotonicNanos::now(),

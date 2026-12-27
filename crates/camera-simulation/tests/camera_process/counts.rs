@@ -126,7 +126,6 @@ fn images_without_a_slot_are_counted_as_queued() {
     }
 }
 
-/// The counts prove that the recording is complete, whatever fails after it.
 /// Too short for a call to the cameras that takes [`LONG_CALL`].
 const SHORT_STOP: StopCapture = StopCapture {
     limit: Duration::from_millis(30),
@@ -204,40 +203,52 @@ fn a_stop_does_not_overlook_an_image_that_is_being_taken() {
     assert!(end.acquisition_stopped.is_err());
 }
 
-/// The image of the call that was too late is not lost from the counts.
+/// The capture finds out later that nobody waits for its group any more. Its images are
+/// in the counts then, and its slot is free for the next capture.
 #[test]
-fn a_capture_that_was_given_up_can_be_stopped_later() {
-    let bench = Bench::new();
-    let step = Step::TakeImage {
-        camera: Camera1,
-        pulse: 1,
-    };
-    let long = Fault::Slow(Duration::from_millis(1500));
-    let mut recorder = Recorder::start(Script {
-        faults: vec![PlannedFault::new(step, long)],
-        ..bench.script()
-    });
-    let pool = recorder.capture(&request(2), 4, START);
-    bench.wait_for_board("the call", |board| board.has_begun(step));
-    recorder.send(ToCameras::Stop(SHORT_STOP));
-    let next_end = |recorder: &mut Recorder| loop {
-        match recorder.next() {
-            FromCameras::Stopped(end) => return end.unwrap(),
-            FromCameras::Started(Ok(_)) => {}
-            other => panic!("unexpected {other:?}"),
+fn a_capture_that_was_given_up_loses_neither_an_image_nor_its_slot() {
+    let (camera, pulse) = (Camera1, 1);
+    for (step, in_hand) in [
+        (Step::TakeImage { camera, pulse }, [1, 0]),
+        (Step::ReleaseImage { camera, pulse }, [1, 1]),
+    ] {
+        let bench = Bench::new();
+        let long = Fault::Slow(Duration::from_millis(1500));
+        let mut recorder = Recorder::start(Script {
+            faults: vec![PlannedFault::new(step, long)],
+            ..bench.script()
+        });
+        let pool = recorder.capture(&request(2), 1, START);
+        bench.wait_for_board("the call", |board| board.has_begun(step));
+        // Fails with a group, which may follow neither of the two ends.
+        let end = |recorder: &mut Recorder| {
+            recorder.send(ToCameras::Stop(SHORT_STOP));
+            loop {
+                match recorder.next() {
+                    FromCameras::Stopped(end) => return end.unwrap(),
+                    FromCameras::Started(Ok(_)) => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        };
+        let given_up = end(&mut recorder);
+        assert!(given_up.acquisition_stopped.is_err());
+        std::thread::sleep(Duration::from_secs(1));
+        let ended = end(&mut recorder);
+        assert_eq!(ended.acquisition_stopped, Ok(()));
+        for (camera, in_hand) in [Camera1, Camera2].into_iter().zip(in_hand) {
+            let count = &ended.boundaries.later.cameras[&camera];
+            assert_eq!(count.received, 0);
+            assert!(count.queued.clone().unwrap() >= in_hand, "{step:?}");
         }
-    };
-    assert!(next_end(&mut recorder).acquisition_stopped.is_err());
-    std::thread::sleep(Duration::from_secs(1));
-    recorder.send(ToCameras::Stop(SHORT_STOP));
-    let end = next_end(&mut recorder);
-    assert_eq!(end.acquisition_stopped, Ok(()));
-    let camera = &end.boundaries.later.cameras[&Camera1];
-    assert_eq!((camera.received, camera.queued.clone()), (0, Ok(1)));
-    drop(pool);
-    close(recorder);
+        recorder.send(ToCameras::Start(START));
+        let (group, _) = recorder.group(&pool);
+        assert_eq!(numbers(&group.frames), [1, 1]);
+        close(recorder);
+    }
 }
 
+/// The counts prove that the recording is complete, whatever fails after it.
 #[test]
 fn a_step_of_a_stop_that_fails_leaves_the_results_of_the_others() {
     let fault = |step, text: &str| PlannedFault::new(step, Fault::Fail(text.to_owned()));
