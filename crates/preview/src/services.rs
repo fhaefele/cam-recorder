@@ -53,7 +53,7 @@ impl Services {
                     path if self.player.is_none() && path.starts_with("/player/") => {
                         "Player is unavailable for this run"
                     }
-                    "/api/tuning" | "/api/tuning/export" if self.settings.is_none() => {
+                    "/api/tuning" | "/api/tuning/tuned-session.toml" if self.settings.is_none() => {
                         "Settings are unavailable for this run"
                     }
                     _ => "not found",
@@ -115,6 +115,7 @@ mod tests {
             ("/player", "Player"),
             ("/api/frame", "Player"),
             ("/api/tuning", "Settings"),
+            ("/api/tuning/tuned-session.toml", "Settings"),
         ] {
             let response = alone.answer(&live, &get(path));
             assert_eq!(response.status(), 404);
