@@ -367,12 +367,12 @@ mod tests {
             services.answer(&live, &request)
         };
         let crop = "4,2,8,4";
-        for scale in ["0", "0.5", "17", "NaN", "inf"] {
+        for scale in ["0", "0.124", "17", "NaN", "inf"] {
             assert_eq!(post(scale, crop).status(), 422);
         }
         assert_eq!(post("1", "4,2,13,4").status(), 422);
-        let answer: Value = serde_json::from_str(&text(post("2", crop))).unwrap();
-        let selected = json!({"revision":2,"camera":"camera2","mode":"native","scale":2.0,
+        let answer: Value = serde_json::from_str(&text(post("0.125", crop))).unwrap();
+        let selected = json!({"revision":2,"camera":"camera2","mode":"native","scale":0.125,
             "region":{"x":4,"y":2,"width":8,"height":4}});
         assert_eq!(answer["viewport"], selected);
         assert_eq!(post("1", crop).status(), 422);

@@ -6,18 +6,68 @@ import {Card, Stage} from '/shared/stage.js';
 const STALE_MS = 1000;
 /** Before that no rate is shown. */
 const LEAST_SPAN_MS = 250;
-/** After that, the page says that the pixels for 1:1 are not there yet. */
+/** After that, the page says that the native pixels are not there yet. */
 const LONGEST_CHANGE_MS = 500;
 /** The recorder limits the area, whatever the shape of the screen. */
 const MAX_PART_PIXELS = 3840 * 2160;
 /** Parts start and end on such a line, so that a small movement changes nothing. */
 const PART_STEP = 16;
+const MIN_SCALE = 0.125;
+const MAX_SCALE = 16;
+const ZOOM_STEP = 1.25;
+const $ = id => document.getElementById(id);
 
 export class LiveStage extends Stage {
   constructor(element, changed) {
     super(element, LiveCard, () => {
       changed();
       this.shared?.changed();
+    });
+    $('zoom-in').addEventListener('click', () => this.zoom(ZOOM_STEP));
+    $('zoom-out').addEventListener('click', () => this.zoom(1 / ZOOM_STEP));
+    window.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented
+          || event.target.closest?.('input, select, textarea, [contenteditable]')) return;
+      if (event.key === '+' || event.key === '-') {
+        event.preventDefault();
+        $(event.key === '+' ? 'zoom-in' : 'zoom-out').click();
+      }
+    });
+  }
+
+  zoom(factor) {
+    const scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, this.scale * factor));
+    this.setLayout({isNative: true, scale: Number(scale.toPrecision(12))});
+  }
+
+  setLayout(layout) {
+    // Fit and 1:1 explicitly reset the scale. Grid and Large preserve it.
+    if (layout.isNative !== undefined) {
+      this.scale = layout.scale ?? 1;
+      this.zoomProblem = '';
+    }
+    super.setLayout(layout);
+    this.controls();
+  }
+
+  controls() {
+    const following = Boolean(this.shared?.following);
+    this.element.toggleAttribute('data-following', following);
+    for (const card of this.cards) card.view.inert = following;
+    $('native').disabled = $('fit').disabled = following;
+    $('native').ariaPressed = String(this.isNative && this.scale === 1);
+    $('fit').ariaPressed = String(!this.isNative);
+    $('zoom-in').disabled = following || this.scale >= MAX_SCALE;
+    $('zoom-out').disabled = following || this.scale <= MIN_SCALE;
+    $('zoom-scale').textContent = this.isNative ? `${Math.round(this.scale * 1000) / 10}%` : 'Fit';
+  }
+
+  tooLarge() {
+    // Let the layout or resize finish before changing the view again.
+    queueMicrotask(() => {
+      if (this.shared?.following || !this.selectedCard?.isNative || this.selectedCard.crop()) return;
+      this.setLayout({isNative: false});
+      this.zoomProblem = 'Too many visible pixels for a native crop. Returned to Fit. Zoom in or use a smaller window.';
     });
   }
 
@@ -74,10 +124,13 @@ export class LiveStage extends Stage {
     }
   }
 
-  /** The part of the selected camera that is visible at 1:1, or `null`. */
+  /** The part of the selected camera that needs native pixels, or `null`. */
   part() {
     const card = this.selectedCard;
-    return card?.isNative ? `${card.camera.name}:${card.visiblePart().join()}` : null;
+    if (!card?.isNative) return null;
+    const crop = card.crop();
+    if (!crop) this.tooLarge();
+    return crop ? `${card.camera.name}:${crop}` : null;
   }
 }
 
@@ -125,15 +178,13 @@ export class SharedView {
     clearTimeout(this.timer);
     this.timer = this.sent = this.pending = null;
     this.placing = false;
-    const native = document.getElementById('native');
-    const fit = document.getElementById('fit');
-    native.disabled = fit.disabled = Boolean(this.following);
     // A held pointer belongs to the controller that pressed it. A follower
     // must not start a pan that could become active on taking control.
     for (const card of this.cards) {
       card.stopPan();
       card.canPan = !this.following;
     }
+    this.stage.controls();
     if (!this.current) return;
 
     const {stage, current} = this;
@@ -141,9 +192,9 @@ export class SharedView {
     try {
       if (stage.selected !== current.camera) stage.select(current.camera);
       const isNative = current.mode === 'native';
-      if (stage.isNative !== isNative) stage.setLayout({isNative});
-      native.ariaPressed = String(isNative);
-      fit.ariaPressed = String(!isNative);
+      if (stage.isNative !== isNative || stage.scale !== current.scale) {
+        stage.setLayout({isNative, scale: current.scale});
+      }
       // Don't leave the old crop on either camera while awaiting new pixels.
       if (discard) {
         stage.discard(stage.cards.filter(card => card.taken !== null && (card.isNative || !card.showsWholeImage)));
@@ -177,15 +228,14 @@ export class SharedView {
     const [left, top] = {
       0: [cx, cy], 90: [height - cy, cx], 180: [width - cx, height - cy], 270: [cy, width - cx],
     }[turn];
-    const ratio = window.devicePixelRatio;
-    card.offset = [left / ratio - card.view.clientWidth / 2, top / ratio - card.view.clientHeight / 2];
-    card.place();
+    card.center(left, top);
   }
 
   read() {
-    const {selected: camera, isNative, selectedCard} = this.stage;
-    return {camera, mode: isNative ? 'native' : 'fit', scale: 1,
-      ...(isNative && {region: selectedCard.visiblePart().join()})};
+    const {selected: camera, isNative, selectedCard, scale} = this.stage;
+    if (!isNative) return {camera, mode: 'fit', scale: 1};
+    const region = selectedCard.crop();
+    return region && {camera, mode: 'native', scale, region};
   }
 
   changed() {
@@ -195,6 +245,10 @@ export class SharedView {
       return;
     }
     const local = this.read();
+    if (!local) {
+      this.stage.tooLarge();
+      return;
+    }
     if (sameView(local, this.local)) return;
     this.placing = false;
     this.local = this.pending = local;
@@ -318,30 +372,30 @@ class LiveCard extends Card {
     this.element.toggleAttribute('data-stale', !live);
     if (!live) this.times.length = 0;
     const seconds = age === null ? '' : ` · last image ${(age / 1000).toFixed(1)} s old`;
-    const enlarged = isEnlarged ? ' · enlarged, not 1:1' : '';
+    const waiting = this.ratio === window.devicePixelRatio ? 'Enlarged, not 1:1' : 'Reduced preview';
+    const enlarged = isEnlarged ? ` · ${waiting}` : '';
     this.say(age === null ? reason ?? problem ?? 'Waiting for images'
       : isStale ? `Not live · ${reason ?? problem ?? 'no new images'}${seconds}${enlarged}`
-      : isEnlarged ? 'Enlarged, not 1:1 · waiting for the pixels' : '');
+      : isEnlarged ? `${waiting} · waiting for the pixels` : '');
     const shownAge = age === null ? '—' : `${age.toFixed(0)} ms`;
     this.rate.textContent = `Target ${target ?? '—'} fps · Viewing ${this.measuredRate().toFixed(1)} fps · Age ${shownAge}`;
     return live;
   }
 
-  /** Visible part in stored pixels, rounded out to the request grid. */
-  visiblePart(step = PART_STEP) {
-    const {scrollLeft, scrollTop, clientWidth, clientHeight} = this.view;
-    const scale = window.devicePixelRatio;
-    const part = step => {
-      const [left, width] = lines(scrollLeft * scale, clientWidth * scale, this.width, step);
-      const [top, height] = lines(scrollTop * scale, clientHeight * scale, this.height, step);
-      return [left, top, width, height];
-    };
-    let [left, top, width, height] = part(step);
-    if (width * height > MAX_PART_PIXELS) {
-      // Give up the extra lines first, before cutting into the visible ones.
-      [left, top, width, height] = part(1);
-      height = Math.min(height, Math.floor(MAX_PART_PIXELS / width));
+  /** Give up the extra grid lines before refusing a crop that is too big. */
+  crop() {
+    for (const step of [PART_STEP, 1]) {
+      const region = this.visiblePart(step);
+      if (region[2] * region[3] <= MAX_PART_PIXELS) return region.join();
     }
+    return null;
+  }
+
+  /** Visible part in stored pixels, rounded out to the request grid. */
+  visiblePart(step) {
+    const {scrollLeft, scrollTop, clientWidth, clientHeight} = this.view;
+    const [left, width] = lines(scrollLeft * this.ratio, clientWidth * this.ratio, this.width, step);
+    const [top, height] = lines(scrollTop * this.ratio, clientHeight * this.ratio, this.height, step);
     return this.stored([left, top, width, height]);
   }
 

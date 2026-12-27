@@ -921,3 +921,140 @@ fn the_embedded_player_shows_recorder_state_and_a_lost_connection() {
     );
     assert!(started.preview.stop(None));
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn live_zoom_shares_rotated_pixels_and_tracks_a_new_controller() {
+    use crate::{
+        recorder::PATIENCE,
+        simulation::{Cameras, settings},
+    };
+    use cam_recorder_preview::{Preview, Services};
+    use std::time::{Duration, Instant};
+
+    let cameras = [(1, 800, 640, 90), (2, 64, 64, 0)];
+    let settings = settings(
+        &cameras,
+        PixelFormat::Mono8,
+        200,
+        "port = 0\nmax_width = 160",
+    );
+    let image = Cameras::new(&settings, 1)
+        .group(|_, x, _| (x % 128) as u16 + 32)
+        .unwrap();
+    let services = Services::default()
+        .presentation(|_, _, lease, epoch| epoch == Some("7") || lease == Some("8"));
+    let mut started = Preview::start_with(&settings, "/run".as_ref(), services)
+        .ok()
+        .unwrap();
+    let mut tab = Chromium::start();
+    tab.resize_scaled(1200, 800, 2.0);
+    tab.prepare(include_str!("settings.js"));
+    tab.prepare("fixture.unclaimed_epoch = '7'");
+    tab.open(started.preview.url());
+    let mut offer = |tab: &mut Chromium, condition: &str| {
+        let start = Instant::now();
+        while tab.run(condition) != true {
+            assert!(start.elapsed() < PATIENCE, "{condition}");
+            started.feed.offer(&image);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    tab.wait_for("!byId('show-settings').hidden && !byId('zoom-in').disabled");
+    tab.run(
+        "const view = document.querySelector('.card[data-selected] .view');
+         const canvas = () => view.querySelector('canvas');
+         const pixel = (x, y) => canvas().getContext('2d').getImageData(x, y, 1, 1).data[0];
+         const state = () => fetch('/api/state').then(r => r.json());
+         Object.assign(view.style, {flex:'none', width:'192px', height:'160px'}); 0",
+    );
+    offer(&mut tab, "!canvas().hidden");
+    tab.click("#zoom-in");
+    tab.run("view.scrollTo(0, 0)");
+    offer(
+        &mut tab,
+        "canvas().width === 640 && pixel(0, 0) === 32 && pixel(639, 799) === 0",
+    );
+    assert_eq!(text(&mut tab, "#zoom-scale"), "125%");
+    // At 125% with two physical pixels per CSS pixel, 640 samples span 400 CSS pixels.
+    // The top left of the view is the bottom left of the stored image.
+    assert_eq!(tab.run("canvas().getBoundingClientRect().width"), 400);
+    tab.wait_for(
+        "state().then(({viewport: v}) => {
+            const cover = n => Math.ceil(n * 2 / 1.25 / 16) * 16;
+            return v.scale === 1.25 && v.region.x === 0 && v.region.width === cover(view.clientHeight)
+              && v.region.height === cover(view.clientWidth) && v.region.y === 640 - v.region.height;
+         })",
+    );
+    tab.run(
+        "view.scrollTo(125, 170);
+         const center = () => [view.scrollLeft + view.clientWidth/2, view.scrollTop + view.clientHeight/2];
+         const anchor = center()",
+    );
+    tab.click("#zoom-out");
+    assert_eq!(
+        tab.run("center().every((n, i) => Math.abs(n - anchor[i] / 1.25) < 1)"),
+        true
+    );
+    tab.wait_for("state().then(s => s.viewport.scale === 1 && s.viewport.mode === 'native')");
+    assert_eq!(text(&mut tab, "#zoom-scale"), "100%");
+    tab.click("#zoom-out");
+    tab.wait_for("state().then(s => s.viewport.scale === 0.8)");
+    tab.click("#native");
+    tab.wait_for("state().then(s => s.viewport.scale === 1)");
+    tab.click("#fit");
+    tab.wait_for("state().then(s => s.viewport.mode === 'fit')");
+
+    // The operator in another tab selects a crop centered at (260, 338).
+    // It must appear at (302, 260) upright, at the new 200% scale.
+    tab.run("fixture.controller = 'other'; advance()");
+    tab.wait_for("['zoom-in','zoom-out','fit','native'].every(id => byId(id).disabled)");
+    assert_eq!(
+        tab.run(
+            "state().then(({session, generation, viewport}) => {
+               const fields = new URLSearchParams({session, generation, revision:viewport.revision,
+                 client:'other', run:fixture.version.run, lease:'8', camera:'camera1',
+                 mode:'native', scale:2, region:'140,210,240,256'});
+               return fetch('/api/viewport?' + fields, {method:'POST'}).then(r => r.ok);
+             })",
+        ),
+        true
+    );
+    offer(
+        &mut tab,
+        "byId('zoom-scale').textContent === '200%' && canvas().getBoundingClientRect().width === 640
+         && Math.abs(view.scrollLeft + view.clientWidth/2 - 302) < 1
+         && Math.abs(view.scrollTop + view.clientHeight/2 - 260) < 1 && pixel(302, 260) === 36",
+    );
+    tab.run("byId('zoom-in').click()");
+    assert_eq!(text(&mut tab, "#zoom-scale"), "200%");
+    assert!(started.preview.stop(None));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn live_zoom_reports_an_oversized_crop_instead_of_trimming_the_image() {
+    use crate::simulation::settings;
+    use cam_recorder_preview::Preview;
+
+    // No image pool needed. Even before the first image, the browser knows
+    // that the selected view at 80% would exceed the 3840 × 2160 crop limit.
+    let cameras = [(1, 4096, 2304, 0), (2, 64, 64, 0)];
+    let settings = settings(&cameras, PixelFormat::Mono8, 200, "port = 0");
+    let started = Preview::start(&settings, "/run".as_ref()).ok().unwrap();
+    let mut tab = Chromium::start();
+    tab.resize_scaled(1200, 800, 4.0);
+    tab.open(started.preview.url());
+    tab.wait_for("Boolean(document.querySelector('.view'))");
+    tab.run(
+        "const view = document.querySelector('.card[data-selected] .view');
+         Object.assign(view.style, {flex:'none', width:'840px', height:'480px'}); 0",
+    );
+    tab.click("#zoom-out");
+    tab.wait_for(
+        "document.querySelector('#status').textContent.includes('Too many visible pixels')",
+    );
+    assert_eq!(text(&mut tab, "#zoom-scale"), "Fit");
+    assert_eq!(tab.run("view.hasAttribute('data-native')"), false);
+    assert!(started.preview.stop(None));
+}
