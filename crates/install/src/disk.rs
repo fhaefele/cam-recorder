@@ -38,6 +38,17 @@ impl fmt::Display for Step {
     }
 }
 
+/// A file whose lock ends with this value. Closing the file alone is not enough
+/// while a process that another thread is starting right now still has a copy of
+/// the handle.
+pub(crate) struct HeldLock(pub File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Runs before each [`Step`] with the path that it changes. An error takes the
 /// place of the change. Tests fail a step or end the process there.
 pub(crate) type Gate = Arc<dyn Fn(Step, &Path) -> io::Result<()> + Send + Sync>;

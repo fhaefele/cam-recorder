@@ -10,7 +10,7 @@ use std::{
 use crate::{
     Error, Owner, Running,
     commands::{Commands, is_same},
-    disk::{CopyError, Disk},
+    disk::{CopyError, Disk, HeldLock},
     manifest::{CAMERA_PROGRAM, FileRecord, Manifest},
     probe,
     release::Release,
@@ -165,7 +165,8 @@ impl Installation {
             Err(_) => {
                 let left = versions.prune();
                 if before.is_none() && left.is_ok_and(|left| left.is_empty()) {
-                    let _ = self.remove_storage();
+                    // What stays is no reason to hide the first error.
+                    let _ = self.remove_commands().and_then(|()| self.remove_storage());
                 }
             }
         }
@@ -200,6 +201,9 @@ impl Installation {
             self.copy_camera_program(program, &manifest, &staged)?;
         }
         let name = versions.add(&staged)?;
+        if let Some(program) = &options.camera_program {
+            check_copy(program, &versions.path(&name), &manifest)?;
+        }
         if Settings::read(&self.root.join(SETTINGS))?.as_ref() != Some(&settings) {
             settings.write(&self.disk, &self.root.join(SETTINGS))?;
         }
@@ -299,12 +303,11 @@ impl Installation {
     pub fn uninstall(&self) -> Result<Change, Error> {
         let _lock = self.lock()?;
         let versions = self.versions();
-        let settings = self.settings()?;
+        // Fails here if they cannot be read, before anything is changed.
+        self.settings()?;
         versions.check_nothing_runs()?;
         let partly = |error: Error| error.after("only a part of the installation is removed");
-        self.commands(&settings)
-            .remove_except(&BTreeSet::new())
-            .map_err(partly)?;
+        self.remove_commands().map_err(partly)?;
         // Looks again for programs, because one can have been started since.
         let left = versions.remove_all().map_err(partly)?;
         let mut notes: Vec<_> = left
@@ -328,6 +331,13 @@ impl Installation {
             active: None,
             notes,
         })
+    }
+
+    /// Removes all commands from the directory in the saved settings, which are
+    /// the only ones that know it.
+    fn remove_commands(&self) -> Result<(), Error> {
+        self.commands(&self.settings()?)
+            .remove_except(&BTreeSet::new())
     }
 
     /// Removes the files around the versions. Returns whether something of
@@ -399,12 +409,9 @@ impl Installation {
         let running = versions.running()?;
         Ok(Status {
             others: others
-                .map(|name| {
-                    let directory = versions.path(&name);
-                    OtherVersion {
-                        is_removable: read_manifest(&directory).is_ok(),
-                        directory,
-                    }
+                .map(|name| OtherVersion {
+                    is_removable: versions.is_own(&name),
+                    directory: versions.path(&name),
                 })
                 .collect(),
             hidden: versions.hidden(&running)?,
@@ -420,7 +427,7 @@ impl Installation {
 
     /// Keeps other processes from changing the installation. The system releases
     /// the lock when this process ends, however that happens.
-    fn lock(&self) -> Result<Lock, Error> {
+    fn lock(&self) -> Result<HeldLock, Error> {
         if !self.root.is_dir() {
             return Err(Error::NotInstalled(self.root.clone()));
         }
@@ -434,7 +441,7 @@ impl Installation {
                 Err(TryLockError::WouldBlock) => return Err(Error::Busy(self.root.clone())),
                 Err(TryLockError::Error(error)) => return Err(failed(error)),
             }
-            let lock = Lock(file);
+            let lock = HeldLock(file);
             // Another process may have removed the installation and with it the
             // file, before it was locked here.
             let own = lock.0.metadata().map_err(failed)?;
@@ -471,12 +478,21 @@ fn add_camera_program(program: &Path, manifest: &mut Manifest) -> Result<(), Err
     Ok(())
 }
 
-struct Lock(File);
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        // Closing alone is not enough while a process that another thread is
-        // starting right now still has a copy of the handle.
-        let _ = self.0.unlock();
-    }
+/// Asks the installed copy of a camera program as well, because a program can
+/// need files that are beside the original.
+fn check_copy(program: &Path, directory: &Path, manifest: &Manifest) -> Result<(), Error> {
+    let copy = directory.join(CAMERA_PROGRAM);
+    let problem = match probe::check_camera_program(&copy, &manifest.version, &manifest.commit) {
+        Ok(built) if manifest.camera_program.as_ref() == Some(&built) => return Ok(()),
+        Ok(built) => format!("it says SDK {}", built.sdk),
+        Err(Error::Program { problem, .. } | Error::OtherCameraProgram { problem, .. }) => problem,
+        Err(error) => return Err(error),
+    };
+    Err(Error::OtherCameraProgram {
+        path: program.to_owned(),
+        problem: format!(
+            "it works there, but not from {}: {problem}",
+            directory.display()
+        ),
+    })
 }

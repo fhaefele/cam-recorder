@@ -359,3 +359,21 @@ fn a_camera_program_must_fit_the_recorder() {
     fs::write(release.join(MANIFEST), manifest.to_bytes()).unwrap();
     refuse(&Options::default(), "must be built on the computer");
 }
+
+/// The original works, but not its copy in the installation.
+#[test]
+fn a_camera_program_that_needs_files_beside_it_is_refused() {
+    let scene = Scene::with_old();
+    let program = scene.camera_program(NEW, "5.11");
+    let script = fs::read_to_string(&program).unwrap();
+    let needs = "#!/bin/sh\n. \"$(dirname \"$0\")/beside\" || exit 1\n";
+    write_program(&program, &script.replacen("#!/bin/sh\n", needs, 1));
+    fs::write(program.with_file_name("beside"), "").unwrap();
+    let options = Options {
+        camera_program: Some(program),
+        ..Options::default()
+    };
+    let release = scene.release(NEW);
+    assert_refused(&scene, &release, &options, "it works there, but not from");
+    assert_eq!(scene.versions().len(), 1);
+}

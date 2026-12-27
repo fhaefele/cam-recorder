@@ -236,6 +236,14 @@ fn everything_is_synced_before_it_is_used() {
                     created += 1;
                     assert!(synced(Step::SyncFile, path), "{shown}");
                     assert!(synced(Step::SyncDirectory, parent), "{shown}");
+                    // A directory with programs but without a manifest would
+                    // belong to nobody.
+                    if path.ends_with(MANIFEST) {
+                        let is_file = |(step, _): &&(Step, PathBuf)| *step == Step::CreateFile;
+                        let next = later.iter().position(|step| is_file(&step)).unwrap();
+                        let sync = (Step::SyncDirectory, parent.to_owned());
+                        assert!(later[..next].contains(&sync), "{shown}");
+                    }
                 }
                 // The link that the switch renames is synced with it.
                 Step::CreateLink if parent == scene.root() => {}
@@ -366,4 +374,35 @@ fn a_second_installation_at_the_same_time_is_refused() {
         .unwrap();
     assert_eq!(*refused.lock().unwrap(), 4);
     scene.assert_runs(NEW);
+}
+
+/// Nobody but the settings knows where the commands of the first attempt are.
+#[test]
+fn a_failed_attempt_after_an_interrupted_one_leaves_no_commands() {
+    let scene = Scene::new();
+    let options = Options {
+        commands: Some(scene.path("own")),
+        ..Options::default()
+    };
+    // From the switch on nothing works, as after a kill.
+    let is_ended = Mutex::new(false);
+    let gate: Gate = Arc::new(move |step, path: &Path| {
+        let mut is_ended = is_ended.lock().unwrap();
+        *is_ended |= step == Step::Rename && path.ends_with("current");
+        if *is_ended {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    });
+    Scene::with_gate(scene.home.path(), gate)
+        .install(&scene.release(NEW), &options)
+        .unwrap_err();
+    assert_eq!(names(&scene.path("own")).len(), 2);
+
+    let installation = scene.installation();
+    installation
+        .install(&scene.path("nowhere"), &Options::default())
+        .unwrap_err();
+    assert_eq!(names(&scene.path("own")), [""; 0]);
+    assert!(!scene.root().exists());
 }

@@ -159,3 +159,15 @@ fn a_version_that_cannot_be_locked_does_not_matter_to_its_program() {
     fs::remove_file(version.join(MANIFEST)).unwrap();
     assert!(crate::running::lock_version(&version).is_none());
 }
+
+/// A process that is just being started has a copy of every handle.
+#[test]
+fn a_copy_of_the_handle_does_not_keep_a_version() {
+    let scene = Scene::with_old();
+    let lock = crate::running::lock_version(&scene.active()).unwrap();
+    let _copy = lock.0.try_clone().unwrap();
+    assert_eq!(scene.installation().status().unwrap().hidden.len(), 1);
+    drop(lock);
+    assert_eq!(scene.installation().status().unwrap().hidden, [""; 0]);
+    assert_eq!(scene.installation().uninstall().unwrap().notes, [""; 0]);
+}

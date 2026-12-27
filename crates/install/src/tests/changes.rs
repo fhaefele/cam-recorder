@@ -311,3 +311,32 @@ fn a_linked_data_directory_stays() {
     assert!(scene.root().is_symlink());
     assert!(names(&real).is_empty());
 }
+
+#[test]
+fn a_leftover_of_somebody_else_does_not_block_its_release() {
+    let model = Scene::new();
+    let install = |scene: &Scene| {
+        let release = scene.release(NEW);
+        scene.installation().install(&release, &default()).unwrap()
+    };
+    install(&model);
+    let name = &model.versions()[0];
+
+    let scene = Scene::with_old();
+    let leftovers = [format!("{name}.new"), format!("{name}.new.2")];
+    for leftover in &leftovers {
+        let directory = scene.root().join("versions").join(leftover);
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("cam-recorder"), "mine").unwrap();
+    }
+    let change = install(&scene);
+    scene.assert_runs(NEW);
+    assert_eq!(scene.active().file_name().unwrap(), &**name);
+    for leftover in &leftovers {
+        let is_told = |note: &String| note.contains(leftover) && note.contains("Delete it");
+        assert!(change.notes.iter().any(is_told), "{change:?}");
+        let file = scene.root().join("versions").join(leftover);
+        let file = file.join("cam-recorder");
+        assert_eq!(fs::read_to_string(file).unwrap(), "mine");
+    }
+}

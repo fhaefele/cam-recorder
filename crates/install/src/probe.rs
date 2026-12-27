@@ -1,16 +1,21 @@
 //! Asking programs for their version before they are used.
 
 use std::{
-    io::{ErrorKind, Read},
-    os::unix::process::CommandExt,
+    ffi::CString,
+    io::{self, ErrorKind, Read},
+    os::unix::{ffi::OsStrExt, process::CommandExt},
     path::Path,
     process::{Child, Command, Stdio},
+    ptr,
     sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
 };
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, getpid, getppid, kill_process_group, set_parent_process_death_signal},
+};
 
 use crate::{
     Error,
@@ -142,15 +147,16 @@ fn end(child: &mut Child) {
 }
 
 fn start(path: &Path, deadline: Instant) -> Result<Child, String> {
+    let mut command = Command::new(path);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    end_with_this_thread(&mut command);
+    start_exactly(&mut command, path).map_err(|error| format!("it does not start: {error}"))?;
     loop {
-        let started = Command::new(path)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn();
-        match started {
+        match command.spawn() {
             Ok(child) => return Ok(child),
             // A process that another thread is starting right now still has the
             // new file open for writing.
@@ -162,4 +168,39 @@ fn start(path: &Path, deadline: Instant) -> Result<Child, String> {
             Err(error) => return Err(format!("it does not start: {error}")),
         }
     }
+}
+
+/// Lets the system end the program when the thread ends that starts it, because
+/// Ctrl+C does not reach another process group. The thread has to wait for it.
+fn end_with_this_thread(command: &mut Command) {
+    let parent = getpid();
+    let prepare = move || {
+        set_parent_process_death_signal(Some(Signal::KILL))?;
+        // It may have ended before that.
+        if getppid() == Some(parent) {
+            Ok(())
+        } else {
+            Err(Errno::SRCH.into())
+        }
+    };
+    // SAFETY: Between fork and exec, this makes only two system calls and
+    // allocates nothing.
+    unsafe { command.pre_exec(prepare) };
+}
+
+/// Starts the program here and not with the standard library, which after other
+/// preparations gives a program for another kind of computer to the shell.
+fn start_exactly(command: &mut Command, path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let execute = move || {
+        let arguments = [path.as_ptr(), c"--version".as_ptr(), ptr::null()];
+        // SAFETY: The texts and the list of them end with a zero and live until
+        // this returns, which it only does after an error.
+        unsafe { libc::execv(path.as_ptr(), arguments.as_ptr()) };
+        Err(io::Error::last_os_error())
+    };
+    // SAFETY: Between fork and exec, this makes only one system call and allocates
+    // nothing.
+    unsafe { command.pre_exec(execute) };
+    Ok(())
 }

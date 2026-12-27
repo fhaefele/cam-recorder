@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! versions/NAME/        the files of one version, never changed
-//! versions/NAME.new/    a version that is being copied
+//! versions/NAME.new/    a version that is being copied, or NAME.new.2
 //! current            -> versions/NAME
 //! ```
 //!
@@ -19,7 +19,7 @@ use std::{
 
 use crate::{
     Error,
-    disk::{CopyError, Disk},
+    disk::{CopyError, Disk, HeldLock},
     manifest::{FileRecord, MANIFEST, Manifest, is_lower_hex, is_program, version_name},
 };
 
@@ -102,7 +102,12 @@ impl Versions<'_> {
         let bytes = manifest.to_bytes();
         let name = format!("{}{UNFINISHED}", version_name(manifest, &bytes));
         self.disk.create_directories(&self.directory())?;
-        let path = self.path(&name);
+        // Something of somebody else or a program that hangs can have kept the
+        // directory of an earlier attempt.
+        let path = with_counts(&name)
+            .map(|name| self.path(&name))
+            .find(|path| path.symlink_metadata().is_err())
+            .ok_or_else(|| Error::Unexpected(self.directory()))?;
         self.disk.create_directory(&path)?;
         // First, so that an interrupted installation can be told from files of
         // somebody else.
@@ -112,6 +117,8 @@ impl Versions<'_> {
                 CopyError::Disk(error) => error,
                 CopyError::Source(error) => Error::disk("write", &path, error),
             })?;
+        // Otherwise a power failure could leave programs without it.
+        self.disk.sync_directory(&path)?;
         Ok(path)
     }
 
@@ -120,10 +127,11 @@ impl Versions<'_> {
     pub fn add(&self, staged: &Path) -> Result<String, Error> {
         self.disk.sync_directory(staged)?;
         let name = staged.file_name().unwrap_or_default().to_string_lossy();
-        let name = name.strip_suffix(UNFINISHED).unwrap_or(&name);
+        let name = name
+            .rsplit_once(UNFINISHED)
+            .map_or(&*name, |(name, _)| name);
         // A damaged version may be the active one, so it stays where it is.
-        let names = (2..).map(|count| format!("{name}.{count}"));
-        for name in [name.to_owned()].into_iter().chain(names) {
+        for name in with_counts(name) {
             let path = self.path(&name);
             if path.symlink_metadata().is_err() {
                 self.disk.rename(staged, &path)?;
@@ -133,7 +141,7 @@ impl Versions<'_> {
             self.disk.sync_directory(&self.directory())?;
             return Ok(name);
         }
-        unreachable!("there are more numbers than directories")
+        Err(Error::Unexpected(self.directory()))
     }
 
     /// Reads the manifest of a version and compares all files with it.
@@ -177,6 +185,7 @@ impl Versions<'_> {
     /// program. Returns what is still there. One that cannot be removed does not
     /// keep the others.
     pub fn prune(&self) -> Result<Vec<(String, Removal)>, Error> {
+        self.disk.remove_file(&self.unfinished_link())?;
         // Otherwise a power failure could bring back a link to a version that
         // is deleted here.
         self.disk.sync_directory(&self.root)?;
@@ -196,7 +205,6 @@ impl Versions<'_> {
 
     /// Lets no version be active, and removes those that no program uses.
     pub fn remove_all(&self) -> Result<Vec<(String, Removal)>, Error> {
-        self.disk.remove_file(&self.unfinished_link())?;
         self.disk.remove_file(&self.current_link())?;
         // Now no program can be started any more, so whoever is not found by
         // this does not exist.
@@ -216,7 +224,7 @@ impl Versions<'_> {
         for entry in entries {
             let name = entry.map_err(read)?.file_name().into_string();
             let is_own =
-                |name: &String| is_version_name(name, |rest| is_count(rest) || rest == UNFINISHED);
+                |name: &String| is_version_name(name, |rest| is_count(rest) || is_unfinished(rest));
             names.extend(name.ok().filter(is_own));
         }
         names.sort();
@@ -243,8 +251,9 @@ impl Versions<'_> {
                     // Some network file systems need the right to write for this,
                     // others do not.
                     .or_else(|_| File::open(&manifest_path))
+                    .map(HeldLock)
                     .map_err(failed)?;
-                let is_locked = match lock.try_lock() {
+                let is_locked = match lock.0.try_lock() {
                     Ok(()) => false,
                     Err(TryLockError::WouldBlock) => true,
                     Err(TryLockError::Error(error)) => return Err(failed(error)),
@@ -269,9 +278,7 @@ impl Versions<'_> {
                 self.disk.sync_directory(&directory)?;
                 self.disk.remove_file(&manifest_path)?;
             }
-            // An installer that was killed while it wrote the manifest leaves
-            // nothing else.
-            Err(_) if name.ends_with(UNFINISHED) && contains_only(&directory, MANIFEST) => {
+            Err(_) if self.is_barely_begun(name) => {
                 self.disk.remove_file(&manifest_path)?;
             }
             Err(_) => {}
@@ -280,6 +287,17 @@ impl Versions<'_> {
             None => Removal::Done,
             Some(_) => Removal::Left,
         })
+    }
+
+    /// Whether the content of a directory proves that this installer created it.
+    pub fn is_own(&self, name: &str) -> bool {
+        read_manifest(&self.path(name)).is_ok() || self.is_barely_begun(name)
+    }
+
+    /// Whether this can be what an installer leaves that was killed while it wrote
+    /// the manifest.
+    fn is_barely_begun(&self, name: &str) -> bool {
+        is_version_name(name, is_unfinished) && contains_only(&self.path(name), MANIFEST)
     }
 
     /// The processes of this user that run a program of any version, without
@@ -340,10 +358,9 @@ impl Versions<'_> {
     fn locked(&self) -> Result<Vec<String>, Error> {
         let mut names = self.names()?;
         names.retain(|name| {
-            File::open(self.path(name).join(MANIFEST)).is_ok_and(|file| {
-                // Shared locks do not exclude each other, so this one is not.
-                matches!(file.try_lock(), Err(TryLockError::WouldBlock))
-            })
+            let file = File::open(self.path(name).join(MANIFEST)).map(HeldLock);
+            // Shared locks do not exclude each other, so this one is not.
+            file.is_ok_and(|file| matches!(file.0.try_lock(), Err(TryLockError::WouldBlock)))
         });
         Ok(names)
     }
@@ -362,7 +379,7 @@ pub(crate) fn read_manifest(directory: &Path) -> Result<Manifest, Error> {
     let manifest = Manifest::from_bytes(&bytes).map_err(|error| damaged(error.to_string()))?;
     let is_its_name = name
         .strip_prefix(&version_name(&manifest, &bytes))
-        .is_some_and(|rest| is_count(rest) || rest == UNFINISHED);
+        .is_some_and(|rest| is_count(rest) || is_unfinished(rest));
     if is_its_name {
         Ok(manifest)
     } else {
@@ -392,6 +409,17 @@ pub(crate) fn is_count(rest: &str) -> bool {
         || rest
             .strip_prefix('.')
             .is_some_and(|count| count.parse::<u32>().is_ok())
+}
+
+/// Whether this follows the name of a version that is not complete.
+fn is_unfinished(rest: &str) -> bool {
+    rest.strip_prefix(UNFINISHED).is_some_and(is_count)
+}
+
+/// The name itself, and then the same with a count, see [`is_count`].
+fn with_counts(name: &str) -> impl Iterator<Item = String> {
+    let counted = (2..=u32::MAX).map(move |count| format!("{name}.{count}"));
+    [name.to_owned()].into_iter().chain(counted)
 }
 
 fn contains_only(directory: &Path, name: &str) -> bool {

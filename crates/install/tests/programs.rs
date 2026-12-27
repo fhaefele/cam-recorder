@@ -98,6 +98,14 @@ fn installing_is_refused_with_a_way_out() {
 
 #[cfg(target_os = "linux")]
 mod installed {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use rustix::process::{Pid, Signal, kill_process};
+
     use super::*;
 
     fn installer(program: impl AsRef<Path>, home: &Path) -> Command {
@@ -190,6 +198,51 @@ mod installed {
             text.contains("other version: ") && text.contains("Delete it"),
             "{text}"
         );
+    }
+
+    /// Ctrl+C reaches only the installer, and nothing can react to a kill.
+    #[test]
+    fn a_program_that_hangs_ends_with_the_installer() {
+        for signal in [Signal::INT, Signal::KILL] {
+            let directory = tempfile::tempdir().unwrap();
+            let home = directory.path().join("home");
+            let program = directory.path().join("cam-recorder-install");
+            let started = directory.path().join("started");
+            let shown = started.display();
+            // The packager also asks for the version.
+            let script = format!(
+                "#!/bin/sh\n\
+                 [ -n \"$HANGS\" ] || {{ echo 'cam-recorder-install 1.0.0'; exit; }}\n\
+                 echo $$ >'{shown}.new'\n\
+                 mv '{shown}.new' '{shown}'\n\
+                 exec sleep 600\n"
+            );
+            fs::write(&program, script).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            let done = package(directory.path(), "a", &[&program]);
+            assert!(done.status.success(), "{done:?}");
+            let archive = String::from_utf8(done.stdout).unwrap();
+            let mut child = installer(INSTALLER, &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("HANGS", "yes")
+                .args(["install", archive.trim()])
+                .spawn()
+                .unwrap();
+            let wait_until = |is_true: &dyn Fn() -> bool| {
+                let end = Instant::now() + Duration::from_secs(20);
+                while !is_true() {
+                    assert!(Instant::now() < end, "{signal:?}: this takes too long");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+            wait_until(&|| started.exists());
+            let process = fs::read_to_string(&started).unwrap();
+            let program = Path::new("/proc").join(process.trim()).join("exe");
+            assert!(fs::read_link(&program).is_ok());
+            kill_process(Pid::from_child(&child), signal).unwrap();
+            child.wait().unwrap();
+            wait_until(&|| fs::read_link(&program).is_err());
+        }
     }
 
     #[test]

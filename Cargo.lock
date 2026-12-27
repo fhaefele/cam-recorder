@@ -131,6 +131,7 @@ version = "1.0.0-dev"
 dependencies = [
  "clap",
  "flate2",
+ "libc",
  "rustix",
  "serde",
  "serde_json",
