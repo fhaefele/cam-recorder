@@ -95,18 +95,9 @@ fn drawing_on_a_turned_sensor_stages_the_nearest_camera_steps() {
         true
     );
     tab.run(
-        "(() => {
-            const canvas = byId('region');
-            const box = canvas.getBoundingClientRect();
-            canvas.setPointerCapture = () => {};
-            const pointer = (kind, x, y) => canvas.dispatchEvent(new PointerEvent(kind, {
-              isPrimary: true, pointerId: 7, button: 0,
-              clientX: box.x + box.width * x, clientY: box.y + box.height * y,
-            }));
-            pointer('pointerdown', .125, .25);
-            pointer('pointermove', .75, .75);
-            pointer('pointerup', .75, .75);
-        })()",
+        "pointer('pointerdown', .125, .25);
+         pointer('pointermove', .75, .75);
+         pointer('pointerup', .75, .75)",
     );
     // On the 80 x 120 upright image [10,30,50,60] maps to [30,20,60,50]
     // before the camera's four-pixel steps are taken into account.
@@ -121,6 +112,128 @@ fn drawing_on_a_turned_sensor_stages_the_nearest_camera_steps() {
         tab.run("sent[2].request.stage.cameras.camera2.roi"),
         json!([0, 0, 120, 80])
     );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn full_sensor_edit_waits_for_matching_images_and_cancels_a_drag_on_takeover() {
+    use crate::{
+        recorder::PATIENCE,
+        simulation::{Cameras, settings},
+    };
+    use cam_recorder_preview::{Generation, Preview};
+    use std::time::{Duration, Instant};
+
+    let configuration = |width, height| {
+        settings(
+            &[(1, width, height, 90), (2, 120, 80, 0)],
+            PixelFormat::Mono8,
+            200,
+            "port = 0",
+        )
+    };
+    let first = configuration(120, 80);
+    let full = configuration(160, 120);
+    let crop = Cameras::new(&first, 1).group(|_, _, _| 51).unwrap();
+    let sensor = Cameras::new(&full, 1).group(|_, _, _| 193).unwrap();
+    let mut started = Preview::start(&first, "/run".as_ref()).ok().unwrap();
+    let mut tab = Chromium::start();
+    tab.prepare(include_str!("settings.js"));
+    tab.open(&format!("{}#settings", started.preview.url()));
+    tab.wait_for("byId('settings-content') && !byId('settings-content').hidden");
+    tab.run(
+        "fixture.limits.cameras.camera1.width.highest = 160;
+             fixture.limits.cameras.camera1.height.highest = 120; advance(); 0",
+    );
+    let mut offer =
+        |tab: &mut Chromium, generation, images: &cam_recorder_images::ImageLease, condition| {
+            let start = Instant::now();
+            while tab.run(condition) != true {
+                assert!(start.elapsed() < PATIENCE, "{condition}");
+                started.feed.offer_for(generation, images, Instant::now());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+    offer(
+        &mut tab,
+        Generation::INITIAL,
+        &crop,
+        "byId('region-hint').textContent.includes('160 × 120')",
+    );
+    click(&mut tab, "claim");
+    click(&mut tab, "unlock");
+    offer(
+        &mut tab,
+        Generation::INITIAL,
+        &crop,
+        "!byId('edit-region').disabled",
+    );
+    click(&mut tab, "edit-region");
+    tab.wait_for("byId('phase').textContent.startsWith('Changing preview')");
+    assert_eq!(tab.run("sent[2].request"), json!({"edit-region":"camera1"}));
+    tab.run("finishRegion()");
+    tab.wait_for("byId('verification').textContent.includes('Previewing camera1')");
+    // Settings can confirm the preview while Live still has the old crop.
+    assert_eq!(
+        tab.run("byId('region').hidden && byId('lock').disabled"),
+        true
+    );
+    let generation = started.preview.replace(&full);
+    let editable = "byId('region').hasAttribute('data-editable')";
+    offer(&mut tab, generation, &sensor, editable);
+    assert_eq!(
+        tab.run("byId('region').getContext('2d').getImageData(8,8,1,1).data[0]"),
+        193
+    );
+    tab.run(
+        "window.choose = name => {
+            byId('settings-camera').value = name;
+            byId('settings-camera').dispatchEvent(new Event('change'));
+         };
+         choose('camera2')",
+    );
+    assert_eq!(
+        tab.run("byId('region').hidden && !byId('end-region-edit').disabled"),
+        true
+    );
+    tab.run("choose('camera1')");
+    offer(&mut tab, generation, &sensor, editable);
+    tab.run("pointer('pointerdown', .125, .25); fixture.controller = 'other'; advance(); 0");
+    tab.wait_for("!byId('take-over').hidden");
+    tab.run("pointer('pointerup', .75, .75)");
+    assert_eq!(
+        tab.run("byId('region').hidden && byId('end-region-edit').disabled"),
+        true
+    );
+    assert_eq!(tab.run("field('camera1.roi.width').value"), "120");
+    click(&mut tab, "take-over");
+    offer(&mut tab, generation, &sensor, editable);
+    tab.run("pointer('pointerdown', .125, .25); pointer('pointerup', .75, .75)");
+    assert_eq!(tab.run("byId('end-region-edit').disabled"), true);
+    click(&mut tab, "stage-edits");
+    tab.wait_for("!byId('end-region-edit').disabled");
+    assert_eq!(
+        tab.run("fixture.draft.cameras.camera1.roi"),
+        json!([40, 32, 80, 76])
+    );
+    assert_eq!(
+        tab.run("byId('apply').disabled && byId('lock').disabled"),
+        true
+    );
+    click(&mut tab, "end-region-edit");
+    tab.wait_for("byId('phase').textContent.startsWith('Changing preview')");
+    assert_eq!(tab.run("sent.at(-1).request"), "end-region-edit");
+    tab.run("finishRegion()");
+    tab.wait_for("byId('verification').textContent.includes('Verified')");
+    assert_eq!(tab.run("byId('region').hidden"), true);
+    let generation = started.preview.replace(&first);
+    offer(&mut tab, generation, &crop, editable);
+    assert_eq!(tab.run("field('camera1.roi.width').value"), "80");
+    assert_eq!(
+        tab.run("!byId('apply').disabled && byId('lock').disabled"),
+        true
+    );
+    assert_eq!(tab.run("sent.length"), 6);
 }
 
 #[test]

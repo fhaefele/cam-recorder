@@ -33,6 +33,15 @@
     field(name).value = value;
     field(name).dispatchEvent(new Event('input', {bubbles: true}));
   };
+  window.pointer = (kind, x, y) => {
+    const canvas = byId('region');
+    const box = canvas.getBoundingClientRect();
+    canvas.setPointerCapture = () => {};
+    canvas.dispatchEvent(new PointerEvent(kind, {
+      isPrimary: true, pointerId: 7, button: 0,
+      clientX: box.x + box.width * x, clientY: box.y + box.height * y,
+    }));
+  };
   const receipts = new Map();
   const original = window.fetch;
   window.fetch = async (target, options) => {
@@ -62,6 +71,16 @@
     }
     if (request === 'release') state.controller = null;
     if (request === 'unlock') state.phase = 'Unlocked';
+    const target = request['edit-region'];
+    if (target || request === 'end-region-edit') {
+      state.phase = 'ChangingPreview';
+      state.cameras = {state: 'Changing'};
+      window.finishRegion = () => {
+        state.phase = 'Unlocked';
+        state.cameras = target ? {state: 'Previewing', camera: target} : {state: 'Verified'};
+        advance();
+      };
+    }
     if (request.stage) {
       if (request.stage.cameras.camera1.gain_db < 0) {
         return refuse('Invalid gain', [{field: 'camera1.gain_db', message: 'Gain must be positive'}]);
