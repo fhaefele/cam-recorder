@@ -16,6 +16,7 @@ use crate::{
     camera_output::{CameraLines, bounded_line, cut},
     json,
     log::{RecordingResult, Session, SessionEnd, UnknownEnd},
+    queue::OnWritten,
     report,
 };
 use serde::Serialize;
@@ -54,6 +55,7 @@ pub struct RecordStatus {
     panics: Option<PanicReports>,
     form: Form,
     output: StatusStream,
+    notice_written: Option<OnWritten>,
     errors: StatusStream,
     error_style: Style,
     session: Session,
@@ -154,6 +156,7 @@ impl RecordStatus {
     fn new(form: Form, output: StatusStream, errors: StatusStream, error_style: Style) -> Self {
         Self {
             panics: None,
+            notice_written: None,
             form,
             output,
             errors,
@@ -163,7 +166,18 @@ impl RecordStatus {
         }
     }
 
+    /// Run once on the output thread after the next notice reaches stdout in full.
+    /// The callback must not block. Disabled, failed and shortened output never count.
+    pub fn on_next_notice_written(&mut self, written: impl FnOnce() + Send + Sync + 'static) {
+        self.notice_written = Some(Box::new(written));
+    }
+
     pub fn event(&mut self, event: &Event) {
+        let written = if matches!(event.body, EventBody::Notice(_)) {
+            self.notice_written.take()
+        } else {
+            None
+        };
         self.events += 1;
         self.session.observe_event(self.events, event);
         // A writer may keep the final failure waiting. The operator needs to
@@ -180,7 +194,7 @@ impl RecordStatus {
         match &mut self.form {
             Form::Text(renderer) => {
                 if let Some(text) = renderer.render(event) {
-                    self.output.send_text(text);
+                    self.output.send_text_with(text, written);
                 }
             }
             Form::Json { inputs_enabled } => {
@@ -189,7 +203,7 @@ impl RecordStatus {
                         startup.keyboard_binding.is_some() || startup.front_gpio_enabled;
                 }
                 if is_streamed(&event.body, *inputs_enabled) {
-                    self.output.send_json(&event.encoded(), "");
+                    self.output.send_json(&event.encoded(), "", written);
                 }
             }
         }
@@ -487,7 +501,7 @@ impl RecordStatus {
             stderr_incomplete: !self.errors.wait(CLOSE_TIMEOUT),
             details,
         };
-        self.output.send_json(&event, label);
+        self.output.send_json(&event, label, None);
     }
 }
 

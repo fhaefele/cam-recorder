@@ -21,6 +21,7 @@ use cam_recorder_requests::{Input, Keyboard, MonotonicNanos, Step, StopCause};
 use cam_recorder_session::{Outcome, Plan, Report, Session};
 use std::{
     io,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -374,7 +375,7 @@ fn capture(
 #[derive(Default)]
 struct Saving {
     began: Option<MonotonicNanos>,
-    answered: Option<MonotonicNanos>,
+    answered: Arc<OnceLock<MonotonicNanos>>,
     previous: Option<MonotonicNanos>,
 }
 
@@ -393,12 +394,15 @@ impl Saving {
             if stop.cause != StopCause::CtrlC || stop.detected <= began {
                 continue;
             }
+            if self.previous.is_none() {
+                let answered = Arc::clone(&self.answered);
+                log.status.on_next_notice_written(move || {
+                    let _ = answered.set(MonotonicNanos::now());
+                });
+                log.notice(format!("Still saving {count} recording{plural}. Wait at least one second and press Ctrl+C again to give up."));
+            }
             if self.confirmed(stop.detected) {
                 return true;
-            }
-            if self.answered.is_none() {
-                log.notice(format!("Still saving {count} recording{plural}. Wait at least one second and press Ctrl+C again to give up."));
-                self.answered = Some(MonotonicNanos::now());
             }
         }
         false
@@ -406,7 +410,7 @@ impl Saving {
 
     fn confirmed(&mut self, detected: MonotonicNanos) -> bool {
         let previous = self.previous.replace(detected);
-        self.answered.is_some_and(|answer| detected > answer)
+        self.answered.get().is_some_and(|answer| detected > *answer)
             && previous.is_some_and(|last| detected.0.saturating_sub(last.0) >= 1_000_000_000)
     }
 }
@@ -466,7 +470,7 @@ fn confirmation_requires_an_answer_and_a_quiet_second_since_the_last_press() {
     let mut wait = Saving::default();
     let press = |ms: u64| MonotonicNanos(ms * 1_000_000u64);
     assert!(!wait.confirmed(press(0)));
-    wait.answered = Some(press(1500));
+    wait.answered.set(press(1500)).unwrap();
     assert!(!wait.confirmed(press(1400)));
     assert!(!wait.confirmed(press(1600)));
     assert!(!wait.confirmed(press(2599)));

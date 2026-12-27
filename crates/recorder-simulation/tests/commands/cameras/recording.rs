@@ -365,6 +365,35 @@ fn ctrl_c_after_a_fault_keeps_the_accepted_recording() {
 }
 
 #[test]
+fn ctrl_c_cannot_confirm_a_prompt_stuck_in_the_status_pipe() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let (_reader, stdout) = full_pipe();
+    let child = rig
+        .stalled_command(start("", &rig.session), "wait for release")
+        .stdout(stdout)
+        .stderr(File::create(rig.session.directory.path().join("stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    wait_for(&rig.session, "writer-start");
+    signal(&child, Signal::INT);
+    wait_for(&rig.session, "publication-monitor");
+    let child = rig.give_up(child);
+
+    // One monitor can precede processing the second press. Wait for another
+    // before allowing the writer to finish, with stdout still blocked.
+    let log = rig.session.run_directory().join("runtime.jsonl");
+    let monitors = fs::read_to_string(log)
+        .unwrap()
+        .matches("publication-monitor")
+        .count();
+    wait_for_all(&rig.session, "publication-monitor", monitors + 2);
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    assert!(end_of(child).success(), "{}", rig.output("stderr"));
+    check_images(one(&rig.log(), "writer-complete")["path"].as_str().unwrap());
+}
+
+#[test]
 fn confirmed_ctrl_c_ends_a_blocked_publication_and_names_the_recording() {
     let mut rig = Rig::recording();
     rig.trigger();
@@ -703,8 +732,8 @@ fn unsafe_outputs_are_reported_before_waiting_for_a_stalled_writer() {
         PlannedFault::new(Step::Close, Fault::Crash),
         PlannedFault::new(Step::CleanUp, Fault::Fail("cleanup failed".into())),
     ];
-    let (_reader, stdout) = full_pipe();
-    let child = rig
+    let (reader, stdout) = full_pipe();
+    let mut child = rig
         .stalled_command(start("", &rig.session), "publish")
         .stdout(stdout)
         .stderr(File::create(rig.session.directory.path().join("stderr")).unwrap())
@@ -715,7 +744,24 @@ fn unsafe_outputs_are_reported_before_waiting_for_a_stalled_writer() {
     wait_for(&rig.session, "publication-monitor");
     let before = rig.log();
     let early = rig.output("stderr");
-    assert_eq!(end_of(rig.give_up(child)).code(), Some(3));
+    signal(&child, Signal::INT);
+    rig.wait_for_message("Ctrl+C again", &mut child);
+    // The warning had to reach stderr even while stdout was blocked. Now
+    // let the confirmation prompt through before pressing Ctrl+C again.
+    let (shown, prompt) = std::sync::mpsc::channel();
+    let drain = thread::spawn(move || {
+        use io::BufRead;
+        for line in io::BufReader::new(reader).lines() {
+            if line.unwrap().contains("Ctrl+C again") {
+                shown.send(()).unwrap();
+            }
+        }
+    });
+    prompt.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    signal(&child, Signal::INT);
+    assert_eq!(end_of(child).code(), Some(3));
+    drain.join().unwrap();
     let errors = rig.output("stderr");
     assert!(errors.contains("clip-0001"));
     assert!(errors.contains(". Unfinished recording:"), "{errors}");
