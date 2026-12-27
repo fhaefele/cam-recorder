@@ -89,6 +89,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-budget",
+ "cam-recorder-cli",
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "cam-recorder-output",
+ "cam-recorder-requests",
+ "clap",
+ "libc",
+ "num-bigint",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-budget"
 version = "1.0.0-dev"
 dependencies = [
@@ -97,6 +116,17 @@ dependencies = [
  "cam-recorder-model",
  "libc",
  "rustix",
+]
+
+[[package]]
+name = "cam-recorder-cli"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-events",
+ "cam-recorder-recording",
+ "clap",
+ "clap_complete",
+ "libc",
 ]
 
 [[package]]
@@ -126,6 +156,8 @@ dependencies = [
 name = "cam-recorder-events"
 version = "1.0.0-dev"
 dependencies = [
+ "cam-recorder-model",
+ "libc",
  "proptest",
  "rustix",
  "serde",
@@ -142,6 +174,21 @@ dependencies = [
  "libc",
  "proptest",
  "rustix",
+]
+
+[[package]]
+name = "cam-recorder-install"
+version = "1.0.0-dev"
+dependencies = [
+ "clap",
+ "flate2",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
 ]
 
 [[package]]
@@ -203,16 +250,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-simulated"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder",
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "cam-recorder-output",
+ "cam-recorder-requests",
+ "rustix",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-viewer"
 version = "1.0.0-dev"
 dependencies = [
+ "cam-recorder-cli",
+ "cam-recorder-events",
  "cam-recorder-playback",
- "cam-recorder-recording",
  "cam-recorder-web",
  "clap",
  "ctrlc",
  "libc",
- "serde",
  "serde_json",
  "tempfile",
 ]
@@ -269,6 +331,16 @@ dependencies = [
  "anstyle",
  "clap_lex",
  "strsim",
+ "terminal_size",
+]
+
+[[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
 ]
 
 [[package]]
@@ -397,6 +469,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
+]
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
 ]
 
 [[package]]
@@ -769,6 +851,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -777,6 +869,16 @@ dependencies = [
  "fastrand",
  "getrandom",
  "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "terminal_size"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
+dependencies = [
  "rustix",
  "windows-sys 0.61.2",
 ]

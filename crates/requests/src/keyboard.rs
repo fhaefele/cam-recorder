@@ -1,6 +1,7 @@
 use std::{
     error::Error,
-    fmt, io,
+    fmt,
+    io::{self, IsTerminal},
     os::fd::{AsFd, BorrowedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -16,14 +17,13 @@ use cam_recorder_config::KeyboardBinding;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
-    termios::isatty,
 };
 
 use crate::{
     Input, MonotonicNanos, RecordingRequest, RequestSource, StopCause, StopRequest, StopSignals,
     keys::{KeyAction, KeyReader},
-    signals::{Claim, has_continued, without_job_control},
-    stop::Handling,
+    signals::{Claim, has_continued, note_stop, without_job_control},
+    stop::{Handling, deliver},
     terminal::{AT_ONCE, Answer, KeyMode, PATIENT, REQUIRED_FEATURES, Terminal, undo},
 };
 
@@ -85,7 +85,7 @@ impl Keyboard {
     /// changing anything.
     pub fn check(terminal: impl AsFd) -> Result<(), KeyboardError> {
         let terminal = terminal.as_fd();
-        if !isatty(terminal) {
+        if !terminal.is_terminal() {
             return Err(KeyboardError::NoTerminal);
         }
         match open_terminal(terminal)?.has_foreground() {
@@ -351,8 +351,7 @@ impl Reader {
     }
 
     fn send(&self, input: Input) {
-        // Nobody listens any more if the session has ended.
-        let _ = self.inputs.send(input);
+        deliver(&self.inputs, input, note_stop);
     }
 }
 
