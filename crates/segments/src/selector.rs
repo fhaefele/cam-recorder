@@ -276,8 +276,9 @@ impl<H> Selector<H> {
     ///
     /// - Pulses and frames contradict each other. No segment of this acquisition is valid
     ///   that is not published yet.
-    /// - The counter is lost, because two counts in a row cannot be true or because it was
-    ///   not read for so long that it may have wrapped unnoticed. An open capture ends as
+    /// - The counter is lost, because two counts in a row cannot be true, because it was
+    ///   not read for so long that it may have wrapped unnoticed, or because more than 1024
+    ///   readings wait for groups that were not passed on. An open capture ends as
     ///   incomplete, also in a session that is stopping. A finished segment stays valid if
     ///   it was proven before, otherwise it can only end as invalid. Every later reading of
     ///   this acquisition is an error, and the next [`restart`](Self::restart) takes a new

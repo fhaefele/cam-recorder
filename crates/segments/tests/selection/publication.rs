@@ -704,6 +704,31 @@ fn a_lost_counter_ends_an_open_capture_and_keeps_what_was_proven() {
     }
 }
 
+/// The groups are stuck on their way, so the readings are too many to keep.
+#[test]
+fn a_counter_whose_readings_wait_too_long_for_groups_is_lost() {
+    let mut rig = Rig::new(2, 1, 1, 2);
+    let (slot, valid) = written(&mut rig);
+    rig.groups(1);
+    rig.trigger();
+    rig.reads = false;
+    let mut faults = Vec::new();
+    for _ in 0..1100 {
+        // The rig reads the clock at the pulse that it counts.
+        rig.next_group += 1;
+        faults.extend(rig.try_reading(rig.pulses()).ok().flatten());
+    }
+    assert_eq!(faults.len(), 1);
+    let lost = "can no longer be counted: the groups are more than 1024 readings behind";
+    assert!(faults[0].reason.contains(lost), "{faults:?}");
+    assert_eq!(rig.selector.state(), State::Recovering);
+    assert!(rig.selector.clear_for_publication(slot, &valid).is_ok());
+    let outcome = rig.publish().1;
+    assert!(
+        matches!(outcome, SegmentOutcome::Incomplete { cause, .. } if cause == faults[0].reason)
+    );
+}
+
 /// The frame is so late that only the next group shows its pulse. After the loss it does not.
 #[test]
 fn a_finished_segment_that_was_not_proven_before_the_loss_ends_as_invalid() {
