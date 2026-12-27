@@ -304,7 +304,8 @@ impl Run {
             }
             EventBody::RecoveryAcquisitionStopped(stopped) => {
                 let is_due = self.recovery == Recovery::Started && self.cameras == Cameras::Stopped;
-                let is_safe = has_stopped(stopped);
+                let is_safe = has_stopped(stopped)
+                    && (!self.tuning.unlocked() || stopped.outstanding_segments == 0);
                 self.recover(is_due && is_safe, Recovery::Closed, ENDLESS)
             }
             EventBody::RecoveryRestarting(restart) => {

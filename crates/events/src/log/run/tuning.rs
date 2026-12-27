@@ -267,16 +267,12 @@ impl Tuning {
     }
 
     pub fn stop(&mut self, cameras: Cameras, stopped: &AcquisitionStopped) -> Result<(), Conflict> {
-        self.clean_stop = stopped.frame_triggers_stopped == Some(true)
-            && !stopped.trigger_eligible
+        let drained = !stopped.trigger_eligible
             && stopped.outstanding_segments == 0
             && cameras != Cameras::Stopped;
+        self.clean_stop = drained && stopped.frame_triggers_stopped == Some(true);
         if self.unlocked() {
-            fits(
-                cameras != Cameras::Stopped
-                    && self.phase != Phase::Applied
-                    && !stopped.trigger_eligible,
-            )?;
+            fits(drained && self.phase != Phase::Applied)?;
         }
         Ok(())
     }

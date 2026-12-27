@@ -285,13 +285,12 @@ impl Recorder {
         self.emit("shutdown-requested", reason);
         self.emit("frame-loss", json!({"phase": "observed"}));
         self.emit("recovery-started", json!({}));
-        let interrupted = self.captured.take();
-        if let Some(recording) = &interrupted {
+        if let Some(recording) = self.captured.clone() {
             let completed = json!({"phase": "completed"});
-            self.emit_for(recording, "acknowledgement", completed);
+            self.emit_for(&recording, "acknowledgement", completed);
         }
         self.close(true);
-        if let Some(recording) = interrupted {
+        if let Some(recording) = self.captured.take() {
             let unfinished = recording.path.replace(".h5", ".incomplete.h5");
             self.start_writing(recording.clone(), "incomplete");
             let queued = json!({"path": unfinished});
@@ -308,7 +307,10 @@ impl Recorder {
     }
 
     pub fn restart(&mut self) {
-        self.emit("recovery-acquisition-stopped", json!({}));
+        self.emit(
+            "recovery-acquisition-stopped",
+            json!({"outstanding_segments": self.written.len()}),
+        );
         let next = json!({"next_acquisition_index": self.acquisition + 1});
         self.emit("recovery-restarting", next);
         self.acquisition += 1;
@@ -346,9 +348,11 @@ impl Recorder {
     /// The cameras stop.
     pub fn close(&mut self, has_failed: bool) {
         self.emit("lifecycle", json!({"state": "frame-triggers-stopped"}));
-        let mut stopped = json!({});
+        let outstanding = self.written.len() + usize::from(self.captured.is_some());
+        let mut stopped = json!({"outstanding_segments": outstanding});
         if !has_failed {
-            stopped = json!({"integrity_faults": [], "observation_losses": 0});
+            stopped["integrity_faults"] = json!([]);
+            stopped["observation_losses"] = json!(0);
         }
         self.emit("acquisition-stopped", stopped);
     }

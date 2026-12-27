@@ -24,7 +24,6 @@ fn unlocked() -> Recorder {
 
 fn restart(run: &mut Recorder) {
     run.close(false);
-    run.events.last_mut().unwrap()["outstanding_segments"] = json!(0);
     run.emit(
         "tuning-restarting",
         json!({"next_acquisition_index": run.acquisition + 1}),
@@ -48,6 +47,17 @@ fn start(run: &mut Recorder) {
     }
     run.emit("hardware-configuration", json!({}));
     run.emit("acknowledgement-startup", json!({}));
+}
+
+fn recover_unlocked(run: &mut Recorder) {
+    run.fail();
+    run.restart();
+    start(run);
+    run.emit("recovery-history-ready", run.history());
+    run.emit(
+        "recovery-complete",
+        json!({"trigger_eligible": false, "trigger_gate_open": false, "pre_trigger_frames": 50}),
+    );
 }
 
 fn applied() -> Recorder {
@@ -174,14 +184,7 @@ fn a_failed_open_has_no_startup_and_any_use_of_the_cameras_needs_a_stop() {
 #[test]
 fn a_fault_during_tuning_needs_recovery_that_returns_disarmed() {
     let mut run = unlocked();
-    run.fail();
-    run.restart();
-    run.emit_startup();
-    run.emit("recovery-history-ready", run.history());
-    run.emit(
-        "recovery-complete",
-        json!({"trigger_eligible": false, "trigger_gate_open": false, "pre_trigger_frames": 50}),
-    );
+    recover_unlocked(&mut run);
     restart(&mut run);
     start(&mut run);
     run.emit("tuning-locked", run.history());
@@ -413,6 +416,25 @@ fn roi_context_is_a_temporary_startup_and_never_supplies_lock_history() {
 }
 
 #[test]
+fn an_unlocked_stop_cannot_report_outstanding_recordings_after_the_drain() {
+    let mut run = preview().stop();
+    let stop = run.place("acquisition-stopped");
+    run.events[stop]["outstanding_segments"] = json!(1);
+    verify(&run.events, None);
+
+    let mut run = preview();
+    recover_unlocked(&mut run);
+    let stops = ["acquisition-stopped", "recovery-acquisition-stopped"].map(|name| run.place(name));
+    let run = run.stop();
+    verify(&run.events, Some(Outcome::Ok));
+    for stop in stops {
+        let mut lines = run.events.clone();
+        lines[stop]["outstanding_segments"] = json!(1);
+        verify(&lines, None);
+    }
+}
+
+#[test]
 fn roi_context_requires_the_committed_snapshot_before_another_apply_or_lock() {
     for apply in [false, true] {
         let mut run = preview();
@@ -468,14 +490,7 @@ fn roi_context_refusal_keeps_restoration_disarmed() {
 #[test]
 fn a_fault_in_roi_context_recovers_the_committed_revision_disarmed() {
     let mut run = preview();
-    run.fail();
-    run.restart();
-    start(&mut run);
-    run.emit("recovery-history-ready", run.history());
-    run.emit(
-        "recovery-complete",
-        json!({"trigger_eligible": false, "trigger_gate_open": false, "pre_trigger_frames": 50}),
-    );
+    recover_unlocked(&mut run);
     restart(&mut run);
     start(&mut run);
     run.emit("tuning-locked", run.history());
