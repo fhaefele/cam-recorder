@@ -119,16 +119,61 @@ impl Configured {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Evidence<'a> {
+    Beside(&'a Path),
+    /// The recorder retains the hardware description at acceptance. A writer
+    /// can finish after a replacement, when the current cameras are different.
+    Captured(&'a Request, &'a [u8]),
+}
+
+impl Evidence<'_> {
+    pub(crate) fn check_request(self, contents: &Contents) -> Result<(), String> {
+        if let Self::Captured(accepted, _) = self
+            && AcceptedRequest::of(contents)
+                .and_then(|r| r.revision_in(accepted))
+                .is_none()
+        {
+            return Err("the recording does not match the accepted request".into());
+        }
+        Ok(())
+    }
+
+    fn configuration(self, contents: &Contents) -> Result<Configured, String> {
+        let request = AcceptedRequest::of(contents)
+            .ok_or("the recording does not say which request it belongs to")?;
+        match self {
+            Self::Beside(path) => {
+                let log = open_beside(path).map_err(|error| {
+                    format!("there is no readable {FILE_NAME} beside the recording: {error}")
+                })?;
+                configuration_at(&request, log)
+            }
+            Self::Captured(accepted, cameras) => {
+                let revision = request
+                    .revision_in(accepted)
+                    .ok_or("the recording does not match the accepted request")?;
+                let hardware = serde_json::from_slice(cameras)
+                    .map_err(|_| "the hardware description is unavailable")?;
+                Ok(Configured {
+                    hardware,
+                    started_with: revision,
+                    requested_with: revision,
+                    ..Configured::default()
+                })
+            }
+        }
+    }
+}
+
 /// The sensor readout time in microseconds of every camera of a recording, as
 /// the hardware reported it when the capture started. Fails if the recording and
 /// the log do not agree about its other settings.
-pub(crate) fn readout_times_us(path: &Path, contents: &Contents) -> Result<Vec<f64>, String> {
-    let request = AcceptedRequest::of(contents)
-        .ok_or("the recording does not say which request it belongs to")?;
-    let log = open_beside(path).map_err(|error| {
-        format!("there is no readable {FILE_NAME} beside the recording: {error}")
-    })?;
-    let configured = configuration_at(&request, log)?;
+pub(crate) fn readout_times_us(
+    evidence: Evidence<'_>,
+    contents: &Contents,
+) -> Result<Vec<f64>, String> {
+    let configured = evidence.configuration(contents)?;
     let period_us = contents.configuration.frame_rate().map(|rate| 1e6 / rate);
     let mut times = Vec::new();
     for camera in &contents.cameras {

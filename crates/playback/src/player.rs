@@ -14,6 +14,7 @@
 //! request cannot be fulfilled and 503 if it can be repeated soon.
 
 use crate::{
+    Publications,
     alignment::Cell,
     clip::{Clip, ClipCamera, Order, Positions},
     collection::{Collection, EntryState, RecordingId},
@@ -61,6 +62,14 @@ impl Player {
         }
     }
 
+    /// An initially empty Player for the recorder's low-priority web server.
+    /// No directory watcher, render threads or log reads are needed.
+    pub fn embedded() -> (Self, Publications) {
+        let feed = Publications::new();
+        let collection = Collection::published(feed.run());
+        (Self::new(collection), feed)
+    }
+
     /// Nothing if the path does not belong to the Player.
     pub fn answer(&self, request: &Request) -> Option<Response> {
         type Route = fn(&Player, &Query) -> Result<Response>;
@@ -74,11 +83,28 @@ impl Player {
         if request.method != method {
             return Some(Response::error(405, "method not allowed"));
         }
-        let result = route(self, &request.query);
-        Some(result.unwrap_or_else(|problem| match problem {
+        let visit = if let Some(run) = self.collection.run() {
+            let Some(visit) = run.enter() else {
+                return Some(Response::error(503, "the Player is busy"));
+            };
+            let empty = request.path == "/api/recording"
+                && request.query.get("recording_id").is_none()
+                && self.collection.selected().is_none();
+            if !empty && request.path != "/api/collection" && run.paused() {
+                return Some(Response::error(503, "playback is paused while recording"));
+            }
+            Some(visit)
+        } else {
+            None
+        };
+        let response = route(self, &request.query).unwrap_or_else(|problem| match problem {
             Problem::Refused(problem) => Response::error(422, &problem),
             Problem::Busy => Response::error(503, "the viewer is busy"),
-        }))
+        });
+        Some(match visit {
+            Some(visit) => response.holding(visit),
+            None => response,
+        })
     }
 
     fn list(&self, query: &Query) -> Result<Response> {
@@ -158,17 +184,26 @@ impl Player {
             .collect();
         let cells = cells.ok_or("frame position outside recording")?;
         let reductions = reductions(query.get("reduction"), cells.len())?;
-        let turn = self
-            .turns
-            .take(render::needed_bytes(clip.sizes(), &settings));
-        let turn = turn.ok_or(Problem::Busy)?;
+        let run = self.collection.run().map(AsRef::as_ref);
+        let turn = if run.is_none() {
+            Some(
+                self.turns
+                    .take(render::needed_bytes(clip.sizes(), &settings))
+                    .ok_or(Problem::Busy)?,
+            )
+        } else {
+            None
+        };
         // The images can be drawn, so they may close another recording.
         self.collection.keep_open(id, &clip);
-        let mut images = render::images(&clip, &cells, &settings, &reductions);
+        let render = |clip: &Clip| {
+            render::images(clip, &cells, &settings, &reductions, run).ok_or(Problem::Busy)
+        };
+        let mut images = render(&clip)?;
         if images.iter().any(|image| image.is_err()) && !clip.is_untouched() {
             // It fails with the reason if this was more than a new name.
             let again = self.collection.clip(id)?;
-            images = render::images(&again, &cells, &settings, &reductions);
+            images = render(&again)?;
         }
 
         let mut files = Vec::new();
@@ -199,7 +234,11 @@ impl Player {
             "cameras": cameras,
         });
         let body = packet(&header, files).map_err(|error| error.to_string())?;
-        Ok(Response::new("application/octet-stream", body).holding(turn))
+        let response = Response::new("application/octet-stream", body);
+        Ok(match turn {
+            Some(turn) => response.holding(turn),
+            None => response,
+        })
     }
 
     /// A page of an earlier program must not show recordings of this one.
