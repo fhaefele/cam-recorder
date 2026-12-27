@@ -1,13 +1,66 @@
 //! What the counters inside a camera say about its connection to the board.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, mpsc::channel},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 use cam_recorder_camera_protocol::{CameraError, LinkErrorRise};
+use cam_recorder_model::CameraName;
+
+use crate::{Cameras, spawn};
 
 /// The value of each counter of one camera. It is empty for a camera without any.
 ///
 /// The values alone say nothing. They can have risen in years on another cable.
 pub type LinkErrorCounts = BTreeMap<String, Result<u64, CameraError>>;
+
+/// The counters of each camera, or why they were not read.
+pub type AllCounts = BTreeMap<CameraName, Result<LinkErrorCounts, CameraError>>;
+
+/// Reads the counters of these cameras, and gives up after `limit`.
+///
+/// A reading that has begun cannot be interrupted, so its thread is returned. No other one
+/// begins after the limit.
+pub fn read<C: Cameras>(
+    cameras: &Arc<C>,
+    names: Vec<CameraName>,
+    limit: Duration,
+) -> (AllCounts, Option<JoinHandle<()>>) {
+    let give_up = Instant::now() + limit;
+    let too_late = || {
+        let text = "the camera did not give its counters in time";
+        Err(CameraError::failed(text))
+    };
+    let mut counts: AllCounts = names.iter().map(|&camera| (camera, too_late())).collect();
+    let (found, finding) = channel();
+    let source = Arc::clone(cameras);
+    let reading = spawn("read link errors", move || {
+        for camera in names {
+            if Instant::now() >= give_up
+                || found.send((camera, source.link_errors(camera))).is_err()
+            {
+                return;
+            }
+        }
+    });
+    let reading = match reading {
+        Ok(reading) => reading,
+        Err(error) => {
+            let error = CameraError::failed(error);
+            let failed = counts
+                .into_keys()
+                .map(|camera| (camera, Err(error.clone())));
+            return (failed.collect(), None);
+        }
+    };
+    while let Ok(found) = finding.recv_timeout(give_up.saturating_duration_since(Instant::now())) {
+        counts.extend([found]);
+    }
+    (counts, Some(reading))
+}
 
 /// The errors between two readings, or why nothing is known about them.
 pub fn between(

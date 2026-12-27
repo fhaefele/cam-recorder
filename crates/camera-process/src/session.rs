@@ -11,9 +11,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, LinkErrorRise, MOST_IMAGE_BYTES,
-    MessageReader, OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture,
-    StopCapture, ToCameras,
+    CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, LINK_ERRORS_LIMIT, LinkErrorRise,
+    MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading, ReadError, ReleaseReport,
+    StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 use cam_recorder_model::CameraName;
@@ -23,7 +23,7 @@ use crate::{
     acknowledgement::Command,
     alarm::Alarm,
     capture::{Capture, LastCounts},
-    link_errors::{self, LinkErrorCounts},
+    link_errors::{self, AllCounts, LinkErrorCounts},
     outbox::Outbox,
     outputs::{NotOn, Output, Outputs},
     slots::Slots,
@@ -189,7 +189,9 @@ struct Open<C: Cameras> {
     shortest_group_limit: Duration,
     acquisition: Acquisition<C>,
     /// Read before the pulses of the last capture.
-    link_errors: BTreeMap<CameraName, Result<LinkErrorCounts, CameraError>>,
+    link_errors: AllCounts,
+    /// The last reading of them, which can still be under way.
+    reading_link_errors: Option<JoinHandle<()>>,
 }
 
 /// What the cameras do, as far as a start and a stop are concerned.
@@ -225,7 +227,22 @@ impl<D: CameraDriver> Session<D> {
                 Work::StartDuringStop => FromCameras::Started(Err(not_now(
                     "the request to stop the capture before has no answer yet",
                 ))),
-                Work::Stop(request) => FromCameras::Stopped(self.stop(request)),
+                Work::Stop(request) => {
+                    let end = self.stop(request);
+                    // Counters can be read only while nothing crosses the connection.
+                    let is_silent = end.as_ref().ok().map(|end| {
+                        end.triggers_stopped.is_ok()
+                            && end.boundaries.is_none_on_its_way
+                            && end.acquisition_stopped.is_ok()
+                    });
+                    self.shared.out.send(FromCameras::Stopped(end));
+                    match (is_silent, &mut self.state) {
+                        (Some(is_silent), State::Open(open)) => {
+                            FromCameras::LinkErrors(open.link_errors_since_start(is_silent))
+                        }
+                        _ => continue,
+                    }
+                }
                 Work::ReturnPool => FromCameras::PoolReturned(self.return_pool()),
                 Work::Close | Work::End => break,
             };
@@ -273,6 +290,7 @@ impl<D: CameraDriver> Session<D> {
                     shortest_group_limit: opened.shortest_group_limit(),
                     acquisition: Acquisition::Stopped,
                     link_errors: BTreeMap::new(),
+                    reading_link_errors: None,
                 });
                 Ok(opened)
             }
@@ -355,15 +373,14 @@ impl<D: CameraDriver> Session<D> {
         let LastCounts {
             boundaries,
             lost,
+            has_last_counters,
             has_ended,
         } = capture.finish(request.limit);
-        let no_traffic = triggers_stopped.is_ok() && has_ended && boundaries.settled();
-        let link_errors = open.link_errors_since_start(no_traffic);
         Ok(CaptureEnd {
             triggers_stopped,
             boundaries,
             lost,
-            link_errors,
+            has_last_counters,
             // It must not stop while a thread can still have an image.
             acquisition_stopped: if has_ended {
                 open.stop_acquisition()
@@ -437,6 +454,11 @@ impl<C: Cameras> Open<C> {
         pool: Arc<CameraPool>,
         request: StartCapture,
     ) -> Result<(), CameraError> {
+        // It would send its commands while the pulses come.
+        if let Some(reading) = self.reading_link_errors.take() {
+            // A panic has raised the alarm already.
+            let _ = reading.join();
+        }
         self.cameras.start_acquisition()?;
         let capture = Capture::start(&self.cameras, shared, pool, self.frame_rate_hz, request);
         let capture = Box::new(capture.map_err(CameraError::failed)?);
@@ -477,17 +499,23 @@ impl<C: Cameras> Open<C> {
             .map_err(|error| still_on(error, shared.outputs.turn_off(Output::Pulses)))
     }
 
-    /// Reads nothing while triggers or images may be on their way.
+    /// Reads nothing unless the connection `is_silent`.
     fn link_errors_since_start(
-        &self,
-        no_traffic: bool,
+        &mut self,
+        is_silent: bool,
     ) -> BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>> {
+        let names = self.link_errors.keys().copied().collect();
+        let mut later = if is_silent {
+            let (counts, reading) = link_errors::read(&self.cameras, names, LINK_ERRORS_LIMIT);
+            self.reading_link_errors = reading;
+            counts
+        } else {
+            BTreeMap::new()
+        };
         let errors = |(&camera, earlier): (&CameraName, &Result<LinkErrorCounts, CameraError>)| {
-            let later = if no_traffic {
-                self.cameras.link_errors(camera)
-            } else {
+            let later = later.remove(&camera).unwrap_or_else(|| {
                 Err(not_now("pulses or images may still have been on their way"))
-            };
+            });
             (camera, link_errors::between(earlier.clone(), later))
         };
         self.link_errors.iter().map(errors).collect()

@@ -666,7 +666,9 @@ impl Cameras for SimulatedCameras {
             Some(camera) => camera.shape,
             None => return Err(CameraError::failed("there is no such camera").into()),
         };
-        self.hardware.call(Step::WaitImage { camera }, || Ok(()))?;
+        let taken = self.state().streams.get(&camera).map_or(0, |s| s.taken);
+        let step = Step::WaitImage { camera, taken };
+        self.hardware.call(step, || Ok(()))?;
         loop {
             let mut state = self.state();
             if !state.acquiring {
@@ -791,7 +793,8 @@ impl Cameras for SimulatedCameras {
     fn link_errors(&self, camera: CameraName) -> Result<LinkErrorCounts, CameraError> {
         self.hardware.call(Step::ReadLinkErrors { camera }, || {
             let state = self.state();
-            let is_busy = |stream: &Stream| stream.held > 0 || !stream.waiting.is_empty();
+            // An image that waits in the driver has crossed the connection.
+            let is_busy = |stream: &Stream| stream.pulse < state.generator.sent;
             if state.generator.running || state.streams.values().any(is_busy) {
                 let text = "the counters of a camera are read while triggers or images come";
                 return Err(CameraError::failed(text));

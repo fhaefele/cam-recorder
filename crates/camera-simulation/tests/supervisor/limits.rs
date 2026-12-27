@@ -13,7 +13,7 @@ use cam_recorder_model::CameraName::{Camera1, Camera2};
 
 use crate::{
     session::{capture, group, long_limits, next, simulated},
-    support::{Bench, START, STOP, request},
+    support::{Bench, PATIENCE, START, STOP, request},
 };
 
 fn slow(step: Step, seconds: u64) -> Vec<PlannedFault> {
@@ -405,4 +405,42 @@ fn a_refused_start_does_not_make_a_stop_longer() {
     };
     assert_eq!(failure, Failure::TimedOut(Operation::Stop));
     assert!(begin.elapsed() < Duration::from_secs(6));
+}
+
+/// They only hint at a bad cable, and the counts of the recording must not be lost for them.
+#[test]
+fn cameras_that_are_slow_to_give_their_errors_do_not_end_the_process() {
+    let bench = Bench::new();
+    let step = Step::ReadLinkErrors { camera: Camera1 };
+    let script = Script {
+        faults: slow(step, 3),
+        ..bench.script()
+    };
+    let limits = Limits {
+        stop: Duration::from_secs(1),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(1), 6, START).unwrap();
+    group(&mut process).unwrap();
+    let limit = Duration::from_millis(300);
+    process.stop_capture(StopCapture { limit }).unwrap();
+    let end = loop {
+        match next(&mut process).unwrap() {
+            Event::Stopped(end) => break end.unwrap(),
+            Event::Group(_) | Event::Started(Ok(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(end.boundaries.settled());
+    let errors = loop {
+        match process.next(Instant::now() + PATIENCE).unwrap() {
+            Some(Event::LinkErrors(errors)) => break errors,
+            Some(Event::Counters(_) | Event::Pulses(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(errors[&Camera1].is_err());
+    assert_ends_well(process);
 }

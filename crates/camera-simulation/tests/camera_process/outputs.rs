@@ -59,7 +59,10 @@ fn close(mut recorder: Recorder) {
 #[test]
 fn a_capture_that_fails_before_the_pulses_is_an_error_of_the_start() {
     let bench = Bench::new();
-    let step = Step::WaitImage { camera: Camera1 };
+    let step = Step::WaitImage {
+        camera: Camera1,
+        taken: 0,
+    };
     let mut recorder = with_faults(&bench, [fail(step, "no buffer")]);
     let _pool = recorder.default_capture(&request(2));
     // This is the first message, so there was no fault before it.
@@ -319,8 +322,8 @@ fn every_pulse_is_lowered_once_and_by_its_own_end() {
     recorder.send(ToCameras::Close);
     let mut rest = recorder.until_end();
     rest.retain(|message| {
-        use FromCameras::{Closed, Counters, Pulses};
-        !matches!(message, Counters(_) | Pulses(_) | Closed(_))
+        use FromCameras::{Closed, Counters, LinkErrors, Pulses};
+        !matches!(message, Counters(_) | Pulses(_) | LinkErrors(_) | Closed(_))
     });
     note(rest);
     assert_eq!(acknowledgements, ["raised", "lowered"].repeat(3));

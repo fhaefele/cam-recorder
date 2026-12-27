@@ -9,7 +9,7 @@ use basler_framegrabber::{
 use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, OpenFailure};
 use cam_recorder_camera_protocol::{
     BoardConnection, CameraCounters, CameraError, CounterReading, ImageStatus, OpenRequest, Opened,
-    PciLink, RequestedCamera, SettingRange,
+    PciLink, ReleaseReport, RequestedCamera, SettingRange,
 };
 use cam_recorder_config::{CameraSettings, Hardware};
 use cam_recorder_model::{
@@ -194,7 +194,10 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
             };
             assert!(fake.is_given_back(), "{trouble:?} at {number}, {call}");
             let released = failure.released.unwrap();
-            assert!(released.outputs_are_safe() && released.released.is_ok());
+            // Without this answer nobody knows what ground means.
+            let is_known = !call.starts_with("front GPIO bank");
+            assert_eq!(released.outputs_are_safe(), is_known, "{call}");
+            assert!(released.released.is_ok());
             let words: Vec<_> = call.split(' ').collect();
             let ["read" | "write", channel, parameter, ..] = words[..] else {
                 continue;
@@ -304,6 +307,27 @@ fn hardware_that_cannot_do_the_recording_is_refused() {
 }
 
 #[test]
+fn a_pulse_that_fills_the_time_between_two_frames_is_refused_before_the_board_is_opened() {
+    // The period at 210 Hz is 4761.9 us.
+    for (width, is_refused) in [(4761.0, false), (5000.0, true)] {
+        let fake = Fake::new(&SERIALS);
+        let mut request = request();
+        request.hardware.pulse_width_us = width;
+        let opening = Driver::new(fake.clone()).open(&request);
+        assert_eq!(opening.is_err(), is_refused, "{width}");
+        if is_refused {
+            let failure = error(opening);
+            assert_eq!(
+                failure.error.to_string(),
+                "hardware.pulse_width_us of 5000 must be shorter than the time between two \
+                 frames, which is 4761.9 us at 210 Hz"
+            );
+            assert!(failure.released.is_none() && fake.state().calls.is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
     for (connection, expected) in [
         (
@@ -328,6 +352,20 @@ fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
             opened.warnings
         );
     }
+}
+
+#[test]
+fn a_camera_link_that_is_slower_than_it_could_be_is_a_warning() {
+    let fake = Fake::new(&SERIALS);
+    fake.put(1, p::LINK_CONFIGURATION_STATUS, "CXP6_X1".to_owned());
+    let (_, opened) = open(&fake).unwrap_or_else(|failure| panic!("{}", failure.error));
+    let [warning] = &opened.warnings[..] else {
+        panic!("{:?}", opened.warnings);
+    };
+    assert!(
+        warning.starts_with("camera2 is connected with CXP6_X1"),
+        "{warning}"
+    );
 }
 
 #[test]
@@ -514,6 +552,7 @@ fn a_cleanup_tries_every_step_and_reports_each() {
         calls,
         [
             "open None []",
+            "front GPIO bank 0",
             "write 0 TriggerState SyncStop",
             "write 1 TriggerState SyncStop",
             "write 0 TriggerOutSelectFrontGPO1 GND",
@@ -530,8 +569,54 @@ fn a_cleanup_tries_every_step_and_reports_each() {
             report.acknowledgement_low.is_err(),
             report.released.is_err(),
         ];
-        assert_eq!(failed, [number < 3, number == 3, number == 4]);
+        // Without the first answer nobody knows what ground means.
+        let expected = [
+            [2, 3].contains(&number),
+            [1, 4].contains(&number),
+            number == 5,
+        ];
+        assert_eq!(failed, expected, "{}", calls[number]);
     }
+}
+
+/// With inverted outputs ground is a high level.
+#[test]
+fn ground_proves_nothing_with_another_front_gpio_bank() {
+    let inverted = || {
+        let fake = Fake::new(&SERIALS);
+        fake.state().bank.outputs = "in";
+        fake
+    };
+    let unsafe_outputs = |report: ReleaseReport| {
+        assert!(!report.outputs_are_safe());
+        assert_eq!(report.triggers_stopped, Ok(()));
+        let error = report.acknowledgement_low.unwrap_err().to_string();
+        assert!(error.contains("settings are se,pu,in"), "{error}");
+        assert_eq!(report.released, Ok(()));
+    };
+    let fake = inverted();
+    unsafe_outputs(*error(open(&fake)).released.unwrap());
+    // The other settings can only be better.
+    assert!(fake.is_given_back());
+
+    let fake = inverted();
+    unsafe_outputs(Driver::new(fake.clone()).clean_up());
+    assert!(fake.is_given_back());
+
+    let fake = inverted();
+    let discovery = Driver::new(fake.clone()).discover();
+    assert!(discovery.found.is_ok());
+    unsafe_outputs(discovery.released.unwrap());
+    assert!(fake.is_given_back());
+
+    // The library has set the outputs to ground, and then it did not find a camera.
+    let fake = inverted();
+    let missing = Error::MissingCameras {
+        missing: vec!["10001".to_owned()],
+        found: vec![],
+    };
+    fake.state().open_error = Some((missing, OutputState::Grounded));
+    unsafe_outputs(*error(open(&fake)).released.unwrap());
 }
 
 #[test]

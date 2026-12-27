@@ -153,12 +153,15 @@ impl Recorder {
         })
     }
 
-    /// The next message that is not a reading of counters, which come at any time.
+    /// The next message that is not a reading of counters. They come at any time, and those of
+    /// the connections after each stop.
     pub fn next(&mut self) -> FromCameras {
         let give_up = Instant::now() + PATIENCE;
         loop {
             match self.receive() {
-                Some(FromCameras::Counters(_) | FromCameras::Pulses(_)) => {
+                Some(
+                    FromCameras::Counters(_) | FromCameras::Pulses(_) | FromCameras::LinkErrors(_),
+                ) => {
                     assert!(Instant::now() < give_up, "nothing but counters arrives");
                 }
                 Some(message) => return message,

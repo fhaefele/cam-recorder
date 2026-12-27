@@ -7,14 +7,14 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CounterReading, Frame, FromCameras, ImageStatus,
-    LinkErrorRise, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, StopCapture,
-    ToCameras,
+    LINK_ERRORS_LIMIT, LinkErrorRise, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture,
+    StopCapture, ToCameras,
 };
 use cam_recorder_camera_simulation::{
     FIRST_PULSE_COUNT, Fault, Incident, Pace, PlannedFault, Script, Step, TRANSFER_ERROR,
 };
 use cam_recorder_images::ImagePool;
-use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
+use cam_recorder_model::CameraName::{self, Camera1, Camera2, Camera3};
 
 use crate::{
     close, facts, numbers,
@@ -80,7 +80,8 @@ fn pulse_readings(recorder: &mut Recorder, pool: &ImagePool, wanted: usize) -> V
                 drop(accept(pool, group));
                 recorder.grant(pool);
             }
-            FromCameras::Started(Ok(_)) | FromCameras::Counters(_) => {}
+            FromCameras::Started(Ok(_)) | FromCameras::Counters(_) | FromCameras::LinkErrors(_) => {
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -293,15 +294,19 @@ fn images_that_are_still_on_their_way_are_not_lost() {
 }
 
 /// A camera that skips pulses makes each stop a little longer, but the counts are final
-/// long before the limit.
+/// long before the limit. An image that the driver lost has answered its pulse.
 #[test]
 fn a_stop_waits_only_for_a_missing_image_and_not_for_long() {
-    let skipped = Incident::SkippedPulse {
-        camera: Camera2,
-        pulse: 9,
-    };
+    let (camera, pulse) = (Camera2, 9);
+    let skipped = Incident::SkippedPulse { camera, pulse };
+    // With only one, an image of the other camera would wait for its partner.
+    let lost = [Camera1, Camera2].map(|camera| Incident::LostImage { camera, pulse });
     let latest = QuietBoundaries::LATEST_IMAGE;
-    for (incidents, missing) in [(vec![], 0), (vec![skipped], 1)] {
+    for (incidents, missing, waits) in [
+        (vec![], 0, false),
+        (lost.into(), 1, false),
+        (vec![skipped], 1, true),
+    ] {
         let mut recorder = Recorder::start(Script {
             incidents,
             ..Script::default()
@@ -326,7 +331,7 @@ fn a_stop_waits_only_for_a_missing_image_and_not_for_long() {
             }
         };
         let took = begin.elapsed();
-        assert_eq!(took >= latest, missing > 0, "{took:?}");
+        assert_eq!(took >= latest, waits, "{took:?}");
         assert!(took < STOP.limit / 2, "{took:?}");
         assert!(end.boundaries.is_complete && end.boundaries.is_none_on_its_way);
         let received = end.boundaries.later.cameras[&Camera2].received;
@@ -366,6 +371,45 @@ fn an_acquisition_that_does_not_stop_can_be_stopped_again() {
     recorder.send(ToCameras::Start(START));
     assert_eq!(numbers(&recorder.group(&pool).0.frames), [1, 1]);
     close(recorder);
+}
+
+/// The driver may have forgotten its counts when it was asked to stop, so they are not read
+/// again. Here a second reading would call them settled, which the first one could not.
+#[test]
+fn another_stop_repeats_the_last_counts() {
+    let skipped = Incident::SkippedPulse {
+        camera: Camera1,
+        pulse: 2,
+    };
+    let fail = Fault::Fail("still acquiring".to_owned());
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![skipped],
+        faults: vec![PlannedFault::new(Step::StopAcquisition, fail).times(1)],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(1));
+    for _ in 0..3 {
+        recorder.group(&pool);
+    }
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let first = loop {
+        match recorder.next() {
+            FromCameras::Stopped(end) => break end.unwrap(),
+            FromCameras::Group(group) => {
+                drop(accept(&pool, group));
+                recorder.grant(&pool);
+            }
+            FromCameras::Started(Ok(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(first.boundaries.is_complete && !first.boundaries.settled());
+    let (_, second) = stop(&mut recorder, &pool);
+    let stopped = CaptureEnd {
+        acquisition_stopped: Ok(()),
+        ..first
+    };
+    assert_eq!(second, stopped);
 }
 
 /// Nobody can ask for a stop of a capture that did not start.
@@ -437,6 +481,16 @@ fn no_image_waits_for_a_reading_of_the_pulses() {
     assert!(groups > 6, "{groups}");
 }
 
+/// What follows the answer to a stop.
+fn link_errors(
+    recorder: &mut Recorder,
+) -> BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>> {
+    match recorder.receive().unwrap() {
+        FromCameras::LinkErrors(errors) => errors,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 /// The values themselves are higher for the camera without errors.
 #[test]
 fn the_errors_that_a_camera_counts_are_given_for_each_capture() {
@@ -464,7 +518,7 @@ fn the_errors_that_a_camera_counts_are_given_for_each_capture() {
         assert!(pulses > 0);
         before = count;
         let expected = [(Camera1, rise(3 * pulses)), (Camera2, rise(0))];
-        assert_eq!(end.link_errors, expected.into());
+        assert_eq!(link_errors(&mut recorder), expected.into());
         assert!(end.boundaries.settled());
         recorder.grant(&pool);
         recorder.send(ToCameras::Start(START));
@@ -483,42 +537,94 @@ fn unknown_errors_of_a_connection_are_no_fault() {
     let pool = recorder.default_capture(&request(2));
     let (_, end) = stop(&mut recorder, &pool);
     let unknown = Err(CameraError::Failed("no answer".to_owned()));
-    assert_eq!(end.link_errors[&Camera2], unknown);
-    assert!(end.link_errors[&Camera1].is_ok() && end.boundaries.settled());
+    let errors = link_errors(&mut recorder);
+    assert_eq!(errors[&Camera2], unknown);
+    assert!(errors[&Camera1].is_ok() && end.boundaries.settled());
     assert_eq!(end.acquisition_stopped, Ok(()));
 }
 
 /// The commands to a camera could disturb what is still on its way.
 #[test]
 fn no_errors_are_read_while_an_image_may_still_come() {
-    let mut recorder = Recorder::start(Script::default());
-    let pool = recorder.capture(&request(2), 7, START);
-    let (mut held, mut has_started, mut pulses) = (Vec::new(), false, 0);
-    // Without slots the images of the eighth pulse stay in the process.
-    while held.len() < 7 || !has_started || pulses < 8 {
-        match recorder.receive().unwrap() {
-            FromCameras::Group(group) => held.push(accept(&pool, group)),
-            FromCameras::Started(Ok(_)) => has_started = true,
-            FromCameras::Pulses(reading) => {
-                pulses = (reading.count.unwrap() as u16).wrapping_sub(FIRST_PULSE_COUNT as u16);
-            }
-            FromCameras::Counters(_) => {}
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    recorder.send(ToCameras::Stop(SHORT_STOP));
-    let end = loop {
-        match recorder.next() {
-            FromCameras::Stopped(end) => break end.unwrap(),
-            FromCameras::Group(_) => panic!("a group without a slot"),
-            _ => {}
-        }
+    let skipped = Incident::SkippedPulse {
+        camera: Camera1,
+        pulse: 9,
     };
-    assert!(!end.boundaries.settled());
-    assert_eq!(end.link_errors.len(), 2);
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![skipped],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(1));
+    for _ in 0..10 {
+        recorder.group(&pool);
+    }
+    // It ends before anybody can know that the image of that pulse does not come.
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let end = stopped(&mut recorder, &pool);
+    assert!(!end.boundaries.is_none_on_its_way);
     let text = "pulses or images may still have been on their way";
     let unknown = Err(CameraError::NotPossibleNow(text.to_owned()));
-    assert!(end.link_errors.values().all(|errors| *errors == unknown));
+    assert_eq!(link_errors(&mut recorder), [(Camera1, unknown)].into());
+}
+
+/// After a fault the state of the connections is of most interest, and the counts can then
+/// be uncertain for good.
+#[test]
+fn the_errors_of_the_connections_are_read_after_a_fault() {
+    let step = Step::WaitImage {
+        camera: Camera1,
+        taken: 5,
+    };
+    let fail = Fault::Fail("no buffer".to_owned());
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(step, fail)],
+        ..Script::default()
+    });
+    let pool = recorder.capture(&request(2), 5, START);
+    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    recorder.grant(&pool);
+    while !matches!(recorder.next(), FromCameras::Fault(_)) {}
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(!end.boundaries.settled());
+    let errors = link_errors(&mut recorder);
+    assert!(errors.values().all(Result::is_ok), "{errors:?}");
+}
+
+/// The recorder would end a process that is late with the counts, and they would be lost.
+#[test]
+fn the_counts_of_a_stop_do_not_wait_for_the_errors_of_the_connections() {
+    let slow = Duration::from_millis(1700);
+    let step = Step::ReadLinkErrors { camera: Camera1 };
+    // Before the first pulses and after the first stop.
+    let slow_twice = PlannedFault::new(step, Fault::Slow(slow)).times(2);
+    let mut recorder = Recorder::start(Script {
+        faults: vec![slow_twice],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    recorder.group(&pool);
+    let begin = Instant::now();
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(begin.elapsed() < slow / 2, "{:?}", begin.elapsed());
+    assert!(end.boundaries.settled());
+    let errors = link_errors(&mut recorder);
+    let took = begin.elapsed();
+    assert!(took >= LINK_ERRORS_LIMIT && took < slow, "{took:?}");
+    // The reading of the other camera did not begin.
+    let text = "the camera did not give its counters in time";
+    let unknown = || Err(CameraError::Failed(text.to_owned()));
+    assert_eq!(
+        errors,
+        [Camera1, Camera2].map(|camera| (camera, unknown())).into()
+    );
+
+    // The next pulses wait until the reading has ended.
+    recorder.grant(&pool);
+    recorder.send(ToCameras::Start(START));
+    recorder.group(&pool);
+    assert!(begin.elapsed() >= slow, "{:?}", begin.elapsed());
+    stop(&mut recorder, &pool);
+    close(recorder);
 }
 
 #[test]
@@ -803,13 +909,28 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
                     recorder.send(ToCameras::Stop(STOP));
                 }
             }
-            FromCameras::Stopped(_) => break,
+            FromCameras::Stopped(end) => break assert!(end.unwrap().has_last_counters),
             _ => {}
         }
     }
     let counts = |numbers: [u64; 2]| Some(numbers.map(CounterReading::Value));
     assert_eq!(reports.first().cloned(), counts([0, 0]));
     assert_eq!(reports.last().cloned(), counts([0, 1]));
+}
+
+/// The stop does not wait for the board, but it says what is missing.
+#[test]
+fn a_stop_says_that_the_last_reading_of_the_counters_did_not_come() {
+    let slow = Fault::Slow(Duration::from_millis(1400));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::ReadCounters, slow)],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(1));
+    recorder.group(&pool);
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(end.boundaries.settled() && !end.has_last_counters);
+    assert_eq!(end.acquisition_stopped, Ok(()));
 }
 
 /// The process itself reports this, so its counts say what happened. Nobody has to
@@ -1111,6 +1232,47 @@ fn the_last_counts_contain_an_image_that_cannot_be_used() {
             assert_eq!(known, pulses(&end), "{camera}");
         }
     }
+}
+
+/// The driver does not say whether such an error was an image. If the camera has skipped a
+/// pulse before, counting it makes the counts agree although one image is missing.
+#[test]
+fn counts_with_a_failed_image_without_a_number_are_not_settled() {
+    let (camera, pulse, taken) = (Camera1, 4, 8);
+    let fail = Fault::Fail("no buffer".to_owned());
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![Incident::SkippedPulse { camera, pulse }],
+        faults: vec![PlannedFault::new(Step::WaitImage { camera, taken }, fail)],
+        ..Script::default()
+    });
+    let pool = recorder.capture(&request(2), 7, START);
+    let mut has_started = false;
+    let fault = loop {
+        match recorder.next() {
+            FromCameras::Fault(fault) => break fault,
+            FromCameras::Group(group) => drop(accept(&pool, group)),
+            FromCameras::Started(result) => has_started = result.is_ok(),
+            other => panic!("unexpected {other:?}"),
+        }
+        if has_started {
+            recorder.grant(&pool);
+        }
+    };
+    let numbers: Vec<_> = fault
+        .images()
+        .map(|(of, image)| (of, image.number))
+        .collect();
+    assert_eq!(numbers, [(camera, None)]);
+    let begin = Instant::now();
+    let (_, end) = stop(&mut recorder, &pool);
+    // Waiting any longer would not make them any more certain.
+    assert!(begin.elapsed() < STOP.limit / 2, "{:?}", begin.elapsed());
+    for counted in end.boundaries.later.cameras.values() {
+        assert_eq!(counted.received, pulses(&end));
+        assert_eq!(counted.queued, Ok(0));
+    }
+    assert!(!end.boundaries.settled());
+    close(recorder);
 }
 
 /// Nothing but the counts says when a failed image came, so each one is in a message.

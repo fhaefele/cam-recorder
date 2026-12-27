@@ -164,8 +164,11 @@ fn from_cameras() -> Vec<FromCameras> {
             boundaries: boundaries(),
             triggers_stopped: Err(error()),
             lost: [(CameraName::Camera1, Ok(2))].into(),
+            has_last_counters: true,
             acquisition_stopped: Ok(()),
-            link_errors: [
+        })),
+        FromCameras::LinkErrors(
+            [
                 (
                     CameraName::Camera1,
                     Ok(vec![
@@ -182,7 +185,7 @@ fn from_cameras() -> Vec<FromCameras> {
                 (CameraName::Camera2, Err(error())),
             ]
             .into(),
-        })),
+        ),
         FromCameras::PoolReturned(Err(CameraError::NotPossibleNow("capturing".to_owned()))),
         FromCameras::AcknowledgementRaised(Ok(switched)),
         FromCameras::AcknowledgementLowered(Err(CameraError::SettingDiffers {
@@ -407,7 +410,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (10, 1_811_020_518_729_949_165, 17_523_170_148_875_370_483),
+        (11, 13_033_700_828_658_256_372, 5_394_224_117_105_386_577),
         "{structure}"
     );
 }

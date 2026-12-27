@@ -62,22 +62,34 @@ pub enum FromCameras {
     Opened(Result<Opened, CameraError>),
     PoolTaken,
     Started(Result<QuietBoundaries, CameraError>),
-    /// The error means that there was nothing to stop.
+    /// The error means that there was nothing to stop. Otherwise [`Self::LinkErrors`] follows.
     Stopped(Result<CaptureEnd, CameraError>),
     /// The process has no access to the slots any more.
     PoolReturned(Result<(), CameraError>),
     AcknowledgementRaised(Result<Switched, CameraError>),
     AcknowledgementLowered(Result<Switched, CameraError>),
-    /// `None` if this process did not touch the pulses or the outputs, so that
-    /// they are as before.
+    /// The last message. A request that has no answer until then gets none any more. `None`
+    /// if this process did not touch the pulses or the outputs, so that they are as before.
     Closed(Option<ReleaseReport>),
 
     Group(CompletedGroup),
-    /// Once before the pulses of a capture start, then about every second, and once
-    /// after they have stopped. So the reports of one capture show every change.
+    /// Once before the pulses of a capture start, then about every second, and once after
+    /// the request to stop has switched them off, unless that reading takes too long. If
+    /// [it came](CaptureEnd::has_last_counters), the reports of one capture show every change.
     Counters(CounterReport),
     Pulses(PulseReading),
-    /// The next samples of the front input, oldest first.
+    /// What each camera counted from before the first pulse until after the last image, one
+    /// entry for each of its counters. An error is a reason why nothing is known.
+    ///
+    /// It comes once after each stop and before the answer to any later request. The counts of
+    /// the stop do not wait for it, because the cameras can take long to answer. After
+    /// [`LINK_ERRORS_LIMIT`] they are not waited for any more, which is no fault.
+    ///
+    /// They are a hint at a bad cable and no fault of the recording. A link can have such
+    /// errors for each image and lose none.
+    LinkErrors(BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>),
+    /// The next samples of the front input, oldest first. If a reading takes too long at a
+    /// stop, the last ones are missing.
     Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
     InputPaused {
@@ -264,6 +276,9 @@ pub struct QuietBoundaries {
     /// Whether every image that the driver has given away is in the later reading.
     /// At a stop it comes after the last group was sent. `false` if the capture still
     /// had an image in hand when the time was over, and then the counts are not final.
+    /// Also `false` after a [failed image without a number](FailedImage::number). It is
+    /// counted, but the driver did not say whether there was an image, so the counts of its
+    /// capture prove nothing.
     pub is_complete: bool,
     /// Whether each camera has as many images as pulses were counted since the start, with
     /// those that cannot be used and those that the driver lost, or
@@ -332,17 +347,17 @@ pub struct CaptureEnd {
     pub boundaries: QuietBoundaries,
     /// Images since the start that the driver discarded, read after the last one.
     pub lost: BTreeMap<CameraName, Result<u64, CameraError>>,
+    /// Whether the last [`FromCameras::Counters`] of the capture was sent, before this
+    /// answer. Without it nothing says what the board counted since the report before.
+    pub has_last_counters: bool,
     /// An error also if the capture could not be ended in time. After any error it counts as
     /// running, so no other one can start, and another request to stop tries again. The
     /// counts stay the same if they were [complete](QuietBoundaries::is_complete).
     pub acquisition_stopped: Result<(), CameraError>,
-    /// What each camera counted from before the first pulse until after the last image,
-    /// one entry for each of its counters. An error is a reason why nothing is known.
-    ///
-    /// They are a hint at a bad cable and no fault of the recording. A link can have such
-    /// errors for each image and lose none.
-    pub link_errors: BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>,
 }
+
+/// How long the cameras have together to give their [link errors](FromCameras::LinkErrors).
+pub const LINK_ERRORS_LIMIT: Duration = Duration::from_secs(1);
 
 /// Errors of the connection to the board that a camera counted on its own side.
 ///
@@ -383,7 +398,9 @@ pub enum Frame {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedImage {
-    /// See [`FrameFacts::number`]. `None` if the driver did not tell.
+    /// See [`FrameFacts::number`]. `None` if the driver did not tell. The error may then have
+    /// been no image at all, so the counts of the capture never
+    /// [settle](QuietBoundaries::settled).
     pub number: Option<u64>,
     pub status: ImageStatus,
     /// Of the vendor's library.
@@ -465,7 +482,8 @@ pub struct FrameFacts {
     /// End of the transfer on the clock of the board, which all cameras share.
     pub transferred_ns: u64,
     /// When the camera process had taken the image from the driver, before it copied any
-    /// image of the group.
+    /// image of the group. Within a capture each image of a camera has a later time than the
+    /// one before.
     ///
     /// This can be long after the transfer. If the group before had to wait for a slot, it is
     /// later by that time. So a late image alone does not show an unanswered pulse.
@@ -740,7 +758,8 @@ wire_enum!(FromCameras {
     14 => Fault(fault),
     15 => CleanedUp(report),
     16 => Pulses(reading),
-    17 => Found(discovery),
+    17 => LinkErrors(errors),
+    18 => Found(discovery),
 });
 wire_struct!(OpenRequest {
     hardware,
@@ -797,8 +816,8 @@ wire_struct!(CaptureEnd {
     triggers_stopped,
     boundaries,
     lost,
+    has_last_counters,
     acquisition_stopped,
-    link_errors,
 });
 wire_struct!(LinkErrorRise { counter, errors });
 wire_struct!(CompletedGroup {

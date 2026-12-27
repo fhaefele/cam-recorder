@@ -407,6 +407,42 @@ fn a_pulse_ends_once_and_only_then_the_next_one_begins() {
     assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
 }
 
+/// Nothing was raised, so nothing will be lowered.
+#[test]
+fn after_a_refused_acknowledgement_another_one_can_follow_at_once() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    for _ in 0..2 {
+        process.pulse_acknowledgement(FOREVER).unwrap();
+        let event = next(&mut process).unwrap();
+        let Event::AcknowledgementRaised(Err(CameraError::NotPossibleNow(_))) = event else {
+            panic!("unexpected {event:?}");
+        };
+    }
+    // The answer to this one can be ready after the last message of the process.
+    process.pulse_acknowledgement(FOREVER).unwrap();
+    let end = process.finish();
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Untouched));
+}
+
+/// Another one may have used the board without a request, too.
+#[test]
+fn only_a_process_that_keeps_the_rules_has_left_the_outputs_untouched() {
+    let bench = Bench::new();
+    let file = bench.path("messages");
+    let hello = Hello::of_this_process().into_bytes().to_vec();
+    let unasked = encode(FromCameras::PoolTaken).unwrap();
+    for (messages, outputs) in [
+        (hello.clone(), Outputs::Untouched),
+        ([hello, unasked].concat(), Outputs::Unknown),
+    ] {
+        fs::write(&file, messages).unwrap();
+        let mut supervisor = bench.supervisor(shell(r#"cat "$0" >&0"#, &file), long_limits());
+        assert_eq!(supervisor.start().unwrap().finish().outputs, outputs);
+    }
+}
+
 /// A thread of the supervisor reads all the time, which must not look as if the
 /// recorder did.
 #[test]
@@ -436,6 +472,27 @@ fn the_cameras_end_themselves_if_the_recorder_hangs() {
     for (pulse, group) in (2..).zip(&others) {
         assert_group(group, pulse);
     }
+}
+
+/// The pulses can run before the answer to the start says so.
+#[test]
+fn the_cameras_end_themselves_if_the_recorder_hangs_during_a_start() {
+    let bench = Bench::new();
+    let hang = PlannedFault::new(Step::StartTriggers, Fault::Hang);
+    let script = Script {
+        faults: vec![hang.after_effect()],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    bench.wait_for_board("pulses", |board| board.pulses_running);
+    // From here on the recorder does nothing.
+    let id = process.id().to_string();
+    eventually("the end of the camera process", || {
+        has_ended(&id).then_some(())
+    });
+    assert!(!bench.board().pulses_running);
 }
 
 /// Until the answer to the stop, the recorder does not know that the pulses are off.

@@ -103,9 +103,10 @@ pub enum Step {
     Open,
     StartAcquisition,
     StartTriggers,
-    /// Looking for an image, whether there is one or not.
+    /// Looking for an image, whether there is one or not, after this many of the camera.
     WaitImage {
         camera: CameraName,
+        taken: u64,
     },
     /// Taking the image of this pulse from the driver.
     TakeImage {
@@ -251,7 +252,7 @@ wire_enum!(Step {
     10 => ReadCounters,
     11 => Close,
     12 => CleanUp,
-    13 => WaitImage { camera },
+    13 => WaitImage { camera, taken },
     14 => ReleaseImage { camera, pulse },
     15 => ReadLostImages { camera },
     16 => ReadPulseCount,

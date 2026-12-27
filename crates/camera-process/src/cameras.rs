@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, Discovery, FailedImage, FrameFacts, OpenRequest, Opened,
-    ReleaseReport,
+    CameraCounters, CameraError, Discovery, FailedImage, FrameFacts, MonotonicNanos, OpenRequest,
+    Opened, ReleaseReport,
 };
 use cam_recorder_model::CameraName;
 
@@ -128,8 +128,8 @@ pub trait Cameras: Send + Sync + Sized + 'static {
 
     /// Reads the counters for errors of the connection that the camera has itself.
     ///
-    /// This is only called while no pulses come and no image is on its way, on the thread
-    /// that starts and stops the generator. It sends commands over the connection that also
+    /// This is only called while no pulses come and no image is on its way, and pulses start
+    /// only after it has returned. It sends commands over the connection that also
     /// carries the triggers. An error means that nothing is known, and is no fault.
     fn link_errors(&self, camera: CameraName) -> Result<LinkErrorCounts, CameraError>;
 
@@ -170,11 +170,11 @@ pub struct ImageFacts {
 }
 
 impl ImageFacts {
-    pub(crate) fn received_now(self) -> FrameFacts {
+    pub(crate) fn received_at(self, received: MonotonicNanos) -> FrameFacts {
         FrameFacts {
             number: self.number,
             transferred_ns: self.transferred_ns,
-            received: cam_recorder_camera_protocol::MonotonicNanos::now(),
+            received,
             missing_before: self.missing_before,
             lost: self.lost,
         }
