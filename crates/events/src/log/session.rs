@@ -31,8 +31,9 @@ pub enum SessionEnd {
     /// - The paths of all recordings begin with the same directory in the same
     ///   words, and no two have the same name. An incomplete recording has the
     ///   reserved path with `.incomplete` before the extension, which no
-    ///   reserved path has. A capture is not valid if it has losses or if its
-    ///   acknowledgement failed.
+    ///   reserved path has. A capture is not valid if it has losses, if the
+    ///   cameras have different numbers of frames, if a fault names it or if
+    ///   its acknowledgement failed.
     /// - A finished recording has the path that was reserved for it and is
     ///   valid exactly if its capture was. No event changes that verdict, or
     ///   the result of a recording that has a file.
@@ -319,7 +320,6 @@ struct Recording {
     /// Counts from 0 in the order of the acceptance.
     number: usize,
     segment: SegmentRef,
-    acknowledgement_failed: bool,
     /// Some event spoke against it. Then it is never called valid.
     is_doubtful: bool,
     /// Whether the capture was valid, as soon as that was decided.
@@ -467,7 +467,11 @@ impl Run {
         let possible = self.can_accept(segment);
         let number = self.accepted.len();
         match self.accepted.entry(segment.event_id.clone()) {
-            Slot::Occupied(_) => possible.and(Err(Conflict::RepeatedAcceptance)),
+            Slot::Occupied(slot) => {
+                // Not more than one of the two can be in the file.
+                slot.into_mut().doubt();
+                possible.and(Err(Conflict::RepeatedAcceptance))
+            }
             Slot::Vacant(slot) => {
                 slot.insert(Recording::new(number, segment));
                 possible
@@ -496,13 +500,20 @@ impl Run {
 
     /// The recording that another event is about, and whether it was accepted
     /// like that. An event about any other proves that its request is missing.
+    ///
+    /// If the event has another acquisition or other settings, something else
+    /// claims the same file.
     fn recording(&mut self, segment: &SegmentRef) -> (&mut Recording, Result<(), Conflict>) {
         let number = self.accepted.len();
         match self.accepted.entry(segment.event_id.clone()) {
             Slot::Occupied(slot) => {
                 let recording = slot.into_mut();
-                let known = agree(recording.segment == *segment, Conflict::Acceptance);
-                (recording, known)
+                if recording.segment == *segment {
+                    (recording, Ok(()))
+                } else {
+                    recording.doubt();
+                    (recording, Err(Conflict::Acceptance))
+                }
             }
             Slot::Vacant(slot) => (
                 slot.insert(Recording::new(number, segment)),
@@ -566,7 +577,6 @@ impl Recording {
         Self {
             number,
             segment: segment.clone(),
-            acknowledgement_failed: false,
             is_doubtful: false,
             capture_valid: None,
             result: None,
@@ -584,27 +594,35 @@ impl Recording {
                 let failed = acknowledgement.failure.is_some()
                     || acknowledgement.repeated_failure
                     || acknowledgement.phase == AcknowledgementPhase::LowFailed;
-                self.acknowledgement_failed |= failed;
-                self.doubt_if(failed);
-                self.verdict_is_possible()?;
+                self.refute_if(failed)?;
+            }
+            EventBody::IntegrityFault(_) => self.refute_if(true)?,
+            EventBody::CaptureComplete(capture) => {
+                let mut counts = capture.frame_counts.values();
+                let first = counts.next();
+                self.refute_if(counts.any(|count| Some(count) != first))?;
             }
             EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) => {
                 let without_loss = summary.losses.is_empty() && summary.losses_omitted == 0;
-                self.acknowledgement_failed |= summary.repeated_failure;
-                self.doubt_if(!summary.valid || !without_loss || summary.repeated_failure);
-                let verdict = self.capture_valid.get_or_insert(summary.valid);
-                agree(*verdict == summary.valid, Conflict::Verdict)?;
-                agree(without_loss || !summary.valid, Conflict::Verdict)?;
-                self.verdict_is_possible()?;
+                let verdict = *self.capture_valid.get_or_insert(summary.valid);
+                let is_refuted = !summary.valid || !without_loss || summary.repeated_failure;
+                self.refute_if(is_refuted || self.is_doubtful)?;
+                agree(verdict == summary.valid, Conflict::Verdict)?;
             }
             EventBody::WriterStart(start) => {
-                agree(start.path == reserved, Conflict::RecordingPath)?;
+                let has_path = start.path == reserved;
+                if !has_path {
+                    self.doubt();
+                }
+                agree(has_path, Conflict::RecordingPath)?;
             }
             EventBody::WriterComplete(complete) => {
                 let has_path = complete.path == reserved;
                 let valid = complete.validity == Validity::Valid;
                 // With another path, nothing proves that this one was stored.
-                self.doubt_if(!valid || !has_path);
+                if !valid || !has_path {
+                    self.doubt();
+                }
                 let settled = self.settle(if self.is_doubtful {
                     RecordingResult::Invalid
                 } else {
@@ -616,7 +634,9 @@ impl Recording {
             }
             EventBody::WriterFailure(_) => self.settle(RecordingResult::Failed)?,
             EventBody::SegmentIncompleteQueued(queued) => {
-                agree(is_incomplete(&queued.path), Conflict::RecordingPath)?;
+                let has_path = is_incomplete(&queued.path);
+                self.doubt();
+                agree(has_path, Conflict::RecordingPath)?;
             }
             EventBody::SegmentIncomplete(incomplete) => {
                 let has_path = is_incomplete(&incomplete.path);
@@ -629,17 +649,22 @@ impl Recording {
         Ok(())
     }
 
-    fn verdict_is_possible(&self) -> Result<(), Conflict> {
-        let impossible = self.acknowledgement_failed && self.capture_valid == Some(true);
-        agree(!impossible, Conflict::Verdict)
-    }
-
     /// Notes evidence against the recording. A missing event is none.
-    fn doubt_if(&mut self, evidence: bool) {
-        self.is_doubtful |= evidence;
-        if self.is_doubtful && self.result == Some(RecordingResult::Valid) {
+    fn doubt(&mut self) {
+        self.is_doubtful = true;
+        if self.result == Some(RecordingResult::Valid) {
             self.result = Some(RecordingResult::Invalid);
         }
+    }
+
+    /// Notes evidence against the capture, which contradicts a verdict that it
+    /// was valid.
+    fn refute_if(&mut self, evidence: bool) -> Result<(), Conflict> {
+        if !evidence {
+            return Ok(());
+        }
+        self.doubt();
+        agree(self.capture_valid != Some(true), Conflict::Verdict)
     }
 
     fn settle(&mut self, result: RecordingResult) -> Result<(), Conflict> {
@@ -648,7 +673,7 @@ impl Recording {
             self.result = Some(result);
             Ok(())
         } else {
-            self.doubt_if(true);
+            self.doubt();
             Err(Conflict::Result)
         }
     }

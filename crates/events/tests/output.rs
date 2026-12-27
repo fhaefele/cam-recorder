@@ -1,9 +1,9 @@
 mod common;
 
 use cam_recorder_events::{
-    ColorChoice, Diagnostic, Event, EventBody, EventRenderer, Failure, LogReader, Outcome,
-    RecordStatus, RecordingSummary, SessionEnd, StatusStream, Style, Validity, deliver_failure,
-    deliver_report, usage_error_event,
+    ColorChoice, Diagnostic, Event, EventBody, EventRenderer, Failure, Fault, FaultEvidence,
+    IntegrityFault, LogReader, Outcome, RecordStatus, RecordingSummary, SegmentRef, SessionEnd,
+    StatusStream, Style, Validity, deliver_failure, deliver_report, usage_error_event,
 };
 use common::{SESSION, event, events};
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use std::{
     fs::File,
     io::{self, Read, Seek, Write},
+    num::NonZeroU64,
 };
 
 /// An output whose driver has a message that would clear the terminal.
@@ -580,7 +581,11 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
     let summary = about("frame-loss", "clip-000001");
     let complete = about("writer-complete", "clip-000001");
     let failed = about("acknowledgement", "clip-000001");
-    let other_path = changed(complete, "path", json!(clip(1)));
+    let other_path = changed(complete.clone(), "path", json!(clip(1)));
+    let other_acquisition = changed(complete, "capture_acquisition_index", json!(2));
+    let captured = about("capture-complete", "clip-000001");
+    let queued = about("segment-incomplete-queued", "clip-000003");
+    let other_start = changed(about("writer-start", "clip-000001"), "path", json!(clip(1)));
     // Without the summary, only the acknowledgement speaks against the recording.
     let is_summary = |event: &Event| event.body.name() == "frame-loss";
     let without_summary: Vec<_> = session
@@ -590,7 +595,21 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
         .collect();
     let after = session.len() - 1;
     let both = [after - 1, after];
-    let cases: [(&Vec<Event>, Value, &[usize]); 8] = [
+    let anywhere = [after - 2, after - 1, after];
+    let cases: [(&Vec<Event>, Value, &[usize]); 13] = [
+        (&session, about("integrity-fault", "clip-000003"), &anywhere),
+        (
+            &session,
+            changed(
+                captured,
+                "frame_counts",
+                json!({"SYN-LEFT": 200, "SYN-RIGHT": 199}),
+            ),
+            &anywhere,
+        ),
+        (&session, queued, &anywhere),
+        (&session, other_start, &anywhere),
+        (&session, other_acquisition, &both),
         (
             &session,
             changed(failed.clone(), "failure", json!("stayed high")),
@@ -626,6 +645,50 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
             assert!(errors.contains("\n  clip-000002.h5: invalid\n"), "{errors}");
         }
     }
+}
+
+/// A file that belongs to another acquisition or to other settings is not the
+/// recording that was accepted.
+#[test]
+fn a_recording_of_another_acquisition_is_not_the_accepted_one() {
+    let other = NonZeroU64::new(2).unwrap();
+    let changes: [fn(&mut SegmentRef, NonZeroU64); 2] = [
+        |segment, other| segment.capture_acquisition_index = other,
+        |segment, other| segment.configuration_revision = other.get(),
+    ];
+    for change in changes {
+        let mut events = session_with(&["valid"]);
+        for event in &mut events {
+            if let EventBody::WriterComplete(facts) = &mut event.body {
+                change(&mut facts.segment, other);
+            }
+        }
+        let (summary, errors) = totals(&events);
+        assert_eq!(summary["saved_valid"], 0);
+        assert!(errors.contains("\n  clip-000001.h5: invalid\n"), "{errors}");
+    }
+}
+
+/// It says nothing about the recordings, which all have their own verdict.
+#[test]
+fn a_fault_outside_of_a_recording_leaves_its_verdict() {
+    let mut events = session_with(&["valid"]);
+    let fault = EventBody::IntegrityFault(Box::new(IntegrityFault {
+        segment: None,
+        fault: Fault {
+            reason: "no frame".into(),
+            evidence: FaultEvidence::InvalidObservation {},
+        },
+    }));
+    let place = events.len() - 1;
+    let fault = Event {
+        body: fault,
+        ..events[place].clone()
+    };
+    events.insert(place, fault);
+    let (summary, errors) = totals(&events);
+    assert_eq!(summary["saved_valid"], 1);
+    assert!(!errors.contains("clip-000001.h5: "), "{errors}");
 }
 
 /// "Interrupted" says that nothing was recorded.
