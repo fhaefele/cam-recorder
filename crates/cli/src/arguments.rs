@@ -162,7 +162,12 @@ fn uniform(command: Command) -> Command {
         .disable_help_flag(true)
         .disable_help_subcommand(true)
         .disable_version_flag(true)
-        .arg(flag("help", 'h', ArgAction::HelpLong, "Show this help"))
+        .arg(flag(
+            "help",
+            'h',
+            ArgAction::Help,
+            "Show help (-h for a summary)",
+        ))
         .mut_subcommands(uniform);
     if has_version {
         let help = "Show the installed version";
