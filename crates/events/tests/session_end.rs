@@ -660,6 +660,48 @@ fn an_unusual_but_honest_session_has_a_known_outcome() {
 }
 
 #[test]
+fn a_writer_failure_after_giving_up_recovery_is_reported_too() {
+    for (failed, writer_first) in [(false, false), (true, false), (true, true), (false, true)] {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        recorder.accept();
+        recorder.fail();
+        if writer_first {
+            recorder.finish(Some("not stored"));
+        }
+        if failed {
+            recorder.emit("recovery-failed", json!({"message": "cannot reopen"}));
+        } else {
+            recorder.emit(
+                "recovery-cancelled",
+                json!({"reason": "acquisition-integrity-fault"}),
+            );
+        }
+        if writer_first {
+            recorder.emit(
+                "failure",
+                json!({"error_type": "publication", "message": "writer failed"}),
+            );
+        } else {
+            recorder.finish(Some("not stored"));
+        }
+        let session = recorder.end_closed();
+        let log = session.log();
+        let mut reader = LogReader::new(log.as_bytes());
+        reader.by_ref().for_each(drop);
+        assert_eq!(reader.session_end(), SessionEnd::Stopped(session.summary));
+        let message = reader.reported_trouble().unwrap();
+        let recovery = if failed {
+            "cannot reopen"
+        } else {
+            "gave up its recovery"
+        };
+        assert!(message.contains(recovery), "{message}");
+        assert!(message.contains("No space left on device"), "{message}");
+    }
+}
+
+#[test]
 fn a_session_that_ends_before_its_cameras_open_has_a_known_outcome() {
     let unused = json!({"acknowledgement_output": "not-opened", "frame_triggers_stopped": null});
     let mut recorder = Recorder::new();

@@ -50,6 +50,16 @@ impl Channels {
                 requested: requested.to_string(),
                 actual: actual.to_string(),
             },
+            Error::LayoutMismatch {
+                channel,
+                expected,
+                actual,
+            } => CameraError::SettingDiffers {
+                camera: self.0.get(&channel).copied(),
+                setting: "image layout at start".to_owned(),
+                requested: expected.to_string(),
+                actual: actual.to_string(),
+            },
             Error::Rejected {
                 channel,
                 parameter,
