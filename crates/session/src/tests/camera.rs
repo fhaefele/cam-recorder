@@ -316,6 +316,22 @@ impl Cameras {
         }
     }
 
+    /// Simulate a fresh process, including its side of the pool handover.
+    /// Faults scheduled by start number span the whole tuning operation.
+    pub fn replace_for_tuning(&mut self, pool: ImagePool) {
+        assert!(self.running.is_none());
+        assert_ne!(self.pool.id(), pool.id());
+        let starts = self.starts;
+        *self = Self::new(
+            self.acquisition,
+            self.names.clone(),
+            pool,
+            self.troubles.clone(),
+            self.report_every,
+        );
+        self.starts = starts;
+    }
+
     /// When the recorder goes on, if it does nothing at this time.
     pub fn back(&self, at: u64) -> Option<u64> {
         let origin = self.origin?;

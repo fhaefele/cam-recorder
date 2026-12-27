@@ -472,6 +472,10 @@ impl Core {
         self.capture.is_lost()
             || self.capture.has_ended()
                 && self.disposition != Disposition::Replacing(RestartPurpose::Lock)
+                // A stop flag can cancel Start before the queued reason arrives.
+                // Keep servicing inputs until the replacement is cancelled.
+                && !self.awaiting_lock_start()
+                && !self.awaiting_change_start()
                 && self.pulse.is_idle()
                 && self.pending.is_none()
                 && !self.recordings.iter().any(is_captured)
