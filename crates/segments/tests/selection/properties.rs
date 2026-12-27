@@ -715,6 +715,10 @@ impl Session {
         self.rig.next_group -= 1;
         self.rig.delays.iter_mut().for_each(VecDeque::clear);
         group.capture = old;
+        // The clock goes on during a restart, so its times are older than all others.
+        for frame in group.frames.iter_mut().flatten().flatten() {
+            frame.timestamp_ns = Some(DeviceNanos(1));
+        }
         let now = self.rig.host_now();
         let reading = PulseReading {
             capture: old,

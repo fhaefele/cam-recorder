@@ -147,6 +147,8 @@ impl Pairing {
         last_frames: &[LastFrame],
         camera_ids: &[String],
     ) -> Result<JudgedGroup, OtherCapture> {
+        // First of all, because the times of another acquisition say nothing about the clock.
+        self.accept(group.capture)?;
         let had_fault = self.run().fault().is_some();
         let frames = match invalid {
             // Nobody knows which cameras these frames are from.

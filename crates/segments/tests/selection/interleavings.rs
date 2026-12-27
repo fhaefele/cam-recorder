@@ -1,7 +1,7 @@
 //! Orders of requests, groups, writers and closing that decide the answer.
 
 use crate::rig::*;
-use cam_recorder_events::HostNanos;
+use cam_recorder_events::{DeviceNanos, HostNanos};
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 use cam_recorder_timing::{
@@ -482,7 +482,11 @@ fn an_acquisition_does_not_start_with_a_count_that_the_counter_cannot_show() {
 fn nothing_from_another_acquisition_counts() {
     let mut rig = Rig::new(2, 1, 1, 1);
     rig.groups(1);
-    let late_group = rig.next();
+    let mut late_group = rig.next();
+    // The clock goes on during a restart, so these are older than all times after it.
+    for camera in 0..2 {
+        good(&mut late_group, camera).timestamp_ns = Some(DeviceNanos(1));
+    }
     rig.fault("cable", 0, AfterFault::Recover);
     assert!(!rig.end_after(6).is_some());
     rig.restart(window(1, 1)).unwrap();
