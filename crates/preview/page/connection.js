@@ -28,6 +28,7 @@ export class Connection {
     Object.assign(this, {wish, changed, draw});
     this.client = crypto.randomUUID();
     this.session = '';
+    this.generation = '0';
     this.version = 0;
     this.seen = 0;
     this.cameras = [];
@@ -82,16 +83,24 @@ export class Connection {
   }
 
   async ask() {
-    const {client, session, seen, version} = this;
+    const {client, session, generation, seen, version} = this;
     const wish = this.wish();
-    const fields = new URLSearchParams({client, session, seen, version, ...wish});
+    const fields = new URLSearchParams({client, session, generation, seen, version, ...wish});
     const asked = performance.now();
     const {header, parts} = unpack(await this.receive(`/api/live?${fields}`));
     if (typeof header.session !== 'string' || !isTime(header.waited_ms)) throw Error('the answer is incomplete');
     if (session && header.session !== session) {
       // Nothing of the old session may stay, and the recorder can be a newer one.
+      this.generation = null;
       location.reload();
       await new Promise(() => {});
+    }
+    // A generation is a decimal string. Never roll back, even for an answer
+    // that carries a complete set of old descriptions.
+    const next = header.generation;
+    if (typeof next !== 'string' || !/^[1-9]\d{0,19}$/.test(next) || BigInt(next) < BigInt(generation)
+        || (header.state ? header.state.generation !== next : next !== generation)) {
+      throw Error('the camera configuration is missing or out of date');
     }
     this.session = header.session;
     this.answered = performance.now();
@@ -143,6 +152,11 @@ export class Connection {
 
   take(state) {
     if (!Number.isSafeInteger(state.version)) throw Error('the state has no version');
+    if (state.generation !== this.generation) {
+      this.seen = 0;
+      this.imageProblem = null;
+    }
+    this.generation = state.generation;
     this.changed(state);
     this.cameras = state.cameras;
     this.isOver = state.is_over;
@@ -166,13 +180,14 @@ export class Connection {
       const files = cameras.map(({image, region, step}) => (
         {part: parts[image], width: Math.ceil(region.width / step), height: Math.ceil(region.height / step)}));
       bitmaps = await decodeAll(files);
-      if (this.isStuck) return;
+      // A new state can replace all cards while these files are decoding.
+      if (this.isStuck || header.generation !== this.generation) return;
       const images = cameras.map((camera, index) => (
         {...camera, taken: made - camera.age_ms, bitmap: bitmaps[index]}));
       this.draw(images, header.display_version);
       this.imageProblem = null;
     } catch (error) {
-      this.imageProblem = error.message;
+      if (header.generation === this.generation) this.imageProblem = error.message;
     } finally {
       clearTimeout(timeout);
       for (const bitmap of bitmaps) bitmap.close();

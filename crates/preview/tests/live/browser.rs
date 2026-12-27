@@ -420,7 +420,7 @@ fn opening_player_keeps_the_live_tab_and_its_view() {
     );
     let (opened, ready) = std::sync::mpsc::sync_channel(1);
     let services = Services::default().player(page, move |request| {
-        if request.path == "/api/collection" {
+        if request.path == "/api/recording" {
             let _ = opened.try_send(());
         }
         player.answer(request)
@@ -429,8 +429,11 @@ fn opening_player_keeps_the_live_tab_and_its_view() {
         .ok()
         .unwrap();
     let mut browser = Chromium::start();
-    browser.open(started.preview.url());
-    browser.wait_for("document.querySelectorAll('.card').length === 2");
+    browser.open(&format!("{}player", started.preview.url()));
+    ready.recv_timeout(crate::recorder::PATIENCE).unwrap();
+    browser.click("a[href='/']");
+    browser
+        .wait_for("location.pathname === '/' && document.querySelectorAll('.card').length === 2");
     browser.click("#native");
     browser.click("#display");
     browser.run("window.original = document.querySelector('.card'); 0");
@@ -438,10 +441,4 @@ fn opening_player_keeps_the_live_tab_and_its_view() {
     ready.recv_timeout(crate::recorder::PATIENCE).unwrap();
     assert_eq!(browser.run("location.pathname === '/' && window.original.isConnected &&
         !document.querySelector('#adjustments').hidden && document.querySelector('#native').ariaPressed === 'true'"), true);
-    browser.open(&format!("{}player", started.preview.url()));
-    browser
-        .wait_for("location.pathname === '/player' && !!document.querySelector('a[href=\"/\"]')");
-    browser.click("a[href='/']");
-    browser
-        .wait_for("location.pathname === '/' && document.querySelectorAll('.card').length === 2");
 }
