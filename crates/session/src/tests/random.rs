@@ -199,7 +199,7 @@ pub fn check(story: &Story, done: &Done) {
         Trouble::BoardLoss { camera, ms } if !is_blind(*camera) => Some(ms * MS),
         _ => None,
     });
-    let mut valid = 0;
+    let mut stored_valid = 0;
     for accepted in &done.accepted {
         let path = Path::new(&accepted.path);
         // An accepted recording is followed by its images after the boundary.
@@ -213,7 +213,7 @@ pub fn check(story: &Story, done: &Done) {
         }
         // If the disk hangs, the session cannot know that it has finished one after all.
         let incomplete = accepted.path.replace(".h5", ".incomplete.h5");
-        valid += u64::from(!done.outcome.unfinished.contains(&incomplete));
+        stored_valid += u64::from(!done.outcome.unfinished.contains(&incomplete));
         let right: Vec<_> = (last + 1 - window as u64..=last).collect();
         assert_eq!(pulses.len(), story.cameras);
         for pulses in pulses {
@@ -223,7 +223,9 @@ pub fn check(story: &Story, done: &Done) {
             assert!(Done::received(last) <= loss, "a lost image\n{}", show());
         }
     }
-    assert_eq!(valid, summary.saved_valid, "{}", show());
+    // A later fault can refute the file's verdict without changing its contents.
+    let expected_valid = if done.was_accused { 0 } else { stored_valid };
+    assert_eq!(summary.saved_valid, expected_valid, "{}", show());
 
     if done.has_died {
         assert!(done.outcome.problem.is_some(), "{}", show());
@@ -241,18 +243,22 @@ pub fn check(story: &Story, done: &Done) {
     assert!(done.outcome.unfinished.is_empty());
     // Recordings that were published before keep their names, but the operator and the log say
     // which they are.
-    let mut contradicted = 0;
-    if done.was_accused && summary.saved_valid > 0 {
+    let contradicted = stored_valid - expected_valid;
+    if contradicted > 0 {
         assert!(done.outcome.problem.is_some());
         let is_named = |path: &str| done.outcome.notices.iter().any(|one| one.contains(path));
         let named = done.accepted.iter().filter(|one| is_named(&one.path));
-        contradicted = named.count() as u64;
-        assert_eq!(contradicted, summary.saved_valid, "{}", show());
+        assert_eq!(named.count() as u64, contradicted, "{}", show());
     }
+    assert_eq!(
+        done.report.count(RequestState::Invalid) + contradicted,
+        summary.saved_invalid,
+        "{}",
+        show()
+    );
     let states = [
-        (RequestState::Valid, summary.saved_valid - contradicted),
+        (RequestState::Valid, summary.saved_valid),
         (RequestState::Contradictory, contradicted),
-        (RequestState::Invalid, summary.saved_invalid),
         (RequestState::Incomplete, summary.incomplete),
         (RequestState::Failed, summary.publication_failures),
     ];

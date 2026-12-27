@@ -247,12 +247,15 @@ impl Core {
                 self.log(EventBody::SegmentIncomplete(event));
             }
             Publication::Complete(event) => {
-                match event.validity {
-                    Validity::Valid => self.summary.saved_valid += 1,
-                    Validity::Invalid { .. } => self.summary.saved_invalid += 1,
-                }
                 let facts = self.handoff_facts();
                 let recording = &mut self.recordings[index];
+                // The writer reports what it stored. A fault may have arrived since then.
+                recording.is_spoiled |= event.validity != Validity::Valid;
+                if recording.is_spoiled {
+                    self.summary.saved_invalid += 1;
+                } else {
+                    self.summary.saved_valid += 1;
+                }
                 recording.published = Some(facts);
                 self.stored.push((recording.number, event.path.clone()));
                 let segment = recording.segment.clone();

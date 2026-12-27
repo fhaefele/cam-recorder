@@ -275,51 +275,49 @@ fn a_loss_that_a_counter_shows_only_after_it_was_unreadable_concerns_the_recordi
     }
 }
 
-/// The file is written, and its writer is only slow to publish it.
+// The writer gets permission at about 510 ms. Delay its publication or its answer.
+fn fault_during_publication(publication: DiskTurn) -> Story {
+    Story {
+        requests_ms: vec![400],
+        report_every_us: 100_000,
+        disk: vec![DiskTurn::PROMPT, DiskTurn::PROMPT, publication],
+        accused_ms: Some(650),
+        ..Story::default()
+    }
+}
+
 #[test]
 fn a_fault_takes_back_a_permission_that_the_writer_has_not_used() {
-    let story = |accused_ms| Story {
-        requests_ms: vec![400],
-        stop_ms: 3000,
-        report_every_us: 100_000,
-        // The name, the file, and then the publication.
-        disk: vec![
-            DiskTurn::PROMPT,
-            DiskTurn::PROMPT,
-            DiskTurn {
-                before_ms: 300,
-                ..DiskTurn::PROMPT
-            },
-        ],
-        accused_ms: Some(accused_ms),
-        ..Story::default()
-    };
-    // It has the permission from about 510 ms on, and uses it 300 ms later.
-    let done = play(&story(650));
-    let summary = done.outcome.summary;
-    assert_eq!(
-        (summary.saved_valid, summary.saved_invalid),
-        (0, 1),
-        "{}",
-        done.log()
-    );
-    assert_eq!(done.report.outcome(), RunOutcome::Explained);
-    assert_eq!(done.usage.retained, 0);
-
-    // Then its slot is free already. The file stays, and everybody can find out which it is.
-    let story = story(1000);
+    let story = fault_during_publication(DiskTurn {
+        before_ms: 300,
+        ..DiskTurn::PROMPT
+    });
     let done = play(&story);
     check(&story, &done);
-    assert_eq!(done.outcome.summary.saved_valid, 1);
-    let path = &done.accepted[0].path;
-    assert!(Path::new(path).exists());
-    let is_told = |notice: &String| notice.contains(path);
-    assert!(done.outcome.notices.iter().any(is_told));
-    let is_logged = done.events.iter().any(|event| {
-        matches!(&event.body, EventBody::IntegrityFault(fault)
-            if fault.segment.as_ref().is_some_and(|segment| segment.event_id.as_str() == path))
-    });
-    assert!(is_logged, "{}", done.log());
+    assert_eq!(done.outcome.summary.saved_invalid, 1, "{}", done.log());
+    assert_eq!(done.report.outcome(), RunOutcome::Explained);
+}
+
+/// A published file keeps its original verdict. The session must name it and count it as
+/// invalid, even if the writer only reports its success after the fault.
+#[test]
+fn a_fault_after_publication_counts_as_invalid_even_if_the_writer_answers_later() {
+    for after_ms in [1, 300] {
+        let story = fault_during_publication(DiskTurn {
+            after_ms,
+            ..DiskTurn::PROMPT
+        });
+        let done = play(&story);
+        let answered = time_of(&done, "writer-complete");
+        let fault = time_of(&done, "integrity-fault");
+        if after_ms == 1 {
+            assert!(time_of(&done, "capacity-released") < fault);
+        } else {
+            assert!(fault < answered);
+        }
+        check(&story, &done);
+        check_refuted_publication(&done);
+    }
 }
 
 /// The numbers of a whole acquisition can be wrong, and then no image is sure.
@@ -330,11 +328,36 @@ fn counts_that_contradict_a_published_recording_are_told_with_its_name() {
         troubles: vec![Trouble::ImageUncounted],
         ..Story::default()
     });
-    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    check_refuted_publication(&done);
+}
+
+fn check_refuted_publication(done: &Done) {
+    let summary = done.outcome.summary;
+    assert_eq!(
+        (summary.saved_valid, summary.saved_invalid),
+        (0, 1),
+        "{}",
+        done.log()
+    );
+    let EventBody::ShutdownComplete(end) = &done.events.last().unwrap().body else {
+        panic!("no shutdown summary");
+    };
+    assert_eq!(end.summary, summary);
     let path = &done.accepted[0].path;
-    let is_told = |notice: &String| notice.contains(path);
-    assert!(done.outcome.notices.iter().any(is_told), "{}", done.log());
+    assert!(Path::new(path).exists());
+    let notices = done
+        .outcome
+        .notices
+        .iter()
+        .filter(|notice| notice.contains(path));
+    assert_eq!(notices.count(), 1, "{}", done.log());
+    let named = done.events.iter().filter(|event| {
+        matches!(&event.body, EventBody::IntegrityFault(fault)
+            if fault.segment.as_ref().is_some_and(|segment| segment.event_id.as_str() == path))
+    });
+    assert_eq!(named.count(), 1, "{}", done.log());
     assert_eq!(done.report.count(RequestState::Valid), 0);
+    assert_eq!(done.report.count(RequestState::Contradictory), 1);
     assert!(done.outcome.problem.is_some());
 }
 
