@@ -132,6 +132,19 @@ fn two_groups_do_not_have_the_same_members() {
 }
 
 #[test]
+fn a_column_does_not_lie_in_an_index_of_images() {
+    let received = numbers([0, 1, 2, 3, 4].map(|frame| 7_000_000_005 + frame * 10_000_000));
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let of_received = address_of(bytes, &received);
+        let after_last_image = first_camera_entries(bytes)[4] + 48;
+        let address = (after_last_image as u64 + 40).to_le_bytes();
+        bytes[of_received..][..8].copy_from_slice(&address);
+    });
+    let problem = "/Video: an index of images shares a part of the file with something else";
+    is_refused(&copy, problem);
+}
+
+#[test]
 fn an_image_does_not_lie_in_the_values_of_a_column() {
     let received = numbers([0, 1, 2, 3, 4].map(|frame| 7_000_000_005 + frame * 10_000_000));
     let copy = Copy::of("valid.h5").patch(|bytes| {

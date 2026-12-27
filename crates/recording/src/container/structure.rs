@@ -31,6 +31,8 @@ pub(super) const SIZES: FormatContext = FormatContext {
     sizeof_addr: 8,
     sizeof_size: 8,
 };
+/// Children of a node in an index of chunks, unless the file has another number.
+pub(super) const USUAL_CHILDREN: u64 = 64;
 /// Enough for most headers, so that they take one read.
 const HEADER_PROBE_BYTES: u64 = 512;
 const MAX_NAME_BYTES: usize = 255;
@@ -41,6 +43,9 @@ pub(super) struct Reader<'a> {
     pub(super) file: Allocated,
     pub(super) used: &'a mut MetadataUse,
     pub(super) group_blocks: Option<GroupBlocks>,
+    /// How many children each node in the indexes of chunks has space for, if the
+    /// header of the file says it.
+    pub(super) chunk_node_children: Option<u64>,
     /// Where the blocks of the objects are that were read, except for those that
     /// the library asked for. They have checksums.
     pub(super) blocks: Vec<Range<u64>>,
@@ -150,6 +155,7 @@ impl<'a> Reader<'a> {
             file,
             used,
             group_blocks: None,
+            chunk_node_children: None,
             blocks: Vec::new(),
         }
     }
@@ -199,6 +205,8 @@ impl<'a> Reader<'a> {
                     tree_node: 24 + 2 * node * 16 + 8,
                     leaf: 8 + 2 * leaf * 40,
                 });
+                let children = block.indexed_storage_k.map(|half| 2 * u64::from(half));
+                self.chunk_node_children = Some(children.unwrap_or(USUAL_CHILDREN));
                 (
                     96,
                     [block.sizeof_offsets, block.sizeof_lengths],
@@ -209,6 +217,10 @@ impl<'a> Reader<'a> {
             }
             _ => {
                 let block = SuperblockV2V3::decode(&block)?;
+                // Otherwise the extension can have another number.
+                if block.superblock_extension_address == UNDEF_ADDR {
+                    self.chunk_node_children = Some(USUAL_CHILDREN);
+                }
                 (
                     48,
                     [block.sizeof_offsets, block.sizeof_lengths],
