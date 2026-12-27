@@ -348,6 +348,12 @@ impl<H> Selector<H> {
 
     /// Decides whether a request may go on. Everything but its boundary and
     /// file name is checked here, and nothing is queued.
+    ///
+    /// What counts is the state at this call, not the one when the request was detected. So
+    /// one that was detected during a capture is accepted if the capture has ended and its
+    /// slot is free by now. The recording names the time of the detection. Only a request that
+    /// was detected before the start or the last [`reopen`](Self::reopen), or that
+    /// [began](TriggerRequest::began_while_filling) too early, is refused for its time.
     pub fn request(&mut self, request: TriggerRequest, now: HostNanos) -> Admission {
         match self.obstacle(Some(&request)) {
             Some(reason) => Admission::Refused(self.reject(request, reason, None, now)),
@@ -748,7 +754,9 @@ impl<H> Selector<H> {
     ///
     /// A fault during tuning is treated like any other one, also a lost pulse counter and
     /// also after the stop command: with recovery it interrupts tuning, and without
-    /// recovery it ends the session.
+    /// recovery it ends the session. What only the counts of the
+    /// [end](Self::end_acquisition) show changes nothing here, because the next start takes a
+    /// new baseline.
     pub fn begin_tuning(&mut self) -> Result<(), NotRecording> {
         if self.phase != Phase::Open {
             return Err(NotRecording);
