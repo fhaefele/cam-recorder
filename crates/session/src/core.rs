@@ -399,6 +399,7 @@ impl Core {
         // A request whose time is over must not be accepted although everything is there now.
         self.expire_pending();
         self.watch_writers();
+        self.watch_reservations();
         // The stop flag may precede the stop message. Keep servicing deadlines
         // (including the last acknowledgement) even while acceptance is blocked.
         if can_commit {

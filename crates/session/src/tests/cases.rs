@@ -1681,6 +1681,31 @@ fn a_stalled_filename_during_recovery_allows_stop_and_has_its_own_deadline() {
 }
 
 #[test]
+fn an_expired_filename_wait_prevents_starting_a_second_replacement() {
+    let limit = crate::Limits::default().files.as_millis() as u64;
+    let done = play(&Story {
+        requests_ms: vec![400],
+        troubles: vec![Trouble::Dies { ms: 420 }],
+        disk_hangs_ms: Some(350),
+        replacements: vec![vec![Trouble::Dies { ms: 100 }], vec![]],
+        // The first replacement starts the wait. The second opens in time,
+        // but the recorder is suspended before it can request pulses.
+        restart_pauses_ms: vec![0, limit],
+        stop_ms: limit + 2000,
+        ..Story::default()
+    });
+    assert_eq!(done.count("startup"), 3, "{}", done.log());
+    assert_eq!(done.count("recovery-started"), 2);
+    assert_eq!(done.count("recovery-complete"), 0);
+    assert_eq!(done.count("recovery-failed"), 1);
+    // Even a start immediately followed by a stop would count here.
+    assert_eq!(done.starts, 0, "{}", done.log());
+    let problem = done.outcome.problem.unwrap();
+    assert_eq!(problem.kind, ErrorType::Timeout);
+    assert!(problem.message.contains("filename"), "{problem:?}");
+}
+
+#[test]
 fn an_unresponsive_writer_ends_recovery_despite_continuous_camera_messages() {
     let done = play(&Story {
         capacity: 1,
