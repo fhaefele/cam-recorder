@@ -500,6 +500,7 @@ impl Supervisor {
             &self.program,
             &self.limits,
             &self.device,
+            &self.device_path,
             self.keeper.clone(),
             launch,
         ) {
@@ -527,7 +528,8 @@ impl Drop for Supervisor {
                 // Only now can another process touch the board. Try once, even
                 // if the process that was stuck was itself a cleanup.
                 if check_access(&device, &path).is_ok() {
-                    let (_, stuck) = clean_up::run(&program, &limits, &device, keeper.as_deref());
+                    let (_, stuck) =
+                        clean_up::run(&program, &limits, &device, &path, keeper.as_deref());
                     if let Some(Stuck::Running(cleaner)) = stuck {
                         cleaner.reap();
                     }

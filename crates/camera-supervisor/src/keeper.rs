@@ -322,7 +322,7 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
         if orphan && check_access(&device, &path).is_ok() {
             // Never recurse into another keeper. No acquisition is possible
             // in cleanup. A stuck cleanup still owns the locked device.
-            let (end, stuck) = clean_up::run(&program, &Limits::default(), &device, None);
+            let (end, stuck) = clean_up::run(&program, &Limits::default(), &device, &path, None);
             if let Some(Stuck::Running(child)) = stuck {
                 child.reap();
             }
@@ -561,7 +561,13 @@ mod tests {
             };
             // Only reception of a greeting allows a cleanup to use the board.
             // This fake does not report success.
-            let (end, stuck) = clean_up::run(&cleaner, &limits, &keeper.device, Some(&keeper));
+            let (end, stuck) = clean_up::run(
+                &cleaner,
+                &limits,
+                &keeper.device,
+                &keeper.path,
+                Some(&keeper),
+            );
             assert!(!end.is_complete() && stuck.is_none());
             assert_eq!(trace.as_file().metadata().unwrap().len(), 1);
             assert!(keeper.child.try_wait().unwrap().is_none());
