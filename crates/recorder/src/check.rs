@@ -237,3 +237,6 @@ fn nearest_existing(directory: &Path) -> io::Result<PathBuf> {
     }
     Err(io::ErrorKind::NotFound.into())
 }
+
+#[cfg(test)]
+mod tests;

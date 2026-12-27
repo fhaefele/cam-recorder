@@ -160,7 +160,7 @@ fn a_session_that_fits_is_ready_and_its_exact_rate_is_left_to_the_start() {
     let (code, document) = rig.json("check");
     assert_eq!(code, 0, "{document}");
     let comparisons = document["hardware_comparisons"].as_array().unwrap();
-    assert_eq!(comparisons.len(), 48);
+    assert_eq!(comparisons.len(), 49);
     let rate = comparison(&document, "camera1.data_rate_hz");
     assert_eq!(rate["estimated"], true);
     // 10 Gbit/s for 800 x 600 samples of 8 bits.

@@ -1,0 +1,131 @@
+//! Comparisons with a search result, without the board or a camera process.
+
+use super::{Comparison, compare};
+use cam_recorder_camera_protocol::{
+    BOARD_MODELS, BoardConnection, BoardFacts, CAMERA_MODEL, CameraLimits, CameraState,
+    CurrentSettings, FoundCamera, Inventory, PciLink, SettingRange, SettingRanges, TriggerRouting,
+};
+use cam_recorder_config::{DeclaredSession, Hardware, Settings};
+use cam_recorder_model::PixelFormat;
+
+fn session() -> Settings {
+    DeclaredSession::parse(b"schema_version = 2\n\
+        [hardware]\nboard_serial = \"board-7\"\nframe_rate_hz = 200\npulse_width_us = 12\n\
+        [camera]\nroi = [0, 0, 2448, 2048]\nexposure_time_us = 1000\n\
+        [camera1]\nhardware_id = \"left\"\n[camera2]\nhardware_id = \"right\"\n\
+        [recording]\ndirectory = \"recordings\"\npre_trigger_frames = 10\npost_trigger_frames = 20\n")
+        .unwrap().settings().clone()
+}
+
+fn inventory() -> Inventory {
+    let range = |highest| {
+        Ok(SettingRange {
+            lowest: 0.0,
+            highest,
+            step: None,
+            tolerance: 0.001,
+        })
+    };
+    let link = PciLink {
+        gigatransfers_per_s: 8.0,
+        lanes: 8,
+    };
+    let camera = |serial: &str, channel| FoundCamera {
+        serial: serial.into(),
+        model: CAMERA_MODEL.into(),
+        connector: channel + 1,
+        channel,
+        link: Ok("CXP12_X1".into()),
+        state: Ok(CameraState {
+            settings: CurrentSettings {
+                offset_x: Ok(0),
+                offset_y: Ok(0),
+                width: Ok(2448),
+                height: Ok(2048),
+                exposure_time_us: Ok(1000.0),
+                pixel_format: Ok("Mono8".into()),
+                gain_db: Ok(0.0),
+                black_level: Ok(0.0),
+                gamma: Ok(1.0),
+                reverse_horizontal: Ok(false),
+                reverse_vertical: Ok(false),
+            },
+            pixel_formats: Ok(PixelFormat::ALL.into()),
+            limits: Ok(CameraLimits {
+                sensor_hz: 213.675,
+                link_hz: 213.675,
+                exposure_us: 1000.0,
+                readout_us: 4680.0,
+            }),
+            ranges: SettingRanges {
+                offset_x: range(2447.0),
+                offset_y: range(2047.0),
+                width: range(2448.0),
+                height: range(2048.0),
+                exposure_time_us: range(1e6),
+                gain_db: range(24.0),
+                black_level: range(1023.75),
+                gamma: range(2.0),
+                frame_rate_hz: range(1e6),
+                pulse_width_us: range(1e6),
+            },
+            trigger: TriggerRouting {
+                area_trigger_mode: Ok("Generator".into()),
+                link_trigger_source: Ok("0".into()),
+                trigger_state: Ok("Stopped".into()),
+                pulse_width_us: Ok(100.0),
+            },
+        }),
+    };
+    Inventory {
+        board: BoardFacts {
+            serial: "board-7".into(),
+            model: BOARD_MODELS[0].into(),
+            applet: Hardware::APPLET.into(),
+            sdk_version: "0".into(),
+        },
+        connection: Some(BoardConnection {
+            current: link,
+            highest: link,
+        }),
+        cameras: vec![camera("left", 0), camera("right", 1)],
+    }
+}
+
+fn comparison(settings: &Settings, found: &Inventory, name: &str) -> Comparison {
+    compare(settings, found)
+        .comparisons
+        .into_iter()
+        .find(|item| item.name == name)
+        .unwrap()
+}
+
+#[test]
+fn the_acknowledgement_has_to_use_the_only_board() {
+    let mut settings = session();
+    let index = "recording.acknowledgement_board_index";
+    settings.recording.acknowledgement_board_index = 1;
+    let wrong = comparison(&settings, &inventory(), index);
+    assert!(!wrong.passed);
+    assert_eq!(wrong.actual, 0);
+    assert!(
+        wrong
+            .note
+            .unwrap()
+            .contains("acknowledgement_board_index = 0")
+    );
+    settings.recording.acknowledgement_board_index = 0;
+    assert!(comparison(&settings, &inventory(), index).passed);
+}
+
+#[test]
+fn the_rounded_pulse_must_leave_a_pause_before_the_next_frame() {
+    let mut settings = session();
+    let pulse = "camera1.pulse_width_us";
+    settings.hardware.pulse_width_us = 4999.999;
+    let long = comparison(&settings, &inventory(), pulse);
+    assert!(!long.passed);
+    assert!(long.note.unwrap().contains("5000 us"));
+    settings.hardware.pulse_width_us = 4999.9968;
+    assert!(comparison(&settings, &inventory(), pulse).passed);
+}

@@ -1,6 +1,6 @@
 //! Comparing the hardware that a search has found with a session.
 
-use super::{Comparison, HardwareFindings};
+use super::{Comparison, HardwareFindings, required::BOARD_INDEX};
 use crate::inventory::{has_generator, interface_id, ranges};
 use cam_recorder_camera_protocol::{
     BLACK_LEVEL_STEP, BOARD_MODELS, CAMERA_MODEL, CameraState, EXPOSURE_STEP_US, Fact, FoundCamera,
@@ -56,6 +56,18 @@ pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFinding
             settings,
         };
         comparisons.extend(one.compare(first, found, is_board));
+    }
+    if is_board {
+        // Discovery accepts just one board, the one at index 0.
+        let index = settings.recording.acknowledgement_board_index;
+        let board = Comparison::new(BOARD_INDEX, index, 0, true);
+        comparisons.push(if index == 0 {
+            board
+        } else {
+            board.refused(
+                "there is only one frame grabber. Set recording.acknowledgement_board_index = 0",
+            )
+        });
     }
     let buffers = settings.cameras.values().filter_map(|camera| {
         let buffers = driver_buffers(shape(camera).ok()?, rate_hz);
@@ -243,7 +255,11 @@ impl OneCamera<'_> {
                 // Nobody has compared it then, so the session is not ready.
                 _ => continue,
             };
-            comparisons.push(in_range(name(setting), value, range, step));
+            let mut comparison = in_range(name(setting), value, range, step);
+            if setting == "pulse_width_us" && comparison.passed {
+                comparison = check_pulse(comparison, hardware);
+            }
+            comparisons.push(comparison);
         }
         for (setting, current) in [
             ("reverse_x", &state.settings.reverse_horizontal),
@@ -324,6 +340,21 @@ impl OneCamera<'_> {
             && now.pixel_format.as_deref() == Ok(self.settings.pixel_format.name())
             && now.exposure_time_us == Ok(wanted.exposure_time_us)
     }
+}
+
+/// The board counts ticks of 3.2 ns even when it reports no increment.
+fn check_pulse(width: Comparison, hardware: &Hardware) -> Comparison {
+    const TICK_US: f64 = 0.0032;
+    let applied = (hardware.pulse_width_us / TICK_US).round() * TICK_US;
+    let period = 1e6 / hardware.frame_rate_hz;
+    // The timing checks already explain a pulse that was too long before rounding.
+    if hardware.pulse_width_us >= period || applied < period {
+        return width;
+    }
+    width.refused(format!(
+        "the frame grabber rounds the pulse to {applied} us, leaving no pause in the \
+         {period} us frame period. Reduce hardware.pulse_width_us"
+    ))
 }
 
 /// `step` is what the camera keeps to if it does not tell it.
