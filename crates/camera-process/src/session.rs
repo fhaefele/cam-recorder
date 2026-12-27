@@ -57,9 +57,15 @@ pub struct Shared {
     pub acknowledgement: Sender<Command>,
 }
 
-/// What no driver has to check. It reserves memory for the images before it knows whether
+/// What no driver has to check. It divides by the frame rate. It reserves memory for the images before it knows whether
 /// it gets them. And two names for one camera would share its settings.
 fn check(request: &OpenRequest) -> Result<(), CameraError> {
+    let rate = request.hardware.frame_rate_hz;
+    if !(rate.is_finite() && rate > 0.0) {
+        return Err(CameraError::failed(format_args!(
+            "a frame rate of {rate} Hz is not possible"
+        )));
+    }
     let mut names = BTreeMap::new();
     for (name, camera) in &request.cameras {
         if let Some(other) = names.insert(&camera.hardware_id, name) {

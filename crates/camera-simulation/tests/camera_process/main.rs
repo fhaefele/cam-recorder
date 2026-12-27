@@ -338,6 +338,25 @@ fn a_region_that_no_camera_has_is_refused_before_the_board_is_used() {
     }
 }
 
+#[test]
+fn a_frame_rate_that_is_none_is_refused_before_the_board_is_used() {
+    let bench = Bench::new();
+    let mut recorder = Recorder::start(bench.script());
+    for rate in [f64::INFINITY, f64::NAN, 0.0, -200.0] {
+        let mut wrong = request(1);
+        wrong.hardware.frame_rate_hz = rate;
+        recorder.send(ToCameras::Open(wrong));
+        let FromCameras::Opened(Err(error)) = recorder.next() else {
+            panic!("opened with {rate}");
+        };
+        let expected = format!("a frame rate of {rate} Hz is not possible");
+        assert_eq!(error.to_string(), expected);
+    }
+    assert!(bench.board().log.is_empty());
+    recorder.open(&request(1));
+    close(recorder);
+}
+
 /// One of the two would get the images of the other with the wrong size.
 #[test]
 fn two_names_for_one_camera_are_refused_before_the_board_is_used() {
