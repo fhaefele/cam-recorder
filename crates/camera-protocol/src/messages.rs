@@ -314,7 +314,8 @@ pub struct BoundaryReading {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Deliveries {
-    /// Images in groups that were sent since the start.
+    /// Images since the start that were taken from the driver and are in a message. Those
+    /// that cannot be used count as well, because they have answered a pulse too.
     pub received: u64,
     /// Images that wait in the driver, or that the process has taken and not sent.
     pub queued: Result<u64, CameraError>,
