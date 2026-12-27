@@ -128,13 +128,14 @@ impl Scene {
         path
     }
 
-    /// What the operator gets from a command.
+    /// The first line that the operator gets from a command.
     fn runs(&self, name: &str) -> String {
         let output = Command::new(self.path("bin").join(name))
             .arg("--version")
             .output()
             .unwrap_or_else(|error| panic!("{name} does not start: {error}"));
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        let output = String::from_utf8(output.stdout).unwrap();
+        output.lines().next().unwrap_or_default().to_owned()
     }
 
     fn assert_runs(&self, version: &str) {
@@ -154,7 +155,8 @@ impl Scene {
 }
 
 fn version_script(name: &str, version: &str) -> String {
-    format!("#!/bin/sh\necho '{name} {version}'\n")
+    let commit = commit(version);
+    format!("#!/bin/sh\necho '{name} {version}'\necho 'commit {commit}'\n")
 }
 
 /// An invented commit for each version.

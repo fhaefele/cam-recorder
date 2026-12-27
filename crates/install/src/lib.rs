@@ -89,6 +89,7 @@
 mod choices;
 mod maintenance;
 pub mod manifest;
+pub mod version;
 
 pub use {
     choices::{Channel, Shell},

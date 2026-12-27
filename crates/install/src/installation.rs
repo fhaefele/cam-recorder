@@ -165,8 +165,12 @@ fn make_writable(directory: &Path) -> String {
 #[derive(Debug)]
 pub struct Version {
     pub name: String,
-    /// An error if a file is missing or was changed.
+    /// An error if a file is missing or was changed, or if the programs do not
+    /// belong together.
     pub manifest: Result<Manifest, Error>,
+    /// Whether the programs were asked what they were built from. They are not while
+    /// one of them runs, because that could disturb a recording.
+    pub is_asked: bool,
 }
 
 impl Installation {
@@ -742,7 +746,8 @@ impl Installation {
         let staged = versions.stage(&manifest)?;
         release.copy(&self.disk, &staged)?;
         for name in manifest.commands() {
-            probe::check_command(&staged.join(name), name, &manifest.version)?;
+            let path = staged.join(name);
+            probe::check_command(&path, name, &manifest.version, &manifest.commit)?;
         }
         if let Some(program) = &camera_program
             && let Some(record) = manifest.files.get(CAMERA_PROGRAM)
@@ -876,11 +881,10 @@ impl Installation {
         let _lock = self.lock()?;
         let active = self.check()?;
         let is_active = active.is_some();
-        let versions = self.versions();
         let name = self.version_to_repair(active)?;
         let settings = self.usable_settings()?;
-        let mut change = match versions.verify(&name) {
-            Ok(manifest) => {
+        let mut change = match self.examine(&name) {
+            Ok((manifest, _)) => {
                 let missing = self.switch(&name, !is_active, &manifest, &settings)?;
                 let mut notes: Vec<_> = missing
                     .iter()
@@ -914,6 +918,19 @@ impl Installation {
         Ok(change)
     }
 
+    /// Compares the files of a version with its manifest, and asks its programs
+    /// whether all of them come from the same commit. The second result is whether
+    /// they were asked. While a program runs, that could disturb a recording.
+    fn examine(&self, name: &str) -> Result<(Manifest, bool), Error> {
+        let versions = self.versions();
+        let manifest = versions.verify(name)?;
+        let is_quiet = versions.check_nothing_runs().is_ok();
+        if is_quiet {
+            probe::check_programs(&versions.path(name), &manifest)?;
+        }
+        Ok((manifest, is_quiet))
+    }
+
     fn replace_damaged(
         &self,
         name: &str,
@@ -927,7 +944,9 @@ impl Installation {
         let program = self.versions().path(name).join(CAMERA_PROGRAM);
         let known = read_manifest(&self.versions().path(name)).ok();
         let known = known.and_then(|manifest| manifest.files.get(CAMERA_PROGRAM).cloned());
-        let is_intact = known.is_some_and(|known| is_file_with(&program, &known));
+        let is_intact = known.is_some_and(|known| is_file_with(&program, &known))
+            // It can be intact and not start, after the SDK was replaced.
+            && probe::check_camera_program(&program, parts_of_name(name).0, &build.commit).is_ok();
         let options = Options {
             cameras: if settings.cameras && is_intact {
                 Cameras::Ready(program)
@@ -965,14 +984,13 @@ impl Installation {
 
     /// What [`Self::repair`] would do, one sentence each.
     pub fn plan_repair(&self) -> Result<Vec<String>, Error> {
-        let versions = self.versions();
         let (_lock, active) = self.look()?;
         let is_active = active.is_some();
         let name = self.version_to_repair(active)?;
         let settings = self.usable_settings()?;
         let mut plan = Vec::new();
-        match versions.verify(&name) {
-            Ok(manifest) => {
+        match self.examine(&name) {
+            Ok((manifest, _)) => {
                 plan.extend(plan_commands(&self.commands(&settings), &manifest)?);
                 if !is_active {
                     plan.push(format!("make version {name} active again"));
@@ -1282,9 +1300,16 @@ impl Installation {
                 })
                 .collect(),
             hidden,
-            active: current.map(|name| Version {
-                manifest: versions.verify(&name),
-                name,
+            active: current.map(|name| {
+                let (manifest, is_asked) = match self.examine(&name) {
+                    Ok((manifest, is_asked)) => (Ok(manifest), is_asked),
+                    Err(error) => (Err(error), false),
+                };
+                Version {
+                    name,
+                    manifest,
+                    is_asked,
+                }
             }),
             commands,
             running,

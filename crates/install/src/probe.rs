@@ -4,66 +4,97 @@ use std::{path::Path, time::Duration};
 
 use crate::{
     Error,
-    manifest::{CAMERA_PROGRAM, CameraProgram},
+    manifest::{CAMERA_PROGRAM, CameraProgram, Manifest},
     process::{self, Failure},
+    version::Printed,
 };
 
 /// Enough for a cold disk. No program does anything but print its version.
 const LONGEST_START: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
-/// Runs a program and checks that it calls itself `name` in this version.
-pub(crate) fn check_command(path: &Path, name: &str, version: &str) -> Result<(), Error> {
+/// Runs a program and checks that it calls itself `name` and was built with this
+/// version from this commit.
+pub(crate) fn check_command(
+    path: &Path,
+    name: &str,
+    version: &str,
+    commit: &str,
+) -> Result<(), Error> {
     let output = version_output(path)?;
-    let expected = format!("{name} {version}");
-    if output.lines().next() == Some(&expected) {
+    let printed = Printed::read(&output, name);
+    if printed.is_some_and(|own| own.version == version && own.commit == Some(commit)) {
         return Ok(());
     }
     Err(Error::Program {
         path: path.to_owned(),
-        problem: format!(
-            "it says {:?} instead of {expected:?}",
-            output.lines().next().unwrap_or_default()
-        ),
+        problem: match printed {
+            Some(Printed {
+                version: own,
+                commit: from,
+                ..
+            }) if own == version => other_commit(from, commit),
+            _ => format!(
+                "it says {:?} instead of {:?}",
+                output.lines().next().unwrap_or_default(),
+                format!("{name} {version}")
+            ),
+        },
     })
 }
 
-/// Checks that a camera program was built with the SDK from the same commit as
-/// the recorder.
-///
-/// It prints its name and version, then a line `commit COMMIT` and, if it was
-/// built with the SDK, a line `sdk VERSION`. Other lines come from the library
-/// of the vendor and are ignored.
+fn other_commit(found: Option<&str>, wanted: &str) -> String {
+    format!(
+        "it was built from commit {}, but this version from {wanted}",
+        found.unwrap_or("unknown")
+    )
+}
+
+/// The same for the camera program, which must also be built with the SDK.
 pub(crate) fn check_camera_program(
     path: &Path,
     version: &str,
     commit: &str,
 ) -> Result<CameraProgram, Error> {
     let output = version_output(path)?;
-    let value = |key: &str| {
-        output
-            .lines()
-            .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
-            .map(str::trim)
+    let problem = match Printed::read(&output, CAMERA_PROGRAM) {
+        None => format!("it is not {CAMERA_PROGRAM}"),
+        Some(own) if own.version != version => {
+            format!("it has version {}, but the recorder {version}", own.version)
+        }
+        Some(own) if own.commit != Some(commit) => other_commit(own.commit, commit),
+        Some(own) => match own.sdk {
+            Some(sdk) => {
+                return Ok(CameraProgram {
+                    sdk: sdk.to_owned(),
+                });
+            }
+            None => "it was built without the Framegrabber SDK".to_owned(),
+        },
     };
-    let refuse = |problem: String| {
+    Err(Error::OtherCameraProgram {
+        path: path.to_owned(),
+        problem,
+    })
+}
+
+/// Asks all programs of a version whether they belong together.
+pub(crate) fn check_programs(directory: &Path, manifest: &Manifest) -> Result<(), Error> {
+    for name in manifest.commands() {
+        let path = directory.join(name);
+        check_command(&path, name, &manifest.version, &manifest.commit)?;
+    }
+    let Some(expected) = &manifest.camera_program else {
+        return Ok(());
+    };
+    let path = directory.join(CAMERA_PROGRAM);
+    let found = check_camera_program(&path, &manifest.version, &manifest.commit)?;
+    if found == *expected {
+        Ok(())
+    } else {
         Err(Error::OtherCameraProgram {
-            path: path.to_owned(),
-            problem,
+            path,
+            problem: format!("it says SDK {} instead of {}", found.sdk, expected.sdk),
         })
-    };
-    match (value(CAMERA_PROGRAM), value("commit"), value("sdk")) {
-        (None, ..) => refuse(format!("it is not {CAMERA_PROGRAM}")),
-        (Some(found), ..) if found != version => refuse(format!(
-            "it has version {found}, but the recorder {version}"
-        )),
-        (_, found, _) if found != Some(commit) => refuse(format!(
-            "it was built from commit {}, but the recorder from {commit}",
-            found.unwrap_or("unknown")
-        )),
-        (_, _, None | Some("")) => refuse("it was built without the Framegrabber SDK".to_owned()),
-        (_, _, Some(sdk)) => Ok(CameraProgram {
-            sdk: sdk.to_owned(),
-        }),
     }
 }
 

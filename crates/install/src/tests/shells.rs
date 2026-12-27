@@ -27,7 +27,9 @@ fn release(scene: &Scene, version: &str) -> PathBuf {
     for name in names {
         let script = format!(
             "#!/bin/sh\nif [ \"$1 $2\" = 'self completion' ]; then\n\
-             echo \"echo completed {name} in $3\"\nelse echo '{name} {version}'; fi\n"
+             echo \"echo completed {name} in $3\"\n\
+             else echo '{name} {version}'; echo 'commit {}'; fi\n",
+            commit(version)
         );
         write_program(&release.join(name), &script);
     }

@@ -264,9 +264,15 @@ fn a_release_for_another_computer_is_refused() {
 fn a_program_that_fails_or_has_another_version_is_refused() {
     let scene = Scene::with_old();
     let options = Options::default();
+    let other_commit = version_script("cam-recorder", NEW).replace(&commit(NEW), &commit(OLD));
     for (script, problem) in [
         ("#!/bin/sh\necho 'cam-recorder 9.9.9'\n", "instead of"),
         ("#!/bin/sh\necho broken\nexit 3\n", "printed \"broken\""),
+        (&other_commit, &format!("from commit {}", commit(OLD))),
+        (
+            &format!("#!/bin/sh\necho 'cam-recorder {NEW}'\n"),
+            "from commit unknown",
+        ),
     ] {
         let release = scene.release(NEW);
         write_program(&release.join("cam-recorder"), script);

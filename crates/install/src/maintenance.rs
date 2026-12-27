@@ -300,15 +300,23 @@ mod linux {
         let mut is_good = active.is_some();
         let mut text = active_line(active.as_ref().map(|version| &*version.name));
         let is_installed = active.is_some();
-        if let Some(Version { manifest, .. }) = active {
+        if let Some(Version {
+            manifest, is_asked, ..
+        }) = active
+        {
             let detail = match manifest {
                 Ok(manifest) => {
                     let camera = manifest.camera_program.map_or_else(
                         || "no camera program".to_owned(),
                         |program| format!("camera program for SDK {}", program.sdk),
                     );
+                    let programs = if is_asked {
+                        "and all programs are from this commit"
+                    } else {
+                        "the programs were not started, because one of them runs"
+                    };
                     format!(
-                        "commit {}, {camera}\n  all {} files are intact",
+                        "commit {}, {camera}\n  all {} files are intact, {programs}",
                         manifest.commit,
                         manifest.files.len()
                     )

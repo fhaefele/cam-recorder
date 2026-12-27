@@ -12,7 +12,7 @@ fn main() -> ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() -> ExitCode {
-    use cam_recorder_install::Maintenance;
+    use cam_recorder_install::{Maintenance, version::version};
     use clap::Parser;
 
     /// Install and update the programs of cam-recorder, on Linux
@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     /// On this system only cam-recorder-viewer is available. Replace its file with
     /// the one of the new release.
     #[derive(Parser)]
-    #[command(name = "cam-recorder-install", version)]
+    #[command(name = "cam-recorder-install", version = version())]
     struct Program {
         /// The commands that Linux has, which are all refused here.
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -37,7 +37,7 @@ mod linux {
 
     use cam_recorder_install::{
         CameraArguments, Cameras, ChangeArguments, Channel, Installation, Maintenance, Options,
-        Report, Shell, ShellSetup, Source, ask, finish, plan,
+        Report, Shell, ShellSetup, Source, ask, finish, plan, version::version,
     };
     use clap::{Args, Parser, Subcommand};
 
@@ -50,7 +50,7 @@ mod linux {
     /// with links in ~/.local/bin. No command here opens a camera or changes a
     /// recording or a session file.
     #[derive(Parser)]
-    #[command(name = "cam-recorder-install", version)]
+    #[command(name = "cam-recorder-install", version = version())]
     struct Program {
         #[command(subcommand)]
         command: Command,

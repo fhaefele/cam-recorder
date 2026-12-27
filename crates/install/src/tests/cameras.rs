@@ -21,6 +21,7 @@ cat >"$program" <<END
 echo 'cam-recorder-framegrabber $(cat version)'
 echo 'commit $CAM_RECORDER_COMMIT'
 echo 'sdk $sdk'
+[ -e '$BASLER_FG_SDK_DIR/lib64/library' ]
 END
 chmod +x "$program"
 "#;
@@ -243,6 +244,43 @@ fn a_repair_uses_an_intact_camera_program_again() {
     fs::remove_file(online.scene.active().join(CAMERA_PROGRAM)).unwrap();
     installation.repair().unwrap();
     assert_eq!((builds(), sdk_of_active(&online).is_some()), (2, true));
+}
+
+/// The files are as they were installed, so only the program itself can tell.
+#[test]
+fn a_camera_program_whose_sdk_is_gone_is_built_again() {
+    let online = with_cameras();
+    let installation = online.installation();
+    online.build(&[OLD]);
+    set_good_source(&online, OLD);
+    let options = cameras(Channel::Main);
+    installation.install_from_channel(None, &options).unwrap();
+    let state = || {
+        let active = installation.status().unwrap().active.unwrap();
+        (
+            active.manifest.map_err(|error| error.to_string()),
+            active.is_asked,
+        )
+    };
+    assert!(matches!(state(), (Ok(_), true)));
+    fs::remove_dir_all(online.scene.path("vendor/FramegrabberSDK5.11.5")).unwrap();
+    add_sdk(&online, "5.12.0");
+    let (manifest, _) = state();
+    let error = manifest.unwrap_err();
+    assert!(
+        error.contains("cam-recorder-framegrabber cannot be used"),
+        "{error}"
+    );
+    assert!(installation.plan_repair().unwrap()[0].contains("again, because"));
+
+    // Starting another program could cost a recording images.
+    let recorder = running::Recorder::start(&online.scene.active(), true);
+    assert!(matches!(state(), (Ok(_), false)));
+    drop(recorder);
+
+    installation.repair().unwrap();
+    assert_eq!(sdk_of_active(&online).as_deref(), Some("5.12.0"));
+    assert!(matches!(state(), (Ok(_), true)));
 }
 
 #[test]
