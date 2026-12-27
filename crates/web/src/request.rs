@@ -20,13 +20,15 @@ pub enum Method {
     Other,
 }
 
-/// A request without a body.
+/// One HTTP request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub method: Method,
     /// As sent. Nothing in it is decoded.
     pub path: String,
     pub query: Query,
+    /// Only POST /api/tuning can carry JSON. The route checks its contents.
+    pub body: Vec<u8>,
 }
 
 /// The decoded fields after the `?`. No name occurs twice.
@@ -91,31 +93,42 @@ pub(crate) enum Refusal {
 const MALFORMED: Refusal = Refusal::Status(400, "malformed request");
 const TOO_LONG: Refusal = Refusal::Status(431, "request is too long");
 
-pub(crate) fn read(mut stream: &TcpStream) -> Result<Request, Refusal> {
+pub(crate) fn read(stream: &TcpStream) -> Result<Request, Refusal> {
     let end = Instant::now() + READ_TIME;
     let mut head = Vec::new();
+    loop {
+        let mut block = [0; 4096];
+        let count = read_before(stream, &mut block, end)?;
+        head.extend_from_slice(&block[..count]);
+        if let Some((mut request, size)) = parse(&head)? {
+            let mut used = request.body.len();
+            request.body.resize(size, 0);
+            while used < size {
+                used += read_before(stream, &mut request.body[used..], end)?;
+            }
+            return Ok(request);
+        }
+    }
+}
+
+fn read_before(mut stream: &TcpStream, block: &mut [u8], end: Instant) -> Result<usize, Refusal> {
     loop {
         let remaining = end.saturating_duration_since(Instant::now());
         // A timeout of zero would mean to wait without end.
         if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
             return Err(Refusal::Silent);
         }
-        let mut block = [0; 4096];
-        let count = match stream.read(&mut block) {
+        match stream.read(block) {
             Ok(0) => return Err(Refusal::Silent),
-            Ok(count) => count,
+            Ok(count) => return Ok(count),
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return Err(Refusal::Silent),
-        };
-        head.extend_from_slice(&block[..count]);
-        if let Some(request) = parse(&head)? {
-            return Ok(request);
         }
     }
 }
 
-/// Nothing if the request is not complete yet.
-fn parse(head: &[u8]) -> Result<Option<Request>, Refusal> {
+/// The complete head, any body bytes already read and the expected body size.
+fn parse(head: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut parsed = httparse::Request::new(&mut headers);
     let status = parsed.parse(head).map_err(|error| match error {
@@ -167,24 +180,49 @@ fn parse(head: &[u8]) -> Result<Option<Request>, Refusal> {
             "only pages from this machine may use the viewer",
         ));
     }
-    let has_body = header("content-length")?.is_some_and(|length| length != "0");
-    if has_body || header("transfer-encoding")?.is_some() {
-        return Err(Refusal::Status(
-            413,
-            "requests with a body are not accepted",
-        ));
-    }
     let target = parsed.path.unwrap_or_default();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    Ok(Some(Request {
-        method: match parsed.method {
-            Some("GET") => Method::Get,
-            Some("POST") => Method::Post,
-            _ => Method::Other,
+    let size = header("content-length")?.unwrap_or("0");
+    let refused = Refusal::Status(413, "request body not allowed");
+    if header("transfer-encoding")?.is_some() {
+        return Err(refused);
+    }
+    let (body, size) = if parsed.method == Some("POST") && target == "/api/tuning" {
+        let content = header("content-type")?.ok_or(MALFORMED)?;
+        if !(content.eq_ignore_ascii_case("application/json")
+            || content.eq_ignore_ascii_case("application/json; charset=utf-8"))
+            || header("content-encoding")?.is_some()
+            || !size.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(MALFORMED);
+        }
+        let size = size.parse::<usize>().map_err(|_| MALFORMED)?;
+        if size > 32 << 10 {
+            return Err(Refusal::Status(413, "tuning command is too long"));
+        }
+        let body = &head[length..];
+        if size == 0 || body.len() > size {
+            return Err(MALFORMED);
+        }
+        (body.to_vec(), size)
+    } else if size == "0" {
+        (Vec::new(), 0)
+    } else {
+        return Err(refused);
+    };
+    Ok(Some((
+        Request {
+            body,
+            method: match parsed.method {
+                Some("GET") => Method::Get,
+                Some("POST") => Method::Post,
+                _ => Method::Other,
+            },
+            path: path.to_owned(),
+            query: Query::parse(query).ok_or(Refusal::Status(400, "malformed address"))?,
         },
-        path: path.to_owned(),
-        query: Query::parse(query).ok_or(Refusal::Status(400, "malformed address"))?,
-    }))
+        size,
+    )))
 }
 
 /// Closing a connection with unread data can discard the answer on its way.
@@ -204,12 +242,12 @@ pub(crate) fn discard_rest(mut stream: &TcpStream) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn get(target: &str, headers: &str) -> Result<Option<Request>, Refusal> {
+    fn get(target: &str, headers: &str) -> Result<Option<(Request, usize)>, Refusal> {
         let head = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:80\r\n{headers}\r\n");
         parse(head.as_bytes())
     }
 
-    fn status(result: Result<Option<Request>, Refusal>) -> u16 {
+    fn status(result: Result<Option<(Request, usize)>, Refusal>) -> u16 {
         match result {
             Err(Refusal::Status(status, _)) => status,
             other => panic!("{other:?}"),
@@ -219,7 +257,7 @@ mod tests {
     #[test]
     fn fields_are_decoded_and_paths_are_not() {
         let request = get("/a%2Fb?name=%7B%22x%22%3A1%7D+%C3%A5&empty&last=1", "");
-        let request = request.unwrap().unwrap();
+        let (request, _) = request.unwrap().unwrap();
         assert_eq!(request.method, Method::Get);
         assert_eq!(request.path, "/a%2Fb");
         assert_eq!(request.query.get("name"), Some("{\"x\":1} å"));
@@ -273,6 +311,38 @@ mod tests {
         assert_eq!(status(parse(b"\x16\x03\x01\x02\x00\x01\x00")), 400);
         assert!(get("/", "Content-Length: 0\r\n").unwrap().is_some());
         assert_eq!(parse(b"GET / HTTP/1.1\r\nHost: 127").unwrap(), None);
+    }
+
+    #[test]
+    fn only_tuning_accepts_a_bounded_json_body_after_access_checks() {
+        let post = |target: &str, headers: &str| {
+            let text = format!("POST {target} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n");
+            parse(text.as_bytes())
+        };
+        let target = "/api/tuning";
+        let valid = "Content-Type: application/json\r\nContent-Length: 32768\r\n";
+        let (request, size) = post(target, valid).unwrap().unwrap();
+        assert_eq!((request.body, size), (vec![], 32768));
+        let head = format!("POST {target} HTTP/1.1\r\nHost: localhost\r\n{valid}\r\n{{}}");
+        assert_eq!(parse(head.as_bytes()).unwrap().unwrap().0.body, b"{}");
+        assert_eq!(status(post("/api/live", valid)), 413);
+        assert_eq!(status(get(target, valid)), 413);
+        for extra in ["Origin: http://example.org", "Sec-Fetch-Site: cross-site"] {
+            assert_eq!(status(post(target, &format!("{extra}\r\n{valid}"))), 403);
+        }
+        for extra in [
+            "Content-Length: 1",
+            "Content-Type: text/plain",
+            "Transfer-Encoding: chunked",
+            "Content-Encoding: gzip",
+        ] {
+            assert!(post(target, &format!("{extra}\r\n{valid}")).is_err());
+        }
+        for length in ["0", "+1", "-1", "1, 1", "32769", "18446744073709551616"] {
+            assert!(post(target, &valid.replace("32768", length)).is_err());
+        }
+        assert!(post(target, &valid.replace("application/json", "text/plain")).is_err());
+        assert!(post(target, "").is_err());
     }
 
     /// It can arrive in one piece or in many.

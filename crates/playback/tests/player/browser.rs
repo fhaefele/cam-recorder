@@ -60,6 +60,7 @@ impl Browser {
             method,
             path: path.into(),
             query,
+            body: Vec::new(),
         };
         self.player.answer(&request).unwrap()
     }
