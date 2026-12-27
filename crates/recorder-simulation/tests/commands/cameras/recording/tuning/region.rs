@@ -39,7 +39,8 @@ fn images(rig: &Rig, width: u32, height: u32) -> Value {
         cameras[1]["region"],
         json!({"x":0,"y":0,"width":80,"height":60})
     );
-    assert_eq!(page.state["status"]["state"], "tuning");
+    // The state publication can lag behind the first restored image.
+    live::until(&mut page, "tuning");
     header["generation"].clone()
 }
 
@@ -140,19 +141,19 @@ fn history(rig: &Rig, log: &[Value]) {
 #[test]
 fn ending_region_edit_restores_the_crop_and_lock_starts_a_fresh_recording() {
     let rig = cropped(vec![]);
-    let (mut screen, _terminal, mut child, _) = rig.armed_keyboard(None);
+    let (mut screen, _terminal, mut recorder, _) = rig.guarded_keyboard(None);
     let original = fs::read(&rig.session.config).unwrap();
-    let edit = Edit::start(&rig, &mut child, &mut screen);
+    let edit = Edit::start(&rig, recorder.child(), &mut screen);
     edit.tab.send("end-region-edit");
-    rig.wait_for_event(&mut child, "startup", 2);
+    rig.wait_for_event(recorder.child(), "startup", 2);
     edit.restored(&rig, &mut screen, &edit.tab.completed("end-region-edit"));
 
     edit.tab.send("lock");
     edit.tab.wait("lock", |s| s["phase"] == "Locked");
     press(&mut screen);
     wait_for(&rig.session, "capacity-released");
-    signal(&child, Signal::INT);
-    let last = rig.finish(child, 0);
+    signal(recorder.child(), Signal::INT);
+    let last = rig.finish(recorder.into_child(), 0);
     assert_eq!(last["summary"]["saved_valid"], 1);
     assert_eq!(last["summary"]["rejected"], 2);
     assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 1);
@@ -175,15 +176,15 @@ fn loss_during_region_edit_recovers_the_crop_with_recording_disabled() {
         camera: CameraName::ALL[0],
         pulse: 80,
     }]);
-    let (mut screen, _terminal, mut child, _) = rig.armed_keyboard(None);
-    let edit = Edit::start(&rig, &mut child, &mut screen);
-    rig.wait_for_event(&mut child, "recovery-complete", 1);
+    let (mut screen, _terminal, mut recorder, _) = rig.guarded_keyboard(None);
+    let edit = Edit::start(&rig, recorder.child(), &mut screen);
+    rig.wait_for_event(recorder.child(), "recovery-complete", 1);
     let status = edit
         .tab
         .wait("edit-region", |s| s["cameras"]["state"] == "Verified");
     edit.restored(&rig, &mut screen, &status);
-    signal(&child, Signal::INT);
-    let last = rig.finish(child, 0);
+    signal(recorder.child(), Signal::INT);
+    let last = rig.finish(recorder.into_child(), 0);
     assert_eq!(last["summary"]["accepted"], 0);
     assert_eq!(last["summary"]["rejected"], 2);
     assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 0);
