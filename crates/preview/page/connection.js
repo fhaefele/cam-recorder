@@ -39,9 +39,13 @@ export class Connection {
     this.imageProblem = null;
     this.isDrawing = false;
     this.isOver = false;
-    // A tab in the background asks for nothing, and that is no silence.
+    // A tab in the background asks for nothing, and that is no silence. But a
+    // connection that was lost before stays lost.
+    let left = null;
     document.addEventListener('visibilitychange', () => {
-      if (this.answered !== null) this.answered = performance.now();
+      const now = performance.now();
+      if (document.hidden) left = now;
+      else if (left !== null && this.answered !== null) this.answered += now - Math.max(left, this.answered);
     });
   }
 

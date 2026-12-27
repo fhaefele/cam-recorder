@@ -217,6 +217,15 @@ fn a_lost_connection_claims_no_outcome_and_a_new_session_starts_afresh() {
         gap.starts_with("Not live · disconnected · last image "),
         "{gap}"
     );
+    // Another tab for a moment brings no news from the recorder.
+    browser.run(
+        "for (const isHidden of [true, false]) {
+           Object.defineProperty(document, 'hidden', {value: isHidden, configurable: true});
+           document.dispatchEvent(new Event('visibilitychange'));
+         } 0",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(text(&mut browser, "#status"), expected);
     drop(recorder.finish());
 
     let cameras = [(2, 32, 32, 0), (3, 32, 32, 0), (4, 32, 32, 0)];
