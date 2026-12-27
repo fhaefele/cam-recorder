@@ -158,6 +158,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-tuning"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "proptest",
+]
+
+[[package]]
 name = "cam-recorder-viewer"
 version = "1.0.0-dev"
 dependencies = [
