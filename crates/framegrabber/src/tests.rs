@@ -473,8 +473,13 @@ fn installed() -> Fake {
     for (camera, (port, dma)) in fake.state().cameras.iter_mut().zip([(3, 0), (1, 2)]) {
         (camera.port, camera.dma) = (port, dma);
     }
-    for (channel, first) in [(0, 0), (2, 500)] {
-        let base = f64::from(first);
+    set_up_cameras(&fake, &[0, 2]);
+    fake
+}
+
+fn set_up_cameras(fake: &Fake, channels: &[u32]) {
+    for &channel in channels {
+        let base = f64::from(channel) * 250.0;
         fake.put(channel, p::SENSOR_WIDTH, 2448);
         fake.put(channel, p::SENSOR_HEIGHT, 2048);
         // The limits that a region of 1024 x 768 leaves.
@@ -508,7 +513,73 @@ fn installed() -> Fake {
         // What a real board has after it was opened.
         fake.put_unlisted(channel, p::LINK_TRIGGER_SOURCE, 0);
     }
-    fake
+}
+
+#[test]
+fn a_search_leaves_time_for_the_other_three_cameras() {
+    let fake = Fake::new(&["a", "b", "c", "d"]);
+    set_up_cameras(&fake, &[0, 1, 2, 3]);
+    for channel in 0..4 {
+        fake.state().xml.insert(channel, description(&["Mono10"]));
+        fake.put(channel, p::TRIGGER_STATE, TriggerState::SyncStop);
+    }
+    let start = Instant::now();
+    let search = |delay| {
+        fake.state().calls.clear();
+        // Each read, including the description and limits, advances the clock.
+        let now = || {
+            let mut time = start;
+            for call in &fake.state().calls {
+                time += if call.split_whitespace().nth(1) == Some("3") {
+                    delay
+                } else {
+                    Duration::from_millis(5)
+                };
+            }
+            time
+        };
+        let found = crate::discovery::inventory_at(&fake, None, now);
+        assert!(now() - start < SHORT_RUN_LIMIT / 2, "{:?}", now() - start);
+        found.cameras
+    };
+    let healthy = search(Duration::from_millis(5));
+    // Even successful reads must stop when they take too long together.
+    let slow = search(Duration::from_millis(250));
+    assert_eq!(slow[1..], healthy[1..]);
+    let state = slow[0].state.as_ref().unwrap();
+    assert_eq!(state.settings.width, Ok(1024));
+    let reason = state
+        .trigger
+        .pulse_width_us
+        .as_ref()
+        .unwrap_err()
+        .to_string();
+    assert!(reason.contains("too slowly"), "{reason}");
+
+    fake.state().unreadable = [
+        p::LINK_CONFIGURATION_STATUS.name(),
+        p::OFFSET_X.name(),
+        p::OFFSET_Y.name(),
+        p::WIDTH.name(),
+    ]
+    .map(|name| (3, name))
+    .to_vec();
+    for delay in [Duration::from_secs(1), Duration::ZERO] {
+        let dead = search(delay);
+        assert_eq!(dead[1..], healthy[1..]);
+        let state = dead[0].state.as_ref().unwrap();
+        let reason = state.settings.height.as_ref().unwrap_err().to_string();
+        let cause = if delay.is_zero() {
+            "first three"
+        } else {
+            "too slowly"
+        };
+        assert!(
+            reason.contains("not read") && reason.contains(cause),
+            "{reason}"
+        );
+        assert!(state.pixel_formats.is_err() && state.ranges.gamma.is_err());
+    }
 }
 
 #[test]
