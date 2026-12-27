@@ -313,7 +313,7 @@ impl Installation {
             (Some(name), true) => Ok(name),
             (None, _) => Err(self.not_installed()),
             (Some(_), false) => Err(Error::Choice(
-                "it is not known which version was active. An update installs the newest one"
+                "it is not known which version was active. Name a release with --version"
                     .to_owned(),
             )),
         }
@@ -339,7 +339,9 @@ impl Installation {
 
     /// Whether nothing is installed yet.
     pub fn is_empty(&self) -> Result<bool, Error> {
-        Ok(self.versions().current()?.is_none())
+        Ok(self
+            .installed(self.versions().current()?.as_deref())?
+            .is_empty())
     }
 
     /// The shells of this computer that are not set up yet.
@@ -415,11 +417,13 @@ impl Installation {
         // What cannot be used is refused before anything is changed.
         let release = Release::open(release)?;
         self.change_first(|before| {
+            let installed = self.installed(before)?;
             let mut change = self.install_from(&release, options, before)?;
-            let new = release.manifest();
-            change
-                .notes
-                .extend(before.and_then(|before| older_note(new, before)));
+            change.notes.extend(
+                installed
+                    .iter()
+                    .filter_map(|name| older_note(release.manifest(), name)),
+            );
             Ok(change)
         })
     }
@@ -1219,7 +1223,9 @@ impl Installation {
                 .collect(),
             hidden,
             active: current.map(|name| {
-                let (manifest, is_asked) = match self.examine(&name) {
+                let checked = running::check_lock(&self.root, &versions.path(&name))
+                    .and_then(|()| self.examine(&name));
+                let (manifest, is_asked) = match checked {
                     Ok((manifest, is_asked)) => (Ok(manifest), is_asked),
                     Err(error) => (Err(error), false),
                 };

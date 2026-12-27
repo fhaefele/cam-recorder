@@ -40,16 +40,7 @@ impl InstalledVersion {
         let Some(root) = installation_root(directory) else {
             return Ok(None);
         };
-        let lock = root.join(LOCK);
-        if !is_empty_file(&lock) {
-            return Err(Error::Damaged {
-                version: directory.display().to_string(),
-                problem: format!(
-                    "{} is missing or invalid. Run the installer again",
-                    lock.display()
-                ),
-            });
-        }
+        check_lock(root, directory)?;
         Ok(Some(Self {
             manifest: read_manifest(directory)?,
             directory: directory.to_owned(),
@@ -78,6 +69,20 @@ impl InstalledVersion {
             })
         }
     }
+}
+
+pub(crate) fn check_lock(root: &Path, directory: &Path) -> Result<(), Error> {
+    let lock = root.join(LOCK);
+    if !is_empty_file(&lock) {
+        return Err(Error::Damaged {
+            version: directory.display().to_string(),
+            problem: format!(
+                "{} is missing or invalid. Run the installer again",
+                lock.display()
+            ),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn this_program() -> Result<PathBuf, Error> {

@@ -375,3 +375,17 @@ fn a_missing_lock_does_not_turn_an_installed_recorder_into_a_development_one() {
     assert!(matches!(error, Error::Damaged { .. }), "{error}");
     assert!(error.to_string().contains("lock"), "{error}");
 }
+
+#[test]
+fn status_reports_a_lost_lock_without_recreating_it() {
+    let scene = Scene::with_old();
+    let lock = scene.root().join("lock");
+    fs::remove_file(&lock).unwrap();
+    let version = scene.installation().status().unwrap().active.unwrap();
+    let error = version.manifest.unwrap_err();
+    assert!(matches!(error, Error::Damaged { .. }), "{error}");
+    assert!(!lock.exists());
+    scene.installation().repair().unwrap();
+    assert!(lock.exists());
+    scene.assert_runs(OLD);
+}

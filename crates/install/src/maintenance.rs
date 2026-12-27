@@ -214,12 +214,11 @@ mod linux {
         if !arguments.check && !arguments.change.dry_run {
             return Ok(changed(installation.update(version, &options)?));
         }
-        let found = installation.find_update(version.as_deref(), &options)?;
         if arguments.check {
+            let found = installation.find_update(version.as_deref(), &options)?;
             return Ok((update_line(&found, &arguments.command(program)), true));
         }
-        let source = crate::Source::Channel(version);
-        Ok(plan(&installation.plan_install(&source, &options)?))
+        Ok(plan(&installation.plan_update(version, &options)?))
     }
 
     impl UpdateArguments {

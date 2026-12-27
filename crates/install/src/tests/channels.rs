@@ -1000,3 +1000,46 @@ fn a_repair_explains_how_to_keep_the_installed_sdk() {
     }
     scene.installation().repair().unwrap();
 }
+
+#[test]
+fn an_update_preview_can_restore_the_only_version_without_current() {
+    #[derive(clap::Parser)]
+    struct Program {
+        #[command(flatten)]
+        arguments: UpdateArguments,
+    }
+    let scene = Scene::with_old();
+    fs::remove_file(scene.root().join("current")).unwrap();
+    offer_release(&scene, OLD, &commit(OLD));
+    let arguments =
+        <Program as clap::Parser>::parse_from(["update", "--dry-run", "--version", OLD]).arguments;
+    let installation = scene.installation();
+    let (plan, _) = maintenance::update(&installation, &arguments, "cam-recorder self").unwrap();
+    assert!(plan.contains("active again"), "{plan}");
+    assert!(!scene.root().join("current").is_symlink());
+    installation
+        .update(Some(OLD.to_owned()), &Options::default())
+        .unwrap();
+    scene.assert_runs(OLD);
+}
+
+#[test]
+fn a_named_file_still_warns_of_a_downgrade_after_losing_current() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    let options = Options::default();
+    installation.install(&scene.release(NEW), &options).unwrap();
+    fs::remove_file(scene.root().join("current")).unwrap();
+    let old = scene.release(OLD);
+    let plan = installation
+        .plan_install(&Source::File(old.clone()), &options)
+        .unwrap();
+    let change = installation.install(&old, &options).unwrap();
+    for notes in [plan, change.notes] {
+        assert!(
+            notes.iter().any(|note| note.contains("older than")),
+            "{notes:?}"
+        );
+    }
+    scene.assert_runs(OLD);
+}

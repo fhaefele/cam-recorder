@@ -14,8 +14,28 @@ use crate::{
 impl Installation {
     /// What [`Self::install`] would do, one sentence each.
     pub fn plan_install(&self, source: &Source, options: &Options) -> Result<Vec<String>, Error> {
+        self.plan_change(source, options, true)
+    }
+
+    pub(crate) fn plan_update(
+        &self,
+        version: Option<String>,
+        options: &Options,
+    ) -> Result<Vec<String>, Error> {
+        self.plan_change(&Source::Channel(version), options, false)
+    }
+
+    fn plan_change(
+        &self,
+        source: &Source,
+        options: &Options,
+        allow_first: bool,
+    ) -> Result<Vec<String>, Error> {
         let (_lock, before) = self.look()?;
         let before = before.as_deref();
+        if !allow_first && self.installed(before)?.is_empty() {
+            return Err(self.not_installed());
+        }
         let wanted = match source {
             Source::File(path) => return self.plan_file(path, options, before),
             Source::Loaded(path) => Wanted::Loaded(path),
@@ -95,9 +115,8 @@ impl Installation {
         plan.extend(note.map(|note| format!("say that {note}")));
         let release = Release::open(path)?;
         let manifest = release.manifest();
-        let older = before.and_then(|before| older_note(manifest, before));
-        plan.extend(older.map(|note| format!("go on, although {note}")));
         for name in self.installed(before)? {
+            plan.extend(older_note(manifest, &name).map(|note| format!("go on, although {note}")));
             let note = self.check_nothing_is_lost(&name, manifest)?;
             plan.extend(note.map(|note| format!("go on, although {note}")));
         }
