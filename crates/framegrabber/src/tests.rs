@@ -88,7 +88,7 @@ fn every_setting_is_written_in_the_order_that_the_camera_needs() {
     fake.put(1, p::TRIGGER_ACTIVATION, "AnyEdge".to_owned());
     let (_cameras, opened) = open(&fake).unwrap_or_else(|failure| panic!("{}", failure.error));
     let calls = fake.state().calls.clone();
-    assert_eq!(calls[0], r#"open Some("00ab12") ["9002", "10001"]"#);
+    assert_eq!(calls[1], r#"open Some("00ab12") ["9002", "10001"]"#);
     let writes = |channel: u32| {
         let start = format!("write {channel} ");
         let writes = calls.iter().filter_map(|call| call.strip_prefix(&start));
@@ -184,7 +184,10 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
     assert!(open(&fake).is_ok());
     let calls = fake.state().calls.clone();
     let mut accepted = BTreeMap::<_, Vec<String>>::new();
-    for (number, call) in calls.iter().enumerate().skip(1) {
+    for (number, call) in calls.iter().enumerate() {
+        if call.starts_with("open") {
+            continue;
+        }
         for trouble in [Trouble::Error, Trouble::OtherValue] {
             let fake = fresh();
             fake.state().trouble = Some((number, trouble));
@@ -759,12 +762,12 @@ fn a_cleanup_tries_every_step_and_reports_each() {
         calls,
         [
             "open None []",
-            "front GPIO bank 0",
             "write 0 TriggerState SyncStop",
             "write 1 TriggerState SyncStop",
             "write 0 TriggerOutSelectFrontGPO0 GND",
             "write 0 TriggerOutSelectFrontGPO1 GND",
             "close 0",
+            "front GPIO bank 0",
         ]
     );
     for number in 1..calls.len() {
@@ -777,14 +780,49 @@ fn a_cleanup_tries_every_step_and_reports_each() {
             report.acknowledgement_low.is_err(),
             report.released.is_err(),
         ];
-        // Without the first answer nobody knows what ground means.
+        // Without the last answer nobody knows what ground means.
         let expected = [
-            [1, 2, 3, 4].contains(&number),
-            [1, 5].contains(&number),
-            number == 6,
+            [1, 2, 3, 6].contains(&number),
+            [4, 6].contains(&number),
+            number == 5,
         ];
         assert_eq!(failed, expected, "{}", calls[number]);
     }
+}
+
+/// The vendor's tool crashes too often while this process has the board open. A start reads the
+/// bank before, and whoever makes the outputs safe does that first.
+#[test]
+fn the_bank_is_read_once_and_never_while_the_board_is_open() {
+    let bank = "front GPIO bank 0";
+    let order = |fake: &Fake| {
+        let calls = fake.state().calls.clone();
+        let short = calls.iter().map(|call| call.split(' ').next().unwrap());
+        let steps = short.filter(|step| ["open", "close", "front"].contains(step));
+        assert_eq!(calls.iter().filter(|call| *call == bank).count(), 1);
+        steps.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let fake = Fake::new(&SERIALS);
+    let _cameras = cameras(&fake);
+    assert_eq!(order(&fake), ["front", "open"]);
+
+    let fake = Fake::new(&SERIALS);
+    fake.state().bank.outputs = "in";
+    error(open(&fake));
+    assert_eq!(order(&fake), ["front", "open", "close"]);
+
+    let fake = Fake::new(&SERIALS);
+    fake.state().open_error = Some((Error::AmbiguousCameras, OutputState::Grounded));
+    error(open(&fake));
+    assert_eq!(order(&fake), ["front", "open"]);
+
+    let fake = installed();
+    assert!(Driver::new(fake.clone()).discover().found.is_ok());
+    assert_eq!(order(&fake), ["open", "close", "front"]);
+
+    let fake = Fake::new(&SERIALS);
+    assert!(Driver::new(fake.clone()).clean_up().outputs_are_safe());
+    assert_eq!(order(&fake), ["open", "close", "front"]);
 }
 
 /// Both end themselves after [`SHORT_RUN_LIMIT`], whatever they have found until then. The
@@ -809,7 +847,7 @@ fn a_slow_reading_of_the_bank_leaves_a_search_and_a_cleanup_time_to_report() {
             let longest = state.longest_bank_read;
             assert!(longest > Duration::from_secs(2));
             // The opening has used some of the time already.
-            assert!(longest + opening <= SHORT_RUN_LIMIT - Duration::from_secs(2));
+            assert!(longest + opening <= SHORT_RUN_LIMIT - Duration::from_secs(1));
             // All cameras are known before.
             let bank = state
                 .calls

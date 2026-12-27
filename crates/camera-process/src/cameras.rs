@@ -20,8 +20,9 @@ pub trait CameraDriver: Send + 'static {
 
     /// Finds the board and the cameras and applies all settings.
     ///
-    /// Stopping the pulses and lowering the acknowledgement comes first, before it
-    /// looks for the cameras, because an earlier process may have left both on. If the
+    /// Stopping the pulses and lowering the acknowledgement is the first thing that it does
+    /// with the board, before it looks for the cameras, because an earlier process may have
+    /// left both on. Only what cannot be asked while the board is open comes before. If the
     /// recorder ends in the meantime, the process waits for this call up to
     /// [`LONGEST_OPENING`](Self::LONGEST_OPENING).
     ///

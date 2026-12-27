@@ -30,9 +30,10 @@ use crate::{
 
 /// The part of an opening that the library does. With two cameras it takes about 2 s.
 const BOARD_AND_CAMERAS: Duration = Duration::from_secs(10);
-/// What a search or a cleanup keeps of its time to give the board back and to report. Without
-/// that the process would end itself, and the cameras that it has found would be lost.
-const GIVING_BACK: Duration = Duration::from_secs(2);
+/// What a search or a cleanup keeps of its time to report, after the board was given back and
+/// the bank was read. Without that the process would end itself, and the cameras that it has
+/// found would be lost.
+const REPORTING: Duration = Duration::from_secs(1);
 /// The board that the library opens, as the number for the vendor's tool. A cleanup and a
 /// discovery have no settings that could name it.
 const OPENED_BOARD: u64 = 0;
@@ -69,13 +70,12 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let board = board_serial(&request.hardware.board_serial);
         let cameras = request.cameras.values();
         let serials: Vec<_> = cameras.map(|camera| camera.hardware_id.clone()).collect();
+        let bank = self.check_bank(request.front_gpio_board_index, gpio_bank::LONGEST_READ);
         // This stops the generators and puts both outputs to ground before it searches
-        // the cameras.
-        let index = request.front_gpio_board_index;
+        // the cameras. It is done with a wrong or unknown bank as well, because an earlier
+        // process may have left an output on.
         let opened = self.installation.open(Some(&board), &serials);
-        let grabber =
-            opened.map_err(|failure| self.not_opened(failure, index, gpio_bank::LONGEST_READ))?;
-        let bank = self.check_bank(index, gpio_bank::LONGEST_READ);
+        let grabber = opened.map_err(|failure| not_opened(failure, || bank.clone()))?;
         let channels = Channels::new(&grabber, request);
         match self.set_up(&grabber, &channels, request, &bank) {
             Ok((opened, generator)) => {
@@ -84,7 +84,7 @@ impl<I: Installation> CameraDriver for Driver<I> {
             }
             Err(error) => Err(OpenFailure {
                 error,
-                released: Some(Box::new(give_back(grabber, &channels, bank))),
+                released: Some(Box::new(judged(give_back(grabber, &channels), bank))),
             }),
         }
     }
@@ -95,16 +95,15 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let begin = Instant::now();
         match self.installation.open(None, &[]) {
             Ok(grabber) => {
-                // First, because the tool for the bank can take long.
                 let found = Ok(discovery::inventory(&grabber, connection));
-                let bank = self.check_bank(OPENED_BOARD, time_for_bank(begin));
+                let report = give_back(grabber, &Channels::default());
                 Discovery {
                     found,
-                    released: Some(give_back(grabber, &Channels::default(), bank)),
+                    released: Some(judged(report, self.bank_after(begin))),
                 }
             }
             Err(failure) => {
-                let failure = self.not_opened(failure, OPENED_BOARD, time_for_bank(begin));
+                let failure = not_opened(failure, || self.bank_after(begin));
                 Discovery {
                     found: Err(failure.error),
                     released: failure.released.map(|report| *report),
@@ -117,11 +116,12 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let begin = Instant::now();
         match self.installation.open(None, &[]) {
             Ok(grabber) => {
-                let bank = self.check_bank(OPENED_BOARD, time_for_bank(begin));
-                give_back(grabber, &Channels::default(), bank)
+                // Nothing comes before this, because the outputs may be on.
+                let report = give_back(grabber, &Channels::default());
+                judged(report, self.bank_after(begin))
             }
             Err(failure) => {
-                let failure = self.not_opened(failure, OPENED_BOARD, time_for_bank(begin));
+                let failure = not_opened(failure, || self.bank_after(begin));
                 let unknown = || Err(failure.error.clone());
                 failure.released.map_or_else(
                     || ReleaseReport {
@@ -236,6 +236,9 @@ impl<I: Installation> Driver<I> {
     }
 
     /// Fails unless an output that is set to ground is known to be low.
+    ///
+    /// Call this only while the board is not open in this process. The vendor's tool crashes
+    /// much more often then.
     fn check_bank(&self, board_index: u64, longest: Duration) -> Result<(), CameraError> {
         let bank = self.installation.front_gpio_bank(board_index, longest)?;
         if bank != GpioBank::REQUIRED {
@@ -247,23 +250,11 @@ impl<I: Installation> Driver<I> {
         Ok(())
     }
 
-    /// The library has given back what it could.
-    fn not_opened(&self, failure: NotOpened, board_index: u64, longest: Duration) -> OpenFailure {
-        let mut failure = not_opened(failure);
-        if let Some(report) = &mut failure.released
-            && report.outputs_are_safe()
-        {
-            let bank = self.check_bank(board_index, longest);
-            report.triggers_stopped = bank.clone();
-            report.acknowledgement_low = bank;
-        }
-        failure
+    /// [`Self::check_bank`] with the time that is left in a search or a cleanup that began then.
+    fn bank_after(&self, begin: Instant) -> Result<(), CameraError> {
+        let left = (SHORT_RUN_LIMIT - REPORTING).saturating_sub(begin.elapsed());
+        self.check_bank(OPENED_BOARD, left)
     }
-}
-
-/// What is left for it in a search or a cleanup that began then.
-fn time_for_bank(begin: Instant) -> Duration {
-    (SHORT_RUN_LIMIT - GIVING_BACK).saturating_sub(begin.elapsed())
 }
 
 fn check_reference(grabber: &impl FrameGrabber, channels: &Channels) -> Result<(), CameraError> {
@@ -402,21 +393,27 @@ fn slow_link(name: CameraName, facts: &CameraFacts) -> Option<String> {
     })
 }
 
-/// Makes the outputs safe and gives the board back. Tries every step. With another `bank`
-/// than the required one, ground is written as well, but it proves no level.
-fn give_back(
-    grabber: impl FrameGrabber,
-    channels: &Channels,
-    bank: Result<(), CameraError>,
-) -> ReleaseReport {
+/// Puts the outputs to ground and gives the board back. Tries every step. Only [`judged`] says
+/// whether ground is low.
+fn give_back(grabber: impl FrameGrabber, channels: &Channels) -> ReleaseReport {
     let triggers_stopped = stop_generators(&grabber).and(ground_trigger_output(&grabber));
     let acknowledgement_low = grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_1, FrontOutput::Ground);
     let released = grabber.close();
     let done = |result: Result<(), Error>| result.map_err(|error| channels.error(error));
     ReleaseReport {
-        triggers_stopped: done(triggers_stopped).and(bank.clone()),
-        acknowledgement_low: done(acknowledgement_low).and(bank),
+        triggers_stopped: done(triggers_stopped),
+        acknowledgement_low: done(acknowledgement_low),
         released: done(released),
+    }
+}
+
+/// The report about outputs at ground. With another `bank` than the required one, or an unknown
+/// one, that proves no level.
+fn judged(report: ReleaseReport, bank: Result<(), CameraError>) -> ReleaseReport {
+    ReleaseReport {
+        triggers_stopped: report.triggers_stopped.and(bank.clone()),
+        acknowledgement_low: report.acknowledgement_low.and(bank),
+        released: report.released,
     }
 }
 
@@ -434,8 +431,12 @@ pub fn ground_trigger_output(grabber: &impl FrameGrabber) -> Result<(), Error> {
     grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_0, FrontOutput::Ground)
 }
 
-/// Takes ground for low.
-fn not_opened(NotOpened { error, outputs }: NotOpened) -> OpenFailure {
+/// The library has given back what it could. Asks for the `bank` only if the outputs are at
+/// ground.
+fn not_opened(
+    NotOpened { error, outputs }: NotOpened,
+    bank: impl FnOnce() -> Result<(), CameraError>,
+) -> OpenFailure {
     let none = Channels::default();
     let (cause, released) = match error {
         Error::Cleanup {
@@ -462,7 +463,7 @@ fn not_opened(NotOpened { error, outputs }: NotOpened) -> OpenFailure {
         released: match outputs {
             OutputState::Untouched => None,
             // The board was open for this, which has stopped its generators.
-            OutputState::Grounded => report(Ok(())),
+            OutputState::Grounded => report(bank()),
             OutputState::Unknown => report(Err(cause.clone())),
         },
         error: cause,

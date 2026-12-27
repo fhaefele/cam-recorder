@@ -72,6 +72,8 @@ pub struct State {
     pub pulse_width_step_us: Option<f64>,
     /// The output for the pulses does not go to ground any more.
     pub trigger_output_stays: bool,
+    /// From a successful opening until it is given back.
+    is_open: bool,
     pub closed: bool,
 }
 
@@ -189,6 +191,7 @@ impl Fake {
             link_errors: BTreeMap::new(),
             pulse_width_step_us: None,
             trigger_output_stays: false,
+            is_open: false,
             closed: false,
         })));
         for channel in 0..4 {
@@ -269,8 +272,13 @@ impl Fake {
 
     /// Notes a call and returns what goes wrong with it.
     fn call(&self, call: String) -> Option<Trouble> {
+        assert!(!self.state().closed, "{call} after the end");
+        self.note(call)
+    }
+
+    /// The same for what does not need an open board.
+    fn note(&self, call: String) -> Option<Trouble> {
         let mut state = self.state();
-        assert!(!state.closed, "{call} after the end");
         state.calls.push(call);
         let number = state.calls.len() - 1;
         let trouble = state.trouble.filter(|&(at, _)| at == number);
@@ -336,6 +344,7 @@ impl Installation for Fake {
             return Err(OpenFailure { error, outputs });
         }
         state.stop_and_ground();
+        state.is_open = true;
         Ok(self.clone())
     }
 
@@ -344,8 +353,10 @@ impl Installation for Fake {
         board_index: u64,
         longest: Duration,
     ) -> std::result::Result<GpioBank, CameraError> {
+        // The vendor's tool crashes too often then.
+        assert!(!self.state().is_open, "the bank is read from an open board");
         self.state().longest_bank_read = longest;
-        match self.call(format!("front GPIO bank {board_index}")) {
+        match self.note(format!("front GPIO bank {board_index}")) {
             None => Ok(self.state().bank),
             Some(_) => Err(CameraError::failed("no GPIO bank")),
         }
@@ -572,6 +583,7 @@ impl FrameGrabber for Fake {
         let mut state = self.state();
         state.stop_and_ground();
         state.closed = true;
+        state.is_open = false;
         if state.trigger_output_stays {
             return Err(not_grounded());
         }
