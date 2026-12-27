@@ -722,7 +722,15 @@ impl<'a> CameraProcess<'a> {
         Ok(Some(match message {
             FromCameras::Opened(result) => {
                 self.answered(Operation::Open, arrived)?;
-                self.has_used_board |= result.is_ok();
+                // A search or a setting readback also proves board access,
+                // even if the group could not be opened for capture.
+                self.has_used_board |= matches!(
+                    &result,
+                    Ok(_)
+                        | Err(
+                            CameraError::CamerasMissing { .. } | CameraError::SettingDiffers { .. }
+                        )
+                );
                 self.opened = result.as_ref().ok().cloned();
                 Event::Opened(result)
             }
