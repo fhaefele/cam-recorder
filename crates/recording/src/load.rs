@@ -703,9 +703,8 @@ impl Loader<'_> {
     }
 
     fn check_order(&mut self, contents: &Contents) {
-        for camera in &contents.cameras {
-            let result = timeline::check_order(camera, contents).map_err(Unreadable);
-            self.note(Impact::Evidence, &camera.group, result);
+        for (camera, problem) in timeline::check_order(contents) {
+            self.findings.add(Impact::Evidence, &camera.group, problem);
         }
     }
 
