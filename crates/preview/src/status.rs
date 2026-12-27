@@ -51,6 +51,7 @@ pub struct Outcome {
 #[derive(Clone, Debug)]
 pub enum Ending {
     StoppedByOperator,
+    TerminalClosed,
     Stopped,
     HardwareFailure(String),
     RecoveryFailed(String),
@@ -160,6 +161,7 @@ impl Outcome {
             _ if incomplete > 0 => ("Incomplete recording", None),
             _ if saved_invalid > 0 => ("Saved invalid segment", None),
             Ending::StoppedByOperator => ("Stopped by operator", None),
+            Ending::TerminalClosed => ("Terminal closed", None),
             Ending::Stopped => ("Session stopped", None),
         }
     }

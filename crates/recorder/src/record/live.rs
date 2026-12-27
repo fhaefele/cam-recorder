@@ -4,7 +4,8 @@ use crate::{FinishedSession, RecordError, RecordProblem};
 use cam_recorder_camera_protocol::MonotonicNanos;
 use cam_recorder_config::Settings;
 use cam_recorder_events::{
-    Capacity, Decision, EventBody, LifecycleState, PreviewFailure, RecordStatus, Validity,
+    Capacity, Decision, EventBody, LifecycleState, PreviewFailure, RecordStatus, StopReason,
+    Validity,
 };
 use cam_recorder_images::ImageLease;
 use cam_recorder_preview::{Ending, Outcome, Preview, Started, Status};
@@ -19,12 +20,18 @@ use std::{
 const INTERVAL: Duration = Duration::from_millis(250);
 const LIMIT: Duration = Duration::from_secs(2);
 
+enum Phase {
+    Recording,
+    Recovering,
+    Stopping(StopReason),
+}
+
 pub(super) struct Live {
     started: Option<Started>,
     status: Status,
     changed: bool,
     last: Option<Instant>,
-    stopping: bool,
+    phase: Phase,
     failed: bool,
     failure: Option<PreviewFailure>,
 }
@@ -46,7 +53,7 @@ impl Live {
             },
             changed: false,
             last: None,
-            stopping: false,
+            phase: Phase::Recording,
             failed: false,
             failure: None,
         }
@@ -159,8 +166,31 @@ impl Live {
                 status.publishing = status.publishing.saturating_sub(1);
                 status.warn(&incomplete.failure_cause, event.name());
             }
-            EventBody::ShutdownRequested(_) | EventBody::AcquisitionStopped(_) => {
-                self.stopping = true;
+            EventBody::ShutdownRequested(request) => {
+                self.phase = Phase::Stopping(request.reason.clone());
+            }
+            EventBody::AcquisitionStopped(_) => status.state = "acquisition stopped",
+            // A fault stops this acquisition. The recording session can continue.
+            EventBody::RecoveryStarted(_) | EventBody::RecoveryRestarting(_) => {
+                self.phase = Phase::Recovering;
+            }
+            EventBody::RecoveryComplete(complete) => {
+                self.phase = Phase::Recording;
+                status.capacity.outstanding_segments = complete.outstanding_segments;
+                status.state = if complete.trigger_eligible {
+                    "armed"
+                } else if complete.trigger_gate_open {
+                    "writer busy"
+                } else {
+                    "tuning"
+                };
+            }
+            EventBody::RecoveryCancelled(cancelled) => {
+                self.phase = Phase::Stopping(cancelled.reason.clone());
+            }
+            EventBody::RecoveryFailed(failure) => {
+                self.phase = Phase::Stopping(StopReason::IntegrityFault);
+                status.warn(&failure.message, event.name());
             }
             EventBody::Notice(notice) => status.warn(&notice.message, event.name()),
             EventBody::IntegrityFault(fault) => status.warn(&fault.fault.reason, event.name()),
@@ -168,13 +198,13 @@ impl Live {
             EventBody::CleanupFailure(failure) => status.warn(&failure.message, event.name()),
             _ => return,
         }
-        if self.stopping {
-            status.state = if status.publishing > 0 {
-                "saving"
-            } else {
-                "stopping"
-            };
-        }
+        status.state = match self.phase {
+            Phase::Recording => status.state,
+            Phase::Recovering => "recovering",
+            Phase::Stopping(_) if status.publishing > 0 => "saving",
+            Phase::Stopping(StopReason::TerminalClosed) => "terminal closed",
+            Phase::Stopping(_) => "stopping",
+        };
         self.changed = true;
     }
 
@@ -239,10 +269,10 @@ impl Live {
                 .proven_summary(session.run_directory.as_deref(), &session.recordings)
             {
                 Ok(summary) => {
-                    let ending = if self.stopping {
-                        Ending::StoppedByOperator
-                    } else {
-                        Ending::Stopped
+                    let ending = match self.phase {
+                        Phase::Stopping(StopReason::CtrlC) => Ending::StoppedByOperator,
+                        Phase::Stopping(StopReason::TerminalClosed) => Ending::TerminalClosed,
+                        _ => Ending::Stopped,
                     };
                     return Outcome { ending, summary };
                 }
@@ -288,7 +318,7 @@ fn bounded<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cam_recorder_events::{LogReader, ShutdownRequested, StatusStream, StopReason};
+    use cam_recorder_events::{LogReader, ShutdownRequested, StatusStream};
 
     #[test]
     fn panics_are_reported_once_and_leave_the_session_running() {
@@ -299,6 +329,43 @@ mod tests {
         assert!(live.update().unwrap().message.contains("internal error"));
         live.guard(|_| panic!("should not run"));
         assert!(live.update().is_none());
+    }
+
+    #[test]
+    fn retiring_an_acquisition_does_not_pin_the_page_to_stopping() {
+        let mut live = Live::new();
+        let events = include_bytes!("../../../events/tests/session.jsonl");
+        let mut retired = false;
+        for entry in LogReader::new(&events[..]) {
+            let event = entry.content.unwrap().into_event().unwrap();
+            live.apply(&event.body);
+            match event.body {
+                EventBody::AcquisitionStopped(_) => {
+                    retired = true;
+                    assert_eq!(live.status.state, "recovering");
+                }
+                EventBody::RecoveryComplete(complete) => {
+                    assert!(retired);
+                    assert_eq!(
+                        live.status.capacity.outstanding_segments,
+                        complete.outstanding_segments
+                    );
+                    assert_eq!(live.status.state, "armed");
+                }
+                EventBody::Lifecycle(change)
+                    if retired && change.state == LifecycleState::Armed =>
+                {
+                    assert_eq!(live.status.state, "armed");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(retired);
+        live.apply(&EventBody::ShutdownRequested(ShutdownRequested {
+            reason: StopReason::TerminalClosed,
+        }));
+        assert_eq!(live.status.state, "terminal closed");
     }
 
     #[test]

@@ -537,14 +537,24 @@ fn signals_and_terminal_close_finish_the_last_recording_with_their_own_reason() 
         (Some(Signal::HUP), "sighup"),
         (None, "terminal-closed"),
     ] {
-        let rig = Rig::recording();
+        let rig = live::configured("port = 0");
         let (mut screen, terminal, child, before) = rig.armed_keyboard(None);
+        let mut page = live::watch(&rig);
         press(&mut screen);
         wait_for(&rig.session, "request");
         match stop {
             Some(stop) => signal(&child, stop),
             None => drop(screen),
         }
+        while page.state["is_over"] != true {
+            page.ask();
+        }
+        let title = match stop {
+            Some(Signal::INT) => "Stopped by operator",
+            None => "Terminal closed",
+            _ => "Session stopped",
+        };
+        assert_eq!(page.state["outcome"]["title"], title);
         let last = rig.finish(child, 0);
         if stop.is_some() {
             assert_eq!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
