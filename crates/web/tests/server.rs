@@ -1,4 +1,4 @@
-use cam_recorder_web::{Method, Response, Server};
+use cam_recorder_web::{Method, Request, Response, Server};
 use std::{
     io::{Read, Write},
     net::TcpStream,
@@ -21,28 +21,32 @@ fn start(gate: &Arc<Gate>, held: &Arc<()>) -> u16 {
     let server = Server::bind(0).unwrap();
     let port = server.port();
     assert_eq!(server.url(), format!("http://127.0.0.1:{port}/"));
-    let (gate, held) = (Arc::clone(gate), Arc::clone(held));
-    thread::spawn(move || {
-        server.serve(
-            move |request| match (request.method, request.path.as_str()) {
-                (Method::Get, "/wait") => {
-                    let mut open = gate.open.lock().unwrap();
-                    while !*open {
-                        open = gate.opened.wait(open).unwrap();
-                    }
-                    Response::new("text/plain", vec![b"done".to_vec().into()])
-                }
-                (Method::Get, "/large") => {
-                    let body = vec![vec![7; LARGE_BYTES].into()];
-                    Response::new("application/octet-stream", body).holding(Arc::clone(&held))
-                }
-                (Method::Get, "/panic") => panic!("expected by a test"),
-                (Method::Post, _) => Response::json(&request.query.get("a")),
-                _ => Response::error(404, "nothing here"),
-            },
-        )
-    });
+    let answer = answer_with(gate, held);
+    thread::spawn(move || server.serve(answer));
     port
+}
+
+fn answer_with(
+    gate: &Arc<Gate>,
+    held: &Arc<()>,
+) -> impl Fn(&Request) -> Response + Send + Sync + 'static {
+    let (gate, held) = (Arc::clone(gate), Arc::clone(held));
+    move |request| match (request.method, request.path.as_str()) {
+        (Method::Get, "/wait") => {
+            let mut open = gate.open.lock().unwrap();
+            while !*open {
+                open = gate.opened.wait(open).unwrap();
+            }
+            Response::new("text/plain", vec![b"done".to_vec().into()])
+        }
+        (Method::Get, "/large") => {
+            let body = vec![vec![7; LARGE_BYTES].into()];
+            Response::new("application/octet-stream", body).holding(Arc::clone(&held))
+        }
+        (Method::Get, "/panic") => panic!("expected by a test"),
+        (Method::Post, _) => Response::json(&request.query.get("a")),
+        _ => Response::error(404, "nothing here"),
+    }
 }
 
 fn send(port: u16, request: &str) -> TcpStream {
@@ -164,4 +168,61 @@ fn a_request_that_never_ends_loses_its_connection() {
         written = stream.write_all(b"A");
     }
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_server_stops_in_time_whatever_its_connections_do() {
+    let held = Arc::new(());
+    let server = Server::bind(0).unwrap();
+    let port = server.port();
+    let running = server.start(answer_with(&Arc::default(), &held)).unwrap();
+    assert!(answer(get(port, "/other")).starts_with("HTTP/1.1 404 "));
+    let _silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _unfinished = send(port, "GET / HTTP/1.1\r\n");
+    let _stalled = get(port, "/large");
+    let end = Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(&held) < 3 {
+        assert!(Instant::now() < end, "the answer is on its way");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let start = Instant::now();
+    assert!(running.stop(Duration::from_millis(200)));
+    assert!(start.elapsed() >= Duration::from_millis(200));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(Arc::strong_count(&held), 1, "nothing keeps the answer");
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(Server::bind(port).is_ok(), "the port is free");
+}
+
+#[test]
+fn an_answer_on_its_way_arrives_before_the_server_stops() {
+    let gate = Arc::new(Gate::default());
+    let server = Server::bind(0).unwrap();
+    let port = server.port();
+    let running = server.start(answer_with(&gate, &Arc::default())).unwrap();
+    let waiting = get(port, "/wait");
+    // Connections are accepted in their order, so the first one is in work.
+    answer(get(port, "/other"));
+    let opening = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        *gate.open.lock().unwrap() = true;
+        gate.opened.notify_all();
+    });
+    assert!(running.stop(Duration::from_secs(20)));
+    assert!(answer(waiting).ends_with("done"));
+    opening.join().unwrap();
+}
+
+#[test]
+fn a_request_without_an_end_does_not_hold_up_the_stop() {
+    let gate = Arc::new(Gate::default());
+    let server = Server::bind(0).unwrap();
+    let port = server.port();
+    let running = server.start(answer_with(&gate, &Arc::default())).unwrap();
+    let _waiting = get(port, "/wait");
+    answer(get(port, "/other"));
+    let start = Instant::now();
+    assert!(!running.stop(Duration::from_millis(50)));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }

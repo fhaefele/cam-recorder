@@ -13,4 +13,4 @@ mod server;
 pub use packet::{MAX_PARTS, PacketTooLarge, packet};
 pub use request::{Method, Query, Request};
 pub use response::{Piece, Response};
-pub use server::Server;
+pub use server::{RunningServer, Server};
