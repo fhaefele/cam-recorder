@@ -420,11 +420,13 @@ impl Outcome {
 
 impl Log {
     /// Whether the listing has the log that was read, in the state in which it
-    /// was opened.
+    /// was opened, as far as the listing tells.
     fn is_listed(&self, listing: &Listing) -> bool {
-        match self.absence {
-            Some(Absence::Unreadable) => true,
-            _ => self.state.as_ref() == listing.log(),
+        match (&self.absence, listing.log()) {
+            (Some(Absence::Unreadable), _) => true,
+            // The log can be among the names that were not read.
+            (_, None) if listing.is_cut => true,
+            (_, listed) => self.state.as_ref() == listed,
         }
     }
 
@@ -877,6 +879,8 @@ mod tests {
         let report = RunReport::with(run.path(), limits, |_| ());
         assert_eq!(report.outcome(), Outcome::Unknown);
         assert!(!are_states_final(&report));
+        let says_changed = |one: &String| one.starts_with("Files changed");
+        assert!(!report.warnings().iter().any(says_changed));
 
         let report = changed_at(Moment::Listed, run.path(), |run| {
             fs::rename(run.join("1.incomplete.h5"), run.join("saved.h5")).unwrap();
