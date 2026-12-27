@@ -219,17 +219,6 @@ pub fn check_draft(
     values: &TunedValues,
     limits: &Limits,
 ) -> Result<RequestedSession, Vec<FieldError>> {
-    check_edit(applied, &applied.tuned_values(), values, limits)
-}
-
-/// Checks the values that differ from those `now`, which the operator is editing. So
-/// two wrong ones can be corrected one after the other.
-pub(crate) fn check_edit(
-    applied: &AppliedSession,
-    now: &TunedValues,
-    values: &TunedValues,
-    limits: &Limits,
-) -> Result<RequestedSession, Vec<FieldError>> {
     let checked = applied.with_tuned_values(values);
     let mut errors: Vec<FieldError> = Vec::new();
     let broken = match &checked {
@@ -238,6 +227,7 @@ pub(crate) fn check_edit(
     };
     errors.extend(broken.iter().cloned().map(FieldError::from));
 
+    let now = applied.tuned_values();
     let mut found = Vec::new();
     let mut check = |field: Field, value: f64, now: f64, range: &SettingRange| {
         if value != now && !range.contains(value) {
@@ -281,7 +271,7 @@ pub(crate) fn check_edit(
     }
     for (name, ranges) in &limits.cameras {
         let region = |values: &TunedValues| Some(values.cameras.get(name)?.readout_region);
-        if let Some(wanted) = region(values).filter(|wanted| Some(*wanted) != region(now)) {
+        if let Some(wanted) = region(values).filter(|wanted| Some(*wanted) != region(&now)) {
             found.extend(region::check(*name, wanted, ranges));
         }
     }
@@ -305,4 +295,22 @@ pub(crate) fn check_edit(
         Ok(session) if errors.is_empty() => Ok(session),
         _ => Err(errors),
     }
+}
+
+/// Like [`check_draft`], but values that are as wrong in the draft `now` are no reason to
+/// refuse others. So two wrong ones can be corrected one after the other.
+pub(crate) fn check_edit(
+    applied: &AppliedSession,
+    now: &TunedValues,
+    values: &TunedValues,
+    limits: &Limits,
+) -> Result<RequestedSession, Vec<FieldError>> {
+    check_draft(applied, values, limits).or_else(|mut errors| {
+        let known = check_draft(applied, now, limits).err().unwrap_or_default();
+        errors.retain(|error| !known.contains(error));
+        match applied.with_tuned_values(values) {
+            Ok(session) if errors.is_empty() => Ok(session),
+            _ => Err(errors),
+        }
+    })
 }

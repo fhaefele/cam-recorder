@@ -996,11 +996,31 @@ fn wrong_values_of_a_reloaded_draft_are_shown_and_corrected_one_by_one() {
     // A new wrong value is still refused.
     let mut wrong = rig.tuning.status().draft;
     camera(&mut wrong, Camera1).gain_db = 41.0;
-    let refused = rig.refused(Request::Stage(wrong));
-    assert_eq!(refused, RefusalReason::InvalidSettings);
+    let (reply, _) = rig.send(Request::Stage(wrong));
+    let fields = reply.unwrap_err().fields;
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].field, "camera1.gain_db");
     rig.stage(|values| camera(values, Camera4).readout_region = [16.0, 32.0, 800.0, 600.0]);
     assert_eq!(rig.refused(Request::Apply), RefusalReason::InvalidSettings);
     rig.accept(Request::Copy(Camera2, CameraField::Gain));
     assert_eq!(invalid(&rig), [""; 0]);
     rig.apply();
+}
+
+#[test]
+fn a_draft_can_always_go_back_to_the_values_in_effect() {
+    let mut limits = limits();
+    limits.cameras.get_mut(&Camera1).unwrap().gain_db = range(0.0, 5.0, None);
+    let requested = session();
+    let mut rig = Rig::armed();
+    let (tuning, restart) = Tuning::new(requested.clone(), &trial(&requested), limits).unwrap();
+    rig.tuning = tuning;
+    assert!(rig.tuning.ready(restart.id, HostNanos(1000)));
+    rig.take_over(TAB);
+    let drain = rig.begin_lasting(Request::Unlock);
+    assert!(rig.tuning.drained(drain.id));
+    // The camera has 6 dB, which is more than it names as its limit.
+    rig.stage(|values| camera(values, Camera1).gain_db = 5.0);
+    rig.accept(Request::Reset(Field::Camera(Camera1, CameraField::Gain)));
+    assert!(!rig.tuning.status().has_unapplied_changes);
 }
