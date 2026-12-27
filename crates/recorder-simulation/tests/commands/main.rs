@@ -201,11 +201,21 @@ fn wait_for_all(session: &Session, event: &str, count: usize) {
     }
 }
 
-/// Starts the program itself, so that signals reach it directly.
-fn start(scenario: &str, session: &Session) -> Command {
-    let mut command = Command::new(PROGRAM);
+/// Give the child its own signal settings even when the tests run under nohup.
+/// `env` keeps the process, so signals still reach the program directly.
+fn with_signals(ignored: &str) -> Command {
+    let mut command = Command::new("env");
+    command.arg("--default-signal=HUP");
+    if !ignored.is_empty() {
+        command.arg(format!("--ignore-signal={ignored}"));
+    }
     command
-        .args(["record", "--config", &session.config, "--json"])
+}
+
+fn start(scenario: &str, session: &Session) -> Command {
+    let mut command = with_signals("");
+    command
+        .args([PROGRAM, "record", "--config", &session.config, "--json"])
         .env("SIMULATION", scenario)
         .stdin(Stdio::null());
     command

@@ -57,9 +57,8 @@ impl From<&str> for FrameError {
 
 /// Images that can be read one at a time within fixed limits.
 ///
-/// This exists only if every chunk that was written is in the file exactly once,
-/// with all of its filters. What is inside the chunks shows when an image is
-/// read.
+/// Every listed chunk is in the file with all its filters. What is inside
+/// the chunks shows when an image is read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Images {
     pub(crate) rows: u64,
@@ -69,7 +68,8 @@ pub(crate) struct Images {
     /// Rows, height and width of a chunk.
     chunk: [u64; 3],
     filters: Vec<Filter>,
-    /// By image, then down, then across. `None` was never written.
+    pub(crate) damaged_index: bool,
+    /// By image, then down, then across. `None` has no trustworthy entry.
     chunks: Arc<Vec<Option<Chunk>>>,
     /// Where the blocks of the index of the chunks are.
     index: Arc<Vec<Range<u64>>>,
@@ -84,6 +84,7 @@ impl Images {
     ) -> Result<Self, Unreadable> {
         let mut images = Self::describe(dataset).map_err(Unreadable)?;
         let listed = container.chunks(dataset, chunks_left)?;
+        images.damaged_index = listed.damaged;
         images.chunks = Arc::new(listed.chunks);
         images.index = Arc::new(listed.index);
         // Even data that does not get smaller only grows by a few bytes.
@@ -101,13 +102,16 @@ impl Images {
         self.chunks.iter().copied().flatten()
     }
 
-    /// Says which images cannot be read because they were never written.
+    /// Says which images lack at least one chunk.
     pub(crate) fn missing(&self) -> Option<String> {
         let [rows, ..] = self.chunk;
         let layers = self.chunks.chunks(self.chunks_per_layer() as usize);
         let layers = (0..).step_by(rows as usize).zip(layers);
         let missing = layers.filter(|(_, chunks)| chunks.contains(&None));
-        name_missing(missing.map(|(start, _)| start..(start + rows).min(self.rows)))
+        name_missing(
+            self.damaged_index,
+            missing.map(|(start, _)| start..(start + rows).min(self.rows)),
+        )
     }
 
     /// A layer is as many images as a chunk is deep.
@@ -142,6 +146,7 @@ impl Images {
                 .try_into()
                 .map_err(|_| "the image chunks do not have three dimensions")?,
             filters: filters.clone(),
+            damaged_index: false,
             chunks: Arc::default(),
             index: Arc::default(),
         };
@@ -227,7 +232,8 @@ impl Images {
         let mut frame = vec![0; self.height as usize * line_bytes];
         for down in 0..down {
             for (across, &chunk) in (0..across).zip(&mut chunks) {
-                let chunk = chunk.ok_or_else(|| FrameError(never_written(row)))?;
+                let chunk =
+                    chunk.ok_or_else(|| FrameError(missing_image(row, self.damaged_index)))?;
                 let stored = container.read_chunk(chunk)?;
                 let chunk = undo_filters(stored, &self.filters, self.chunk_bytes() as usize)?;
                 let tile = Tile {
@@ -256,12 +262,17 @@ impl Images {
 }
 
 /// The number is not a position, which counts lost frames too.
-fn never_written(row: u64) -> String {
+fn missing_image(row: u64, damaged: bool) -> String {
+    if damaged {
+        return format!(
+            "stored image {row}, counted from 0, cannot be located in the damaged index"
+        );
+    }
     format!("stored image {row}, counted from 0, or a part of it was never written")
 }
 
 /// Names images that are missing, which are in order.
-fn name_missing(images: impl Iterator<Item = Range<u64>>) -> Option<String> {
+fn name_missing(damaged: bool, images: impl Iterator<Item = Range<u64>>) -> Option<String> {
     let mut runs: Vec<Range<u64>> = Vec::new();
     let mut and_others = "";
     for next in images {
@@ -279,7 +290,7 @@ fn name_missing(images: impl Iterator<Item = Range<u64>>) -> Option<String> {
     if let [Range { start, end }] = runs[..]
         && end - start == 1
     {
-        return Some(never_written(start));
+        return Some(missing_image(start, damaged));
     }
     let names = runs.iter().map(|run| match run.end - 1 {
         last if last == run.start => last.to_string(),
@@ -287,6 +298,9 @@ fn name_missing(images: impl Iterator<Item = Range<u64>>) -> Option<String> {
     });
     let names = names.collect::<Vec<_>>().join(", ");
     (!names.is_empty()).then(|| {
+        if damaged {
+            return format!("stored images {names}{and_others}, counted from 0, cannot be located in the damaged index");
+        }
         format!(
             "stored images {names}{and_others}, counted from 0, or parts of them were never written"
         )
@@ -551,7 +565,7 @@ mod tests {
 
     #[test]
     fn missing_images_are_named_once_and_not_without_end() {
-        let missing = |rows: &[u64]| name_missing(rows.iter().map(|&row| row..row + 1));
+        let missing = |rows: &[u64]| name_missing(false, rows.iter().map(|&row| row..row + 1));
         assert_eq!(missing(&[]), None);
         let text = missing(&[0, 2, 3, 4, 6, 7]).unwrap();
         let expected =

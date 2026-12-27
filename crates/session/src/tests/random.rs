@@ -7,7 +7,7 @@ use cam_recorder_run_report::{Outcome as RunOutcome, RequestState};
 use proptest::{collection::vec, prelude::*};
 
 use super::{
-    bench::{DiskTurn, Done, Fate, Story, play, pulses},
+    bench::{DiskTurn, Done, Fate, LIMIT_MS, Story, play, pulses},
     camera::{MS, Trouble},
 };
 
@@ -16,7 +16,9 @@ fn trouble() -> impl Strategy<Value = Trouble> {
     prop_oneof![
         place().prop_map(|(camera, pulse)| Trouble::Skip { camera, pulse }),
         place().prop_map(|(camera, pulse)| Trouble::Lose { camera, pulse }),
+        place().prop_map(|(camera, pulse)| Trouble::LoseUnnumbered { camera, pulse }),
         place().prop_map(|(camera, pulse)| Trouble::Corrupt { camera, pulse }),
+        (1_u64..500).prop_map(|pulse| Trouble::CorruptAll { pulse }),
         place().prop_map(|(camera, pulse)| Trouble::Silent { camera, pulse }),
         place().prop_map(|(camera, pulse)| Trouble::HalfRate { camera, pulse }),
         (place(), 0_u64..3000).prop_map(|((camera, pulse), us)| Trouble::Late {
@@ -36,6 +38,11 @@ fn trouble() -> impl Strategy<Value = Trouble> {
         }),
         (1_u64..2500).prop_map(|ms| Trouble::NoPulseReadings { ms }),
         (1_u64..2500).prop_map(|ms| Trouble::NoReports { ms }),
+        (1_u64..2500).prop_map(|ms| Trouble::Alternating { ms }),
+        (1_u64..2500, 1_u64..1500).prop_map(|(ms, length)| Trouble::Away {
+            ms,
+            until_ms: ms + length,
+        }),
         (1_u64..2500).prop_map(|ms| Trouble::Dies { ms }),
         (1_u64..500, 1_u64..30_000).prop_map(|(pulse, us)| Trouble::SlowCopy { pulse, us }),
         (0_u64..2500, 1_u64..1500).prop_map(|(ms, length)| {
@@ -45,6 +52,7 @@ fn trouble() -> impl Strategy<Value = Trouble> {
             Trouble::NoInput { ms, until_ms }
         }),
         (0_usize..2, 1_u64..2500).prop_map(|(camera, ms)| Trouble::NoAnswers { camera, ms }),
+        (1_u64..2500).prop_map(|ms| Trouble::NoResponse { ms }),
         Just(Trouble::NoBoundary),
         Just(Trouble::Unsettled),
         Just(Trouble::UnsettledStart { starts: 1 }),
@@ -75,7 +83,9 @@ fn story() -> impl Strategy<Value = Story> {
     );
     // Many requests come shortly before something goes wrong, where the mistakes are.
     let request = (1_u64..2500, prop::option::of(0_u64..400));
-    let time = (vec(request, 0..14), 1_u64..2800);
+    // Some take so long that the session is in another state when they are complete.
+    let key = prop_oneof![3 => Just(0_u64), 1 => 1_u64..80];
+    let time = (vec(request, 0..14), vec(key, 1..6), 1_u64..2800);
     let troubles = prop_oneof![2 => Just(vec![]), 3 => vec(trouble(), 1..3)];
     let pauses = vec(
         prop_oneof![8 => 200_u64..3000, 1 => 3000_u64..40_000],
@@ -95,7 +105,11 @@ fn story() -> impl Strategy<Value = Story> {
         ),
         hangs,
         (log_fails, accused),
-        (any::<bool>(), any::<bool>()),
+        (
+            any::<bool>(),
+            any::<bool>(),
+            prop_oneof![3 => Just(0_u64), 1 => 1_u64..1500],
+        ),
     )
         .prop_map(
             |(
@@ -106,7 +120,7 @@ fn story() -> impl Strategy<Value = Story> {
                 (disk, acknowledgement_ms),
                 disk_hangs_ms,
                 (log_fails_ms, accused_ms),
-                (front, auto_recovery),
+                (front, auto_recovery, busy_ms),
             )| {
                 Story {
                     cameras: size.0,
@@ -116,11 +130,13 @@ fn story() -> impl Strategy<Value = Story> {
                     acknowledgement_ms,
                     report_every_us: size.4,
                     late_us: 0,
+                    busy_ms,
                     boundary_timeout_ms: 1000,
                     front,
                     auto_recovery,
                     requests_ms: requests(&time.0, &troubles),
-                    stop_ms: time.1,
+                    keys_ms: time.1,
+                    stop_ms: time.2,
                     troubles,
                     pauses_us,
                     disk,
@@ -264,9 +280,38 @@ pub fn check(story: &Story, done: &Done) {
             );
         }
     }
-    // The bench waits 800 ms for a missing reading.
+    // A reading that does not come any more ends the session in time, whatever else comes.
+    let report = story.report_every_us / 1000;
+    let away = story.troubles.iter().map(|trouble| match trouble {
+        Trouble::Away { ms, until_ms } => until_ms - ms,
+        _ => 0,
+    });
+    // The longest pause of the bench and some images come on top.
+    let slack = away.sum::<u64>() + 100;
+    let mut events = done.events.iter();
+    let end = events.find(|event| {
+        let name = event.body.name();
+        name == "shutdown-requested" || name == "acquisition-stopped"
+    });
+    let end = end.zip(done.first_pulse);
+    let end = end.map_or(0, |(end, first)| {
+        end.monotonic_ns.0.saturating_sub(first) / MS
+    });
+    for trouble in &story.troubles {
+        let last_good = match trouble {
+            Trouble::NoPulseReadings { ms } => *ms,
+            Trouble::NoReports { ms } => ms + report,
+            // Each counter has a value in every second report.
+            Trouble::Alternating { ms } if 2 * report > LIMIT_MS + 20 => ms + 2 * report,
+            _ => continue,
+        };
+        assert!(end <= last_good + LIMIT_MS + slack, "{end} ms\n{}", show());
+    }
     let is_healthy = |trouble: &Trouble| match trouble {
-        Trouble::NoInput { ms, until_ms } => !story.front || until_ms - ms < 700,
+        Trouble::Alternating { .. } => 2 * report < LIMIT_MS - 20,
+        // Its readings are not missed, although some were left out.
+        Trouble::Away { .. } => true,
+        Trouble::NoInput { ms, until_ms } => !story.front || until_ms - ms < LIMIT_MS - 100,
         _ => matches!(
             trouble,
             Trouble::Late { .. }
@@ -274,13 +319,18 @@ pub fn check(story: &Story, done: &Done) {
                 | Trouble::SlowCopy { .. }
                 | Trouble::NoBoundary
                 | Trouble::NoAnswers { .. }
+                | Trouble::NoResponse { .. }
         ),
     };
     if !has_disk_trouble && !done.was_accused && story.troubles.iter().all(is_healthy) {
         assert_eq!(summary.saved_valid, summary.accepted(), "{}", show());
         assert_eq!(done.outcome.problem, None, "{}", show());
-        let expected = RunOutcome::Complete;
-        assert_eq!(done.report.outcome(), expected, "{}", show());
+        // The report mentions values that are missing in between.
+        let is_partial = |trouble: &Trouble| matches!(trouble, Trouble::Alternating { .. });
+        if !story.troubles.iter().any(is_partial) {
+            let expected = RunOutcome::Complete;
+            assert_eq!(done.report.outcome(), expected, "{}", show());
+        }
     } else if !done.was_accused {
         let outcome = done.report.outcome();
         let is_good = matches!(outcome, RunOutcome::Complete | RunOutcome::Explained);

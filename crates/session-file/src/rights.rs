@@ -56,8 +56,14 @@ impl Rights {
                 fremovexattr(new, name)?;
             }
         }
-        // An access list comes later, because the mode changes it.
-        new.set_permissions(Permissions::from_mode(self.mode))?;
+        // With a POSIX access list the group bits are a mask. Until the list
+        // supplies the actual rights, even "other" could let a denied user in.
+        let mode = if self.attributes.contains_key(c"system.posix_acl_access") {
+            self.mode & !0o077
+        } else {
+            self.mode
+        };
+        new.set_permissions(Permissions::from_mode(mode))?;
         let created = attributes(new)?;
         for (name, value) in &self.attributes {
             if created.get(name) != Some(value) {
@@ -137,6 +143,18 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), value.as_bytes().to_vec()))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn the_group_cannot_use_the_mask_before_the_access_list_is_set() {
+        let new = tempfile::tempfile().unwrap();
+        let mut old = Rights::of(&new).unwrap();
+        old.mode = 0o644;
+        // An invalid list stops the copy just after the mode was set.
+        old.attributes
+            .insert(c"system.posix_acl_access".into(), vec![0]);
+        old.give_to(&new).unwrap_err();
+        assert_eq!(Rights::of(&new).unwrap().mode, 0o600);
     }
 
     #[test]

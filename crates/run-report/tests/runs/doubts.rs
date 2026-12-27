@@ -1248,7 +1248,8 @@ fn each_counter_is_compared_and_known_by_its_own_name() {
         run.stop();
         let report = run.report();
         // This one alone is no fault, so the recorder does not report it as one.
-        let is_hint = name == "trigger_ack_missing_count";
+        let hints = ["trigger_ack_missing_count", "missing_camera_response_count"];
+        let is_hint = hints.contains(&name);
         let state = if is_hint { Valid } else { Doubtful };
         assert_eq!(states(&report), [("one", state)], "{name}");
         let mut warnings = report.warnings().iter();
@@ -1276,10 +1277,11 @@ fn each_counter_is_compared_and_known_by_its_own_name() {
 
 /// The recorder tells of the other counter only, although both rose.
 #[test]
-fn a_fault_can_leave_out_missing_trigger_acknowledgements() {
+fn a_fault_can_leave_out_missing_answers_of_the_camera() {
     let mut run = Run::start();
     let mut fault = transport(2);
     fault["after"]["trigger_ack_missing_count"] = json!(3);
+    fault["after"]["missing_camera_response_count"] = json!(1);
     run.event("integrity-fault", fault);
     run.stop();
     let report = run.report();

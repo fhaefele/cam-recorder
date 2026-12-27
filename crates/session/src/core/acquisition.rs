@@ -6,8 +6,8 @@ use std::{collections::BTreeMap, mem, time::Duration};
 
 use cam_recorder_camera_protocol::{
     BoundaryReading as RawReading, CameraError, CaptureFault, CaptureStart, CounterReport, Frame,
-    InputSample, LinkErrorRise, PulseReading as RawPulses, QuietBoundaries, StartCapture,
-    StopCapture,
+    InputSample, LinkErrorRise, MonotonicNanos, PulseReading as RawPulses, QuietBoundaries,
+    StartCapture, StopCapture,
 };
 use cam_recorder_camera_supervisor::{Event as CameraEvent, Group};
 use cam_recorder_config::Settings;
@@ -16,18 +16,22 @@ use cam_recorder_events::{
     ObservationFault, ProcessResources,
 };
 use cam_recorder_model::CameraName;
-use cam_recorder_requests::{FrontInput, MonotonicNanos};
+use cam_recorder_requests::{FrontInput, MonotonicNanos as RequestNanos};
 use cam_recorder_segments::{AcquisitionStart, Selector};
 use cam_recorder_timing::{
     BoundaryReading, CameraDeliveries, CaptureId, PulseReading, QuietBoundary,
 };
 
 use super::{CameraOrder, Core, Effect, faults::Found};
-use crate::{counters::Counters, groups::Deliveries, plan::Cameras};
+use crate::{
+    counters::Counters,
+    groups::{self, Deliveries},
+    plan::Cameras,
+};
 
-/// If the session did not catch up for this long, the recorder itself was away, for example
-/// because the computer slept.
-const AWAY: Duration = Duration::from_secs(1);
+/// If a message is so old when it arrives, the camera process knows that the recorder is behind
+/// with reading. It leaves out readings of the pulse counter then.
+const BEHIND: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -111,13 +115,41 @@ impl InputPauses {
     }
 }
 
-/// When something came that has to come again and again.
-#[derive(Clone, Copy, Debug)]
+/// How long something has not come that has to come again and again.
+///
+/// The images tell the time: a reading is overdue once so many images came after it that the
+/// camera process must have been at work for longer than the limit. All messages come in one
+/// queue, so it makes no difference how busy this session is or how late it looks.
+#[derive(Clone, Copy, Debug, Default)]
 struct Watch {
-    pulses: HostNanos,
-    report: HostNanos,
-    input: HostNanos,
-    caught_up: HostNanos,
+    /// How long the camera process has been at work, as its groups show.
+    worked: Duration,
+    /// When the last group was finished.
+    group: Option<MonotonicNanos>,
+    /// What `worked` was at the last good reading of the pulse counter.
+    pulses: Duration,
+    /// The same for the front input.
+    input: Duration,
+}
+
+impl Watch {
+    fn group(&mut self, finished: MonotonicNanos, arrived: MonotonicNanos, limit: Duration) {
+        let Some(last) = self.group.replace(finished) else {
+            return;
+        };
+        // After a longer pause nobody knows whether the camera process was at work, for example
+        // because the whole computer stood still. The readings get the time to follow.
+        let step = finished.since(last).min(limit / 2);
+        self.worked += step;
+        if arrived.since(finished) > BEHIND {
+            // Nobody has to wait for readings that may have been left out.
+            self.pulses += step;
+        }
+    }
+
+    fn is_overdue(&self, read: Duration, limit: Duration) -> bool {
+        self.worked.saturating_sub(read) > limit
+    }
 }
 
 impl Capture {
@@ -136,12 +168,7 @@ impl Capture {
             watches_input: !recording.front_gpio_enabled,
             ordered: now,
             pulses_before: 0,
-            watch: Watch {
-                pulses: now,
-                report: now,
-                input: now,
-                caught_up: now,
-            },
+            watch: Watch::default(),
             is_last_group_known: false,
             lost: None,
             triggers_stopped: None,
@@ -269,7 +296,10 @@ impl Core {
             event if is_early => self.capture.early.push(event),
             _ if !self.capture.takes_evidence() => {}
             CameraEvent::Counters(report) => self.counted(&report),
-            CameraEvent::Group(group) => self.group(&group),
+            CameraEvent::Group(group) => {
+                self.group(&group);
+                self.watch_readings();
+            }
             CameraEvent::Pulses(reading) => self.pulses(&reading),
             CameraEvent::Fault(fault) => self.capture_fault(&fault),
         }
@@ -313,9 +343,6 @@ impl Core {
         if self.capture.phase == Phase::Starting {
             self.capture.phase = Phase::Running;
         }
-        self.capture.watch.pulses = self.now;
-        self.capture.watch.report = self.now;
-        self.capture.watch.input = self.now;
         for event in mem::take(&mut self.capture.early) {
             self.capture_event(event);
         }
@@ -393,9 +420,12 @@ impl Core {
         };
         self.pauses.observe(HostNanos(group.arrived.0), self.now);
         let capture = &mut self.capture;
+        let limit = self.plan.limits.counters;
+        capture.watch.group(group.finished, group.arrived, limit);
         capture.counters.first_group_received();
         let is_delivered = |frame: &Frame| matches!(frame, Frame::Delivered(_));
         capture.is_last_group_known = !group.frames.values().all(is_delivered);
+        let losses = groups::losses(&self.cameras, &capture.deliveries, &group.frames);
         let group = capture.deliveries.take(&self.cameras, capture.id, group);
         // It has the name of this capture, so it is not refused.
         let Ok(observed) = selector.observe(group) else {
@@ -407,7 +437,7 @@ impl Core {
             recording.last_received = capture.deliveries.last_received;
         }
         found.extend(observed.faults.into_iter().map(Found::applied));
-        self.found(found);
+        self.found_with_losses(found, losses);
     }
 
     fn pulses(&mut self, reading: &RawPulses) {
@@ -422,14 +452,15 @@ impl Core {
         });
         // An error proves nothing. If no better reading comes, the watch notices that.
         if let Ok(fault) = result {
-            self.capture.watch.pulses = self.now;
+            self.capture.watch.pulses = self.capture.watch.worked;
             self.found(fault.into_iter().map(Found::applied).collect());
         }
     }
 
     fn counted(&mut self, report: &CounterReport) {
         let capture = &mut self.capture;
-        let findings = capture.counters.observe(&self.cameras, report);
+        let worked = capture.watch.worked;
+        let findings = capture.counters.observe(&self.cameras, report, worked);
         let faults = findings.faults.into_iter();
         let faults = faults.map(|(fault, since)| {
             Found::from_group(fault, capture.deliveries.groups_before(since))
@@ -438,18 +469,6 @@ impl Core {
         if let Some(counted) = capture.counters.counted_until() {
             capture.deliveries.forget_before(counted);
         }
-        // A counter that keeps having no value is as bad as no report.
-        if capture.counters.unread(&self.cameras).is_none() {
-            capture.watch.report = self.now;
-        }
-        // Alone it proves no loss: the image can have come although the answer did not.
-        for index in findings.without_answers {
-            self.notices.push(format!(
-                "Camera {} did not confirm every Frame Trigger. Check its cable, connector and \
-                 port. No image is missing because of this alone.",
-                self.cameras.ids[index]
-            ));
-        }
         self.found(faults);
         self.log(EventBody::IntegrityCounters(findings.event));
         self.log_timing();
@@ -457,66 +476,70 @@ impl Core {
 
     /// The camera process delivers no more groups.
     fn capture_fault(&mut self, fault: &CaptureFault) {
-        if mem::replace(&mut self.capture.is_last_group_known, true) {
-            // Its fault is known already, but an open window waits for images that nobody
-            // sends any more.
-            if self.selector.as_ref().is_some_and(Selector::is_capturing)
-                && let Some(known) = self.faults.last().cloned()
-            {
-                let group = self.received_groups().saturating_sub(1);
-                self.found(vec![Found::from_group(known, group)]);
-            }
-            return;
-        }
-        let images: BTreeMap<_, _> = fault.images().collect();
-        let Some(selector) = self.selector.as_mut().filter(|_| !images.is_empty()) else {
+        let is_known = mem::replace(&mut self.capture.is_last_group_known, true);
+        if !is_known && !self.failed_group(fault) {
             let received = self.received_groups();
             let fault = acquisition_error(fault.error().to_string(), ErrorType::Hardware);
             self.found(vec![Found::from_group(fault, received)]);
-            return;
+        }
+        // A damaged image alone does not end a window, but this one waits for images that
+        // nobody sends any more.
+        if self.selector.as_ref().is_some_and(Selector::is_capturing) {
+            let known = self.faults.last().cloned();
+            let known = known.unwrap_or_else(|| {
+                acquisition_error(fault.error().to_string(), ErrorType::Hardware)
+            });
+            let group = self.received_groups().saturating_sub(1);
+            self.found(vec![Found::from_group(known, group)]);
+        }
+    }
+
+    /// Takes images of which none can be used. Their group was not sent, but every image counts
+    /// for the comparison with the pulses. Returns whether there was one.
+    fn failed_group(&mut self, fault: &CaptureFault) -> bool {
+        let images: BTreeMap<_, _> = fault.images().collect();
+        let Some(selector) = self.selector.as_mut().filter(|_| !images.is_empty()) else {
+            return false;
         };
-        // No camera had a good image for this group, so it was not sent. But every image
-        // counts for the comparison with the pulses.
         let (cameras, id) = (&self.cameras, self.capture.id);
         let deliveries = &mut self.capture.deliveries;
+        let frames = images
+            .iter()
+            .map(|(&name, &image)| (name, Frame::Failed(image.clone())));
+        let losses = groups::losses(cameras, deliveries, &frames.collect());
         let group = deliveries.take_failed(cameras, id, &images, self.now);
         if let Ok(observed) = selector.observe(group) {
-            self.found(observed.faults.into_iter().map(Found::applied).collect());
+            let found = observed.faults.into_iter().map(Found::applied);
+            self.found_with_losses(found.collect(), losses);
         }
+        true
     }
 
     fn received_groups(&self) -> u64 {
         self.selector.as_ref().map_or(0, Selector::received_groups)
     }
 
-    /// Notices that readings are missing although everything that arrived was read.
-    pub(super) fn watch_readings(&mut self) {
+    /// Notices that readings are missing although images came all the time. If those do not come
+    /// either, the camera process or its supervisor ends the capture.
+    fn watch_readings(&mut self) {
         let limit = self.plan.limits.counters;
-        let watch = &mut self.capture.watch;
-        let pause = since(watch.caught_up, self.now);
-        watch.caught_up = self.now;
-        if pause > AWAY {
-            for time in [&mut watch.pulses, &mut watch.report, &mut watch.input] {
-                time.0 = (time.0 + pause.as_nanos() as u64).min(self.now.0);
-            }
-        }
+        let watch = self.capture.watch;
+        let is_overdue = |read| watch.is_overdue(read, limit);
         if self.capture.phase != Phase::Running {
             return;
         }
         let recording = &self.plan.revision.settings().recording;
-        if recording.front_gpio_enabled && !self.is_closed && since(watch.input, self.now) > limit {
+        if recording.front_gpio_enabled && !self.is_closed && is_overdue(watch.input) {
             // The images are as good as before, so this concerns no recording.
             let limit = limit.as_secs_f64();
             let reason = format!("The front input could not be read for {limit} s.");
             self.fail(ErrorType::Timeout, reason);
             return;
         }
-        let watch = &self.capture.watch;
-        let (what, first_group) = if since(watch.report, self.now) > limit {
-            let unread = self.capture.counters.unread(&self.cameras);
-            let what = unread.unwrap_or_else(|| "the counters of the board".into());
+        let overdue = self.capture.counters.overdue(&self.cameras, is_overdue);
+        let (what, first_group) = if let Some(what) = overdue {
             (what, self.capture.counted_groups())
-        } else if since(watch.pulses, self.now) > limit {
+        } else if is_overdue(watch.pulses) {
             // What it has not proven yet is not valid anyway.
             ("the pulse counter".into(), self.received_groups())
         } else {
@@ -546,10 +569,10 @@ impl Core {
 
     fn front_samples(&mut self, samples: &[InputSample]) {
         self.capture.watches_input |= !samples.is_empty();
-        self.capture.watch.input = self.now;
+        self.capture.watch.input = self.capture.watch.worked;
         for sample in samples {
             let sample = cam_recorder_requests::InputSample {
-                at: MonotonicNanos(sample.at.0),
+                at: RequestNanos(sample.at.0),
                 high: sample.high,
             };
             if let Some(request) = self.capture.front_input.observe(sample) {
@@ -607,4 +630,76 @@ fn acquisition_error(reason: String, error_type: ErrorType) -> Fault {
 
 fn since(earlier: HostNanos, now: HostNanos) -> Duration {
     Duration::from_nanos(now.0.saturating_sub(earlier.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: u64 = 1_000_000_000;
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    /// What happens to the messages of an acquisition with one image per second.
+    #[derive(Clone, Copy)]
+    enum Case {
+        Usual,
+        /// The recorder takes no messages in these seconds. No pulses are read then.
+        RecorderStopped(u64, u64),
+        /// Neither program runs in these seconds.
+        BothStopped(u64, u64),
+        /// No pulses are read from then on.
+        Hanging(u64),
+    }
+
+    /// The second at which the pulse counter is overdue, if that happens within a minute.
+    /// Each reading takes `call`.
+    fn overdue(case: Case, call: u64) -> Option<u64> {
+        let is_within =
+            |at: u64, from: u64, until: u64| (from * SECOND..until * SECOND).contains(&at);
+        let is_read = |at: &u64| match case {
+            Case::Usual => true,
+            Case::RecorderStopped(from, until) | Case::BothStopped(from, until) => {
+                !is_within(*at, from, until)
+            }
+            Case::Hanging(from) => *at < from * SECOND,
+        };
+        let every = call.max(618 * SECOND / 1000);
+        let begun = (0..100).map(|index| SECOND / 3 + index * every);
+        let read: Vec<_> = begun.filter(is_read).map(|at| at + call).collect();
+        let mut watch = Watch::default();
+        let mut last = 0;
+        for second in 1..60 {
+            let finished = second * SECOND;
+            let arrived = match case {
+                Case::BothStopped(from, until) if is_within(finished, from, until) => continue,
+                Case::RecorderStopped(from, until) if is_within(finished, from, until) => {
+                    until * SECOND
+                }
+                _ => finished + 100_000,
+            };
+            if read.iter().any(|at| (last..finished).contains(at)) {
+                watch.pulses = watch.worked;
+            }
+            last = finished;
+            watch.group(MonotonicNanos(finished), MonotonicNanos(arrived), LIMIT);
+            if watch.is_overdue(watch.pulses, LIMIT) {
+                return Some(second);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn only_a_reading_that_does_not_come_is_overdue_at_1_hz() {
+        for call in [0, SECOND] {
+            assert_eq!(overdue(Case::Usual, call), None);
+            assert_eq!(overdue(Case::RecorderStopped(10, 19), call), None);
+            assert_eq!(overdue(Case::BothStopped(10, 40), call), None);
+            let noticed = overdue(Case::Hanging(20), call);
+            assert!(
+                noticed.is_some_and(|at| (25..28).contains(&at)),
+                "{noticed:?}"
+            );
+        }
+    }
 }

@@ -1,20 +1,20 @@
 //! Comparing the hardware that a search has found with a session.
 
-use super::{Comparison, HardwareFindings};
+use super::{Comparison, HardwareFindings, required::BOARD_INDEX};
 use crate::inventory::{has_generator, interface_id, ranges};
 use cam_recorder_camera_protocol::{
     BLACK_LEVEL_STEP, BOARD_MODELS, CAMERA_MODEL, CameraState, EXPOSURE_STEP_US, Fact, FoundCamera,
-    Inventory, SettingRange, board_serial, camera_link_rate_hz, check_camera_link,
+    Inventory, RATE_MARGIN, SettingRange, board_serial, camera_link_rate_hz, check_camera_link,
     check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{Camera, Hardware, Settings};
 use cam_recorder_images::ImageShape;
-use cam_recorder_model::CameraName;
+use cam_recorder_model::{CameraName, PixelFormat};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Makes all [required comparisons](super::required_comparisons) that this hardware allows.
-/// A fact that could not be read fits nothing, and its comparison says why.
+/// Unreadable settings fail. An unknown PCIe connection only warns, as at startup.
 pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFindings {
     let rate_hz = settings.hardware.frame_rate_hz;
     let shape =
@@ -56,6 +56,18 @@ pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFinding
             settings,
         };
         comparisons.extend(one.compare(first, found, is_board));
+    }
+    if is_board {
+        // Discovery accepts just one board, the one at index 0.
+        let index = settings.recording.acknowledgement_board_index;
+        let board = Comparison::new(BOARD_INDEX, index, 0, true);
+        comparisons.push(if index == 0 {
+            board
+        } else {
+            board.refused(
+                "there is only one frame grabber. Set recording.acknowledgement_board_index = 0",
+            )
+        });
     }
     let buffers = settings.cameras.values().filter_map(|camera| {
         let buffers = driver_buffers(shape(camera).ok()?, rate_hz);
@@ -111,18 +123,19 @@ fn board_rate(
     shapes: &Result<Vec<ImageShape>, String>,
 ) -> Comparison {
     let name = "hardware.data_rate_hz";
-    let known = match (&found.connection, shapes) {
-        (Some(connection), Ok(shapes)) => Ok((connection, shapes)),
-        (None, _) => Err(
-            "the system does not tell how the frame grabber is connected, so nothing \
-                          has checked whether it can pass on all images"
-                .to_owned(),
-        ),
-        (_, Err(error)) => Err(error.clone()),
+    let shapes = match shapes {
+        Ok(shapes) => shapes,
+        Err(error) => return Comparison::new(name, rate_hz, (), false).refused(error),
     };
-    let (connection, shapes) = match known {
-        Ok(known) => known,
-        Err(reason) => return Comparison::new(name, rate_hz, (), false).refused(reason),
+    let Some(connection) = &found.connection else {
+        return Comparison {
+            note: Some(
+                "the PCIe connection of the frame grabber is unknown. Check the slot speed and \
+                 lane count before recording to make sure it can carry all images"
+                    .into(),
+            ),
+            ..Comparison::new(name, rate_hz, (), true)
+        };
     };
     let rate = Comparison::rate(name, rate_hz, connection.highest_rate_hz(shapes)).estimated();
     match connection.check(shapes, rate_hz) {
@@ -154,12 +167,15 @@ impl OneCamera<'_> {
                 Ok(()) => model,
                 Err(error) => model.refused(error),
             },
-            Comparison::new(
-                name("board"),
-                expected_board,
-                interface_id(&board.model, &board.serial),
-                is_board,
-            ),
+            Comparison {
+                note: self.link_warning(found),
+                ..Comparison::new(
+                    name("board"),
+                    expected_board,
+                    interface_id(&board.model, &board.serial),
+                    is_board,
+                )
+            },
             Comparison::new(
                 name("internal_generator"),
                 true,
@@ -183,6 +199,16 @@ impl OneCamera<'_> {
                 .push(Comparison::new(capabilities, "available", (), false).refused(error)),
         }
         comparisons
+    }
+
+    fn link_warning(&self, found: &FoundCamera) -> Option<String> {
+        let link = found.link.as_ref().ok()?;
+        (!link.starts_with("CXP12_")).then(|| {
+            format!(
+                "{} is connected with {link}, which is not CXP-12. Check its cable and plugs",
+                self.name
+            )
+        })
     }
 
     fn shape(&self) -> Result<ImageShape, String> {
@@ -229,21 +255,26 @@ impl OneCamera<'_> {
             Err(error) => fact.refused(error),
         }];
         for (setting, range) in ranges(state) {
-            let (value, step) = match setting {
-                "offset_x" => (json!(x), None),
-                "offset_y" => (json!(y), None),
-                "width" => (json!(width), None),
-                "height" => (json!(height), None),
-                "exposure_us" => (json!(wanted.exposure_time_us), Some(EXPOSURE_STEP_US)),
-                "gain" => (json!(wanted.gain_db), None),
-                "black_level" => (json!(wanted.black_level), Some(BLACK_LEVEL_STEP)),
-                "gamma" => (json!(wanted.gamma), None),
-                "frame_rate_hz" => (json!(hardware.frame_rate_hz), None),
-                "pulse_width_us" => (json!(hardware.pulse_width_us), None),
+            let check = |value| in_range(name(setting), value, range, None);
+            comparisons.push(match setting {
+                "offset_x" => check(json!(x)),
+                "offset_y" => check(json!(y)),
+                "width" => check(json!(width)),
+                "height" => check(json!(height)),
+                "exposure_us" => in_range(
+                    name(setting),
+                    json!(wanted.exposure_time_us),
+                    range,
+                    Some(EXPOSURE_STEP_US),
+                ),
+                "gain" => check(json!(wanted.gain_db)),
+                "black_level" => black_level(name(setting), wanted.black_level, state, format),
+                "gamma" => check(json!(wanted.gamma)),
+                "frame_rate_hz" => check(json!(hardware.frame_rate_hz)),
+                "pulse_width_us" => check_pulse(check(json!(hardware.pulse_width_us)), hardware),
                 // Nobody has compared it then, so the session is not ready.
                 _ => continue,
-            };
-            comparisons.push(in_range(name(setting), value, range, step));
+            });
         }
         for (setting, current) in [
             ("reverse_x", &state.settings.reverse_horizontal),
@@ -288,19 +319,18 @@ impl OneCamera<'_> {
             Ok(shape) => shape,
             Err(error) => return unknown(&error),
         };
-        let estimate = Comparison::rate(&name, rate_hz, camera_link_rate_hz(shape)).estimated();
+        let link_hz = camera_link_rate_hz(shape);
         if let Err(error) = check_camera_link(self.name, shape, rate_hz) {
-            return estimate.refused(error);
+            return Comparison::rate(&name, rate_hz, link_hz)
+                .estimated()
+                .refused(error);
         }
-        if !self.is_set(state) {
-            return Comparison {
-                note: Some(format!(
-                    "{} has other settings now, so `record` checks its exact highest rate when it \
-                     starts",
-                    self.name
-                )),
-                ..estimate
-            };
+        let same_image = self.same_image(state);
+        let exposure_us = self.camera.settings.exposure_time_us;
+        if !same_image || state.settings.exposure_time_us != Ok(exposure_us) {
+            let readout = state.limits.as_ref().ok().map(|limits| limits.readout_us);
+            let readout = readout.filter(|us| same_image && us.is_finite() && *us > 0.0);
+            return self.estimated_rate(&name, shape, readout, link_hz);
         }
         match &state.limits {
             Ok(limits) => {
@@ -314,16 +344,106 @@ impl OneCamera<'_> {
         }
     }
 
-    /// Whether the camera has the settings already that decide about its highest rate.
-    fn is_set(&self, state: &CameraState) -> bool {
+    /// Readout and exposure overlap. The measured cameras need the time of 268
+    /// extra rows for readout and a pause of 263 us between exposures.
+    ///
+    /// Only what was measured can refuse a session. The estimate is right to about a
+    /// microsecond, and for a rate at the limit that is not enough.
+    fn estimated_rate(
+        &self,
+        name: &str,
+        shape: ImageShape,
+        readout_us: Option<f64>,
+        link_hz: f64,
+    ) -> Comparison {
+        let format = self.settings.pixel_format;
+        let exposure_us = self.camera.settings.exposure_time_us + 263.0;
+        let known_us = readout_us.or_else(|| measured_readout_us(shape, format));
+        let highest_hz = |shortest_us: f64| link_hz.min(1e6 / shortest_us / (1.0 + RATE_MARGIN));
+        // The pause was measured only with this format.
+        let certain_us = (format == PixelFormat::Mono8).then_some(exposure_us);
+        let certain_us = certain_us
+            .unwrap_or_default()
+            .max(known_us.unwrap_or_default());
+        let certain_hz = highest_hz(certain_us);
+        let rate_hz = self.settings.hardware.frame_rate_hz;
+        if rate_hz > certain_hz {
+            let refused = Comparison::rate(name, rate_hz, certain_hz).estimated();
+            return refused.refused(format!(
+                "{} cannot deliver {rate_hz} Hz with the estimated timing. Reduce the frame rate, \
+                 shorten the exposure or use a smaller readout region",
+                self.name
+            ));
+        }
+        let readout_us = readout_us.unwrap_or_else(|| (shape.height() as f64 + 268.0) * 2.0205);
+        let estimated_hz = highest_hz(readout_us.max(exposure_us).max(certain_us));
+        let mut note = format!(
+            "{} has other settings now, so `record` checks its exact highest rate when it starts",
+            self.name
+        );
+        if rate_hz > estimated_hz {
+            note += &format!(". It is about {estimated_hz:.1} Hz, so it may refuse this session");
+        }
+        Comparison {
+            note: Some(note),
+            ..Comparison::rate(name, rate_hz, estimated_hz).estimated()
+        }
+    }
+
+    fn same_image(&self, state: &CameraState) -> bool {
         let (now, wanted) = (&state.settings, &self.camera.settings);
         let region = [&now.offset_x, &now.offset_y, &now.width, &now.height];
         let wanted_region = wanted.readout_region.to_array();
         let mut region = region.into_iter().zip(wanted_region);
         region.all(|(now, wanted)| *now == Ok(wanted))
             && now.pixel_format.as_deref() == Ok(self.settings.pixel_format.name())
-            && now.exposure_time_us == Ok(wanted.exposure_time_us)
     }
+}
+
+/// The shortest readout that is certain from measurements with these cameras. More lines
+/// never take less time.
+fn measured_readout_us(shape: ImageShape, format: PixelFormat) -> Option<f64> {
+    match (format, shape.width(), shape.height()) {
+        (PixelFormat::Mono8, 2448, 2048..) => Some(4680.0),
+        (PixelFormat::Mono8, 2448, 1024..) => Some(2611.0),
+        (PixelFormat::Mono12, 2448, 2048) => Some(6875.0),
+        (PixelFormat::Mono12, 2048, 1536) => Some(4550.0),
+        _ => None,
+    }
+}
+
+/// A recording sets the pixel format before the black level. Only these two
+/// formats have measured maxima for a change of format.
+fn black_level(name: String, level: f64, state: &CameraState, format: PixelFormat) -> Comparison {
+    let check = |range| in_range(name, json!(level), range, Some(BLACK_LEVEL_STEP));
+    let range = &state.ranges.black_level;
+    if state.settings.pixel_format.as_deref() == Ok(format.name()) {
+        return check(range);
+    }
+    let highest = match format {
+        PixelFormat::Mono8 => 1023.75,
+        PixelFormat::Mono12 => 4095.0,
+        PixelFormat::Mono10 => return check(range),
+    };
+    match range {
+        Ok(range) => check(&Ok(SettingRange { highest, ..*range })).estimated(),
+        Err(_) => check(range),
+    }
+}
+
+/// The board counts ticks of 3.2 ns even when it reports no increment.
+fn check_pulse(width: Comparison, hardware: &Hardware) -> Comparison {
+    const TICK_US: f64 = 0.0032;
+    let applied = (hardware.pulse_width_us / TICK_US).round() * TICK_US;
+    let period = 1e6 / hardware.frame_rate_hz;
+    // The timing checks already explain a pulse that was too long before rounding.
+    if !width.passed || hardware.pulse_width_us >= period || applied < period {
+        return width;
+    }
+    width.refused(format!(
+        "the frame grabber rounds the pulse to {applied} us, leaving no pause in the \
+         {period} us frame period. Reduce hardware.pulse_width_us"
+    ))
 }
 
 /// `step` is what the camera keeps to if it does not tell it.
@@ -352,8 +472,13 @@ fn in_range(
 impl Comparison {
     /// Of a frame rate with the highest possible one.
     fn rate(name: &str, rate_hz: f64, highest_hz: f64) -> Self {
-        // Never more than possible.
-        let highest_hz = (highest_hz * 100.0).floor() / 100.0;
+        // Round down unless that would contradict a successful comparison.
+        let rounded = (highest_hz * 100.0).floor() / 100.0;
+        let highest_hz = if rounded < rate_hz && rate_hz <= highest_hz {
+            rate_hz
+        } else {
+            rounded
+        };
         Self {
             unit: Some("Hz"),
             ..Self::new(name, rate_hz, json!({"maximum": highest_hz}), true)

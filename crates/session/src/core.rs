@@ -124,6 +124,8 @@ pub(crate) struct Core {
     /// Complete files whose place in the session was not reported yet.
     handoffs: Vec<PublishedHandoff>,
     stored: Vec<(u64, String)>,
+    /// The files of recordings that had no result when the session was over.
+    unfinished: Vec<String>,
     /// The valid recordings of this acquisition whose slots are free again.
     kept: Vec<KeptRecording>,
     summary: RecordingSummary,
@@ -143,8 +145,9 @@ pub(crate) struct Core {
     input_pauses: InputPauses,
 
     shown: Option<LifecycleState>,
-    /// Since when the images before a request are complete.
-    armed_since: Option<HostNanos>,
+    /// Since when the images before a request are complete and every input is watched. `None`
+    /// while they are collected, whatever else the session does in that time.
+    ready_since: Option<HostNanos>,
     eligible: bool,
     closed: Option<Closed>,
     is_over: bool,
@@ -175,6 +178,7 @@ impl Core {
             recordings: Vec::new(),
             handoffs: Vec::new(),
             stored: Vec::new(),
+            unfinished: Vec::new(),
             kept: Vec::new(),
             summary: RecordingSummary::default(),
             faults: Vec::new(),
@@ -187,7 +191,7 @@ impl Core {
             pauses: Pauses::default(),
             input_pauses: InputPauses::default(),
             shown: None,
-            armed_since: None,
+            ready_since: None,
             eligible: false,
             closed: None,
             is_over: false,
@@ -291,7 +295,6 @@ impl Core {
         // A request whose time is over must not be accepted although everything is there now.
         self.expire_pending();
         self.decide_pending();
-        self.watch_readings();
         self.settle();
     }
 
@@ -354,8 +357,9 @@ impl Core {
     }
 
     /// The session is over. Recordings without a result have none, and nobody knows what
-    /// will become of their files.
-    pub fn finish(&mut self, now: HostNanos, cancelled: bool) -> Outcome {
+    /// will become of their files. The [`outcome`](Self::outcome) is known once the last events
+    /// are in the log.
+    pub fn finish(&mut self, now: HostNanos, cancelled: bool) {
         self.advance(now);
         let mut unfinished = Vec::new();
         for recording in std::mem::take(&mut self.recordings) {
@@ -402,14 +406,18 @@ impl Core {
             },
         }));
         self.is_over = true;
+        self.unfinished = unfinished;
+    }
+
+    pub fn outcome(mut self) -> Outcome {
         self.notices.extend(self.input_pauses.notice());
         self.stored.sort();
         Outcome {
             summary: self.summary,
-            recordings: self.stored.drain(..).map(|(_, path)| path).collect(),
-            problem: self.problem.clone(),
-            notices: std::mem::take(&mut self.notices),
-            unfinished,
+            recordings: self.stored.into_iter().map(|(_, path)| path).collect(),
+            problem: self.problem,
+            notices: self.notices,
+            unfinished: self.unfinished,
             pauses: self.pauses,
         }
     }
@@ -469,8 +477,22 @@ impl Core {
         self.hand_over();
         self.permit();
         self.free_slots();
+        self.watch_history();
         self.show_state();
         self.report_handoffs();
+    }
+
+    /// Notes since when requests count. The state that is shown does not tell this, because
+    /// a full session is busy for the operator whether or not its history is full.
+    fn watch_history(&mut self) {
+        match self.selector.as_ref().map(Selector::state) {
+            Some(State::Armed) if self.capture.watches_input() => {
+                self.ready_since.get_or_insert(self.now);
+            }
+            Some(State::Armed | State::Filling) | None => self.ready_since = None,
+            // The history is only collected again after these.
+            Some(_) => {}
+        }
     }
 
     fn capacity(&self) -> Capacity {
@@ -512,10 +534,6 @@ impl Core {
         if let Some(state) = self.state()
             && self.shown.as_ref() != Some(&state)
         {
-            let was_filling = matches!(self.shown, None | Some(LifecycleState::Arming));
-            if state == LifecycleState::Armed && (was_filling || self.armed_since.is_none()) {
-                self.armed_since = Some(self.now);
-            }
             self.shown = Some(state.clone());
             let gate = (state == LifecycleState::Armed).then_some(RequestGate::Open);
             self.log(EventBody::Lifecycle(Lifecycle {

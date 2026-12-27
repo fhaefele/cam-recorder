@@ -70,6 +70,10 @@ pub enum Request {
     /// Give the draft the applied settings.
     Discard,
     UseSuggestion(SuggestionKind),
+    /// Show the whole sensor of this camera while editing the draft.
+    EditRegion(CameraName),
+    /// Restore the current revision and leave the draft alone.
+    EndRegionEdit,
     Apply,
     /// Allow recording again, once the history is fresh.
     Lock,
@@ -89,6 +93,8 @@ impl Request {
             Self::Reset(_) => "reset",
             Self::Discard => "discard",
             Self::UseSuggestion(_) => "use-suggestion",
+            Self::EditRegion(_) => "edit-region",
+            Self::EndRegionEdit => "end-region-edit",
             Self::Apply => "apply",
             Self::Lock => "lock",
             Self::Save => "save",
@@ -146,6 +152,9 @@ pub enum RefusalReason {
     InvalidSettings,
     /// The session has no camera with this name.
     UnknownCamera,
+    UnknownSensorSize,
+    PreviewActive,
+    NoPreview,
     NoSuggestion,
     ShuttingDown,
 }
@@ -167,6 +176,9 @@ impl fmt::Display for RefusalReason {
             Self::NothingToApply => "nothing was changed",
             Self::InvalidSettings => "the settings cannot be used",
             Self::UnknownCamera => "the session does not have this camera",
+            Self::UnknownSensorSize => "the size of this camera's sensor is unknown",
+            Self::PreviewActive => "finish editing the region first",
+            Self::NoPreview => "no region is being edited",
             Self::NoSuggestion => "there is no such suggestion for these settings",
             Self::ShuttingDown => "the recorder is stopping",
         })

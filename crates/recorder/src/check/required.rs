@@ -3,6 +3,8 @@
 use super::Comparison;
 use cam_recorder_config::Settings;
 
+pub(super) const BOARD_INDEX: &str = "recording.acknowledgement_board_index";
+
 /// Of the frame grabber.
 const BOARD: [&str; 3] = ["applet", "model", "data_rate_hz"];
 
@@ -74,6 +76,9 @@ fn missing(
         names.push(id);
         names.extend(found);
         names.extend(below(&format!("{camera}.capabilities"), &CAPABILITIES));
+    }
+    if passed("hardware.board_serial") {
+        names.push(BOARD_INDEX.into());
     }
     names.retain(|name| !is_known(name));
     names

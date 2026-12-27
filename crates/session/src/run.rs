@@ -95,6 +95,7 @@ impl<S: EventSink> Session<S> {
         process: &CameraProcess<'_>,
         sink: S,
     ) -> Result<Self, PlanError> {
+        plan.revision.check_names(process.requested_cameras())?;
         let (sender, work) = mpsc::channel();
         let answer = |sender: &Sender<Work>| sender.clone();
         let files = answer(&sender);
@@ -159,8 +160,8 @@ impl<S: EventSink> Session<S> {
         self.take_inputs(inputs);
         self.core.begin(now());
         self.perform(Some(process));
-        // The limits for messages that do not come have to be checked although others come all
-        // the time. So the loop only waits once it has taken everything that was there.
+        // A request is only decided once everything was taken that had arrived, so the loop only
+        // waits then.
         let mut has_caught_up = true;
         while !self.core.can_close_cameras() {
             let turn = if !has_caught_up {
@@ -265,12 +266,16 @@ impl<S: EventSink> Session<S> {
         self.perform(None);
         let cancelled = self.wait_for_writers(stop_waiting);
         self.check_location();
-        let outcome = self.core.finish(now(), cancelled);
+        self.core.finish(now(), cancelled);
         self.perform(None);
         // Threads that still write have to see that nobody permits anything any more.
         drop(self.writers);
         let run = self.files.close(self.limits.files);
-        Report { outcome, run }
+        Report {
+            // The last events may have been the first ones that nobody could write.
+            outcome: self.core.outcome(),
+            run,
+        }
     }
 
     fn wait_for_writers(&mut self, mut stop_waiting: impl FnMut(&mut S, usize) -> bool) -> bool {

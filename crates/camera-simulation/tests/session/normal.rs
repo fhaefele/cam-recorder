@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use cam_recorder_camera_simulation::Step;
 use cam_recorder_events::{Decision, Event, EventBody, RejectionReason, RequestSource};
+use cam_recorder_model::CameraName;
 use cam_recorder_requests::StopCause;
 use cam_recorder_run_report::Outcome;
+use cam_recorder_session::PlanError;
 
 use crate::rig::{Done, Setup};
 
@@ -164,4 +166,28 @@ fn the_front_input_makes_a_recording_for_each_edge() {
                 && request.configured_input == "rising-edge")
     };
     assert_eq!(done.events.iter().filter(is_front).count(), 2);
+}
+
+/// Two equal cameras report the same, so only their names tell that the images of each one
+/// would be stored under the hardware ID of the other.
+#[test]
+fn cameras_that_were_exchanged_since_they_were_opened_are_refused() {
+    let refusal = Setup {
+        is_equal: true,
+        ..Setup::default()
+    }
+    .refusal(|text| {
+        let text = text.replace("SYN-1", "SYN-X").replace("SYN-2", "SYN-1");
+        text.replace("SYN-X", "SYN-2")
+    });
+    assert!(
+        matches!(
+            &refusal,
+            PlanError::OtherHardware {
+                camera: CameraName::Camera1,
+                ..
+            }
+        ),
+        "{refusal}"
+    );
 }

@@ -7,7 +7,7 @@ use super::{
 use crate::{
     ConnectedCameras, Controls, FinishedSession, RecordError, RecordProblem,
     check::compare,
-    hardware::{UNKNOWN_OUTPUTS, problem},
+    hardware::{problem, unknown_outputs},
 };
 use cam_recorder_camera_protocol::{OpenRequest, Opened};
 use cam_recorder_camera_supervisor::{CameraProcess, Event, Outputs, Supervisor};
@@ -92,7 +92,7 @@ fn search(
         let mut supervisor = cameras.supervisor().map_err(|reason| {
             RecordError::new(
                 RecordProblem::Discovery,
-                format!("{reason}; {UNKNOWN_OUTPUTS}"),
+                format!("{reason}; {}", unknown_outputs()),
             )
         })?;
         let mut output = String::new();
@@ -105,7 +105,7 @@ fn search(
         // Give a search that has the board time to release it.
         Err(search) => search
             .within(Duration::from_secs(2))
-            .ok_or_else(|| RecordError::new(RecordProblem::Interrupted, UNKNOWN_OUTPUTS))?,
+            .ok_or_else(|| RecordError::new(RecordProblem::Interrupted, unknown_outputs()))?,
     };
     let (supervisor, searched, output) = result?;
     status.camera_output(
@@ -179,7 +179,7 @@ pub(crate) fn record(
                 };
             }
             if outputs == Outputs::Unknown {
-                let message = warning.unwrap_or_else(|| UNKNOWN_OUTPUTS.into());
+                let message = warning.unwrap_or_else(unknown_outputs);
                 error.reason = format!("{message}. {}", error.reason);
                 log.emit(unsafe_outputs(message));
             }

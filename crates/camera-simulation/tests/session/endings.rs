@@ -3,7 +3,7 @@
 use std::{fs, time::Duration};
 
 use cam_recorder_camera_simulation::{Fault, PlannedFault, Step};
-use cam_recorder_events::{EventBody, StopReason};
+use cam_recorder_events::{ErrorType, EventBody, StopReason};
 use cam_recorder_requests::{Input, StopCause};
 use cam_recorder_session::Limits;
 
@@ -156,4 +156,21 @@ fn an_input_that_fails_finishes_the_open_recording_and_fails_the_session() {
     done.assert_sound();
     assert_eq!(done.outcome.summary.saved_valid, 1);
     assert!(done.outcome.problem.unwrap().message.contains("synthetic"));
+}
+
+/// Nothing in the log can tell this, so only the outcome does.
+#[test]
+fn a_log_that_is_full_at_its_last_event_is_a_problem_of_the_session() {
+    let setup = Setup {
+        log_full_at: Some("shutdown-complete"),
+        ..Setup::default()
+    };
+    let done = setup.run(|operator| {
+        operator.record();
+        operator.stop(StopCause::CtrlC);
+    });
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    let problem = done.outcome.problem.as_ref().unwrap();
+    assert_eq!(problem.kind, ErrorType::Io);
+    assert!(problem.message.contains("a synthetic full disk"));
 }

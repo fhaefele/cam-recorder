@@ -399,6 +399,26 @@ fn a_missing_answer_to_a_trigger_is_a_warning_if_the_image_came() {
     assert_eq!(notices.len(), 1);
 }
 
+/// Next to the fault, a notice that every image came would only confuse.
+#[test]
+fn a_missing_answer_is_no_warning_of_its_own_if_an_image_is_missing() {
+    let (camera, pulse) = (1, 90);
+    for missing in [
+        Trouble::Skip { camera, pulse },
+        Trouble::Lose { camera, pulse },
+        Trouble::Corrupt { camera, pulse },
+    ] {
+        let done = play(&Story {
+            troubles: vec![Trouble::NoAnswers { camera, ms: 300 }, missing],
+            ..Story::default()
+        });
+        assert!(done.outcome.problem.is_some());
+        let mut notices = done.outcome.notices.iter();
+        let is_told = notices.any(|notice| notice.contains("did not confirm"));
+        assert!(!is_told, "{missing:?}: {:?}", done.outcome.notices);
+    }
+}
+
 /// Everything that a decision needs comes in time, but the session comes too late to it.
 #[test]
 fn a_request_is_not_accepted_after_its_time() {
@@ -457,6 +477,72 @@ fn counters_that_are_not_read_any_more_end_the_session() {
         let started = done.events[0].monotonic_ns.0;
         assert!(time_of(&done, "shutdown-requested") < started + 1_500_000_000);
     }
+}
+
+/// The session is so busy with other messages that it seldom finds none left.
+#[test]
+fn a_counter_that_is_not_read_any_more_is_noticed_among_other_messages() {
+    let done = play(&Story {
+        front: true,
+        requests_ms: vec![400],
+        stop_ms: 8000,
+        pauses_us: vec![1000],
+        busy_ms: 1100,
+        troubles: vec![Trouble::NoReports { ms: 300 }],
+        ..Story::default()
+    });
+    let problem = done.outcome.problem.as_ref().unwrap();
+    let name = "the counters of the board";
+    assert!(problem.message.starts_with(name), "{}", problem.message);
+    let started = done.events[0].monotonic_ns.0;
+    assert!(time_of(&done, "shutdown-requested") < started + 1_500_000_000);
+}
+
+/// In every report one counter has no value, but each one has a value in every second report.
+#[test]
+fn counters_that_take_turns_to_have_no_value_end_nothing() {
+    let story = Story {
+        requests_ms: vec![780],
+        stop_ms: 2500,
+        troubles: vec![Trouble::Alternating { ms: 100 }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    assert_eq!(done.outcome.problem, None);
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+}
+
+/// The name of the recording comes only after the limit for the counters is over.
+#[test]
+fn no_request_is_accepted_once_a_counter_is_overdue() {
+    let done = play(&Story {
+        requests_ms: vec![1000],
+        stop_ms: 1800,
+        pauses_us: vec![5000],
+        troubles: vec![Trouble::NoReports { ms: 300 }],
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.summary.accepted(), 0, "{}", done.log());
+    assert_eq!(done.count("acknowledgement"), 0);
+}
+
+/// The camera process leaves out readings of the pulse counter as long as nobody reads them.
+#[test]
+fn a_recorder_that_was_stopped_for_longer_than_the_limit_goes_on() {
+    let story = Story {
+        requests_ms: vec![200, 1700],
+        stop_ms: 2500,
+        troubles: vec![Trouble::Away {
+            ms: 400,
+            until_ms: 1500,
+        }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(done.outcome.summary.saved_valid, 2);
 }
 
 /// The bench checks that nobody calls the session eligible before.
@@ -621,4 +707,111 @@ fn settings_that_the_open_cameras_do_not_have_are_refused() {
     camera.settings.gain_db += 1.0;
     let refused = Cameras::new(&revision, &opened(&names, other));
     assert!(matches!(refused, Err(PlanError::OtherSettings)));
+}
+
+/// The only slot is still in use while the next history is collected, so the session is shown
+/// as busy all the time.
+#[test]
+fn a_request_that_began_while_the_history_was_collected_is_refused_although_it_is_full() {
+    // The window ends about 430 ms after the start, the history is complete at about 445 ms,
+    // and the slot is free at about 500 ms.
+    let slow = DiskTurn {
+        before_ms: 1,
+        after_ms: 60,
+        fate: Fate::Written,
+    };
+    let story = |second_ms, key_ms| Story {
+        capacity: 1,
+        report_every_us: 20_000,
+        requests_ms: vec![400, second_ms],
+        keys_ms: vec![0, key_ms],
+        stop_ms: 900,
+        disk: vec![DiskTurn::PROMPT, slow, DiskTurn::PROMPT],
+        ..Story::default()
+    };
+    let early = play(&story(438, 200));
+    assert_eq!(rejections(&early), [RejectionReason::NotArmed]);
+    assert_eq!(early.count("acknowledgement"), 2, "{}", early.log());
+    let later = play(&story(470, 168));
+    assert_eq!(rejections(&later), []);
+    assert_eq!(later.outcome.summary.saved_valid, 2);
+}
+
+/// The camera process sends only the fault then, and nothing more.
+#[test]
+fn damaged_images_of_all_cameras_end_an_open_window_at_once() {
+    for auto_recovery in [false, true] {
+        let story = Story {
+            post: 100,
+            auto_recovery,
+            requests_ms: vec![400],
+            stop_ms: 5000,
+            troubles: vec![Trouble::CorruptAll { pulse: 100 }],
+            ..Story::default()
+        };
+        let done = play(&story);
+        check(&story, &done);
+        assert_eq!(done.outcome.summary.incomplete, 1, "{}", done.log());
+        let ended = time_of(&done, "acquisition-stopped") - time_of(&done, "integrity-fault");
+        assert!(ended < 100_000_000, "{ended} ns");
+    }
+}
+
+/// The report about the run may not doubt what the session calls valid.
+#[test]
+fn a_generator_that_misses_a_response_is_no_fault_if_the_images_came() {
+    let story = Story {
+        requests_ms: vec![400, 1000],
+        stop_ms: 1600,
+        troubles: vec![Trouble::NoResponse { ms: 700 }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    assert_eq!(done.report.count(RequestState::Valid), 2);
+}
+
+/// The driver counts them, but the next image gets the number of the lost one.
+#[test]
+fn losses_without_a_gap_in_the_numbers_are_in_the_total() {
+    let story = Story {
+        troubles: [0, 1]
+            .map(|camera| Trouble::LoseUnnumbered { camera, pulse: 50 })
+            .into(),
+        stop_ms: 600,
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    let losses = done.events.iter().find_map(|event| match &event.body {
+        EventBody::AcquisitionStopped(event) => Some(event.observation_losses),
+        _ => None,
+    });
+    assert_eq!(losses, Some(2), "{}", done.log());
+    let is_told = |reason: &str| done.log().contains(reason);
+    assert!(is_told(
+        "the driver lost images without a gap in their numbers"
+    ));
+}
+
+/// The fault before has ended the acquisition already, but its images still come.
+#[test]
+fn an_image_that_is_lost_after_another_fault_is_told_as_well() {
+    let camera = 0;
+    for loss in [
+        Trouble::Corrupt { camera, pulse: 437 },
+        Trouble::Lose { camera, pulse: 436 },
+    ] {
+        let story = Story {
+            requests_ms: vec![400],
+            report_every_us: 243_838,
+            stop_ms: 2195,
+            pauses_us: vec![200],
+            troubles: vec![Trouble::BoardLoss { camera, ms: 1939 }, loss],
+            ..Story::default()
+        };
+        let done = play(&story);
+        check(&story, &done);
+        assert_eq!(done.outcome.summary.saved_valid, 1);
+    }
 }

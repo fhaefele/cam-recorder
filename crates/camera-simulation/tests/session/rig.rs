@@ -29,10 +29,12 @@ use cam_recorder_requests::{
     Input, MonotonicNanos as RequestTime, RecordingRequest, RequestSource, StopCause, StopRequest,
 };
 use cam_recorder_run_report::{Outcome as RunOutcome, RequestState, RunReport};
-use cam_recorder_session::{EventSink, Limits, Outcome, Plan, Revision, Session};
+use cam_recorder_session::{EventSink, Limits, Outcome, Plan, PlanError, Revision, Session};
 use tempfile::TempDir;
 
 pub const PROGRAM: &str = env!("CARGO_BIN_EXE_cam-recorder-camera-simulation");
+/// The file in which the simulated board shows its state.
+const BOARD: &str = "board";
 /// No test waits that long unless it fails.
 pub const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -43,6 +45,8 @@ pub struct Setup {
     pub faults: Vec<PlannedFault>,
     pub front_input: Vec<(Duration, bool)>,
     pub cameras: usize,
+    /// Whether all images have the same size.
+    pub is_equal: bool,
     pub rate_hz: u32,
     pub pre: u32,
     pub post: u32,
@@ -57,6 +61,8 @@ pub struct Setup {
     pub spare_slots: u32,
     /// The session panics at the first event with this name.
     pub panic_at: Option<&'static str>,
+    /// The log takes no more events from the first one with this name on.
+    pub log_full_at: Option<&'static str>,
 }
 
 impl Default for Setup {
@@ -66,6 +72,7 @@ impl Default for Setup {
             faults: Vec::new(),
             front_input: Vec::new(),
             cameras: 2,
+            is_equal: false,
             rate_hz: 200,
             pre: 5,
             post: 10,
@@ -78,6 +85,7 @@ impl Default for Setup {
             pulse_ms: 5,
             spare_slots: 100,
             panic_at: None,
+            log_full_at: None,
         }
     }
 }
@@ -97,6 +105,9 @@ pub struct Done {
 struct Sink<'a> {
     /// The name of the event at which it panics once.
     panic_at: Option<&'static str>,
+    /// The name of the first event that it cannot write.
+    full_at: Option<&'static str>,
+    is_full: bool,
     log: &'a SessionLog,
     copy: Sender<Event>,
 }
@@ -107,11 +118,18 @@ impl EventSink for Sink<'_> {
             self.panic_at = None;
             panic!("a synthetic mistake");
         }
+        self.is_full |= self.full_at == Some(event.body.name());
+        if self.is_full {
+            return;
+        }
         let _ = self.log.append(event);
         let _ = self.copy.send(event.clone());
     }
 
     fn failure(&mut self) -> Option<String> {
+        if self.is_full {
+            return Some("a synthetic full disk".into());
+        }
         self.log.failure().map(|failure| failure.to_string())
     }
 }
@@ -204,25 +222,14 @@ impl Setup {
             text += &format!(
                 "[{camera}]\nhardware_id = \"SYN-{}\"\nroi = [16, 8, 40, {}]\n",
                 index + 1,
-                20 + index
+                if self.is_equal { 20 } else { 20 + index }
             );
         }
         text
     }
 
-    /// Runs a session. `operate` runs beside it and has to end it.
-    pub fn run(self, operate: impl FnOnce(&Operator) + Send + 'static) -> Done {
-        let root = tempfile::tempdir().unwrap();
-        let base = fs::canonicalize(root.path()).unwrap();
-        let mut done = self.run_in(&base, operate);
-        done.root = Some(root);
-        done
-    }
-
-    /// The same with files that stay in `base`.
-    pub fn run_in(self, base: &Path, operate: impl FnOnce(&Operator) + Send + 'static) -> Done {
-        let takes = base.join("takes");
-        let board = base.join("board");
+    fn supervisor(&self, base: &Path) -> Supervisor {
+        let board = base.join(BOARD);
         let device = base.join("device");
         fs::write(&device, "").unwrap();
         let program = CameraProgram {
@@ -241,7 +248,52 @@ impl Setup {
             ],
             environment: vec![],
         };
-        let mut supervisor = Supervisor::new(program, &device, self.camera_limits.clone()).unwrap();
+        Supervisor::new(program, &device, self.camera_limits.clone()).unwrap()
+    }
+
+    /// Runs a session. `operate` runs beside it and has to end it.
+    pub fn run(self, operate: impl FnOnce(&Operator) + Send + 'static) -> Done {
+        let root = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        let mut done = self.run_in(&base, operate);
+        done.root = Some(root);
+        done
+    }
+
+    /// Why no session is possible if the settings are loaded again after the cameras were
+    /// opened, and `edit` has changed them in the meantime.
+    pub fn refusal(self, edit: impl Fn(&str) -> String) -> PlanError {
+        let root = tempfile::tempdir().unwrap();
+        let takes = fs::canonicalize(root.path()).unwrap().join("takes");
+        let mut supervisor = self.supervisor(root.path());
+        let mut process = supervisor.start().unwrap();
+        let parse = |text: &str| {
+            let declared = DeclaredSession::parse(text.as_bytes()).unwrap();
+            declared.with_directory(&takes).unwrap()
+        };
+        let text = self.toml(&takes);
+        let opened = open(&mut process, OpenRequest::from(parse(&text).settings()));
+        let requested = parse(&edit(&text));
+        let applied = requested.applied(&opened.applied).unwrap();
+        let plan = Plan {
+            revision: Revision::new(0, requested, applied).unwrap(),
+            run_id: RunId::from_bytes([7; 16]),
+            opened,
+            route: route(),
+            writer_threads: NonZeroUsize::MIN,
+            limits: self.limits.clone(),
+        };
+        let mut run = RunDirectory::create(&takes, SystemTime::now()).unwrap();
+        let log = SessionLog::start(run.create_log().unwrap()).unwrap();
+        let refusal = Session::new(plan, run, &process, &log).err();
+        process.finish();
+        refusal.expect("the session was accepted")
+    }
+
+    /// The same as [`run`](Self::run) with files that stay in `base`.
+    pub fn run_in(self, base: &Path, operate: impl FnOnce(&Operator) + Send + 'static) -> Done {
+        let takes = base.join("takes");
+        let mut supervisor = self.supervisor(base);
         let mut process = supervisor.start().unwrap();
 
         let declared = DeclaredSession::parse(self.toml(&takes).as_bytes()).unwrap();
@@ -321,6 +373,8 @@ impl Setup {
         };
         let sink = Sink {
             panic_at: self.panic_at,
+            full_at: self.log_full_at,
+            is_full: false,
             log: &log,
             copy,
         };
@@ -352,7 +406,7 @@ impl Setup {
             outcome,
             events,
             report: RunReport::new(&directory),
-            board: Board::read(&board).unwrap_or_default(),
+            board: Board::read(&base.join(BOARD)).unwrap_or_default(),
             leased_slots: pool.map_or(0, |pool| pool.usage().retained),
             root: None,
         }

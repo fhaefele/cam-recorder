@@ -167,6 +167,13 @@ pub const CAMERA: Group = Group {
     ..Group::EMPTY
 };
 
+/// A separate column for observations can omit the source when it has
+/// more rows than the images. The images always have it.
+pub(crate) const FRAME_ID: Group = Group {
+    optional: &["source"],
+    ..Group::EMPTY
+};
+
 /// Whether these are the columns of the images and the observations of a camera.
 /// The recorder stores them once if no frame was lost. Nothing else has two
 /// names.

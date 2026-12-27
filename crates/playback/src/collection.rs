@@ -10,7 +10,7 @@ use crate::{
 };
 use entries::{Entries, Found};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
 };
@@ -40,7 +40,7 @@ pub struct Sources {
 /// [list](Self::overview).
 pub struct Collection {
     /// Tells this collection from the one of an earlier program.
-    id: String,
+    id: Arc<str>,
     watch: bool,
     entries: Arc<Mutex<Entries>>,
     /// Held while a recording is opened, because that can take much memory. A
@@ -54,15 +54,15 @@ impl Collection {
     /// there is none, unless new ones are awaited.
     pub fn open(sources: Sources) -> Result<Self, String> {
         let mut entries = Entries::default();
-        entries.add(sources.files.iter().map(Found::at), true);
+        entries.add(sources.files.iter().map(Found::at));
         if let Some(directory) = &sources.directory {
             let listing = directory.list();
             entries.directory_problem = listing.problem;
-            entries.add(listing.files.iter().map(Found::at), false);
+            entries.add(listing.files.iter().map(Found::at));
         }
         let (wake, woken) = mpsc::sync_channel(1);
         let collection = Self {
-            id: new_id(),
+            id: new_id().into(),
             watch: sources.watch,
             entries: Arc::new(Mutex::new(entries)),
             opening: Mutex::new(()),
@@ -74,10 +74,9 @@ impl Collection {
             return Err(problem);
         }
         let entries = Arc::clone(&collection.entries);
-        let watched = sources.directory.filter(|_| sources.watch);
         thread::Builder::new()
             .name("find recordings".into())
-            .spawn(move || search::run(&entries, watched.as_ref(), &woken))
+            .spawn(move || search::run(&entries, &sources, &woken))
             .map_err(|error| format!("cannot start a thread: {error}"))?;
         Ok(collection)
     }
@@ -119,8 +118,17 @@ impl Collection {
         let Some(path) = path.filter(|path| clip.has_new_log(path)) else {
             return Ok(clip);
         };
+        self.align_with_log(id, &clip, &path)
+    }
+
+    fn align_with_log(
+        &self,
+        id: RecordingId,
+        clip: &Clip,
+        path: &Path,
+    ) -> Result<Arc<Clip>, String> {
         let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
-        let clip = Arc::new(clip.with_new_log(&path));
+        let clip = Arc::new(clip.with_new_log(path)?);
         let mut entries = lock(&self.entries);
         entries.align(id, clip.alignment())?;
         entries.renew(id, &clip);
@@ -152,7 +160,8 @@ impl Collection {
         };
         // From before the attempt, so that a change during it is noticed.
         let found = Found::at(&path);
-        let opened = clip::check(&path).and_then(|checked| Clip::new(checked, &path));
+        let origin = (Arc::clone(&self.id), id);
+        let opened = clip::check(&path).and_then(|checked| Clip::new(checked, &path, origin));
         let clip = opened.map(Arc::new);
         let file = clip.as_ref().map(|clip| (clip.file(), clip.content()));
         let file = file.map_err(String::clone);
@@ -167,7 +176,10 @@ impl Collection {
     /// Keeps a recording open whose images are wanted, in place of the one that was
     /// not used for the longest time.
     pub fn keep_open(&self, id: RecordingId, clip: &Arc<Clip>) {
-        lock(&self.entries).keep_open(id, clip);
+        let (collection, recording) = &clip.origin;
+        if Arc::ptr_eq(collection, &self.id) && *recording == id {
+            lock(&self.entries).keep_open(id, clip);
+        }
     }
 
     /// What tells this recording from all others in the list.
@@ -223,7 +235,38 @@ fn new_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{path::Path, time::Duration};
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_added_while_aligning_does_not_use_up_the_new_log() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.h5");
+        std::fs::copy(data.join("valid.h5"), &path).unwrap();
+        let collection = Collection::open(Sources {
+            files: vec![path.clone()],
+            ..Sources::default()
+        })
+        .unwrap();
+        let id = collection.selected().unwrap();
+        let clip = collection.clip(id).unwrap();
+        std::fs::write(path.with_file_name("runtime.jsonl"), "").unwrap();
+        assert!(clip.has_new_log(&path));
+
+        // Between noticing the log and reading the transfer times.
+        let link = path.with_file_name("link.h5");
+        let start = std::time::Instant::now();
+        while clip.is_untouched() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::fs::hard_link(&path, &link).unwrap();
+            std::fs::remove_file(&link).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(collection.align_with_log(id, &clip, &path).is_err());
+        assert!(collection.clip(id).unwrap().has_new_log(&path));
+        assert!(!collection.select(id).unwrap().has_new_log(&path));
+    }
 
     /// Opening a large recording takes long enough to be seen.
     #[test]

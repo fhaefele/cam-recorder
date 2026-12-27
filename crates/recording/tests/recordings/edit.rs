@@ -169,7 +169,12 @@ impl Edit for H5Group {
 
     fn texts(&self, name: &str, values: &[&str]) {
         let _ = self.delete_link(name);
-        let size = values.iter().map(|value| value.len()).max().unwrap().max(1);
+        let size = values
+            .iter()
+            .map(|value| value.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
         let mut bytes = Vec::new();
         for value in values {
             bytes.extend(value.as_bytes());

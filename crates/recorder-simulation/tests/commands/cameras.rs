@@ -166,11 +166,11 @@ fn a_session_that_fits_is_ready_and_its_exact_rate_is_left_to_the_start() {
     let (code, document) = rig.json("check");
     assert_eq!(code, 0, "{document}");
     let comparisons = document["hardware_comparisons"].as_array().unwrap();
-    assert_eq!(comparisons.len(), 48);
+    assert_eq!(comparisons.len(), 49);
     let rate = comparison(&document, "camera1.data_rate_hz");
     assert_eq!(rate["estimated"], true);
-    // 10 Gbit/s for 800 x 600 samples of 8 bits.
-    assert_eq!(rate["actual"], json!({"maximum": 2604.16}));
+    // Estimated readout for 600 lines, with the margin of 0.5 %.
+    assert_eq!(rate["actual"], json!({"maximum": 567.35}));
     let (code, shown, errors) = rig.check_text();
     assert_eq!((code, &*errors), (0, ""));
     assert!(shown.starts_with("Recording readiness  READY\n"));
@@ -237,14 +237,6 @@ fn hardware_that_a_recording_would_refuse_is_named() {
             }),
             "camera1.gain",
             "do not support this session",
-        ),
-        (
-            Inventory {
-                connection: None,
-                ..inventory()
-            },
-            "hardware.data_rate_hz",
-            "the system does not tell",
         ),
     ];
     for (inventory, name, reason) in cases {
@@ -326,6 +318,21 @@ fn a_rate_above_what_a_link_carries_is_refused_with_the_highest_one() {
 }
 
 #[test]
+fn an_unknown_pcie_connection_leaves_the_session_ready_with_a_warning() {
+    let rig = Rig::with(Inventory {
+        connection: None,
+        ..inventory()
+    });
+    let (code, document) = rig.json("check");
+    assert_eq!(code, 0);
+    let rate = comparison(&document, "hardware.data_rate_hz");
+    assert_eq!(rate["passed"], true);
+    assert_eq!(rate["actual"], Value::Null);
+    let note = rate["note"].as_str().unwrap();
+    assert!(note.contains("PCIe") && rig.check_text().1.contains(note));
+}
+
+#[test]
 fn a_rate_above_what_the_board_passes_on_is_refused() {
     let mut inventory = inventory();
     inventory.connection.as_mut().unwrap().current = PciLink {
@@ -386,8 +393,8 @@ fn a_camera_with_the_settings_of_the_session_tells_its_own_highest_rate() {
         "{reasons}"
     );
     assert!(reasons.contains("at most 212.61 Hz"), "{reasons}");
-    // Another exposure has another limit, which only the start can find out.
-    assert_eq!(at("213", "1001", 213.675).0, 0);
+    // The same readout still limits the rate at a different exposure.
+    assert_eq!(at("213", "1001", 213.675).0, 3);
     // A limit that nobody can use is none.
     let (code, reasons, ..) = at("100", "1000", f64::INFINITY);
     assert_eq!(code, 3);

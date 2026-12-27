@@ -62,7 +62,9 @@ pub enum Event {
     LinkErrors(BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
-    /// The front input was not read in between, so a pulse can have been missed.
+    /// The front input was not read for so long that a signal can have been missed. The camera
+    /// process leaves out pauses of a few milliseconds, although a very short signal can be
+    /// missed in one.
     InputPaused {
         from: MonotonicNanos,
         to: MonotonicNanos,
@@ -240,7 +242,8 @@ pub struct CameraProcess<'a> {
     is_ending: bool,
     expected: Expectations,
     failure: Option<Failure>,
-    open_requested: bool,
+    /// The hardware ID of each camera in the request to open them.
+    requested_cameras: Option<BTreeMap<CameraName, String>>,
     /// From the answer to a start until the answer to its stop.
     is_capturing: bool,
     /// The times of the capture that was started last.
@@ -300,7 +303,7 @@ impl<'a> CameraProcess<'a> {
             is_ending: false,
             expected: Expectations::default(),
             failure: None,
-            open_requested: false,
+            requested_cameras: None,
             is_capturing: false,
             running: CaptureTimes::default(),
             requested: None,
@@ -319,9 +322,18 @@ impl<'a> CameraProcess<'a> {
     /// [`Event::Opened`] is the answer.
     pub fn open(&mut self, request: OpenRequest) -> Result<(), RequestError> {
         let limit = self.supervisor.limits.open;
+        let cameras = request.cameras.iter();
+        let cameras = cameras.map(|(&name, camera)| (name, camera.hardware_id.clone()));
+        let cameras = cameras.collect();
         self.request(Operation::Open, limit, ToCameras::Open(request))?;
-        self.open_requested = true;
+        self.requested_cameras = Some(cameras);
         Ok(())
+    }
+
+    /// The hardware ID of each camera that this process was asked for. It names its images
+    /// accordingly, so nobody may give a camera another name later.
+    pub fn requested_cameras(&self) -> Option<&BTreeMap<CameraName, String>> {
+        self.requested_cameras.as_ref()
     }
 
     /// Lets the process fill the slots of the pool until it is requested back.
@@ -845,7 +857,7 @@ impl<'a> CameraProcess<'a> {
             _ if exit == Exit::Reason(ExitReason::OutputsUnknown) => Outputs::Unknown,
             Some(None) => Outputs::Untouched,
             Some(Some(report)) if report.outputs_are_safe() => Outputs::Safe,
-            None if !self.open_requested && is_trusted => Outputs::Untouched,
+            None if self.requested_cameras.is_none() && is_trusted => Outputs::Untouched,
             Some(Some(_)) | None => Outputs::Unknown,
         };
         let given_back = match &release {

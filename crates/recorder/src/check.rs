@@ -40,7 +40,7 @@ use std::{
 /// So the check is refused while any other program has the frame grabber open, such
 /// as another recorder or a tool of Basler.
 ///
-/// The highest frame rate is calculated from the size and format of the images.
+/// The highest frame rate is estimated from image size, format and exposure.
 /// Only a camera that already has the settings of the session tells the exact one.
 /// For any other, `record` checks it when it starts.
 ///
@@ -238,3 +238,6 @@ fn nearest_existing(directory: &Path) -> io::Result<PathBuf> {
     }
     Err(io::ErrorKind::NotFound.into())
 }
+
+#[cfg(test)]
+mod tests;

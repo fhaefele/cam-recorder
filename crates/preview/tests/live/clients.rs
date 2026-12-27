@@ -65,6 +65,8 @@ fn only_pages_of_this_machine_are_served() {
             );
         }
     }
+    let cross_site = format!("Host: localhost:{port}\r\nSec-Fetch-Site: cross-site\r\n");
+    assert_eq!(status("GET", "/api/live?client=a", cross_site), 403);
     let state = recorder.state();
     assert_eq!(
         (&state["display"], &state["clients"]),

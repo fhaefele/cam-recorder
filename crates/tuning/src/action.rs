@@ -5,14 +5,9 @@
 //! called, a [`LastingAction`] always has to be reported.
 
 use cam_recorder_config::{AppliedSession, RequestedSession};
+use cam_recorder_model::CameraName;
 
-/// Names one run of the recorder, so that nothing from an earlier one can fit: a late
-/// result, or a browser tab that was open before the recorder started again.
-///
-/// It must be another one for each [`Tuning`](crate::Tuning), for example a random number.
-/// The time alone is not enough, because a clock can be set back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RunId(pub u64);
+pub use cam_recorder_model::RunId;
 
 /// Names one [`CameraAction`]. A result with an older one is ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -64,6 +59,12 @@ pub enum CameraTask {
     /// everything back and call [`configured`](crate::Tuning::configured). The images
     /// stay stopped.
     Configure(Box<RequestedSession>),
+    /// Start live images with these verified temporary settings. Show the
+    /// whole sensor of `camera` and call [`preview_started`](crate::Tuning::preview_started).
+    Preview {
+        camera: CameraName,
+        settings: Box<AppliedSession>,
+    },
     /// Store these settings as a new file in the run directory, start live images with
     /// them and call [`committed`](crate::Tuning::committed).
     Commit(Box<Revision>),
