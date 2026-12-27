@@ -67,7 +67,13 @@
 //! file stays as it is. Then the file gets its new end, and after that a single
 //! page is written that leads to the new parts. So if the process is killed at
 //! any time, all images can be read, and the file says either what it said
-//! before or what it should say now.
+//! before or what it should say now. A change that would need two pages is
+//! refused.
+//!
+//! So that this does not happen, the attribute `failure_cause` has at most 500
+//! bytes of the reason why a capture ended early. The loss "capture incomplete:
+//! …" in the file has up to 4000 bytes with these words, and
+//! [`Publication::Incomplete`] has up to 64,000 bytes for the session log.
 //!
 //! # Threads and memory
 //!

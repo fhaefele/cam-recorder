@@ -13,7 +13,7 @@ use std::{
 use cam_recorder_events::Validity;
 use cam_recorder_model::PixelFormat;
 use cam_recorder_recording::{CompletionState, Playback, Recording};
-use cam_recorder_segments::{NotCleared, SegmentOutcome};
+use cam_recorder_segments::{NotCleared, SegmentOutcome, Slot};
 
 use super::{
     contents::{ONE, THREE, assert_images, complete},
@@ -159,23 +159,17 @@ fn changed_pages(before: &[u8], after: &[u8]) -> usize {
 #[test]
 fn every_state_of_a_changed_recording_is_readable_and_true() {
     let [long, other_long] = ["x", "y"].map(|text| text.repeat(20_000));
-    for (lost, is_stopped, reasons) in [
-        (0, false, ["first", "second", "third"]),
-        (1000, false, ["first", "second", "third"]),
-        (1000, false, [&*long, "second", &*other_long]),
-        (30, true, ["first", &*long, "third"]),
+    for (lost, stopped, reasons) in [
+        (0, None, ["first", "second", "third"]),
+        (1000, None, ["first", "second", "third"]),
+        (1000, None, [&*long, "second", &*other_long]),
+        (30, Some("z".repeat(2000)), ["first", &*long, "third"]),
     ] {
         let mut rig = Rig::new(Setup::long(if lost == 0 { 1000 } else { lost + 10 }));
-        let (reservation, handoff) = match (lost, is_stopped) {
+        let (reservation, handoff) = match (lost, &stopped) {
             (0, _) => rig.record(),
-            (_, false) => rig.record_losses(),
-            (_, true) => {
-                rig.arm();
-                let reservation = rig.trigger();
-                rig.groups(lost);
-                rig.stop_capture();
-                (reservation, rig.selector.hand_over().unwrap())
-            }
+            (_, None) => rig.record_losses(),
+            (_, Some(reason)) => rig.record_stopped(lost, reason),
         };
         let images = |camera: usize| {
             let cameras = handoff.segment.cameras()[camera].frames.iter();
@@ -226,7 +220,7 @@ fn every_state_of_a_changed_recording_is_readable_and_true() {
         let scratch = tempfile::tempdir().unwrap();
         let partial = scratch.path().join("partial.incomplete.h5");
         // Every outcome is written, and marked as complete if it is.
-        states.assert_changes(if is_stopped { 3 } else { 7 });
+        states.assert_changes(if stopped.is_some() { 3 } else { 7 });
         let files = std::mem::take(&mut *states.files.lock().unwrap());
         let mut files: Vec<_> = files.into_iter().map(|(_, file)| file).collect();
         files.dedup();
@@ -257,17 +251,38 @@ fn every_state_of_a_changed_recording_is_readable_and_true() {
         }
         assert_eq!(outcome, reasons.len());
 
-        // The mark of a recording that is not published after all.
-        let before = fs::read(&path).unwrap();
-        rig.fault("too late", 0);
-        let cleared = rig.selector.clear_for_publication(slot, written.outcome());
-        let Err(NotCleared::Changed { slot, outcome }) = cleared else {
-            panic!("{cleared:?}");
-        };
-        let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
-        failure(written.publish(&clearance).finish());
-        assert_failed(&rig, INCOMPLETE);
-        assert_eq!(changed_pages(&before, &fs::read(&path).unwrap()), 1);
+        assert_marked_with_one_page(&mut rig, slot, written);
+    }
+}
+
+/// The mark of a recording that is not published after all.
+#[track_caller]
+fn assert_marked_with_one_page(rig: &mut Rig, slot: Slot, written: Written) {
+    let path = rig.path(INCOMPLETE);
+    let before = fs::read(&path).unwrap();
+    rig.fault("too late", 0);
+    let cleared = rig.selector.clear_for_publication(slot, written.outcome());
+    let Err(NotCleared::Changed { slot, outcome }) = cleared else {
+        panic!("{cleared:?}");
+    };
+    let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+    failure(written.publish(&clearance).finish());
+    assert_failed(rig, INCOMPLETE);
+    assert_eq!(changed_pages(&before, &fs::read(&path).unwrap()), 1);
+}
+
+/// The mark moves the reason within the file.
+#[test]
+fn a_recording_that_ended_early_can_be_marked_whatever_the_reason() {
+    let lengths = (1..=501).step_by(20).chain([500, 690, 2000, 100_000]);
+    for (length, is_changed) in lengths.flat_map(|length| [(length, false), (length, true)]) {
+        let mut rig = Rig::new(Setup::long(10));
+        let (reservation, handoff) = rig.record_stopped(5, &"z".repeat(length));
+        let (mut slot, mut written) = rig.write(reservation, handoff);
+        if is_changed {
+            (slot, written) = rig.rewrite(slot, written, "first");
+        }
+        assert_marked_with_one_page(&mut rig, slot, written);
     }
 }
 

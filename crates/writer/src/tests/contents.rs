@@ -444,6 +444,23 @@ fn a_capture_that_ended_early_keeps_its_temporary_name() {
 }
 
 #[test]
+fn a_long_reason_for_the_end_of_a_capture_is_shortened_only_in_the_file() {
+    let mut rig = Rig::new(Setup::small());
+    let reason = "z".repeat(3000);
+    let (reservation, handoff) = rig.record_stopped(1, &reason);
+    let publication = rig.store_handoff(reservation, handoff, Arc::new(Production));
+    let (event, recording) = incomplete(publication);
+    assert!(event.failure_cause.contains(&reason));
+    let contents = recording.contents();
+    let stored = contents.recording.text("failure_cause").unwrap();
+    assert_eq!(stored.len(), 500);
+    let (beginning, _) = stored.split_once(" [cut]").unwrap();
+    assert!(event.failure_cause.starts_with(beginning));
+    let loss = format!("capture incomplete: {}", event.failure_cause);
+    assert!(contents.losses.as_ref().unwrap().contains(&loss));
+}
+
+#[test]
 fn a_segment_without_any_image_is_stored() {
     let mut setup = Setup::small();
     setup.pre = 0;

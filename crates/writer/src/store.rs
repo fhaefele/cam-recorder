@@ -21,6 +21,7 @@ use crate::{
     CapturedImage, Failure, SessionRecord,
     content::{CameraContent, Content},
     probe::{Probe, Production, Step},
+    text::{MAX_ATTRIBUTE_BYTES, storable},
     verify::verify,
     write,
 };
@@ -296,34 +297,34 @@ fn report(content: &Content) -> Publication {
     let segment = content.segment.identity.clone();
     let id = |camera: &CameraContent| camera.frames.camera_id.clone();
     let cameras = content.cameras.iter();
-    if content.is_complete() {
-        // The first loss is the cause that the operator sees.
-        let validity = match content.losses.texts.first() {
-            None => Validity::Valid,
-            Some(cause) => Validity::Invalid {
-                cause: cause.clone(),
-            },
-        };
-        Publication::Complete(WriterComplete {
-            segment,
-            path: String::new(),
-            validity,
-            uncompressed_bytes: content.uncompressed_bytes(),
-            write_duration_seconds: Duration::ZERO,
-        })
-    } else {
+    if let SegmentOutcome::Incomplete { cause, .. } = content.outcome {
         let counts = cameras.clone();
         let counts = counts.map(|camera| (id(camera), camera.stored_frames().count() as u64));
-        Publication::Incomplete(SegmentIncomplete {
+        return Publication::Incomplete(SegmentIncomplete {
             segment,
             path: String::new(),
-            failure_cause: content.failure_cause.clone().into_owned(),
+            // The file may have only the beginning of it.
+            failure_cause: storable(cause, MAX_ATTRIBUTE_BYTES).into_owned(),
             frame_counts: counts.collect(),
             camera_timing: cameras
                 .map(|camera| (id(camera), camera.timing.clone()))
                 .collect(),
-        })
+        });
     }
+    // The first loss is the cause that the operator sees.
+    let validity = match content.losses.texts.first() {
+        None => Validity::Valid,
+        Some(cause) => Validity::Invalid {
+            cause: cause.clone(),
+        },
+    };
+    Publication::Complete(WriterComplete {
+        segment,
+        path: String::new(),
+        validity,
+        uncompressed_bytes: content.uncompressed_bytes(),
+        write_duration_seconds: Duration::ZERO,
+    })
 }
 
 /// Compares a file with the segment and makes it ready for its last name.

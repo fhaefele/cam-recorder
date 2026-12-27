@@ -433,7 +433,11 @@ impl Rig {
 
     /// Ends an open capture early.
     pub fn stop_capture(&mut self) {
-        self.fault("the cable was pulled out", self.selector.received_groups());
+        self.stop_capture_because("the cable was pulled out");
+    }
+
+    pub fn stop_capture_because(&mut self, reason: &str) {
+        self.fault(reason, self.selector.received_groups());
         self.end();
     }
 
@@ -451,6 +455,19 @@ impl Rig {
         self.arm();
         let reservation = self.trigger();
         self.groups(self.setup.post);
+        (reservation, self.selector.hand_over().unwrap())
+    }
+
+    /// The capture ends `groups` after the trigger.
+    pub fn record_stopped(
+        &mut self,
+        groups: u32,
+        reason: &str,
+    ) -> (SegmentReservation, Handoff<CapturedImage>) {
+        self.arm();
+        let reservation = self.trigger();
+        self.groups(groups);
+        self.stop_capture_because(reason);
         (reservation, self.selector.hand_over().unwrap())
     }
 

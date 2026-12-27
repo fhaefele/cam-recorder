@@ -13,6 +13,11 @@ use crate::{
     timing::frame_timing,
 };
 
+/// The library moves this text when it changes the completion state. A longer one
+/// could reach into another page, and [such a change](crate::write::mark) is
+/// refused.
+pub(crate) const MAX_CAUSE_BYTES: usize = 500;
+
 /// Everything that the recording of a segment has to say.
 ///
 /// The writer and the verifier both start from here. They share what has to be
@@ -28,7 +33,9 @@ pub(crate) struct Content<'a> {
     pub outcome: &'a SegmentOutcome,
     /// The losses of `outcome`.
     pub losses: Losses,
-    /// Empty if the whole window was captured, even with losses.
+    /// Empty if the whole window was captured, even with losses. A long one is
+    /// cut to [`MAX_CAUSE_BYTES`], but not in the event for the session log. The
+    /// loss "capture incomplete: …" keeps more of it.
     pub failure_cause: Cow<'a, str>,
     /// Empty if there was none.
     pub acknowledgement_failure: String,
@@ -132,7 +139,7 @@ impl<'a> Content<'a> {
             outcome,
             losses: Losses::new(outcome.losses()),
             failure_cause: match outcome {
-                SegmentOutcome::Incomplete { cause, .. } => storable(cause, MAX_ATTRIBUTE_BYTES),
+                SegmentOutcome::Incomplete { cause, .. } => storable(cause, MAX_CAUSE_BYTES),
                 SegmentOutcome::Valid | SegmentOutcome::Invalid { .. } => "".into(),
             },
             acknowledgement_failure: failure
