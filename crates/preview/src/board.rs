@@ -184,7 +184,7 @@ impl Board {
     ) -> Self {
         let viewport = presentation
             .as_ref()
-            .and_then(|_| Viewport::initial(&config));
+            .and_then(|_| Viewport::initial(&config, None));
         Self {
             presentation,
             generation: AtomicU64::new(Generation::INITIAL.0),
@@ -239,7 +239,8 @@ impl Board {
         state.frame = None;
         state.page.focus = Selection::default();
         if self.shared() {
-            state.page.viewport = Viewport::initial(&state.page.config);
+            let selected = state.page.viewport.map(|view| view.camera);
+            state.page.viewport = Viewport::initial(&state.page.config, selected);
         }
         state.focus = Comparisons::default();
         for client in &mut state.clients {

@@ -41,10 +41,14 @@ pub(crate) struct Viewport {
 }
 
 impl Viewport {
-    pub(crate) fn initial(config: &Configuration) -> Option<Self> {
+    /// Keep framing the selected camera when its sensor area changes.
+    /// The old crop and scale belong to the previous acquisition.
+    pub(crate) fn initial(config: &Configuration, selected: Option<CameraName>) -> Option<Self> {
         Some(Self {
             revision: 1,
-            camera: *config.cameras.keys().next()?,
+            camera: selected
+                .filter(|camera| config.cameras.contains_key(camera))
+                .or_else(|| config.cameras.keys().next().copied())?,
             region: None,
             scale: 1.0,
         })
