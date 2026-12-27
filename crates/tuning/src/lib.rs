@@ -23,6 +23,18 @@
 //! well. In both cases recording stays locked out until the operator locks the settings
 //! and the history before a trigger holds only new images.
 //!
+//! # Editing a readout region
+//!
+//! [`Request::EditRegion`] temporarily shows one camera's whole sensor. It uses the
+//! applied settings and reduces the rate to the preview rate where possible. As for
+//! an Apply, the whole group must confirm the settings before images start. Only
+//! [`CameraTask::Preview`] starts these images. They belong to no recording or revision.
+//!
+//! While [`CameraState::Previewing`], a tab can stage edits. Save and Export still use
+//! the current revision. Before Apply or Lock, the controlling tab (also after takeover)
+//! must send [`Request::EndRegionEdit`]. This restores and checks the current revision
+//! without changing the draft. A camera fault ends the preview too.
+//!
 //! # What the session has to do
 //!
 //! The session is the thread that owns the cameras. [`Tuning`] can only be right if the
@@ -108,8 +120,8 @@
 //!   128 are kept.
 //! - Send a new [`Status`] whenever its version changes. A tab sends the version with every
 //!   command. After [`RefusalReason::OtherRun`] it has to load the state again.
-//! - The numbers in a [`Lease`] and a [`Version`] have 64 bits, but a number in a browser
-//!   has 53. So send them as text.
+//! - Send the [`RunId`] as 32 hexadecimal digits. Send the 64-bit counters in a
+//!   [`Lease`] and a [`Version`] as text too, because a number in a browser has 53 bits.
 //! - Keep all digits of a number in JSON. A draft that comes back with another last digit
 //!   counts as changed.
 
