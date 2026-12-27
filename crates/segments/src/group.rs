@@ -1,6 +1,5 @@
-use cam_recorder_events::{DeviceNanos, FrameStatus, HostNanos};
+use cam_recorder_events::{DeviceNanos, Fault, FaultEvidence, FrameStatus, HostNanos};
 use cam_recorder_timing::{CaptureGroups, CaptureId};
-use std::fmt;
 
 /// The next frame of every camera.
 #[derive(Debug)]
@@ -20,6 +19,11 @@ pub struct Frame<H> {
     /// End of the transfer. `None` if the driver does not know it.
     pub timestamp_ns: Option<DeviceNanos>,
     /// When the host received the frame or noticed its damage.
+    ///
+    /// The newest one of a [`Boundary`] is stored with the trigger. Pairing does not
+    /// use it, and `frame_id` alone gives the order of the frames. So two frames of a
+    /// camera may have the same time, but an earlier one than before ends the session,
+    /// because then the clock or the origin of the frames is wrong.
     pub received_ns: HostNanos,
     pub image: Result<H, Damage>,
 }
@@ -80,25 +84,35 @@ impl Boundary {
 }
 
 /// Why a group cannot follow the ones before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InvalidGroup {
     CameraCount {
         expected: usize,
         actual: usize,
     },
-    /// The receive time of a camera did not increase.
-    ReceiveTime,
+    /// The receive time of these cameras went back.
+    ReceiveTime {
+        cameras: Vec<usize>,
+    },
 }
 
-impl fmt::Display for InvalidGroup {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+impl InvalidGroup {
+    pub fn to_fault(&self, camera_ids: &[String]) -> Fault {
+        let reason = match self {
             Self::CameraCount { expected, actual } => {
-                write!(f, "expected frames of {expected} cameras but got {actual}")
+                format!("expected frames of {expected} cameras but got {actual}")
             }
-            Self::ReceiveTime => {
-                f.write_str("frame timestamps must increase monotonically per camera")
+            Self::ReceiveTime { cameras } => {
+                let ids: Vec<&str> = cameras.iter().map(|&c| camera_ids[c].as_str()).collect();
+                format!(
+                    "the receive time of frames went back for {}",
+                    ids.join(", ")
+                )
             }
+        };
+        Fault {
+            reason,
+            evidence: FaultEvidence::InvalidObservation {},
         }
     }
 }

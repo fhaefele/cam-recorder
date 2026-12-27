@@ -4,7 +4,7 @@ use crate::{
     group::InvalidGroup,
     pairing::{JudgedGroup, Pairing},
 };
-use cam_recorder_events::{Fault, FaultEvidence, HostNanos};
+use cam_recorder_events::{Fault, HostNanos};
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_timing::{
     CameraTiming, CaptureGroups, CaptureId, FrameRate, OtherCapture, QuietBoundary, Unsettled,
@@ -170,11 +170,12 @@ impl<H> Acquisition<H> {
         findings: &mut Findings,
     ) {
         if let Some(invalid) = self.check(group) {
-            let fault = Fault {
-                reason: invalid.to_string(),
-                evidence: FaultEvidence::InvalidObservation {},
-            };
-            self.report(findings, fault, index, Rest::Impossible);
+            self.report(
+                findings,
+                invalid.to_fault(camera_ids),
+                index,
+                Rest::Impossible,
+            );
             findings.cuts.push((index, Vec::new()));
         }
         if group.frames.len() != camera_ids.len() {
@@ -215,12 +216,13 @@ impl<H> Acquisition<H> {
                 actual: group.frames.len(),
             });
         }
-        let mut pairs = group.frames.iter().zip(&self.last_frames);
-        let is_old = |(frame, last): (&Option<Frame<H>>, &Option<(u64, HostNanos)>)| {
-            let times = frame.as_ref().zip(*last);
-            times.is_some_and(|(frame, (_, last))| frame.received_ns <= last)
-        };
-        pairs.any(is_old).then_some(InvalidGroup::ReceiveTime)
+        let pairs = group.frames.iter().zip(&self.last_frames).enumerate();
+        let went_back = pairs.filter(|(_, (frame, last))| {
+            let times = frame.as_ref().zip(**last);
+            times.is_some_and(|(frame, (_, last))| frame.received_ns < last)
+        });
+        let cameras: Vec<_> = went_back.map(|(camera, _)| camera).collect();
+        (!cameras.is_empty()).then_some(InvalidGroup::ReceiveTime { cameras })
     }
 
     fn advance(&mut self, group: &Group<H>, name: &CaptureGroups) {

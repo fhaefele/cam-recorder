@@ -170,8 +170,11 @@ fn a_group_that_cannot_follow_ends_the_session() {
             "expected frames of 2 cameras but got 1",
         ),
         (
-            |group| group.frames[1].as_mut().unwrap().received_ns = HostNanos(1061),
-            "frame timestamps must increase monotonically per camera",
+            |group| {
+                let frame = group.frames[1].as_mut().unwrap();
+                frame.received_ns = HostNanos(frame.received_ns.0 - 1000);
+            },
+            "the receive time of frames went back for cam-green",
         ),
     ];
     for (change, reason) in cases {
@@ -197,6 +200,57 @@ fn a_group_that_cannot_follow_ends_the_session() {
         );
         assert_eq!(frame_ids(&segment), [[1], [1]]);
         assert_eq!(rig.ledger.groups(), 1);
+    }
+}
+
+/// The numbers of the frames give their order, not a clock that may be coarse.
+#[test]
+fn frames_of_a_camera_may_have_the_same_receive_time() {
+    let mut rig = Rig::new(2, 1, 2, 1);
+    rig.groups(1);
+    rig.trigger();
+    let first = rig.next();
+    let times: Vec<_> = first
+        .frames
+        .iter()
+        .flatten()
+        .map(|f| f.received_ns)
+        .collect();
+    assert_eq!(rig.observe_group(first).faults, []);
+    let mut second = rig.next();
+    for (frame, &time) in second.frames.iter_mut().flatten().zip(&times) {
+        frame.received_ns = time;
+    }
+    assert_eq!(rig.observe_group(second).faults, []);
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
+/// The host clock is no reason to hide what the driver lost.
+#[test]
+fn a_lost_frame_is_reported_even_if_the_receive_time_went_back() {
+    let mut rig = Rig::new(2, 1, 2, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.lose(1, 1);
+    let mut group = rig.next();
+    group.frames[0].as_mut().unwrap().received_ns = HostNanos(1);
+    let faults = rig.observe_group(group).faults;
+    let reasons: Vec<_> = faults.iter().map(|fault| &fault.reason).collect();
+    assert_eq!(
+        reasons,
+        [
+            "the receive time of frames went back for cam-red",
+            "delivery identifier is not consecutive",
+        ]
+    );
+    assert_eq!(rig.selector.state(), State::Stopping);
+    let outcome = rig.publish().1;
+    for fault in faults {
+        assert!(
+            outcome
+                .losses()
+                .any(|loss| *loss == Loss::Integrity(fault.clone()))
+        );
     }
 }
 

@@ -125,6 +125,8 @@ struct Incidents {
     pulses: Vec<Vec<u64>>,
     /// The groups in which the camera was last late.
     late: [Option<u64>; 4],
+    /// Receive time of the last frame of each camera.
+    received: [Option<HostNanos>; 4],
     /// Cameras with a frame that had a time.
     has_time: [bool; 4],
     /// A camera did not answer a pulse, but numbers its frames as if it had.
@@ -321,6 +323,11 @@ impl Session {
         let incidents = self.incidents.last_mut().unwrap();
         for (camera, slot) in group.frames.iter_mut().enumerate() {
             let what = arrival[camera];
+            if let (Some(frame), Some(last)) = (slot.as_mut(), incidents.received[camera])
+                && index % 3 == 1
+            {
+                frame.received_ns = last;
+            }
             match what {
                 Incident::Damage { has_time } => {
                     let frame = slot.as_mut().unwrap();
@@ -338,6 +345,7 @@ impl Session {
                 _ => {}
             }
             if let Some(frame) = slot {
+                incidents.received[camera] = Some(frame.received_ns);
                 incidents.has_time[camera] |= frame.timestamp_ns.is_some();
             }
         }
