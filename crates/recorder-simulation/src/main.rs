@@ -4,6 +4,16 @@
 //! its own, so that tests can close or stall its pipes. `record` stores its log
 //! and its recordings like the recorder, but without images. The variable
 //! `SIMULATION` changes what happens, see [`Scenario`].
+//!
+//! This is a stand-in for the tests of the commands, not a model of a recording
+//! session. Unlike the recorder, its session
+//!
+//! - makes its recordings from a plan, also if no input is enabled
+//! - notices a stop only between two recordings, and calls one that comes during
+//!   the last recording Ctrl+C
+//! - waits for disks and for the terminal of the keyboard without noticing a stop
+//! - fails, if a scenario wants that, only after its log is complete
+//! - does not notice that its run directory was moved.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod session;

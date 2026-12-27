@@ -181,7 +181,8 @@ pub struct CorrespondenceFault {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Fields")]
 pub struct IntegrityFault {
-    /// The segment that was being captured.
+    /// The segment that was being captured. The fault speaks against its
+    /// recording, so one that comes after the capture names no segment.
     #[serde(flatten)]
     pub segment: Option<SegmentRef>,
     #[serde(flatten)]
