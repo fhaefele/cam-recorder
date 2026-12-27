@@ -1,7 +1,7 @@
 use std::{
     any::Any,
     fmt,
-    fs::File,
+    fs::{self, File},
     io::{self, Write as _},
     num::NonZeroUsize,
     ops::Range,
@@ -104,9 +104,20 @@ pub(crate) fn write_segment_with(
         let mut images = 0..0;
         let written = contained(|| {
             probe.reached(Step::Created)?;
-            let spare = spare_room(&file).ok();
+            let (spare, no_spare) = match spare_room(&file) {
+                Ok(spare) => (Some(spare), None),
+                Err(error) => (None, Some(error)),
+            };
             let path = file.library_path();
-            write::write(path, &content, threads, &*probe, &mut images, spare)
+            let written = write::write(path, &content, threads, &*probe, &mut images, spare);
+            written.map_err(|error| match no_spare {
+                None => error,
+                // This matters only if the disk is full, and then it is the
+                // reason why less can be recovered.
+                Some(reason) => {
+                    format!("{error}. No room was reserved for its end: {reason}").into()
+                }
+            })
         });
         let file = match written {
             Ok(()) => check(file, &images, &content, threads, &*probe)?,
@@ -351,7 +362,8 @@ fn check(
 fn spare_room(file: &SegmentFile) -> io::Result<File> {
     /// The index of the images since it was written last takes less than half.
     const BYTES: usize = 64 << 10;
-    let path = file.incomplete_path();
+    // Its directory can have been moved since it was opened.
+    let path = fs::read_link(file.library_path())?;
     let mut spare = tempfile::tempfile_in(path.parent().unwrap_or(&path))?;
     spare.write_all(&vec![0; BYTES])?;
     Ok(spare)

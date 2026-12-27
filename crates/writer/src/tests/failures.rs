@@ -3,17 +3,17 @@
 use std::{
     collections::BTreeMap,
     env,
-    fs::{self, File},
+    fs::{self, File, Permissions},
     io,
     num::NonZeroUsize,
     os::unix::{
-        fs::{FileExt as _, MetadataExt as _},
+        fs::{FileExt as _, MetadataExt as _, PermissionsExt as _},
         process::ExitStatusExt as _,
     },
     path::{Path, PathBuf},
     process::{self, Command},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering::Relaxed},
     },
     thread,
@@ -186,6 +186,78 @@ fn a_panic_while_a_thread_takes_a_chunk_costs_only_one_recording() {
     rig.threads = NonZeroUsize::new(2).unwrap();
     let error = failure(rig.store_with(Arc::new(Panicking(AtomicU32::new(0)))));
     assert!(error.contains("synthetic panic"), "{error}");
+    assert_only_one_is_lost(rig, Step::ChunkWritten);
+}
+
+/// Files without a name in the directory of the recording.
+fn unnamed_bytes(directory: &Path) -> io::Result<u64> {
+    let mut bytes = 0;
+    for entry in fs::read_dir("/proc/self/fd")? {
+        let path = entry?.path();
+        // Other tests open and close files at the same time.
+        let (Ok(target), Ok(metadata)) = (fs::read_link(&path), fs::metadata(&path)) else {
+            continue;
+        };
+        if target.starts_with(directory) && metadata.nlink() == 0 {
+            bytes += metadata.len();
+        }
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn room_for_the_end_is_reserved_while_images_are_written() {
+    for is_moved in [false, true] {
+        let mut rig = Rig::new(Setup::small());
+        let (reservation, handoff) = rig.record();
+        let mut directory = reservation.path().parent().unwrap().to_owned();
+        if is_moved {
+            let moved = directory.with_file_name("moved");
+            fs::rename(&directory, &moved).unwrap();
+            directory = moved;
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        struct Watch(PathBuf, Arc<Mutex<Vec<(Step, u64)>>>);
+        impl Probe for Watch {
+            fn reached(&self, step: Step) -> io::Result<()> {
+                if matches!(step, Step::ChunkWritten | Step::Written) {
+                    let bytes = unnamed_bytes(&self.0)?;
+                    self.1.lock().unwrap().push((step, bytes));
+                }
+                Ok(())
+            }
+        }
+        let watch = Watch(directory, Arc::clone(&seen));
+        let publication = rig.store_handoff(reservation, handoff, Arc::new(watch));
+        assert!(matches!(publication, Publication::Complete(_)));
+        let seen = seen.lock().unwrap();
+        let (written, chunks) = seen.split_last().unwrap();
+        assert_eq!(*written, (Step::Written, 0));
+        assert_eq!(*chunks, [(Step::ChunkWritten, 64 << 10); 20]);
+    }
+}
+
+#[test]
+fn the_error_says_if_no_room_was_reserved() {
+    let mut rig = Rig::new(Setup::small());
+    let run = rig.path("");
+    let allow = |run: &Path, mode| fs::set_permissions(run, Permissions::from_mode(mode));
+    struct Unwritable<F>(F);
+    impl<F: Fn() -> io::Result<()> + Send + Sync> Probe for Unwritable<F> {
+        fn reached(&self, step: Step) -> io::Result<()> {
+            match step {
+                Step::Created => (self.0)(),
+                Step::ChunkWritten => Err(io::ErrorKind::StorageFull.into()),
+                _ => Ok(()),
+            }
+        }
+    }
+    let unwritable = run.clone();
+    let probe = Unwritable(move || allow(&unwritable, 0o500));
+    let error = failure(rig.store_with(Arc::new(probe)));
+    allow(&run, 0o700).unwrap();
+    assert!(error.contains("no storage space"), "{error}");
+    assert!(error.contains("No room was reserved"), "{error}");
     assert_only_one_is_lost(rig, Step::ChunkWritten);
 }
 
