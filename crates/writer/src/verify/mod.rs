@@ -32,7 +32,7 @@ fn compare(
     state: CompletionState,
     threads: NonZeroUsize,
 ) -> Result<(), Failure> {
-    let recording = Recording::open(path)?;
+    let recording = Recording::open_intact(path)?;
     // An invalid segment can contradict itself, and its recording then has to
     // do so as well.
     if content.outcome.is_valid()

@@ -342,6 +342,47 @@ impl Target {
     }
 }
 
+/// Changes the last key of the last index of images. Every image can still be found,
+/// but not by a reader that insists on a sound index.
+struct IndexKey(PathBuf);
+
+impl Probe for IndexKey {
+    fn reached(&self, step: Step) -> std::io::Result<()> {
+        if step == Step::Written {
+            let mut bytes = fs::read(&self.0)?;
+            let is_leaf = |part: &[u8]| part == b"TREE\x01\0";
+            let node = bytes.windows(6).rposition(is_leaf).unwrap();
+            let entries = usize::from(u16::from_le_bytes([bytes[node + 6], bytes[node + 7]]));
+            // After the header of the node, each entry has a key and an address.
+            let last_key = node + 24 + entries * 48;
+            // No chunk starts at such a row.
+            bytes[last_key + 16] ^= 1;
+            fs::write(&self.0, bytes)?;
+        }
+        Ok(())
+    }
+}
+
+/// Under its final name nobody could open it any more.
+#[test]
+fn a_damaged_index_is_refused_in_a_segment_with_a_loss_too() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = super::contents::damaged(&mut rig);
+    let path = reservation.path().with_extension("incomplete.h5");
+    let mistake = Arc::new(IndexKey(path.clone()));
+    let publication = rig.store_handoff(reservation, handoff, mistake);
+    let Publication::Failed(failure) = publication else {
+        panic!("published in spite of the damage: {publication:?}");
+    };
+    assert!(
+        failure.error.contains("index of the chunks is damaged"),
+        "{}",
+        failure.error
+    );
+    // Its images are still there for whoever opens the unfinished file.
+    Recording::open(&path).unwrap();
+}
+
 /// A segment with a lost frame and a refused request, so that every column of a
 /// recording has values.
 #[test]

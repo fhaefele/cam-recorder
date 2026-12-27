@@ -264,11 +264,12 @@ function showPosition() {
     return;
   }
   const progress = shown === null || playhead.isCurrent ? '' : ' · updating the images…';
+  const unfinished = recording.unfinished ? ' · Unfinished recording' : '';
   const validity = {true: '', false: ' · Invalid recording'}[recording.valid] ?? ' · Validity unknown';
   (problem ? complain : say)((source === null ? 'Nothing is shown'
     : shown === null ? 'Opening recording…'
     : `${isPlaying ? 'Playing' : 'Paused'} · position ${shown + 1} · trigger-relative ${source.first === null ? 'unknown' : source.first + shown}`)
-    + (problem && ` · ${problem}`) + progress + validity);
+    + (problem && ` · ${problem}`) + progress + unfinished + validity);
 }
 
 function say(text) {
