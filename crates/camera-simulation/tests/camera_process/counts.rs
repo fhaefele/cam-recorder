@@ -264,7 +264,9 @@ fn a_slow_reading_of_the_front_input_says_nothing_after_its_capture() {
         ..START
     };
     let pool = recorder.capture(&request(2), 6, start);
-    bench.wait_for_board("the reading", |board| board.has_begun(step));
+    bench.wait_for_board("the reading", |board| {
+        board.pulses_running && board.has_begun(step)
+    });
     recorder.send(ToCameras::Stop(SHORT_STOP));
     // Fails with a sample, which cannot come before the call has returned.
     stopped(&mut recorder, &pool);
@@ -661,6 +663,7 @@ fn the_errors_that_a_camera_counts_are_given_for_each_capture() {
     let pool = recorder.capture(&request(2), 6, START);
     let mut before = FIRST_PULSE_COUNT as u16;
     for _ in 0..2 {
+        recorder.group(&pool);
         let (_, end) = stop(&mut recorder, &pool);
         // Otherwise no trigger would have crossed the bad connection.
         let count = end.boundaries.later.pulse_count.clone().unwrap() as u16;
@@ -685,6 +688,7 @@ fn unknown_errors_of_a_connection_are_no_fault() {
         ..Script::default()
     });
     let pool = recorder.default_capture(&request(2));
+    recorder.group(&pool);
     let (_, end) = stop(&mut recorder, &pool);
     let unknown = Err(CameraError::Failed("no answer".to_owned()));
     let errors = link_errors(&mut recorder);
@@ -1142,7 +1146,7 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
     assert_eq!(reports.last().cloned(), counts([0, 1]));
 }
 
-/// The stop does not wait for the board, but it says what is missing.
+/// The stop waits only until its limit for the board, but it says what is missing.
 #[test]
 fn a_stop_says_that_the_last_reading_of_the_counters_did_not_come() {
     let slow = Fault::Slow(Duration::from_millis(1400));
@@ -1152,7 +1156,8 @@ fn a_stop_says_that_the_last_reading_of_the_counters_did_not_come() {
     });
     let pool = recorder.default_capture(&request(1));
     recorder.group(&pool);
-    let (_, end) = stop(&mut recorder, &pool);
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let end = stopped(&mut recorder, &pool);
     assert!(end.boundaries.settled() && !end.has_last_counters);
     assert_eq!(end.acquisition_stopped, Ok(()));
 }

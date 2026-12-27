@@ -234,6 +234,8 @@ pub enum RecordProblem {
     /// Cameras are missing or do not take their settings, or the state of the
     /// acknowledgement output is unknown.
     Hardware,
+    /// The hardware failed after it was ready to record, also while it was closed.
+    HardwareFault,
     /// Ctrl+C before the first request could be accepted.
     Interrupted,
     /// Acquisition failed, or its recovery did.
@@ -276,6 +278,7 @@ impl From<RecordError> for Failure {
                 Outcome::HardwareUnavailable,
                 "Hardware initialization failed",
             ),
+            RecordProblem::HardwareFault => (Outcome::HardwareUnavailable, FAILED),
             RecordProblem::Interrupted => (
                 Outcome::Interrupted,
                 "Recording interrupted before startup completed",
@@ -375,6 +378,11 @@ mod tests {
                 Problem::Hardware,
                 Outcome::HardwareUnavailable,
                 "Hardware initialization failed: why",
+            ),
+            (
+                Problem::HardwareFault,
+                Outcome::HardwareUnavailable,
+                "Recording failed: why",
             ),
             (
                 Problem::Acquisition,

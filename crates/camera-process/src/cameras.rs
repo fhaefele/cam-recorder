@@ -156,7 +156,7 @@ pub trait Cameras: Send + Sync + Sized + 'static {
 ///
 /// It occupies one of the driver's buffers until it is released or dropped.
 pub trait CapturedImage: Send + Sync {
-    /// Everything but the time of receipt, which is set by the caller.
+    /// Everything but the time of receipt and the wait for it, which the caller knows.
     fn facts(&self) -> ImageFacts;
 
     /// The bytes as [`ImageWriter::fill`](cam_recorder_images::ImageWriter::fill)
@@ -177,11 +177,12 @@ pub struct ImageFacts {
 }
 
 impl ImageFacts {
-    pub(crate) fn received_at(self, received: MonotonicNanos) -> FrameFacts {
+    pub(crate) fn received_at(self, received: MonotonicNanos, waited: Duration) -> FrameFacts {
         FrameFacts {
             number: self.number,
             transferred_ns: self.transferred_ns,
             received,
+            waited,
             missing_before: self.missing_before,
             lost: self.lost,
         }

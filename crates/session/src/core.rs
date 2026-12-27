@@ -1,0 +1,572 @@
+//! The state of a session and the order of everything that happens to it.
+//!
+//! [`Core`] is the only owner of what the session knows. Whatever happens is given to it by
+//! one call after the other, with the time at which the recorder learned of it. It never
+//! waits: what has to be done outside comes out as [`Effect`]s, in the order in which they
+//! have to be done. So every order of events can be tested without a clock or a camera.
+
+mod acknowledgement;
+mod acquisition;
+mod faults;
+mod publication;
+mod requests;
+
+use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
+
+use cam_recorder_camera_protocol::{CameraError, StartCapture, StopCapture, SwitchError};
+use cam_recorder_camera_supervisor::Event as CameraEvent;
+use cam_recorder_events::{
+    AcknowledgementOutput, CameraTiming, Capacity, ErrorType, Event, EventBody, Fault, HostNanos,
+    Lifecycle, LifecycleState, PublicationMonitor, RecordingSummary, RequestGate, SessionFailure,
+    ShutdownComplete, ShutdownRequested, StopReason, Stopped, TriggerEligibility,
+};
+use cam_recorder_requests::{Input, StopCause};
+use cam_recorder_segments::{Selector, State};
+use cam_recorder_timing::CaptureId;
+use cam_recorder_writer::CapturedImage;
+
+pub use self::acquisition::Pauses;
+use self::{
+    acknowledgement::Pulse,
+    acquisition::{Capture, InputPauses},
+    publication::{KeptRecording, PublishedHandoff, Recording, Stage},
+    requests::Pending,
+};
+use crate::{
+    files::{FilesAnswer, FilesOrder},
+    plan::{Cameras, Plan, PlanError},
+    resources,
+    writers::{WriteJob, WriterAnswer, WriterOrder},
+};
+
+fn since(earlier: HostNanos, now: HostNanos) -> Duration {
+    Duration::from_nanos(now.0.saturating_sub(earlier.0))
+}
+
+/// Something that has to be done outside of the session. None of it may block.
+pub(crate) enum Effect {
+    Log(Box<Event>),
+    Cameras(CameraOrder),
+    Files(FilesOrder),
+    Write(Box<WriteJob>),
+    /// For the writer of the recording with this number.
+    Writer(u64, WriterOrder),
+    /// That writer has nothing more to do.
+    WriterDone(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CameraOrder {
+    Start(StartCapture),
+    Stop(StopCapture),
+    RaiseAcknowledgement(Duration),
+    /// For the request with this number.
+    FindBoundary(u64),
+    LowerAcknowledgement,
+}
+
+/// Why a session was no success, apart from recordings that are not valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub kind: ErrorType,
+    pub message: String,
+}
+
+/// What is known about the outputs once the cameras are closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Closed {
+    pub frame_triggers_stopped: Option<bool>,
+    pub acknowledgement: AcknowledgementOutput,
+}
+
+impl Closed {
+    /// Whether nothing is switched on any more, or never was.
+    pub fn is_safe(&self) -> bool {
+        match self.acknowledgement {
+            AcknowledgementOutput::NotOpened => true,
+            AcknowledgementOutput::Low => self.frame_triggers_stopped == Some(true),
+            _ => false,
+        }
+    }
+}
+
+/// How a session ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub summary: RecordingSummary,
+    /// The valid and invalid recordings in the order of their acceptance.
+    pub recordings: Vec<String>,
+    /// The first thing that went wrong with the session itself.
+    pub problem: Option<Problem>,
+    /// What the operator should know, although the recordings do not depend on it.
+    pub notices: Vec<String>,
+    /// Recordings that nobody has finished, with the paths of their files.
+    pub unfinished: Vec<String>,
+    pub pauses: Pauses,
+}
+
+pub(crate) struct Core {
+    plan: Plan,
+    cameras: Cameras,
+    /// This program and the camera process.
+    processes: Vec<u32>,
+    pool_bytes: u64,
+    now: HostNanos,
+    effects: VecDeque<Effect>,
+
+    acquisition: NonZeroU64,
+    capture: Capture,
+    /// Exists once the counts from before the first pulse are known.
+    selector: Option<Selector<CapturedImage>>,
+    pending: Option<Pending>,
+    /// The requests that were given to the files thread and to the camera process.
+    asked: u64,
+    pulse: Pulse,
+    /// When we stopped frame triggers and began waiting for the last acknowledgement.
+    waiting_for_pulse: Option<HostNanos>,
+
+    /// Accepted recordings that still have a slot, oldest first.
+    recordings: Vec<Recording>,
+    /// Complete files whose place in the session was not reported yet.
+    handoffs: Vec<PublishedHandoff>,
+    stored: Vec<(u64, String)>,
+    /// The files of recordings that had no result when the session was over.
+    unfinished: Vec<String>,
+    /// The valid recordings of this acquisition whose slots are free again.
+    kept: Vec<KeptRecording>,
+    summary: RecordingSummary,
+
+    /// The faults of this acquisition, each once.
+    faults: Vec<Fault>,
+    /// No request is accepted any more.
+    is_closed: bool,
+    /// The first reason was a recording that could not be written.
+    writer_failed: bool,
+    problem: Option<Problem>,
+    notices: Vec<String>,
+    /// Whether `problem` is about a fault, and whether it says what to do.
+    is_fault_shown: bool,
+    has_advice: bool,
+    pauses: Pauses,
+    input_pauses: InputPauses,
+
+    shown: Option<LifecycleState>,
+    /// Since when the images before a request are complete and every input is watched. `None`
+    /// while they are collected, whatever else the session does in that time.
+    ready_since: Option<HostNanos>,
+    eligible: bool,
+    closed: Option<Closed>,
+    is_over: bool,
+}
+
+impl Core {
+    /// `pool_bytes` is the size of the image pool, and `camera_process` its other user.
+    pub fn new(
+        plan: Plan,
+        pool_bytes: u64,
+        camera_process: u32,
+        now: HostNanos,
+    ) -> Result<Self, PlanError> {
+        let cameras = Cameras::new(&plan.revision, &plan.opened)?;
+        Ok(Self {
+            capture: Capture::new(CaptureId(1), &cameras, plan.revision.settings(), now),
+            plan,
+            cameras,
+            processes: vec![std::process::id(), camera_process],
+            pool_bytes,
+            now,
+            effects: VecDeque::new(),
+            acquisition: NonZeroU64::MIN,
+            selector: None,
+            pending: None,
+            asked: 0,
+            pulse: Pulse::Idle,
+            waiting_for_pulse: None,
+            recordings: Vec::new(),
+            handoffs: Vec::new(),
+            stored: Vec::new(),
+            unfinished: Vec::new(),
+            kept: Vec::new(),
+            summary: RecordingSummary::default(),
+            faults: Vec::new(),
+            is_closed: false,
+            writer_failed: false,
+            problem: None,
+            notices: Vec::new(),
+            is_fault_shown: false,
+            has_advice: false,
+            pauses: Pauses::default(),
+            input_pauses: InputPauses::default(),
+            shown: None,
+            ready_since: None,
+            eligible: false,
+            closed: None,
+            is_over: false,
+        })
+    }
+
+    pub fn next_effect(&mut self) -> Option<Effect> {
+        self.effects.pop_front()
+    }
+
+    /// Writes an event of somebody else into the log, for example about the start.
+    pub fn announce(&mut self, body: EventBody, now: HostNanos) {
+        self.advance(now);
+        self.log(body);
+    }
+
+    pub fn camera(&mut self, event: CameraEvent, now: HostNanos) {
+        self.advance(now);
+        self.capture_event(event);
+        self.settle();
+    }
+
+    /// The camera process is of no use any more. What it had sent can still come, until
+    /// [`cameras_closed`](Self::cameras_closed).
+    pub fn camera_failed(&mut self, reason: &str, now: HostNanos) {
+        self.advance(now);
+        self.capture_lost(reason);
+        self.settle();
+    }
+
+    /// An order could not be sent.
+    pub fn order_refused(&mut self, order: CameraOrder, reason: String, now: HostNanos) {
+        self.advance(now);
+        match order {
+            CameraOrder::RaiseAcknowledgement(_) => {
+                self.raised(Err(SwitchError {
+                    error: CameraError::NotPossibleNow(reason),
+                    timing: None,
+                }));
+            }
+            // The pulse ends by itself, and the request has a deadline.
+            CameraOrder::LowerAcknowledgement | CameraOrder::FindBoundary(_) => {}
+            CameraOrder::Start(_) | CameraOrder::Stop(_) => self.capture_lost(&reason),
+        }
+        self.settle();
+    }
+
+    /// Nothing more comes from the cameras.
+    pub fn cameras_closed(&mut self, closed: Closed, now: HostNanos) {
+        self.advance(now);
+        self.capture_closed(closed);
+        self.settle();
+    }
+
+    pub fn input(&mut self, input: Input, now: HostNanos) {
+        self.advance(now);
+        match input {
+            Input::Request(request) => self.requested(request),
+            Input::Stop(stop) => self.stop(match stop.cause {
+                StopCause::CtrlC => StopReason::CtrlC,
+                StopCause::Sigterm => StopReason::Sigterm,
+                StopCause::Sighup => StopReason::Sighup,
+                StopCause::TerminalClosed => StopReason::TerminalClosed,
+            }),
+            Input::Failed(error) => {
+                self.fail(
+                    ErrorType::Io,
+                    format!("Keys or signals cannot be read: {error}"),
+                );
+            }
+        }
+        self.settle();
+    }
+
+    pub fn files(&mut self, answer: FilesAnswer, now: HostNanos) {
+        self.advance(now);
+        match answer {
+            FilesAnswer::Reserved { request, result } => self.reserved(request, result),
+            FilesAnswer::Location(Ok(())) => {}
+            FilesAnswer::Location(Err(error)) => self.fail(ErrorType::Publication, error),
+        }
+        self.settle();
+    }
+
+    pub fn writer(&mut self, number: u64, answer: WriterAnswer, now: HostNanos) {
+        self.advance(now);
+        self.writer_answered(number, answer);
+        self.settle();
+    }
+
+    /// Everything that had arrived from the cameras by `now` was given to this.
+    ///
+    /// Only then does a missing message mean that it was not sent. A request also waits for
+    /// this, so that its boundary is the newest group.
+    pub fn caught_up(&mut self, now: HostNanos, can_commit: bool) {
+        self.advance(now);
+        // A request whose time is over must not be accepted although everything is there now.
+        self.expire_pending();
+        // The stop flag may precede the stop message. Keep servicing deadlines
+        // (including the last acknowledgement) even while acceptance is blocked.
+        if can_commit {
+            self.start_if_waiting();
+            self.decide_pending();
+        }
+        self.settle();
+    }
+
+    /// The session log takes no more events, so the session has to end.
+    pub fn log_failed(&mut self, reason: &str, now: HostNanos) {
+        self.advance(now);
+        self.stop(StopReason::LogFailure);
+        self.fail(
+            ErrorType::Io,
+            format!("The session log cannot be written: {reason}"),
+        );
+        self.settle();
+    }
+
+    /// Something outside of the session went wrong, and it has to end.
+    pub fn failed(&mut self, problem: Problem, now: HostNanos) {
+        self.advance(now);
+        self.fail(problem.kind, problem.message);
+        self.settle();
+    }
+
+    /// Whether the cameras are needed no longer.
+    pub fn can_close_cameras(&self) -> bool {
+        let is_captured = |one: &Recording| matches!(one.stage, Stage::Captured(_));
+        self.capture.is_lost()
+            || self.capture.has_ended()
+                && self.pulse.is_idle()
+                && self.pending.is_none()
+                && !self.recordings.iter().any(is_captured)
+    }
+
+    /// Whether every accepted recording has its result.
+    pub fn is_drained(&self) -> bool {
+        self.recordings.is_empty() && self.pending.is_none()
+    }
+
+    pub(crate) fn saving(&self) -> usize {
+        self.recordings.iter().filter(|r| !r.has_result()).count()
+    }
+
+    /// Bytes of images that are not written yet.
+    pub fn unwritten_bytes(&self) -> u64 {
+        let settings = self.plan.revision.settings();
+        let format = settings.pixel_format;
+        let images = settings.cameras.values().map(|camera| {
+            let region = camera.settings.readout_region;
+            region.width() * region.height() * format.bytes_per_sample() as u64
+        });
+        let window = u64::from(settings.recording.window.total_frames());
+        images.sum::<u64>() * window * self.recordings.len() as u64
+    }
+
+    /// Tells that the session still waits for its writers.
+    pub fn show_writers(&mut self, now: HostNanos) {
+        self.advance(now);
+        self.log(EventBody::PublicationMonitor(PublicationMonitor {
+            outstanding_segments: self.recordings.len() as u64,
+            resources: resources::read(&self.processes[..1]),
+        }));
+    }
+
+    /// The session is over. Recordings without a result have none, and nobody knows what
+    /// will become of their files. The [`outcome`](Self::outcome) is known once the last events
+    /// are in the log.
+    pub fn finish(&mut self, now: HostNanos, cancelled: bool) {
+        self.advance(now);
+        let mut unfinished = Vec::new();
+        for recording in std::mem::take(&mut self.recordings) {
+            if let Some(path) = recording.without_result() {
+                unfinished.push(path);
+            } else if let Some(handoff) = recording.into_published() {
+                // Only its images were still in use.
+                self.handoffs.push(handoff);
+            }
+        }
+        self.summary.publication_failures += unfinished.len() as u64;
+        if !unfinished.is_empty() {
+            let files = unfinished.join(", ");
+            let cause = if cancelled {
+                "The operator ended the wait"
+            } else {
+                "The disk did not finish in time"
+            };
+            let reason = format!(
+                "{cause}. These recordings may be incomplete or have \
+                 their final name: {files}"
+            );
+            self.fail(ErrorType::Publication, reason);
+        }
+        self.report_handoffs();
+        if let Some(Problem { kind, message }) = self.problem.clone() {
+            self.log(EventBody::Failure(SessionFailure {
+                error_type: kind,
+                message,
+                diagnostic: None,
+            }));
+        }
+        let closed = self.closed.clone();
+        self.log(EventBody::ShutdownComplete(ShutdownComplete {
+            summary: self.summary,
+            stopped: Stopped {
+                acknowledgement_output: closed
+                    .as_ref()
+                    .map_or(AcknowledgementOutput::Unknown, |closed| {
+                        closed.acknowledgement.clone()
+                    }),
+                frame_triggers_stopped: closed.and_then(|closed| closed.frame_triggers_stopped),
+                outstanding_segments: unfinished.len() as u64,
+            },
+        }));
+        self.is_over = true;
+        self.unfinished = unfinished;
+    }
+
+    pub fn outcome(mut self) -> Outcome {
+        self.notices.extend(self.input_pauses.notice());
+        self.stored.sort();
+        Outcome {
+            summary: self.summary,
+            recordings: self.stored.into_iter().map(|(_, path)| path).collect(),
+            problem: self.problem,
+            notices: self.notices,
+            unfinished: self.unfinished,
+            pauses: self.pauses,
+        }
+    }
+
+    /// Time does not go back for the events of a session.
+    fn advance(&mut self, now: HostNanos) {
+        self.now = self.now.max(now);
+    }
+
+    /// Nothing comes after `shutdown-complete`.
+    fn log(&mut self, body: EventBody) {
+        if self.is_over {
+            return;
+        }
+        self.effects.push_back(Effect::Log(Box::new(Event {
+            monotonic_ns: self.now,
+            acquisition_index: self.acquisition,
+            configuration_revision: self.plan.revision.number,
+            body,
+        })));
+    }
+
+    /// No further request is accepted. An open capture goes on. Only the first reason
+    /// counts.
+    fn stop(&mut self, reason: StopReason) {
+        if self.is_closed {
+            return;
+        }
+        self.log(EventBody::ShutdownRequested(ShutdownRequested { reason }));
+        self.close_gate();
+    }
+
+    fn close_gate(&mut self) {
+        self.is_closed = true;
+        if let Some(selector) = &mut self.selector {
+            selector.stop();
+        }
+    }
+
+    /// Ends the session because of something that no reason of a stop names.
+    fn fail(&mut self, kind: ErrorType, message: String) {
+        self.close_gate();
+        if self.problem.is_none() {
+            self.problem = Some(Problem { kind, message });
+        } else {
+            self.notices.push(message);
+        }
+    }
+
+    /// Does everything that has become possible.
+    fn settle(&mut self) {
+        if self.is_closed {
+            self.refuse_pending();
+        }
+        self.expire_pending();
+        self.stop_pulses_if_done();
+        self.check_last_pulse();
+        self.hand_over();
+        self.permit();
+        self.free_slots();
+        self.watch_history();
+        self.show_state();
+        self.report_handoffs();
+    }
+
+    /// Notes since when requests count. The state that is shown does not tell this, because
+    /// a full session is busy for the operator whether or not its history is full.
+    fn watch_history(&mut self) {
+        match self.selector.as_ref().map(Selector::state) {
+            Some(State::Armed) if self.capture.watches_input() => {
+                self.ready_since.get_or_insert(self.now);
+            }
+            Some(State::Armed | State::Filling) | None => self.ready_since = None,
+            // The history is only collected again after these.
+            Some(_) => {}
+        }
+    }
+
+    fn capacity(&self) -> Capacity {
+        match &self.selector {
+            Some(selector) => selector.capacity(),
+            None => {
+                let capacity = self.plan.revision.settings().recording.recording_capacity;
+                Capacity {
+                    recording_capacity: NonZeroU64::new(capacity).unwrap_or(NonZeroU64::MIN),
+                    outstanding_segments: 0,
+                }
+            }
+        }
+    }
+
+    fn state(&self) -> Option<LifecycleState> {
+        if self.is_closed || !self.capture.is_wanted() {
+            return None;
+        }
+        let Some(selector) = &self.selector else {
+            return Some(LifecycleState::Arming);
+        };
+        let capacity = selector.capacity();
+        let is_full = capacity.outstanding_segments >= capacity.recording_capacity.get();
+        Some(match selector.state() {
+            State::Capturing => LifecycleState::CapturingPost,
+            State::Filling | State::Armed if is_full || !self.pulse.is_idle() => {
+                LifecycleState::WriterBusy
+            }
+            State::Filling => LifecycleState::Arming,
+            State::Armed if !self.capture.watches_input() => LifecycleState::Arming,
+            State::Armed => LifecycleState::Armed,
+            State::Draining | State::Tuning | State::Recovering | State::Stopping => return None,
+        })
+    }
+
+    /// Reports a change of what the session does and of whether it accepts requests.
+    fn show_state(&mut self) {
+        if let Some(state) = self.state()
+            && self.shown.as_ref() != Some(&state)
+        {
+            self.shown = Some(state.clone());
+            let gate = (state == LifecycleState::Armed).then_some(RequestGate::Open);
+            self.log(EventBody::Lifecycle(Lifecycle {
+                state,
+                request_gate: gate,
+            }));
+        }
+        let recording = &self.plan.revision.settings().recording;
+        let has_input = recording.keyboard_enabled || recording.front_gpio_enabled;
+        let selector = self.selector.as_ref();
+        let is_ready = !self.is_closed && self.capture.watches_input();
+        let eligible = is_ready && selector.is_some_and(Selector::is_eligible);
+        if has_input && eligible != self.eligible {
+            self.eligible = eligible;
+            let outstanding_segments = self.capacity().outstanding_segments;
+            self.log(EventBody::TriggerEligibility(TriggerEligibility {
+                eligible,
+                outstanding_segments,
+            }));
+        }
+    }
+
+    fn log_timing(&mut self) {
+        let cameras = self.capture.deliveries.timings(&self.cameras);
+        self.log(EventBody::CameraTiming(CameraTiming { cameras }));
+    }
+}

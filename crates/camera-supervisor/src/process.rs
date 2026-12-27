@@ -15,7 +15,7 @@ use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CaptureStart, CompletedGroup, CounterReport, ExitReason,
     Frame, FromCameras, InputSample, LinkErrorRise, MessageReader, MessageTooLong, MonotonicNanos,
     OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture, StopCapture,
-    Switched, ToCameras, encode, send_all,
+    SwitchError, Switched, ToCameras, encode, send_all,
 };
 use cam_recorder_images::{ImageLease, ImagePool, SendError};
 use cam_recorder_model::CameraName;
@@ -49,16 +49,22 @@ pub enum Event {
     /// All slots without a lease are free. After an error the process keeps the
     /// pool.
     PoolReturned(Result<ImagePool, CameraError>),
-    AcknowledgementRaised(Result<Switched, CameraError>),
-    AcknowledgementLowered(Result<Switched, CameraError>),
+    AcknowledgementRaised(Result<Switched, SwitchError>),
+    AcknowledgementLowered(Result<Switched, SwitchError>),
     Group(Group),
+    /// The answer to [`CameraProcess::find_boundary`] with this number.
+    BoundaryFound {
+        request: u64,
+    },
     Counters(CounterReport),
     Pulses(PulseReading),
     /// See [`FromCameras::LinkErrors`].
     LinkErrors(BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
-    /// The front input was not read in between, so a pulse can have been missed.
+    /// The front input was not read for so long that a signal can have been missed. The camera
+    /// process leaves out pauses of a few milliseconds, although a very short signal can be
+    /// missed in one.
     InputPaused {
         from: MonotonicNanos,
         to: MonotonicNanos,
@@ -149,6 +155,8 @@ impl Error for Failure {}
 pub enum RequestError {
     /// An earlier request of this kind has no answer yet.
     NotAnsweredYet(Operation),
+    /// This process was asked for its cameras before.
+    AskedBefore,
     /// The process has no image slots.
     NoPool,
     TooLong(MessageTooLong),
@@ -160,6 +168,7 @@ impl fmt::Display for RequestError {
             Self::NotAnsweredYet(operation) => {
                 write!(f, "the camera process is still {operation}")
             }
+            Self::AskedBefore => f.write_str("the camera process opens its cameras only once"),
             Self::NoPool => f.write_str("the camera process has no image slots"),
             Self::TooLong(error) => error.fmt(f),
         }
@@ -236,7 +245,8 @@ pub struct CameraProcess<'a> {
     is_ending: bool,
     expected: Expectations,
     failure: Option<Failure>,
-    open_requested: bool,
+    /// The hardware ID of each camera in the request to open them.
+    requested_cameras: Option<BTreeMap<CameraName, String>>,
     /// From the answer to a start until the answer to its stop.
     is_capturing: bool,
     /// The times of the capture that was started last.
@@ -296,7 +306,7 @@ impl<'a> CameraProcess<'a> {
             is_ending: false,
             expected: Expectations::default(),
             failure: None,
-            open_requested: false,
+            requested_cameras: None,
             is_capturing: false,
             running: CaptureTimes::default(),
             requested: None,
@@ -314,10 +324,22 @@ impl<'a> CameraProcess<'a> {
     /// Asks for the cameras with these settings. A process does this once, and
     /// [`Event::Opened`] is the answer.
     pub fn open(&mut self, request: OpenRequest) -> Result<(), RequestError> {
+        if self.requested_cameras.is_some() {
+            return Err(RequestError::AskedBefore);
+        }
         let limit = self.supervisor.limits.open;
+        let cameras = request.cameras.iter();
+        let cameras = cameras.map(|(&name, camera)| (name, camera.hardware_id.clone()));
+        let cameras = cameras.collect();
         self.request(Operation::Open, limit, ToCameras::Open(request))?;
-        self.open_requested = true;
+        self.requested_cameras = Some(cameras);
         Ok(())
+    }
+
+    /// The hardware ID of each camera that this process was asked for. It names its images
+    /// accordingly, so nobody may give a camera another name later.
+    pub fn requested_cameras(&self) -> Option<&BTreeMap<CameraName, String>> {
+        self.requested_cameras.as_ref()
     }
 
     /// Lets the process fill the slots of the pool until it is requested back.
@@ -438,6 +460,16 @@ impl<'a> CameraProcess<'a> {
             Ok(bytes) => self.send(&bytes),
             Err(error) => self.failure = Some(Failure::WrongMessage(error.to_string())),
         }
+    }
+
+    /// Asks for [`Event::BoundaryFound`] with this number, which says that every group whose
+    /// images had all arrived by now has come before it. Only the newest request is answered,
+    /// and none while the capture delivers nothing, so whoever waits needs a limit.
+    pub fn find_boundary(&mut self, request: u64) -> Result<(), RequestError> {
+        let bytes = encode(ToCameras::FindBoundary { request });
+        let bytes = bytes.map_err(RequestError::TooLong)?;
+        self.send(&bytes);
+        Ok(())
     }
 
     /// What the process has printed so far.
@@ -692,9 +724,10 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::AcknowledgementRaised(result) => {
                 self.answered(Operation::RaiseAcknowledgement, arrived)?;
-                self.has_used_board |= result.is_ok();
-                if let Err(CameraError::NotPossibleNow(_)) = result {
+                if result.as_ref().is_err_and(SwitchError::was_refused) {
                     self.expected.end(Operation::LowerAcknowledgement, arrived);
+                } else {
+                    self.has_used_board = true;
                 }
                 Event::AcknowledgementRaised(result)
             }
@@ -724,6 +757,7 @@ impl<'a> CameraProcess<'a> {
                 self.expected.renew(Operation::DeliverGroup, arrived);
                 Event::Group(self.accept(group, at)?)
             }
+            FromCameras::BoundaryFound { request } => Event::BoundaryFound { request },
             FromCameras::Counters(report) => Event::Counters(report),
             FromCameras::Pulses(reading) => Event::Pulses(reading),
             FromCameras::LinkErrors(errors) => Event::LinkErrors(errors),
@@ -830,7 +864,7 @@ impl<'a> CameraProcess<'a> {
             _ if exit == Exit::Reason(ExitReason::OutputsUnknown) => Outputs::Unknown,
             Some(None) => Outputs::Untouched,
             Some(Some(report)) if report.outputs_are_safe() => Outputs::Safe,
-            None if !self.open_requested && is_trusted => Outputs::Untouched,
+            None if self.requested_cameras.is_none() && is_trusted => Outputs::Untouched,
             Some(Some(_)) | None => Outputs::Unknown,
         };
         let given_back = match &release {

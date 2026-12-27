@@ -45,10 +45,12 @@ impl Request {
             ToCameras::ReturnPool => Some(Self::ReturnPool),
             ToCameras::PulseAcknowledgement { .. } => Some(Self::PulseAcknowledgement),
             ToCameras::Close => Some(Self::Close),
-            // The thread that reads them is done with them before the next one.
+            // The thread that reads them is done with them before the next one. Of the
+            // requests for a boundary only the newest one is kept.
             ToCameras::TakePool { .. }
             | ToCameras::Grants(_)
             | ToCameras::LowerAcknowledgement
+            | ToCameras::FindBoundary { .. }
             | ToCameras::Alive { .. } => None,
         }
     }
@@ -139,7 +141,7 @@ impl Contact {
 mod tests {
     use std::time::Duration;
 
-    use cam_recorder_camera_protocol::CameraError;
+    use cam_recorder_camera_protocol::{CameraError, SwitchError};
 
     use super::*;
 
@@ -214,7 +216,10 @@ mod tests {
         let mut contact = Contact::new(now);
         let pulse = ToCameras::PulseAcknowledgement { length: SECOND };
         let lower = ToCameras::LowerAcknowledgement;
-        let raised = FromCameras::AcknowledgementRaised(Err(CameraError::Failed("no".to_owned())));
+        let raised = FromCameras::AcknowledgementRaised(Err(SwitchError {
+            error: CameraError::NotPossibleNow("no".to_owned()),
+            timing: None,
+        }));
         assert_eq!(contact.received(&lower, now), Ok(false));
         for _ in 0..2 {
             assert_eq!(contact.received(&pulse, now), Ok(true));

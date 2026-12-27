@@ -46,6 +46,8 @@ pub struct KeyReader {
     request_key: u32,
     /// The last event of the request key while it is down.
     request_key_down: Option<MonotonicNanos>,
+    /// A held Ctrl+C must never confirm giving up an unfinished recording.
+    stop_key_down: bool,
     /// The last text of a paste that is not over.
     pasting: Option<MonotonicNanos>,
 }
@@ -73,6 +75,7 @@ impl KeyReader {
             began: MonotonicNanos(0),
             request_key: letter.into(),
             request_key_down: None,
+            stop_key_down: false,
             pasting: None,
         }
     }
@@ -117,8 +120,18 @@ impl KeyReader {
         if key.code == self.request_key {
             return self.interpret_request_key(key);
         }
-        let is_stop = key.code == u32::from('c') && key.with_ctrl && key.event == KeyEvent::Press;
-        is_stop.then_some(KeyAction::Stop)
+        if key.code != u32::from('c') {
+            return None;
+        }
+        // Some terminals send repeated presses while a key is held. Only
+        // a release can make another press a deliberate confirmation.
+        if key.event == KeyEvent::Release {
+            self.stop_key_down = false;
+        } else if key.with_ctrl && key.event == KeyEvent::Press && !self.stop_key_down {
+            self.stop_key_down = true;
+            return Some(KeyAction::Stop);
+        }
+        None
     }
 
     fn interpret_request_key(&mut self, key: &Key) -> Option<KeyAction> {
@@ -290,6 +303,22 @@ mod tests {
     }
 
     #[test]
+    fn a_held_ctrl_c_cannot_confirm_abandoning_a_recording() {
+        let press = &b"\x1b[99;5u"[..];
+        let keys = [
+            (0, press),
+            (1500, press),
+            (4000, press),
+            (4100, b"\x1b[99;1:3u"),
+            (4200, press),
+        ];
+        assert_eq!(
+            actions_at('r', &keys),
+            [(KeyAction::Stop, 0), (KeyAction::Stop, 4200)]
+        );
+    }
+
+    #[test]
     fn ctrl_c_stops_with_caps_lock_and_on_other_layouts() {
         for sequence in ["\x1b[67;5u", "\x1b[1089::99;5u", "\x1b[1089:1057:99;5u"] {
             let bytes = sequence.as_bytes();
@@ -412,7 +441,7 @@ mod tests {
                         down = (down || *act == KeyAct::Press) && *act != KeyAct::Release;
                     }
                     Piece::Stop => {
-                        bytes.extend(b"\x1b[99;5u");
+                        bytes.extend(b"\x1b[99;5u\x1b[99;1:3u");
                         expected.push(KeyAction::Stop);
                     }
                     // A cut sequence and the text after it could form a key.
@@ -455,7 +484,10 @@ mod tests {
                         && ["5", "5:1"].contains(&fields[1])
                 })
                 .count();
-            prop_assert_eq!(actions('r', &bytes), vec![KeyAction::Stop; spelled]);
+            let stops = actions('r', &bytes);
+            prop_assert_eq!(stops.is_empty(), spelled == 0);
+            prop_assert!(stops.len() <= spelled);
+            prop_assert!(stops.iter().all(|&key| key == KeyAction::Stop));
         }
 
         #[test]

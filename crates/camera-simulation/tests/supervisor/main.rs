@@ -17,7 +17,7 @@ use std::{
 use cam_recorder_camera_process::READING_LIMIT;
 use cam_recorder_camera_protocol::{
     CameraError, CounterReport, ExitReason, FromCameras, Hello, MonotonicNanos, ReleaseReport,
-    StartCapture, VERSION, encode,
+    StartCapture, SwitchError, Switched, VERSION, encode,
 };
 use cam_recorder_camera_simulation::{Fault, Pace, PlannedFault, Script, Step};
 use cam_recorder_camera_supervisor::{
@@ -323,6 +323,9 @@ fn an_error_at_a_start_is_an_answer_and_the_session_goes_on() {
     let mut supervisor = bench.supervisor(simulated(script), long_limits());
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 4, START).unwrap();
+    let asked = process.requested_cameras().cloned();
+    assert_eq!(process.open(request(1)), Err(RequestError::AskedBefore));
+    assert_eq!(process.requested_cameras(), asked.as_ref());
     for _ in 0..2 {
         let event = next(&mut process).unwrap();
         let Event::Started(Err(CameraError::Failed(text))) = event else {
@@ -442,7 +445,11 @@ fn after_a_refused_acknowledgement_another_one_can_follow_at_once() {
     for _ in 0..2 {
         process.pulse_acknowledgement(FOREVER).unwrap();
         let event = next(&mut process).unwrap();
-        let Event::AcknowledgementRaised(Err(CameraError::NotPossibleNow(_))) = event else {
+        let Event::AcknowledgementRaised(Err(SwitchError {
+            error: CameraError::NotPossibleNow(_),
+            timing: None,
+        })) = event
+        else {
             panic!("unexpected {event:?}");
         };
     }
@@ -1383,6 +1390,13 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
         released: Ok(()),
     };
     let time = MonotonicNanos(77);
+    let switch_failure = move || SwitchError {
+        error: failed(),
+        timing: Some(Switched {
+            started: time,
+            completed: time,
+        }),
+    };
     let valid = (0..10_u8).prop_map(move |kind| {
         let message = match kind {
             0 => FromCameras::PoolTaken { handover: 1 },
@@ -1391,8 +1405,8 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
                 handover: Some(1),
                 result: Ok(()),
             },
-            3 => FromCameras::AcknowledgementRaised(Err(failed())),
-            4 => FromCameras::AcknowledgementLowered(Err(failed())),
+            3 => FromCameras::AcknowledgementRaised(Err(switch_failure())),
+            4 => FromCameras::AcknowledgementLowered(Err(switch_failure())),
             5 => FromCameras::Closed(Some(report.clone())),
             6 => FromCameras::Counters(CounterReport {
                 at: time,

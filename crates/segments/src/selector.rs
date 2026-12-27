@@ -1,8 +1,8 @@
 use crate::{
-    Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
-    EndRefused, Group, Handoff, HandoffId, NoAcknowledgementExpected, NoFinalCounts, NotCleared,
-    NotReady, NotRecording, NotReleased, Obstacle, OutputSwitch, Rejection, RestartRefused,
-    SegmentOutcome, Slot, StartRefused, Ticket, TriggerRequest, UnknownTicket,
+    Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, CapturedSegment, Clearance,
+    Commitment, EndRefused, Group, Handoff, HandoffId, NoAcknowledgementExpected, NoFinalCounts,
+    NotCleared, NotReady, NotRecording, NotReleased, Obstacle, OutputSwitch, Rejection,
+    RestartRefused, SegmentOutcome, Slot, StartRefused, Ticket, TriggerRequest, UnknownTicket,
     acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
     publication::{Outstanding, Standing},
@@ -12,7 +12,11 @@ use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, 
 use cam_recorder_timing::{
     CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused,
 };
-use std::{collections::VecDeque, num::NonZeroU64, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroU64,
+    sync::Arc,
+};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -112,6 +116,8 @@ pub struct Selector<H> {
     /// Segments whose capture ended, oldest first.
     captured: VecDeque<Capture<H>>,
     handed_over: Vec<Outstanding>,
+    /// The released segments of this acquisition. Something can still speak against them.
+    released: HashMap<HandoffId, Standing>,
     accepted: u64,
     output: Output,
     rejections: RejectionHistory,
@@ -163,6 +169,7 @@ impl<H> Selector<H> {
             capture: None,
             captured: VecDeque::new(),
             handed_over: Vec::new(),
+            released: HashMap::new(),
             accepted: 0,
             output: Output::Ready,
             rejections: RejectionHistory::default(),
@@ -645,7 +652,8 @@ impl<H> Selector<H> {
     /// A segment is invalid and stays so if nothing has proven it when a group comes
     /// more than [`PulseRun::longest_wait`](cam_recorder_timing::PulseRun::longest_wait)
     /// after its last one. Otherwise it could block the only recording slot for as long
-    /// as the pulses run. This needs a group after every capture deadline, see
+    /// as the pulses run. After a pause in the good readings of the pulse counter this time
+    /// begins again, for at most five seconds more. This needs a group after every capture deadline, see
     /// [`observe`](Self::observe). During a recovery or a stop, and always after
     /// [`stop_generator`](Self::stop_generator), it waits for the counts of the end
     /// instead. So always call [`end_acquisition`](Self::end_acquisition), also if they
@@ -694,6 +702,52 @@ impl<H> Selector<H> {
             && last_received.is_some_and(|time| pairing.has_waited_too_long(time))
     }
 
+    /// The segments that wait for [`hand_over`](Self::hand_over), oldest first.
+    ///
+    /// Whoever writes a log can tell from this that a window was complete before a
+    /// fault came, and which segments the fault spoils.
+    pub fn captured(&self) -> impl Iterator<Item = CapturedSegment<'_>> {
+        self.captured.iter().map(|segment| CapturedSegment {
+            recording_number: segment.recording_number,
+            identity: &segment.identity,
+            images: segment.images().collect(),
+            is_full: segment.is_full(),
+            is_refuted: self.is_refuted(segment),
+        })
+    }
+
+    fn is_refuted(&self, segment: &Capture<H>) -> bool {
+        let evidence = &self.acquisition.evidence;
+        let mut faults = evidence.faults.iter();
+        let objections = evidence.objections(&segment.whole_groups(), &self.camera_ids);
+        !segment.is_full()
+            || faults.any(|fault| fault.first_group < segment.end_group())
+            || objections.is_some_and(|objections| !objections.is_empty())
+            || !segment.frame_losses(&self.camera_ids).is_empty()
+    }
+
+    /// The outcome of a segment that was handed over, as it stands now. One that was
+    /// [released](Self::release) is judged as well, until the next acquisition begins, because
+    /// a fault can still show that its recording is wrong. Nothing if it is not one of this
+    /// selector, or if it was abandoned.
+    ///
+    /// This is no permission to publish it, see
+    /// [`clear_for_publication`](Self::clear_for_publication).
+    pub fn outcome_of(&self, segment: &HandoffId) -> Option<SegmentOutcome> {
+        // A late fault can require a decision for every published segment
+        // before the recorder can stop the cameras. Only active slots are bounded.
+        let standing = self.released.get(segment).or_else(|| {
+            self.handed_over
+                .iter()
+                .find(|item| item.id == *segment)
+                .map(|item| &item.standing)
+        })?;
+        Some(match standing {
+            Standing::Current(claim) => self.acquisition.evidence.judge(claim, &self.camera_ids),
+            Standing::Settled(outcome) => outcome.clone(),
+        })
+    }
+
     /// Asks for the outcome of a segment again. Do this immediately before it
     /// is published, because later groups, faults and the end of the acquisition
     /// can still speak against it. `written` is the outcome in the file.
@@ -702,13 +756,8 @@ impl<H> Selector<H> {
         slot: Slot,
         written: &SegmentOutcome,
     ) -> Result<Clearance, NotCleared> {
-        let mut segments = self.handed_over.iter();
-        let Some(segment) = segments.find(|segment| segment.id == slot.id) else {
+        let Some(outcome) = self.outcome_of(&slot.id) else {
             return Err(NotCleared::Unknown(slot));
-        };
-        let outcome = match &segment.standing {
-            Standing::Current(claim) => self.acquisition.evidence.judge(claim, &self.camera_ids),
-            Standing::Settled(outcome) => outcome.clone(),
         };
         if outcome == *written {
             Ok(Clearance { slot, outcome })
@@ -720,16 +769,22 @@ impl<H> Selector<H> {
     /// The segment is published and reported. Its slot is free once the
     /// [`Segment`](crate::Segment) with its images is dropped, so do that before.
     pub fn release(&mut self, clearance: Clearance) -> Result<(), NotReleased<Clearance>> {
-        self.free(clearance, Clearance::handoff_id)
+        let released = self.free(clearance, Clearance::handoff_id)?;
+        self.released.insert(released.id, released.standing);
+        Ok(())
     }
 
     /// Like [`release`](Self::release) for a segment that is not published, for
     /// example because it could not be written.
     pub fn abandon(&mut self, slot: Slot) -> Result<(), NotReleased<Slot>> {
-        self.free(slot, |slot| &slot.id)
+        self.free(slot, |slot| &slot.id).map(drop)
     }
 
-    fn free<T>(&mut self, owner: T, id: fn(&T) -> &HandoffId) -> Result<(), NotReleased<T>> {
+    fn free<T>(
+        &mut self,
+        owner: T,
+        id: fn(&T) -> &HandoffId,
+    ) -> Result<Outstanding, NotReleased<T>> {
         let id = id(&owner);
         let mut segments = self.handed_over.iter();
         let Some(index) = segments.position(|segment| segment.id == *id) else {
@@ -738,9 +793,9 @@ impl<H> Selector<H> {
         if id.0.strong_count() > 0 {
             return Err(NotReleased::StillHeld(owner));
         }
-        self.handed_over.remove(index);
+        let segment = self.handed_over.remove(index);
         self.finish_draining();
-        Ok(())
+        Ok(segment)
     }
 
     /// Stops accepting requests for good. An open capture goes on.
@@ -821,6 +876,7 @@ impl<H> Selector<H> {
                 segment.standing = Standing::Settled(outcome);
             }
         }
+        self.released.clear();
         if is_recovery {
             // Startup proved again that the output is low.
             self.output = Output::Ready;

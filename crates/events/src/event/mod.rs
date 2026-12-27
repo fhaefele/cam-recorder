@@ -138,6 +138,7 @@ event_bodies! {
     AcknowledgementStartup(AcknowledgementRoute) = "acknowledgement-startup",
     PreviewReady(PreviewReady) = "preview-ready",
     PreviewFailure(PreviewFailure) = "preview-failure",
+    Notice(Notice) = "notice",
     Lifecycle(Lifecycle) = "lifecycle",
     TriggerEligibility(TriggerEligibility) = "trigger-eligibility",
     Request(Box<Request>) = "request",

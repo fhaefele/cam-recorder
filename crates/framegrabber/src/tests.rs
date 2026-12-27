@@ -328,22 +328,20 @@ fn hardware_that_cannot_do_the_recording_is_refused() {
         &|fake| fake.put(1, p::RESULTING_TRANSFER_FRAME_RATE, f64::NAN),
         "camera2 reports the unusable BslResultingTransferFrameRate NaN",
     );
-    let single = PciLink {
-        lanes: 1,
-        ..PCIE_3_X8
-    };
-    check(
-        &|fake| {
-            fake.state().connection = Some(BoardConnection {
-                current: PciLink {
-                    gigatransfers_per_s: 2.5,
-                    ..single
-                },
-                highest: PCIE_3_X8,
-            });
-        },
-        "over PCIe 2.5 GT/s x1",
-    );
+    for highest in [Some(PCIE_3_X8), None] {
+        check(
+            &|fake| {
+                fake.state().connection = Some(BoardConnection {
+                    current: PciLink {
+                        gigatransfers_per_s: 2.5,
+                        lanes: 1,
+                    },
+                    highest,
+                });
+            },
+            "over PCIe 2.5 GT/s x1",
+        );
+    }
 }
 
 #[test]
@@ -396,9 +394,16 @@ fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
                     lanes: 4,
                     ..PCIE_3_X8
                 },
-                highest: PCIE_3_X8,
+                highest: Some(PCIE_3_X8),
             }),
             "connected with PCIe 8 GT/s x4, but supports 8 GT/s x8",
+        ),
+        (
+            Some(BoardConnection {
+                current: PCIE_3_X8,
+                highest: None,
+            }),
+            "maximum link speed or lane count is unknown",
         ),
         (None, "a synthetic reason"),
     ] {

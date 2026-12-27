@@ -3,7 +3,7 @@
 use super::*;
 
 /// Opens a terminal and returns its screen and the side for programs.
-fn terminal(columns: u16) -> (File, File) {
+pub(super) fn terminal(columns: u16) -> (File, File) {
     let screen = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
     grantpt(&screen).unwrap();
     unlockpt(&screen).unwrap();
@@ -28,12 +28,18 @@ fn read_screen(mut screen: File) -> String {
     // Linux reports the end of a terminal as an error.
     while let Ok(read @ 1..) = screen.read(&mut buffer) {
         shown.extend(&buffer[..read]);
-        if shown.ends_with(b"\x1b[c") {
-            let features = key_features(&String::from_utf8_lossy(&shown));
-            write!(screen, "\x1b[?{features}u\x1b[?2004;2$y\x1b[?62c").unwrap();
-        }
+        answer(&mut screen, &shown);
     }
     String::from_utf8_lossy(&shown).replace("\r\n", "\n")
+}
+
+pub(super) fn answer(screen: &mut File, shown: &[u8]) -> bool {
+    if !shown.ends_with(b"\x1b[c") {
+        return false;
+    }
+    let features = key_features(&String::from_utf8_lossy(shown));
+    write!(screen, "\x1b[?{features}u\x1b[?2004;2$y\x1b[?62c").unwrap();
+    true
 }
 
 /// What the program has last told the terminal to report about keys.

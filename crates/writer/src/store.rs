@@ -13,7 +13,9 @@ use std::{
 use cam_recorder_events::{
     EventBody, SegmentIncomplete, SegmentRef, Validity, WriterComplete, WriterFailure,
 };
-use cam_recorder_output::{NamedSegment, SegmentFile, SegmentReservation, SyncedSegment};
+use cam_recorder_output::{
+    NamedSegment, Published as LinkState, SegmentFile, SegmentReservation, SyncedSegment,
+};
 use cam_recorder_recording::{
     CompletionState,
     stored_text::{MAX_ATTRIBUTE_BYTES, storable_cause},
@@ -37,8 +39,9 @@ pub enum Publication {
     /// temporary name.
     Incomplete(SegmentIncomplete),
     /// The recorder cannot vouch for a finished recording. The error says what
-    /// there is and where.
-    Failed(WriterFailure),
+    /// there is and where. The link state says whether someone could already
+    /// have seen the recording under its final name.
+    Failed(WriterFailure, LinkState),
 }
 
 impl Publication {
@@ -46,7 +49,7 @@ impl Publication {
         match self {
             Self::Complete(event) => &event.segment,
             Self::Incomplete(event) => &event.segment,
-            Self::Failed(event) => &event.segment,
+            Self::Failed(event, _) => &event.segment,
         }
     }
 }
@@ -56,7 +59,7 @@ impl From<Publication> for EventBody {
         match publication {
             Publication::Complete(event) => Self::WriterComplete(event),
             Publication::Incomplete(event) => Self::SegmentIncomplete(event),
-            Publication::Failed(event) => Self::WriterFailure(event),
+            Publication::Failed(event, _) => Self::WriterFailure(event),
         }
     }
 }
@@ -255,18 +258,20 @@ impl Published {
     pub fn finish(self) -> Publication {
         let started = Instant::now();
         let stored = match self.file {
-            LastStep::Publish(file) => file.finish().map_err(Failure::from),
-            LastStep::Keep(file) => file.into_file().keep_incomplete().map_err(Failure::from),
+            LastStep::Publish(file) => file.finish(),
+            LastStep::Keep(file) => file.into_file().keep_incomplete(),
             LastStep::Refuse(file, images) => {
                 let problem = "the permission to publish was for something else";
-                Err(mark_failed(file.into_file(), &images, &problem.into()))
+                let error = mark_failed(file.into_file(), &images, &problem.into());
+                let identity = self.report.segment().clone();
+                return Publication::Failed(failure(identity, &error), LinkState::No);
             }
         };
         let stored_path = match stored {
             Ok(path) => path.to_string_lossy().into_owned(),
             Err(error) => {
                 let identity = self.report.segment().clone();
-                return Publication::Failed(failure(identity, &error));
+                return Publication::Failed(failure(identity, &error), error.state.published);
             }
         };
         let _ = self.probe.reached(Step::Stored);
@@ -281,13 +286,13 @@ impl Published {
                 *write_duration_seconds = self.work + started.elapsed();
             }
             Publication::Incomplete(SegmentIncomplete { path, .. }) => *path = stored_path,
-            Publication::Failed(_) => {}
+            Publication::Failed(..) => {}
         }
         report
     }
 }
 
-fn failure(segment: SegmentRef, error: &Failure) -> WriterFailure {
+fn failure(segment: SegmentRef, error: &dyn fmt::Display) -> WriterFailure {
     WriterFailure {
         segment,
         error: error.to_string(),
