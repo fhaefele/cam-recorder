@@ -193,11 +193,12 @@ pub struct RunEnd {
 ///
 /// # Comparison while pulses run
 ///
-/// A reading that finds `n` pulses shows that pulse `n`, counted from 0, had not come
-/// when the reading began. It counts as soon as a later reading finds that this pulse has
-/// come. The last group received ties the moment to the clock of the transfers: its
-/// transfers had ended when the program had its frames. From there the earliest time of
-/// any other pulse follows, because the pulses are regular.
+/// A reading that finds `n` pulses shows that the counter had not shown pulse `n`, counted
+/// from 0, when the reading began. It counts as soon as a later reading finds that this pulse
+/// has come. The last group received ties the moment to the clock of the transfers: its
+/// transfers had ended when the program had its frames. From there the earliest time at which
+/// the counter can have shown any other pulse follows, because the pulses are regular. The
+/// counter does not show all of them equally soon, which costs 10 us.
 ///
 /// A camera that has skipped a pulse shows a later pulse than its group from then on.
 /// So if its frame of group `g` ended before a frame of pulse `g + 1` could have, the
@@ -216,15 +217,20 @@ pub struct RunEnd {
 /// - The counter counts the *start* of a pulse. With one that counts the end, a wide pulse
 ///   could give a wrong proof. Measured with the applet Acq_QuadCXP12Area 2.4.8.0 and widths
 ///   up to 150 ms.
+/// - The counter shows one pulse at most 10 us later after its start than another one. On the
+///   hardware all pulses but the first were within 3.1 us of an even grid. The first one was
+///   shown about 0.1 ms late, so the time at which it is shown is never used.
 /// - Every reading that can be true is true. One that is too low, such as a repeated old
 ///   value, could give a wrong proof. One that is too high could do so only after the
 ///   generator has stopped by itself, and directly before the stop it makes frames seem to
-///   be missing.
+///   be missing. A count that rose by more pulses than the rate allows since the reading before
+///   cannot be true.
 /// - All cameras share one transfer clock.
 /// - The time between two pulses differs from the applied period by at most 200 ppm of
 ///   the rate, until the generator stops.
 /// - No frame ends sooner after the counter shows its pulse than exposure plus readout less
-///   0.2 ms. On the hardware no frame ended more than 0.1 ms sooner.
+///   0.2 ms, except for the first pulse. On the hardware no frame ended more than 0.1 ms
+///   sooner.
 /// - The clock of the host is off by at most a ninth between receiving a group and a
 ///   reading, also while it is being set. `began` is not after the reading and `received`
 ///   not before the program had the last frame of the group. An earlier `began` or a later
@@ -237,7 +243,7 @@ pub struct RunEnd {
 /// - the time from exposure plus readout to the end of the transfer,
 /// - the time until the program had the frames of the group before the reading,
 /// - the time from the reading to the next pulse, and
-/// - 0.2 ms and the tolerances of both clocks, an eighth of the time between receiving the
+/// - 0.21 ms and the tolerances of both clocks, an eighth of the time between receiving the
 ///   group and the reading for that of the host.
 ///
 /// Two things decide whether that ever happens, and both are up to the caller:

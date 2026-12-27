@@ -76,20 +76,29 @@ pub struct Rig {
     pub rate_hz: f64,
     /// By how much the rate of the generator is lower than the applied one.
     pub slow_ppm: f64,
+    /// A pulse from which on this is different.
+    pub later_ppm: Option<(usize, f64)>,
+    /// How long after each pulse the counter shows it.
+    pub counter_ns: Vec<i64>,
     pub cameras: Vec<Camera>,
-    /// By how much all frames end sooner than exposure and readout allow.
-    pub early_ns: u64,
+    /// By how much the frames of each pulse end sooner than exposure and readout allow, one
+    /// after the other and then from the start again.
+    pub early_ns: Vec<u64>,
     pub host: Host,
 }
 
 /// What the program does and when, on the clock of the frame grabber.
 #[derive(Clone, Debug, Default)]
 pub struct Host {
-    /// By how much the clock of the host is faster.
-    pub fast_ppm: i64,
+    /// By how much the clock of the host is faster in each period, one after the other and
+    /// then from the start again.
+    pub fast_ppm: Vec<i64>,
     /// Time from the last transfer of a group until the program has its frames, one
     /// after the other and then from the start again.
     pub latencies_ns: Vec<i64>,
+    /// Time from then until it passes the group on, in the same way. Meanwhile it passes on
+    /// readings.
+    pub waits_ns: Vec<i64>,
     /// In the order in which they are taken. `None` reads just before every pulse.
     pub readings: Option<Vec<Reading>>,
 }
@@ -124,12 +133,13 @@ pub struct Run {
     /// Empty after the stop.
     running: Option<PulseRun>,
     stopped: Option<StoppedRun>,
-    fast_ppm: i64,
-    /// The host clock at the first pulse.
-    first_pulse: HostNanos,
+    clock: Clock,
     latencies_ns: Vec<i64>,
+    waits_ns: Vec<i64>,
     /// With the number of pulses.
     readings: VecDeque<(Reading, usize)>,
+    /// When the program had the frames of the last group.
+    received: i64,
     now: i64,
     /// What the run has handed out for each group.
     groups: Vec<CaptureGroups>,
@@ -162,12 +172,11 @@ impl Run {
             .filter_map(|frame| Some((*frame)?.timestamp_ns?.0));
         let ends = ends.map(|end| end.saturating_sub(FIRST_PULSE_NS) as i64);
         let group = self.groups.len();
-        let latency = self
-            .latencies_ns
-            .get(group % self.latencies_ns.len().max(1));
-        self.now = ends.fold(self.now, i64::max) + latency.copied().unwrap_or(0);
+        let latency = nth(&self.latencies_ns, group);
+        self.received = ends.fold(self.received, i64::max) + latency;
+        self.now = self.now.max(self.received + nth(&self.waits_ns, group));
         self.pass_readings();
-        let (capture, received) = (self.capture, self.host_time(self.now));
+        let (capture, received) = (self.capture, self.clock.at(self.received));
         let received = PulseRun::observe(self, capture, deliveries, received).unwrap();
         self.groups.push(received.group);
         self.report(received.contradiction);
@@ -215,7 +224,7 @@ impl Run {
 
     /// Everything that another run could pass on by mistake while pulses run.
     pub fn refuse_evidence_of(&mut self, other: &Self, group: Option<&Vec<Option<Delivery>>>) {
-        let now = self.host_time(self.now);
+        let now = self.clock.at(self.now);
         if let Some(group) = group {
             let cameras = self.cameras;
             let mut group = group.clone();
@@ -301,7 +310,7 @@ impl Run {
 
     /// Returns a time after which the program has every reading.
     pub fn stop_generator(&mut self) -> HostNanos {
-        let began = self.host_time(self.now);
+        let began = self.clock.at(self.now);
         if let Some(run) = self.running.take() {
             self.stopped = Some(run.stop_generator(began, || ()).0);
         }
@@ -315,7 +324,7 @@ impl Run {
     fn wait(&mut self, periods: f64) -> HostNanos {
         self.now += (periods * 1e9 / self.rate_hz) as i64;
         self.pass_readings();
-        self.host_time(self.now)
+        self.clock.at(self.now)
     }
 
     fn pass_readings(&mut self) {
@@ -337,8 +346,8 @@ impl Run {
         let reading = PulseReading {
             capture: self.capture,
             pulse_count: raw(pulses),
-            began: self.host_time(reading.began),
-            ended: self.host_time(reading.ended),
+            began: self.clock.at(reading.began),
+            ended: self.clock.at(reading.ended),
         };
         let counted = self.read_pulses(reading);
         let counted = counted.map_err(|refused| match refused {
@@ -348,11 +357,37 @@ impl Run {
         self.report(counted.contradiction);
         Ok(())
     }
+}
 
-    fn host_time(&self, ns: i64) -> HostNanos {
-        let ns = i128::from(ns) * i128::from(1_000_000 + self.fast_ppm);
-        let ns = ns.div_euclid(1_000_000) as i64;
-        HostNanos(self.first_pulse.0.saturating_add_signed(ns))
+/// An item of a list that starts again at its end, or 0 if there is none.
+fn nth<T: Copy + Default>(items: &[T], index: usize) -> T {
+    let item = items.get(index % items.len().max(1));
+    item.copied().unwrap_or_default()
+}
+
+/// The clock of the host.
+struct Clock {
+    first_pulse: HostNanos,
+    period_ns: i64,
+    fast_ppm: Vec<i64>,
+}
+
+impl Clock {
+    /// `ns` is a time since the first pulse.
+    fn at(&self, ns: i64) -> HostNanos {
+        let (periods, rest) = (ns.div_euclid(self.period_ns), ns.rem_euclid(self.period_ns));
+        let count = self.fast_ppm.len().max(1) as i64;
+        let (rounds, current) = (
+            periods.div_euclid(count),
+            periods.rem_euclid(count) as usize,
+        );
+        let sum = |ppm: &[i64]| ppm.iter().copied().map(i128::from).sum::<i128>();
+        let whole = i128::from(rounds) * sum(&self.fast_ppm)
+            + sum(self.fast_ppm.get(..current).unwrap_or_default());
+        let fast = whole * i128::from(self.period_ns)
+            + i128::from(nth(&self.fast_ppm, current)) * i128::from(rest);
+        let ns = i128::from(ns) + fast.div_euclid(1_000_000);
+        HostNanos(self.first_pulse.0.saturating_add_signed(ns as i64))
     }
 }
 
@@ -363,8 +398,10 @@ impl Rig {
             capture: CaptureId(CAPTURES.fetch_add(1, Ordering::Relaxed)),
             rate_hz,
             slow_ppm: 0.0,
+            later_ppm: None,
+            counter_ns: Vec::new(),
             cameras,
-            early_ns: 0,
+            early_ns: Vec::new(),
             host: Host::default(),
         }
     }
@@ -382,7 +419,8 @@ impl Rig {
             pulses.extend(pulses.last().map(|last| Reading::at(last.began + 2000)));
             pulses
         });
-        let count = |reading: &Reading| pulses.partition_point(|&pulse| pulse <= reading.counted);
+        let shown_ns = self.shown_ns();
+        let count = |reading: &Reading| shown_ns.partition_point(|&ns| ns <= reading.counted);
         // More than any time before the first pulse.
         let first_pulse = HostNanos(1 << 60);
         let before = HostNanos(first_pulse.0 - 1_000_000);
@@ -393,13 +431,18 @@ impl Rig {
             rate_hz: self.rate_hz,
             running: PulseRun::begin(self.capture, self.rate(), &timings, baseline, before).ok(),
             stopped: None,
-            fast_ppm: self.host.fast_ppm,
-            first_pulse,
+            clock: Clock {
+                first_pulse,
+                period_ns: self.rate().period_ns(),
+                fast_ppm: self.host.fast_ppm.clone(),
+            },
             latencies_ns: self.host.latencies_ns.clone(),
+            waits_ns: self.host.waits_ns.clone(),
             readings: readings
                 .iter()
                 .map(|reading| (*reading, count(reading)))
                 .collect(),
+            received: 0,
             now: 0,
             groups: Vec::new(),
             contradictions: Vec::new(),
@@ -408,17 +451,33 @@ impl Rig {
 
     /// Times of all pulses since the first one, rounded down.
     pub fn pulses_ns(&self) -> impl Iterator<Item = i64> {
+        (0..self.cameras[0].deviations.len()).map(|pulse| self.pulse_ns(pulse) as i64)
+    }
+
+    fn pulse_ns(&self, pulse: usize) -> i128 {
         // The generator is off by a part of its rate, not of its period.
-        let real_hz = self.rate_hz * (1.0 - self.slow_ppm / 1e6);
-        let period_fs = (1e15 / real_hz) as i128;
-        let pulses = self.cameras[0].deviations.len();
-        (0..pulses).map(move |pulse| (pulse as i128 * period_fs / 1_000_000) as i64)
+        let period_fs = |slow_ppm| (1e15 / (self.rate_hz * (1.0 - slow_ppm / 1e6))) as i128;
+        let (change, later_ppm) = self.later_ppm.unwrap_or((usize::MAX, 0.0));
+        let before = pulse.min(change) as i128 * period_fs(self.slow_ppm);
+        let after = pulse.saturating_sub(change) as i128 * period_fs(later_ppm);
+        (before + after) / 1_000_000
+    }
+
+    /// When the counter shows each pulse. It counts one after the other.
+    pub fn shown_ns(&self) -> Vec<i64> {
+        let delays = self.counter_ns.iter().copied().chain(std::iter::repeat(0));
+        let shown = self.pulses_ns().zip(delays);
+        shown
+            .scan(i64::MIN, |last, (pulse, delay)| {
+                *last = (*last).max(pulse + delay);
+                Some(*last)
+            })
+            .collect()
     }
 
     /// Rounded down, so a frame comes up to 1 ns earlier than its deviation says.
     fn transfer_ns(&self, camera: &Camera, pulse: usize) -> u64 {
-        let real_hz = self.rate_hz * (1.0 - self.slow_ppm / 1e6);
-        let pulse_ns = pulse as i128 * (1e15 / real_hz) as i128 / 1_000_000;
+        let pulse_ns = self.pulse_ns(pulse);
         // The settings are rounded to 1 ns as well.
         let frame_ns = ((camera.exposure_us + camera.readout_us) * 1000.0).round() as i128;
         (i128::from(FIRST_PULSE_NS) + pulse_ns + frame_ns + i128::from(camera.deviations[pulse]))
@@ -436,7 +495,10 @@ impl Rig {
     /// Gives the end of a transfer on the clock of the frame grabber.
     pub fn timestamps_ns(&self) -> impl Fn(&Camera, usize) -> DeviceNanos {
         let link_ns = self.link_ns();
-        move |camera, pulse| DeviceNanos(self.transfer_ns(camera, pulse) + link_ns - self.early_ns)
+        move |camera, pulse| {
+            let early_ns = nth(&self.early_ns, pulse);
+            DeviceNanos(self.transfer_ns(camera, pulse) + link_ns - early_ns)
+        }
     }
 
     /// Groups as a receiver sees them: the next frame of every camera, with

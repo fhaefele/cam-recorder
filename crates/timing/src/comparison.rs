@@ -5,12 +5,12 @@ use cam_recorder_events::HostNanos;
 use crate::{
     CameraTiming, Contradiction, FrameRate,
     pairing::saturate,
-    tolerances::{at_least, signed_ns},
+    tolerances::{COUNTER_SPREAD_NS, at_least, signed_ns},
 };
 
 /// A frame may end this much sooner than exposure and readout after the counter
-/// showed its pulse. This covers the read-back values, the way of the pulse to the
-/// camera and the time until the counter shows the start of a pulse.
+/// showed its pulse, except for the first one. This covers the read-back values, the way of
+/// the pulse to the camera and the time until the counter shows the start of a pulse.
 ///
 /// The width of the pulse does not matter, because the counter counts the start. That was
 /// measured with the applet Acq_QuadCXP12Area 2.4.8.0 and widths up to 150 ms.
@@ -65,7 +65,9 @@ struct Transfers {
     received: HostNanos,
 }
 
-/// A pulse that had not come yet at a time on the clock of the transfers.
+/// The earliest time on the clock of the transfers at which the counter can have shown a
+/// pulse. It also holds for all others if whole periods are added, because it leaves room for
+/// one that the counter shows sooner than this one.
 #[derive(Clone, Copy, Debug)]
 struct NextPulse {
     number: u64,
@@ -159,22 +161,23 @@ impl RunningComparison {
         let cameras = latest.ended_ns.iter().zip(&self.frame_ends_ns);
         let pulse_ns = cameras.map(|(&ended, &frame_end)| latest_pulse_ns(ended, frame_end));
         let is_counted = pulse_ns.min().is_some_and(|pulse_ns| pulse_ns <= read_ns);
-        if is_counted && pulses <= latest.group {
+        // The counter shows the first pulse late, maybe only after its frames have ended.
+        if is_counted && pulses <= latest.group && latest.group > 0 {
             let group = latest.group;
             let fewer = Contradiction::FewerPulsesThanGroups { group, pulses };
             self.contradiction.get_or_insert(fewer);
         }
-        if self.has_ended {
+        if self.has_ended || pulses == 0 {
             return;
         }
         let next_pulse = NextPulse {
             number: pulses,
-            not_before_ns: read_ns,
+            not_before_ns: read_ns - COUNTER_SPREAD_NS,
         };
         match self.unconfirmed.take() {
             Some(last) if last.next_pulse.number == pulses => {
                 let pause_ns = at_least(signed_ns(began, last.ended));
-                if pause_ns > self.period_ns + self.drift_ns {
+                if pause_ns > self.period_ns + self.drift_ns + COUNTER_SPREAD_NS {
                     self.has_ended = true;
                     return;
                 }

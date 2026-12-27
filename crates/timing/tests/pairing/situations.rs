@@ -946,7 +946,7 @@ fn a_frame_that_comes_before_the_counter_shows_its_pulse_is_no_contradiction() {
     let mut camera = Camera::steady(40);
     (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
     let mut rig = Rig::at(200.0, vec![camera; 2]);
-    rig.early_ns = 150_000;
+    rig.early_ns = vec![150_000];
     let (run, _, fault) = play(&rig);
     assert_eq!((fault, run.contradiction()), (None, None));
     assert_eq!(judge(START..40, &run), SegmentProof::Proven);
@@ -1082,6 +1082,64 @@ fn a_generator_faster_than_its_rate_is_reported_with_a_camera_and_a_group() {
              differs from the one read back, or the counter misses pulses"
         )
     );
+}
+
+/// The counter shows pulse 19 later than pulse 18, so a reading directly before that says less
+/// about pulse 18. The frames end as soon as they may. Up to 10 us are allowed for, and what
+/// the tolerances of both clocks leave in this case.
+#[test]
+fn pulses_that_the_counter_shows_with_different_delays_prove_and_refute_nothing_wrong() {
+    // Camera 1 of a torn group hides that camera 0 has skipped pulse 0.
+    let judged = |later_ns: i64, is_torn: bool| {
+        let mut camera = Camera::steady(20);
+        (camera.exposure_us, camera.readout_us) = (1000.0, 4200.0);
+        let (cameras, groups) = if is_torn {
+            let late = camera.clone().delayed(0, vec![5 * MS; 20]);
+            (vec![camera.skipping(&[0]), late], 18)
+        } else {
+            (vec![camera; 2], 19)
+        };
+        let mut rig = without_readings(Rig::at(200.0, cameras));
+        rig.counter_ns = vec![0; 20];
+        rig.counter_ns[19] = later_ns;
+        rig.early_ns = vec![199_999];
+        let mut run = rig.begin();
+        for group in &rig.groups()[..groups] {
+            run.observe(group).unwrap();
+        }
+        run.read(&Reading::at(95 * MS + later_ns - 100), 19);
+        run.read(&Reading::at(95 * MS + 200_000), 20);
+        assert_eq!(rig.is_torn(groups - 1), is_torn);
+        (judge(groups - 1..groups, &run), run.contradictions().len())
+    };
+    for later_ns in [100, 5_000, 10_000] {
+        assert_eq!(judged(later_ns, false), (SegmentProof::Proven, 0));
+        assert_eq!(judged(later_ns, true), (SegmentProof::Open, 0));
+    }
+    assert_eq!(judged(13_000, false), (SegmentProof::Refuted, 1));
+    assert_eq!(judged(13_000, true), (SegmentProof::Proven, 0));
+}
+
+/// The counter shows the first pulse about 0.1 ms later than all others. With a short exposure
+/// and readout its frames can come before that.
+#[test]
+fn a_first_pulse_that_the_counter_shows_late_proves_and_refutes_nothing_wrong() {
+    let mut camera = Camera::steady(20);
+    (camera.exposure_us, camera.readout_us) = (75.0, 75.0);
+    // Camera 1 hides that camera 0 has skipped pulse 1.
+    let late = camera.clone().delayed(1, vec![5 * MS; 19]);
+    let mut rig = without_readings(Rig::at(200.0, vec![camera.skipping(&[1]), late]));
+    rig.counter_ns = vec![116_000];
+    rig.early_ns = vec![110_000];
+    let mut run = rig.begin();
+    let groups = rig.groups();
+    run.observe(&groups[0]).unwrap();
+    run.read(&Reading::at(114_000), 0);
+    run.read(&Reading::at(200_000), 1);
+    let _ = run.observe(&groups[1]);
+    assert_eq!(run.contradictions(), []);
+    assert!(rig.is_torn(1));
+    assert_eq!(run.compared_groups(), 0);
 }
 
 /// The comparison relies on a counter that counts the start of a pulse. A reading directly
