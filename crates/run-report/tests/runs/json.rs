@@ -1,10 +1,6 @@
 //! The JSON report as scripts read it.
 
-use crate::{
-    doubts::{correspondence, skipped},
-    run::*,
-};
-use cam_recorder_run_report::RequestState::*;
+use crate::{doubts::correspondence, run::*};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -165,11 +161,12 @@ fn a_name_that_is_no_unicode_has_no_path() {
 #[cfg(unix)] // Elsewhere the second name counts as another file.
 #[test]
 fn the_summary_counts_what_the_files_say_of_themselves() {
+    use cam_recorder_run_report::RequestState::*;
     let mut run = Run::start();
     run.record("one", End::Valid);
     run.record("two", End::Valid);
     run.record("three", End::Invalid);
-    skipped(&mut run, "SYN-C", 1);
+    crate::doubts::skipped(&mut run, "SYN-C", 1);
     run.recover();
     run.record("four", End::Incomplete);
     run.write("broken.h5", b"synthetic");
@@ -233,6 +230,7 @@ fn a_script_can_read_whether_there_are_errors() {
 #[cfg(unix)]
 #[test]
 fn a_file_with_the_names_of_two_requests_counts_once() {
+    use cam_recorder_run_report::RequestState::*;
     let mut run = Run::start();
     run.record("one", End::Valid);
     run.record("two", End::Valid);
