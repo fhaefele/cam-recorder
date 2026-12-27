@@ -17,14 +17,17 @@
 //!
 //! # What the installer knows about an installation
 //!
-//! Nothing else is remembered, and none of this follows from the rest. If a change
-//! is refused or fails, all of it stays as it was.
+//! Nothing else is remembered, and none of this follows from the rest. A change that
+//! is refused, or fails before its version is active, leaves complete versions,
+//! commands and settings as they were. It can remove what an interrupted
+//! installation left, and leave an empty directory. If it fails later, the message
+//! says which part was done.
 //!
 //! | Fact | Where it is | If it is missing | If it is wrong |
 //! |---|---|---|---|
 //! | Which files a version has | its `manifest.json`, whose checksum is in the name of the directory | The files are nobody's. An update works, says that it could not compare the versions, and names the directory, which stays. | The same. |
 //! | Which version is active | `current` | The commands do nothing. The next installation makes its version active. Until then all complete versions stay, and the new one must have what they have. | A link or file of somebody else: every change is refused. A version that is gone: an update works and says that it could not compare. |
-//! | Where the commands are | `settings.json` | Every change is refused until an installation names the directory. | Unreadable: the same, after moving it away. A directory that is gone: an update is refused until another one is named, and uninstalling names the one without commands. |
+//! | Where the commands are | `settings.json` | Every change is refused until an installation names the directory. | Unreadable: the same, after moving it away. A directory that is gone or cannot be read: an update is refused until another one is named, but the usual one is created again. A directory without commands of this installation: installing and uninstalling name it. |
 //! | Which commands there are | the links in that directory, by name and target | The next installation creates them. Uninstalling says that there were none. | A name that belongs to somebody else: a change that needs it is refused, others leave it alone. |
 //! | What an interrupted installation left | names with `.new`, and permissions that nobody else gives a file | An unfinished file whose permissions were changed is one of somebody else. It stays and is named. | The same. |
 //!
