@@ -217,13 +217,6 @@ impl RunReport {
         let has_all_names = is_listed && !listing.is_cut;
         let (candidates, bytes, other_files) =
             inspect(path, &listing, &log.history, limits, &mut problems);
-        let known = Knowledge {
-            log_is_whole: log.history.is_whole(),
-            files_are_complete: has_all_names,
-        };
-        let Accounts { requests, files } = account(&log.history, &candidates, known, &mut problems);
-        check_settings(&log.history, &other_files, has_all_names, &mut problems);
-
         reached(Moment::Read);
         let has_vanished = |file: &Candidate| file.condition == Condition::Vanished;
         // A directory that was never listed cannot be compared.
@@ -236,6 +229,14 @@ impl RunReport {
                 "Files changed while the report was made. The recorder can still be running",
             );
         }
+        let known = Knowledge {
+            log_is_whole: log.history.is_whole(),
+            files_are_complete: has_all_names,
+            files_changed: changed,
+        };
+        let Accounts { requests, files } = account(&log.history, &candidates, known, &mut problems);
+        check_settings(&log.history, &other_files, has_all_names, &mut problems);
+
         let requests = requests.into_iter().zip(&log.history.requests);
         let requests = requests.map(|(judged, request)| RequestReport {
             event_id: request.id().to_string(),
@@ -864,6 +865,11 @@ mod tests {
         });
         assert_eq!(report.outcome(), Outcome::Unknown);
         assert!(!are_states_final(&report));
+        let sentence = "1.h5: failed - disk full; files changed while the report was made, so \
+                        something of it can be left";
+        let has = |all: &[String]| all.iter().any(|one| one == sentence);
+        assert!(has(report.warnings()), "{:?}", report.warnings());
+        assert!(!report.errors().iter().any(|one| one.starts_with("1.h5")));
     }
 
     /// Its file can be among those that were not listed.

@@ -148,6 +148,8 @@ pub(crate) struct Knowledge {
     pub(crate) log_is_whole: bool,
     /// All names in the directory are known.
     pub(crate) files_are_complete: bool,
+    /// Something in the directory was changed while it was read.
+    pub(crate) files_changed: bool,
 }
 
 pub(crate) fn account(
@@ -383,10 +385,12 @@ impl Judge<'_> {
             Some(RecordingResult::Failed) => {
                 let cause = self.request.cause.as_ref();
                 let cause = cause.map_or("the log gives no reason".into(), ToString::to_string);
-                let files = if self.known.files_are_complete {
-                    "nothing of it is left"
-                } else {
+                let files = if !self.known.files_are_complete {
                     "not all files of the directory are known"
+                } else if self.known.files_changed {
+                    "files changed while the report was made, so something of it can be left"
+                } else {
+                    "nothing of it is left"
                 };
                 return (RequestState::Failed, Some(format!("{cause}; {files}")));
             }
@@ -651,7 +655,9 @@ impl Judge<'_> {
             // The file can hold the only copy of the images.
             RequestState::Failed if judged.file.is_some() => Severity::Warning,
             // Nothing in the directory shows that it is not there.
-            RequestState::Failed if self.known.files_are_complete => Severity::Unmarked,
+            RequestState::Failed if self.known.files_are_complete && !self.known.files_changed => {
+                Severity::Unmarked
+            }
             RequestState::Failed => Severity::Warning,
             RequestState::Missing => {
                 let was_stored = self.request.recording.result().is_some();
