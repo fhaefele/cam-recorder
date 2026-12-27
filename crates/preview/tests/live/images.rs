@@ -146,6 +146,105 @@ fn display_settings_hold_for_all_pages_and_one_camera() {
 }
 
 #[test]
+fn live_focus_follows_the_native_region_independently_of_display_and_crop() {
+    let cameras = [(1, 64, 32, 90), (2, 64, 32, 0)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono12,
+        "port = 0\nmax_width = 16",
+        |_, _, x, _| if x == 31 { 3007 } else { 1024 },
+    );
+    let mut tab = Page::new(recorder.port, "operator");
+    let (header, _) = tab.images();
+    assert!(header["cameras"][0].get("focus").is_none());
+    assert_eq!(tab.state["focus"]["revision"], "0");
+    let session = tab.state_session();
+    let control = |fields: &str| {
+        post(
+            recorder.port,
+            &format!("/api/focus?session={session}&generation=1&{fields}"),
+        )
+    };
+    let enable = "revision=0&camera=camera1&enabled=true&region=16,8,16,16";
+    for bad in [
+        "revision=0&camera=camera1&enabled=true&region=16,8,7,16",
+        "revision=0&camera=camera1&enabled=true&region=49,0,16,8",
+        "revision=0&camera=camera1&enabled=true&region=0,0,16,8,1",
+        "revision=0&camera=camera1&enabled=true&region=18446744073709551615,0,16,8",
+        "revision=0&camera=camera3&enabled=true&region=0,0,16,8",
+        "revision=0&camera=camera1&enabled=true",
+        "revision=0&camera=camera1&enabled=false",
+    ] {
+        assert_eq!(control(bad).status, 422, "{bad}");
+    }
+    assert_eq!(
+        post(
+            recorder.port,
+            &format!("/api/focus?session=old&generation=1&{enable}")
+        )
+        .status,
+        422
+    );
+    assert_eq!(
+        post(
+            recorder.port,
+            &format!("/api/focus?session={session}&{enable}")
+        )
+        .status,
+        422
+    );
+    let accepted = control(enable);
+    assert_eq!(accepted.status, 200);
+    let response = accepted.json();
+    let focus = &response["focus"];
+    assert_eq!(
+        focus,
+        &json!({"revision":"1","camera":"camera1","region":{"x":16,"y":8,"width":16,"height":16}})
+    );
+    assert_eq!(control(enable).status, 422);
+    assert_eq!(recorder.state()["focus"], *focus);
+    let display = format!(
+        "/api/display?session={session}&generation=1&camera=camera1&settings={{%22edges%22:true}}"
+    );
+    assert_eq!(post(recorder.port, &display).status, 200);
+    // Neither the reduced whole image nor this native crop contains the edge.
+    tab.wish = "&crop=camera1:0,0,8,8".into();
+    let end = std::time::Instant::now() + crate::recorder::PATIENCE;
+    loop {
+        assert!(std::time::Instant::now() < end, "no focus reading");
+        let (header, _) = tab.images();
+        assert!(header["cameras"][1].get("focus").is_none());
+        let camera = &header["cameras"][0];
+        let Some(reading) = camera.get("focus") else {
+            continue;
+        };
+        assert_eq!(camera["region"]["width"], 8);
+        assert!(camera["age_ms"].as_f64().unwrap() >= 0.0);
+        assert_eq!(reading["quality"], "reliable");
+        assert_eq!(reading["revision"], "1");
+        // Every row has one strong gradient in fifteen horizontal intervals.
+        let expected = (3007.0 - 1024.0) / 4095.0 / 15.0_f64.sqrt();
+        assert!((reading["score"].as_f64().unwrap() - expected).abs() < 1e-12);
+        if reading["peak"].is_number() {
+            assert_eq!(reading["score"], reading["peak"]);
+            break;
+        }
+    }
+    assert_eq!(
+        control("revision=1&camera=camera2&enabled=false").status,
+        422
+    );
+    assert_eq!(
+        control("revision=1&camera=camera1&enabled=false").status,
+        200
+    );
+    let (header, _) = tab.images();
+    assert!(header["cameras"][0].get("focus").is_none());
+    assert_eq!(tab.state["focus"]["revision"], "2");
+    assert!(tab.state["focus"]["camera"].is_null());
+}
+
+#[test]
 fn impossible_wishes_are_refused_and_change_nothing() {
     let cameras = [(1, 4000, 2200, 0), (2, 64, 64, 0)];
     let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", |_, _, _, _| 9);

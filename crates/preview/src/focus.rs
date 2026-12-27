@@ -9,6 +9,11 @@ use cam_recorder_images::{Image, ImageShape};
 use cam_recorder_model::{CameraName, PixelFormat};
 use std::collections::BTreeMap;
 
+pub(crate) mod live;
+
+const MAX_SIDE: usize = 512;
+const MAX_ROW: usize = 64 * 1024;
+
 /// A rectangle in sensor pixels relative to the top left of the readout,
 /// before orientation or display adjustments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,8 +29,8 @@ impl Area {
             width,
             height,
         };
-        ((8..=512).contains(&width)
-            && (8..=512).contains(&height)
+        ((8..=MAX_SIDE).contains(&width)
+            && (8..=MAX_SIDE).contains(&height)
             && region.is_within(usize::MAX, usize::MAX))
         .then_some(Self(region))
     }
@@ -58,7 +63,7 @@ impl Frame {
     pub fn reuse(mut self, image: &Image<'_>, area: Area) -> Option<Self> {
         let shape = image.shape();
         let region = area.0;
-        if !region.is_within(shape.width(), shape.height()) || shape.row_bytes() > 64 * 1024 {
+        if !region.is_within(shape.width(), shape.height()) || shape.row_bytes() > MAX_ROW {
             return None;
         }
         self.samples.clear();
@@ -147,7 +152,8 @@ impl Frame {
 }
 
 /// Only a reliable frame contributes to the peak.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Quality {
     Reliable,
     Dark,
@@ -194,17 +200,26 @@ impl Meter {
     /// Moving or resizing the area, or changing the image dimensions or
     /// bit depth, starts a new comparison on this camera alone.
     pub fn measure(&mut self, camera: CameraName, frame: &Frame) -> Reading {
+        self.record(camera, frame.area, frame.shape, frame.score())
+    }
+
+    fn record(
+        &mut self,
+        camera: CameraName,
+        area: Area,
+        shape: ImageShape,
+        result: Result<f64, Quality>,
+    ) -> Reading {
         let fresh = || History {
-            area: frame.area,
-            shape: frame.shape,
+            area,
+            shape,
             previous: None,
             peak: None,
         };
         let history = self.cameras.entry(camera).or_insert_with(fresh);
-        if history.area != frame.area || history.shape != frame.shape {
+        if history.area != area || history.shape != shape {
             *history = fresh();
         }
-        let result = frame.score();
         let score = result.ok();
         if let (Some(last), Some(current)) = (history.previous, score) {
             let sustained = last.min(current);

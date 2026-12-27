@@ -3,6 +3,7 @@
 use crate::{
     board::{Board, Crop, End, Frame, Sent},
     configuration::Shown,
+    focus::live::{Pending, SCRATCH_BYTES, Sampler},
     handover::Handover,
     limits::{Memory, ProcessorShare},
     picture::{Excerpt, Picture, Region},
@@ -43,7 +44,8 @@ impl ImageThread {
         let limits = &settings.preview;
         // A later acquisition may need the largest crop. Files from all
         // generations, including ones still being sent, share the same limit.
-        let working = MAX_CROP_PIXELS as u64 * WORKING_BYTES_PER_PIXEL;
+        // A larger selection can briefly need both the old and new buffers.
+        let working = MAX_CROP_PIXELS as u64 * WORKING_BYTES_PER_PIXEL + 2 * SCRATCH_BYTES;
         let limit = u64::from(limits.worker_memory_mib) << 20;
         Self {
             board,
@@ -85,7 +87,7 @@ impl ImageThread {
                 return Ok(());
             };
             let generation = group.generation;
-            let Some((config, wanted)) = self.board.for_images(generation) else {
+            let Some((config, wanted, selection)) = self.board.for_images(generation) else {
                 continue;
             };
             let work = self.share.start();
@@ -97,16 +99,21 @@ impl ImageThread {
             excerpts.copy(group.images(), &config.cameras, &wanted, || {
                 self.board.is_stopping()
             })?;
+            let patch = excerpts.focus.copy(selection, group.images(), since);
             drop(group);
+            let sample = patch.map(Pending::measure);
             let (display_version, settings) = self.board.settings();
             match self.pictures(&excerpts, &settings) {
-                Some((cameras, crops)) => self.board.publish(Frame {
-                    generation,
-                    since,
-                    display_version,
-                    cameras,
-                    crops,
-                }),
+                Some((cameras, crops)) => self.board.publish_measured(
+                    Frame {
+                        generation,
+                        since,
+                        display_version,
+                        cameras,
+                        crops,
+                    },
+                    sample,
+                ),
                 None if self.board.is_stopping() => return Ok(()),
                 None => {
                     self.handover.count_dropped();
@@ -160,6 +167,7 @@ type Pictures = (BTreeMap<CameraName, Sent>, Vec<(Crop, Sent)>);
 /// Copies of what will be shown of one group.
 #[derive(Default)]
 struct Excerpts {
+    focus: Sampler,
     cameras: BTreeMap<CameraName, Excerpt>,
     crops: Vec<(Crop, Excerpt)>,
 }

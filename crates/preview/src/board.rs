@@ -6,6 +6,7 @@
 
 use crate::{
     configuration::{Configuration, Generation},
+    focus::live::{Comparisons, Report, Sample, Selection},
     limits::Counted,
     picture::Region,
     status::{Outcome, Reports, Status},
@@ -78,6 +79,7 @@ struct State {
     clients: Vec<Client>,
     reports: Reports,
     page: PageState,
+    focus: Comparisons,
     is_image_thread_running: bool,
 }
 
@@ -90,6 +92,7 @@ pub(crate) struct PageState {
     pub(crate) status: Option<Arc<Status>>,
     /// As the browser keeps them. They hold for all pages.
     pub(crate) display: BTreeMap<CameraName, Map<String, Value>>,
+    pub(crate) focus: Selection,
     pub(crate) end: Option<End>,
     settings: BTreeMap<CameraName, Settings>,
 }
@@ -141,6 +144,7 @@ pub(crate) struct Update {
     pub(crate) generation: Generation,
     /// If there are images that the page does not have.
     pub(crate) frame: Option<(u64, Arc<Frame>)>,
+    pub(crate) focus: Option<Report>,
     pub(crate) waited: Duration,
 }
 
@@ -159,9 +163,11 @@ impl Board {
                     version: 1,
                     status: None,
                     display: BTreeMap::new(),
+                    focus: Selection::default(),
                     end: None,
                     settings: BTreeMap::new(),
                 },
+                focus: Comparisons::default(),
                 is_image_thread_running: false,
             }),
             changed: Condvar::new(),
@@ -184,6 +190,8 @@ impl Board {
         state.page.version += 1;
         state.page.settings.clear();
         state.page.display.clear();
+        state.page.focus = Selection::default();
+        state.focus = Comparisons::default();
         for client in &mut state.clients {
             client.crop = None;
         }
@@ -220,12 +228,16 @@ impl Board {
     pub(crate) fn for_images(
         &self,
         generation: Generation,
-    ) -> Option<(Arc<Configuration>, Vec<Crop>)> {
+    ) -> Option<(Arc<Configuration>, Vec<Crop>, Selection)> {
         let state = self.lock();
         if state.page.generation != generation {
             return None;
         }
-        Some((Arc::clone(&state.page.config), state.wanted_crops()))
+        Some((
+            Arc::clone(&state.page.config),
+            state.wanted_crops(),
+            state.page.focus,
+        ))
     }
 
     /// The display settings, and the version of the state that they are from.
@@ -234,7 +246,12 @@ impl Board {
         (state.page.version, state.page.settings.clone())
     }
 
-    pub(crate) fn publish(&self, frame: Frame) {
+    #[cfg(test)]
+    fn publish(&self, frame: Frame) {
+        self.publish_measured(frame, None);
+    }
+
+    pub(crate) fn publish_measured(&self, frame: Frame, sample: Option<Sample>) {
         let mut state = self.lock();
         if frame.generation != state.page.generation || state.is_stopping() {
             return;
@@ -250,6 +267,8 @@ impl Board {
         }
         state.number += 1;
         state.published = now;
+        let selection = state.page.focus;
+        state.focus.publish(selection, sample);
         let older = state.frame.replace(Arc::new(frame));
         drop(state);
         self.changed.notify_all();
@@ -333,6 +352,33 @@ impl Board {
         drop(state);
         self.changed.notify_all();
         Ok(version)
+    }
+
+    /// There is one shared measurement. A delayed request from another tab
+    /// cannot take it over, even when it still names the same camera.
+    pub(crate) fn set_focus(
+        &self,
+        generation: Generation,
+        revision: u64,
+        camera: CameraName,
+        region: Option<Region>,
+        reset: bool,
+    ) -> Result<(u64, Selection), &'static str> {
+        let mut state = self.lock();
+        if state.page.end.is_some() {
+            return Err("the preview has stopped");
+        }
+        let State { page, focus, .. } = &mut *state;
+        if generation != page.generation || revision != page.focus.revision {
+            return Err("the cameras or focus region have changed");
+        }
+        let shown = page.config.cameras.get(&camera).ok_or("unknown camera")?;
+        page.focus = focus.change(page.focus, camera, shown, region, reset)?;
+        page.version += 1;
+        let accepted = (page.version, page.focus);
+        drop(state);
+        self.changed.notify_all();
+        Ok(accepted)
     }
 
     // ---- The end ----
@@ -479,6 +525,7 @@ impl Visit {
                 return Update {
                     generation,
                     page,
+                    focus: frame.as_ref().and(state.focus.latest),
                     frame,
                     waited,
                 };
@@ -546,6 +593,44 @@ mod tests {
             cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
             crops,
         }
+    }
+
+    #[test]
+    fn live_focus_replacement_retires_old_scores_even_at_the_same_revision() {
+        use crate::{
+            focus::live::Sampler,
+            simulation::{Cameras, settings},
+        };
+        use cam_recorder_model::PixelFormat;
+        let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
+        let config = || Configuration::new(&settings, &settings.preview);
+        let board = Board::new(status::channel().1, config());
+        let select = |generation| {
+            board.set_focus(
+                generation,
+                0,
+                CameraName::Camera1,
+                Some(Region::whole(16, 8)),
+                false,
+            )
+        };
+        let (_, active) = select(Generation::INITIAL).unwrap();
+        let source = Cameras::new(&settings, 1);
+        let images = source
+            .group(|_, x, _| if x < 8 { 64 } else { 192 })
+            .unwrap();
+        let mut sampler = Sampler::default();
+        let old = sampler
+            .copy(active, &images, Instant::now())
+            .unwrap()
+            .measure();
+        let next = board.replace(config());
+        assert!(select(Generation::INITIAL).is_err());
+        let (_, fresh) = select(next).unwrap();
+        assert_eq!(fresh.revision, active.revision);
+        board.publish_measured(frame(Vec::new()), Some(old));
+        let state = board.lock();
+        assert!(state.frame.is_none() && state.focus.latest.is_none());
     }
 
     #[test]
