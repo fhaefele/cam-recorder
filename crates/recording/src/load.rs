@@ -52,8 +52,10 @@ impl Loader<'_> {
             let problem = "the index of this group has more entries than it says";
             self.findings.add(Impact::Evidence, group, problem);
         }
+        let mut disputed = HashSet::new();
         for (one, other) in self.container.same_objects(VIDEO) {
             if !layout::is_shared(one, other) {
+                disputed.extend(self.container.address(one));
                 let problem = format!("is the same HDF5 object as {one}");
                 self.findings.add(Impact::Images, other, problem);
             }
@@ -88,12 +90,25 @@ impl Loader<'_> {
             self.findings.add(Impact::Images, "recording", problem);
         }
         let images = self.cameras(&mut contents);
+        self.withhold_frame_ids(&mut contents.cameras, &disputed);
         for problem in consistency::evidence(&contents) {
             self.findings.add(Impact::Evidence, "recording", problem);
         }
         self.check_boundaries(&contents);
         self.check_order(&contents);
         (contents, images)
+    }
+
+    /// Nobody knows which camera a column belongs to if several have it.
+    fn withhold_frame_ids(&self, cameras: &mut [Camera], disputed: &HashSet<u64>) {
+        for camera in cameras {
+            let column = format!("{VIDEO}/{}/frame_id", camera.group);
+            let address = self.container.address(&column);
+            if address.is_some_and(|address| disputed.contains(&address)) {
+                camera.frame_ids = None;
+                camera.observations.last_before_trigger = None;
+            }
+        }
     }
 
     fn required_texts(&mut self, group: &str, name: &str) -> Option<Vec<String>> {

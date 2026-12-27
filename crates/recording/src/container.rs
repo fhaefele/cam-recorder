@@ -547,8 +547,13 @@ impl Container {
     /// Whether two groups have the same column under a name. HDF5 can link an
     /// object from several groups.
     pub(crate) fn is_same_data(&self, group: &str, other: &str, name: &str) -> bool {
-        let address = |group| Some(self.nodes.get(&format!("{group}/{name}"))?.address);
+        let address = |group| self.address(&format!("{group}/{name}"));
         address(group) == address(other)
+    }
+
+    /// Where an object starts, which all of its names have in common.
+    pub(crate) fn address(&self, path: &str) -> Option<u64> {
+        Some(self.nodes.get(path)?.address)
     }
 
     pub(crate) fn contains(&self, path: &str) -> bool {

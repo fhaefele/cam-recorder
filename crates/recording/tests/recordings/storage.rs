@@ -170,6 +170,22 @@ fn a_part_of_a_camera_does_not_belong_to_another_one() {
         &copy,
         &format!("/Video/Camera_2/settings: {same} /Video/Camera_1/settings"),
     );
+    // Both cameras of the first file have frame numbers of their own, and those of
+    // the second one share them with their observations.
+    for name in ["bare.h5", "valid.h5"] {
+        let copy = Copy::of(name).edit(|root| {
+            let other = root.at("Video").group_names().unwrap();
+            let other = other.iter().rfind(|name| name.starts_with("Camera_"));
+            let camera = root.at("Video").at(other.unwrap());
+            camera.delete_link("frame_id").unwrap();
+            camera.link("frame_id", "/Video/Camera_1/frame_id").unwrap();
+        });
+        let recording = copy.open();
+        assert!(matches!(recording.playback(), Playback::Refused(_)));
+        for camera in &recording.contents().cameras {
+            assert_eq!(camera.frame_ids, None, "{name} {}", camera.group);
+        }
+    }
     let copy = Copy::of("valid.h5").edit(|root| {
         let camera = root.at(CAMERA_3).at("observations");
         camera.delete_link("received_timestamp_ns").unwrap();
