@@ -28,7 +28,7 @@ enum Phase {
     Legacy,
     Locked,
     Drained,
-    Restarting,
+    Restarting(Restart),
     Applied,
     Started(Restart),
     Hardware(Restart),
@@ -75,7 +75,14 @@ impl Run {
             && !self.is_recovering
             && self.troubles.first().is_none();
         let index = self.advance_acquisition(event.next_acquisition_index);
-        self.tuning.phase = Phase::Restarting;
+        // A failed candidate needs a new acquisition for restoration. Its
+        // settings are unchanged, but these images still belong to tuning.
+        let purpose = if self.tuning.phase == Phase::Failed {
+            Restart::ApplyOrRestore
+        } else {
+            Restart::Unchanged
+        };
+        self.tuning.phase = Phase::Restarting(purpose);
         self.tuning.clean_stop = false;
         index.and(fits(safe && due))
     }
@@ -110,7 +117,10 @@ impl Tuning {
     }
 
     pub fn apply(&mut self, cameras: Cameras, applied: &ConfigurationApplied) -> bool {
-        if !matches!(self.phase, Phase::Restarting | Phase::Refused) {
+        if !matches!(
+            self.phase,
+            Phase::Restarting(Restart::Unchanged) | Phase::Refused
+        ) {
             return cameras == Cameras::Running && self.legacy().is_ok();
         }
         self.phase = Phase::Applied;
@@ -138,7 +148,7 @@ impl Tuning {
             return true;
         }
         let restart = match self.phase {
-            Phase::Restarting => Some(Restart::Unchanged),
+            Phase::Restarting(restart) => Some(restart),
             Phase::Failed => return false,
             Phase::Refused if cameras == Cameras::Opening => return false,
             Phase::Applied | Phase::Refused => Some(Restart::ApplyOrRestore),
@@ -170,7 +180,7 @@ impl Tuning {
         }
         !matches!(
             self.phase,
-            Phase::Restarting | Phase::Applied | Phase::Refused | Phase::Failed
+            Phase::Restarting(_) | Phase::Applied | Phase::Refused | Phase::Failed
         )
     }
 
@@ -183,7 +193,7 @@ impl Tuning {
         } else {
             fits(!matches!(
                 self.phase,
-                Phase::Restarting
+                Phase::Restarting(_)
                     | Phase::Applied
                     | Phase::Started(_)
                     | Phase::Refused
@@ -196,7 +206,7 @@ impl Tuning {
     pub fn failed_open(&mut self, cameras: Cameras, action: &str) {
         // A delayed Save or export failure says nothing about the camera attempt.
         if matches!(action, "apply" | "lock" | "restore")
-            && matches!(self.phase, Phase::Restarting | Phase::Refused)
+            && matches!(self.phase, Phase::Restarting(_) | Phase::Refused)
         {
             self.phase = if cameras == Cameras::Unopened {
                 Phase::Refused
@@ -230,7 +240,7 @@ impl Tuning {
     pub fn can_end(&self) -> bool {
         !matches!(
             self.phase,
-            Phase::Restarting | Phase::Applied | Phase::Started(_) | Phase::Hardware(_)
+            Phase::Restarting(_) | Phase::Applied | Phase::Started(_) | Phase::Hardware(_)
         )
     }
 }

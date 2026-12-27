@@ -236,18 +236,34 @@ fn explicit_lock_reports_the_full_fresh_window_even_when_it_is_empty() {
 #[test]
 fn an_open_that_used_cameras_must_stop_before_restoring_settings() {
     for (used, stopped) in [(false, false), (true, false), (true, true)] {
-        let mut run = unlocked();
-        restart(&mut run);
-        if used {
-            run.emit("integrity-counters", json!({}));
-        }
-        run.emit("tuning-operation-failed", json!({"action": "apply"}));
-        if stopped {
+        let restored = || {
+            let mut run = unlocked();
             restart(&mut run);
-        }
-        start(&mut run);
-        // A restoration by itself leaves recording disabled.
+            if used {
+                run.emit("integrity-counters", json!({}));
+            }
+            run.emit("tuning-operation-failed", json!({"action": "apply"}));
+            if stopped {
+                restart(&mut run);
+            }
+            start(&mut run);
+            run
+        };
         let expected = (!used || stopped).then_some(Outcome::Ok);
+        verify(&restored().stop().events, expected);
+
+        // A restoration by itself leaves recording disabled, even if it
+        // required a new acquisition and has a full window of images.
+        let mut run = restored();
+        run.emit("tuning-locked", run.history());
+        run.accept();
+        verify(&run.stop().events, None);
+
+        let mut run = restored();
+        restart(&mut run);
+        start(&mut run);
+        run.emit("tuning-locked", run.history());
+        run.accept();
         verify(&run.stop().events, expected);
     }
 }
