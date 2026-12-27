@@ -23,6 +23,9 @@ pub(crate) struct Pairing {
     period_ns: i64,
     /// The latest known time of each camera.
     last_times: Vec<Option<DeviceNanos>>,
+    /// A time was not later than the one before. All cameras share one clock, so none of its
+    /// times proves or refutes anything from then on.
+    is_clock_wrong: bool,
     /// When the program had the newest frame, or later than that.
     last_received: HostNanos,
     /// The loss of the pulse counter was reported.
@@ -87,6 +90,7 @@ impl Pairing {
             capture,
             period_ns: frame_rate.period_ns(),
             last_times: vec![None; cameras.len()],
+            is_clock_wrong: false,
             longest_wait: PulseRun::longest_wait(frame_rate),
             run: Some(Run::Running(run)),
             last_received: baseline_read,
@@ -149,17 +153,22 @@ impl Pairing {
             Some(InvalidGroup::CameraCount { .. }) => &[],
             Some(InvalidGroup::ReceiveTime { .. }) | None => group.frames.as_slice(),
         };
-        let last = last_frames.iter().zip(&self.last_times);
-        let deliveries = frames.iter().zip(last).map(|(frame, (last, last_time))| {
+        self.is_clock_wrong |= frames.iter().zip(&self.last_times).any(|(frame, &last)| {
+            let time = frame.as_ref().and_then(known_time);
+            time.is_some() && time <= last
+        });
+        let is_clock_right = !self.is_clock_wrong;
+        let deliveries = frames.iter().zip(last_frames).map(|(frame, last)| {
             let frame = Facts::of(frame.as_ref()?);
-            // The run cannot see that a time went back behind one that it did not get.
-            let is_new = |time: &DeviceNanos| last_time.is_none_or(|last| *time > last);
             Some(Delivery {
                 // An unknown number belongs to a lost image, which is reported anyway. Its
                 // frame counts nevertheless. But there may have been none, so its time proves
                 // nothing, and without a time the counts of the end do not either.
                 number: frame.frame_id.or(last.next_id()).unwrap_or_default(),
-                timestamp_ns: frame.frame_id.and(frame.timestamp_ns).filter(is_new),
+                timestamp_ns: frame
+                    .frame_id
+                    .and(frame.timestamp_ns)
+                    .filter(|_| is_clock_right),
             })
         });
         let mut deliveries: Vec<_> = deliveries.collect();
@@ -206,10 +215,8 @@ impl Pairing {
         };
         let frames = frames.iter().zip(&mut self.last_times);
         for (camera, (frame, last)) in frames.enumerate() {
-            // Drivers report an unknown time as 0.
+            let time = frame.as_ref().and_then(known_time);
             let frame = frame.as_ref().map(Facts::of);
-            let time = frame.and_then(|frame| frame.timestamp_ns);
-            let time = time.filter(|&DeviceNanos(ns)| ns > 0);
             let is_old = time.zip(*last).is_some_and(|(time, last)| time <= last);
             if frame.is_some_and(|frame| frame.damage.is_none()) {
                 if time.is_none() {
@@ -389,6 +396,12 @@ impl Pairing {
             "nothing proved it within {seconds:.3} s after the last frame"
         ))
     }
+}
+
+/// Drivers report an unknown time as 0.
+fn known_time<H>(frame: &Received<H>) -> Option<DeviceNanos> {
+    let time = Facts::of(frame).timestamp_ns;
+    time.filter(|&DeviceNanos(ns)| ns > 0)
 }
 
 /// Why these groups are refuted. The timestamps and the counter show that those before

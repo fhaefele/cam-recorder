@@ -48,6 +48,8 @@ enum Step {
     ImpossibleCount {
         is_low: bool,
     },
+    /// The clock of the timestamps goes back before the next group in which a frame shows it.
+    ClockStep(ClockStep),
     /// The generator is stopped before anything else is.
     StopGenerator,
     /// Data of the last acquisition that was still on its way.
@@ -95,6 +97,12 @@ enum Counts {
     TooFewFrames,
     /// The number of pulses cannot be true.
     ImpossiblePulses,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClockStep {
+    cameras: [bool; 4],
+    back_ns: u64,
 }
 
 /// What happens to each camera in a group.
@@ -187,8 +195,11 @@ struct Incidents {
     late: [Option<u64>; 4],
     /// Receive time of the last frame of each camera.
     received: [u64; 4],
-    /// Cameras with a frame that had a time.
-    has_time: [bool; 4],
+    /// The latest known timestamp of each camera.
+    latest_time: [Option<DeviceNanos>; 4],
+    /// The clock will go back.
+    clock_step: Option<ClockStep>,
+    has_clock_step: bool,
     /// Cameras with a frame that had a number.
     has_number: [bool; 4],
     /// A failed frame had none.
@@ -263,6 +274,8 @@ struct Published {
     changed: u64,
     /// Nothing had proven them in time.
     given_up: u64,
+    /// Valid ones of an acquisition whose clock went back.
+    valid_with_clock_step: u64,
     /// How many acquisitions had one contradiction, and how many had two.
     contradicted: [u64; 2],
 }
@@ -346,6 +359,7 @@ impl Session {
             }
             Step::StuckCounter => self.stuck_counter(),
             Step::ImpossibleCount { is_low } => self.impossible_count(is_low),
+            Step::ClockStep(step) => self.incidents().clock_step = Some(step),
             Step::StopGenerator => self.stop_generator(),
             Step::Late => self.late(),
             Step::Unlock => self.unlock(),
@@ -446,9 +460,6 @@ impl Session {
                 | Incident::Gap
                 | Incident::NoUsableTime { .. } => {}
             }
-            if let Incident::NoUsableTime { .. } = what {
-                untimed.push(camera_id(camera));
-            }
         }
         let mut group = self.rig.next();
         let incidents = self.incidents.last_mut().unwrap();
@@ -473,7 +484,7 @@ impl Session {
                     failed.received_ns = failed.received_ns.filter(|_| has_receive_time);
                 }
                 Incident::NoUsableTime { went_back, .. } => {
-                    let time = went_back && incidents.has_time[camera];
+                    let time = went_back && incidents.latest_time[camera].is_some();
                     let time = time.then_some(DeviceNanos(1));
                     good_frame(slot).timestamp_ns = time;
                 }
@@ -489,6 +500,28 @@ impl Session {
                 Incident::Silence => *slot = None,
                 _ => {}
             }
+        }
+        // Nobody looks at the times in a group with a wrong number of frames.
+        if let Some(step) = incidents.clock_step
+            && wrong.is_none()
+            && step.is_shown_by(&group.frames, &incidents.latest_time)
+        {
+            incidents.clock_step = None;
+            incidents.has_clock_step = true;
+            for (camera, slot) in group.frames.iter_mut().enumerate() {
+                if step.cameras[camera] {
+                    self.rig.clock_back_ns[camera] += step.back_ns;
+                    let time = match slot {
+                        Some(Ok(frame)) => &mut frame.timestamp_ns,
+                        Some(Err(failed)) => &mut failed.timestamp_ns,
+                        None => continue,
+                    };
+                    *time =
+                        time.map(|time| DeviceNanos(time.0.saturating_sub(step.back_ns).max(1)));
+                }
+            }
+        }
+        for (camera, slot) in group.frames.iter().enumerate() {
             let (number, time, received) = match slot {
                 Some(Ok(frame)) => (
                     Some(frame.frame_id),
@@ -500,7 +533,11 @@ impl Session {
             };
             incidents.has_number[camera] |= number.is_some();
             incidents.is_unnumbered |= slot.is_some() && number.is_none();
-            incidents.has_time[camera] |= time.is_some();
+            let latest = &mut incidents.latest_time[camera];
+            if matches!(slot, Some(Ok(_))) && (time.is_none() || time <= *latest) {
+                untimed.push(camera_id(camera));
+            }
+            *latest = time.max(*latest);
             if let Some(HostNanos(time)) = received {
                 incidents.received[camera] = time;
             }
@@ -952,6 +989,7 @@ impl Session {
         match outcome {
             SegmentOutcome::Valid => {
                 self.published.valid += 1;
+                self.published.valid_with_clock_step += u64::from(incidents.has_clock_step);
                 assert!(is_spotless);
                 // The counts of the end alone prove nothing then.
                 assert!(incidents.was_read || !incidents.is_unnumbered);
@@ -1139,6 +1177,29 @@ impl Session {
     }
 }
 
+impl ClockStep {
+    /// Whether the frame of a camera then has no later time than the one before. Nothing else
+    /// tells it from a frame that came too early.
+    fn is_shown_by(
+        self,
+        frames: &[Option<Received<Image>>],
+        latest: &[Option<DeviceNanos>; 4],
+    ) -> bool {
+        let mut frames = frames.iter().zip(latest).zip(self.cameras);
+        frames.any(|((slot, latest), is_stepped)| {
+            let times = slot.as_ref().and_then(timestamp).zip(*latest);
+            is_stepped && times.is_some_and(|(time, latest)| time.0 <= latest.0 + self.back_ns)
+        })
+    }
+}
+
+fn timestamp(frame: &Received<Image>) -> Option<DeviceNanos> {
+    match frame {
+        Ok(frame) => frame.timestamp_ns,
+        Err(failed) => failed.timestamp_ns,
+    }
+}
+
 impl WrongGroup {
     fn apply(self, frames: &mut Vec<Option<Received<Image>>>) {
         match self {
@@ -1186,6 +1247,13 @@ fn damaged() -> impl Strategy<Value = Incident> {
 
 fn old_receive_time() -> impl Strategy<Value = Incident> {
     any::<bool>().prop_map(|is_far| Incident::OldReceiveTime { is_far })
+}
+
+/// Often on all cameras, because they share one clock.
+fn clock_step() -> impl Strategy<Value = ClockStep> {
+    let cameras = prop_oneof![Just([true; 4]), any::<[bool; 4]>()];
+    let back_ns = prop_oneof![20_000_001_u64..45_000_000, 45_000_000_u64..200_000_000];
+    (cameras, back_ns).prop_map(|(cameras, back_ns)| ClockStep { cameras, back_ns })
 }
 
 /// Boxed, because the values of the nested strategies would fill the stack of a test.
@@ -1320,6 +1388,7 @@ fn step() -> impl Strategy<Value = Step> {
         4 => any::<bool>().prop_map(|is_low| Step::ImpossibleCount { is_low }),
         4 => Just(Step::Late),
         4 => Just(Step::Unlock),
+        2 => clock_step().prop_map(Step::ClockStep),
         1 => Just(Step::StopGenerator),
         1 => Just(Step::Stop),
         30 => restart(),
@@ -1366,12 +1435,14 @@ fn random_sessions_produce_every_outcome() {
         total.incomplete += published.incomplete;
         total.changed += published.changed;
         total.given_up += published.given_up;
+        total.valid_with_clock_step += published.valid_with_clock_step;
         total.contradicted[0] += published.contradicted[0];
         total.contradicted[1] += published.contradicted[1];
     }
     assert!(total.valid > 200 && total.invalid > 30, "{total:?}");
     assert!(total.incomplete > 20 && total.changed > 1, "{total:?}");
     assert!(total.given_up > 3, "{total:?}");
+    assert!(total.valid_with_clock_step > 20, "{total:?}");
     let [once, twice] = total.contradicted;
     assert!(once > 30 && twice > 0, "{total:?}");
 }

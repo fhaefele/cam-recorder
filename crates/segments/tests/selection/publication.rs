@@ -408,6 +408,47 @@ fn a_time_that_went_back_after_a_failed_image_without_a_number_is_no_contradicti
     assert_eq!(rig.observe_group(group).faults, []);
 }
 
+/// Its later times rise again, but seem to come before their pulses. All cameras share the
+/// clock, so it is enough if one of them shows the step.
+#[test]
+fn a_clock_that_goes_back_does_not_refute_what_was_proven() {
+    #[derive(Clone, Copy, Debug)]
+    enum Red {
+        Good,
+        Damaged,
+        WithoutNumber,
+    }
+    let reds = [Red::Good, Red::Damaged, Red::WithoutNumber];
+    // Whether the clock of the green camera goes back too, and whether the driver loses its
+    // frame then. The next one is later than the last one before the step.
+    let greens = [(false, false), (true, false), (true, true)];
+    for (red, (is_stepped, is_lost)) in reds.into_iter().flat_map(|red| greens.map(|g| (red, g))) {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        let (slot, valid) = written(&mut rig);
+        for number in 0..8 {
+            let is_step = number % 4 == 0;
+            if is_step {
+                rig.clock_back_ns[0] += 25_000_000;
+                rig.clock_back_ns[1] += if is_stepped { 25_000_000 } else { 0 };
+                rig.lose(1, u64::from(is_lost));
+            }
+            let mut group = rig.next();
+            match red {
+                Red::Damaged if is_step => drop(fail(&mut group, 0, DamageKind::Corrupt)),
+                Red::WithoutNumber if is_step => {
+                    fail(&mut group, 0, DamageKind::FailedBuffer).frame_id = None;
+                }
+                _ => {}
+            }
+            let faults = rig.observe_group(group).faults;
+            assert_eq!(faults.is_empty(), number > 0, "{faults:?}");
+        }
+        assert!(!rig.end(), "{red:?} {is_stepped} {is_lost}");
+        let clearance = rig.selector.clear_for_publication(slot, &valid);
+        assert!(clearance.is_ok(), "{red:?} {is_stepped} {is_lost}");
+    }
+}
+
 /// Nobody knows which cameras its frames are from. So they neither prove the segment
 /// before it nor contradict the counts of the end.
 #[test]
