@@ -72,6 +72,7 @@ fn no_arguments_show_the_help_with_every_command() {
         ["check", "help", "inspect", "list", "record", "self"]
     );
     assert_eq!(output.stdout, recorder(&["--help"]).stdout);
+    assert!(!text(&recorder(&["-h"]).stdout).contains("Examples:"));
     assert_eq!(output.stdout, recorder(&["help"]).stdout);
 }
 
@@ -91,12 +92,23 @@ fn help_can_be_asked_for_in_every_usual_way() {
         }
         assert!(shown.contains(&format!("Usage: cam-recorder {command} ")));
         assert!(shown.contains(option), "{shown}");
-        for other in [["help", command], [command, "help"], [command, "-h"]] {
+        let short = recorder(&[command, "-h"]);
+        assert!(short.status.success());
+        assert!(text(&short.stdout).contains(option));
+        assert!(short.stdout.len() < help.stdout.len(), "{command}");
+        if command == "inspect" {
+            assert!(shown.contains("The exit code"));
+            assert!(!text(&short.stdout).contains("The exit code"));
+        }
+        for other in [["help", command], [command, "help"]] {
             assert_eq!(help.stdout, recorder(&other).stdout, "{other:?}");
         }
     }
     let nested = recorder(&["help", "self", "completion"]);
     assert!(text(&nested.stdout).contains("Usage: cam-recorder self completion <SHELL>"));
+    let short = recorder(&["self", "completion", "-h"]);
+    assert!(short.status.success());
+    assert!(short.stdout.len() < nested.stdout.len());
     assert_eq!(
         nested.stdout,
         recorder(&["self", "completion", "help"]).stdout
@@ -291,7 +303,7 @@ fn the_last_one_of_a_repeated_option_counts() {
     let help = ["help", "--color", "always", "--color", "never", "list"];
     assert_eq!(
         recorder(&help).stdout,
-        recorder(&["list", "-h", "-h"]).stdout
+        recorder(&["list", "--help", "--help"]).stdout
     );
     assert!(refused(&["check", "--config", &path, "--config"]).contains("--config <PATH>"));
 }
