@@ -96,12 +96,14 @@ impl Suggestion {
     }
 }
 
-/// Refuses exposures that cannot fit into a frame period, whatever the camera is.
+/// Refuses exposures and trigger pulses that cannot fit into a frame period, whatever the
+/// camera is.
 ///
 /// This needs no camera, so it comes before an Apply stops anything. Afterwards
 /// [`check_rate`] decides with what the cameras report. The suggestions leave as much
 /// time after the exposure as the measured cameras need, which is no reason to refuse
-/// anything here.
+/// anything here. The trigger pulse is no part of a draft, so only a lower rate helps
+/// if it is too long.
 pub fn check_exposure(settings: &Settings, limits: &Limits) -> Result<(), Conflict> {
     let share = 1.0 + limits.rate_margin;
     let longest_us = 1e6 / settings.hardware.frame_rate_hz / share;
@@ -110,10 +112,10 @@ pub fn check_exposure(settings: &Settings, limits: &Limits) -> Result<(), Confli
     let mut shorter = Some(BTreeMap::new());
     for (name, camera) in &settings.cameras {
         let exposure_us = camera.settings.exposure_time_us;
+        longest_exposure_us = longest_exposure_us.max(exposure_us);
         if exposure_us <= longest_us {
             continue;
         }
-        longest_exposure_us = longest_exposure_us.max(exposure_us);
         let possible = limits.cameras.get(name).and_then(|ranges| {
             ranges
                 .exposure_time_us
@@ -127,19 +129,25 @@ pub fn check_exposure(settings: &Settings, limits: &Limits) -> Result<(), Confli
         let field = Field::Camera(*name, CameraField::ExposureTime);
         conflict.errors.push(FieldError::new(field, problem));
     }
-    if conflict.errors.is_empty() {
-        // Now only the trigger pulse can be too long. It belongs to the fixed settings,
-        // so the rate has to change.
-        let errors = settings.timing_errors().into_iter();
-        let errors = errors.map(|error| FieldError::new(Field::FrameRate, Problem::Rule(error)));
-        conflict.errors.extend(errors);
-        return if conflict.errors.is_empty() {
-            Ok(())
-        } else {
-            Err(conflict)
-        };
+    // What is left is the trigger pulse. The rate is the setting that can change for it.
+    let named = |field: &str| conflict.errors.iter().any(|error| error.field == field);
+    let pulse: Vec<FieldError> = settings
+        .timing_errors()
+        .into_iter()
+        .filter(|error| !named(error.field()))
+        .map(|error| FieldError::new(Field::FrameRate, Problem::Rule(error)))
+        .collect();
+    if !pulse.is_empty() {
+        shorter = None;
+        conflict.errors.extend(pulse);
     }
-    let shortest_us = longest_exposure_us + AFTER_EXPOSURE_US;
+    if conflict.errors.is_empty() {
+        return Ok(());
+    }
+    let shortest_us = settings
+        .hardware
+        .pulse_width_us
+        .max(longest_exposure_us + AFTER_EXPOSURE_US);
     let lower = lower_rate(1e6 / shortest_us / share, limits);
     conflict.suggestions.extend(lower);
     let shorter = shorter.map(Suggestion::ShorterExposure);

@@ -37,7 +37,16 @@ post_trigger_frames = 85
 "#;
 
 pub fn session() -> RequestedSession {
-    let declared = DeclaredSession::parse(SESSION.as_bytes()).unwrap();
+    session_with_pulse(12.0)
+}
+
+/// The width of the trigger pulse cannot be tuned, so it comes from the file.
+pub fn session_with_pulse(width_us: f64) -> RequestedSession {
+    let text = SESSION.replace(
+        "pulse_width_us = 12",
+        &format!("pulse_width_us = {width_us:?}"),
+    );
+    let declared = DeclaredSession::parse(text.as_bytes()).unwrap();
     declared.with_directory("/srv/recordings".as_ref()).unwrap()
 }
 

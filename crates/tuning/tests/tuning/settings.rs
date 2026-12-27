@@ -118,13 +118,18 @@ fn an_apply_changes_only_what_the_operator_changed() {
 }
 
 fn exposure_conflict(rate: f64, exposures: [f64; 3]) -> Option<Conflict> {
+    conflict_with_pulse(12.0, rate, exposures)
+}
+
+fn conflict_with_pulse(pulse_us: f64, rate: f64, exposures: [f64; 3]) -> Option<Conflict> {
     let values = changed(|values| {
         values.frame_rate_hz = rate;
         for (camera, exposure) in values.cameras.values_mut().zip(exposures) {
             camera.exposure_time_us = exposure;
         }
     });
-    let draft = session().with_tuned_values(&values).unwrap();
+    let session = session_with_pulse(pulse_us);
+    let draft = session.with_tuned_values(&values).unwrap();
     check_exposure(draft.settings(), &limits()).err()
 }
 
@@ -147,10 +152,41 @@ fn an_exposure_with_its_margin_has_to_fit_into_a_period() {
         ]
     );
     assert_eq!(exposure_conflict(81.14, [9951.0, 6.0, 12_000.0]), None);
-    // Nothing is short enough for a trigger pulse of 12 us at 90 kHz.
-    let conflict = exposure_conflict(90_000.0, [6.0; 3]).unwrap();
-    assert_eq!(conflict.errors[0].field, "hardware.frame_rate_hz");
-    assert_eq!(conflict.suggestions, []);
+}
+
+#[test]
+fn a_trigger_pulse_that_is_too_long_is_named_and_needs_a_lower_rate() {
+    let fields = |conflict: &Conflict| -> Vec<String> {
+        let errors = conflict.errors.iter();
+        errors.map(|error| error.field.clone()).collect()
+    };
+    // At 240 Hz a period is 4166.7 us long.
+    let conflict = conflict_with_pulse(6000.0, 240.0, [4500.0, 6.0, 6.0]).unwrap();
+    assert_eq!(
+        fields(&conflict),
+        ["camera1.exposure_time_us", "hardware.frame_rate_hz"]
+    );
+    let text = conflict.errors[1].to_string();
+    assert!(text.contains("pulse_width_us"), "{text}");
+    // No exposure helps: 1 / (6000 us * 1.005) = 165.837 Hz
+    assert_eq!(conflict.suggestions, [Suggestion::LowerRate(165.83)]);
+    let better = conflict_with_pulse(6000.0, 165.83, [4500.0, 6.0, 6.0]);
+    assert_eq!(better, None);
+
+    // The pulse alone.
+    let conflict = conflict_with_pulse(6000.0, 240.0, [6.0; 3]).unwrap();
+    assert_eq!(fields(&conflict), ["hardware.frame_rate_hz"]);
+    assert_eq!(conflict.suggestions, [Suggestion::LowerRate(165.83)]);
+    // An exposure that fits now also needs its time at the lower rate:
+    // 1 / (4263 us * 1.005) = 233.408 Hz
+    let conflict = conflict_with_pulse(4170.0, 240.0, [4000.0, 6.0, 6.0]).unwrap();
+    assert_eq!(fields(&conflict), ["hardware.frame_rate_hz"]);
+    assert_eq!(conflict.suggestions, [Suggestion::LowerRate(233.4)]);
+
+    // A pulse that fits is no reason for anything.
+    let conflict = conflict_with_pulse(4000.0, 240.0, [4500.0, 6.0, 6.0]).unwrap();
+    assert_eq!(fields(&conflict), ["camera1.exposure_time_us"]);
+    assert_eq!(conflict.suggestions.len(), 2);
 }
 
 /// Applies the settings to cameras that behave like the measured ones.
@@ -312,6 +348,7 @@ proptest! {
     #[test]
     fn every_suggestion_is_enough(
         rate in 20.0..900.0_f64,
+        pulse_us in 1.0..8_000.0_f64,
         link_us_per_row in 0.0..4.0_f64,
         exposures in proptest::array::uniform3(6.0..20_000.0_f64),
         heights in proptest::array::uniform3(2..512_u16),
@@ -325,7 +362,7 @@ proptest! {
                 camera.readout_region = [0.0, 0.0, 2448.0, f64::from(height) * 4.0];
             }
         });
-        let started = session();
+        let started = session_with_pulse(pulse_us);
         let conflict_of = |values: &cam_recorder_config::TunedValues| {
             let draft = started.with_tuned_values(values).unwrap();
             if let Err(conflict) = check_exposure(draft.settings(), &limits()) {
