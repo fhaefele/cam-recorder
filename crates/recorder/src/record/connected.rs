@@ -17,7 +17,7 @@ use cam_recorder_events::{
 };
 use cam_recorder_images::PageResidence;
 use cam_recorder_output::RunDirectory;
-use cam_recorder_requests::{Input, Keyboard, Step};
+use cam_recorder_requests::{Input, Keyboard, Step, StopCause};
 use cam_recorder_session::{Report, Session};
 use std::{
     io,
@@ -165,6 +165,11 @@ pub(crate) fn record(
                         _ => RecordProblem::Other,
                     };
                     let mut reason = problem.message;
+                    for path in outcome.unfinished {
+                        if !reason.contains(&path) {
+                            reason.push_str(&format!(" Unfinished recording: {path}"));
+                        }
+                    }
                     if recovery && kind == RecordProblem::Acquisition {
                         let notice =
                             "Automatic recovery is not available. The session ended at the fault.";
@@ -271,7 +276,14 @@ fn capture(
             message: error_text(&error),
         }));
     }
-    let report = session.finish(&ended, cleanup);
+    // The first stop closes admission in capture. A repeated service signal or a
+    // hangup must not discard a recording that can still be finished.
+    let report = session.finish_until(&ended, cleanup, || {
+        controls
+            .inputs
+            .try_iter()
+            .any(|input| matches!(input, Input::Stop(stop) if stop.cause == StopCause::CtrlC))
+    });
     log.status.camera_output(&ended.process.output.text);
     if let Some(end) = cleanup {
         log.status.camera_output(&end.output.text);

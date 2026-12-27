@@ -211,3 +211,104 @@ fn a_camera_thread_panic_is_logged_before_shutdown() {
 fn a_failed_capture_is_logged_before_shutdown() {
     failed_capture(Fault::Fail("image unavailable".into()));
 }
+
+impl Rig {
+    fn stall(&self, mut command: Command, what: &str) -> Child {
+        self.configure(&mut command);
+        let waiting = self.session.directory.path().join("waiting");
+        command
+            .env("LD_PRELOAD", record::stalled_library(&self.session))
+            .env("STALLED", what)
+            .env("WAITING", &waiting);
+        let mut child = self.spawn(command);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !waiting.exists() {
+            if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!(
+                    "no stall at {what}: {} {}",
+                    self.output("stderr"),
+                    self.output("stdout")
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        child
+    }
+}
+
+#[test]
+fn a_second_ctrl_c_ends_a_blocked_publication_and_names_the_recording() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let child = rig.stall(start("", &rig.session), "publish");
+    signal(&child, Signal::INT);
+    wait_for(&rig.session, "publication-monitor");
+    assert!(rig.board().is_safe());
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 1);
+    assert_eq!(last["code"], "publication_failed");
+    assert_eq!(last["summary"]["publication_failures"], 1);
+    let name = "clip-0001.incomplete.h5";
+    assert!(last["message"].as_str().unwrap().contains(name), "{last}");
+    assert!(rig.output("stderr").contains(name));
+    let log = rig.log();
+    assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
+    assert_eq!(log.last().unwrap()["outstanding_segments"], 1);
+    assert!(one(&log, "failure").to_string().contains(name));
+}
+
+#[test]
+fn ctrl_c_ends_a_blocked_reservation_without_an_acknowledgement() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let child = rig.stall(start("", &rig.session), "run-directory");
+    wait_for(&rig.session, "request");
+    signal(&child, Signal::INT);
+    rig.finish(child, 1);
+    assert!(!rig.board().has_begun(Step::RaiseAcknowledgement));
+    assert_ne!(one(&rig.log(), "request")["decision"], "accepted");
+}
+
+#[test]
+fn ctrl_c_ends_a_blocked_disk_or_allocation_during_startup() {
+    for step in ["check-output", "create run", "image-pool", "save settings"] {
+        let rig = Rig::recording();
+        let child = rig.stall(start("", &rig.session), step);
+        signal(&child, Signal::INT);
+        rig.finish(child, 130);
+        assert!(!rig.board().has_begun(Step::StartTriggers));
+    }
+}
+
+impl Rig {
+    fn keyboard(&self, terminal: &File) -> Command {
+        self.session
+            .change("keyboard_enabled = false", "keyboard_enabled = true");
+        let mut command = Command::new("setsid");
+        command
+            .args([
+                "--ctty",
+                PROGRAM,
+                "record",
+                "--json",
+                "--config",
+                &self.session.config,
+            ])
+            .stdin(terminal.try_clone().unwrap());
+        self.configure(&mut command);
+        command
+    }
+}
+
+#[test]
+fn ctrl_c_ends_a_blocked_keyboard_open_after_the_cameras_opened() {
+    let rig = Rig::recording();
+    let (_screen, terminal) = terminal::terminal(80);
+    let child = rig.stall(rig.keyboard(&terminal), "open-keyboard");
+    signal(&child, Signal::INT);
+    rig.finish(child, 130);
+    assert!(rig.board().has_begun(Step::Open));
+    assert!(!rig.board().has_begun(Step::StartTriggers));
+}

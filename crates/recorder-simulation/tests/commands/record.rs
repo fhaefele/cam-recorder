@@ -218,6 +218,8 @@ fn a_panic_that_ends_the_process_is_still_reported() {
 const STALLED_SYSTEM: &str = r#"
     #define _GNU_SOURCE
     #include <fcntl.h>
+    #include <pthread.h>
+    #include <sys/prctl.h>
     #include <pwd.h>
     #include <stdlib.h>
     #include <string.h>
@@ -231,6 +233,18 @@ const STALLED_SYSTEM: &str = r#"
     }
     static int is_stalled(const char *what) {
         return !strcmp(getenv("STALLED"), what);
+    }
+    int pthread_setname_np(pthread_t thread, const char *name) {
+        if (is_stalled(name)) stall();
+        return prctl(PR_SET_NAME, name);
+    }
+    int fsync(int file) {
+        char thread[16] = "";
+        prctl(PR_GET_NAME, thread);
+        if (is_stalled("publish") && !strcmp(thread, "writer-1")) stall();
+        if (is_stalled("create run") && !strcmp(thread, "new-run")) stall();
+        if (is_stalled("save settings") && !strcmp(thread, "save-settings")) stall();
+        return syscall(SYS_fsync, file);
     }
     static int is_stalled_file(int file) {
         char link[64] = "/proc/self/fd/", path[4096] = "", digits[12];
@@ -273,15 +287,7 @@ struct Stalled {
 impl Stalled {
     fn new() -> Self {
         let session = Session::new();
-        let source = session.directory.path().join("stalled.c");
-        let library = source.with_extension("so");
-        fs::write(&source, STALLED_SYSTEM).unwrap();
-        // Rust needs the same program to link this test.
-        let built = Command::new("cc")
-            .args(["-shared", "-fPIC", "-w", "-o"])
-            .args([&library, &source])
-            .status();
-        assert!(built.unwrap().success());
+        let library = stalled_library(&session);
         Self { session, library }
     }
 
@@ -333,6 +339,19 @@ impl Stalled {
         let file = File::create(&path).unwrap();
         (path, file)
     }
+}
+
+pub(super) fn stalled_library(session: &Session) -> PathBuf {
+    let source = session.directory.path().join("stalled.c");
+    let library = source.with_extension("so");
+    fs::write(&source, STALLED_SYSTEM).unwrap();
+    // Rust needs the same program to link this test.
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-w", "-o"])
+        .args([&library, &source])
+        .status();
+    assert!(built.unwrap().success());
+    library
 }
 
 /// A disk or a terminal can keep a call waiting forever. A shell script that

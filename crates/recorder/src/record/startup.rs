@@ -12,7 +12,7 @@ use cam_recorder_events::{
 use cam_recorder_images::ImagePool;
 use cam_recorder_model::RunId;
 use cam_recorder_output::{RunDirectory, check_output};
-use cam_recorder_session::{Plan, Revision};
+use cam_recorder_session::{Limits, Plan, Revision};
 use serde_json::json;
 use std::{fs, io::Read, num::NonZeroUsize, thread};
 
@@ -197,7 +197,11 @@ pub(super) fn save(
         opened,
         route,
         writer_threads: NonZeroUsize::MIN,
-        limits: Default::default(),
+        // Even with no writer left the disk can still be blocking a reservation.
+        limits: Limits {
+            files: std::time::Duration::from_secs(2),
+            ..Limits::default()
+        },
     };
     Ok((run, plan, events))
 }
