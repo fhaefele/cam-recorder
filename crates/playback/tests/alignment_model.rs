@@ -88,7 +88,7 @@ impl Model {
             }
             recorded.cameras.push(CameraFrames {
                 frames,
-                trigger_id: (100_000 * camera + self.trigger) as u64,
+                trigger_id: Some((100_000 * camera + self.trigger) as u64),
             });
             recorded.pulses.push(pulses);
             recorded.triggers.push(answered[self.trigger].0);

@@ -54,10 +54,10 @@ pub(crate) fn comparable(recording: &Recording, path: &Path) -> Result<Vec<Camer
     for (index, (camera, delay)) in contents.cameras.iter().zip(delays).enumerate() {
         let observed = recording.observed_frames(index, clock.name());
         let frames = observed.and_then(|observed| {
-            let frames = frames(&observed, delay)?;
-            let trigger_id = trigger_id(contents, camera)?;
-            check_window(contents, &observed, trigger_id)?;
-            Ok(CameraFrames { frames, trigger_id })
+            Ok(CameraFrames {
+                frames: frames(&observed, delay)?,
+                trigger_id: trigger_id(contents, camera, &observed)?,
+            })
         });
         cameras.push(frames.map_err(|problem| format!("{}: {problem}", camera.name))?);
     }
@@ -113,42 +113,48 @@ fn frames(observed: &[ObservedFrame], delay_ns: i64) -> Result<Vec<Frame>, Strin
     Ok(frames)
 }
 
-/// The boundary is the last frame before the trigger.
-fn trigger_id(contents: &Contents, camera: &Camera) -> Result<u64, String> {
-    let find = || {
-        let trigger = contents.trigger.as_ref()?;
-        let cameras = trigger.boundary_cameras.as_ref()?;
-        let index = cameras
-            .iter()
-            .position(|id| Some(id) == camera.hardware_id.as_ref())?;
-        trigger
-            .boundary_frame_ids
-            .as_ref()?
-            .get(index)?
-            .checked_add(1)
-    };
-    find().ok_or_else(|| "the first frame after the request is unknown".into())
-}
-
-/// A camera without a loss starts exactly as many frames before the trigger as it
-/// was meant to, whatever happened to the others. Otherwise the numbers of the
-/// positions could be wrong although the images belong together.
-fn check_window(
+/// The number of the first frame from the trigger on, or `None` if nothing proves
+/// it. Then the numbers of the positions could be wrong although the images belong
+/// together.
+///
+/// The recorder counts every frame that it waited for, also those that arrived
+/// without an image. The last of the frames that it was meant to have before the
+/// trigger is the boundary that it stored, whatever was lost before or after it.
+fn trigger_id(
     contents: &Contents,
+    camera: &Camera,
     observed: &[ObservedFrame],
-    trigger_id: u64,
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
     let window = contents.configuration.window();
     let window = window.ok_or("the recording window is unknown")?;
-    let first = observed.first().and_then(|frame| frame.frame_id);
-    let is_whole = observed.len() as u64 == window.frames()
-        && (0..).zip(observed).all(|(place, frame)| {
-            let id = first.and_then(|first| first.checked_add(place));
-            frame.image.is_some() && frame.frame_id == id
-        });
-    let before = first.and_then(|first| trigger_id.checked_sub(first));
-    if is_whole && before != Some(window.pre) {
+    let Some(trigger_id) = after_boundary(contents, camera) else {
+        return Ok(None);
+    };
+    let id = |place: u64| observed.get(usize::try_from(place).ok()?)?.frame_id;
+    let is_whole = observed.len() as u64 == window.frames();
+    let (is_proven, is_possible) = match window.pre.checked_sub(1).map(id) {
+        _ if !is_whole => (false, true),
+        Some(Some(last)) => {
+            let is_boundary = last.checked_add(1) == Some(trigger_id);
+            (is_boundary, is_boundary)
+        }
+        Some(None) => (false, true),
+        // Frames can be missing between the boundary and the first one.
+        None => id(0).map_or((false, true), |first| {
+            (first == trigger_id, first >= trigger_id)
+        }),
+    };
+    if !is_possible {
         return Err("the first frame after the request contradicts the recording window".into());
     }
-    Ok(())
+    Ok(is_proven.then_some(trigger_id))
+}
+
+/// The boundary is the last frame before the trigger.
+fn after_boundary(contents: &Contents, camera: &Camera) -> Option<u64> {
+    let trigger = contents.trigger.as_ref()?;
+    let mut cameras = trigger.boundary_cameras.as_ref()?.iter();
+    let index = cameras.position(|id| Some(id) == camera.hardware_id.as_ref())?;
+    let boundary = trigger.boundary_frame_ids.as_ref()?.get(index)?;
+    boundary.checked_add(1)
 }

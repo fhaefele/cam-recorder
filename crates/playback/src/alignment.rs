@@ -105,8 +105,8 @@ pub struct Frame {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraFrames {
     pub frames: Vec<Frame>,
-    /// The ID of the first frame from the Recording Trigger on.
-    pub trigger_id: u64,
+    /// The ID of the first frame from the Recording Trigger on, if it is certain.
+    pub trigger_id: Option<u64>,
 }
 
 /// What a camera has at a position.
@@ -138,7 +138,7 @@ impl Alignment {
 
     /// The first position relative to the pulse of the earliest trigger frame, or
     /// `None` if that pulse is not known. A camera without any known pulse does
-    /// not count.
+    /// not count, but each of the others could have the earliest one.
     pub fn first_trigger_relative(&self) -> Option<i64> {
         self.first
     }
@@ -257,9 +257,11 @@ pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, Alignm
         .map(|(camera, readings)| Slots::new(&camera.frames, readings, &limits))
         .collect();
 
-    let has_trigger =
-        |camera: &CameraFrames| camera.frames.iter().any(|f| f.id == camera.trigger_id);
-    if !cameras.iter().any(has_trigger) {
+    let has_no_time = |camera: &CameraFrames| {
+        let is_trigger = |id| camera.frames.iter().any(|frame| frame.id == id);
+        camera.trigger_id.is_some_and(|id| !is_trigger(id))
+    };
+    if cameras.iter().all(has_no_time) {
         return Err(AlignmentError::NoTriggerTime);
     }
     let used = || slots.iter().filter_map(|slots| slots.range());
@@ -309,10 +311,11 @@ pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, Alignm
 /// The pulse of the earliest trigger frame.
 fn trigger(cameras: &[CameraFrames], slots: &[Slots]) -> Option<i64> {
     let cameras = cameras.iter().zip(slots);
-    let possible: Vec<_> = cameras
+    let possible: Option<Vec<_>> = cameras
         .filter(|(_, slots)| !slots.known.is_empty())
-        .map(|(camera, slots)| slots.possible(&camera.frames, camera.trigger_id))
+        .map(|(camera, slots)| Some(slots.possible(&camera.frames, camera.trigger_id?)))
         .collect();
+    let possible = possible?;
     let certain = possible.iter().filter(|(from, to)| from == to);
     let earliest = certain.filter_map(|&(from, _)| from).min()?;
     let is_earliest = |&(from, _): &(Option<i64>, _)| from.is_some_and(|from| from >= earliest);

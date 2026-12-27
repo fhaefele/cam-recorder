@@ -18,7 +18,7 @@ fn cameras<const N: usize>(times_ms: [&[f64]; N]) -> Vec<CameraFrames> {
                 image: Some(image),
             })
             .collect(),
-        trigger_id: first_id + 1,
+        trigger_id: Some(first_id + 1),
     };
     cameras.map(camera).collect()
 }
@@ -51,7 +51,7 @@ fn expect<const N: usize>(times_ms: [&[f64]; N], first: i64, expected: [&str; N]
     let times_ms = times_ms.map(after_a_start);
     let mut cameras = cameras(times_ms.each_ref().map(Vec::as_slice));
     for camera in &mut cameras {
-        camera.trigger_id += BEFORE;
+        camera.trigger_id = camera.trigger_id.map(|id| id + BEFORE);
         for image in camera.frames.iter_mut().filter_map(|f| f.image.as_mut()) {
             *image = image.wrapping_sub(BEFORE);
         }
@@ -314,7 +314,7 @@ fn the_trigger_is_known_only_from_images_that_are() {
         let times_ms = times_ms.map(after_a_start);
         let mut cameras = cameras([&times_ms[0], &times_ms[1]]);
         for (camera, first_id) in cameras.iter_mut().zip([1000, 2000]) {
-            camera.trigger_id = first_id + BEFORE + trigger;
+            camera.trigger_id = Some(first_id + BEFORE + trigger);
         }
         let alignment = align(200.0, &cameras).unwrap();
         let relative = alignment.first_trigger_relative();
@@ -339,11 +339,16 @@ fn the_trigger_is_known_only_from_images_that_are() {
     let [every, later] = [0, 1].map(|from| times(200.0, (from..from + 20).map(f64::from)));
     let mut cameras = cameras([&later, &every]);
     for camera in &mut cameras {
-        camera.trigger_id += 9;
+        camera.trigger_id = camera.trigger_id.map(|id| id + 9);
     }
     cameras[1].frames.remove(10);
     let alignment = align(200.0, &cameras).unwrap();
     assert_eq!(alignment.first_trigger_relative(), Some(-10));
+
+    // The trigger of a camera that cannot tell it could be the earliest one.
+    cameras[0].trigger_id = None;
+    let alignment = align(200.0, &cameras).unwrap();
+    assert_eq!(alignment.first_trigger_relative(), None);
 }
 
 #[test]
@@ -399,7 +404,7 @@ fn recordings_that_cannot_be_judged_are_refused() {
         (|c| c[1].frames[5].id = u64::MAX, AlignmentError::TooLong),
         (|c| c[0].frames[5].time_ns = i64::MAX, AlignmentError::Pause),
         (
-            |c| c.iter_mut().for_each(|c| c.trigger_id = 7),
+            |c| c.iter_mut().for_each(|c| c.trigger_id = Some(7)),
             AlignmentError::NoTriggerTime,
         ),
         (|c| c[1].frames.clear(), AlignmentError::NoMatch),
@@ -455,7 +460,7 @@ fn extreme_times_are_refused() {
     recorded[1].frames[19].time_ns = i64::MAX;
     assert_eq!(align(200.0, &recorded), Err(AlignmentError::Pause));
     let mut recorded = cameras([&STEADY, &STEADY]);
-    recorded[1].trigger_id = u64::MAX;
+    recorded[1].trigger_id = Some(u64::MAX);
     let alignment = align(200.0, &recorded).unwrap();
     assert_eq!(alignment.first_trigger_relative(), Some(-1));
 }
@@ -468,7 +473,7 @@ fn frame_numbers_can_be_of_any_size() {
         for (id, frame) in (first_id..=u64::MAX).zip(&mut recorded[1].frames) {
             frame.id = id;
         }
-        recorded[1].trigger_id = first_id + 1;
+        recorded[1].trigger_id = Some(first_id + 1);
         let alignment = align(200.0, &recorded).unwrap();
         assert_eq!(shown(&alignment, 1), images(0, 20));
         assert_eq!(alignment.first_trigger_relative(), Some(-1));
