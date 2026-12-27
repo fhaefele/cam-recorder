@@ -30,11 +30,11 @@ fn stay() {
     thread::sleep(Duration::from_secs(600));
 }
 
-struct Recorder(Child);
+pub(super) struct Recorder(Child);
 
 impl Recorder {
     /// Starts a program in the directory of a version.
-    fn start(version: &Path, is_hidden: bool) -> Self {
+    pub fn start(version: &Path, is_hidden: bool) -> Self {
         // A script would run as the shell, so this is a real program.
         let program = version.join("cam-recorder-stay");
         fs::copy(env::current_exe().unwrap(), &program).unwrap();

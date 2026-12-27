@@ -143,22 +143,36 @@ impl Commands<'_> {
 
     /// Removes the commands of this installation except those in `kept`.
     pub fn remove_except(&self, kept: &BTreeSet<&str>) -> Result<(), Error> {
+        for path in self.own()? {
+            let name = path.file_name().and_then(OsStr::to_str);
+            if !name.is_some_and(|name| kept.contains(name)) {
+                self.disk.remove_file(&path)?;
+            }
+        }
+        if self.directory.is_dir() {
+            self.disk.sync_directory(&self.directory)?;
+        }
+        Ok(())
+    }
+
+    /// The commands of this installation that exist.
+    pub fn own(&self) -> Result<Vec<PathBuf>, Error> {
         let read = |source| Error::disk("read", &self.directory, source);
         let entries = match fs::read_dir(&self.directory) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(read(error)),
         };
+        let mut own = Vec::new();
         for entry in entries {
             let entry = entry.map_err(read)?;
-            let name = entry.file_name();
-            let is_kept = name.to_str().is_some_and(|name| kept.contains(name));
             let is_link = entry.file_type().map_err(read)?.is_symlink();
-            if is_link && !is_kept && self.owner(&name)? == Owner::ThisInstallation {
-                self.disk.remove_file(&entry.path())?;
+            if is_link && self.owner(&entry.file_name())? == Owner::ThisInstallation {
+                own.push(entry.path());
             }
         }
-        self.disk.sync_directory(&self.directory)
+        own.sort();
+        Ok(own)
     }
 
     /// Says why the shell would not find a command of this installation.

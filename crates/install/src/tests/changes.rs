@@ -88,7 +88,7 @@ fn a_version_records_its_camera_program() {
     let scene = Scene::new();
     let installation = scene.installation();
     let with = |version| Options {
-        camera_program: Some(scene.camera_program(version, "5.11.5")),
+        cameras: Cameras::Ready(scene.camera_program(version, "5.11.5")),
         ..Options::default()
     };
     installation
@@ -96,7 +96,8 @@ fn a_version_records_its_camera_program() {
         .unwrap();
     let release = scene.release(NEW);
     let error = installation.install(&release, &default()).unwrap_err();
-    assert!(matches!(error, Error::CameraProgramNeeded), "{error}");
+    // It remembers the cameras and would build the program itself.
+    assert!(matches!(error, Error::CameraBuild(_)), "{error}");
     scene.assert_runs(OLD);
     // It is no command.
     assert_eq!(
@@ -115,7 +116,7 @@ fn a_version_records_its_camera_program() {
     assert!(error.to_string().contains("not the one"), "{error}");
 
     let without = Options {
-        without_camera_program: true,
+        cameras: Cameras::No,
         ..Options::default()
     };
     let change = installation.install(&release, &without).unwrap();

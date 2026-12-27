@@ -83,7 +83,7 @@ fn the_installer_prints_its_version() {
 #[test]
 fn installing_is_refused_with_a_way_out() {
     for arguments in [
-        &["install", "release.tar.gz", "--without-camera-program"][..],
+        &["install", "release.tar.gz", "--no-cameras"][..],
         &["status"],
         &[],
     ] {
@@ -116,6 +116,36 @@ mod installed {
     }
 
     #[test]
+    fn removing_needs_consent_and_previews_change_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let archive = archive(directory.path(), "a");
+        let run = |arguments: &[&str]| {
+            // The installed one as soon as it exists, as an operator does.
+            let installed = home.join(".local/bin/cam-recorder-install");
+            let program = if installed.exists() {
+                &installed
+            } else {
+                Path::new(INSTALLER)
+            };
+            installer(program, &home).args(arguments).output().unwrap()
+        };
+        let archive = archive.to_str().unwrap();
+        let plan = text(&run(&["install", archive, "--dry-run"]));
+        assert!(plan.starts_with("would install version"), "{plan}");
+        assert!(!home.exists());
+        text(&run(&["install", archive, "--non-interactive"]));
+        let refused = error(&run(&["uninstall", "--non-interactive"]));
+        assert!(refused.contains("Pass --yes"), "{refused}");
+        let plan = text(&run(&["uninstall", "--dry-run"]));
+        assert!(plan.contains("would remove"), "{plan}");
+        let refused = error(&run(&["update", "--check"]));
+        assert!(refused.contains("--channel"), "{refused}");
+        assert!(home.join(".local/bin/cam-recorder-install").exists());
+        text(&run(&["uninstall", "--yes"]));
+    }
+
+    #[test]
     fn an_operator_installs_updates_and_uninstalls() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");
@@ -128,7 +158,7 @@ mod installed {
             (&command, "a", &archives[0]),
         ] {
             let done = installer(program, &home)
-                .arg("install")
+                .args(["install", "--non-interactive"])
                 .arg(archive)
                 .output()
                 .unwrap();
@@ -139,7 +169,7 @@ mod installed {
             assert!(status.contains("belongs to this installation"), "{status}");
         }
         let done = installer(&command, &home)
-            .arg("uninstall")
+            .args(["uninstall", "--yes"])
             .output()
             .unwrap();
         assert_eq!(text(&done), "active: none\n");

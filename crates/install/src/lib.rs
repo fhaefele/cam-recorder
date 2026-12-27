@@ -10,7 +10,7 @@
 //! ~/.local/share/cam-recorder-install/
 //!     versions/1.0.0-0123456789ab-ba9876543210/   programs and manifest.json
 //!     current -> versions/1.0.0-0123456789ab-ba9876543210
-//!     settings.json                               where the commands are
+//!     settings.json                               commands, channel, cameras, shells
 //!     lock
 //! ~/.local/bin/cam-recorder -> ~/.local/share/cam-recorder-install/current/cam-recorder
 //! ```
@@ -30,17 +30,37 @@
 //! - Only files that a manifest of the installation names are deleted, never a
 //!   whole directory. Whatever else somebody put there stays.
 //!
+//! - The camera program is built before anything changes, from the source of the
+//!   commit that the new version comes from. Without it, the installed version
+//!   stays on a computer with cameras.
+//! - In the startup files of the shells, only the exact text that the installer
+//!   wrote is changed or removed.
+//!
+//! # Where versions come from
+//!
+//! The channel `stable` has the releases on GitHub. `main` has the newest commit of
+//! the main branch that passed all checks, and only leads forwards. Both are loaded
+//! with their checksum. No network is needed for anything else.
+//!
 //! # What is not protected
 //!
-//! - The checksums find damage. They do not prove who made a release.
+//! - The checksums find damage. They do not prove who made a release. Whoever can
+//!   publish releases of the repository or change its main branch decides what is
+//!   installed.
+//! - If the installer is killed while it loads or builds something, the directory
+//!   for that stays in `TMPDIR` or `/var/tmp`.
 //! - In the moment in which an update deletes the old version, a program that is
 //!   just being started through the old link may not be found.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod choices;
+mod maintenance;
 pub mod manifest;
 
-pub use choices::{Channel, Shell};
+pub use {
+    choices::{Channel, Shell},
+    maintenance::{CameraArguments, ChangeArguments, Maintenance, UpdateArguments},
+};
 
 #[cfg(target_os = "linux")]
 mod camera;
@@ -76,9 +96,11 @@ mod tests;
 
 #[cfg(target_os = "linux")]
 pub use {
+    camera::Sdk,
     commands::Owner,
     error::Error,
-    installation::{Change, Installation, Options, Status, Version},
+    installation::{Cameras, Change, Installation, Options, Source, Status, Update, Version},
+    maintenance::{Report, ask, finish, plan},
     running::{InstalledVersion, keep_version_in_use},
     shell::{BlockState, ShellSetup},
     versions::Running,

@@ -52,13 +52,13 @@ expect() {
 
 export PATH="$HOME/.local/bin:$PATH"
 installer=cam-recorder-install
-"$release/$installer" install "$release"
+"$release/$installer" install --non-interactive "$release"
 expect "$old"
-"$installer" install "$new"
+"$installer" install --non-interactive "$new"
 expect "$new"
-"$installer" install "$old"
+"$installer" install --non-interactive "$old"
 expect "$old"
-"$installer" uninstall
+"$installer" uninstall --yes
 if [ -e "$HOME/.local/share/cam-recorder-install" ] || [ -n "$(ls "$HOME/.local/bin")" ]; then
     fail "something is left of the installation"
 fi

@@ -322,7 +322,7 @@ fn a_camera_program_must_fit_the_recorder() {
     let scene = Scene::with_old();
     let release = scene.release(NEW);
     let with = |path: PathBuf| Options {
-        camera_program: Some(path),
+        cameras: Cameras::Ready(path),
         ..Options::default()
     };
     let refuse = |options: &Options, problem: &str| {

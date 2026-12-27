@@ -1,0 +1,280 @@
+//! Computers with cameras, where the camera program is built.
+
+use super::{
+    channels::{Online, from},
+    *,
+};
+
+const TOOLCHAIN: &str = "[toolchain]\nchannel = \"1.99.0\"\n";
+
+/// Writes a program that says what it was built with, as the real one does.
+const CARGO: &str = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'cargo 1.99.0 (abc 2026-01-01)'; exit; fi
+echo "$PWD $*" >>LOG
+[ -f fails ] && exit 101
+while [ "$1" != --target-dir ]; do shift; done
+mkdir -p "$2/release"
+program=$2/release/cam-recorder-framegrabber
+sdk=${BASLER_FG_SDK_DIR##*SDK}
+cat >"$program" <<END
+#!/bin/sh
+echo 'cam-recorder-framegrabber $(cat version)'
+echo 'commit $CAM_RECORDER_COMMIT'
+echo 'sdk $sdk'
+END
+chmod +x "$program"
+"#;
+
+fn with_cameras() -> Online {
+    let online = Online::new();
+    let log = online.scene.path("cargo.log");
+    let cargo = CARGO.replace("LOG", &format!("'{}'", log.display()));
+    online.scene.tool("cargo", &cargo);
+    add_sdk(&online, "5.9.1");
+    add_sdk(&online, "5.11.5");
+    // Without the version in its name or without its files it is none.
+    fs::create_dir(online.scene.path("vendor/FramegrabberSDK9.0.0")).unwrap();
+    online
+}
+
+fn add_sdk(online: &Online, version: &str) -> PathBuf {
+    let sdk = online
+        .scene
+        .path(&format!("vendor/FramegrabberSDK{version}"));
+    for file in ["include/basler_fg.h", "lib64/library"] {
+        let file = sdk.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "").unwrap();
+    }
+    sdk
+}
+
+/// The source as GitHub gives it, with files that the test needs.
+fn set_source(online: &Online, version: &str, named: &str, files: &[(&str, &str)]) {
+    let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut add = |name: &str, kind, content: &str| {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(content.len() as u64);
+        archive
+            .append_data(&mut header, name, content.as_bytes())
+            .unwrap();
+    };
+    let comment = format!("52 comment={}\n", commit(named));
+    add("pax_global_header", tar::EntryType::XGlobalHeader, &comment);
+    for (name, content) in files {
+        let name = format!("owner-cam-recorder-1/{name}");
+        add(&name, tar::EntryType::Regular, content);
+    }
+    let archive = archive.into_inner().unwrap().finish().unwrap();
+    let path = format!("tarball/{}", commit(version));
+    online.server.set(&path, 200, archive);
+}
+
+fn set_good_source(online: &Online, version: &str) {
+    let files = [("rust-toolchain.toml", TOOLCHAIN), ("version", version)];
+    set_source(online, version, version, &files);
+}
+
+fn cameras(channel: Channel) -> Options {
+    Options {
+        cameras: Cameras::Build,
+        ..from(channel)
+    }
+}
+
+fn sdk_of_active(online: &Online) -> Option<String> {
+    let version = InstalledVersion::in_directory(&online.scene.active());
+    let version = version.unwrap().unwrap();
+    let program = version.camera_program().unwrap();
+    program.map(|(_, built)| built.sdk.clone())
+}
+
+#[test]
+fn every_version_gets_a_camera_program_from_its_own_source() {
+    let online = with_cameras();
+    let installation = online.installation();
+    online.build(&[OLD]);
+    set_good_source(&online, OLD);
+    let options = cameras(Channel::Main);
+    installation.install_from_channel(None, &options).unwrap();
+    online.scene.assert_runs(OLD);
+    assert_eq!(sdk_of_active(&online).as_deref(), Some("5.11.5"));
+
+    online.build(&[NEW, OLD]);
+    set_good_source(&online, NEW);
+    let source = Source::Channel(None);
+    let plan = installation.plan_install(&source, &Options::default());
+    let plan = plan.unwrap();
+    assert!(plan.iter().any(|step| step.contains("build the camera")));
+    installation.update(None, &Options::default()).unwrap();
+    online.scene.assert_runs(NEW);
+    assert!(sdk_of_active(&online).is_some());
+    let log = fs::read_to_string(online.scene.path("cargo.log")).unwrap();
+    assert_eq!(log.lines().count(), 2);
+    for part in ["--locked", "--release", "--features sdk", "-rpath,"] {
+        assert!(log.contains(part), "{log}");
+    }
+    // Neither the source nor what was built stays.
+    let names = names(online.scene.home.path());
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("cam-recorder-install-"))
+    );
+
+    let without = Options {
+        cameras: Cameras::No,
+        ..Options::default()
+    };
+    online.build(&["1.2.0", NEW]);
+    installation.update(None, &without).unwrap();
+    assert_eq!(sdk_of_active(&online), None);
+}
+
+/// They would build another program than the one that was tested.
+#[test]
+fn flags_of_the_operator_do_not_reach_the_build() {
+    let scene = Scene::new();
+    let command = camera::cargo(&Scene::computer(scene.home.path()), scene.home.path());
+    for name in ["RUSTFLAGS", "CARGO_BUILD_TARGET", "RUSTUP_TOOLCHAIN"] {
+        assert!(
+            command.get_envs().any(|own| own == (name.as_ref(), None)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn cameras_can_be_added_to_the_installed_version() {
+    let online = with_cameras();
+    let installation = online.installation();
+    online.publish_newest(NEW);
+    set_good_source(&online, NEW);
+    let options = from(Channel::Stable);
+    installation.install_from_channel(None, &options).unwrap();
+    assert_eq!(sdk_of_active(&online), None);
+    let options = cameras(Channel::Stable);
+    installation.update(None, &options).unwrap();
+    online.scene.assert_runs(NEW);
+    assert!(sdk_of_active(&online).is_some());
+    let status = installation.status().unwrap();
+    assert!(status.cameras);
+    assert_eq!(status.sdk.unwrap().version.as_deref(), Some("5.11.5"));
+}
+
+#[test]
+fn a_version_without_its_camera_program_is_not_installed() {
+    let online = with_cameras();
+    let installation = online.installation();
+    online.build(&[OLD]);
+    set_good_source(&online, OLD);
+    let options = cameras(Channel::Main);
+    installation.install_from_channel(None, &options).unwrap();
+    online.build(&[NEW, OLD]);
+    let refuse = |computer: Computer, problem: &str| {
+        let installation = Scene::with_computer(computer, Arc::new(|_, _| Ok(())));
+        let error = installation.update(None, &Options::default());
+        let error = error.expect_err(problem).to_string();
+        assert!(error.contains("camera program") || error.contains("still running"));
+        assert!(error.contains(problem), "{error}");
+        online.scene.assert_runs(OLD);
+        assert!(sdk_of_active(&online).is_some());
+        assert_eq!(online.scene.versions().len(), 1);
+    };
+    // GitHub does not have the source.
+    let online_error = installation.update(None, &Options::default());
+    assert!(online_error.unwrap_err().to_string().contains("not exist"));
+
+    let good = ("rust-toolchain.toml", TOOLCHAIN);
+    set_source(&online, NEW, OLD, &[good, ("version", NEW)]);
+    refuse(online.computer(), "it is not that of commit");
+    set_source(&online, NEW, NEW, &[good, ("fails", "")]);
+    refuse(online.computer(), "exit status: 101");
+    set_source(&online, NEW, NEW, &[good, ("version", OLD)]);
+    refuse(online.computer(), "it has version 1.0.0");
+    let other = ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.98.0\"\n");
+    set_source(&online, NEW, NEW, &[other]);
+    refuse(online.computer(), "needs Rust 1.98.0, but cargo has 1.99.0");
+    set_good_source(&online, NEW);
+    let without_sdk = Computer {
+        sdk: Some(online.scene.path("nowhere")),
+        ..online.computer()
+    };
+    refuse(without_sdk, "SDK is in neither");
+    let few = online.scene.path("few");
+    fs::create_dir(&few).unwrap();
+    symlink("/usr/bin/curl", few.join("curl")).unwrap();
+    symlink(online.scene.path("tools/gh"), few.join("gh")).unwrap();
+    symlink("/bin/sh", few.join("sh")).unwrap();
+    symlink("/bin/cat", few.join("cat")).unwrap();
+    let without_rust = Computer {
+        search: few.into(),
+        ..online.computer()
+    };
+    refuse(without_rust, "Rust is needed");
+
+    // A build could cost a recording images.
+    let recorder = running::Recorder::start(&online.scene.active(), true);
+    refuse(online.computer(), "still running");
+    drop(recorder);
+    installation.update(None, &Options::default()).unwrap();
+    online.scene.assert_runs(NEW);
+}
+
+#[test]
+fn a_repair_uses_an_intact_camera_program_again() {
+    let online = with_cameras();
+    let installation = online.installation();
+    online.build(&[OLD]);
+    set_good_source(&online, OLD);
+    let options = cameras(Channel::Main);
+    installation.install_from_channel(None, &options).unwrap();
+    let builds = || {
+        let log = fs::read_to_string(online.scene.path("cargo.log")).unwrap();
+        log.lines().count()
+    };
+    fs::remove_file(online.scene.active().join("cam-recorder")).unwrap();
+    installation.repair().unwrap();
+    online.scene.assert_runs(OLD);
+    assert_eq!((builds(), sdk_of_active(&online).is_some()), (1, true));
+
+    fs::remove_file(online.scene.active().join(CAMERA_PROGRAM)).unwrap();
+    installation.repair().unwrap();
+    assert_eq!((builds(), sdk_of_active(&online).is_some()), (2, true));
+}
+
+#[test]
+fn a_release_without_the_recorder_needs_no_cameras() {
+    let online = with_cameras();
+    let viewer = online.scene.release_with(NEW, &["cam-recorder-viewer"]);
+    let options = cameras(Channel::Stable);
+    let error = online.installation().install(&viewer, &options);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("has no cam-recorder"), "{error}");
+    assert!(!online.scene.root().exists());
+}
+
+#[test]
+fn the_named_sdk_comes_before_the_installed_ones() {
+    let online = with_cameras();
+    let version = |sdk: Option<PathBuf>| {
+        let computer = Computer {
+            sdk,
+            ..online.computer()
+        };
+        Sdk::find(&computer).map(|sdk| sdk.version)
+    };
+    assert_eq!(version(None), Some(Some("5.11.5".to_owned())));
+    let named = online.scene.path("vendor/FramegrabberSDK5.9.1");
+    let link = online.scene.path("sdk");
+    symlink(&named, &link).unwrap();
+    for path in [named.clone(), link] {
+        assert_eq!(version(Some(path)), Some(Some("5.9.1".to_owned())));
+    }
+    let plain = online.scene.path("plain");
+    fs::rename(named, &plain).unwrap();
+    assert_eq!(version(Some(plain)), Some(None));
+    assert_eq!(version(Some(online.scene.path("nowhere"))), None);
+}

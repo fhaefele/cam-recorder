@@ -11,16 +11,21 @@ use flate2::{Compression, write::GzEncoder};
 use tempfile::TempDir;
 
 use crate::{
+    computer::Computer,
     disk::{Disk, Gate, Step},
     manifest::{CAMERA_PROGRAM, FileRecord, MANIFEST, Manifest, sha256},
     *,
 };
 
+mod cameras;
 mod changes;
+mod channels;
 mod interruptions;
 mod owners;
 mod releases;
 mod running;
+mod server;
+mod shells;
 
 const OLD: &str = "1.0.0";
 const NEW: &str = "1.1.0";
@@ -48,7 +53,34 @@ impl Scene {
     }
 
     fn at(home: &Path) -> Installation {
-        Installation::at(&home.join("data"), &home.join("bin"))
+        Self::with_computer(Self::computer(home), Arc::new(|_, _| Ok(())))
+    }
+
+    /// Nothing of the real computer but its programs, and no network.
+    fn computer(home: &Path) -> Computer {
+        let tools = home.join("tools");
+        Computer {
+            home: home.to_owned(),
+            zsh: home.to_owned(),
+            configuration: home.join("config"),
+            search: format!("{}:/usr/bin:/bin", tools.display()).into(),
+            temporary: home.to_owned(),
+            sdk: None,
+            sdk_parent: home.join("vendor"),
+            api: "http://127.0.0.1:9".to_owned(),
+        }
+    }
+
+    fn with_computer(computer: Computer, gate: Gate) -> Installation {
+        let home = computer.home.clone();
+        let (data, commands) = (home.join("data"), home.join("bin"));
+        Installation::new(&data, &commands, computer, Disk::new(gate))
+    }
+
+    /// A program that the installer finds before the real one.
+    fn tool(&self, name: &str, script: &str) {
+        fs::create_dir_all(self.path("tools")).unwrap();
+        write_program(&self.path("tools").join(name), script);
     }
 
     fn installation(&self) -> Installation {
@@ -56,7 +88,7 @@ impl Scene {
     }
 
     fn with_gate(home: &Path, gate: Gate) -> Installation {
-        Installation::with_disk(&home.join("data"), &home.join("bin"), Disk::new(gate))
+        Self::with_computer(Self::computer(home), gate)
     }
 
     fn path(&self, path: &str) -> PathBuf {

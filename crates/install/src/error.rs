@@ -32,7 +32,6 @@ pub enum Error {
     },
     /// The installed version has a program that the release lacks.
     MissingProgram(String),
-    CameraProgramNeeded,
     /// GitHub has no suitable build or cannot be asked.
     Online(String),
     /// Something that was asked for makes no sense for this installation.
@@ -125,11 +124,6 @@ impl fmt::Display for Error {
                 f,
                 "the release has no {name}, which is installed now. Remove the installation \
                  first if you no longer need it"
-            ),
-            Self::CameraProgramNeeded => f.write_str(
-                "the installed version can use cameras, but no camera program was given for the \
-                 new one. Build it from the source of the release and pass it with \
-                 --camera-program, or pass --without-camera-program",
             ),
             Self::Online(problem) | Self::Choice(problem) => f.write_str(problem),
             Self::CameraBuild(problem) => {
