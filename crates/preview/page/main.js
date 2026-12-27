@@ -115,7 +115,7 @@ async function post(path, change) {
   } catch {
     throw Error('the recorder does not answer');
   }
-  if (!response.ok) throw Error(answer.error);
+  if (!response.ok) throw Object.assign(Error(answer.error), {refused: response.status === 422});
   if (!Number.isSafeInteger(answer.version)) throw Error('the answer is incomplete');
   return answer;
 }

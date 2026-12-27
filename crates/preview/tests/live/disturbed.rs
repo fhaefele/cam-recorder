@@ -659,6 +659,9 @@ fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
     );
     first.run(
         "window.answer = async (url, next) => {
+           if (url.startsWith('/api/live')) {
+             window.seenVersion = Number(new URL(url, location.href).searchParams.get('version'));
+           }
            const response = await next();
            if (url.startsWith('/api/focus?')) {
              window.reset = new URL(url, location.href).searchParams.get('reset');
@@ -670,6 +673,12 @@ fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
     first.click("#focus-reset");
     first.wait_for("window.reset === 'true'");
     assert_eq!(first.run(empty), true);
+    // Queue a key against the old region. Once the second tab takes over
+    // it must not be sent with the other viewer's revision.
+    first.run(
+        "document.querySelector('.focus-box').dispatchEvent(
+           new KeyboardEvent('keydown', {key: 'ArrowRight'})); 0",
+    );
     // The second page needs the new revision to make a valid edit.
     second.wait_for(&format!(
         "window.seenVersion >= {}",
@@ -678,8 +687,13 @@ fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
     second.click(".card:nth-child(2) .view");
     second.wait_for("document.querySelector('#focus-quality').textContent === 'Too dark'");
     assert_eq!(text(&mut second, "#focus-peak"), "—");
+    first.wait_for(&format!(
+        "window.seenVersion >= {}",
+        recorder.state()["version"]
+    ));
     first.run("window.resume(); 0");
     first.wait_for("document.querySelector('#focus-state').textContent === 'Measuring camera2'");
+    assert_eq!(text(&mut first, "#focus-problem"), "");
     assert_eq!(first.run(empty), true);
     assert_eq!(recorder.state()["focus"]["camera"], "camera2");
 }

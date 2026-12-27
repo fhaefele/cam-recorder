@@ -429,6 +429,63 @@ fn a_bandwidth_change_keeps_the_native_view_panned_while_images_are_paused() {
     assert_eq!(viewer.run(pan), position);
 }
 
+/// Lose the first POST reply before Live catches up. For the second, wait
+/// until the page has asked for updates from the accepted version onwards.
+fn drop_replies(browser: &mut Chromium, target: &str) {
+    browser.run(&format!("window.dropTarget = {target:?}; 0"));
+    browser.run(
+        "{
+           const load = window.fetch;
+           window.holdLive = true;
+           window.fetch = async (url, options) => {
+             if (url.startsWith('/api/live')) {
+               window.liveVersion = Number(new URL(url, location.href).searchParams.get('version'));
+               if (window.holdLive) await new Promise(done => window.resumeLive = done);
+             }
+             const response = await load(url, options);
+             if (url.startsWith(window.dropTarget)) {
+               window.replyVersion = (await response.json()).version;
+               if (!window.holdLive) await new Promise(done => window.dropReply = done);
+               throw Error('connection lost');
+             }
+             return response;
+           };
+         } 0",
+    );
+    browser.wait_for("Boolean(window.resumeLive)");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_dropped_focus_reply_is_reconciled_with_live_in_either_order() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = open(&recorder, "?panel=focus");
+    wait_for_images(&mut browser);
+    drop_replies(&mut browser, "/api/focus");
+
+    browser.click("#focus-enabled");
+    browser
+        .wait_for("document.querySelector('#focus-problem').textContent.includes('unconfirmed')");
+    assert_eq!(recorder.state()["focus"]["camera"], "camera1");
+    browser.run("window.holdLive = false; window.resumeLive(); 0");
+    browser.wait_for("document.querySelector('#focus-enabled').checked");
+    assert_eq!(text(&mut browser, "#focus-problem"), "");
+
+    // The checkbox shows the pending edit already. Wait for the accepted
+    // revision to arrive via Live before dropping the reply.
+    browser.click("#focus-enabled");
+    browser.wait_for("Boolean(window.dropReply) && window.liveVersion >= window.replyVersion");
+    assert_eq!(recorder.state()["focus"]["camera"], Value::Null);
+    browser.run("window.dropReply(); 0");
+    browser.wait_for("!document.querySelector('#focus-enabled').disabled");
+    assert_eq!(
+        browser.run("document.querySelector('#focus-enabled').checked"),
+        false
+    );
+    assert_eq!(text(&mut browser, "#focus-problem"), "");
+}
+
 #[test]
 #[ignore = "needs a Chromium"]
 fn a_dropped_bandwidth_reply_is_reconciled_with_live_in_either_order() {
@@ -441,26 +498,8 @@ fn a_dropped_bandwidth_reply_is_reconciled_with_live_in_either_order() {
     );
     let mut browser = open(&recorder, "?panel=adjustments");
     wait_for_images(&mut browser);
-    browser.run(
-        "{
-           const load = window.fetch;
-           window.holdLive = true;
-           window.fetch = async (url, options) => {
-             if (url.startsWith('/api/live') && window.holdLive) {
-               await new Promise(done => window.resumeLive = done);
-             }
-             const response = await load(url, options);
-             if (url.startsWith('/api/bandwidth')) {
-               await response.text();
-               if (!window.holdLive) await new Promise(done => window.dropReply = done);
-               throw Error('connection lost');
-             }
-             return response;
-           };
-         } 0",
-    );
+    drop_replies(&mut browser, "/api/bandwidth");
     // The POST was accepted but no Live answer can confirm it yet.
-    browser.wait_for("Boolean(window.resumeLive)");
     browser.click("#low-bandwidth");
     browser.wait_for(
         "document.querySelector('#bandwidth-problem').textContent.includes('unconfirmed')",

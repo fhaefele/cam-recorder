@@ -104,7 +104,10 @@ export class FocusPanel {
     if (!focus || version < this.version) return;
     this.version = version;
     const {revision, camera, region} = focus;
-    if (this.active?.revision === revision) return;
+    if (this.active && BigInt(revision) <= BigInt(this.active.revision)) return;
+    // Only a newer focus revision settles a lost reply. Recorder status and
+    // display changes also advance the page version.
+    this.problem.textContent = '';
     this.stopDrag();
     const box = region && [region.x, region.y, region.width, region.height];
     this.active = {revision, camera, region: box};
@@ -154,19 +157,24 @@ export class FocusPanel {
       const change = this.pending;
       const {camera, region, reset} = change;
       const {generation} = this;
+      const {revision} = this.active;
       try {
         const {version, focus} = await this.send({
-          revision: this.active.revision, camera, enabled: Boolean(region), reset,
+          revision, camera, enabled: Boolean(region), reset,
           ...(region && {region: region.join()}),
         });
         if (this.generation !== generation) continue;
         if (!focus) throw Error('the answer is incomplete');
         this.accept(version, focus);
-        if (focus.revision !== this.active.revision) throw Error('another viewer changed focus');
-        if (this.pending === change) this.pending = null;
+        // A newer change from another viewer also retires any keys queued
+        // against the old region. Never replay them on the new selection.
+        if (focus.revision !== this.active.revision || this.pending === change) this.pending = null;
       } catch (error) {
         if (this.generation !== generation) continue;
-        this.problem.textContent = `Focus change failed. ${error.message}`;
+        if (this.active.revision === revision) {
+          const outcome = error.refused ? 'refused' : 'unconfirmed';
+          this.problem.textContent = `Focus change ${outcome}. ${error.message}`;
+        }
         this.pending = null;
       }
     }
