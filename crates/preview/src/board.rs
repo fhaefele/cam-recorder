@@ -350,6 +350,15 @@ impl Board {
         read(&state.page)
     }
 
+    /// A reporter can fail before the next page read sets the end state.
+    fn for_edit(&self) -> Result<MutexGuard<'_, State>, &'static str> {
+        let state = self.lock();
+        if state.page.end.is_some() || state.reports.failed() {
+            return Err("the preview has stopped");
+        }
+        Ok(state)
+    }
+
     /// Returns the version of the state that has these settings.
     pub(crate) fn set_display(
         &self,
@@ -358,10 +367,7 @@ impl Board {
         fields: Map<String, Value>,
         settings: Settings,
     ) -> Result<DisplayChange, &'static str> {
-        let mut state = self.lock();
-        if state.page.end.is_some() {
-            return Err("the preview has stopped");
-        }
+        let mut state = self.for_edit()?;
         if generation != state.page.generation {
             return Err("the cameras have changed");
         }
@@ -384,10 +390,7 @@ impl Board {
         revision: u64,
         enabled: bool,
     ) -> Result<DisplayChange, &'static str> {
-        let mut state = self.lock();
-        if state.page.end.is_some() {
-            return Err("the preview has stopped");
-        }
+        let mut state = self.for_edit()?;
         if generation != state.page.generation || revision != state.page.encoding_version {
             return Err("the cameras or display mode have changed");
         }
@@ -426,10 +429,7 @@ impl Board {
         region: Option<Region>,
         reset: bool,
     ) -> Result<(u64, Selection), &'static str> {
-        let mut state = self.lock();
-        if state.page.end.is_some() {
-            return Err("the preview has stopped");
-        }
+        let mut state = self.for_edit()?;
         let State { page, focus, .. } = &mut *state;
         if generation != page.generation || revision != page.focus.revision {
             return Err("the cameras or focus region have changed");
@@ -663,23 +663,32 @@ mod tests {
     }
 
     #[test]
-    fn bandwidth_and_overlay_changes_are_refused_after_failure_or_shutdown() {
+    fn bandwidth_overlay_and_focus_changes_are_refused_after_failure_or_shutdown() {
         for end in [
-            End::Failed("image thread failed".into()),
-            End::Session(None),
+            Some(End::Failed("image thread failed".into())),
+            Some(End::Session(None)),
+            None,
         ] {
             let settings = focus_settings();
             let config = Configuration::new(&settings, &settings.preview);
-            let board = Board::new(status::channel().1, config);
+            let (reporter, reports) = status::channel();
+            let board = Board::new(reports, config);
             let initial = Generation::INITIAL;
             let jpeg = board.set_bandwidth(initial, 1, true).unwrap();
             board.publish(Frame {
                 display_version: jpeg.version,
                 ..frame(vec![])
             });
-            board.end(end);
+            if let Some(end) = end {
+                board.end(end);
+            } else {
+                // No page read or wait between this failure and the edits.
+                reporter.fail();
+                assert!(board.lock().page.end.is_none());
+            }
             let before = board.settings();
             let last = board.lock().frame.clone().unwrap();
+            assert!(select(&board, initial).is_err());
             assert!(
                 board
                     .set_bandwidth(initial, jpeg.encoding_version, false)
@@ -696,6 +705,7 @@ mod tests {
             }
             assert_eq!(board.settings(), before);
             let state = board.lock();
+            assert_eq!(state.page.focus.revision, 0);
             assert!(state.page.display.is_empty());
             assert_eq!(state.page.encoding_version, jpeg.encoding_version);
             assert!(Arc::ptr_eq(&last, state.frame.as_ref().unwrap()));
