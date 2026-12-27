@@ -30,6 +30,7 @@ pub(super) struct Resources {
     budget: Result<Budget, EstimateTooLarge>,
     memory_bytes: Result<u64, MeasureError>,
     disk_bytes: Result<u64, MeasureError>,
+    file_size_limit: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -112,11 +113,13 @@ impl Resources {
         buffer_counts: &BTreeMap<String, u64>,
         system: &impl System,
         directory: Result<PathBuf, MeasureError>,
+        file_size_limit: Option<u64>,
     ) -> Self {
         Self {
             budget: Budget::new(settings, buffer_counts),
             memory_bytes: Available::measure_memory(system),
             disk_bytes: directory.and_then(|path| Available::measure_disk(system, &path)),
+            file_size_limit,
         }
     }
 
@@ -146,6 +149,8 @@ impl Resources {
             self.budget.as_ref().err().map(|error| error_text(error)),
             shortage(&self.memory_bytes, Budget::memory_shortage),
             shortage(&self.disk_bytes, Budget::disk_shortage),
+            self.file_size_limit
+                .and_then(|limit| Some(budget?.file_size_shortage(limit)?.to_string())),
             budget.and_then(|budget| Some(budget.pool_slots().err()?.to_string())),
         ]
         .into_iter()
@@ -625,7 +630,7 @@ mod tests {
                 problem: Some("Cannot prepare /syn/recordings".into()),
                 retained: None,
             },
-            resources: Resources::new(settings, &counts.into(), machine, Ok("/syn".into())),
+            resources: Resources::new(settings, &counts.into(), machine, Ok("/syn".into()), None),
         }
     }
 
@@ -716,7 +721,7 @@ mod tests {
         let mut report = report(&session, &machine, false);
         let settings = session.session.settings();
         let disk = Ok("/syn".into());
-        report.resources = Resources::new(settings, &BTreeMap::new(), &machine, disk);
+        report.resources = Resources::new(settings, &BTreeMap::new(), &machine, disk, None);
         let reasons = report.reasons();
         for (reason, part) in reasons.iter().zip([
             "Cannot measure free disk space at /syn",

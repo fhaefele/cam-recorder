@@ -47,6 +47,8 @@ pub struct Budget {
     pub peak_memory_bytes: u128,
     /// The images of one recording, if compression saves nothing.
     pub disk_artifact_bytes: u128,
+    /// The same with everything else in the file.
+    pub recording_file_bytes: u128,
     /// All recordings that can be unfinished at once, with their metadata.
     pub disk_total_bytes: u128,
     /// The memory shared with the camera process, which is a part of the peak.
@@ -140,6 +142,7 @@ impl Budget {
             safety_margin_bytes: margin,
             peak_memory_bytes: subtotal.checked_add(margin)?,
             disk_artifact_bytes: artifact,
+            recording_file_bytes: file,
             disk_total_bytes: file.checked_mul(capacity)?,
             shared_memory_bytes: shared,
             unknown_buffer_counts,
@@ -181,6 +184,15 @@ impl Budget {
         let shortage = Shortage::Disk {
             required_bytes: self.disk_total_bytes,
             available_bytes,
+        };
+        Some(shortage).filter(Shortage::is_real)
+    }
+
+    /// `limit_bytes` is that of [`file_size_limit`](crate::file_size_limit).
+    pub fn file_size_shortage(&self, limit_bytes: u64) -> Option<Shortage> {
+        let shortage = Shortage::FileSize {
+            required_bytes: self.recording_file_bytes,
+            available_bytes: limit_bytes,
         };
         Some(shortage).filter(Shortage::is_real)
     }
@@ -235,6 +247,11 @@ pub enum Shortage {
         required_bytes: u128,
         available_bytes: u64,
     },
+    /// The system lets this process write only smaller files.
+    FileSize {
+        required_bytes: u128,
+        available_bytes: u64,
+    },
 }
 
 impl Shortage {
@@ -244,6 +261,10 @@ impl Shortage {
             available_bytes,
         }
         | Self::Disk {
+            required_bytes,
+            available_bytes,
+        }
+        | Self::FileSize {
             required_bytes,
             available_bytes,
         }) = *self;
@@ -262,6 +283,14 @@ impl fmt::Display for Shortage {
                 required_bytes,
                 available_bytes,
             } => ("free disk space", required_bytes, available_bytes),
+            Self::FileSize {
+                required_bytes,
+                available_bytes,
+            } => (
+                "the limit for the size of a file",
+                required_bytes,
+                available_bytes,
+            ),
         };
         write!(
             f,

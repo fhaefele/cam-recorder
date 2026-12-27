@@ -6,7 +6,10 @@ use std::{
 };
 
 use cam_recorder_images::{AllocateError, FreeError, ImagePool, SlotLayout};
-use rustix::fs::{StatVfs, StatVfsMountFlags};
+use rustix::{
+    fs::{StatVfs, StatVfsMountFlags},
+    process::{Resource, getrlimit},
+};
 
 /// The measurements that a session depends on.
 pub trait System {
@@ -37,6 +40,12 @@ impl System for ThisMachine {
     fn free_disk_bytes(&self, directory: &Path) -> io::Result<u64> {
         usable_disk_bytes(&rustix::fs::statvfs(directory)?)
     }
+}
+
+/// The largest file that this process may write, or nothing without such a limit.
+/// `ulimit -f` and services set one.
+pub fn file_size_limit() -> Option<u64> {
+    getrlimit(Resource::Fsize).current
 }
 
 fn usable_disk_bytes(space: &StatVfs) -> io::Result<u64> {

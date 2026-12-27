@@ -396,6 +396,21 @@ fn a_limit_for_the_size_of_files_is_a_reason_like_a_full_disk() {
     // Only the session file and the log of this test.
     assert_eq!(fs::read_dir(session.directory.path()).unwrap().count(), 2);
 
+    // The small file of the probe fits, but no recording does.
+    let (output, _) = run_with_limit(&session, 1, &[], "", &check);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["output_access"]["status"], "ready");
+    assert_eq!(document["operations"]["record"]["status"], "failed");
+    let reasons = reasons(&document);
+    let expected = "record estimate exceeds the limit for the size of a file (";
+    let reason = reasons.iter().find(|reason| reason.starts_with(expected));
+    let reason = reason.unwrap_or_else(|| panic!("{reasons:?}"));
+    assert!(
+        reason.ends_with(" B required, 512 B available)"),
+        "{reason}"
+    );
+
     let full = [b'z'; 512];
     for arguments in [&["list"][..], &["--help"], &check] {
         let (output, log) = run_with_limit(&session, 1, &full, r#">>"$LOG""#, arguments);

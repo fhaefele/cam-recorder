@@ -13,5 +13,7 @@
 mod available;
 mod estimate;
 
-pub use available::{Available, MeasureError, ReplaceError, System, ThisMachine, replace_pool};
+pub use available::{
+    Available, MeasureError, ReplaceError, System, ThisMachine, file_size_limit, replace_pool,
+};
 pub use estimate::{Budget, CannotRecord, EstimateTooLarge, PoolTooLarge, Shortage, slot_layout};

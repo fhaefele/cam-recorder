@@ -9,7 +9,7 @@ use crate::{
     Cameras,
     session::{broken_timing, load_session},
 };
-use cam_recorder_budget::{MeasureError, ThisMachine};
+use cam_recorder_budget::{MeasureError, ThisMachine, file_size_limit};
 use cam_recorder_cli::{ColorArgument, console, path};
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::{Failure, Outcome, error_text};
@@ -124,7 +124,13 @@ fn check<'a>(
     let settings = session.session.settings();
     Ok(Report {
         session,
-        resources: Resources::new(settings, &hardware.buffer_counts, &ThisMachine, disk),
+        resources: Resources::new(
+            settings,
+            &hardware.buffer_counts,
+            &ThisMachine,
+            disk,
+            file_size_limit(),
+        ),
         broken_timing: broken_timing(session),
         comparisons: hardware.comparisons,
         not_found,
