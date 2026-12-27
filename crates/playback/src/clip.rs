@@ -211,17 +211,21 @@ impl Clip {
         self.file
     }
 
-    /// Nobody has written to the open file. It can have another name by now.
+    /// Nobody has written to the open file. It can be deleted by now.
     pub(crate) fn is_unchanged(&self) -> bool {
         let metadata = self.recording.file_metadata();
-        metadata.is_ok_and(|metadata| FileState::of(&metadata) == self.file)
+        metadata.is_ok_and(|metadata| self.file.is_still(&metadata))
     }
 
     /// Fails rather than return samples of another file or damaged ones.
     pub(crate) fn read_image(&self, camera: usize, image: u64) -> Result<Samples, String> {
-        self.recording
-            .read_image(camera, image)
-            .map_err(|error| error.to_string())
+        let samples = self.recording.read_image(camera, image);
+        let samples = samples.map_err(|error| error.to_string())?;
+        // The reader notices fewer changes.
+        if !self.is_unchanged() {
+            return Err("the recording changed after it was opened".into());
+        }
+        Ok(samples)
     }
 }
 

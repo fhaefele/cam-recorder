@@ -4,13 +4,16 @@ use std::{fs::Metadata, path::Path, time::SystemTime};
 
 /// Changes when the file is written to or replaced by another one.
 ///
-/// It stays the same only if somebody overwrites a file in place with content of
-/// the same length and sets back its time of modification.
+/// On Unix, a new name or other permissions count as a change too. On other
+/// systems it stays the same if somebody overwrites a file in place with content
+/// of the same length and sets back its time of modification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileState {
     file: system::File,
     bytes: u64,
     modified: Option<SystemTime>,
+    /// Of the content or of anything else about the file. Nobody can set it.
+    changed: Option<system::Time>,
 }
 
 impl FileState {
@@ -19,7 +22,18 @@ impl FileState {
             file: system::file(metadata),
             bytes: metadata.len(),
             modified: metadata.modified().ok(),
+            changed: system::changed(metadata),
         }
+    }
+
+    /// Whether an open file has the same content as before. If it has lost its last
+    /// name, that was the last change, and nobody can open it any more.
+    pub(crate) fn is_still(&self, metadata: &Metadata) -> bool {
+        let mut now = Self::of(metadata);
+        if system::is_deleted(metadata) {
+            now.changed = self.changed;
+        }
+        now == *self
     }
 }
 
@@ -40,9 +54,19 @@ mod system {
     /// Device and inode.
     pub(super) type File = (u64, u64);
     pub(super) type Identity = File;
+    /// Seconds and nanoseconds.
+    pub(super) type Time = (i64, i64);
 
     pub(super) fn file(metadata: &Metadata) -> File {
         (metadata.dev(), metadata.ino())
+    }
+
+    pub(super) fn changed(metadata: &Metadata) -> Option<Time> {
+        Some((metadata.ctime(), metadata.ctime_nsec()))
+    }
+
+    pub(super) fn is_deleted(metadata: &Metadata) -> bool {
+        metadata.nlink() == 0
     }
 
     pub(super) fn identity(_: &Path, metadata: &Metadata) -> Identity {
@@ -50,7 +74,7 @@ mod system {
     }
 }
 
-/// The number of a file is not available here.
+/// The number of a file and the time of its last change are not available here.
 #[cfg(not(unix))]
 mod system {
     use std::{
@@ -63,9 +87,18 @@ mod system {
     /// name seconds before.
     pub(super) type File = Option<SystemTime>;
     pub(super) type Identity = PathBuf;
+    pub(super) type Time = SystemTime;
 
     pub(super) fn file(metadata: &Metadata) -> File {
         metadata.created().ok()
+    }
+
+    pub(super) fn changed(_: &Metadata) -> Option<Time> {
+        None
+    }
+
+    pub(super) fn is_deleted(_: &Metadata) -> bool {
+        false
     }
 
     pub(super) fn identity(path: &Path, _: &Metadata) -> Identity {
