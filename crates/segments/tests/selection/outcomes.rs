@@ -792,7 +792,7 @@ fn a_failed_acknowledgement_makes_the_segment_invalid() {
         rig.groups(1);
         let ticket = rig.admit();
         let commitment = rig.commitment();
-        let _ = rig.selector.commit(ticket, commitment);
+        rig.selector.commit(ticket, commitment).unwrap();
         let (high, low) = (rig.switch(high), rig.switch(low));
         rig.selector.acknowledged_high(high).unwrap();
         rig.selector.acknowledged_low(low).unwrap();

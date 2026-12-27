@@ -2,7 +2,7 @@ use crate::{
     Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
     EndRefused, Group, Handoff, HandoffId, NoAcknowledgementExpected, NoFinalCounts, NotCleared,
     NotReady, NotRecording, Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome,
-    Slot, StillHeld, Ticket, TriggerRequest,
+    Slot, StillHeld, Ticket, TriggerRequest, UnknownTicket,
     acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
     publication::{Outstanding, Standing},
@@ -12,7 +12,7 @@ use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, 
 use cam_recorder_timing::{
     CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused, WrongBoundary,
 };
-use std::{collections::VecDeque, num::NonZeroU64};
+use std::{collections::VecDeque, num::NonZeroU64, sync::Arc};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -105,8 +105,8 @@ pub struct Selector<H> {
     capacity: NonZeroU64,
     auto_recovery: bool,
     phase: Phase,
-    /// A ticket is out.
-    deciding: bool,
+    /// The decision whose ticket is out.
+    deciding: Option<Arc<()>>,
     acquisition: Acquisition<H>,
     capture: Option<Capture<H>>,
     /// Segments whose capture ended, oldest first.
@@ -157,7 +157,7 @@ impl<H> Selector<H> {
             capacity,
             auto_recovery,
             phase: Phase::Open,
-            deciding: false,
+            deciding: None,
             capture: None,
             captured: VecDeque::new(),
             handed_over: Vec::new(),
@@ -350,8 +350,9 @@ impl<H> Selector<H> {
         match self.obstacle(Some(&request)) {
             Some(reason) => Admission::Refused(self.reject(request, reason, None, now)),
             None => {
-                self.deciding = true;
-                Admission::Admitted(Ticket { request })
+                let decision = Arc::new(());
+                self.deciding = Some(decision.clone());
+                Admission::Admitted(Ticket { request, decision })
             }
         }
     }
@@ -359,7 +360,7 @@ impl<H> Selector<H> {
     /// The first reason against a request. Without a request, one that is
     /// detected now.
     fn obstacle(&self, request: Option<&TriggerRequest>) -> Option<RejectionReason> {
-        if self.deciding {
+        if self.deciding.is_some() {
             return Some(RejectionReason::BoundaryProcessing);
         }
         if let Some(reason) = self.closed() {
@@ -409,16 +410,19 @@ impl<H> Selector<H> {
     /// Switch the acknowledgement output only after an accepted decision, and
     /// report both switches.
     #[must_use = "the request may still be rejected"]
-    pub fn commit(&mut self, ticket: Ticket, commitment: Commitment) -> Decision {
-        self.deciding = false;
-        let request = ticket.request;
+    pub fn commit(
+        &mut self,
+        ticket: Ticket,
+        commitment: Commitment,
+    ) -> Result<Decision, UnknownTicket> {
+        let request = self.take_back(ticket)?;
         let closed = match self.phase {
             // The fault was found while the queued groups were observed.
             Phase::Recovering { tuning: false } => Some(RejectionReason::ShuttingDown),
             _ => self.closed(),
         };
         if let Some(reason) = closed {
-            return self.reject(request, reason, None, commitment.decided_ns);
+            return Ok(self.reject(request, reason, None, commitment.decided_ns));
         }
         let is_ready = self.acquisition.is_ready();
         let boundary = self.acquisition.boundary.clone();
@@ -426,7 +430,7 @@ impl<H> Selector<H> {
             boundary.filter(|boundary| is_ready && boundary.group == commitment.boundary_group)
         else {
             let reason = RejectionReason::BoundaryUnavailable;
-            return self.reject(request, reason, None, commitment.decided_ns);
+            return Ok(self.reject(request, reason, None, commitment.decided_ns));
         };
 
         self.accepted += 1;
@@ -443,17 +447,31 @@ impl<H> Selector<H> {
             },
             self.acquisition.take_history(),
         ));
-        Decision::Accepted {
+        Ok(Decision::Accepted {
             segment: commitment.segment,
             boundary_committed_ns: commitment.committed_ns,
-        }
+        })
     }
 
     /// Gives up an admitted request.
-    pub fn refuse(&mut self, ticket: Ticket, obstacle: Obstacle, now: HostNanos) -> Decision {
-        self.deciding = false;
+    pub fn refuse(
+        &mut self,
+        ticket: Ticket,
+        obstacle: Obstacle,
+        now: HostNanos,
+    ) -> Result<Decision, UnknownTicket> {
+        let request = self.take_back(ticket)?;
         let (reason, error) = obstacle.into_reason();
-        self.reject(ticket.request, reason, error, now)
+        Ok(self.reject(request, reason, error, now))
+    }
+
+    fn take_back(&mut self, ticket: Ticket) -> Result<TriggerRequest, UnknownTicket> {
+        let own = self.deciding.as_ref();
+        if !own.is_some_and(|own| Arc::ptr_eq(own, &ticket.decision)) {
+            return Err(UnknownTicket(ticket));
+        }
+        self.deciding = None;
+        Ok(ticket.request)
     }
 
     fn reject(
@@ -775,7 +793,7 @@ impl<H> Selector<H> {
         if !matches!(self.phase, Phase::Tuning | Phase::Recovering { .. }) {
             return Err(RestartRefused::NotClosed);
         }
-        if self.deciding {
+        if self.deciding.is_some() {
             return Err(RestartRefused::RequestPending);
         }
         if !self.acquisition.evidence.pairing.has_ended() {
@@ -821,7 +839,7 @@ impl<H> Selector<H> {
             Phase::Tuning => Some(RejectionReason::Tuning),
             Phase::Open | Phase::Draining | Phase::Stopping => return Err(NotReady::NotClosed),
         };
-        if self.deciding {
+        if self.deciding.is_some() {
             return Err(NotReady::RequestPending);
         }
         if !self.acquisition.serves_new_segments() {

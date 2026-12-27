@@ -97,7 +97,7 @@ pub use group::{Boundary, Damage, DamageKind, FailedFrame, Frame, Group, Receive
 pub use publication::{Clearance, Handoff, HandoffId, NotCleared, Slot, StillHeld};
 pub use refusal::{EndRefused, NoAcknowledgementExpected, NotReady, NotRecording, RestartRefused};
 pub use rejection::{MAX_REJECTION_ROWS, MAX_REJECTION_TEXT_BYTES, Rejection, Rejections};
-pub use request::{Admission, Commitment, Obstacle, Route, Ticket, TriggerRequest};
+pub use request::{Admission, Commitment, Obstacle, Route, Ticket, TriggerRequest, UnknownTicket};
 pub use segment::{
     Acknowledgement, CameraFrames, OutputSwitch, Segment, SegmentOutcome, TriggerEvidence,
 };

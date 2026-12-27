@@ -80,7 +80,7 @@ impl Script {
                 };
                 let now = rig.now();
                 let ticket = self.ticket.take().unwrap();
-                rig.selector.refuse(ticket, obstacle, now)
+                rig.selector.refuse(ticket, obstacle, now).unwrap()
             }
             "low" => return rig.low(),
             "low-fails" => {
@@ -357,6 +357,34 @@ fn a_recovery_ends_only_with_a_free_slot() {
     rig.selector.abandon(slot).unwrap();
     rig.selector.reopen(now).unwrap();
     assert!(rig.selector.is_eligible());
+}
+
+/// Without a history the window of the first session could begin at any time.
+#[test]
+fn a_ticket_of_another_session_changes_nothing() {
+    let mut rig = Rig::new(2, 0, 2, 1);
+    let mut other = Rig::new(2, 0, 2, 1);
+    let own = rig.admit();
+    let ticket = other.admit();
+    let (commitment, now) = (rig.commitment(), rig.now());
+    let refused = rig.selector.commit(ticket, commitment.clone());
+    let UnknownTicket(ticket) = refused.unwrap_err();
+    let obstacle = Obstacle::BoundaryUnavailable;
+    let refused = rig.selector.refuse(ticket, obstacle.clone(), now);
+    let UnknownTicket(ticket) = refused.unwrap_err();
+    assert_eq!(answer(&rig.commit(own)), "accepted");
+    rig.low();
+
+    // Nor while the recording runs that it would replace.
+    rig.groups(1);
+    let commitment = rig.commitment();
+    let refused = rig.selector.commit(ticket, commitment);
+    let UnknownTicket(ticket) = refused.unwrap_err();
+    rig.groups(1);
+    let segment = rig.publish().0;
+    assert_eq!(segment.recording_number, 1);
+    assert_eq!(segment.rejections.rows, []);
+    assert_eq!(answer(&other.commit(ticket)), "accepted");
 }
 
 /// Late data of the running acquisition would count for the next one, and counts of

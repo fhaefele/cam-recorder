@@ -446,7 +446,7 @@ impl Rig {
     /// Switches the output to high if the request is accepted.
     pub fn commit(&mut self, ticket: Ticket) -> Decision {
         let commitment = self.commitment();
-        let decision = self.selector.commit(ticket, commitment);
+        let decision = self.selector.commit(ticket, commitment).unwrap();
         if let Decision::Accepted { .. } = decision {
             let high = self.switch(None);
             self.selector.acknowledged_high(high).unwrap();

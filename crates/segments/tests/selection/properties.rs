@@ -781,6 +781,7 @@ impl Session {
                 self.rig.selector.refuse(ticket, obstacle, decided)
             }
         };
+        let decision = decision.unwrap();
         if let Decision::Rejected { .. } = decision {
             assert!(
                 self.closed
