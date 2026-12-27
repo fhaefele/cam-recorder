@@ -25,7 +25,7 @@ use cam_recorder_timing::{
 };
 
 use crate::{
-    CapturedImage, Publication, SessionRecord, Written,
+    CapturedImage, Publication, SessionRecord, UnstorableSession, Written,
     probe::{Probe, Production},
     store::write_segment_with,
 };
@@ -97,15 +97,17 @@ pub fn hardware_id(camera: CameraName) -> String {
     format!("SYN-{}", ["RED", "GREEN", "BLUE", "GREY"][camera as usize])
 }
 
+const EXPOSURE_US: f64 = 1498.5;
+
 /// The cameras report values that differ a little from the requested ones.
-fn session_record(setup: &Setup) -> SessionRecord {
+pub fn session_record(setup: &Setup, exposure_us: f64) -> Result<SessionRecord, UnstorableSession> {
     let declared = DeclaredSession::parse(setup.toml().as_bytes()).unwrap();
     let requested = declared.with_directory(Path::new("/srv/takes")).unwrap();
     let settings = requested.settings();
     let cameras = settings.cameras.iter().map(|(&name, camera)| {
         let mut settings = camera.settings.clone();
         settings.gain_db = 0.24 + name as u8 as f64 / 1000.0;
-        settings.exposure_time_us = 1498.5;
+        settings.exposure_time_us = exposure_us;
         let pixel_format = setup.format;
         (
             camera.hardware_id.clone(),
@@ -121,7 +123,7 @@ fn session_record(setup: &Setup) -> SessionRecord {
         cameras: cameras.collect(),
     };
     let applied = requested.applied(&readback).unwrap();
-    SessionRecord::new(3, requested, applied).unwrap()
+    SessionRecord::new(3, requested, applied)
 }
 
 /// What a camera delivers for a group.
@@ -185,7 +187,7 @@ impl Rig {
     }
 
     pub fn in_directory(setup: Setup, directory: tempfile::TempDir) -> Self {
-        let session = session_record(&setup);
+        let session = session_record(&setup, EXPOSURE_US).unwrap();
         let settings = session.applied.settings();
         let shapes: BTreeMap<_, _> = settings
             .cameras
@@ -205,7 +207,7 @@ impl Rig {
         let ids = ids.map(|(camera, ..)| hardware_id(*camera));
         let capacity = NonZeroU64::new(setup.capacity.into()).unwrap();
         let rate = FrameRate::from_hz(1e9 / PERIOD_NS as f64).unwrap();
-        let timing = CameraTiming::new(1498.5, 3000.0).unwrap();
+        let timing = CameraTiming::new(EXPOSURE_US, 3000.0).unwrap();
         let start = AcquisitionStart {
             capture: CAPTURE,
             window: SegmentWindow::new(setup.pre, setup.post).unwrap(),

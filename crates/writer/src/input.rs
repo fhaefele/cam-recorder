@@ -1,7 +1,8 @@
 use std::{error::Error, fmt};
 
 use cam_recorder_config::{AppliedSession, RequestedSession};
-use cam_recorder_images::CameraImage;
+use cam_recorder_images::{CameraImage, ImageShape};
+use cam_recorder_recording::layout::{MAX_GROUP_BYTES, MAX_IMAGE_BYTES};
 use cam_recorder_timing::FrameRate;
 
 use crate::text::MAX_ATTRIBUTE_BYTES;
@@ -65,7 +66,30 @@ impl SessionRecord {
             let problem = format!("the revision {revision} of the settings is too large");
             return Err(UnstorableSession(problem));
         }
-        let rate = FrameRate::from_hz(applied.settings().hardware.frame_rate_hz)
+        let settings = applied.settings();
+        let timing = settings.check_timing();
+        timing.map_err(|error| UnstorableSession(error.to_string()))?;
+        let mut group_bytes = 0;
+        for (camera, declared) in &settings.cameras {
+            let region = declared.settings.readout_region;
+            let shape = ImageShape::new(region, settings.pixel_format)
+                .map_err(|error| UnstorableSession(format!("{camera}: {error}")))?;
+            let bytes = shape.bytes() as u64;
+            if bytes > MAX_IMAGE_BYTES {
+                return Err(UnstorableSession(format!(
+                    "an image of {camera} takes {bytes} bytes, but a recording can only hold \
+                     {MAX_IMAGE_BYTES}"
+                )));
+            }
+            group_bytes += bytes;
+        }
+        if group_bytes > MAX_GROUP_BYTES {
+            return Err(UnstorableSession(format!(
+                "one image of every camera takes {group_bytes} bytes together, but a recording \
+                 can only hold {MAX_GROUP_BYTES}"
+            )));
+        }
+        let rate = FrameRate::from_hz(settings.hardware.frame_rate_hz)
             .map_err(|error| UnstorableSession(error.to_string()))?;
         Ok(Self {
             revision,

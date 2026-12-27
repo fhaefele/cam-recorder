@@ -4,6 +4,11 @@
 //! recorded. So it reports every name that is not listed here: it can be a
 //! listed one that was damaged.
 
+/// The largest image that is read. No recording can be stored with larger ones.
+pub const MAX_IMAGE_BYTES: u64 = 32 << 20;
+/// The same for one image of every camera together.
+pub const MAX_GROUP_BYTES: u64 = 2 * MAX_IMAGE_BYTES;
+
 /// The type of a column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Column {

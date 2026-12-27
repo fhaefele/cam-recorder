@@ -9,9 +9,9 @@ use crate::{
         StoredImages, StoredJson, Trigger,
     },
     findings::Impact,
-    images::{self, Images, MAX_FRAME_BYTES},
+    images::{self, Images},
     json,
-    layout::{self, Column},
+    layout::{self, Column, MAX_GROUP_BYTES},
     loader::{DictionaryColumn, Loader, MAX_ROWS},
     session_file, timeline,
     value::{Attributes, Value},
@@ -21,8 +21,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 const VIDEO: &str = "/Video";
-/// One image of every camera.
-const MAX_GROUP_BYTES: u64 = 2 * MAX_FRAME_BYTES;
 const MAX_ID_CHARACTERS: usize = 512;
 
 /// Reads everything but the images of an indexed file that has the marker of a

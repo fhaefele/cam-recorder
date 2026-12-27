@@ -10,7 +10,7 @@ use cam_recorder_output::SegmentReservation;
 use cam_recorder_recording::{Compression, Playback, Recording, Samples};
 use cam_recorder_segments::{DamageKind, Handoff, Route, TriggerRequest};
 
-use super::rig::{Delivered, Rig, Setup, damage, hardware_id, sample};
+use super::rig::{Delivered, Rig, Setup, damage, hardware_id, sample, session_record};
 use crate::{CapturedImage, Publication, probe::Production};
 
 pub const ONE: CameraName = CameraName::Camera1;
@@ -139,6 +139,27 @@ fn the_time_of_the_trigger_is_that_of_the_last_frame_before_it() {
     assert_eq!(stored, i128::from(*last.iter().max().unwrap()));
     let trigger = &contents.trigger.as_ref().unwrap().attributes;
     assert!(trigger.integer("request_detected_ns").unwrap() < stored);
+}
+
+/// Nothing is lost yet when these are refused.
+#[test]
+fn a_session_of_which_no_recording_can_be_stored_is_refused() {
+    use CameraName::*;
+    let refused = |cameras: &[CameraName], (width, height), format, exposure_us| {
+        let mut setup = Setup::with(format);
+        setup.cameras = cameras.iter().map(|&name| (name, width, height)).collect();
+        let error = session_record(&setup, exposure_us).err();
+        error.map_or(String::new(), |error| error.to_string())
+    };
+    let (two, three) = ([Camera1, Camera2], [Camera1, Camera2, Camera3]);
+    let (mono8, mono12) = (PixelFormat::Mono8, PixelFormat::Mono12);
+    assert_eq!(refused(&two, (5120, 5120), mono8, 1500.0), "");
+    let error = refused(&three, (4096, 3000), mono12, 1500.0);
+    assert!(error.contains("73728000 bytes together"), "{error}");
+    let error = refused(&two, (5328, 4608), mono12, 1500.0);
+    assert!(error.contains("an image of camera1 takes"), "{error}");
+    let error = refused(&two, (24, 260), mono8, 9000.0);
+    assert!(error.contains("exposure"), "{error}");
 }
 
 #[test]
