@@ -1,8 +1,10 @@
 //! The command owns the board lock, terminal and log around a recording session.
 
 use super::{
+    budget::RecoveryBudget,
     log::Log,
     readback,
+    recovery::Recovery,
     startup::{self, Space},
 };
 use crate::{
@@ -10,8 +12,8 @@ use crate::{
     check::compare,
     hardware::{problem, unknown_outputs},
 };
-use cam_recorder_camera_protocol::{Inventory, OpenRequest, Opened};
-use cam_recorder_camera_supervisor::{CameraProcess, Event, Outputs, Supervisor};
+use cam_recorder_camera_protocol::{ExitReason, Inventory, OpenRequest, Opened};
+use cam_recorder_camera_supervisor::{CameraProcess, End, Event, Exit, Outputs, Supervisor};
 use cam_recorder_config::{KeyboardBinding, LoadedSession, RequestedSession};
 use cam_recorder_events::{
     CleanupFailure, CleanupStage, ErrorType, EventBody, RecordStatus, SessionStart, error_text,
@@ -119,9 +121,9 @@ fn search(
         &output,
         searched.found.is_err() || searched.outputs.is_some(),
     );
-    let found = controls
-        .check()
-        .and_then(|()| searched.found.map_err(RecordError::from));
+    // A stop can arrive while a failed search is releasing the board.
+    // Keep that result even when a separate cleanup made the outputs safe.
+    let found = searched.found.map_err(RecordError::from);
     if let Some(reason) = searched.outputs {
         let mut error = found.err().unwrap_or_else(|| hardware(""));
         error.reason = [error.reason, reason]
@@ -132,6 +134,7 @@ fn search(
         return Err(error);
     }
     let inventory = found?;
+    controls.check()?;
     let findings = compare(loaded.session.settings(), &inventory);
     let loaded = loaded.clone();
     let space = controls.step("check-output", move || Space::check(&loaded, findings))?;
@@ -157,7 +160,6 @@ pub(crate) fn record(
         run_directory: run.path().display().to_string(),
     }));
     log.emit(preflight.space.event());
-    let recovery = loaded.session.settings().recording.auto_recovery;
     // Retain the last evidence across an unwind, even after capture and before
     // the session has produced its summary.
     let mut outputs = Outputs::Untouched;
@@ -179,6 +181,22 @@ pub(crate) fn record(
             if let Some(end) = supervisor.settle() {
                 log.status.camera_output(&end.output.text, true);
                 warning = problem(end);
+                if let Some(reason) = &end.exit_error {
+                    startup_hardware_failure(&mut error, reason);
+                }
+                if let Some(EventBody::CleanupFailure(failure)) = end
+                    .report
+                    .as_ref()
+                    .ok()
+                    .and_then(super::log::release_failure)
+                {
+                    let reason = format!(
+                        "could not release the board during cleanup: {}",
+                        failure.message
+                    );
+                    startup_hardware_failure(&mut error, &reason);
+                    log.emit(EventBody::CleanupFailure(failure));
+                }
                 outputs = if end.outputs_are_safe() {
                     Outputs::Safe
                 } else {
@@ -187,23 +205,21 @@ pub(crate) fn record(
             }
             if outputs == Outputs::Unknown {
                 let message = warning.unwrap_or_else(unknown_outputs);
-                error.reason = format!("{message}. {}", error.reason);
+                startup_hardware_failure(&mut error, &message);
                 log.emit(unsafe_outputs(message));
             }
             log.failed(&error);
             (None, Err(error))
         }
         Ok(report) => {
-            let finished = outcome(
-                report.outcome,
-                &mut log,
-                &controls,
-                report.run.as_ref(),
-                recovery,
-            );
+            let finished = outcome(report.outcome, &mut log, &controls, report.run.as_ref());
             (report.run, finished)
         }
     };
+    // Keep serving Live until the disk has confirmed the session files.
+    log.live
+        .retiring(cam_recorder_session::Disposition::Stopping);
+    let live = std::mem::replace(&mut log.live, super::live::Live::new());
     match log.close(run, outputs) {
         Ok(true) => {
             if let Ok(session) = &mut finished {
@@ -212,11 +228,106 @@ pub(crate) fn record(
         }
         Ok(false) => {}
         Err(error) => match &mut finished {
-            Ok(_) => return Err(error),
+            Ok(_) => finished = Err(error),
             Err(first) => first.reason.push_str(&format!("; {}", error.reason)),
         },
     }
+    if let Some(failure) = live.stop(status, &finished) {
+        // The last log event must remain shutdown-complete.
+        status.warning(&failure.message);
+    }
     finished
+}
+
+/// Keep the reason for stopping, but a failed hardware operation is no
+/// longer a routine cancellation.
+fn startup_hardware_failure(error: &mut RecordError, reason: &str) {
+    if error.problem == RecordProblem::Interrupted {
+        error.reason = cam_recorder_events::Failure::from(error.clone()).to_string();
+        error.problem = RecordProblem::Hardware;
+    }
+    if error.reason.is_empty() {
+        error.reason.push_str(reason);
+    } else {
+        error.reason = format!("{reason}; {}", error.reason);
+    }
+}
+
+fn interrupted_end(error: &mut RecordError, end: &End, aborted: bool) {
+    if error.problem != RecordProblem::Interrupted {
+        return;
+    }
+    // A stop can win the race with a reply that was already in the socket.
+    for event in &end.events {
+        if let Event::Opened(Err(reason)) = event {
+            startup_hardware_failure(error, &reason.to_string());
+        }
+    }
+    if let Some(EventBody::CleanupFailure(failure)) =
+        end.release.as_ref().and_then(super::log::close_failure)
+    {
+        startup_hardware_failure(error, &failure.message);
+    }
+    // The abort drain does not report EOF as a failure. Any failure
+    // recorded here preceded the deliberate kill.
+    if let Some(failure) = &end.failure {
+        startup_hardware_failure(error, &failure.to_string());
+    }
+    let killed = aborted && end.exit == Exit::Signal(rustix::process::Signal::KILL.as_raw());
+    if !killed && end.exit != Exit::Reason(ExitReason::Finished) {
+        startup_hardware_failure(error, &end.exit.to_string());
+    }
+}
+
+#[test]
+fn interrupting_startup_keeps_a_queued_open_error_or_failed_close() {
+    use cam_recorder_camera_protocol::{CameraError, ReleaseReport};
+    let cancellation = || RecordError::new(RecordProblem::Interrupted, "");
+    let mut end = End {
+        launch: Default::default(),
+        failure: None,
+        exit: Exit::Signal(rustix::process::Signal::KILL.as_raw()),
+        outputs: Outputs::Unknown,
+        release: None,
+        events: Vec::new(),
+        pool: None,
+        output: Default::default(),
+    };
+    let mut error = cancellation();
+    interrupted_end(&mut error, &end, true);
+    assert_eq!(error.problem, RecordProblem::Interrupted);
+    end.events
+        .push(Event::Opened(Err(CameraError::failed("open failed"))));
+    interrupted_end(&mut error, &end, true);
+    assert_eq!(error.problem, RecordProblem::Hardware);
+    assert!(error.reason.contains("open failed"));
+
+    let mut error = cancellation();
+    end.events.clear();
+    end.failure = Some(cam_recorder_camera_supervisor::Failure::Ended);
+    interrupted_end(&mut error, &end, true);
+    assert_eq!(error.problem, RecordProblem::Hardware);
+
+    let mut error = cancellation();
+    end.failure = Some(cam_recorder_camera_supervisor::Failure::WrongMessage(
+        "contradictory opening".into(),
+    ));
+    interrupted_end(&mut error, &end, true);
+    assert_eq!(error.problem, RecordProblem::Hardware);
+    assert!(error.reason.contains("contradictory opening"));
+
+    let mut error = cancellation();
+    end.failure = None;
+    end.exit = Exit::Reason(ExitReason::Finished);
+    end.outputs = Outputs::Safe;
+    end.release = Some(ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Err(CameraError::failed("still held")),
+    });
+    interrupted_end(&mut error, &end, false);
+    assert_eq!(error.problem, RecordProblem::Hardware);
+    assert!(error.reason.contains("still held"));
 }
 
 #[test]
@@ -229,7 +340,7 @@ fn the_recorder_names_a_panic_only_once() {
     );
 }
 
-fn unsafe_outputs(message: String) -> EventBody {
+pub(super) fn unsafe_outputs(message: String) -> EventBody {
     EventBody::CleanupFailure(CleanupFailure {
         stage: CleanupStage::HardwareClose,
         error_type: ErrorType::Hardware,
@@ -242,11 +353,7 @@ fn outcome(
     log: &mut Log<'_>,
     controls: &Controls<'_>,
     run: Option<&RunDirectory>,
-    recovery: bool,
 ) -> Result<FinishedSession> {
-    for notice in outcome.notices {
-        log.notice(notice);
-    }
     let Some(problem) = outcome.problem else {
         if !log.armed && controls.signals.is_stopping() {
             return Err(controls.interrupted());
@@ -275,11 +382,6 @@ fn outcome(
             sentence(&mut reason, &format!("Unfinished recording: {path}"));
         }
     }
-    if recovery && kind == RecordProblem::Acquisition {
-        let notice = "Automatic recovery is not available. The session ended at the fault.";
-        log.notice(notice);
-        sentence(&mut reason, notice);
-    }
     Err(RecordError::new(kind, reason))
 }
 
@@ -303,44 +405,71 @@ fn capture(
     controls.check()?;
     let mut process = supervisor.start().map_err(hardware)?;
     controls.check()?;
-    process
-        .open(OpenRequest::from(loaded.session.settings()))
-        .map_err(hardware)?;
+    let request = OpenRequest::from(loaded.session.settings());
+    let budget = RecoveryBudget::new(MonotonicNanos::now().0);
+    process.open(request).map_err(hardware)?;
     *outputs = Outputs::Unknown;
-    let Preflight { space, inventory } = preflight;
+    let Preflight {
+        mut space,
+        inventory,
+    } = preflight;
+    let preview_warning = space.preview_warning.take();
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
     let opened = match wait_for_cameras(&mut process, controls, &loaded.session, &inventory) {
         Ok(opened) => opened,
-        Err(error) => {
-            // An unanswered open can wait for the full driver timeout. Dropping
-            // the process kills it and the supervisor starts a cleanup instead.
-            if error.problem == RecordProblem::Interrupted {
-                log.status.camera_output(&process.output().text, false);
+        Err(mut error) => {
+            // Abort an unanswered open without waiting for its full driver timeout.
+            let end = if error.problem == RecordProblem::Interrupted {
+                let end = process.abort();
+                interrupted_end(&mut error, &end, true);
+                end
             } else {
-                let end = process.finish();
-                *outputs = end.outputs;
+                process.finish()
+            };
+            *outputs = end.outputs;
+            if error.problem == RecordProblem::Interrupted {
+                log.status.camera_output(&end.output.text, false);
+            } else {
                 log.end(&end, true);
             }
             return Err(error);
         }
     };
-    let ready = prepare(&mut process, loaded, run, opened, pool, controls, log);
+    let ready = prepare(
+        &mut process,
+        loaded.clone(),
+        run,
+        opened,
+        pool,
+        controls,
+        log,
+    );
     let Ready {
         run,
         plan,
-        events,
+        mut events,
         binding,
+        facts,
+        settings,
     } = match ready {
         Ok(ready) => ready,
-        Err(error) => {
+        Err(mut error) => {
             let end = process.finish();
             *outputs = end.outputs;
+            interrupted_end(&mut error, &end, false);
             log.end(&end, error.problem != RecordProblem::Interrupted);
             return Err(error);
         }
     };
+    // Give the recording workers first claim on the available threads.
+    let directory = run.path().to_owned();
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
+    session.enable_recovery();
+    session
+        .sink_mut()
+        .live
+        .start(settings, &directory, preview_warning, &mut events);
     for event in events {
         session.announce(event);
     }
@@ -359,16 +488,14 @@ fn capture(
         }
     };
     let ended = session.capture_with_signals(process, &controls.inputs, controls.signals);
-    *outputs = ended.process.outputs;
-    let cleanup = supervisor.settle();
-    // The operator may need to switch something off even while writers are stuck.
-    if let Some(message) = cleanup.and_then(problem) {
-        session.announce(unsafe_outputs(message));
-    }
+    let mut recovery = Recovery {
+        budget,
+        loaded,
+        facts,
+    };
+    recovery.run(&mut session, supervisor, controls, outputs, ended);
     let mut wait = Saving::default();
-    let report = session.finish_until(&ended, cleanup, |log, count| {
-        wait.give_up(log, count, controls)
-    });
+    let mut report = session.finish_retired_until(|log, count| wait.give_up(log, count, controls));
     // Keyboard also restores the terminal on unwind, with the same time limit.
     if let Some(keyboard) = keyboard
         && let Err(error) = keyboard.close()
@@ -379,10 +506,8 @@ fn capture(
             message: error_text(&error),
         }));
     }
-    log.end(&ended.process, report.outcome.problem.is_some());
-    if let Some(end) = cleanup {
-        log.status
-            .camera_output(&end.output.text, !end.outputs_are_safe());
+    for notice in report.outcome.notices.drain(..) {
+        log.notice(notice);
     }
     Ok(report)
 }
@@ -436,6 +561,8 @@ struct Ready {
     plan: Plan,
     events: Vec<EventBody>,
     binding: Option<KeyboardBinding>,
+    facts: startup::Facts,
+    settings: cam_recorder_config::Settings,
 }
 
 fn prepare(
@@ -449,7 +576,8 @@ fn prepare(
 ) -> Result<Ready> {
     let pool = controls.wait(pool)?;
     let applied = startup::read_back(&loaded, &opened, &pool)?;
-    let recording = &applied.settings().recording;
+    let settings = applied.settings().clone();
+    let recording = &settings.recording;
     let binding = recording
         .keyboard_enabled
         .then(|| recording.keyboard_binding.clone());
@@ -460,7 +588,12 @@ fn prepare(
         log.notice(warning);
     }
     process.hand_over(pool).map_err(hardware)?;
-    let (run, plan, events) = controls.step("save-settings", move || {
+    let startup::Saved {
+        run,
+        plan,
+        events,
+        facts,
+    } = controls.step("save-settings", move || {
         startup::save(run, loaded, opened, applied)
     })?;
     Ok(Ready {
@@ -468,6 +601,8 @@ fn prepare(
         plan,
         events,
         binding,
+        facts,
+        settings,
     })
 }
 

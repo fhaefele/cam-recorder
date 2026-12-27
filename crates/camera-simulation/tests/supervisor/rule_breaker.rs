@@ -74,6 +74,31 @@ fn is_started_as_a_camera_process() {
                 });
             }
         }
+        "input failed before opening" | "input while start pending" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            if case == "input while start pending" {
+                assert_eq!(next(), ToCameras::TakePool { handover: 1 });
+                CameraPool::receive_from(&socket).unwrap();
+                send(FromCameras::PoolTaken { handover: 1 });
+                assert!(matches!(next(), ToCameras::Grants(_)));
+                assert!(matches!(next(), ToCameras::Start(1, _)));
+            }
+            let error = CameraError::failed("input unavailable");
+            send(FromCameras::InputFailed(1, error));
+            send(FromCameras::Opened(Ok(opened())));
+        }
+        "fault after missing cameras" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Err(CameraError::CamerasMissing {
+                missing: vec!["synthetic".into()],
+            }
+            .into())));
+            assert_eq!(next(), ToCameras::Close);
+            let error = CameraError::failed("capture failed");
+            send(FromCameras::Fault(1, error.into()));
+            send(FromCameras::Closed(Some(safe())));
+            return;
+        }
         "refuses then denies the board"
         | "differs then denies the board"
         | "missing then denies the board" => {
@@ -495,6 +520,43 @@ fn a_process_that_closes_unasked_is_a_failure_although_it_goes_on() {
     let end = process.finish();
     assert_eq!(end.exit, Exit::Signal(9));
     assert_eq!(end.outputs, Outputs::Safe);
+}
+
+#[test]
+fn capture_reports_require_a_successful_open_even_while_closing() {
+    let bench = Bench::new();
+    for case in [
+        "input failed before opening",
+        "input while start pending",
+        "fault after missing cameras",
+    ] {
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
+        let mut process = supervisor.start().unwrap();
+        process.open(request(2)).unwrap();
+        if case == "input while start pending" {
+            // A valid capture ID alone does not permit reports during open.
+            process.hand_over(pool(layout(), 2)).unwrap();
+            process.start_capture(START).unwrap();
+        }
+        let reply = next(&mut process);
+        if case != "fault after missing cameras" {
+            assert!(matches!(reply, Err(Failure::WrongMessage(_))), "{reply:?}");
+            assert!(matches!(next(&mut process), Err(Failure::WrongMessage(_))));
+        } else {
+            assert!(matches!(
+                reply,
+                Ok(Event::Opened(Err(CameraError::CamerasMissing { .. })))
+            ));
+        }
+        let end = process.finish();
+        assert!(
+            matches!(end.failure, Some(Failure::WrongMessage(_))),
+            "{case}"
+        );
+        assert_eq!(end.outputs, Outputs::Unknown);
+        assert!(end.release.is_none());
+        assert!(supervisor.settle().is_some());
+    }
 }
 
 /// None of the reports counts then.

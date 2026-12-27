@@ -431,3 +431,127 @@ fn the_last_images_are_not_live_even_when_they_arrive_with_the_outcome() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_new_generation_clears_the_view_and_discards_late_decodes_and_answers() {
+    replace_cameras_during_decode(false);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_new_generation_keeps_the_warning_until_the_decoder_recovers() {
+    replace_cameras_during_decode(true);
+}
+
+fn replace_cameras_during_decode(wait_for_timeout: bool) {
+    use crate::{
+        recorder::PATIENCE,
+        simulation::{Cameras, settings},
+    };
+    use cam_recorder_preview::{Generation, Preview};
+    use std::time::Instant;
+
+    let first = settings(&SMALL, PixelFormat::Mono8, 200, "port = 0");
+    let mut started = Preview::start(&first, "/run".as_ref()).ok().unwrap();
+    let mut browser = Chromium::start();
+    browser.prepare(TOOLS);
+    browser.open(&format!("{}?panel=adjustments", started.preview.url()));
+    let mut offer_until = |browser: &mut Chromium,
+                           generation,
+                           images: &cam_recorder_images::ImageLease,
+                           condition| {
+        let start = Instant::now();
+        while browser.run(condition) != true {
+            assert!(start.elapsed() < PATIENCE, "{condition}");
+            started.feed.offer_for(generation, images, Instant::now());
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let old = Cameras::new(&first, 1).group(|_, _, _| 77).unwrap();
+    offer_until(
+        &mut browser,
+        Generation::INITIAL,
+        &old,
+        "document.querySelectorAll('.card canvas:not([hidden])').length === 2",
+    );
+    browser.click(".card:nth-child(2) .view");
+    browser.click("#native");
+    browser.run(
+        "fetch('/api/live?client=late').then(r => r.arrayBuffer()).then(b => { window.old = b; })",
+    );
+    browser.run("window.stuck = []; 0");
+    offer_until(
+        &mut browser,
+        Generation::INITIAL,
+        &old,
+        "window.stuck.length === 2",
+    );
+    let warning = all_gaps_have("does not decode the images");
+    if wait_for_timeout {
+        browser.wait_for(&warning);
+    }
+
+    // Same names, but a different orientation even for the image of unchanged size.
+    let cameras = [(1, 64, 48, 90), (2, 32, 16, 180), (4, 32, 32, 0)];
+    let next = settings(&cameras, PixelFormat::Mono12, 200, "");
+    let generation = started.preview.replace(&next);
+    browser.wait_for("document.querySelectorAll('.card').length === 3");
+    assert_eq!(browser.run(SHOWN), json!([null, null, null]));
+    if wait_for_timeout {
+        assert_eq!(browser.run(&warning), true);
+    }
+    assert_eq!(text(&mut browser, "#adjusted-camera"), "camera2");
+    assert_eq!(
+        browser.run("document.querySelector('#native').ariaPressed"),
+        "true"
+    );
+    assert_eq!(
+        browser.run(
+            "document.querySelector('#histogram').getContext('2d')
+        .getImageData(0,0,256,48).data.some(Boolean)"
+        ),
+        false
+    );
+    browser.run(
+        "window.draws = 0; window.released = 0;
+        const draw = CanvasRenderingContext2D.prototype.drawImage;
+        CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+          window.draws++; return draw.apply(this, args);
+        };
+        const close = ImageBitmap.prototype.close;
+        ImageBitmap.prototype.close = function () { window.released++; close.call(this); };
+        for (const go of window.stuck) go(); window.stuck = null",
+    );
+    browser.wait_for("window.released === 2");
+    assert_eq!(browser.run("window.draws"), 0);
+
+    // Replay a complete old packet, including its descriptions.
+    browser.run(
+        "window.cards = [...document.querySelectorAll('.card')];
+        window.replayed = 0;
+        window.answer = () => { window.replayed++; return new Response(window.old); }; 0",
+    );
+    browser.wait_for("window.replayed >= 2");
+    assert_eq!(
+        browser.run("window.cards.every(card => card.isConnected)"),
+        true
+    );
+    browser.run("window.answer = null");
+    let new = Cameras::new(&next, 1)
+        .group(|_, x, _| (100 + x as u16) << 4)
+        .unwrap();
+    offer_until(
+        &mut browser,
+        generation,
+        &new,
+        "document.querySelectorAll('.card canvas:not([hidden])').length === 3
+         && !document.querySelector('.card .gap:not([hidden])')",
+    );
+    let shown = browser.run(SHOWN);
+    assert_eq!(shown[0]["width"], 48);
+    assert_eq!(shown[0]["height"], 64);
+    assert_eq!(shown[0]["samples"][48], 101);
+    assert_eq!(shown[1]["samples"][0], 131);
+    assert_eq!(shown[2]["samples"][0], 100);
+}

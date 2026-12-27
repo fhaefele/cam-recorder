@@ -23,6 +23,7 @@ pub(super) struct Troubles {
     pub fault: Option<Trouble>,
     /// The first trouble while the session was shut down.
     shutdown: Option<Trouble>,
+    writer_error: Option<String>,
 }
 
 impl Troubles {
@@ -68,6 +69,37 @@ impl Troubles {
             outcome,
             reason: format!("the session stopped because {what} could not be written"),
         });
+    }
+
+    /// A writer can report its error before or after recovery fails.
+    pub fn writer_failed(&mut self, message: &str) {
+        self.writer_error.get_or_insert_with(|| message.to_owned());
+    }
+
+    /// The summary confirms that a recording could not be published. Keep the
+    /// first writer error and the reason recovery ended, whichever came first.
+    pub fn publication_failed(&mut self) {
+        self.stop_with(&StopReason::WriterFailure);
+        let Some(publication) = &mut self.publication else {
+            return;
+        };
+        let reason = &mut publication.reason;
+        if let Some(message) = &self.writer_error
+            && !reason.contains(message)
+        {
+            reason.push_str(": ");
+            reason.push_str(message);
+        }
+        let recovery = [&self.stop, &self.error]
+            .into_iter()
+            .flatten()
+            .find(|other| other.outcome == Outcome::AcquisitionFailed);
+        if let Some(other) = recovery
+            && !reason.contains(&other.reason)
+        {
+            reason.push_str(". ");
+            reason.push_str(&other.reason);
+        }
     }
 
     /// No later recovery makes up for one that the session gave up.

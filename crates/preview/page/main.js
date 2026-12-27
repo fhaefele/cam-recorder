@@ -31,7 +31,12 @@ const connection = new Connection({
     };
   },
   changed(newState) {
-    if (state === null) stage.open(newState.cameras);
+    if (state?.generation !== newState.generation) {
+      const selected = stage.selected;
+      stage.open(newState.cameras);
+      if (newState.cameras.some(camera => camera.name === selected)) stage.select(selected);
+      display.clear();
+    }
     state = newState;
     display.update(state.display, state.version);
     warnings.update(state.status?.warnings ?? [], state.status?.omitted_warnings ?? 0);
@@ -46,7 +51,8 @@ const connection = new Connection({
 });
 
 async function sendDisplay(camera, settings) {
-  const fields = new URLSearchParams({session: connection.session, camera, settings: JSON.stringify(settings)});
+  const {session, generation} = connection;
+  const fields = new URLSearchParams({session, generation, camera, settings: JSON.stringify(settings)});
   const options = {method: 'POST', signal: AbortSignal.timeout(5000)};
   let response;
   let answer;

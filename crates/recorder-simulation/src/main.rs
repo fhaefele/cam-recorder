@@ -268,7 +268,7 @@ fn main() -> ExitCode {
         };
         let board = env::var_os("BOARD").unwrap_or_default();
         let mut cameras = ConnectedCameras::with(program, board.into());
-        return cam_recorder::run(&arguments, &mut cameras);
+        return cameras.run(&arguments);
     }
     let scenario = Scenario(env::var("SIMULATION").unwrap_or_default());
     // Such as a library that has much to do before the process can end.

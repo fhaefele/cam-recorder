@@ -121,6 +121,7 @@ fn spawn_timeout() -> io::Error {
 pub struct Child {
     process: std::process::Child,
     id: Pid,
+    role: Role,
     output: OutputReader,
     exit: Option<Exit>,
 }
@@ -132,6 +133,7 @@ impl Child {
         program: &CameraProgram,
         role: Role,
         device: &Arc<File>,
+        barrier: Option<Arc<io::PipeWriter>>,
         deadline: Instant,
     ) -> Result<(Self, UnixStream), (io::Error, Option<Stuck>)> {
         let (program, device) = (program.clone(), Arc::clone(device));
@@ -141,7 +143,7 @@ impl Child {
         let worker = thread::Builder::new()
             .name("start cameras".into())
             .spawn(move || {
-                let started = Self::start(&program, role, &device);
+                let started = Self::start(&program, role, &device, barrier);
                 if let Err(mpsc::SendError(Ok((mut child, socket)))) = send.send(started) {
                     drop(socket);
                     child.kill(LAST_ATTEMPT);
@@ -170,6 +172,7 @@ impl Child {
         program: &CameraProgram,
         role: Role,
         device: &Arc<File>,
+        barrier: Option<Arc<io::PipeWriter>>,
     ) -> io::Result<(Self, UnixStream)> {
         let (socket, theirs) = UnixStream::pair()?;
         let (reader, writer) = pipe()?;
@@ -185,6 +188,9 @@ impl Child {
         let device = Arc::clone(device);
         let prepare = move || {
             separate()?;
+            if let Some(writer) = &barrier {
+                fcntl_setfd(&**writer, FdFlags::empty())?;
+            }
             Ok(fcntl_setfd(&*device, FdFlags::empty())?)
         };
         // SAFETY: The closure only makes system calls, which are allowed between
@@ -199,6 +205,7 @@ impl Child {
         drop(command);
         let child = Self {
             id: Pid::from_child(&process),
+            role,
             process,
             output,
             exit: None,
@@ -275,8 +282,27 @@ impl Child {
         self.wait(limit)
     }
 
+    /// Only a live, unreaped child is ever reported to the keeper.
+    pub fn announce_cleanup(&self, keeper: &crate::Keeper) {
+        debug_assert_eq!(self.role, Role::CleanUp);
+        keeper.cleaning(self.id);
+    }
+
     /// Exchanges the versions.
-    pub fn greet(&self, socket: &UnixStream, deadline: Instant) -> Result<(), GreetError> {
+    pub fn greet(
+        &self,
+        socket: &UnixStream,
+        deadline: Instant,
+        keeper: Option<&crate::Keeper>,
+    ) -> Result<(), GreetError> {
+        if let Some(keeper) = keeper {
+            keeper
+                .watch(self.id, self.role, deadline)
+                .map_err(GreetError::Keeper)?;
+        }
+        if Instant::now() >= deadline {
+            return Err(GreetError::NoAnswer);
+        }
         let mut bytes = [0; Hello::BYTES];
         // A program that ended already may still have left its version, which says
         // more than this error.
@@ -297,8 +323,10 @@ impl Child {
         let message = next(deadline).ok().flatten();
         let rest = deadline.saturating_duration_since(Instant::now());
         let mut exit = self.wait(rest);
-        let timed_out = exit == Exit::StillRunning;
-        if timed_out {
+        // A final poll after the deadline, or a race with kill, can still
+        // observe a normal exit. Neither establishes timely completion.
+        let timed_out = exit == Exit::StillRunning || Instant::now() >= deadline;
+        if exit == Exit::StillRunning {
             exit = self.kill(kill);
         }
         // The connection has ended with the process.
@@ -337,7 +365,7 @@ impl Drop for Child {
 }
 
 /// Runs in the new process before the program.
-fn separate() -> io::Result<()> {
+pub(super) fn separate() -> io::Result<()> {
     // Without the terminal of the recorder, a Ctrl-C there does not end the
     // cameras in the middle of a recording.
     setsid()?;
@@ -360,12 +388,16 @@ fn separate() -> io::Result<()> {
 pub struct Report {
     pub message: Option<FromCameras>,
     is_contradicted: bool,
-    timed_out: bool,
+    pub timed_out: bool,
     pub exit: Exit,
 }
 
 impl Report {
-    /// Why there is no message, for the operator.
+    pub fn finished(&self) -> bool {
+        !self.timed_out && self.exit == Exit::Reason(ExitReason::Finished)
+    }
+
+    /// Why the operation failed, even if a report arrived.
     pub fn failure(&self, work: &str) -> String {
         if self.is_contradicted {
             format!("{work} contradicts its own report: {}", self.exit)
@@ -379,6 +411,7 @@ impl Report {
 
 #[derive(Debug)]
 pub enum GreetError {
+    Keeper(io::Error),
     Wrong(WrongHello),
     /// Its end or the time limit came first.
     NoAnswer,
@@ -422,7 +455,7 @@ mod tests {
         };
         let device = Arc::new(File::open("/dev/null").unwrap());
         let begin = Instant::now();
-        let (mut child, _socket) = Child::start(&program, Role::Serve, &device).unwrap();
+        let (mut child, _socket) = Child::start(&program, Role::Serve, &device, None).unwrap();
         assert_eq!(child.wait(Duration::ZERO), Exit::StillRunning);
         assert_eq!(child.wait(Duration::from_millis(100)), Exit::StillRunning);
         assert!(begin.elapsed() < Duration::from_secs(10));

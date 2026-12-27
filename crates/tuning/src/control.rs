@@ -192,6 +192,11 @@ impl Tuning {
         }
     }
 
+    /// The ranges available to the operator for this camera group.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
     pub fn status(&self) -> Status {
         Status {
             version: self.version(),
@@ -993,7 +998,8 @@ impl Tuning {
         }
     }
 
-    const fn version(&self) -> Version {
+    /// The status version, without constructing a new status on every image.
+    pub const fn version(&self) -> Version {
         Version {
             run: self.run,
             number: self.version,

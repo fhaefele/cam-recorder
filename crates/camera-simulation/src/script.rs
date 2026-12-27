@@ -32,6 +32,11 @@ pub struct Script {
     pub board: Option<String>,
     /// Lets several processes use the board at once, as the driver of a real board does.
     pub board_is_shared: bool,
+    /// Optional scripts for subsequent opens on this board, encoded by
+    /// [`Script::into_argument`]. Discovery and cleanup use the original script.
+    /// Each later open adds its zero-based index times 2^24 to the pulse in
+    /// the image pattern, leaving the camera and board counters unchanged.
+    pub later_opens: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -234,6 +239,7 @@ wire_struct!(Script {
     inventory,
     board,
     board_is_shared,
+    later_opens,
 });
 wire_enum!(Pace { 1 => WhenTaken, 2 => RealTime });
 wire_struct!(DifferentSetting {

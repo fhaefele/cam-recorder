@@ -228,7 +228,7 @@ fn what_the_program_prints_reaches_the_caller_whatever_the_search_finds() {
 /// Until a cleanup has succeeded, the board may still write to the memory of the computer, so
 /// the device file stays open for a while.
 #[test]
-fn a_board_that_a_successful_search_leaves_unsafe_is_cleaned_up() {
+fn a_search_that_fails_to_release_the_board_keeps_inventory_for_display_only() {
     let good = ReleaseReport {
         triggers_stopped: Ok(()),
         acknowledgement_low: Ok(()),
@@ -274,7 +274,18 @@ fn a_board_that_a_successful_search_leaves_unsafe_is_cleaned_up() {
             reason.code()
         );
         let mut supervisor = bench.supervisor(shell(&script, &answer), long_limits());
-        assert_eq!(supervisor.discover().found.unwrap(), inventory());
+        let error = supervisor.discover().found.unwrap_err();
+        let DiscoverError::Incomplete {
+            inventory: shown,
+            reason: diagnostic,
+        } = error
+        else {
+            panic!("expected display-only inventory");
+        };
+        assert_eq!(*shown, inventory());
+        if reason == ExitReason::Finished {
+            assert!(diagnostic.contains("synthetic reason"), "{diagnostic}");
+        }
         assert!(!supervisor.settle().unwrap().outputs_are_safe());
         let begin = Instant::now();
         drop(supervisor);

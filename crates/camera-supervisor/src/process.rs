@@ -130,6 +130,8 @@ pub enum Failure {
     TimedOut(Operation),
     /// It does not read what the recorder sends.
     NotReading,
+    /// The independent holder of the locked device is gone.
+    KeeperLost,
     WrongMessage(String),
 }
 
@@ -140,6 +142,7 @@ impl fmt::Display for Failure {
             Self::TimedOut(operation) => {
                 write!(f, "the camera process did not finish {operation} in time")
             }
+            Self::KeeperLost => f.write_str("the device keeper ended unexpectedly"),
             Self::NotReading => f.write_str("the camera process does not read its messages"),
             Self::WrongMessage(text) => {
                 write!(f, "the camera process sent a wrong message: {text}")
@@ -541,6 +544,15 @@ impl<'a> CameraProcess<'a> {
         self.end(true)
     }
 
+    /// Interrupt an unanswered open without waiting for its deadline. This ends
+    /// the process as dropping it would, preserving its last messages and the
+    /// identity that ties its shutdown to the cleanup.
+    ///
+    /// Call [`Supervisor::settle`] afterwards, even when stopping the recorder.
+    pub fn abort(mut self) -> End {
+        self.end(false)
+    }
+
     fn request(
         &mut self,
         operation: Operation,
@@ -582,7 +594,20 @@ impl<'a> CameraProcess<'a> {
         self.write(|socket| Ok(send_all(socket, bytes)?));
     }
 
+    fn check_keeper(&mut self) {
+        if self.failure.is_none()
+            && self
+                .supervisor
+                .keeper
+                .as_ref()
+                .is_some_and(|keeper| keeper.lost())
+        {
+            self.failure = Some(Failure::KeeperLost);
+        }
+    }
+
     fn write(&mut self, message: impl FnOnce(&UnixStream) -> Result<(), SendError>) {
+        self.check_keeper();
         if self.failure.is_none()
             && let Err(error) = self.connection.write(message)
         {
@@ -649,6 +674,7 @@ impl<'a> CameraProcess<'a> {
     /// Waits for the next message, or returns `None` when the time is over.
     fn receive(&mut self, until: Instant) -> Result<Option<Arrival>, Failure> {
         loop {
+            self.check_keeper();
             self.grant();
             if let Some(failure) = &self.failure {
                 return Err(failure.clone());
@@ -802,6 +828,17 @@ impl<'a> CameraProcess<'a> {
                 }
                 return Ok(None);
             }
+            FromCameras::CleanedUp(_) => {
+                return Err("a cleanup was reported that nobody asked for".to_owned());
+            }
+            FromCameras::Found(_) => {
+                return Err("cameras were reported that nobody asked for".to_owned());
+            }
+            // Capture reports can precede Started, but never a successful
+            // Opened. This also applies while draining a failed open.
+            _ if self.opened().is_none() => {
+                return Err("a capture report before the cameras opened".to_owned());
+            }
             FromCameras::Group(_, group) => {
                 // The first ones can come before the answer to the start.
                 if !self.is_capturing && !self.expected.can_answer(Operation::Start, arrived) {
@@ -820,12 +857,6 @@ impl<'a> CameraProcess<'a> {
             FromCameras::Fault(_, fault) => {
                 self.expected.end(Operation::DeliverGroup, arrived);
                 Event::Fault(fault)
-            }
-            FromCameras::CleanedUp(_) => {
-                return Err("a cleanup was reported that nobody asked for".to_owned());
-            }
-            FromCameras::Found(_) => {
-                return Err("cameras were reported that nobody asked for".to_owned());
             }
         }))
     }
@@ -942,6 +973,8 @@ impl<'a> CameraProcess<'a> {
             }
             if outputs == Outputs::Unknown {
                 self.supervisor.begin_clean_up(Some(self.launch.clone()));
+            } else {
+                self.supervisor.retired(given_back);
             }
         }
         End {
@@ -1053,7 +1086,7 @@ mod tests {
         let device = tempfile::NamedTempFile::new().unwrap();
         let mut supervisor = Supervisor::new(program, device.path(), Limits::default()).unwrap();
         let (child, _) =
-            Child::start(&supervisor.program, Role::Serve, &supervisor.device).unwrap();
+            Child::start(&supervisor.program, Role::Serve, &supervisor.device, None).unwrap();
         let (socket, theirs) = UnixStream::pair().unwrap();
         let mut process = CameraProcess::new(&mut supervisor, child, socket).unwrap();
 

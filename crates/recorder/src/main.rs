@@ -5,5 +5,5 @@ use std::{env, ffi::OsString, process::ExitCode};
 
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
-    cam_recorder::run(&arguments, &mut ConnectedCameras::of_this_recorder())
+    ConnectedCameras::of_this_recorder().run(&arguments)
 }

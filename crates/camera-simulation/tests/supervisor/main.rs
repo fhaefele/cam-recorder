@@ -450,6 +450,34 @@ fn a_process_that_does_not_read_is_noticed_and_killed() {
 }
 
 #[test]
+fn aborting_an_unanswered_open_preserves_its_cleanup_evidence() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Hang)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    let launch = process.launch().clone();
+    process.open(request(2)).unwrap();
+    bench.wait_for_board("the open", |board| board.has_begun(Step::Open));
+
+    let ended = process.abort();
+    assert_eq!(ended.launch, launch);
+    assert_eq!(ended.failure, None);
+    assert_eq!(
+        (ended.exit, ended.outputs),
+        (Exit::Signal(9), Outputs::Unknown)
+    );
+    assert!(supervisor.recheck().is_err());
+    let cleanup = supervisor.settle().unwrap();
+    assert_eq!(cleanup.launch.as_ref(), Some(&launch));
+    assert!(cleanup.is_complete(), "{cleanup:?}");
+    assert!(bench.board().is_safe());
+    supervisor.recheck().unwrap();
+}
+
+#[test]
 fn a_process_that_opened_no_camera_needs_no_cleanup() {
     let bench = Bench::new();
     let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
@@ -740,6 +768,55 @@ fn a_cleanup_that_contradicts_itself_has_not_made_the_outputs_safe() {
         let end = supervisor.settle().unwrap();
         assert_eq!(end.launch, Some(launch));
         assert_eq!(end.outputs_are_safe(), is_safe, "{end:?}");
+    }
+}
+
+#[test]
+fn a_cleanup_must_finish_normally_in_time_even_after_reporting_safe_outputs() {
+    let panic = ExitReason::Panicked;
+    for (after_report, expected, released) in [
+        (format!("exit {}", panic.code()), panic.to_string(), Ok(())),
+        ("exec sleep 60".into(), "did not end in time".into(), Ok(())),
+        (
+            format!("exit {}", panic.code()),
+            panic.to_string(),
+            Err(CameraError::failed("still held")),
+        ),
+    ] {
+        let bench = Bench::new();
+        let file = bench.path("messages");
+        fs::write(&file, Hello::of_this_process().into_bytes()).unwrap();
+        let report = ReleaseReport {
+            triggers_stopped: Ok(()),
+            acknowledgement_low: Ok(()),
+            released,
+        };
+        fs::write(
+            bench.path("cleaned"),
+            encode(FromCameras::CleanedUp(report.clone())).unwrap(),
+        )
+        .unwrap();
+        let script = format!(
+            r#"cat "$0" >&0; case "$1" in serve) exit {};; *) cat "$(dirname "$0")/cleaned" >&0; {after_report};; esac"#,
+            ExitReason::OutputsUnknown.code(),
+        );
+        let limits = Limits {
+            clean_up: Duration::from_secs(2),
+            ..long_limits()
+        };
+        let mut supervisor = bench.supervisor(shell(&script, &file), limits);
+        assert_eq!(
+            supervisor.start().unwrap().finish().outputs,
+            Outputs::Unknown
+        );
+        let end = supervisor.settle().unwrap();
+        assert_eq!(end.report.as_ref().unwrap(), &report);
+        assert!(end.outputs_are_safe() && !end.is_complete(), "{end:?}");
+        assert!(
+            end.exit_error.as_ref().unwrap().contains(&expected),
+            "{end:?}"
+        );
+        assert!(supervisor.recheck().is_err());
     }
 }
 
