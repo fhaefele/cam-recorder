@@ -22,7 +22,7 @@ const CUT_TIME: Duration = Duration::from_millis(500);
 ///
 /// - It listens on the loopback address only. Another machine needs a tunnel.
 /// - Requests that name another host, or that come from a page of another site,
-///   are refused. So are requests with a body or an excessive length.
+///   are refused. Only tuning commands may carry a body, up to 32 KiB.
 /// - Every connection has its own thread and carries one request. There are at
 ///   most 32, and none can last without end: neither a browser that sends nor one
 ///   that reads too slowly keeps its connection.

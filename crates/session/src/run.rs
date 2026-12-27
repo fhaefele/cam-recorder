@@ -186,6 +186,21 @@ impl<S: EventSink> Session<S> {
         self.core.recovery_since()
     }
 
+    /// Close a replacement that finished its greeting after a stop or deadline.
+    /// No opening was attempted. Retire this launch as usual because even a
+    /// process that received no open request can give a contradictory report.
+    pub fn close_before_open(&mut self, process: CameraProcess<'_>) -> Ended {
+        if self.launch.is_none() && self.core.closed.is_some() && process.open_request().is_none() {
+            self.launch = Some(process.launch().clone());
+            self.core.opening = true;
+        } else {
+            self.reject_process("Unexpected process while cancelling a camera launch");
+        }
+        Ended {
+            process: process.finish(),
+        }
+    }
+
     /// Register the new process before asking it to open the cameras.
     /// Each attempt must end with either a successful restart or retirement.
     pub fn opening(&mut self, process: &CameraProcess<'_>) -> Result<(), PlanError> {
@@ -462,6 +477,8 @@ impl<S: EventSink> Session<S> {
             Some("The camera process broke the protocol, so acquisition cannot restart")
         } else if attempt && (end.failure.is_some() || end.pool.is_some()) {
             Some("Unexpected process failure or image pool during recovery open")
+        } else if let Some(reason) = clean_up.and_then(|end| end.exit_error.as_deref()) {
+            Some(reason)
         } else if !safe_release(end.exit, end.outputs, end.release.as_ref(), clean_up) {
             Some("Camera release or process exit did not establish a safe restart")
         } else if !attempt && self.disposition() == Disposition::Recovering && !reusable {
@@ -469,9 +486,24 @@ impl<S: EventSink> Session<S> {
         } else {
             None
         };
-        let problem = problem.map(|message| Problem {
-            kind: ErrorType::Hardware,
-            message: message.into(),
+        // A panic always forbids recovery. When the prior acquisition
+        // released the board safely, it failed while recording, not closing.
+        let panic_after_capture = !attempt
+            && end.exit == Exit::Reason(ExitReason::Panicked)
+            && !matches!(end.failure, Some(Failure::WrongMessage(_)))
+            && released(end.outputs, end.release.as_ref(), clean_up);
+        let problem = problem.map(|message| {
+            if panic_after_capture {
+                Problem {
+                    kind: ErrorType::Acquisition,
+                    message: "The camera process panicked during acquisition".into(),
+                }
+            } else {
+                Problem {
+                    kind: ErrorType::Hardware,
+                    message: message.into(),
+                }
+            }
         });
         if let Some(problem) = &problem {
             self.fail(problem.clone());
@@ -725,7 +757,11 @@ fn safe_release(
     release: Option<&ReleaseReport>,
     cleanup: Option<&CleanUpEnd>,
 ) -> bool {
-    let complete = |report: &ReleaseReport| report.outputs_are_safe() && report.released.is_ok();
+    // A final report is still evidence about the outputs, but a crash
+    // after sending it leaves no independent proof of a clean exit.
+    if release.is_some() && exit != Exit::Reason(ExitReason::Finished) {
+        return false;
+    }
     match exit {
         Exit::StillRunning
         | Exit::Reason(
@@ -735,11 +771,19 @@ fn safe_release(
             | ExitReason::OtherVersion
             | ExitReason::OutputsUnknown,
         ) => false,
-        _ if release.is_some() => outputs == Outputs::Safe && release.is_some_and(complete),
-        _ => {
-            outputs == Outputs::Unknown
-                && cleanup.is_some_and(|end| end.report.as_ref().is_ok_and(complete))
-        }
+        _ => released(outputs, release, cleanup),
+    }
+}
+
+fn released(
+    outputs: Outputs,
+    release: Option<&ReleaseReport>,
+    cleanup: Option<&CleanUpEnd>,
+) -> bool {
+    if let Some(report) = release {
+        outputs == Outputs::Safe && report.outputs_are_safe() && report.released.is_ok()
+    } else {
+        outputs == Outputs::Unknown && cleanup.is_some_and(CleanUpEnd::is_complete)
     }
 }
 
@@ -785,9 +829,19 @@ fn cleanup_after_death_cannot_excuse_a_failed_release_or_protocol_error() {
     };
     let cleanup = CleanUpEnd {
         launch: None,
+        exit_error: None,
         report: Ok(report.clone()),
         output: Default::default(),
     };
+    for exit in [
+        Exit::Signal(9),
+        Exit::Code(100),
+        Exit::Reason(ExitReason::Hung),
+        Exit::Reason(ExitReason::Terminated),
+        Exit::Reason(ExitReason::RecorderGone),
+    ] {
+        assert!(!safe_release(exit, Outputs::Safe, Some(&report), None));
+    }
     let died = Exit::Signal(9);
     assert!(safe_release(died, Outputs::Unknown, None, Some(&cleanup)));
     assert!(!safe_release(died, Outputs::Unknown, None, None));
@@ -827,6 +881,7 @@ fn cleanup_after_death_cannot_excuse_a_failed_release_or_protocol_error() {
         ));
         let failed = CleanUpEnd {
             launch: None,
+            exit_error: None,
             report: Ok(bad),
             output: Default::default(),
         };

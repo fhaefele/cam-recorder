@@ -9,7 +9,7 @@ use cam_recorder_events::{
 };
 use cam_recorder_images::ImageLease;
 use cam_recorder_playback::{Player, Publications, page as player_page};
-use cam_recorder_preview::{Ending, Outcome, Preview, Services, Started, Status};
+use cam_recorder_preview::{Ending, Generation, Outcome, Preview, Services, Started, Status};
 use cam_recorder_requests::Step;
 use cam_recorder_session::Disposition;
 use std::{
@@ -32,12 +32,15 @@ enum Phase {
 pub(super) struct Live {
     started: Option<Started>,
     publications: Option<Publications>,
+    generation: Generation,
     status: Status,
     publishing: HashSet<EventId>,
     changed: bool,
     last: Option<Instant>,
     phase: Phase,
     retiring: bool,
+    recovery_failed: bool,
+    withdrawing: bool,
     failed: bool,
     failure: Option<PreviewFailure>,
 }
@@ -47,6 +50,7 @@ impl Live {
         Self {
             started: None,
             publications: None,
+            generation: Generation::INITIAL,
             status: Status {
                 state: "arming",
                 capacity: Capacity {
@@ -63,6 +67,8 @@ impl Live {
             last: None,
             phase: Phase::Recording,
             retiring: false,
+            recovery_failed: false,
+            withdrawing: false,
             failed: false,
             failure: None,
         }
@@ -143,11 +149,13 @@ impl Live {
 
     pub fn offer(&mut self, images: &ImageLease, finished: MonotonicNanos) {
         self.guard(|live| {
-            if let Some(started) = &mut live.started {
+            if !live.withdrawing
+                && let Some(started) = &mut live.started
+            {
                 // Sample Instant first so a pause between clock reads can only age the image.
                 let now = Instant::now();
                 if let Some(since) = now.checked_sub(MonotonicNanos::now().since(finished)) {
-                    started.feed.offer_since(images, since);
+                    started.feed.offer_for(live.generation, images, since);
                 }
             }
         });
@@ -232,8 +240,13 @@ impl Live {
             }
             EventBody::AcquisitionStopped(_) => status.state = "acquisition stopped",
             // A fault stops this acquisition. The recording session can continue.
-            EventBody::RecoveryStarted(_) | EventBody::RecoveryRestarting(_) => {
+            EventBody::RecoveryStarted(_) => self.phase = Phase::Recovering,
+            EventBody::RecoveryRestarting(_) => {
                 self.phase = Phase::Recovering;
+                // Once per new acquisition, even if opening it takes several tries.
+                if let Some(started) = &mut self.started {
+                    self.generation = started.preview.restart();
+                }
             }
             EventBody::RecoveryComplete(complete) => {
                 self.phase = Phase::Recording;
@@ -251,6 +264,7 @@ impl Live {
                 self.phase = Phase::Stopping(cancelled.reason.clone());
             }
             EventBody::RecoveryFailed(failure) => {
+                self.recovery_failed = true;
                 self.phase = Phase::Stopping(StopReason::IntegrityFault);
                 status.warn(&failure.message, event.name());
             }
@@ -271,7 +285,10 @@ impl Live {
         self.changed = true;
         if matches!(
             event,
-            EventBody::ShutdownRequested(_) | EventBody::RecoveryStarted(_)
+            EventBody::ShutdownRequested(_)
+                | EventBody::RecoveryStarted(_)
+                | EventBody::RecoveryCancelled(_)
+                | EventBody::RecoveryFailed(_)
         ) {
             self.report();
         }
@@ -293,6 +310,11 @@ impl Live {
                 feed.pause(true);
             }
             live.retiring = true;
+            // The same pool serves the next acquisition. A stalled worker
+            // may keep one slot, but neither close nor restart can wait for it.
+            if let Some(started) = &mut live.started {
+                live.withdrawing = !started.feed.withdraw();
+            }
             live.status.state = match disposition {
                 Disposition::Recovering => "recovering",
                 _ if live.status.publishing > 0 => "saving",
@@ -311,6 +333,9 @@ impl Live {
                 live.report();
             }
             if let Some(started) = &mut live.started {
+                if live.withdrawing {
+                    live.withdrawing = !started.feed.withdraw();
+                }
                 live.failure = started.feed.take_failure();
             }
         });
@@ -377,6 +402,9 @@ impl Live {
             Err(error) => {
                 let cause = error.reason.clone();
                 match error.problem {
+                    RecordProblem::Acquisition if self.recovery_failed => {
+                        Ending::RecoveryFailed(cause)
+                    }
                     RecordProblem::Acquisition => Ending::AcquisitionFailed(cause),
                     RecordProblem::Hardware | RecordProblem::HardwareFault => {
                         Ending::HardwareFailure(cause)
