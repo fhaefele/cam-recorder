@@ -182,12 +182,15 @@ fn an_end_alone_does_not_make_a_log_whole() {
 #[test]
 fn a_damaged_line_does_not_mean_that_the_recorder_is_running() {
     let mut run = run();
+    run.accept("three");
     run.stop();
     run.write(
         "runtime.jsonl",
         ("synthetic\n".to_owned() + &run.log()).as_bytes(),
     );
-    let text = RunReport::new(run.path()).text();
+    let report = RunReport::new(run.path());
+    assert_eq!(states(&report)[2], ("three", Missing));
+    let text = report.text();
     let outcome = "Outcome: unknown - log and files do not show everything that happened\n";
     assert!(text.contains(outcome), "{text}");
     assert!(!text.contains("The log has no end"), "{text}");
