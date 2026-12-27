@@ -134,6 +134,7 @@ impl Entries {
             .iter()
             .filter_map(|file| Some((file.identity()?, file)));
         let by_identity: HashMap<_, _> = by_identity.collect();
+        let mut replacements = Vec::new();
         for mut entry in std::mem::take(&mut self.all) {
             let listed = by_path.get(&entry.file.path).copied();
             let is_same =
@@ -162,9 +163,12 @@ impl Entries {
                 }
                 _ => Found::at(&entry.file.path),
             };
-            self.push_changed(entry, file);
+            replacements.extend(self.push_changed(entry, file));
         }
-        self.add(found.into_iter().filter(|file| file.file.is_some()));
+        // A replacement may itself be a recording that moved. Give all
+        // recordings their new names before assigning any new IDs.
+        let new = found.into_iter().filter(|file| file.file.is_some());
+        self.add(replacements.into_iter().chain(new));
     }
 
     pub(super) fn path(&self, id: RecordingId) -> Option<PathBuf> {
@@ -201,8 +205,11 @@ impl Entries {
             && self.all[index].state != EntryState::Gone
         {
             let others = self.all.split_off(index + 1);
-            if let Some(entry) = self.all.pop() {
-                self.push_changed(entry, found);
+            if let Some(entry) = self.all.pop()
+                && let Some(file) = self.push_changed(entry, found)
+            {
+                let new = self.new_entry(file);
+                self.all.push(new);
             }
             self.all.extend(others);
             if self.selected == Some(id) && self.entry(id).is_none() {
@@ -261,8 +268,8 @@ impl Entries {
     }
 
     /// Compares an entry with the file at its path. An ID that somebody can know
-    /// keeps its content, so other content gets a new one.
-    fn push_changed(&mut self, mut entry: Entry, file: Found) {
+    /// keeps its content. Returns any replacement to be listed separately.
+    fn push_changed(&mut self, mut entry: Entry, file: Found) -> Option<Found> {
         if entry.content.is_none() {
             if entry.file.file != file.file {
                 (entry.file, entry.state) = (file, EntryState::Pending);
@@ -274,13 +281,13 @@ impl Entries {
             // If the content is another one, opening it shows that.
             (entry.file, entry.state) = (file, EntryState::Ready);
         } else {
-            let new = self.new_entry(file);
             if self.is_open(entry.id) {
                 self.all.push(gone(entry));
             }
-            entry = new;
+            return Some(file);
         }
         self.all.push(entry);
+        None
     }
 
     fn new_entry(&mut self, file: Found) -> Entry {

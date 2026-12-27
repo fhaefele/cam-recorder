@@ -601,6 +601,30 @@ fn a_closed_recording_that_is_overwritten_loses_its_id() {
     assert_eq!(shade(&browser, &new), Ok(9));
 }
 
+#[cfg(unix)]
+#[test]
+fn moving_over_an_open_recording_lists_the_moved_file_once() {
+    for (from, to) in [("a.h5", "b.h5"), ("b.h5", "a.h5")] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        Recording::simple(1).write(&path(from));
+        Recording::simple(2).write(&path(to));
+        let browser = Browser::watching(directory.path());
+        let moved = browser.ids(from).remove(0);
+        let replaced = browser.ids(to).remove(0);
+        assert_eq!(shade(&browser, &moved), Ok(1));
+        assert_eq!(shade(&browser, &replaced), Ok(2));
+
+        fs::rename(path(from), path(to)).unwrap();
+        wait_until("the move is noticed", || browser.ids(to).contains(&moved));
+        let names = browser.names();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(names.iter().filter(|(_, state)| state == "gone").count(), 1);
+        assert_eq!(shade(&browser, &moved), Ok(1));
+        assert_eq!(shade(&browser, &replaced), Ok(2));
+    }
+}
+
 /// Nothing but the name in the list changes, for nobody who looks at it.
 #[cfg(unix)]
 #[test]
