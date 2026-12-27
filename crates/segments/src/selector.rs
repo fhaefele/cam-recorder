@@ -19,7 +19,8 @@ use std::{collections::VecDeque, num::NonZeroU64, sync::Arc};
 /// the acknowledgement output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
-    /// The pairing check is settling or the pre-trigger window is not full yet.
+    /// The pairing check is settling, the pre-trigger window is not full yet, or the pulses
+    /// were stopped.
     Filling,
     Armed,
     /// The post-trigger window of a segment is being filled.
@@ -133,11 +134,12 @@ impl<H> Selector<H> {
     /// check has settled and the pre-trigger window is full. Those that were
     /// detected before `now` are refused.
     ///
-    /// With `auto_recovery` a fault that a group shows ends an open capture and
+    /// With `auto_recovery` a fault that a group or a reading shows ends an open capture and
     /// leads to a recovery. Without it the session ends, but first the open
     /// capture goes on for as long as every camera delivers a frame for every
     /// group and nothing shows that they belong to different Frame Triggers. So
-    /// lost images and gaps make a segment invalid, and everything else ends it.
+    /// lost images and gaps make a segment invalid, a lost pulse counter does so unless
+    /// an earlier reading proves the segment, and everything else ends it.
     ///
     /// # Panics
     ///
@@ -226,7 +228,8 @@ impl<H> Selector<H> {
     /// but it can still show a fault or a contradiction.
     ///
     /// Missing and damaged frames, gaps and wrong pairing are found here. What a
-    /// group cannot show is reported with [`fault`](Self::fault).
+    /// group cannot show is reported with [`fault`](Self::fault). A damaged frame
+    /// counts as received, so it has to be in the counts of the end too.
     ///
     /// A group with another number of cameras, or with a frame that seems to be older
     /// than the one before it, ends the session. Once a fault or the end has stopped the
@@ -259,24 +262,30 @@ impl<H> Selector<H> {
     /// were received after it, and all of them before the end. A reading that comes
     /// after a group with a fault proves nothing any more.
     ///
-    /// Returns a fault if this reading is the first to show that pulses and frames
-    /// contradict each other. It is already applied, and no segment of this acquisition
-    /// is valid that is not published yet. A count that cannot be true is an error. It
-    /// proves nothing, and the next one is compared again. After two of them in a row the
-    /// counter may have started again. Then every later reading is an error too, and what
-    /// is not proven yet can only end as invalid.
+    /// A count that cannot be true is an error. It proves nothing, and the next one is
+    /// compared again.
+    ///
+    /// Returns a fault, which is already applied, if this reading is the first to show one
+    /// of these:
+    ///
+    /// - Pulses and frames contradict each other. No segment of this acquisition is valid
+    ///   that is not published yet.
+    /// - The counter is lost, because two counts in a row cannot be true or because it was
+    ///   not read for so long that it may have wrapped unnoticed. Every later reading of
+    ///   this acquisition is an error, and what earlier ones do not prove can only end as
+    ///   invalid. The next [`restart`](Self::restart) takes a new baseline.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
     ) -> Result<Option<Fault>, Refused<PulseCountError>> {
         let pairing = &mut self.acquisition.evidence.pairing;
-        let Some(contradiction) = pairing.read_pulses(reading, &self.camera_ids)? else {
+        let Some((fault, rest)) = pairing.read_pulses(reading, &self.camera_ids)? else {
             return Ok(None);
         };
         let findings = Findings {
-            faults: vec![contradiction],
+            faults: vec![fault],
             cuts: Vec::new(),
-            rest: Rest::Useless,
+            rest,
         };
         Ok(self.apply(findings).pop())
     }
@@ -285,16 +294,20 @@ impl<H> Selector<H> {
     /// the clock directly before this call.
     ///
     /// Groups and readings from before the command can still follow. Later readings
-    /// are not compared, because no pulse comes any more.
+    /// are not compared, because no pulse comes any more. No new request is accepted before
+    /// the next start.
     pub fn stop_generator<T>(&mut self, began: HostNanos, command: impl FnOnce() -> T) -> T {
         self.acquisition.evidence.pairing.stop_generator(began);
+        self.release_history();
         command()
     }
 
     /// Without this, images would be held for a segment that cannot come.
     fn needs_history(&self) -> bool {
         match self.phase {
-            Phase::Open | Phase::Tuning | Phase::Recovering { .. } => self.acquisition.is_usable(),
+            Phase::Open | Phase::Tuning | Phase::Recovering { .. } => {
+                self.acquisition.serves_new_segments()
+            }
             Phase::Draining | Phase::Stopping => false,
         }
     }
@@ -551,6 +564,10 @@ impl<H> Selector<H> {
     /// up, and only then report that there are none. If they come after all, they
     /// still decide about segments that were not handed over yet.
     ///
+    /// `received` in these counts has to include every frame that was taken from the
+    /// driver, also a [failed](crate::FailedFrame) one. If a frame that was observed is not in
+    /// them, they contradict the frames, and no segment that is not published yet is valid.
+    ///
     /// Counts of another acquisition or of other cameras change nothing, and the
     /// acquisition has not ended.
     ///
@@ -704,6 +721,7 @@ impl<H> Selector<H> {
             return Err(NotRecording);
         }
         self.phase = Phase::Draining;
+        self.acquisition.outdated = true;
         self.release_history();
         self.finish_draining();
         Ok(())
@@ -758,7 +776,8 @@ impl<H> Selector<H> {
         Ok(())
     }
 
-    /// Ends a recovery or camera tuning. Requests that were detected before
+    /// Ends a recovery or camera tuning. It needs a [`restart`](Self::restart) after the last
+    /// change of a setting, and also if none has changed. Requests that were detected before
     /// `now` are still refused. If tuning was interrupted by the recovery, it
     /// goes on instead.
     ///
@@ -773,6 +792,9 @@ impl<H> Selector<H> {
         };
         if self.deciding {
             return Err(NotReady::RequestPending);
+        }
+        if !self.acquisition.serves_new_segments() {
+            return Err(NotReady::NotRestarted);
         }
         if self.output != Output::Ready {
             return Err(NotReady::OutputNotLow);

@@ -1,7 +1,7 @@
 use crate::{
-    Boundary, Frame, Group,
+    Boundary, Group, Received,
     fault::{FrameFault, ReportedFault, missing_cameras},
-    group::InvalidGroup,
+    group::{Facts, InvalidGroup, LastFrame},
     pairing::{JudgedGroup, Pairing},
 };
 use cam_recorder_events::{Fault, HostNanos};
@@ -52,9 +52,12 @@ pub(crate) struct Acquisition<H> {
     /// A fault ended the use of its frames. They are still counted and judged,
     /// because that can prove the groups before the fault.
     pub failed: bool,
+    /// Camera tuning has begun since the start, so the cameras may have other settings by
+    /// now.
+    pub outdated: bool,
     received_groups: u64,
-    /// Number and receive time of the last frame of each camera.
-    last_frames: Vec<Option<(u64, HostNanos)>>,
+    /// By camera.
+    last_frames: Vec<LastFrame>,
     /// The newest group, if it is complete.
     pub boundary: Option<Boundary>,
     /// The pre-trigger window, never more than it needs. Its groups are complete,
@@ -64,7 +67,7 @@ pub(crate) struct Acquisition<H> {
 }
 
 /// A group with a frame of every camera.
-pub(crate) type WholeGroup<H> = (CaptureGroups, Vec<Frame<H>>);
+pub(crate) type WholeGroup<H> = (CaptureGroups, Vec<Received<H>>);
 
 /// Everything that speaks for or against the segments of an acquisition.
 pub(crate) struct Evidence {
@@ -110,8 +113,9 @@ impl<H> Acquisition<H> {
         Ok(Self {
             window: start.window,
             failed: false,
+            outdated: false,
             received_groups: 0,
-            last_frames: vec![None; cameras],
+            last_frames: vec![LastFrame::default(); cameras],
             boundary: None,
             history: VecDeque::new(),
             evidence: Evidence {
@@ -131,6 +135,11 @@ impl<H> Acquisition<H> {
         !self.failed && !self.evidence.pairing.has_ended()
     }
 
+    /// Whether its frames can become part of a segment that does not exist yet.
+    pub fn serves_new_segments(&self) -> bool {
+        !self.failed && !self.outdated && self.evidence.pairing.is_running()
+    }
+
     /// Counts, names and judges the next group. Returns what speaks against it.
     ///
     /// Every frame counts in the pairing, whatever happened before. Its faults are
@@ -143,7 +152,7 @@ impl<H> Acquisition<H> {
         let is_usable = self.is_usable();
         let invalid = self.check(group);
         let pairing = &mut self.evidence.pairing;
-        let judged = pairing.observe(group, invalid.as_ref(), camera_ids)?;
+        let judged = pairing.observe(group, invalid.as_ref(), &self.last_frames, camera_ids)?;
         let JudgedGroup {
             name,
             end,
@@ -200,8 +209,7 @@ impl<H> Acquisition<H> {
         for fault in faults {
             self.report(findings, fault, index, Rest::Useless);
         }
-        let previous = self.last_frames.iter().map(|last| last.map(|(id, _)| id));
-        let lost = FrameFault::find(group, index, &previous.collect::<Vec<_>>());
+        let lost = FrameFault::find(group, index, &self.last_frames);
         if !lost.is_empty() {
             findings.cuts.push((index, Vec::new()));
             let faults = lost.iter().map(|fault| fault.to_fault(camera_ids));
@@ -226,8 +234,11 @@ impl<H> Acquisition<H> {
         }
         let pairs = group.frames.iter().zip(&self.last_frames).enumerate();
         let went_back = pairs.filter(|(_, (frame, last))| {
-            let times = frame.as_ref().zip(**last);
-            times.is_some_and(|(frame, (_, last))| frame.received_ns < last)
+            let time = frame
+                .as_ref()
+                .and_then(|frame| Facts::of(frame).received_ns);
+            time.zip(last.received_ns)
+                .is_some_and(|(time, last)| time < last)
         });
         let cameras: Vec<_> = went_back.map(|(camera, _)| camera).collect();
         (!cameras.is_empty()).then_some(InvalidGroup::ReceiveTime { cameras })
@@ -241,7 +252,7 @@ impl<H> Acquisition<H> {
         }
         for (last, frame) in self.last_frames.iter_mut().zip(&group.frames) {
             if let Some(frame) = frame {
-                *last = Some((frame.frame_id, frame.received_ns));
+                last.follow(Facts::of(frame));
             }
         }
         self.boundary = Boundary::of(group, name);
@@ -267,7 +278,7 @@ impl<H> Acquisition<H> {
 
     /// Whether the next group can hold Trigger Frames.
     pub fn is_ready(&self) -> bool {
-        self.is_usable()
+        self.serves_new_segments()
             && self.received_groups >= self.evidence.pairing.first_recordable_group()
             && self.history.len() == self.window.pre_trigger_frames() as usize
     }

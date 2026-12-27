@@ -216,7 +216,7 @@ fn a_group_that_comes_late_still_proves_a_segment() {
     rig.groups(1);
     assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
     let mut group = rig.next();
-    for frame in group.frames.iter_mut().flatten() {
+    for frame in group.frames.iter_mut().flatten().flatten() {
         frame.received_ns = later(frame.received_ns, 2 * rig.longest_wait());
     }
     rig.reads = false;
@@ -318,15 +318,15 @@ fn a_group_with_a_wrong_number_of_frames_is_no_evidence() {
     rig.groups(1);
     assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
     let mut group = rig.next();
-    let red = group.frames[0].as_ref().unwrap();
+    let red = good(&mut group, 0);
     let DeviceNanos(ended_ns) = red.timestamp_ns.unwrap();
-    let extra = Frame {
-        frame_id: group.frames[1].as_ref().unwrap().frame_id,
+    let extra = FailedFrame {
+        frame_id: Some(red.frame_id),
         timestamp_ns: Some(DeviceNanos(ended_ns + 10_000)),
-        received_ns: red.received_ns,
-        image: Err(damage(DamageKind::Corrupt)),
+        received_ns: Some(red.received_ns),
+        damage: damage(DamageKind::Corrupt),
     };
-    group.frames.insert(1, Some(extra));
+    group.frames.insert(1, Some(Err(extra)));
     let mut faults = rig.observe_group(group).faults.into_iter();
     assert!(faults.any(|fault| fault.reason == "expected frames of 2 cameras but got 3"));
     assert_eq!(rig.selector.boundary(), None);
@@ -484,14 +484,66 @@ fn after_a_count_that_cannot_be_true_the_next_one_is_compared_again() {
 fn two_counts_in_a_row_that_cannot_be_true_end_the_comparison() {
     let mut rig = unproven();
     let count = rig.pulses() + 1000;
-    for count in [count, count + 1, rig.pulses()] {
-        assert!(matches!(rig.try_reading(count), Err(Refused::Failed(_))));
+    for (count, is_found) in [(count, false), (count + 1, true), (rig.pulses(), false)] {
+        match rig.try_reading(count) {
+            Ok(fault) => assert!(is_found && fault.is_some()),
+            Err(refused) => assert!(!is_found && matches!(refused, Refused::Failed(_))),
+        }
     }
     assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
     assert!(!rig.end());
     let outcome = rig.publish().1;
     assert!(loss_texts(&outcome)[0].contains("could not be confirmed"));
     assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+}
+
+/// Nothing would prove the later recordings, so the session must not go on as if it did. The
+/// frames are good, and the last reading proves some of them.
+#[test]
+fn a_lost_counter_is_a_fault_and_only_a_restart_counts_again() {
+    let lose_counter = |rig: &mut Rig| {
+        rig.reads = false;
+        let count = rig.pulses() + 1000;
+        assert!(matches!(rig.try_reading(count), Err(Refused::Failed(_))));
+        let fault = rig.try_reading(count).unwrap().unwrap();
+        let lost = "imaWorx Frame Triggers can no longer be counted: pulse count rose by 1000, ";
+        assert!(fault.reason.starts_with(lost), "{fault:?}");
+        // It is reported once.
+        assert!(rig.try_reading(count).is_err());
+    };
+
+    let mut rig = Rig::new(2, 1, 2, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    lose_counter(&mut rig);
+    assert_eq!(rig.selector.state(), State::Recovering);
+    rig.groups(1);
+    assert!(!rig.end());
+    let outcome = rig.publish().1;
+    assert!(matches!(outcome, SegmentOutcome::Incomplete { .. }));
+    rig.restart(window(1, 2)).unwrap();
+    rig.reads = true;
+    rig.settle();
+    rig.groups(1);
+    // The slot of the last segment.
+    rig.release_published();
+    let now = rig.now();
+    rig.selector.reopen(now).unwrap();
+    rig.trigger();
+    rig.groups(2);
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+
+    let mut rig = Rig::without_recovery(2, 1, 2, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    lose_counter(&mut rig);
+    assert_eq!(rig.selector.state(), State::Stopping);
+    assert!(rig.selector.is_capturing());
+    rig.groups(1);
+    assert!(!rig.end());
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
 }
 
 /// The frames were on their way when the generator was told to stop.
@@ -528,7 +580,7 @@ fn the_newest_frame_of_a_group_is_compared_with_the_counter() {
         let count = rig.next_group;
         let mut group = rig.next();
         if is_late {
-            let frame = group.frames[1].as_mut().unwrap();
+            let frame = good(&mut group, 1);
             frame.received_ns = later(frame.received_ns, Duration::from_millis(20));
         }
         assert_eq!(rig.observe_group(group).faults, []);
@@ -542,7 +594,7 @@ fn the_newest_frame_of_a_group_is_compared_with_the_counter() {
 fn no_reading_proves_anything_after_a_receive_time_that_went_back() {
     let mut rig = unproven();
     let mut group = rig.next();
-    let frame = group.frames[1].as_mut().unwrap();
+    let frame = good(&mut group, 1);
     frame.received_ns.0 -= 30_000_000;
     assert_eq!(rig.observe_group(group).faults.len(), 1);
     rig.reads = true;
@@ -550,6 +602,44 @@ fn no_reading_proves_anything_after_a_receive_time_that_went_back() {
     assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
     assert!(!rig.end());
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
+/// Nobody knows whether the reading came before this frame. The next group is received later
+/// than both.
+#[test]
+fn a_failed_frame_without_a_receive_time_delays_the_proof_by_a_group() {
+    for has_receive_time in [true, false] {
+        let mut rig = unproven();
+        let mut group = rig.next();
+        let failed = fail(&mut group, 1, DamageKind::Corrupt);
+        failed.received_ns = failed.received_ns.filter(|_| has_receive_time);
+        rig.reads = true;
+        assert_eq!(rig.observe_group(group).faults.len(), 1);
+        assert_eq!(rig.read_pulses(rig.pulses()), None);
+        let mut proven_after = 0;
+        while rig.hand_over().is_err() {
+            assert_eq!(rig.observe().faults, []);
+            proven_after += 1;
+        }
+        assert_eq!(proven_after, if has_receive_time { 1 } else { 2 });
+    }
+}
+
+/// The driver has counted a damaged image like every other one. If the program leaves it
+/// out of the counts of the end, it seems to have more frames than there were.
+#[test]
+fn a_damaged_image_belongs_to_the_counts_of_the_end() {
+    for is_counted in [true, false] {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        let (slot, valid) = written(&mut rig);
+        let mut group = rig.next();
+        fail(&mut group, 1, DamageKind::Corrupt);
+        assert_eq!(rig.observe_group(group).faults.len(), 1);
+        rig.silent[1] = u64::from(!is_counted);
+        assert_eq!(rig.end(), !is_counted);
+        let clearance = rig.selector.clear_for_publication(slot, &valid);
+        assert_eq!(clearance.is_ok(), is_counted);
+    }
 }
 
 /// The program takes the reading before it stops the pulses and passes it on later.

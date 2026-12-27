@@ -48,6 +48,8 @@ enum Step {
     ImpossibleCount {
         is_low: bool,
     },
+    /// The generator is stopped before anything else is.
+    StopGenerator,
     /// Data of the last acquisition that was still on its way.
     Late,
     Unlock,
@@ -109,9 +111,11 @@ enum Incident {
     TooEarly,
     /// The driver loses frames without a report.
     Gap,
-    /// The driver reports the frame as damaged.
+    /// The driver reports the frame as damaged and may not tell everything about it.
     Damage {
+        has_number: bool,
         has_time: bool,
+        has_receive_time: bool,
     },
     /// The image is good, but its time is unknown or before the last one.
     NoUsableTime {
@@ -184,6 +188,8 @@ struct Incidents {
     received: [u64; 4],
     /// Cameras with a frame that had a time.
     has_time: [bool; 4],
+    /// Cameras with a frame that had a number.
+    has_number: [bool; 4],
     /// A camera did not answer a pulse, but numbers its frames as if it had.
     /// The first group with such a frame.
     skipped: Option<u64>,
@@ -195,7 +201,7 @@ struct Incidents {
     stuck: bool,
     /// The last count could not be true.
     refused: bool,
-    /// Two counts in a row could not be true.
+    /// Two counts in a row could not be true, which is a fault.
     lost: bool,
     /// The counter has shown a count that can be true.
     was_read: bool,
@@ -207,6 +213,10 @@ struct Incidents {
     contradictions: Vec<String>,
     /// The program could not use the frames of a group that the driver has counted.
     has_wrong_group: bool,
+    /// The generator was told to stop.
+    is_stopped: bool,
+    /// Camera tuning has begun since the start.
+    is_outdated: bool,
     /// How the acquisition ended, if it is over.
     ended: Option<Counts>,
     /// Cameras whose number of frames is known since the end. It does not contain
@@ -287,7 +297,7 @@ impl Session {
 
     fn step(&mut self, step: Step) {
         let is_reading = matches!(step, Step::StuckCounter | Step::ImpossibleCount { .. });
-        if is_reading && self.incidents().ended.is_some() {
+        if is_reading && self.incidents().is_stopped {
             return;
         }
         match step {
@@ -326,11 +336,14 @@ impl Session {
                 self.close(after);
             }
             Step::Reads(reads) => {
-                self.rig.reads = reads && !self.incidents().stuck;
+                let incidents = self.incidents();
+                let may_read = !incidents.stuck && !incidents.is_stopped;
+                self.rig.reads = reads && may_read;
                 self.incidents().unread |= !reads;
             }
             Step::StuckCounter => self.stuck_counter(),
             Step::ImpossibleCount { is_low } => self.impossible_count(is_low),
+            Step::StopGenerator => self.stop_generator(),
             Step::Late => self.late(),
             Step::Unlock => self.unlock(),
             Step::Stop => self.stop(),
@@ -344,6 +357,8 @@ impl Session {
             Step::Reopen => {
                 let now = self.rig.now();
                 if self.rig.selector.reopen(now).is_ok() {
+                    let incidents = self.incidents();
+                    assert!(!incidents.is_stopped && !incidents.is_outdated);
                     assert!(!self.stopped);
                     self.reopened = now;
                     let state = self.rig.selector.state();
@@ -410,8 +425,10 @@ impl Session {
                     self.rig.delays[camera].push_back(60);
                     incidents.late[camera] = Some(index);
                 }
-                // Nothing comes before the first frame.
-                Incident::Gap | Incident::NoUsableTime { gap: true, .. } if index > 0 => {
+                // Nothing can be seen before the first number.
+                Incident::Gap | Incident::NoUsableTime { gap: true, .. }
+                    if incidents.has_number[camera] =>
+                {
                     self.rig.lose(camera, 1);
                     local += 1;
                 }
@@ -432,7 +449,7 @@ impl Session {
         let incidents = self.incidents.last_mut().unwrap();
         for (camera, slot) in group.frames.iter_mut().enumerate() {
             let what = arrival[camera];
-            if let Some(frame) = slot {
+            if let Some(Ok(frame)) = slot {
                 // The program gets every third group together with the next one.
                 if comes_with_next(index) {
                     frame.received_ns = later(frame.received_ns, Duration::from_millis(20));
@@ -440,17 +457,20 @@ impl Session {
                 frame.received_ns.0 = frame.received_ns.0.max(incidents.received[camera]);
             }
             match what {
-                Incident::Damage { has_time } => {
-                    let frame = slot.as_mut().unwrap();
-                    frame.image = Err(damage(DamageKind::Corrupt));
-                    if !has_time {
-                        frame.timestamp_ns = None;
-                    }
+                Incident::Damage {
+                    has_number,
+                    has_time,
+                    has_receive_time,
+                } => {
+                    let failed = damage_frame(slot, DamageKind::Corrupt);
+                    failed.frame_id = failed.frame_id.filter(|_| has_number);
+                    failed.timestamp_ns = failed.timestamp_ns.filter(|_| has_time);
+                    failed.received_ns = failed.received_ns.filter(|_| has_receive_time);
                 }
                 Incident::NoUsableTime { went_back, .. } => {
                     let time = went_back && incidents.has_time[camera];
                     let time = time.then_some(DeviceNanos(1));
-                    slot.as_mut().unwrap().timestamp_ns = time;
+                    good_frame(slot).timestamp_ns = time;
                 }
                 Incident::OldReceiveTime { is_far } if incidents.received[camera] > 1 => {
                     let time = if is_far {
@@ -458,15 +478,25 @@ impl Session {
                     } else {
                         incidents.received[camera] - 1
                     };
-                    slot.as_mut().unwrap().received_ns = HostNanos(time);
+                    good_frame(slot).received_ns = HostNanos(time);
                     went_back.push(camera_id(camera));
                 }
                 Incident::Silence => *slot = None,
                 _ => {}
             }
-            if let Some(frame) = slot {
-                incidents.received[camera] = frame.received_ns.0;
-                incidents.has_time[camera] |= frame.timestamp_ns.is_some();
+            let (number, time, received) = match slot {
+                Some(Ok(frame)) => (
+                    Some(frame.frame_id),
+                    frame.timestamp_ns,
+                    Some(frame.received_ns),
+                ),
+                Some(Err(failed)) => (failed.frame_id, failed.timestamp_ns, failed.received_ns),
+                None => (None, None, None),
+            };
+            incidents.has_number[camera] |= number.is_some();
+            incidents.has_time[camera] |= time.is_some();
+            if let Some(HostNanos(time)) = received {
+                incidents.received[camera] = time;
             }
         }
         if let Some(wrong) = wrong {
@@ -595,15 +625,21 @@ impl Session {
             true if self.rig.last_count > 0 => self.rig.last_count - 1,
             _ => self.rig.pulses() + 1000,
         };
-        self.refused_count(count);
         // The rig reads a right count with every group.
-        self.incidents().lost |= self.incidents().refused;
-        self.incidents().refused = true;
-        if self.incidents().lost {
-            self.rig.reads = false;
-            self.incidents().stuck = true;
-            self.incidents().unread = true;
+        let is_second = std::mem::replace(&mut self.incidents().refused, true);
+        if self.incidents().lost || !is_second {
+            return self.refused_count(count);
         }
+        let fault = self.rig.try_reading(count).unwrap().unwrap();
+        assert!(fault.reason.contains("can no longer be counted"));
+        self.rig.reads = false;
+        let incidents = self.incidents();
+        (incidents.lost, incidents.stuck, incidents.unread) = (true, true, true);
+        self.close(if self.auto_recovery {
+            AfterFault::Recover
+        } else {
+            AfterFault::FinishThenStop
+        });
     }
 
     fn refused_count(&mut self, count: u64) {
@@ -668,6 +704,7 @@ impl Session {
     fn unlock(&mut self) {
         let was_open = !self.closed;
         assert_eq!(self.rig.selector.begin_tuning().is_ok(), was_open);
+        self.incidents().is_outdated |= was_open;
         self.closed = true;
     }
 
@@ -695,6 +732,7 @@ impl Session {
             }
         };
         assert!(eligible && !old && !early && !self.closed);
+        assert!(!self.incidents().is_stopped);
         assert_eq!(self.rig.selector.state(), State::Armed);
 
         for event in meanwhile {
@@ -788,8 +826,8 @@ impl Session {
             let mut images = Vec::new();
             for (position, frame) in (0..).zip(&frames.frames) {
                 let group = expected.first_group + position;
-                if let Ok(image) = &frame.image {
-                    assert_eq!(image.key, (expected.acquisition, group, camera));
+                if let Ok(frame) = frame {
+                    assert_eq!(frame.image.key, (expected.acquisition, group, camera));
                     images.push(position);
                 }
                 let key = (expected.acquisition, camera, group);
@@ -910,7 +948,7 @@ impl Session {
                     .iter()
                     .zip(&segment.trigger.boundary.frame_ids)
                 {
-                    let ids: Vec<u64> = camera.frames.iter().map(|f| f.frame_id).collect();
+                    let ids: Vec<u64> = camera.frames.iter().map(frame_id).collect();
                     assert!(ids.windows(2).all(|pair| pair[1] == pair[0] + 1));
                     assert_eq!(ids[pre], boundary + 1);
                 }
@@ -927,15 +965,20 @@ impl Session {
         }
     }
 
+    fn stop_generator(&mut self) {
+        self.rig.stop_generator();
+        self.incidents().is_stopped = true;
+        // A reading that began after that is not compared.
+        self.rig.reads = false;
+    }
+
     fn end_acquisition(&mut self, counts: Counts, last: LastData) {
         let LastData {
             groups,
             reading,
             late,
         } = last;
-        self.rig.stop_generator();
-        // A reading that began after that is not compared.
-        self.rig.reads = false;
+        self.stop_generator();
         for arrival in &groups {
             self.group(arrival);
         }
@@ -1074,24 +1117,22 @@ impl Session {
 }
 
 impl WrongGroup {
-    fn apply(self, frames: &mut Vec<Option<Frame<Image>>>) {
+    fn apply(self, frames: &mut Vec<Option<Received<Image>>>) {
         match self {
             Self::Without(index) => drop(frames.remove(index.index(frames.len()))),
             Self::WithAnother(index) => {
                 let camera = index.index(frames.len());
-                let own = frames[camera].as_ref().unwrap();
-                let first = frames
-                    .iter()
-                    .flatten()
-                    .filter_map(|frame| frame.timestamp_ns);
+                let good = frames.iter().flatten().flatten();
+                let first = good.filter_map(|frame| frame.timestamp_ns);
                 let DeviceNanos(first) = first.min().unwrap();
-                let another = Frame {
-                    frame_id: own.frame_id,
+                let own = good_frame(&mut frames[camera]);
+                let another = FailedFrame {
+                    frame_id: Some(own.frame_id),
                     timestamp_ns: Some(DeviceNanos(first + 10_000)),
-                    received_ns: own.received_ns,
-                    image: Err(damage(DamageKind::Corrupt)),
+                    received_ns: Some(own.received_ns),
+                    damage: damage(DamageKind::Corrupt),
                 };
-                frames.insert(camera, Some(another));
+                frames.insert(camera, Some(Err(another)));
             }
         }
     }
@@ -1110,6 +1151,16 @@ fn no_usable_time() -> impl Strategy<Value = Incident> {
     any::<(bool, bool)>().prop_map(|(went_back, gap)| Incident::NoUsableTime { went_back, gap })
 }
 
+fn damaged() -> impl Strategy<Value = Incident> {
+    any::<[bool; 3]>().prop_map(
+        |[has_number, has_time, has_receive_time]| Incident::Damage {
+            has_number,
+            has_time,
+            has_receive_time,
+        },
+    )
+}
+
 fn old_receive_time() -> impl Strategy<Value = Incident> {
     any::<bool>().prop_map(|is_far| Incident::OldReceiveTime { is_far })
 }
@@ -1123,7 +1174,7 @@ fn arrival() -> BoxedStrategy<Arrival> {
             4 => Just(Incident::SkippedPulse),
             1 => Just(Incident::TooEarly),
             2 => Just(Incident::Gap),
-            2 => any::<bool>().prop_map(|has_time| Incident::Damage { has_time }),
+            2 => damaged(),
             1 => no_usable_time(),
             1 => Just(Incident::Silence),
             1 => old_receive_time(),
@@ -1135,7 +1186,7 @@ fn arrival() -> BoxedStrategy<Arrival> {
         1 => Just(Incident::Delay),
         1 => Just(Incident::SkippedPulse),
         1 => Just(Incident::Gap),
-        1 => any::<bool>().prop_map(|has_time| Incident::Damage { has_time }),
+        1 => damaged(),
         1 => no_usable_time(),
         1 => Just(Incident::Silence),
         1 => old_receive_time(),
@@ -1246,6 +1297,7 @@ fn step() -> impl Strategy<Value = Step> {
         4 => any::<bool>().prop_map(|is_low| Step::ImpossibleCount { is_low }),
         4 => Just(Step::Late),
         4 => Just(Step::Unlock),
+        1 => Just(Step::StopGenerator),
         1 => Just(Step::Stop),
         30 => restart(),
         30 => Just(Step::Reopen),
@@ -1279,7 +1331,7 @@ fn random_sessions_produce_every_outcome() {
     let mut runner = TestRunner::deterministic();
     let steps = (prop::collection::vec(step(), 150), last_data());
     let mut total = Published::default();
-    for number in 0..1200 {
+    for number in 0..1600 {
         let mut session = Session::new(2, (1, 2), 2, number % 4 > 0);
         let (steps, last) = steps.new_tree(&mut runner).unwrap().current();
         for step in steps {
@@ -1298,5 +1350,5 @@ fn random_sessions_produce_every_outcome() {
     assert!(total.incomplete > 20 && total.changed > 1, "{total:?}");
     assert!(total.given_up > 3, "{total:?}");
     let [once, twice] = total.contradicted;
-    assert!(once > 30 && twice > 3, "{total:?}");
+    assert!(once > 30 && twice > 0, "{total:?}");
 }

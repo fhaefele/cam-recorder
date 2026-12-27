@@ -41,6 +41,8 @@ refusals! {
         NotClosed = "there is no camera tuning or recovery to end",
         /// An older request must not be accepted after the reopening.
         RequestPending = "a Recording Trigger Request is still being decided",
+        /// The generator was stopped, or its last start was before the tuning or the fault.
+        NotRestarted = "the acquisition was not started again",
         OutputNotLow = "the acknowledgement output was not switched back to low",
         HistoryNotFull = "the pre-trigger window is not full",
         NoFreeSlot = "all recording slots are in use",

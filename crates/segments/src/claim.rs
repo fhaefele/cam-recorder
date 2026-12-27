@@ -110,9 +110,9 @@ mod tests {
                 frame_id: number,
                 timestamp_ns: Some(DeviceNanos(ended_ns)),
                 received_ns: HostNanos(ended_ns),
-                image: Ok(()),
+                image: (),
             };
-            let frames = vec![Some(frame)];
+            let frames = vec![Some(Ok(frame))];
             acquisition
                 .assess(&Group { capture, frames }, &ids)
                 .unwrap()

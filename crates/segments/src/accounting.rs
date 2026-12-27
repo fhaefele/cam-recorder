@@ -1,4 +1,4 @@
-use crate::{Damage, DamageKind, Frame};
+use crate::{Damage, DamageKind, Received, group::Facts};
 use cam_recorder_events::{Fault, FrameIdSource, FrameSource};
 use cam_recorder_model::SegmentWindow;
 use std::fmt;
@@ -16,7 +16,8 @@ pub enum Loss {
     Reported {
         camera_id: String,
         position: u64,
-        frame_id: u64,
+        /// `None` if the driver did not tell.
+        frame_id: Option<u64>,
         damage: Damage,
     },
     /// The identifiers skip a frame that nobody reported. It would have been at
@@ -66,8 +67,11 @@ impl fmt::Display for Loss {
                 write!(
                     f,
                     "kind={kind}; source={source}; camera={camera_id}; \
-                     expected_position={position}; frame_id={frame_id}"
+                     expected_position={position}"
                 )?;
+                if let Some(id) = frame_id {
+                    write!(f, "; frame_id={id}")?;
+                }
                 if let Some(code) = damage.error_code {
                     write!(f, "; error_code={code}")?;
                 }
@@ -135,19 +139,19 @@ pub struct CameraAccounting {
 }
 
 impl CameraAccounting {
-    pub(crate) fn of<H>(window: SegmentWindow, frames: &[Frame<H>]) -> Self {
+    pub(crate) fn of<H>(window: SegmentWindow, frames: &[Received<H>]) -> Self {
         let mut accounting = Self {
             expected: window.total_frames().into(),
             observed: frames.len() as u64,
             ..Self::default()
         };
         for (position, frame) in (0..).zip(frames) {
-            let Err(damage) = &frame.image else {
+            let Err(failed) = frame else {
                 accounting.accepted += 1;
                 continue;
             };
             accounting.missing_positions.push(position);
-            match damage.kind {
+            match failed.damage.kind {
                 DamageKind::Dropped => accounting.dropped += 1,
                 DamageKind::Corrupt => accounting.corrupt += 1,
                 DamageKind::Incomplete | DamageKind::FailedBuffer => accounting.incomplete += 1,
@@ -163,17 +167,17 @@ impl CameraAccounting {
 /// if the boundary is not part of the segment.
 pub(crate) fn frame_losses<H>(
     camera_id: &str,
-    frames: &[Frame<H>],
+    frames: &[Received<H>],
     boundary_frame_id: Option<u64>,
 ) -> Vec<Loss> {
     let mut losses = Vec::new();
     for (position, frame) in (0..).zip(frames) {
-        if let Err(damage) = &frame.image {
+        if let Err(failed) = frame {
             losses.push(Loss::Reported {
                 camera_id: camera_id.into(),
                 position,
-                frame_id: frame.frame_id,
-                damage: damage.clone(),
+                frame_id: failed.frame_id,
+                damage: failed.damage.clone(),
             });
         }
     }
@@ -182,7 +186,9 @@ pub(crate) fn frame_losses<H>(
     let mut previous = boundary_frame_id.map(|id| (0, id));
     let mut explainable = MAX_INFERRED_LOSSES;
     for (place, frame) in (1_u64..).zip(frames) {
-        let id = frame.frame_id;
+        let Some(id) = Facts::of(frame).frame_id else {
+            continue;
+        };
         if let Some((previous_place, previous_id)) = previous.replace((place, id)) {
             let steps = place - previous_place;
             let expected = previous_id.saturating_add(steps);

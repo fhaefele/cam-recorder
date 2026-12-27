@@ -529,8 +529,68 @@ fn nothing_opens_again_during_a_decision() {
     let now = rig.now();
     assert_eq!(rig.selector.reopen(now), Err(NotReady::RequestPending));
     assert_eq!(answer(&rig.commit(ticket)), "tuning");
+    assert!(!rig.end());
+    rig.restart(window(1, 1)).unwrap();
+    rig.settle();
     rig.groups(1);
+    let now = rig.now();
     rig.selector.reopen(now).unwrap();
+}
+
+/// The frames would be judged with the settings from before, and after the stop command
+/// there would be none.
+#[test]
+fn requests_are_accepted_only_after_a_new_start() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    rig.selector.begin_tuning().unwrap();
+    rig.groups(3);
+    assert_eq!(rig.ledger.groups(), 0);
+    let now = rig.now();
+    assert_eq!(rig.selector.reopen(now), Err(NotReady::NotRestarted));
+    assert!(!rig.end());
+    assert_eq!(rig.selector.reopen(now), Err(NotReady::NotRestarted));
+    rig.restart(window(1, 1)).unwrap();
+    rig.settle();
+    rig.groups(1);
+    rig.stop_generator();
+    assert_eq!(rig.selector.reopen(now), Err(NotReady::NotRestarted));
+}
+
+#[test]
+fn no_request_is_accepted_after_the_stop_command() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    assert!(rig.selector.is_eligible());
+    rig.stop_generator();
+    assert!(!rig.selector.is_eligible());
+    let request = rig.key_press();
+    assert_eq!(answer(&rig.decide(request)), "not_armed");
+    // A group that was on its way changes nothing.
+    rig.groups(1);
+    assert!(!rig.selector.is_eligible());
+    assert_eq!(rig.ledger.groups(), 0);
+}
+
+/// The boundary is still the newest group, but no Trigger Frame will follow it.
+#[test]
+fn a_request_from_before_the_stop_is_not_committed_after_it() {
+    let stops: [fn(&mut Rig); 2] = [
+        |rig| {
+            rig.stop_generator();
+        },
+        |rig| assert!(!rig.end()),
+    ];
+    for stop in stops {
+        let mut rig = Rig::new(2, 0, 1, 1);
+        rig.groups(1);
+        let ticket = rig.admit();
+        stop(&mut rig);
+        let decision = rig.commit(ticket);
+        assert_eq!(answer(&decision), "trigger-boundary-unavailable");
+        assert!(!rig.selector.is_capturing());
+        assert_eq!(rig.selector.capacity().outstanding_segments, 0);
+    }
 }
 
 #[test]

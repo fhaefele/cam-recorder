@@ -38,6 +38,9 @@
 //! refutes leaves as valid from then on, whether it is captured, waits or is written.
 //! All groups and readings have to be passed on before the counts of the end.
 //!
+//! A single count that cannot be true changes nothing. If the counter is lost for good,
+//! that is a fault as well, because nothing would prove the segments that follow.
+//!
 //! Every group and every reading of a counter names the start of the pulses that it
 //! belongs to. Those of another start are refused and change nothing. A group keeps
 //! the name that it gets on arrival until its segment is judged.
@@ -90,7 +93,7 @@ mod selector;
 pub use accounting::{CameraAccounting, Loss};
 pub use acquisition::{AcquisitionStart, NoFinalCounts};
 pub use fault::AfterFault;
-pub use group::{Boundary, Damage, DamageKind, Frame, Group};
+pub use group::{Boundary, Damage, DamageKind, FailedFrame, Frame, Group, Received};
 pub use publication::{Clearance, Handoff, NotCleared, Slot, StillHeld};
 pub use refusal::{EndRefused, NoAcknowledgementExpected, NotReady, NotRecording, RestartRefused};
 pub use rejection::{MAX_REJECTION_ROWS, MAX_REJECTION_TEXT_BYTES, Rejection, Rejections};

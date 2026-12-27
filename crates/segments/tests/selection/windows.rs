@@ -73,10 +73,10 @@ proptest! {
         let groups: Vec<u64> =
             (committed_after - u64::from(pre)..committed_after + u64::from(post)).collect();
         for (camera, frames) in segment.cameras().iter().enumerate() {
-            let images = frames.frames.iter().map(|frame| frame.image.as_ref().unwrap().key);
+            let images = frames.frames.iter().map(|frame| frame.as_ref().unwrap().image.key);
             let expected = groups.iter().map(|&group| (1, group, camera));
             prop_assert!(images.eq(expected));
-            let trigger = &frames.frames[pre as usize];
+            let trigger = frames.frames[pre as usize].as_ref().unwrap();
             prop_assert_eq!(
                 trigger.frame_id,
                 segment.trigger.boundary.frame_ids[camera] + 1
@@ -168,14 +168,14 @@ fn a_group_that_cannot_follow_ends_the_session() {
         (
             // Nobody can tell that the damaged frame is not one of the first camera.
             |group| {
-                group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
+                fail(group, 1, DamageKind::Corrupt);
                 drop(group.frames.remove(0));
             },
             "expected frames of 2 cameras but got 1",
         ),
         (
             |group| {
-                let frame = group.frames[1].as_mut().unwrap();
+                let frame = good(group, 1);
                 frame.received_ns = HostNanos(frame.received_ns.0 - 30_000_000);
             },
             "the receive time of frames went back for cam-green",
@@ -220,8 +220,9 @@ fn frames_of_a_camera_may_have_the_same_receive_time() {
         .frames
         .iter()
         .flatten()
+        .flatten()
         .map(|frame| frame.received_ns);
-    for (frame, time) in first.frames.iter_mut().flatten().zip(times) {
+    for (frame, time) in first.frames.iter_mut().flatten().flatten().zip(times) {
         frame.received_ns = time;
     }
     assert_eq!(rig.observe_group(first).faults, []);
@@ -237,7 +238,7 @@ fn a_lost_frame_is_reported_even_if_the_receive_time_went_back() {
     rig.trigger();
     rig.lose(1, 1);
     let mut group = rig.next();
-    group.frames[0].as_mut().unwrap().received_ns = HostNanos(1);
+    good(&mut group, 0).received_ns = HostNanos(1);
     group.frames[2] = None;
     let faults = rig.observe_group(group).faults;
     let reasons: Vec<_> = faults.iter().map(|fault| &fault.reason).collect();
@@ -273,7 +274,7 @@ fn a_damaged_group_closes_admission_and_leaves_nothing_behind() {
             assert_eq!(rig.selector.state(), State::Armed);
             let ticket = rig.admit();
             let mut group = rig.next();
-            group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
+            fail(&mut group, 1, DamageKind::Corrupt);
             assert_eq!(rig.observe_group(group).faults.len(), 1);
             assert_eq!(answer(&rig.commit(ticket)), "shutting-down");
             assert_eq!(rig.selector.state(), state);

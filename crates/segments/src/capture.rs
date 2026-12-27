@@ -1,5 +1,5 @@
 use crate::{
-    Acknowledgement, Boundary, CameraAccounting, CameraFrames, Frame, Group, Loss, OutputSwitch,
+    Acknowledgement, Boundary, CameraAccounting, CameraFrames, Group, Loss, OutputSwitch, Received,
     Rejections, Segment, TriggerEvidence, TriggerRequest, accounting::frame_losses,
     acquisition::WholeGroup, claim::Claim,
 };
@@ -24,7 +24,7 @@ pub(crate) struct Capture<H> {
     /// The first group whose frames were cut.
     cut_from: u64,
     /// By camera, then by position.
-    frames: Vec<Vec<Frame<H>>>,
+    frames: Vec<Vec<Received<H>>>,
     /// Why the window is not full.
     ended: Option<String>,
 }
@@ -75,7 +75,7 @@ impl<H> Capture<H> {
         capture
     }
 
-    fn append(&mut self, frames: impl IntoIterator<Item = Option<Frame<H>>>) {
+    fn append(&mut self, frames: impl IntoIterator<Item = Option<Received<H>>>) {
         for (camera, frame) in self.frames.iter_mut().zip(frames) {
             camera.extend(frame);
         }
