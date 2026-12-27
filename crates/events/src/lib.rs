@@ -131,7 +131,9 @@
 //!     revision before any startup evidence. An unchanged restart keeps the
 //!     revision. In both cases `startup` repeats the applied settings, then
 //!     `hardware-configuration` and `acknowledgement-startup` confirm the new
-//!     acquisition before Lock. A failed open gets `tuning-operation-failed`
+//!     acquisition. Apply leaves tuning unlocked. Lock needs a separate restart
+//!     with the same revision and a fresh pre-trigger window.
+//!     A failed open gets `tuning-operation-failed`
 //!     and real stop evidence for any cameras used, without an invented start.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 

@@ -27,10 +27,18 @@ enum Phase {
     Drained,
     Restarting,
     Applied,
-    Started,
-    Hardware,
+    Started(Restart),
+    Hardware(Restart),
     Confirmed,
     Failed,
+}
+
+/// Only an unchanged restart can discard the history accumulated while
+/// editing. Applying or restoring a configuration leaves editing unlocked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Restart {
+    Unchanged,
+    ApplyOrRestore,
 }
 
 impl Run {
@@ -120,11 +128,13 @@ impl Tuning {
             self.snapshot = Some(current);
             return true;
         }
-        if matches!(
-            self.phase,
-            Phase::Restarting | Phase::Applied | Phase::Failed
-        ) {
-            self.phase = Phase::Started;
+        let restart = match self.phase {
+            Phase::Restarting => Some(Restart::Unchanged),
+            Phase::Applied | Phase::Failed => Some(Restart::ApplyOrRestore),
+            _ => None,
+        };
+        if let Some(restart) = restart {
+            self.phase = Phase::Started(restart);
             if startup.capacity.outstanding_segments != 0 {
                 return false;
             }
@@ -133,8 +143,8 @@ impl Tuning {
     }
 
     pub fn hardware(&mut self) -> Result<(), Conflict> {
-        if self.phase == Phase::Started {
-            self.phase = Phase::Hardware;
+        if let Phase::Started(restart) = self.phase {
+            self.phase = Phase::Hardware(restart);
         } else {
             fits(!matches!(
                 self.phase,
@@ -145,12 +155,15 @@ impl Tuning {
     }
 
     pub fn acknowledgement(&mut self) -> Result<(), Conflict> {
-        if self.phase == Phase::Hardware {
-            self.phase = Phase::Confirmed;
+        if let Phase::Hardware(restart) = self.phase {
+            self.phase = match restart {
+                Restart::Unchanged => Phase::Confirmed,
+                Restart::ApplyOrRestore => Phase::Drained,
+            };
         } else {
             fits(!matches!(
                 self.phase,
-                Phase::Restarting | Phase::Applied | Phase::Started | Phase::Failed
+                Phase::Restarting | Phase::Applied | Phase::Started(_) | Phase::Failed
             ))?;
         }
         Ok(())
@@ -186,7 +199,7 @@ impl Tuning {
     pub fn can_end(&self) -> bool {
         !matches!(
             self.phase,
-            Phase::Restarting | Phase::Applied | Phase::Started | Phase::Hardware
+            Phase::Restarting | Phase::Applied | Phase::Started(_) | Phase::Hardware(_)
         )
     }
 }

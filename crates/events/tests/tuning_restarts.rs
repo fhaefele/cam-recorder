@@ -50,12 +50,17 @@ fn start(run: &mut Recorder) {
     run.emit("acknowledgement-startup", json!({}));
 }
 
-fn tuned() -> Recorder {
+fn applied() -> Recorder {
     let mut run = unlocked();
     restart(&mut run);
     run.emit_settings([3, 5]);
     start(&mut run);
     run.reject();
+    run
+}
+
+fn tuned() -> Recorder {
+    let mut run = applied();
     // Discard the images shown while editing. Lock uses the same revision.
     restart(&mut run);
     start(&mut run);
@@ -191,4 +196,15 @@ fn a_fault_during_tuning_needs_recovery_that_returns_disarmed() {
     start(&mut run);
     run.emit("tuning-locked", json!({}));
     verify(&run.stop().events, None);
+}
+
+#[test]
+fn an_apply_cannot_double_as_the_restart_for_lock() {
+    // All acquisition numbers and revisions agree even when the start needed
+    // to clear the history is omitted.
+    let mut run = applied();
+    run.emit("tuning-locked", json!({}));
+    run.accept();
+    verify(&run.stop().events, None);
+    verify(&applied().stop().events, Some(Outcome::Ok));
 }
