@@ -12,9 +12,7 @@ use std::{
 use crate::{
     Error,
     manifest::{FileRecord, Measured},
-    ownership::{
-        INCOMPLETE, exists, is_empty_file, is_file_with, is_incomplete, is_link_to, read_text,
-    },
+    ownership::{INCOMPLETE, exists, is_empty, is_file_with, is_incomplete, is_link_to, read_text},
 };
 
 /// A change of the disk that is about to happen.
@@ -50,6 +48,9 @@ impl fmt::Display for Step {
 /// The permissions of a file that everybody may read, and of a program.
 pub(crate) const PLAIN: u32 = 0o644;
 pub(crate) const PROGRAM: u32 = 0o755;
+
+/// How often the lock is looked for if it comes and goes in the meantime.
+const LOCK_ATTEMPTS: usize = 100;
 
 /// A file whose lock ends with this value. Closing the file alone is not enough
 /// while a process that another thread is starting right now still has a copy of
@@ -150,24 +151,50 @@ impl Disk {
         parent.map_or(Ok(()), |parent| self.sync_directory(parent))
     }
 
-    /// Opens the file that is locked while the installation changes. It is always
-    /// empty.
+    /// Opens the file that is locked while the installation changes, or creates it. It
+    /// is always empty. Another installation can create or remove it at any moment.
     pub fn open_lock(&self, path: &Path) -> Result<File, Error> {
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        if is_empty_file(path) {
-            return options
-                .open(path)
-                .map_err(|source| Error::disk("open", path, source));
+        let failed = |source| Error::disk("open", path, source);
+        for _ in 0..LOCK_ATTEMPTS {
+            let found = match path.symlink_metadata() {
+                Ok(found) => found,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    let created =
+                        self.step(Step::CreateFile, path, || {
+                            match OpenOptions::new().write(true).create_new(true).open(path) {
+                                Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(None),
+                                result => result.map(Some),
+                            }
+                        })?;
+                    match created {
+                        Some(file) => return Ok(file),
+                        None => continue,
+                    }
+                }
+                Err(error) => return Err(failed(error)),
+            };
+            // Before it is opened, because that alone can already affect a pipe or a
+            // device.
+            if !is_empty(&found) {
+                return Err(Error::Unexpected(path.to_owned()));
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path);
+            let file = match file {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(failed(error)),
+            };
+            // It can have been replaced since.
+            return if is_empty(&file.metadata().map_err(failed)?) {
+                Ok(file)
+            } else {
+                Err(Error::Unexpected(path.to_owned()))
+            };
         }
-        if exists(path) {
-            return Err(Error::Unexpected(path.to_owned()));
-        }
-        self.step(Step::CreateFile, path, || {
-            options.create(true).truncate(false).open(path)
-        })
+        Err(Error::Busy(path.parent().unwrap_or(path).to_owned()))
     }
 
     /// Writes a new file and syncs it. Until it is complete and has the content that

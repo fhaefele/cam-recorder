@@ -22,6 +22,7 @@ mod changes;
 mod channels;
 mod facts;
 mod interruptions;
+mod lock;
 mod owners;
 mod releases;
 mod requests;
