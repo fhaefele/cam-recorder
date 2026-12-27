@@ -1,0 +1,236 @@
+//! Live in the recording command, including the real camera process and writers.
+
+#[path = "../../../../preview/tests/live/page.rs"]
+#[allow(dead_code, reason = "the preview tests use the other requests")]
+mod page;
+
+use super::*;
+use page::Page;
+use std::net::{TcpListener, TcpStream};
+
+pub(super) fn configured(preview: &str) -> Rig {
+    let rig = Rig::recording();
+    let mut file = File::options()
+        .append(true)
+        .open(&rig.session.config)
+        .unwrap();
+    writeln!(file, "[preview]\n{preview}").unwrap();
+    rig
+}
+
+fn verified(rig: &Rig, child: Child) -> Value {
+    let last = rig.finish(child, 0);
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    assert_eq!(last["summary"]["accepted"], 1);
+    check_images(last["artifact_paths"][0].as_str().unwrap());
+    assert_eq!(rig.inspect()["outcome"], "complete");
+    last["summary"].clone()
+}
+
+fn warning(rig: &Rig, mut child: Child, reason: &str) {
+    let start = Instant::now();
+    while !rig.output("stdout").contains(r#""event":"request""#) {
+        if child.try_wait().unwrap().is_some() || start.elapsed() > page::PATIENCE {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("{} {}", rig.output("stderr"), rig.output("stdout"));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    signal(&child, Signal::INT);
+    verified(rig, child);
+    let log = rig.log();
+    let message = &one(&log, "preview-failure")["message"];
+    assert!(message.as_str().unwrap().contains(reason), "{message}");
+    assert_eq!(
+        one(&log, "acquisition-stopped")["preview_failure_message"],
+        *message
+    );
+    assert!(!log.iter().any(|e| e["event"] == "preview-ready"));
+    let shown = lines(rig.output("stdout").as_bytes());
+    assert_eq!(one(&shown, "preview-failure")["message"], *message);
+    ordered(&log, "preview-failure");
+}
+
+fn ordered(log: &[Value], preview: &str) {
+    let at = |name| log.iter().position(|event| event["event"] == name).unwrap();
+    assert!(at("acknowledgement-startup") < at(preview));
+    assert!(at(preview) < at("lifecycle"));
+    assert_eq!(one(log, "lifecycle")["state"], "arming");
+    assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
+}
+
+#[test]
+fn memory_for_recording_alone_is_enough() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    fs::write(
+        rig.session.directory.path().join("waiting"),
+        "MemAvailable: 1400000 kB\n",
+    )
+    .unwrap();
+    let child = rig.with_stall(start("", &rig.session), "small memory");
+    warning(&rig, child, "memory");
+    assert_eq!(
+        one(&rig.log(), "resource-preflight")["preview_worker_bytes"],
+        0
+    );
+}
+
+#[test]
+fn a_stalled_preview_start_does_not_prevent_recording() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let child = rig.with_stall(start("", &rig.session), "preview start");
+    warning(&rig, child, "timeout");
+}
+
+#[test]
+fn a_busy_port_does_not_move_the_preview_or_cost_a_recording() {
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let mut rig = configured(&format!("port = {port}"));
+    rig.trigger();
+    warning(&rig, rig.start(), &format!("port {port}"));
+}
+
+fn port(rig: &Rig) -> u16 {
+    let start = Instant::now();
+    let ready: Value = loop {
+        let output = rig.output("stdout");
+        let mut events = output
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        if let Some(ready) = events.find(|event| event["event"] == "preview-ready") {
+            break ready;
+        }
+        assert!(start.elapsed() < page::PATIENCE);
+        thread::sleep(Duration::from_millis(5));
+    };
+    let url = ready["url"].as_str().unwrap();
+    let port = url
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .strip_suffix('/')
+        .unwrap();
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    assert_eq!(
+        ready["ssh_forwarding"],
+        format!("ssh -N -L {port}:127.0.0.1:{port} {}", host.trim())
+    );
+    port.parse().unwrap()
+}
+
+fn images(page: &mut Page) {
+    let (header, files) = page.images();
+    assert_eq!(files.len(), 2);
+    assert_eq!(header["cameras"][0]["name"], "camera1");
+    assert_eq!(header["cameras"][1]["name"], "camera2");
+    assert!(files.iter().all(|file| file.starts_with(b"\x89PNG")));
+}
+
+#[test]
+fn every_image_survives_idle_busy_stalled_and_killed_clients() {
+    // Check socket access before starting a process that waits for a signal.
+    drop(TcpListener::bind("127.0.0.1:0").unwrap());
+    let mut baseline = None;
+    for mode in ["off", "idle", "four", "stalled", "killed"] {
+        let enabled = mode != "off";
+        let rig = configured(&format!("enabled = {enabled}\nport = 0"));
+        let (mut screen, _terminal, child, _) = rig.armed_keyboard(None);
+        let port = enabled.then(|| port(&rig));
+        let mut pages = Vec::new();
+        let mut held = Vec::new();
+        if let Some(port) = port
+            && mode != "idle"
+        {
+            for id in ["a", "b", "c", "d"] {
+                let mut page = Page::new(port, id);
+                images(&mut page);
+                pages.push(page);
+            }
+        }
+        press(&mut screen);
+        wait_for(&rig.session, "request");
+        match mode {
+            "four" => {
+                for _ in 0..4 {
+                    let answers: Vec<_> = pages.iter().map(Page::send).collect();
+                    for (page, stream) in pages.iter_mut().zip(answers) {
+                        page.take(&page::read(stream));
+                    }
+                }
+            }
+            "stalled" => {
+                held.extend(pages.iter().map(Page::send));
+                held.push(TcpStream::connect(("127.0.0.1", port.unwrap())).unwrap());
+            }
+            "killed" => {
+                for page in &pages {
+                    drop(page.send());
+                }
+            }
+            _ => {}
+        }
+        wait_for(&rig.session, "capacity-released");
+        signal(&child, Signal::INT);
+        let summary = verified(&rig, child);
+        drop(held);
+        assert_eq!(
+            &summary,
+            baseline.get_or_insert_with(|| summary.clone()),
+            "{mode}"
+        );
+        let log = rig.log();
+        assert_eq!(one(&log, "acquisition-stopped")["observation_losses"], 0);
+        let preflight = one(&log, "resource-preflight");
+        assert_eq!(
+            preflight["preview_worker_bytes"],
+            if enabled { 512 << 20 } else { 0 }
+        );
+        if enabled {
+            ordered(&log, "preview-ready");
+            assert_eq!(rig.output("stdout").matches("http://127.0.0.1:").count(), 1);
+            assert!(TcpStream::connect(("127.0.0.1", port.unwrap())).is_err());
+        } else {
+            assert!(
+                !log.iter()
+                    .any(|e| e["event"].as_str().unwrap().starts_with("preview-"))
+            );
+        }
+    }
+}
+
+fn until(page: &mut Page, state: &str) {
+    let start = Instant::now();
+    while page.state["status"]["state"] != state {
+        page.ask();
+        assert!(start.elapsed() < page::PATIENCE, "{}", page.state);
+    }
+}
+
+#[test]
+fn the_page_reports_refusal_and_saving_until_the_writer_finishes() {
+    drop(TcpListener::bind("127.0.0.1:0").unwrap());
+    let rig = configured("port = 0");
+    let (mut screen, _terminal, child, _) = rig.armed_keyboard(Some("wait for release"));
+    let mut page = Page::new(port(&rig), "watch");
+    until(&mut page, "armed");
+    press(&mut screen);
+    wait_for(&rig.session, "writer-start");
+    press(&mut screen);
+    wait_for_all(&rig.session, "request", 2);
+    signal(&child, Signal::INT);
+    until(&mut page, "saving");
+    for key in ["in_flight", "publishing", "capacity"] {
+        assert_eq!(page.state["status"][key], 1);
+    }
+    assert_eq!(page.state["status"]["last_decline"], "writer busy");
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    while page.state["is_over"] != true {
+        page.ask();
+    }
+    let summary = verified(&rig, child);
+    assert_eq!(page.state["outcome"]["title"], "Stopped by operator");
+    assert_eq!(page.state["outcome"]["rejected"], summary["rejected"]);
+}

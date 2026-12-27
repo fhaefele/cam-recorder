@@ -56,6 +56,27 @@ fn budget(settings: &Settings) -> Budget {
     Budget::new(settings, &buffers(settings, 10)).unwrap()
 }
 
+#[test]
+fn only_the_optional_worker_can_be_left_out() {
+    let mut settings = two_cameras(2048);
+    settings.recording.recording_capacity = 10_000;
+    settings.preview.enabled = false;
+    let alone = budget(&settings);
+    let needed = u64::try_from(alone.peak_memory_bytes).unwrap();
+    settings.preview.enabled = true;
+    settings.preview.worker_memory_mib = 768;
+    settings.preview.worker_cpu_percent = 200;
+    let mut both = budget(&settings);
+    assert_eq!(both.pool_slots(), alone.pool_slots());
+    assert_eq!(both.preview_worker_bytes, 768 << 20);
+    assert_eq!(both.preview_worker_cpu_percent, 100);
+    assert!(both.safety_margin_bytes > alone.safety_margin_bytes);
+    assert!(both.fit_preview(needed - 1).is_none());
+    assert!(both.memory_shortage(needed - 1).is_some());
+    assert!(both.fit_preview(needed).unwrap().contains("memory"));
+    assert_eq!(both, alone);
+}
+
 /// The numbers were calculated by the Python recorder for equal sessions. It has
 /// two working groups instead of four, because only one process handles images.
 #[test]
@@ -95,7 +116,7 @@ fn estimates_agree_with_the_previous_recorder() {
         assert_eq!(budget.acquisition_buffer_bytes, buffers);
         assert_eq!(budget.writer_overhead_bytes, writer);
         assert_eq!(budget.safety_margin_bytes, margin);
-        assert_eq!(budget.peak_memory_bytes, peak + two_groups);
+        assert_eq!(budget.peak_memory_bytes, peak + two_groups + (512 << 20));
         assert_eq!(budget.disk_artifact_bytes, artifact);
         assert_eq!(budget.disk_total_bytes, disk);
         let capacity = u128::from(settings.recording.recording_capacity);
@@ -171,6 +192,7 @@ fn the_shared_memory_of_the_camera_process_is_part_of_the_peak() {
             + budget.acquisition_buffer_bytes
             + budget.writer_overhead_bytes
             + budget.process_overhead_bytes
+            + (512 << 20)
             + budget.safety_margin_bytes
     );
 

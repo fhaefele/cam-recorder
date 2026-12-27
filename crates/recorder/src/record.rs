@@ -1,6 +1,7 @@
 //! `record`: a recording session and its display.
 
 mod connected;
+mod live;
 mod log;
 mod startup;
 

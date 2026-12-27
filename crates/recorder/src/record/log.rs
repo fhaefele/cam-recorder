@@ -1,6 +1,9 @@
 //! One order for the session log and the status, including failures during startup.
 
-use super::connected::{Result, resources};
+use super::{
+    connected::{Result, resources},
+    live::Live,
+};
 use crate::{RecordError, RecordProblem};
 use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos};
 use cam_recorder_camera_supervisor::{End, Exit, Outputs};
@@ -46,6 +49,9 @@ impl LogStorage for Hashed {
 
 pub(super) struct Log<'a> {
     pub status: &'a mut RecordStatus,
+    pub live: Live,
+    acquisition: NonZeroU64,
+    revision: u64,
     log: SessionLog,
     saved: Receiver<[u8; 32]>,
     shutdown: Option<ShutdownComplete>,
@@ -64,6 +70,9 @@ impl<'a> Log<'a> {
         let log = SessionLog::start(storage).map_err(resources)?;
         Ok(Self {
             status,
+            live: Live::new(),
+            acquisition: NonZeroU64::MIN,
+            revision: 0,
             log,
             saved,
             shutdown: None,
@@ -75,8 +84,8 @@ impl<'a> Log<'a> {
     pub fn emit(&mut self, body: EventBody) {
         self.write(&Event {
             monotonic_ns: HostNanos(MonotonicNanos::now().0),
-            acquisition_index: NonZeroU64::MIN,
-            configuration_revision: 0,
+            acquisition_index: self.acquisition,
+            configuration_revision: self.revision,
             body,
         });
     }
@@ -88,6 +97,7 @@ impl<'a> Log<'a> {
     }
 
     fn write(&mut self, event: &Event) {
+        self.live.observe(&event.body);
         match &event.body {
             EventBody::Lifecycle(state) if state.state == LifecycleState::Armed => {
                 self.armed = true
@@ -102,6 +112,12 @@ impl<'a> Log<'a> {
         // The session sees a failure immediately. Closing checks the last writes too.
         let _ = self.log.append(event);
         self.status.event(event);
+    }
+
+    pub fn stop_preview(&mut self, outcome: Option<&cam_recorder_session::Outcome>) {
+        if let Some(failure) = self.live.stop(outcome) {
+            self.emit(EventBody::PreviewFailure(failure));
+        }
     }
 
     pub fn end(&mut self, end: &End, failed: bool) {
@@ -148,6 +164,8 @@ impl<'a> Log<'a> {
 
     /// The notices of the session are known only after it has given us its totals.
     pub fn close(mut self, run: Option<RunDirectory>, outputs: Outputs) -> Result<bool> {
+        // Capture may have unwound before the session produced an outcome.
+        self.stop_preview(None);
         let shutdown = self.shutdown.take().unwrap_or_else(|| {
             let mut end = ShutdownComplete::without_hardware();
             (end.summary, end.stopped.outstanding_segments) = self.status.counts_so_far();
@@ -179,7 +197,19 @@ impl<'a> Log<'a> {
 }
 
 impl EventSink for &mut Log<'_> {
+    fn offer(&mut self, images: &cam_recorder_images::ImageLease) {
+        self.live.offer(images);
+    }
+
+    fn update(&mut self) -> Option<cam_recorder_events::PreviewFailure> {
+        self.live.update()
+    }
+
     fn append(&mut self, event: &Event) {
+        self.acquisition = event.acquisition_index;
+        if event.body.segment().is_none() {
+            self.revision = event.configuration_revision;
+        }
         if let EventBody::ShutdownComplete(shutdown) = &event.body {
             self.shutdown = Some(shutdown.clone());
         } else {
@@ -216,4 +246,29 @@ fn a_panic_before_the_summary_keeps_the_counts_of_the_recordings() {
     let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
     assert_eq!(last["summary"]["saved_valid"], 1);
     assert_eq!(last["acknowledgement_output"], "low");
+}
+
+#[test]
+fn preview_warnings_and_deferred_shutdown_keep_the_session_indices() {
+    use cam_recorder_events::{PreviewFailure, StatusStream};
+    let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut log = Log::start(file.reopen().unwrap(), &mut status).unwrap();
+    (&mut log).append(&Event {
+        monotonic_ns: HostNanos(1),
+        acquisition_index: NonZeroU64::new(3).unwrap(),
+        configuration_revision: 2,
+        body: EventBody::ShutdownComplete(ShutdownComplete::without_hardware()),
+    });
+    log.emit(EventBody::PreviewFailure(PreviewFailure {
+        message: "preview did not stop".into(),
+    }));
+    log.close(None, Outputs::Untouched).unwrap();
+    let text = std::fs::read_to_string(file.path()).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    for line in text.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["acquisition_index"], 3);
+        assert_eq!(event["configuration_revision"], 2);
+    }
 }

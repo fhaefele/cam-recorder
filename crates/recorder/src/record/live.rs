@@ -1,0 +1,320 @@
+//! The optional browser follows the same events as the terminal.
+
+use cam_recorder_config::Settings;
+use cam_recorder_events::{
+    Capacity, Decision, ErrorType, EventBody, LifecycleState, PreviewFailure, Validity,
+};
+use cam_recorder_images::ImageLease;
+use cam_recorder_preview::{Ending, Outcome, Preview, Started, Status};
+use cam_recorder_requests::Step;
+use std::{
+    num::NonZeroU64,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const INTERVAL: Duration = Duration::from_millis(250);
+const LIMIT: Duration = Duration::from_secs(2);
+
+pub(super) struct Live {
+    started: Option<Started>,
+    status: Status,
+    changed: bool,
+    last: Option<Instant>,
+    stopping: bool,
+    failed: bool,
+    failure: Option<PreviewFailure>,
+}
+
+impl Live {
+    pub fn new() -> Self {
+        Self {
+            started: None,
+            status: Status {
+                state: "arming",
+                capacity: Capacity {
+                    recording_capacity: NonZeroU64::MIN,
+                    outstanding_segments: 0,
+                },
+                publishing: 0,
+                last_decline: None,
+                warnings: Vec::new(),
+                omitted_warnings: 0,
+            },
+            changed: false,
+            last: None,
+            stopping: false,
+            failed: false,
+            failure: None,
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        settings: Settings,
+        directory: &Path,
+        warning: Option<String>,
+        events: &mut Vec<EventBody>,
+    ) {
+        if !settings.preview.enabled {
+            return;
+        }
+        if let Some(message) = warning {
+            return events.push(EventBody::PreviewFailure(PreviewFailure { message }));
+        }
+        let directory = directory.to_owned();
+        let start = move || Preview::start(&settings, &directory);
+        let started = match bounded("start preview", start) {
+            Ok(started) => started,
+            Err(failure) => return events.push(EventBody::PreviewFailure(failure)),
+        };
+        let mut ready = started.preview.ready().clone();
+        if let Some(host) = events.iter().find_map(|event| match event {
+            EventBody::Startup(start) => Some(&start.machine.node),
+            _ => None,
+        }) && host.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+            && let Some(command) = &mut ready.ssh_forwarding
+        {
+            *command = command.replace("<camera-host>", host);
+        }
+        self.changed = false;
+        self.started = Some(started);
+        events.push(EventBody::PreviewReady(ready));
+    }
+
+    // A panic on the recorder's thread must never unwind into the session.
+    // Leave the server for bounded shutdown after the last writer.
+    fn guard(&mut self, work: impl FnOnce(&mut Self)) {
+        if !self.failed && catch_unwind(AssertUnwindSafe(|| work(self))).is_err() {
+            self.failed = true;
+            self.failure = Some(failure("internal error updating the preview"));
+        }
+    }
+
+    pub fn offer(&mut self, images: &ImageLease) {
+        self.guard(|live| {
+            if let Some(started) = &mut live.started {
+                started.feed.offer(images);
+            }
+        });
+    }
+
+    pub fn observe(&mut self, event: &EventBody) {
+        // The camera and pool warnings precede startup.
+        if self.started.is_none() && !matches!(event, EventBody::Notice(_)) {
+            return;
+        }
+        self.guard(|live| live.apply(event));
+    }
+
+    fn apply(&mut self, event: &EventBody) {
+        let status = &mut self.status;
+        match event {
+            EventBody::Startup(start) => status.capacity = start.capacity,
+            EventBody::Lifecycle(change) => {
+                status.state = match change.state {
+                    LifecycleState::Arming => "arming",
+                    LifecycleState::Armed => "armed",
+                    LifecycleState::CapturingPost => "recording",
+                    LifecycleState::WriterBusy => "writer busy",
+                    LifecycleState::FrameTriggersStopped => "frame triggers stopped",
+                    LifecycleState::FrameTriggerStopFailed => "frame trigger stop failed",
+                    _ => return,
+                };
+            }
+            EventBody::Request(request) => {
+                status.capacity = request.capacity;
+                status.last_decline = match &request.decision {
+                    Decision::Accepted { .. } => None,
+                    Decision::Rejected { reason, .. } => {
+                        Some(reason.as_str().replace(['_', '-'], " "))
+                    }
+                };
+            }
+            EventBody::CapacityReleased(released) => status.capacity = released.capacity,
+            EventBody::WriterStart(_) | EventBody::SegmentIncompleteQueued(_) => {
+                status.publishing += 1
+            }
+            EventBody::WriterComplete(written) => {
+                status.publishing = status.publishing.saturating_sub(1);
+                if let Validity::Invalid { cause } = &written.validity {
+                    status.warn(cause, event.name());
+                }
+            }
+            EventBody::WriterFailure(failure) => {
+                status.publishing = status.publishing.saturating_sub(1);
+                status.warn(&failure.error, event.name());
+            }
+            EventBody::SegmentIncomplete(incomplete) => {
+                status.publishing = status.publishing.saturating_sub(1);
+                status.warn(&incomplete.failure_cause, event.name());
+            }
+            EventBody::ShutdownRequested(_) | EventBody::AcquisitionStopped(_) => {
+                self.stopping = true;
+            }
+            EventBody::Notice(notice) => status.warn(&notice.message, event.name()),
+            EventBody::IntegrityFault(fault) => status.warn(&fault.fault.reason, event.name()),
+            EventBody::Failure(failure) => status.warn(&failure.message, event.name()),
+            EventBody::CleanupFailure(failure) => status.warn(&failure.message, event.name()),
+            _ => return,
+        }
+        if self.stopping {
+            status.state = if status.publishing > 0 {
+                "saving"
+            } else {
+                "stopping"
+            };
+        }
+        self.changed = true;
+    }
+
+    pub fn update(&mut self) -> Option<PreviewFailure> {
+        self.guard(|live| {
+            let Some(started) = &mut live.started else {
+                return;
+            };
+            if live.changed && live.last.is_none_or(|last| last.elapsed() >= INTERVAL) {
+                started.reporter.report(live.status.clone());
+                live.last = Some(Instant::now());
+                live.changed = false;
+            }
+            live.failure = started.feed.take_failure();
+        });
+        self.failure.take()
+    }
+
+    pub fn stop(
+        &mut self,
+        result: Option<&cam_recorder_session::Outcome>,
+    ) -> Option<PreviewFailure> {
+        let Started {
+            preview,
+            mut feed,
+            mut reporter,
+        } = self.started.take()?;
+        let outcome = result.map(|result| self.outcome(result));
+        let status = self.status.clone();
+        let returned = feed.withdraw();
+        let stopped = bounded("stop preview", move || {
+            reporter.report(status);
+            Ok(preview.stop(outcome))
+        });
+        // A lease keeps its mapping alive even if the worker never comes back.
+        let free = returned || feed.withdraw();
+        let mut problems = Vec::new();
+        if let Some(problem) = self.failure.take().or_else(|| feed.take_failure()) {
+            problems.push(problem.message);
+        }
+        match stopped {
+            Err(problem) => problems.push(problem.message),
+            Ok(false) => problems.push("preview did not stop in time".into()),
+            Ok(true) => {}
+        }
+        if !free {
+            problems.push("preview still borrowing an image group".into());
+        }
+        (!problems.is_empty()).then(|| PreviewFailure {
+            message: problems.join("; "),
+        })
+    }
+
+    fn outcome(&self, result: &cam_recorder_session::Outcome) -> Outcome {
+        let ending = match &result.problem {
+            None if self.stopping => Ending::StoppedByOperator,
+            None => Ending::Stopped,
+            Some(problem) => {
+                let cause = problem.message.clone();
+                match problem.kind {
+                    ErrorType::Acquisition => Ending::AcquisitionFailed(cause),
+                    ErrorType::Hardware => Ending::HardwareFailure(cause),
+                    ErrorType::Publication => Ending::PublicationFailed(cause),
+                    _ => Ending::RecordingFailed(cause),
+                }
+            }
+        };
+        Outcome {
+            ending,
+            summary: result.summary,
+        }
+    }
+}
+
+fn failure(message: &str) -> PreviewFailure {
+    PreviewFailure {
+        message: format!("preview: {message}"),
+    }
+}
+
+/// Even a stalled listener or a panic during startup or shutdown is local to Live.
+fn bounded<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> Result<T, PreviewFailure> + Send + 'static,
+) -> Result<T, PreviewFailure> {
+    let step = Step::start(name, work).map_err(|error| failure(&format!("{name}: {error}")))?;
+    catch_unwind(AssertUnwindSafe(|| step.within(LIMIT)))
+        .map_err(|_| failure(&format!("internal error during {name}")))?
+        .ok_or_else(|| failure(&format!("timeout during {name}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_recorder_events::{LogReader, ShutdownRequested, StopReason};
+    use cam_recorder_session::Problem;
+
+    #[test]
+    fn panics_are_reported_once_and_leave_the_session_running() {
+        let error = bounded::<()>("start preview", || panic!("test")).unwrap_err();
+        assert!(error.message.contains("start preview"));
+        let mut live = Live::new();
+        live.guard(|_| panic!("test"));
+        assert!(live.update().unwrap().message.contains("internal error"));
+        live.guard(|_| panic!("should not run"));
+        assert!(live.update().is_none());
+    }
+
+    #[test]
+    fn the_page_follows_the_log_through_refusal_publication_and_a_fault() {
+        let mut live = Live::new();
+        let events = include_bytes!("../../../events/tests/session.jsonl");
+        let mut refusals = 0;
+        for entry in LogReader::new(&events[..]) {
+            let event = entry.content.unwrap().into_event().unwrap();
+            live.apply(&event.body);
+            match event.body {
+                EventBody::Request(request) => {
+                    let rejected = matches!(request.decision, Decision::Rejected { .. });
+                    assert_eq!(live.status.last_decline.is_some(), rejected);
+                    refusals += usize::from(rejected);
+                    assert_eq!(live.status.capacity, request.capacity);
+                }
+                EventBody::WriterStart(_) => assert_eq!(live.status.publishing, 1),
+                EventBody::CapacityReleased(_) => assert_eq!(live.status.publishing, 0),
+                EventBody::IntegrityFault(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(refusals, 2);
+        assert!(!live.status.warnings.is_empty());
+        live.status.publishing = 1;
+        live.apply(&EventBody::ShutdownRequested(ShutdownRequested {
+            reason: StopReason::IntegrityFault,
+        }));
+        assert_eq!(live.status.state, "saving");
+        let result = cam_recorder_session::Outcome {
+            problem: Some(Problem {
+                kind: ErrorType::Acquisition,
+                message: "lost image".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            live.outcome(&result).ending,
+            Ending::AcquisitionFailed(_)
+        ));
+    }
+}

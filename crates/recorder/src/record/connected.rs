@@ -231,9 +231,6 @@ fn outcome(
     directory: String,
     recovery: bool,
 ) -> Result<FinishedSession> {
-    for notice in outcome.notices {
-        log.notice(notice);
-    }
     let Some(problem) = outcome.problem else {
         if !log.armed && controls.signals.is_stopping() {
             return Err(controls.interrupted());
@@ -277,7 +274,7 @@ fn sentence(text: &mut String, next: &str) {
 fn capture(
     supervisor: &mut Supervisor,
     loaded: LoadedSession,
-    space: Space,
+    mut space: Space,
     run: RunDirectory,
     controls: &Controls<'_>,
     log: &mut Log<'_>,
@@ -290,6 +287,7 @@ fn capture(
         .open(OpenRequest::from(loaded.session.settings()))
         .map_err(hardware)?;
     *outputs = Outputs::Unknown;
+    let preview_warning = space.preview_warning.take();
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
     let opened = match wait_for_cameras(&mut process, controls) {
@@ -311,8 +309,9 @@ fn capture(
     let Ready {
         run,
         plan,
-        events,
+        mut events,
         binding,
+        settings,
     } = match ready {
         Ok(ready) => ready,
         Err(error) => {
@@ -322,6 +321,8 @@ fn capture(
             return Err(error);
         }
     };
+    log.live
+        .start(settings, run.path(), preview_warning, &mut events);
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
     for event in events {
         session.announce(event);
@@ -348,7 +349,7 @@ fn capture(
         session.announce(unsafe_outputs(message));
     }
     let mut wait = Saving::default();
-    let report = session.finish_until(&ended, cleanup, |log, count| {
+    let mut report = session.finish_until(&ended, cleanup, |log, count| {
         wait.give_up(log, count, controls)
     });
     // Keyboard also restores the terminal on unwind, with the same time limit.
@@ -361,6 +362,10 @@ fn capture(
             message: error_text(&error),
         }));
     }
+    for notice in report.outcome.notices.drain(..) {
+        log.notice(notice);
+    }
+    log.stop_preview(Some(&report.outcome));
     log.end(&ended.process, report.outcome.problem.is_some());
     if let Some(end) = cleanup {
         log.status
@@ -415,6 +420,7 @@ struct Ready {
     plan: Plan,
     events: Vec<EventBody>,
     binding: Option<KeyboardBinding>,
+    settings: cam_recorder_config::Settings,
 }
 
 fn prepare(
@@ -428,7 +434,8 @@ fn prepare(
 ) -> Result<Ready> {
     let pool = controls.wait(pool)?;
     let applied = startup::read_back(&loaded, &opened, &pool)?;
-    let recording = &applied.settings().recording;
+    let settings = applied.settings().clone();
+    let recording = &settings.recording;
     let binding = recording
         .keyboard_enabled
         .then(|| recording.keyboard_binding.clone());
@@ -447,6 +454,7 @@ fn prepare(
         plan,
         events,
         binding,
+        settings,
     })
 }
 

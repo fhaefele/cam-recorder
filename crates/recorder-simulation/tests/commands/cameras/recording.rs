@@ -1,5 +1,8 @@
 //! The record command with a separate camera process and real recording files.
 
+#[path = "live.rs"]
+mod live;
+
 use super::*;
 use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, sample};
 use cam_recorder_model::CameraName;
@@ -738,7 +741,7 @@ fn a_failed_final_cleanup_names_the_outputs_that_may_be_on() {
 
 #[test]
 fn text_reports_arming_the_saved_path_and_totals() {
-    let mut rig = Rig::recording();
+    let mut rig = live::configured("port = 0");
     rig.trigger();
     let mut command = Command::new(PROGRAM);
     command.args(["record", "--config", &rig.session.config, "--color=never"]);
@@ -748,6 +751,11 @@ fn text_reports_arming_the_saved_path_and_totals() {
     signal(&child, Signal::INT);
     assert!(end_of(child).success(), "{}", rig.output("stderr"));
     let shown = rig.output("stdout");
+    let log = rig.log();
+    let ready = one(&log, "preview-ready");
+    for field in ["url", "ssh_forwarding"] {
+        assert_eq!(shown.matches(ready[field].as_str().unwrap()).count(), 1);
+    }
     for expected in [
         "Recording session",
         "Ready for a Recording Trigger",
