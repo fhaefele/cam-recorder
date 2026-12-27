@@ -134,9 +134,10 @@ fn the_help_of_inspect_says_what_the_exit_code_means() {
     let help = text(&output.stdout).split_whitespace();
     let help = help.collect::<Vec<_>>().join(" ");
     for statement in [
-        "The exit code is 1 if the file cannot be read, is damaged or contradicts itself.",
+        "The exit code is 1 if something cannot be read, is damaged or contradicts itself.",
         "It is 0 for a recording that lost frames, that is unfinished or that was not published.",
         "Read `published`, `recording.capture_complete` and `recording.valid` in the JSON report",
+        "Read `outcome` and `requests` in its JSON report.",
     ] {
         assert!(help.contains(statement), "{statement}\n{help}");
     }
@@ -167,6 +168,33 @@ fn inspect_reports_a_sound_file_with_success() {
     let output = viewer(&["inspect", &path]);
     assert!(output.status.success());
     assert!(text(&output.stdout).contains("capture complete=yes; valid=no"));
+}
+
+#[test]
+fn inspect_reports_a_session_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    let session = Path::new(env!("CARGO_MANIFEST_DIR")).join("../events/tests/session.jsonl");
+    let session = std::fs::read_to_string(session).unwrap();
+    // The recorder is still at work, or the recordings that it stored are gone.
+    let start = session.split_inclusive('\n').next().unwrap();
+    for (log, outcome, exit_code, code) in [
+        (start, "unknown", 0, "ok"),
+        (&*session, "inconsistent", 1, "inspection_failed"),
+    ] {
+        std::fs::write(directory.path().join("runtime.jsonl"), log).unwrap();
+        let output = viewer(&["inspect", path, "--json"]);
+        assert_eq!(output.status.code(), Some(exit_code), "{outcome}");
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["kind"], "session");
+        assert_eq!(report["outcome"], outcome);
+        assert_eq!(report["code"], code);
+        assert_eq!(report["exit_code"], exit_code);
+        let output = viewer(&["inspect", path]);
+        assert_eq!(output.status.code(), Some(exit_code));
+        assert!(text(&output.stdout).contains(&format!("Outcome: {outcome}")));
+    }
 }
 
 #[test]

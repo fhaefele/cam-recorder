@@ -2,12 +2,13 @@ use std::{error::Error, fmt};
 
 use cam_recorder_config::{AppliedSession, RequestedSession};
 use cam_recorder_images::{CameraImage, ImageShape};
-use cam_recorder_recording::layout::{
-    MAX_CHUNKS, MAX_GROUP_BYTES, MAX_ID_CHARACTERS, MAX_IMAGE_BYTES,
+use cam_recorder_recording::{
+    layout::{MAX_CHUNKS, MAX_GROUP_BYTES, MAX_ID_CHARACTERS, MAX_IMAGE_BYTES},
+    stored_text::MAX_ATTRIBUTE_BYTES,
 };
 use cam_recorder_timing::FrameRate;
 
-use crate::{text::MAX_ATTRIBUTE_BYTES, write::CHUNK_ROWS};
+use crate::write::CHUNK_ROWS;
 
 /// The largest text that readers of recordings accept.
 const MAX_TEXT_BYTES: usize = 4 << 20;

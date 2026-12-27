@@ -184,6 +184,7 @@ version = "1.0.0-dev"
 dependencies = [
  "cam-recorder-events",
  "cam-recorder-recording",
+ "cam-recorder-run-report",
  "clap",
  "clap_complete",
  "libc",
@@ -310,6 +311,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-run-report"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-recording",
+ "proptest",
+ "rust-hdf5",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-segments"
 version = "1.0.0-dev"
 dependencies = [
@@ -392,6 +407,7 @@ dependencies = [
  "cam-recorder-model",
  "cam-recorder-output",
  "cam-recorder-recording",
+ "cam-recorder-run-report",
  "cam-recorder-segments",
  "cam-recorder-timing",
  "hdf5-metno-sys",

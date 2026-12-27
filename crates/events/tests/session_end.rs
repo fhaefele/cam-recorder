@@ -2,7 +2,10 @@
 
 mod common;
 
-use cam_recorder_events::{Conflict, Decoded, LogReader, RecordingSummary, SessionEnd, UnknownEnd};
+use cam_recorder_events::{
+    Conflict, Decoded, LogReader, ReadLimits, RecordingResult, RecordingSummary, SessionEnd,
+    UnknownEnd,
+};
 use common::{Recorder, SESSION, text};
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -748,4 +751,137 @@ proptest! {
             claimed == summary
         );
     }
+}
+
+/// The end of the session only names the first line that is wrong.
+#[test]
+fn every_contradiction_and_every_recording_can_be_asked_for() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    for _ in 0..4 {
+        recorder.accept();
+        recorder.capture(true);
+        recorder.finish(None);
+    }
+    recorder.accept();
+    let lines: Vec<_> = (0..recorder.events.len())
+        .filter(|&line| recorder.events[line]["event"] == "writer-complete")
+        .collect();
+    recorder.events[lines[0]]["valid"] = json!(false);
+    recorder.events[lines[0]]["failure_cause"] = json!("one frame");
+    recorder.events[lines[2]]["path"] = json!("/elsewhere/clip.h5");
+    recorder.events.remove(lines[3] - 1);
+
+    let log = text(&recorder.events);
+    let mut reader = LogReader::new(log.as_bytes());
+    let mut conflicts = Vec::new();
+    while let Some(entry) = reader.next() {
+        conflicts.extend(reader.conflict().map(|conflict| (entry.line, conflict)));
+    }
+    let line = |index: usize| lines[index] as u64 + 1;
+    let expected = [
+        (line(0), Conflict::Verdict),
+        (line(2), Conflict::RecordingPath),
+        (line(3) - 1, Conflict::Place),
+    ];
+    assert_eq!(conflicts, expected);
+    let results: Vec<_> = reader.recordings().iter().map(|one| one.1).collect();
+    use RecordingResult::{Invalid, Unproven, Valid};
+    let expected = [Some(Invalid), Some(Valid), None, Some(Unproven), None];
+    assert_eq!(results, expected);
+}
+
+/// Everything else that is remembered of a session has a fixed size.
+#[test]
+fn a_flood_of_recordings_or_settings_is_refused_before_it_fills_the_memory() {
+    let mut recordings = Recorder::new();
+    recordings.open();
+    for _ in 0..500 {
+        recordings.accept();
+        recordings.capture(true);
+        recordings.finish(None);
+    }
+    let mut settings = Recorder::new();
+    settings.open();
+    for _ in 0..5000 {
+        settings.emit_settings([50, 150]);
+    }
+    for recorder in [recordings.stop(), settings.stop()] {
+        let log = text(&recorder.events);
+        assert!(matches!(end_of(&log), SessionEnd::Stopped(_)));
+        let limits = ReadLimits {
+            session_bytes: 50_000,
+            ..ReadLimits::default()
+        };
+        let mut reader = LogReader::with_limits(log.as_bytes(), limits);
+        // The lines can still be read.
+        assert_eq!(reader.by_ref().count(), recorder.events.len());
+        assert_eq!(reader.conflict(), None);
+        assert!(reader.recordings().len() < 400);
+        let end = SessionEnd::Unknown(UnknownEnd::TooManyRecordings);
+        assert_eq!(reader.session_end(), end);
+    }
+}
+
+/// Each start of the cameras can name other ones, and the recordings after it
+/// remember them.
+#[test]
+fn a_flood_of_cameras_is_refused_before_it_fills_the_memory() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    recorder.accept();
+    let [startup, request] = ["startup", "request"].map(|name| recorder.last(name));
+    let mut events = recorder.events;
+    let recordings = 50;
+    for number in 0..recordings {
+        let mut startup = startup.clone();
+        let settings = &mut startup["resolved_configuration"];
+        for camera in 1..=100 {
+            let id = format!("SYN-{number}-{camera}");
+            settings[format!("camera{camera}")] = json!({"hardware_id": id});
+        }
+        startup["camera_count"] = json!(100);
+        let mut request = request.clone();
+        let path = request["event_id"].as_str().unwrap();
+        request["event_id"] = json!(path.replace(".h5", &format!("-{number}.h5")));
+        events.extend([startup, request]);
+    }
+    let read = |session_bytes| {
+        let limits = ReadLimits {
+            session_bytes,
+            ..ReadLimits::default()
+        };
+        let log = text(&events);
+        let mut reader = LogReader::with_limits(log.as_bytes(), limits);
+        assert_eq!(reader.by_ref().count(), events.len());
+        reader.recordings().len()
+    };
+    assert_eq!(read(10_000_000), recordings + 1);
+    assert!(read(100_000) < 20);
+}
+
+/// The lines after the limit are not compared with anything.
+#[test]
+fn a_reader_that_is_full_does_not_repeat_the_last_contradiction() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    let first = recorder.events.len();
+    recorder.accept();
+    recorder.capture(true);
+    recorder.finish(None);
+    let recorder = recorder.stop();
+    // The first line about the recording makes it one too many.
+    let mut events = recorder.events;
+    events.remove(first);
+    let log = text(&events);
+    let limits = ReadLimits {
+        session_bytes: 100,
+        ..ReadLimits::default()
+    };
+    let mut reader = LogReader::with_limits(log.as_bytes(), limits);
+    let mut conflicts = Vec::new();
+    while let Some(entry) = reader.next() {
+        conflicts.extend(reader.conflict().map(|conflict| (entry.line, conflict)));
+    }
+    assert_eq!(conflicts, [(first as u64 + 1, Conflict::NeverAccepted)]);
 }

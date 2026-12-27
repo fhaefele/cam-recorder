@@ -9,6 +9,8 @@
 //!    produces it from a file.
 //! 3. [`AppliedSession`] holds what the cameras report after they were set up.
 //!
+//! [`load`] only exists on Unix, where the recorder runs.
+//!
 //! [`TunedValues`] are the settings that can change during a session, and
 //! [`Session::with_tuned_values`] checks them like a session file.
 //!
@@ -19,6 +21,7 @@ mod error;
 mod filename;
 mod float_text;
 mod json;
+#[cfg(unix)]
 mod load;
 mod number;
 mod parse;
@@ -31,6 +34,7 @@ mod tuned;
 
 pub use error::{Bounds, ConfigError, Diagnostic};
 pub use filename::FilenameTemplate;
+#[cfg(unix)]
 pub use load::{LoadError, LoadProblem, LoadedSession, load};
 pub use number::Actual;
 pub use render::Tables;
