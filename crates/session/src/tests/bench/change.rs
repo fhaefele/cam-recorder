@@ -100,7 +100,9 @@ fn stage(bench: &mut Bench, apply: bool) {
             HostNanos(bench.now),
         )
         .unwrap();
-    bench.cameras.pool = pool;
+    bench.cameras.replace_for_tuning(pool);
+    bench.groups_taken = 0;
+    bench.watches_inputs = !story.front;
     bench.window.pre = story.pre;
     bench.core.caught_up(HostNanos(bench.now), true);
     bench.perform(true);
