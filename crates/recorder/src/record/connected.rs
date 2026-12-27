@@ -11,14 +11,14 @@ use crate::{
 };
 use cam_recorder_camera_protocol::{OpenRequest, Opened};
 use cam_recorder_camera_supervisor::{CameraProcess, Event, Supervisor};
-use cam_recorder_config::LoadedSession;
+use cam_recorder_config::{KeyboardBinding, LoadedSession};
 use cam_recorder_events::{
     CleanupFailure, CleanupStage, ErrorType, EventBody, RecordStatus, SessionStart, error_text,
 };
 use cam_recorder_images::PageResidence;
 use cam_recorder_output::RunDirectory;
 use cam_recorder_requests::{Input, Keyboard, Step, StopCause};
-use cam_recorder_session::{Report, Session};
+use cam_recorder_session::{Outcome, Plan, Report, Session};
 use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -48,6 +48,20 @@ impl Controls<'_> {
             return Err(self.interrupted());
         }
         Ok(())
+    }
+
+    fn keyboard(&self, binding: KeyboardBinding) -> io::Result<Keyboard> {
+        let signals = self.signals.clone();
+        let step = Step::start("open-keyboard", move || {
+            Keyboard::open(io::stdin(), &binding, &signals)
+        })?;
+        match step.unless_stopped(self.signals) {
+            Ok(result) => result.map_err(io::Error::other),
+            Err(step) => {
+                drop(step.within(Duration::from_secs(1)));
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+        }
     }
 
     fn wait<T: Send + 'static>(&self, work: Step<Result<T>>) -> Result<T> {
@@ -152,38 +166,7 @@ pub(crate) fn record(
             (None, Err(error))
         }
         Ok(report) => {
-            let outcome = report.outcome;
-            for notice in outcome.notices {
-                log.notice(notice);
-            }
-            let finished = match outcome.problem {
-                Some(problem) => {
-                    let kind = match problem.kind {
-                        ErrorType::Acquisition => RecordProblem::Acquisition,
-                        ErrorType::Publication => RecordProblem::Publication,
-                        ErrorType::Hardware => RecordProblem::Hardware,
-                        _ => RecordProblem::Other,
-                    };
-                    let mut reason = problem.message;
-                    for path in outcome.unfinished {
-                        if !reason.contains(&path) {
-                            reason.push_str(&format!(" Unfinished recording: {path}"));
-                        }
-                    }
-                    if recovery && kind == RecordProblem::Acquisition {
-                        let notice =
-                            "Automatic recovery is not available. The session ended at the fault.";
-                        log.notice(notice);
-                        reason.push_str(&format!(" {notice}"));
-                    }
-                    Err(RecordError::new(kind, reason))
-                }
-                None if !log.armed && controls.signals.is_stopping() => Err(controls.interrupted()),
-                None => Ok(FinishedSession {
-                    run_directory: Some(directory),
-                    recordings: outcome.recordings,
-                }),
-            };
+            let finished = outcome(report.outcome, &mut log, &controls, directory, recovery);
             (report.run, finished)
         }
     };
@@ -200,6 +183,48 @@ pub(crate) fn record(
         },
     }
     finished
+}
+
+fn outcome(
+    outcome: Outcome,
+    log: &mut Log<'_>,
+    controls: &Controls<'_>,
+    directory: String,
+    recovery: bool,
+) -> Result<FinishedSession> {
+    for notice in outcome.notices {
+        log.notice(notice);
+    }
+    let Some(problem) = outcome.problem else {
+        if !log.armed && controls.signals.is_stopping() {
+            return Err(controls.interrupted());
+        }
+        return Ok(FinishedSession {
+            run_directory: Some(directory),
+            recordings: outcome.recordings,
+        });
+    };
+
+    let kind = match problem.kind {
+        ErrorType::Acquisition => RecordProblem::Acquisition,
+        ErrorType::Publication => RecordProblem::Publication,
+        ErrorType::Hardware => RecordProblem::Hardware,
+        ErrorType::Configuration => RecordProblem::Configuration,
+        ErrorType::Resources => RecordProblem::Resources,
+        _ => RecordProblem::Other,
+    };
+    let mut reason = problem.message;
+    for path in outcome.unfinished {
+        if !reason.contains(&path) {
+            reason.push_str(&format!(" Unfinished recording: {path}"));
+        }
+    }
+    if recovery && kind == RecordProblem::Acquisition {
+        let notice = "Automatic recovery is not available. The session ended at the fault.";
+        log.notice(notice);
+        reason.push_str(&format!(" {notice}"));
+    }
+    Err(RecordError::new(kind, reason))
 }
 
 fn capture(
@@ -221,50 +246,47 @@ fn capture(
     let opened = match wait_for_cameras(&mut process, controls) {
         Ok(opened) => opened,
         Err(error) => {
-            log.status.camera_output(&process.output().text);
+            // An unanswered open can wait for the full driver timeout. Dropping
+            // the process kills it and the supervisor starts a cleanup instead.
+            if error.problem == RecordProblem::Interrupted {
+                log.status.camera_output(&process.output().text);
+            } else {
+                log.end(&process.finish());
+            }
             return Err(error);
         }
     };
-    let pool = controls.wait(pool)?;
-    let applied = startup::read_back(&loaded, &opened, &pool)?;
-    let recording = &applied.settings().recording;
-    let binding = recording
-        .keyboard_enabled
-        .then(|| recording.keyboard_binding.clone());
-    if pool.page_residence() == PageResidence::Present {
-        log.notice("Image memory could not be locked. Check the locked memory limit (ulimit -l).");
-    }
-    for warning in &opened.warnings {
-        log.notice(warning);
-    }
-    process.hand_over(pool).map_err(hardware)?;
-    let (run, plan, events) = controls.step("save-settings", move || {
-        startup::save(run, loaded, opened, applied)
-    })?;
-    let keyboard =
-        if let Some(binding) = binding {
-            let signals = controls.signals.clone();
-            let step = Step::start("open-keyboard", move || {
-                Keyboard::open(io::stdin(), &binding, &signals)
-            })
-            .map_err(resources)?;
-            let keyboard = match step.unless_stopped(controls.signals) {
-                Ok(result) => result,
-                Err(step) => {
-                    drop(step.within(Duration::from_secs(1)));
-                    return Err(controls.interrupted());
-                }
-            };
-            Some(keyboard.map_err(|error| {
-                RecordError::new(RecordProblem::Configuration, error_text(&error))
-            })?)
-        } else {
-            None
-        };
+    let ready = prepare(&mut process, loaded, run, opened, pool, controls, log);
+    let Ready {
+        run,
+        plan,
+        events,
+        binding,
+    } = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            log.end(&process.finish());
+            return Err(error);
+        }
+    };
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
     for event in events {
         session.announce(event);
     }
+    let keyboard = match binding.map(|key| controls.keyboard(key)).transpose() {
+        Ok(keyboard) => keyboard,
+        // The stop is still in the channel for Session::capture.
+        Err(_) if controls.signals.is_stopping() => None,
+        Err(error) => {
+            // The session has open cameras, so close them through the ordinary
+            // shutdown path. A closed gate prevents even the first pulse.
+            session.fail(cam_recorder_session::Problem {
+                kind: ErrorType::Configuration,
+                message: error_text(&error),
+            });
+            None
+        }
+    };
     let ended = session.capture(process, &controls.inputs);
     let cleanup = supervisor.settle();
     if let Some(keyboard) = keyboard
@@ -284,7 +306,7 @@ fn capture(
             .try_iter()
             .any(|input| matches!(input, Input::Stop(stop) if stop.cause == StopCause::CtrlC))
     });
-    log.status.camera_output(&ended.process.output.text);
+    log.end(&ended.process);
     if let Some(end) = cleanup {
         log.status.camera_output(&end.output.text);
         if let Some(reason) = problem(end) {
@@ -292,6 +314,46 @@ fn capture(
         }
     }
     Ok(report)
+}
+
+struct Ready {
+    run: RunDirectory,
+    plan: Plan,
+    events: Vec<EventBody>,
+    binding: Option<KeyboardBinding>,
+}
+
+fn prepare(
+    process: &mut CameraProcess<'_>,
+    loaded: LoadedSession,
+    run: RunDirectory,
+    opened: Opened,
+    pool: Step<Result<cam_recorder_images::ImagePool>>,
+    controls: &Controls<'_>,
+    log: &mut Log<'_>,
+) -> Result<Ready> {
+    let pool = controls.wait(pool)?;
+    let applied = startup::read_back(&loaded, &opened, &pool)?;
+    let recording = &applied.settings().recording;
+    let binding = recording
+        .keyboard_enabled
+        .then(|| recording.keyboard_binding.clone());
+    if pool.page_residence() == PageResidence::Present {
+        log.notice("Image memory could not be locked. Check the locked memory limit (ulimit -l).");
+    }
+    for warning in &opened.warnings {
+        log.notice(warning);
+    }
+    process.hand_over(pool).map_err(hardware)?;
+    let (run, plan, events) = controls.step("save-settings", move || {
+        startup::save(run, loaded, opened, applied)
+    })?;
+    Ok(Ready {
+        run,
+        plan,
+        events,
+        binding,
+    })
 }
 
 fn wait_for_cameras(process: &mut CameraProcess<'_>, controls: &Controls<'_>) -> Result<Opened> {

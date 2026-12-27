@@ -182,6 +182,7 @@ fn neither_input_can_request_a_recording_when_both_are_disabled() {
 }
 
 fn failed_capture(fault: Fault) {
+    let is_panic = fault == Fault::Panic;
     let mut rig = Rig::recording();
     rig.script.faults.push(PlannedFault::new(
         Step::TakeImage {
@@ -200,6 +201,13 @@ fn failed_capture(fault: Fault) {
     assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
     assert_eq!(one(&log, "failure")["error_type"], "acquisition");
     assert!(one(&log, "integrity-fault")["reason"].is_string());
+    if is_panic {
+        assert!(
+            log.iter()
+                .any(|entry| entry.to_string().contains("panicked")),
+            "{log:?}"
+        );
+    }
 }
 
 #[test]
@@ -590,4 +598,69 @@ fn text_reports_arming_the_saved_path_and_totals() {
     ] {
         assert!(shown.contains(expected), "{shown}");
     }
+}
+
+#[test]
+fn a_failed_camera_close_is_reported_even_with_both_outputs_low() {
+    let mut rig = Rig::recording();
+    rig.script.faults.push(PlannedFault::new(
+        Step::Close,
+        Fault::Fail("cannot release camera".into()),
+    ));
+    let child = rig.start();
+    wait_for(&rig.session, "trigger-eligibility");
+    signal(&child, Signal::INT);
+    rig.finish(child, 1);
+    let log = rig.log();
+    let failure = one(&log, "cleanup-failure");
+    assert_eq!(failure["stage"], "recording-hardware-close");
+    assert!(
+        failure["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot release camera")
+    );
+    assert!(rig.output("stderr").contains("cannot release camera"));
+}
+
+#[test]
+fn a_rejected_readback_closes_the_cameras_and_keeps_the_reason() {
+    let mut rig = Rig::recording();
+    rig.script.different_settings.push(DifferentSetting {
+        camera: CameraName::ALL[0],
+        setting: Setting::Gain,
+        value: 4.0,
+    });
+    let last = rig.finish(rig.start(), 3);
+    assert!(last["message"].as_str().unwrap().contains("Gain"), "{last}");
+    assert!(!rig.board().has_begun(Step::StartTriggers));
+    let log = rig.log();
+    assert!(
+        one(&log, "failure")["message"]
+            .as_str()
+            .unwrap()
+            .contains("Gain")
+    );
+    assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
+    assert!(
+        !rig.board().has_begun(Step::CleanUp),
+        "the process can close normally"
+    );
+}
+
+#[test]
+fn an_unresponsive_keyboard_fails_before_pulses_and_closes_the_cameras() {
+    let rig = Rig::recording();
+    let (_screen, terminal) = terminal::terminal(80);
+    let before = format!("{:?}", tcgetattr(&terminal).unwrap());
+    let last = rig.finish(rig.spawn(rig.keyboard(&terminal)), 2);
+    assert_eq!(last["code"], "invalid_configuration");
+    assert_eq!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
+    let log = rig.log();
+    assert_eq!(one(&log, "failure")["error_type"], "configuration");
+    assert_eq!(
+        one(&log, "acquisition-stopped")["frame_triggers_stopped"],
+        true
+    );
+    assert!(rig.board().closed && !rig.board().has_begun(Step::StartTriggers));
 }

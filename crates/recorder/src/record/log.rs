@@ -2,10 +2,11 @@
 
 use super::connected::{Result, resources};
 use crate::{RecordError, RecordProblem};
-use cam_recorder_camera_protocol::MonotonicNanos;
+use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos};
+use cam_recorder_camera_supervisor::{End, Exit};
 use cam_recorder_events::{
-    ErrorType, Event, EventBody, HostNanos, LifecycleState, LogStorage, Notice, RecordStatus,
-    SessionFailure, SessionLog, ShutdownComplete,
+    CleanupFailure, CleanupStage, ErrorType, Event, EventBody, HostNanos, LifecycleState,
+    LogStorage, Notice, RecordStatus, SessionFailure, SessionLog, ShutdownComplete,
 };
 use cam_recorder_output::{Removal, RunDirectory};
 use cam_recorder_requests::Step;
@@ -101,6 +102,26 @@ impl<'a> Log<'a> {
         // The session sees a failure immediately. Closing checks the last writes too.
         let _ = self.log.append(event);
         self.status.event(event);
+    }
+
+    pub fn end(&mut self, end: &End) {
+        self.status.camera_output(&end.output.text);
+        if let Some(release) = &end.release
+            && let Err(error) = &release.released
+        {
+            self.emit(EventBody::CleanupFailure(CleanupFailure {
+                stage: CleanupStage::HardwareClose,
+                error_type: ErrorType::Hardware,
+                message: error.to_string(),
+            }));
+        }
+        match end.exit {
+            Exit::Reason(ExitReason::Finished) => {}
+            Exit::Reason(ExitReason::Panicked) => {
+                self.notice("A thread of the camera process panicked.")
+            }
+            other => self.notice(other.to_string()),
+        }
     }
 
     pub fn failed(&mut self, error: &RecordError) {
