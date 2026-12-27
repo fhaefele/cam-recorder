@@ -308,8 +308,8 @@ fn capture(
     let preview_warning = space.preview_warning.take();
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
-    let opened = match wait_for_cameras(&mut process, controls, &loaded.session, &inventory) {
-        Ok(opened) => opened,
+    let verified = match wait_for_cameras(&mut process, controls, &loaded.session, &inventory) {
+        Ok(verified) => verified,
         Err(error) => {
             // An unanswered open can wait for the full driver timeout. Dropping
             // the process kills it and the supervisor starts a cleanup instead.
@@ -327,7 +327,7 @@ fn capture(
         &mut process,
         loaded.clone(),
         run,
-        opened,
+        verified.opened,
         pool,
         controls,
         log,
@@ -497,7 +497,7 @@ fn wait_for_cameras(
     controls: &Controls<'_>,
     requested: &RequestedSession,
     inventory: &Inventory,
-) -> Result<Opened> {
+) -> Result<readback::Verified> {
     loop {
         controls.check()?;
         let until = Instant::now() + Duration::from_millis(10);
@@ -511,8 +511,7 @@ fn wait_for_cameras(
                 }
                 hardware(reason)
             })?;
-            readback::verify(requested, inventory, &opened)?;
-            return Ok(opened);
+            return readback::verify(requested, inventory, opened);
         }
     }
 }

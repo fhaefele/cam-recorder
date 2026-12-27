@@ -16,12 +16,19 @@ use cam_recorder_tuning::{
 
 use super::connected::{Result, hardware};
 
-/// Only a complete, verified opening can supply the first revision.
+/// Keep the limits from discovery together with the trial that passed
+/// them. A refused opening never supplies this evidence.
+pub(super) struct Verified {
+    pub opened: Opened,
+    pub limits: Limits,
+    pub trial: Trial,
+}
+
 pub(super) fn verify(
     requested: &RequestedSession,
     inventory: &Inventory,
-    opened: &Opened,
-) -> Result<()> {
+    opened: Opened,
+) -> Result<Verified> {
     if opened.board != inventory.board {
         return Err(hardware("the frame grabber changed after discovery"));
     }
@@ -29,10 +36,13 @@ pub(super) fn verify(
     if generator != opened.generator {
         return Err(hardware("the wrong camera generates the Frame Triggers"));
     }
-    let observed = trial(&opened.applied, &opened.cameras, opened.board_hz);
-    judge(requested, &observed, &limits)
-        .map(drop)
-        .map_err(hardware)
+    let verified = Verified {
+        trial: trial(&opened.applied, &opened.cameras, opened.board_hz),
+        limits,
+        opened,
+    };
+    judge(requested, &verified.trial, &verified.limits).map_err(hardware)?;
+    Ok(verified)
 }
 
 /// Keep the driver error even if the generator rounded the rate down enough
