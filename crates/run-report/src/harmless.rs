@@ -11,6 +11,7 @@ use cam_recorder_events::{
     Handoff, IntegrityCounters, Lifecycle, LifecycleState, RejectionLimit, RejectionReason,
     Request, RequestGate, RequestRoute, RequestSource, StopReason, Stopped,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Cameras that count nothing say so in these words. It is no failed reading.
 const NO_COUNTERS: &str = "camera group does not expose transport counters";
@@ -344,10 +345,17 @@ fn counters(event: &IntegrityCounters) -> Vec<(bool, String)> {
             error.unwrap_or_default()
         ),
     )];
-    facts.extend(event.unavailable.iter().map(|(camera, missing)| {
+    let cameras = event.unavailable.keys();
+    let cameras: BTreeSet<_> = cameras.chain(event.unavailable_reasons.keys()).collect();
+    facts.extend(cameras.into_iter().map(|camera| {
         let reasons = event.unavailable_reasons.get(camera);
-        let missing = missing.iter().map(String::as_str);
-        let missing: Vec<_> = missing.filter(|one| !is_excused(one, reasons)).collect();
+        let missing = event.unavailable.get(camera).into_iter().flatten();
+        let with_reason = reasons.into_iter().flat_map(BTreeMap::keys);
+        let missing: BTreeSet<_> = missing.chain(with_reason).map(String::as_str).collect();
+        let missing: Vec<_> = missing
+            .into_iter()
+            .filter(|one| !is_excused(one, reasons))
+            .collect();
         let text = format!("camera {camera} does not tell {missing:?}");
         (missing.is_empty(), text)
     }));

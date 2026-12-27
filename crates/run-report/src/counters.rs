@@ -152,8 +152,10 @@ impl Told<'_> {
     pub(crate) fn whole_cameras(&self) -> impl Iterator<Item = &String> {
         let whole = self.cameras.iter().filter(|(_, values)| {
             let reasons = Some(&values.unavailable_reasons);
-            let mut all = Counter::all();
-            all.all(|one| one.of(values).is_some() || is_excused(one.name(), reasons))
+            let is_known = |one: Counter| {
+                one.of(values).is_some() && !values.unavailable_reasons.contains_key(one.name())
+            };
+            Counter::all().all(|one| is_known(one) || is_excused(one.name(), reasons))
         });
         whole.map(|(camera, _)| *camera)
     }
@@ -280,13 +282,27 @@ impl Level {
 }
 
 /// Whether a counter need not have a value. The recorder does not take these two
-/// from a camera that follows another one, and gives a reason.
+/// from a camera that follows another one. Any other reason tells of a failure.
 pub(crate) fn is_excused(name: &str, reasons: Option<&BTreeMap<String, String>>) -> bool {
     let of_generator = [
         "frame_trigger_missed_count",
         "missing_camera_response_count",
     ];
-    of_generator.contains(&name) && reasons.is_some_and(|all| all.contains_key(name))
+    let reason = reasons.and_then(|all| all.get(name));
+    of_generator.contains(&name) && reason.is_some_and(|reason| is_of_follower(reason))
+}
+
+/// Whether a reason is the one that the recorder gives for a follower. It names
+/// the two signals, which depend on the camera.
+fn is_of_follower(reason: &str) -> bool {
+    let after_route = reason.strip_prefix("CXP route ");
+    let statistics = " uses another process; local PulseGenerator0 statistics for ";
+    let signals = after_route.and_then(|rest| rest.split_once(statistics));
+    signals.is_some_and(|(_, rest)| {
+        rest.ends_with(
+            " cannot establish missed Frame Triggers or missing camera responses on that route",
+        )
+    })
 }
 
 /// The counters of each camera that a reading has a value for.

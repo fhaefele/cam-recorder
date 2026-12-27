@@ -816,3 +816,39 @@ fn only_a_file_with_settings_stands_for_the_settings() {
         assert_eq!(report.outcome(), Outcome::Inconsistent, "{name}");
     }
 }
+
+#[test]
+fn only_the_follower_of_a_generator_need_not_count_its_events() {
+    let missed = "frame_trigger_missed_count";
+    for (missing, reasons) in [
+        (json!([]), json!({"overflow_count": "read failed"})),
+        (json!([missed]), json!({})),
+        (json!([missed]), json!({missed: ""})),
+        (json!([missed]), json!({missed: "read failed"})),
+        (json!([]), json!({missed: "read failed"})),
+        (
+            json!(["overflow_count"]),
+            json!({"overflow_count": FOLLOWS}),
+        ),
+    ] {
+        let mut run = recorded();
+        let reading = event(&mut run, "integrity-counters");
+        reading["unavailable"]["SYN-C"] = missing.clone();
+        reading["unavailable_reasons"] = json!({"SYN-C": reasons});
+        let report = run.report();
+        assert_eq!(report.outcome(), Outcome::Explained, "{missing} {reasons}");
+    }
+    let mut run = recorded();
+    event(&mut run, "integrity-counters")["unavailable_reasons"] =
+        json!({"SYN-X": {"overflow_count": "read failed"}});
+    assert_ne!(run.report().outcome(), Outcome::Complete);
+}
+
+/// A reason belongs to a value that is missing.
+#[test]
+fn a_counter_with_a_value_and_a_reason_against_it_is_not_known() {
+    let mut run = recorded();
+    let counters = &mut event(&mut run, "acquisition-stopped")["transport_counters"]["SYN-C"];
+    counters["unavailable_reasons"] = json!({"overflow_count": "read failed"});
+    assert_eq!(run.report().outcome(), Outcome::Explained);
+}
