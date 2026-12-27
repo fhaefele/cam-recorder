@@ -1326,8 +1326,9 @@ fn the_readings_at_a_start_and_a_stop_are_the_quiet_time_apart() {
     assert!(begin.elapsed() >= quiet);
 }
 
-/// Until then the start can have an error instead. There is no slot for the eighth
-/// group before it was answered.
+/// Until then the start can have an error instead. With six slots the seventh group waits for
+/// one until the start was answered, so no image of the eighth is taken before that. A group
+/// that fails needs no slot, so seven would not be enough to hold it back.
 pub fn take_seven(recorder: &mut Recorder, pool: &ImagePool) {
     let mut before = 0;
     loop {
@@ -1406,15 +1407,12 @@ fn the_last_counts_contain_an_image_that_cannot_be_used() {
             incidents: vec![incident],
             ..Script::default()
         });
-        let pool = recorder.capture(&request(2), 40, START);
-        loop {
-            match recorder.next() {
-                FromCameras::Fault(_) => break,
-                FromCameras::Group(group) => drop(accept(&pool, group)),
-                FromCameras::Started(Ok(_)) => {}
-                other => panic!("unexpected {other:?}"),
-            }
+        let pool = recorder.default_capture(&request(2));
+        take_seven(&mut recorder, &pool);
+        for _ in 8..=pulse {
+            recorder.group(&pool);
         }
+        recorder.fault();
         let (_, end) = stop(&mut recorder, &pool);
         for (camera, counted) in &end.boundaries.later.cameras {
             assert_eq!(counted.received, 15, "{camera}");
