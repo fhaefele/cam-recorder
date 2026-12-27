@@ -296,10 +296,19 @@ impl Core {
         }
     }
 
-    pub(super) fn start_capture(&mut self) {
+    pub(super) fn start_if_waiting(&mut self) {
+        if !self.capture.waiting() {
+            return;
+        }
         if self.is_stopping() {
             self.capture.phase = Phase::Ended;
             return;
+        }
+        if self.capture.retried {
+            self.acquisition_notice(format!(
+                "The cameras were started a second time, because {}.",
+                CameraError::UnsettledBaseline
+            ));
         }
         self.capture.phase = Phase::Starting;
         self.capture.ordered = self.now;
@@ -388,27 +397,28 @@ impl Core {
     fn started(&mut self, result: Result<CaptureStart, CameraError>) {
         let start = match result {
             Ok(start) => start,
-            Err(error @ CameraError::UnsettledBaseline)
+            Err(CameraError::UnsettledBaseline)
                 if !self.is_stopping() && self.capture.can_retry() =>
             {
                 // Only this answer confirms that acquisition already stopped without
                 // an image. Start afresh, including the counters and the front input.
-                self.acquisition_notice(format!(
-                    "The cameras were started a second time, because {error}."
-                ));
+                // Wait for the next input check before starting again.
                 let settings = self.plan.revision.settings();
                 let id = CaptureId(self.capture.id.0 + 1);
                 self.capture = Capture::new(id, &self.cameras, settings, self.now);
                 self.capture.retried = true;
-                self.start_capture();
                 return;
             }
             Err(error) => {
                 self.capture.early.clear();
-                if self.capture.phase == Phase::Stopping && error == CameraError::UnsettledBaseline
+                if self.capture.phase == Phase::Stopping
+                    && matches!(
+                        error,
+                        CameraError::UnsettledBaseline | CameraError::NotPossibleNow(_)
+                    )
                 {
-                    // This reply already confirms a clean stop. The queued stop has
-                    // nothing left to do and will be refused.
+                    // A queued stop can cancel the start before the first pulse.
+                    // Its own reply will say that no capture is running.
                     self.capture.phase = Phase::Ended;
                     return;
                 }

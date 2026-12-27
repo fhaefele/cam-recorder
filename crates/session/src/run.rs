@@ -244,8 +244,7 @@ impl<S: EventSink> Session<S> {
 
     fn run(&mut self, process: &mut CameraProcess<'_>, inputs: &mut Inputs<'_>) {
         // A stop that came during the start counts.
-        let mut can_wait = self.service_inputs(inputs);
-        self.core.begin(now());
+        let mut can_wait = self.take_work(inputs, true);
         self.perform(Some(process));
         while !self.core.can_close_cameras() {
             let turn = if !can_wait {
@@ -275,17 +274,16 @@ impl<S: EventSink> Session<S> {
 
     /// One nonblocking turn while waiting to open, or for the answer to an open.
     pub fn service(&mut self, inputs: &Receiver<Input>) -> Disposition {
-        self.service_inputs(&mut Inputs::new(inputs, None));
+        self.take_work(&mut Inputs::new(inputs, None), false);
+        self.core.service(now());
+        self.perform(None);
         self.disposition()
     }
 
-    fn service_inputs(&mut self, inputs: &mut Inputs<'_>) -> bool {
+    fn take_work(&mut self, inputs: &mut Inputs<'_>, cameras_idle: bool) -> bool {
         self.check_log();
         self.take_answers();
-        let can_wait = inputs.take(&mut self.core, false, now);
-        self.core.service(now());
-        self.perform(None);
-        can_wait
+        inputs.take(&mut self.core, cameras_idle, now)
     }
 
     fn check_log(&mut self) {

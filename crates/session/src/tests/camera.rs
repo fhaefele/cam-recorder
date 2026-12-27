@@ -332,6 +332,11 @@ impl Cameras {
         match order {
             CameraOrder::Start(start) => self.start(start, now),
             CameraOrder::Stop(_) => {
+                if self.running.take_if(|run| now < run.first_pulse).is_some() {
+                    let error =
+                        CameraError::NotPossibleNow("stopped before the first pulse".into());
+                    self.send(now, CameraEvent::Started(Err(error)));
+                }
                 let Some(running) = self.running.as_mut() else {
                     // The start failed before the stop reached the camera process.
                     assert!(

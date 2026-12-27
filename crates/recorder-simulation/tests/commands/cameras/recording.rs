@@ -667,6 +667,9 @@ fn ctrl_c_during_search_open_start_and_history_stops_before_admission() {
         signal(&child, Signal::INT);
         let last = rig.finish(child, 130);
         assert_eq!(last["code"], "interrupted", "{step:?}");
+        if matches!(step, Step::Discover | Step::Open | Step::StartAcquisition) {
+            assert!(!rig.board().has_begun(Step::StartTriggers), "{step:?}");
+        }
         assert!(!rig.board().has_begun(Step::RaiseAcknowledgement));
     }
 }

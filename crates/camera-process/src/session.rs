@@ -507,6 +507,11 @@ impl<C: Cameras> Open<C> {
                 "{error}, and the pulses may still run because {off}"
             )),
         };
+        // The reader can have queued Stop while acquisition or its baseline
+        // was in progress. Never hold the contact lock across a driver call.
+        if shared.out.contact().is_stopping() {
+            return Err(not_now("the capture was stopped before the first pulse"));
+        }
         match shared.outputs.turn_on(Output::Pulses) {
             Ok(_) => {}
             Err(NotOn::Refused(error)) => return Err(error),

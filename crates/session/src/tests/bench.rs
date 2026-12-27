@@ -335,7 +335,7 @@ fn captured(story: &Story, managed: bool, with_signals: bool) -> (Bench, tempfil
     for body in &begin {
         bench.core.announce(body.clone(), HostNanos(START));
     }
-    bench.core.begin(HostNanos(START));
+    bench.core.caught_up(HostNanos(START), true);
     bench.perform(true);
     (bench.capture(story, &plan, &begin, with_signals), root)
 }
@@ -476,7 +476,7 @@ impl Bench {
                     }
                     self.core.announce(body, now);
                 }
-                self.core.begin(now);
+                controls.take(&mut self.core, true, || now);
                 self.perform(true);
             }
         }
