@@ -1,4 +1,7 @@
-use std::{error, fmt, io, path::PathBuf};
+use std::{
+    error, fmt, io,
+    path::{Path, PathBuf},
+};
 
 use crate::Owner;
 
@@ -171,7 +174,7 @@ impl fmt::Display for Error {
                     write!(
                         f,
                         ". Linux hides one of them, `sudo fuser -v {}` names it",
-                        file.display()
+                        quoted(file)
                     )?;
                 }
                 Ok(())
@@ -196,4 +199,9 @@ impl error::Error for Error {
             _ => None,
         }
     }
+}
+
+/// A path as an argument that can be copied into a shell.
+pub(crate) fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }

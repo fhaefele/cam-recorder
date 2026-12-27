@@ -13,6 +13,7 @@ use super::*;
 
 const READY: &str = "CAM_RECORDER_READY";
 const HIDDEN: &str = "CAM_RECORDER_HIDDEN";
+const HOME: &str = "CAM_RECORDER_RUNNING_HOME";
 
 /// Not a test of its own. The others start it as a recorder, which creates the
 /// file that `READY` names and runs until it is killed.
@@ -23,6 +24,10 @@ fn stay() {
     };
     if env::var_os(HIDDEN).is_some() {
         keep_version_in_use();
+        // Does not give the version up, and does not count this program.
+        let home = PathBuf::from(env::var_os(HOME).unwrap());
+        let status = Scene::at(&home).status().unwrap();
+        assert_eq!(status.hidden, [""; 0]);
         // As for a program with special rights, /proc hides what this one is.
         set_dumpable_behavior(DumpableBehavior::NotDumpable).unwrap();
     }
@@ -43,11 +48,12 @@ impl Recorder {
         command
             .args(["--exact", "tests::running::stay"])
             .env(READY, &ready)
+            .env(HOME, version.ancestors().nth(4).unwrap())
             .stdout(Stdio::null());
         if is_hidden {
             command.env(HIDDEN, "");
         }
-        let recorder = loop {
+        let mut recorder = loop {
             match command.spawn() {
                 Ok(child) => break Self(child),
                 Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {}
@@ -55,6 +61,7 @@ impl Recorder {
             }
         };
         while !ready.exists() {
+            assert!(recorder.0.try_wait().unwrap().is_none(), "it ended");
             thread::sleep(Duration::from_millis(5));
         }
         fs::remove_file(ready).unwrap();
@@ -102,12 +109,16 @@ fn a_running_recorder_keeps_its_version() {
         assert_eq!(status.running.len(), known.len());
         assert_eq!(status.hidden.len(), usize::from(is_hidden));
         if is_hidden {
-            assert!(error.to_string().contains("sudo fuser -v "), "{error}");
+            let file = directory.join(MANIFEST);
+            let command = format!("`sudo fuser -v '{}'`", file.display());
+            assert!(error.to_string().contains(&command), "{error}");
             assert_eq!(status.hidden[0], old);
         }
         let others: Vec<_> = status.others.iter().map(|other| &other.directory).collect();
         assert_eq!(others, [&directory]);
         assert!(status.others[0].is_removable);
+        let next = status.others[0].next_step();
+        assert!(next.contains("has ended tries to remove it"), "{next}");
         scene.assert_runs("1.2.0");
 
         drop(recorder);
@@ -170,4 +181,66 @@ fn a_copy_of_the_handle_does_not_keep_a_version() {
     drop(lock);
     assert_eq!(scene.installation().status().unwrap().hidden, [""; 0]);
     assert_eq!(scene.installation().uninstall().unwrap().notes, [""; 0]);
+}
+
+/// Its files would be missing if somebody deleted them now.
+#[test]
+fn nobody_is_told_to_delete_a_damaged_version_that_still_runs() {
+    for is_hidden in [false, true] {
+        let scene = Scene::with_old();
+        let directory = scene.active();
+        let recorder = Recorder::start(&directory, is_hidden);
+        fs::write(directory.join(MANIFEST), "{}").unwrap();
+        let installation = scene.installation();
+        let change = installation.install(&scene.release(NEW), &Options::default());
+        let notes = change.unwrap().notes;
+        let who = if is_hidden {
+            "a program".to_owned()
+        } else {
+            format!("process {}", recorder.0.id())
+        };
+        let is_told = |note: &String| {
+            note.starts_with(&format!("{who} still runs")) && note.contains("when it has ended")
+        };
+        assert!(notes.iter().any(is_told), "{notes:?}");
+        let next = installation.status().unwrap().others[0].next_step();
+        assert!(next.contains("Delete it when the program"), "{next}");
+
+        drop(recorder);
+        let next = installation.status().unwrap().others[0].next_step();
+        assert!(next.contains("Delete it if you do not need it"), "{next}");
+    }
+}
+
+/// Somebody who looks at the versions at the same moment is no program.
+#[test]
+fn a_lock_for_a_moment_does_not_count_as_a_program() {
+    let scene = Scene::with_old();
+    let manifest = scene.active().join(MANIFEST);
+    let hold = || {
+        let lock = disk::HeldLock(fs::File::open(&manifest).unwrap());
+        lock.0.lock().unwrap();
+        lock
+    };
+    let release_soon = |lock| {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(lock);
+        })
+    };
+    let looking = release_soon(hold());
+    let status = scene.installation().status().unwrap();
+    assert_eq!(status.hidden, [""; 0]);
+    looking.join().unwrap();
+
+    // An installer that deletes the version can take longer.
+    let deleting = hold();
+    let status = scene.installation().status().unwrap();
+    assert_eq!(status.hidden, [""; 0]);
+    drop(deleting);
+
+    let looking = release_soon(hold());
+    let change = scene.installation().uninstall().unwrap();
+    assert_eq!(change.notes, [""; 0]);
+    looking.join().unwrap();
 }

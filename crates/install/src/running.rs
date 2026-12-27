@@ -3,6 +3,7 @@
 use std::{
     env,
     fs::{self, File, TryLockError},
+    io,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
     thread,
@@ -88,7 +89,8 @@ fn is_installed(directory: &Path) -> bool {
             .is_some_and(|root| root.join(LOCK).is_file())
 }
 
-static HELD: Mutex<Option<HeldLock>> = Mutex::new(None);
+/// The version that this program holds, with its directory.
+static HELD: Mutex<Option<(PathBuf, HeldLock)>> = Mutex::new(None);
 
 /// Keeps the installed version of this program from being deleted by an update
 /// until the program ends. A program calls this when it starts. So far only the
@@ -104,7 +106,7 @@ pub fn keep_version_in_use() {
         && let Some(directory) = program.parent()
         && let Some(lock) = lock_version(directory)
     {
-        *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some(lock);
+        *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some((directory.to_owned(), lock));
     }
 }
 
@@ -112,16 +114,32 @@ pub(crate) fn lock_version(directory: &Path) -> Option<HeldLock> {
     if !is_installed(directory) {
         return None;
     }
-    let lock = HeldLock(File::open(directory.join(MANIFEST)).ok()?);
+    let manifest = File::open(directory.join(MANIFEST)).ok()?;
+    lock_soon(manifest, File::try_lock_shared).ok()?
+}
+
+/// Tries for a moment to lock the manifest of a version, because whoever looks
+/// whether it is in use holds the lock for an instant. `None` if somebody keeps it.
+pub(crate) fn lock_soon(
+    manifest: File,
+    lock: impl Fn(&File) -> Result<(), TryLockError>,
+) -> io::Result<Option<HeldLock>> {
+    let manifest = HeldLock(manifest);
     for _ in 0..20 {
-        match lock.0.try_lock_shared() {
-            Ok(()) => return Some(lock),
-            // An installer looks whether the version is in use, which is short.
+        match lock(&manifest.0) {
+            Ok(()) => return Ok(Some(manifest)),
             Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::Error(_)) => return None,
+            Err(TryLockError::Error(error)) => return Err(error),
         }
     }
-    None
+    Ok(None)
+}
+
+/// Whether this program itself holds the version in a directory.
+pub(crate) fn is_held_here(directory: &Path) -> bool {
+    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    held.as_ref()
+        .is_some_and(|(held, _)| directory.canonicalize().is_ok_and(|found| found == *held))
 }
 
 /// Lets this program delete its own version. It does not need its files any

@@ -7,10 +7,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use rustix::fs::{Access, access};
+
 use crate::{
     Error, Owner, Running,
     commands::{Commands, is_same},
     disk::{CopyError, Disk, HeldLock},
+    error::quoted,
     manifest::{CAMERA_PROGRAM, FileRecord, Manifest},
     probe,
     release::Release,
@@ -62,7 +65,8 @@ pub struct Status {
     /// The commands of the active version and whom their names belong to.
     pub commands: Vec<(PathBuf, Owner)>,
     pub running: Vec<Running>,
-    /// The versions that a program uses whose process Linux hides.
+    /// The versions that a program uses whose process Linux hides. Does not have
+    /// the version that this program holds with [`crate::keep_version_in_use`].
     pub hidden: Vec<String>,
     pub others: Vec<OtherVersion>,
     /// Why nothing is known about the commands.
@@ -73,8 +77,42 @@ pub struct Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OtherVersion {
     pub directory: PathBuf,
-    /// Whether the next installation removes it, unless a program runs it.
+    /// Whether everything in it proves that it is from this installer.
     pub is_removable: bool,
+    /// Whether a program runs it.
+    pub is_used: bool,
+    /// Whether its files can be deleted.
+    pub is_writable: bool,
+}
+
+impl OtherVersion {
+    /// When it goes, or what the operator can do.
+    pub fn next_step(&self) -> String {
+        match (self.is_removable, self.is_used) {
+            (false, false) => {
+                "It was changed by somebody else. Delete it if you do not need it".to_owned()
+            }
+            (false, true) => "It was changed by somebody else. Delete it when the program that \
+                              runs it has ended, if you do not need it"
+                .to_owned(),
+            (true, _) if !self.is_writable => make_writable(&self.directory),
+            (true, false) => "The next installation tries to remove it".to_owned(),
+            (true, true) => "The first installation after the program that runs it has ended \
+                             tries to remove it"
+                .to_owned(),
+        }
+    }
+}
+
+fn is_writable(directory: &Path) -> bool {
+    access(directory, Access::WRITE_OK | Access::EXEC_OK).is_ok()
+}
+
+fn make_writable(directory: &Path) -> String {
+    format!(
+        "Nothing in it can be deleted. Run `chmod u+w {}`, then the next attempt can remove it",
+        quoted(directory)
+    )
 }
 
 #[derive(Debug)]
@@ -282,9 +320,16 @@ impl Installation {
         let old = match read_manifest(&self.versions().path(active)) {
             Ok(old) => old,
             Err(error) => {
-                return Ok(Some(format!(
+                let mut note = format!(
                     "whether the new version lacks something could not be checked: {error}"
-                )));
+                );
+                if new.camera_program.is_none() && !options.without_camera_program {
+                    note.push_str(
+                        ". If this computer has cameras, install the release again with \
+                         --camera-program",
+                    );
+                }
+                return Ok(Some(note));
             }
         };
         if let Some(lost) = old.commands().find(|name| !new.files.contains_key(*name)) {
@@ -358,18 +403,26 @@ impl Installation {
 
     fn still_there(&self, name: &str, why: &Removal) -> String {
         match why {
-            Removal::InUse(processes) => {
-                let processes: Vec<_> = processes.iter().map(u32::to_string).collect();
-                let who = match processes.as_slice() {
-                    [] => "a program".to_owned(),
-                    processes => format!("process {}", processes.join(" and ")),
+            Removal::InUse(processes) => format!(
+                "{} still runs {name}. The first installation after it has ended tries to remove \
+                 that version",
+                who(processes)
+            ),
+            Removal::LeftInUse(processes) => format!(
+                "{} still runs {name}, which was changed by somebody else. Delete {} when it has \
+                 ended, if you do not need it",
+                who(processes),
+                self.versions().path(name).display()
+            ),
+            Removal::Failed(problem) => {
+                let directory = self.versions().path(name);
+                let next = if is_writable(&directory) {
+                    String::new()
+                } else {
+                    format!(". {}", make_writable(&directory))
                 };
-                format!(
-                    "{who} still runs {name}. The first installation after it has ended removes \
-                     that version"
-                )
+                format!("{name} was not removed: {problem}{next}")
             }
-            Removal::Failed(problem) => format!("{name} was not removed: {problem}"),
             Removal::Left | Removal::Done => format!(
                 "{} was changed by somebody else, so it is still there. Delete it if you do not \
                  need it",
@@ -384,8 +437,6 @@ impl Installation {
     }
 
     pub fn status(&self) -> Result<Status, Error> {
-        // This program does not count as one that uses a version.
-        running::release_version();
         let versions = self.versions();
         let current = versions.current()?;
         let mut commands = Vec::new();
@@ -407,14 +458,18 @@ impl Installation {
         let names = versions.names()?.into_iter();
         let others = names.filter(|name| current.as_ref() != Some(name));
         let running = versions.running()?;
+        let hidden = versions.hidden(&running)?;
         Ok(Status {
             others: others
                 .map(|name| OtherVersion {
                     is_removable: versions.is_own(&name),
+                    is_used: running.iter().any(|running| running.version == name)
+                        || hidden.contains(&name),
+                    is_writable: is_writable(&versions.path(&name)),
                     directory: versions.path(&name),
                 })
                 .collect(),
-            hidden: versions.hidden(&running)?,
+            hidden,
             active: current.map(|name| Version {
                 manifest: versions.verify(&name),
                 name,
@@ -454,6 +509,14 @@ impl Installation {
                 _ => {}
             }
         }
+    }
+}
+
+fn who(processes: &[u32]) -> String {
+    let processes: Vec<_> = processes.iter().map(u32::to_string).collect();
+    match processes.as_slice() {
+        [] => "a program".to_owned(),
+        processes => format!("process {}", processes.join(" and ")),
     }
 }
 

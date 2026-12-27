@@ -187,6 +187,21 @@ mod installed {
         fs::remove_file(home.join(".local/bin/cam-recorder-install")).unwrap();
         let (is_good, text) = status();
         assert!(!is_good && text.contains("is missing. Install"), "{text}");
+        let active = home.join(".local/share/cam-recorder-install/current");
+        let license = active.join("LICENSE");
+        let intact = fs::read(&license).unwrap();
+        fs::write(&license, "changed").unwrap();
+        let (is_good, text) = status();
+        let next = "Install the release again to repair it, with --camera-program";
+        assert!(!is_good && text.contains(next), "{text}");
+        fs::write(&license, intact).unwrap();
+        let manifest = active.join("manifest.json");
+        let intact = fs::read(&manifest).unwrap();
+        fs::write(&manifest, "{}").unwrap();
+        let (is_good, text) = status();
+        assert!(!is_good && text.contains(next), "{text}");
+        assert!(text.contains("commands: unknown, because"), "{text}");
+        fs::write(&manifest, intact).unwrap();
         let old =
             home.join(".local/share/cam-recorder-install/versions/0.9.0-aaaaaaaaaaaa-bbbbbbbbbbbb");
         fs::create_dir(old).unwrap();
@@ -260,7 +275,7 @@ mod installed {
         let error = error(&refused);
         assert!(error.contains("belongs to another program"), "{error}");
         assert!(
-            error.ends_with("No program or command was changed\n"),
+            error.ends_with("No working program or command was changed\n"),
             "{error}"
         );
         assert_eq!(error.lines().count(), 1);

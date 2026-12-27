@@ -180,7 +180,9 @@ fn a_damaged_version_does_not_hide_what_an_update_would_lose() {
     let change = installation
         .install(&scene.release(NEW), &default())
         .unwrap();
-    let is_told = |note: &String| note.contains("could not be checked");
+    let is_told = |note: &String| {
+        note.contains("could not be checked") && note.contains("again with --camera-program")
+    };
     assert!(change.notes.iter().any(is_told), "{change:?}");
     scene.assert_runs(NEW);
     // Nothing proves whose files these are, so a person has to decide.
@@ -205,6 +207,11 @@ fn a_version_that_cannot_be_removed_stops_nothing_else() {
             .unwrap();
         let is_told = |note: &String| note.contains("was not removed: cannot");
         assert!(change.notes.iter().any(is_told), "{change:?}");
+        let command = format!("`chmod u+w '{}'`", kept.display());
+        let is_told = |note: &String| note.contains(&command);
+        assert!(change.notes.iter().any(is_told), "{change:?}");
+        let next = installation.status().unwrap().others[0].next_step();
+        assert!(next.contains(&command), "{next}");
         scene.assert_runs(version);
         assert_eq!(scene.versions().len(), 2);
     }

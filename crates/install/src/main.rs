@@ -93,9 +93,11 @@ mod linux {
     }
 
     pub fn run() -> ExitCode {
-        cam_recorder_install::keep_version_in_use();
         let command = Program::parse().command;
         let is_change = !matches!(command, Command::Status);
+        if is_change {
+            cam_recorder_install::keep_version_in_use();
+        }
         let result = match command {
             Command::Install {
                 release,
@@ -117,7 +119,7 @@ mod linux {
             let unchanged = match error {
                 _ if !is_change => "",
                 Error::Incomplete { .. } => "",
-                _ => ". No program or command was changed",
+                _ => ". No working program or command was changed",
             };
             let _ = writeln!(
                 io::stderr(),
@@ -162,6 +164,7 @@ mod linux {
         } = installation.status()?;
         let mut is_good = active.is_some();
         let mut text = active_line(active.as_ref().map(|version| &*version.name));
+        let is_unknown = active.is_some() && commands.is_empty() && problem.is_none();
         if let Some(Version { manifest, .. }) = active {
             let detail = match manifest {
                 Ok(manifest) => {
@@ -173,7 +176,10 @@ mod linux {
                 }
                 Err(error) => {
                     is_good = false;
-                    format!("error: {error}")
+                    format!(
+                        "error: {error}. Install the release again to repair it, with \
+                         --camera-program if this computer has cameras"
+                    )
                 }
             };
             let _ = writeln!(text, "  {detail}");
@@ -187,6 +193,9 @@ mod linux {
         if let Some(problem) = problem {
             is_good = false;
             let _ = writeln!(text, "commands: unknown, {problem}");
+        }
+        if is_unknown {
+            text.push_str("commands: unknown, because the manifest of the version is damaged\n");
         }
         for (path, owner) in commands {
             is_good &= owner == Owner::ThisInstallation;
@@ -213,15 +222,11 @@ mod linux {
             );
         }
         for version in others {
-            let end = if version.is_removable {
-                "The next installation removes it, unless a program still runs it"
-            } else {
-                "It was changed by somebody else. Delete it if you do not need it"
-            };
             let _ = writeln!(
                 text,
-                "other version: {}. {end}",
-                version.directory.display()
+                "other version: {}. {}",
+                version.directory.display(),
+                version.next_step()
             );
         }
         Ok((text, is_good))
