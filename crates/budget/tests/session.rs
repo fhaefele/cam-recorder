@@ -71,10 +71,40 @@ fn only_the_optional_worker_can_be_left_out() {
     assert_eq!(both.preview_worker_bytes, 768 << 20);
     assert_eq!(both.preview_worker_cpu_percent, 100);
     assert!(both.safety_margin_bytes > alone.safety_margin_bytes);
-    assert!(both.fit_preview(needed - 1).is_none());
+    assert!(both.fit_preview(needed - 1, || Ok(u64::MAX)).is_none());
     assert!(both.memory_shortage(needed - 1).is_some());
-    assert!(both.fit_preview(needed).unwrap().contains("memory"));
+    assert!(
+        both.fit_preview(needed, || Ok(u64::MAX))
+            .unwrap()
+            .contains("memory")
+    );
     assert_eq!(both, alone);
+}
+
+#[test]
+fn unknown_or_insufficient_headroom_costs_only_the_preview() {
+    let mut settings = two_cameras(2048);
+    let with_preview = budget(&settings);
+    let needed = u64::try_from(with_preview.peak_memory_bytes).unwrap();
+    settings.preview.enabled = false;
+    let alone = budget(&settings);
+    let mut exact = with_preview.clone();
+    assert!(exact.fit_preview(needed, || Ok(needed)).is_none());
+    assert_eq!(exact, with_preview);
+    for limit in [
+        Ok(needed - 1),
+        Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+    ] {
+        let mut chosen = with_preview.clone();
+        let warning = chosen.fit_preview(needed, || limit).unwrap();
+        assert!(warning.contains("memory limits"));
+        assert_eq!(chosen, alone);
+        assert!(
+            chosen
+                .fit_preview(needed, || panic!("disabled preview"))
+                .is_none()
+        );
+    }
 }
 
 /// The numbers were calculated by the Python recorder for equal sessions. It has

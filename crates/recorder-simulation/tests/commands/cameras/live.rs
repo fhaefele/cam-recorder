@@ -78,6 +78,36 @@ fn memory_for_recording_alone_is_enough() {
 }
 
 #[test]
+fn check_and_record_skip_preview_at_the_same_service_memory_limit() {
+    // The limit and usage come from the same fixture, so no room remains.
+    let mut rig = configured("port = 0");
+    rig.trigger();
+    fs::write(
+        rig.session.directory.path().join("waiting"),
+        "10000000000\n",
+    )
+    .unwrap();
+    let check = rig.command(&["check", "--json", "--config", &rig.session.config]);
+    let output = rig
+        .stalled_command(check, "low memory limit")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let resources = &report["recording_resources"];
+    assert_eq!(resources["preview_worker_bytes"], 0);
+    assert_eq!(resources["preview_worker_cpu_percent"], 0);
+    let child = rig.with_stall(start("", &rig.session), "low memory limit");
+    warning(&rig, child, "memory limits");
+    let log = rig.log();
+    assert_eq!(
+        one(&log, "preview-failure")["message"],
+        resources["preview_warning"]
+    );
+    assert_eq!(one(&log, "resource-preflight")["preview_worker_bytes"], 0);
+}
+
+#[test]
 fn low_task_capacity_costs_only_the_preview() {
     // Simulate a full cgroup without changing the limits of any real process.
     let mut rig = configured("port = 0");

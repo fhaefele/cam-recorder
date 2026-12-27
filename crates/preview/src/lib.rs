@@ -38,5 +38,6 @@ mod status;
 mod simulation;
 
 pub use handover::Feed;
+pub use limits::memory_headroom;
 pub use preview::{Preview, Started};
 pub use status::{Ending, Outcome, Reporter, Status, Warning};
