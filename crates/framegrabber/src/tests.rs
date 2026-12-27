@@ -1,15 +1,21 @@
 //! The program against a frame grabber without hardware.
 
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use basler_framegrabber::{
-    Count, Counter, Error, Frame, OutputState, Value,
+    Count, Counter, Error, Fault, Frame, Operation, OutputState, Value,
     parameter::{self as p, FrontOutput, Reading, TriggerState},
 };
-use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, OpenFailure};
+use cam_recorder_camera_process::{
+    CameraDriver, Cameras, CapturedImage, OpenFailure, SHORT_RUN_LIMIT,
+};
 use cam_recorder_camera_protocol::{
-    BoardConnection, CameraCounters, CameraError, CounterReading, ImageStatus, OpenRequest, Opened,
-    PciLink, ReleaseReport, RequestedCamera,
+    BoardConnection, CameraCounters, CameraError, CameraState, CounterReading, CurrentSettings,
+    Fact, ImageStatus, OpenRequest, Opened, PciLink, ReleaseReport, RequestedCamera, SettingRange,
+    SettingRanges, TriggerRouting,
 };
 use cam_recorder_config::{CameraSettings, Hardware};
 use cam_recorder_model::{
@@ -82,7 +88,7 @@ fn every_setting_is_written_in_the_order_that_the_camera_needs() {
     fake.put(1, p::TRIGGER_ACTIVATION, "AnyEdge".to_owned());
     let (_cameras, opened) = open(&fake).unwrap_or_else(|failure| panic!("{}", failure.error));
     let calls = fake.state().calls.clone();
-    assert_eq!(calls[0], r#"open Some("00ab12") ["9002", "10001"]"#);
+    assert_eq!(calls[1], r#"open Some("00ab12") ["9002", "10001"]"#);
     let writes = |channel: u32| {
         let start = format!("write {channel} ");
         let writes = calls.iter().filter_map(|call| call.strip_prefix(&start));
@@ -178,7 +184,10 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
     assert!(open(&fake).is_ok());
     let calls = fake.state().calls.clone();
     let mut accepted = BTreeMap::<_, Vec<String>>::new();
-    for (number, call) in calls.iter().enumerate().skip(1) {
+    for (number, call) in calls.iter().enumerate() {
+        if call.starts_with("open") {
+            continue;
+        }
         for trouble in [Trouble::Error, Trouble::OtherValue] {
             let fake = fresh();
             fake.state().trouble = Some((number, trouble));
@@ -299,7 +308,7 @@ fn hardware_that_cannot_do_the_recording_is_refused() {
     );
     check(
         &|fake| fake.state().cameras[1].model = "Another".to_owned(),
-        "unsupported camera model Another of camera2, expected a2A2448-210cm",
+        "unsupported camera model Another of camera2, expected a2A2448-210cm, connect such a camera",
     );
     check(
         &|fake| {
@@ -458,6 +467,291 @@ fn a_board_that_was_not_opened_reports_what_is_known_of_its_outputs() {
     }
 }
 
+/// Two cameras whose channels and connectors are not in the same order.
+fn installed() -> Fake {
+    let fake = Fake::new(&["31", "32"]);
+    for (camera, (port, dma)) in fake.state().cameras.iter_mut().zip([(3, 0), (1, 2)]) {
+        (camera.port, camera.dma) = (port, dma);
+    }
+    for (channel, first) in [(0, 0), (2, 500)] {
+        let base = f64::from(first);
+        fake.put(channel, p::SENSOR_WIDTH, 2448);
+        fake.put(channel, p::SENSOR_HEIGHT, 2048);
+        // The limits that a region of 1024 x 768 leaves.
+        fake.put(channel, p::OFFSET_X, 16);
+        fake.put(channel, p::OFFSET_Y, 32);
+        fake.put(channel, p::WIDTH, 1024);
+        fake.put(channel, p::HEIGHT, 768);
+        fake.put(channel, p::REVERSE_X, false);
+        fake.put(channel, p::REVERSE_Y, true);
+        fake.put(channel, p::PIXEL_FORMAT, p::PixelFormat::Mono10);
+        fake.put_range(channel, p::OFFSET_X, (0, 1424, Some(4)));
+        fake.put_range(channel, p::OFFSET_Y, (0, 1280, Some(2)));
+        fake.put_range(channel, p::WIDTH, (8, 2432, Some(4)));
+        fake.put_range(channel, p::HEIGHT, (6, 2016, Some(2)));
+        for (index, parameter) in [
+            p::EXPOSURE_TIME,
+            p::GAIN,
+            p::BLACK_LEVEL,
+            p::GAMMA,
+            p::TRIGGER_OUTPUT_FREQUENCY,
+            p::PULSE_GENERATOR_WIDTH,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lowest = base + 10.0 * index as f64;
+            fake.put(channel, parameter, lowest + 1.0);
+            fake.put_range(channel, parameter, (lowest, lowest + 5.0, None));
+        }
+        fake.put(channel, p::AREA_TRIGGER_MODE, p::AreaTriggerMode::Generator);
+        // What a real board has after it was opened.
+        fake.put_unlisted(channel, p::LINK_TRIGGER_SOURCE, 0);
+    }
+    fake
+}
+
+#[test]
+fn a_search_reads_all_cameras_and_changes_none() {
+    let fake = installed();
+    let discovery = Driver::new(fake.clone()).discover();
+    assert!(discovery.released.unwrap().outputs_are_safe());
+    assert!(fake.is_given_back());
+    let calls = fake.state().calls.clone();
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("write"))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            "write 0 TriggerState SyncStop",
+            "write 2 TriggerState SyncStop",
+            "write 0 TriggerOutSelectFrontGPO0 GND",
+            "write 0 TriggerOutSelectFrontGPO1 GND",
+        ]
+    );
+    let inventory = discovery.found.unwrap();
+    assert_eq!(inventory.board.serial, "00ab12");
+    assert_eq!(inventory.connection.unwrap().current, PCIE_3_X8);
+    let places = inventory.cameras.iter();
+    let places: Vec<_> = places
+        .map(|camera| (camera.serial.as_str(), camera.connector, camera.channel))
+        .collect();
+    assert_eq!(places, [("32", 2, 2), ("31", 4, 0)]);
+    assert_eq!(inventory.cameras[0].link, Ok("CXP12_X3".to_owned()));
+
+    let state = inventory.cameras[0].state.as_ref().unwrap();
+    let expected = CurrentSettings {
+        offset_x: Ok(16),
+        offset_y: Ok(32),
+        width: Ok(1024),
+        height: Ok(768),
+        pixel_format: Ok("Mono10".to_owned()),
+        exposure_time_us: Ok(501.0),
+        gain_db: Ok(511.0),
+        black_level: Ok(521.0),
+        gamma: Ok(531.0),
+        reverse_horizontal: Ok(false),
+        reverse_vertical: Ok(true),
+    };
+    assert_eq!(state.settings, expected);
+    let limits = state.limits.as_ref().unwrap();
+    assert_eq!((limits.sensor_hz, limits.link_hz), (260.0, 240.0));
+    assert_eq!((limits.exposure_us, limits.readout_us), (501.0, 4_700.0));
+    let shown = |range: &Fact<SettingRange>| {
+        let range = range.as_ref().unwrap();
+        (range.lowest, range.highest, range.step)
+    };
+    let ranges = &state.ranges;
+    // The whole sensor, and not what the current region leaves.
+    assert_eq!(shown(&ranges.offset_x), (0.0, 2447.0, Some(4.0)));
+    assert_eq!(shown(&ranges.offset_y), (0.0, 2047.0, Some(2.0)));
+    assert_eq!(shown(&ranges.width), (8.0, 2448.0, Some(4.0)));
+    assert_eq!(shown(&ranges.height), (6.0, 2048.0, Some(2.0)));
+    for (range, lowest) in [
+        (&ranges.exposure_time_us, 500.0),
+        (&ranges.gain_db, 510.0),
+        (&ranges.black_level, 520.0),
+        (&ranges.gamma, 530.0),
+        (&ranges.frame_rate_hz, 540.0),
+        (&ranges.pulse_width_us, 550.0),
+    ] {
+        assert_eq!(shown(range), (lowest, lowest + 5.0, None));
+    }
+    let expected = TriggerRouting {
+        area_trigger_mode: Ok("Generator".to_owned()),
+        link_trigger_source: Ok("0".to_owned()),
+        trigger_state: Ok("SyncStop".to_owned()),
+        pulse_width_us: Ok(551.0),
+    };
+    assert_eq!(state.trigger, expected);
+}
+
+#[test]
+fn a_search_shows_what_it_can() {
+    // One camera does not answer, and the kernel says nothing about the board.
+    let fake = installed();
+    fake.state().connection = None;
+    fake.state().unreadable = vec![(2, p::WIDTH.name())];
+    let discovery = Driver::new(fake.clone()).discover();
+    assert!(discovery.released.unwrap().outputs_are_safe());
+    let inventory = discovery.found.unwrap();
+    assert_eq!(inventory.connection, None);
+    let error = inventory.cameras[0].state.as_ref().unwrap_err();
+    let error = error.to_string();
+    let expected = "could not read camera 32 parameter Width: ";
+    assert!(error.starts_with(expected), "{error}");
+    let reads = fake
+        .state()
+        .calls
+        .iter()
+        .filter(|call| call.starts_with("read 2 "))
+        .count();
+    // Each further one could take long.
+    assert_eq!(reads, 2);
+    assert!(inventory.cameras[1].state.is_ok());
+
+    // No camera at all is no error, a board that does not open is.
+    let fake = Fake::new(&[]);
+    let discovery = Driver::new(fake).discover();
+    assert_eq!(discovery.found.unwrap().cameras, []);
+    let fake = installed();
+    fake.state().open_error = Some((Error::BoardInUse, OutputState::Untouched));
+    let discovery = Driver::new(fake).discover();
+    assert!(discovery.found.is_err() && discovery.released.is_none());
+}
+
+/// The description of a camera with these pixel formats.
+fn description(formats: &[&str]) -> Vec<u8> {
+    let entry = |name| format!("<EnumEntry Name=\"{name}\"><Value>1</Value></EnumEntry>");
+    let entries: String = formats.iter().map(entry).collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <RegisterDescription xmlns=\"urn:synthetic\"><Group>\
+         <Enumeration Name=\"TestFormat\"><EnumEntry Name=\"Mono10\"/></Enumeration>\
+         <!-- <EnumEntry Name=\"Mono10\"/> -->\
+         <Enumeration Name=\"PixelFormat\"><ToolTip>Mono10</ToolTip>{entries}</Enumeration>\
+         </Group></RegisterDescription>"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_search_shows_the_supported_ones_of_the_described_pixel_formats() {
+    let formats = |xml: Vec<u8>| {
+        let fake = installed();
+        fake.state().xml.insert(2, xml);
+        let found = Driver::new(fake).discover().found.unwrap();
+        let state = found.cameras.into_iter().next().unwrap().state.unwrap();
+        // Whatever the description is like.
+        assert_eq!(state.settings.width, Ok(1024));
+        state.pixel_formats
+    };
+    let described = description(&["Mono12", "BayerRG8", "Mono8"]);
+    assert_eq!(
+        formats(described),
+        Ok(vec![PixelFormat::Mono8, PixelFormat::Mono12])
+    );
+    assert_eq!(formats(description(&["BayerRG8"])), Ok(vec![]));
+    for xml in [&b"<a><b></a>"[..], b"<a/>", b"\xff"] {
+        let error = formats(xml.to_owned()).unwrap_err().to_string();
+        let expected = "cannot use the description of camera 32: ";
+        assert!(error.starts_with(expected), "{error}");
+    }
+    let found = Driver::new(installed()).discover().found.unwrap();
+    let state = found.cameras[0].state.as_ref().unwrap();
+    let error = state.pixel_formats.as_ref().unwrap_err().to_string();
+    assert!(error.starts_with("camera 32 (DMA channel 2): "), "{error}");
+}
+
+#[test]
+fn an_error_of_the_library_says_what_to_do() {
+    let search = |error| {
+        let fake = installed();
+        fake.state().open_error = Some((error, OutputState::Untouched));
+        Driver::new(fake).discover().found.unwrap_err().to_string()
+    };
+    let boards = |found: &str| {
+        search(Error::BoardCount {
+            found: found.to_owned(),
+        })
+    };
+    let connect = Error::Driver {
+        channel: Some(1),
+        fault: Fault {
+            operation: Operation::ConnectCamera,
+            ..fault("synthetic reason")
+        },
+    };
+    for (text, cause, advice) in [
+        (boards("0"), "no frame grabber found", "plugged in"),
+        (boards("2"), "found 2", "remove"),
+        (
+            search(Error::BuiltWithoutSdk),
+            "without the Framegrabber SDK",
+            "install",
+        ),
+        (
+            search(connect),
+            "on DMA channel 1 does not connect",
+            "cables of all cameras",
+        ),
+    ] {
+        assert!(text.contains(cause) && text.contains(advice), "{text}");
+    }
+}
+
+/// Another program or another model can leave a camera like this.
+#[test]
+fn a_fact_that_cannot_be_read_hides_no_other() {
+    let look = |fake: Fake| {
+        let found = Driver::new(fake).discover().found.unwrap();
+        let [camera, _] = <[_; 2]>::try_from(found.cameras).unwrap();
+        camera.state.unwrap()
+    };
+    let good = look(installed());
+
+    let fake = installed();
+    fake.state().unreadable = vec![(2, p::GAMMA.name())];
+    let state = look(fake);
+    assert!(state.settings.gamma.is_err() && state.ranges.gamma.is_err());
+    let settings = CurrentSettings {
+        gamma: good.settings.gamma.clone(),
+        ..state.settings
+    };
+    let ranges = SettingRanges {
+        gamma: good.ranges.gamma.clone(),
+        ..state.ranges
+    };
+    assert_eq!(
+        CameraState {
+            settings,
+            ranges,
+            ..state
+        },
+        good
+    );
+
+    let fake = installed();
+    fake.state().unreadable = vec![(2, p::SENSOR_WIDTH.name())];
+    let state = look(fake);
+    assert!(state.ranges.offset_x.is_err() && state.ranges.width.is_err());
+    assert_eq!(state.ranges.height, good.ranges.height);
+    assert_eq!(state.settings, good.settings);
+
+    let fake = installed();
+    fake.put_unlisted(2, p::PIXEL_FORMAT, "BayerRG8");
+    let state = look(fake);
+    assert_eq!(state.settings.pixel_format, Ok("BayerRG8".to_owned()));
+    let pixel_format = good.settings.pixel_format.clone();
+    let settings = CurrentSettings {
+        pixel_format,
+        ..state.settings
+    };
+    assert_eq!(settings, good.settings);
+}
+
 #[test]
 fn a_cleanup_tries_every_step_and_reports_each() {
     let fake = Fake::new(&SERIALS);
@@ -468,12 +762,12 @@ fn a_cleanup_tries_every_step_and_reports_each() {
         calls,
         [
             "open None []",
-            "front GPIO bank 0",
             "write 0 TriggerState SyncStop",
             "write 1 TriggerState SyncStop",
             "write 0 TriggerOutSelectFrontGPO0 GND",
             "write 0 TriggerOutSelectFrontGPO1 GND",
             "close 0",
+            "front GPIO bank 0",
         ]
     );
     for number in 1..calls.len() {
@@ -486,13 +780,85 @@ fn a_cleanup_tries_every_step_and_reports_each() {
             report.acknowledgement_low.is_err(),
             report.released.is_err(),
         ];
-        // Without the first answer nobody knows what ground means.
+        // Without the last answer nobody knows what ground means.
         let expected = [
-            [1, 2, 3, 4].contains(&number),
-            [1, 5].contains(&number),
-            number == 6,
+            [1, 2, 3, 6].contains(&number),
+            [4, 6].contains(&number),
+            number == 5,
         ];
         assert_eq!(failed, expected, "{}", calls[number]);
+    }
+}
+
+/// The vendor's tool crashes too often while this process has the board open. A start reads the
+/// bank before, and whoever makes the outputs safe does that first.
+#[test]
+fn the_bank_is_read_once_and_never_while_the_board_is_open() {
+    let bank = "front GPIO bank 0";
+    let order = |fake: &Fake| {
+        let calls = fake.state().calls.clone();
+        let short = calls.iter().map(|call| call.split(' ').next().unwrap());
+        let steps = short.filter(|step| ["open", "close", "front"].contains(step));
+        assert_eq!(calls.iter().filter(|call| *call == bank).count(), 1);
+        steps.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let fake = Fake::new(&SERIALS);
+    let _cameras = cameras(&fake);
+    assert_eq!(order(&fake), ["front", "open"]);
+
+    let fake = Fake::new(&SERIALS);
+    fake.state().bank.outputs = "in";
+    error(open(&fake));
+    assert_eq!(order(&fake), ["front", "open", "close"]);
+
+    let fake = Fake::new(&SERIALS);
+    fake.state().open_error = Some((Error::AmbiguousCameras, OutputState::Grounded));
+    error(open(&fake));
+    assert_eq!(order(&fake), ["front", "open"]);
+
+    let fake = installed();
+    assert!(Driver::new(fake.clone()).discover().found.is_ok());
+    assert_eq!(order(&fake), ["open", "close", "front"]);
+
+    let fake = Fake::new(&SERIALS);
+    assert!(Driver::new(fake.clone()).clean_up().outputs_are_safe());
+    assert_eq!(order(&fake), ["open", "close", "front"]);
+}
+
+/// Both end themselves after [`SHORT_RUN_LIMIT`], whatever they have found until then. The
+/// tool that reads the bank can take longer.
+#[test]
+fn a_slow_reading_of_the_bank_leaves_a_search_and_a_cleanup_time_to_report() {
+    let works: [fn(Driver<Fake>); 2] = [
+        |driver| drop(driver.discover()),
+        |driver| drop(driver.clean_up()),
+    ];
+    for work in works {
+        for is_found in [true, false] {
+            let fake = installed();
+            let opening = Duration::from_millis(50);
+            fake.state().opening_takes = opening;
+            if !is_found {
+                let error = Error::AmbiguousCameras;
+                fake.state().open_error = Some((error, OutputState::Grounded));
+            }
+            work(Driver::new(fake.clone()));
+            let state = fake.state();
+            let longest = state.longest_bank_read;
+            assert!(longest > Duration::from_secs(2));
+            // The opening has used some of the time already.
+            assert!(longest + opening <= SHORT_RUN_LIMIT - Duration::from_secs(1));
+            // All cameras are known before.
+            let bank = state
+                .calls
+                .iter()
+                .position(|call| call == "front GPIO bank 0");
+            let last_read = state
+                .calls
+                .iter()
+                .rposition(|call| call.starts_with("read"));
+            assert!(bank > last_read);
+        }
     }
 }
 
@@ -541,6 +907,12 @@ fn ground_proves_nothing_with_another_front_gpio_bank() {
 
     let fake = inverted();
     unsafe_outputs(Driver::new(fake.clone()).clean_up());
+    assert!(fake.is_given_back());
+
+    let fake = inverted();
+    let discovery = Driver::new(fake.clone()).discover();
+    assert!(discovery.found.is_ok());
+    unsafe_outputs(discovery.released.unwrap());
     assert!(fake.is_given_back());
 
     // The library has set the outputs to ground, and then it did not find a camera.

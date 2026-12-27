@@ -49,12 +49,23 @@
 //! The next process starts only after the cleanup has ended. It gets a new pair of
 //! sockets, so it cannot read anything that was meant for the previous one.
 //!
+//! # Looking for cameras
+//!
+//! [`Supervisor::discover`] uses a process of its own that ends by itself. It needs no
+//! session and writes no setting of a camera. Opening the board stops its pulses, sets its
+//! outputs to ground and resets its trigger settings.
+//!
 //! # The device file
 //!
 //! If the last process that has the device file of a frame grabber open dies during
 //! a transfer, the driver can free memory that the board still writes to. The
 //! supervisor therefore has the file open for its whole life, and after an unclear
 //! end for some time longer.
+//!
+//! The driver lets any number of programs open the board, and each opening stops the pulses
+//! of the others. So the supervisor locks the file, and its processes share the lock. It
+//! ends with the last of them, also after the recorder was killed. The recorder that was
+//! written in Python and the tools of the vendor do not know this lock.
 
 mod child;
 mod clean_up;
@@ -68,14 +79,16 @@ mod pulses;
 use std::{
     error::Error,
     fmt,
-    fs::File,
-    io,
+    fs::{File, TryLockError},
+    io, mem,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_protocol::{Role, WrongHello};
+use cam_recorder_camera_protocol::{CameraError, FromCameras, Inventory, Role, WrongHello};
 
 use crate::{
     child::{Child, GreetError, LAST_ATTEMPT},
@@ -91,6 +104,9 @@ pub use process::{
 
 /// How long the board may write after its process was killed.
 const BOARD_SETTLES: Duration = Duration::from_secs(1);
+
+/// The system ends a program with this code if it does not find a library of it.
+const LIBRARY_MISSING: i32 = 127;
 
 /// How long the recorder waits for each step, by its own clock. A step begins when it is
 /// asked for and those before it are done. If its time is over, whatever has arrived until
@@ -121,6 +137,8 @@ pub struct Limits {
     /// How long one message may wait for a process that does not read.
     pub send: Duration,
     pub clean_up: Duration,
+    /// For the whole search, without the exchange of the versions.
+    pub discover: Duration,
 }
 
 impl Default for Limits {
@@ -140,6 +158,7 @@ impl Default for Limits {
             kill: Duration::from_secs(5),
             send: Duration::from_millis(500),
             clean_up: Duration::from_secs(15),
+            discover: Duration::from_secs(15),
         }
     }
 }
@@ -151,8 +170,8 @@ impl Default for Limits {
 pub struct Supervisor {
     program: CameraProgram,
     limits: Limits,
-    /// Present until this is dropped.
-    device: Option<File>,
+    /// Open and locked.
+    device: Arc<File>,
     clean_up: Option<CleanUp>,
     /// Of the last process that used the board, if one was necessary.
     last_clean_up: Option<CleanUpEnd>,
@@ -163,17 +182,25 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// Opens the device file of the board and keeps it open.
+    /// Opens the device file of the board and keeps it open and locked. Fails if another
+    /// supervisor or one of its processes has it.
     pub fn new(program: CameraProgram, device: &Path, limits: Limits) -> Result<Self, DeviceError> {
-        let file = File::options().read(true).write(true).open(device);
-        let file = file.map_err(|source| DeviceError {
+        let failed = |problem| DeviceError {
             path: device.to_owned(),
-            source,
+            problem,
+        };
+        let file = File::options().read(true).write(true).open(device);
+        let file = file.map_err(|error| failed(DeviceProblem::Open(error)))?;
+        file.try_lock().map_err(|error| {
+            failed(match error {
+                TryLockError::WouldBlock => DeviceProblem::InUse,
+                TryLockError::Error(error) => DeviceProblem::Lock(error),
+            })
         })?;
         Ok(Self {
             program,
             limits,
-            device: Some(file),
+            device: Arc::new(file),
             clean_up: None,
             last_clean_up: None,
             stuck: None,
@@ -186,19 +213,74 @@ impl Supervisor {
     ///
     /// Waits for the cleanup after the previous process first.
     pub fn start(&mut self) -> Result<CameraProcess<'_>, StartError> {
+        let (child, socket) = self.launch(Role::Serve)?;
+        CameraProcess::new(self, child, socket).map_err(StartError::Program)
+    }
+
+    /// Looks for the board and its cameras with a process of its own, and waits for
+    /// it. No pulse is sent, see [the module](self#looking-for-cameras) for what changes.
+    ///
+    /// Call [`Self::settle`] afterwards, also if cameras were found. Only that tells whether
+    /// the outputs are safe and the board was given back.
+    pub fn discover(&mut self) -> Search {
+        let (mut child, socket) = match self.launch(Role::Discover) {
+            Ok(launched) => launched,
+            Err(mut error) => {
+                let output = match &mut error {
+                    StartError::NoAnswer { output, .. } => mem::take(output),
+                    _ => Output::default(),
+                };
+                return Search {
+                    found: Err(DiscoverError::Start(error)),
+                    output,
+                };
+            }
+        };
+        let deadline = Instant::now() + self.limits.discover;
+        let mut report = child.report(&socket, deadline, self.limits.kill);
+        let output = child.output();
+        let discovery = match report.message.take() {
+            Some(FromCameras::Found(discovery)) => Some(discovery),
+            _ => None,
+        };
+        let given_back = discovery.as_ref().is_some_and(|discovery| {
+            let released = discovery.released.as_ref();
+            released.is_none_or(|report| report.outputs_are_safe() && report.released.is_ok())
+        });
+        if discovery
+            .as_ref()
+            .is_none_or(|discovery| discovery.released.is_some())
+        {
+            // The outputs are no longer as an earlier cleanup left them.
+            self.last_clean_up = None;
+        }
+        if report.exit == Exit::StillRunning {
+            self.stuck = Some(child);
+        } else if !given_back {
+            self.begin_clean_up();
+        }
+        let found = match discovery {
+            Some(discovery) => discovery.found.map_err(DiscoverError::Cameras),
+            None => Err(DiscoverError::NoAnswer(
+                report.failure("the search for cameras"),
+            )),
+        };
+        Search { found, output }
+    }
+
+    /// Starts a process for `role` and exchanges the versions with it.
+    fn launch(&mut self, role: Role) -> Result<(Child, UnixStream), StartError> {
         self.settle();
         if let Some(child) = &self.stuck {
             return Err(StartError::PreviousStillRuns { id: child.id() });
         }
 
-        let started = Child::start(&self.program, Role::Serve);
+        let started = Child::start(&self.program, role, &self.device);
         let (mut child, socket) = started.map_err(StartError::Program)?;
         let deadline = Instant::now() + self.limits.hello;
+        let mut may_have_begun = false;
         let error = match child.greet(&socket, deadline) {
-            Ok(()) => match CameraProcess::new(self, child, socket) {
-                Ok(process) => return Ok(process),
-                Err(error) => return Err(StartError::Program(error)),
-            },
+            Ok(()) => return Ok((child, socket)),
             Err(GreetError::Wrong(wrong)) => {
                 child.kill(self.limits.kill);
                 StartError::Version(wrong)
@@ -206,6 +288,9 @@ impl Supervisor {
             Err(GreetError::NoAnswer) => {
                 // A closed connection means that the process is about to end.
                 let closed = Instant::now() < deadline;
+                // If the recorder itself was held up, the process may have got its answer
+                // long ago. A search begins at once then.
+                may_have_begun = role == Role::Discover && !closed;
                 let grace = if closed {
                     self.limits.exit
                 } else {
@@ -223,6 +308,8 @@ impl Supervisor {
         };
         if child.wait(Duration::ZERO) == Exit::StillRunning {
             self.stuck = Some(child);
+        } else if may_have_begun {
+            self.begin_clean_up();
         }
         Err(error)
     }
@@ -243,7 +330,6 @@ impl Supervisor {
                 }));
                 self.stuck = Some(child);
             } else {
-                self.keep_device();
                 self.begin_clean_up();
                 self.wait_for_clean_up();
             }
@@ -269,11 +355,14 @@ impl Supervisor {
         self.settled_at = Some(Instant::now() + BOARD_SETTLES);
     }
 
-    /// The previous process has ended.
+    /// The previous process has ended. Until the cleanup is complete the device stays open.
     fn begin_clean_up(&mut self) {
-        match CleanUp::start(&self.program, &self.limits) {
+        match CleanUp::start(&self.program, &self.limits, &self.device) {
             Ok(clean_up) => self.clean_up = Some(clean_up),
-            Err(end) => self.last_clean_up = Some(*end),
+            Err(end) => {
+                self.keep_device();
+                self.last_clean_up = Some(*end);
+            }
         }
     }
 }
@@ -283,7 +372,7 @@ impl Drop for Supervisor {
         self.settle();
         if self.stuck.is_some() {
             // The file stays open until the recorder ends.
-            std::mem::forget(self.device.take());
+            mem::forget(Arc::clone(&self.device));
         }
         if let Some(at) = self.settled_at {
             thread::sleep(at.saturating_duration_since(Instant::now()));
@@ -291,27 +380,52 @@ impl Drop for Supervisor {
     }
 }
 
-/// The device file of the board cannot be opened, so no session is possible.
+/// The board cannot be used, and nothing was done with it.
 #[derive(Debug)]
 pub struct DeviceError {
     path: PathBuf,
-    source: io::Error,
+    problem: DeviceProblem,
+}
+
+#[derive(Debug)]
+enum DeviceProblem {
+    Open(io::Error),
+    Lock(io::Error),
+    InUse,
+}
+
+impl DeviceError {
+    /// Whether another recorder or search has the board. It can be free a moment later.
+    pub fn is_in_use(&self) -> bool {
+        matches!(self.problem, DeviceProblem::InUse)
+    }
 }
 
 impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "cannot open the frame grabber {}, check that its driver is loaded and that you \
-             have access",
-            self.path.display()
-        )
+        let path = self.path.display();
+        match self.problem {
+            DeviceProblem::Open(_) => write!(
+                f,
+                "cannot open the frame grabber {path}, check that its driver is loaded and \
+                 that you have access"
+            ),
+            DeviceProblem::Lock(_) => write!(f, "cannot lock the frame grabber {path}"),
+            DeviceProblem::InUse => write!(
+                f,
+                "the frame grabber {path} is in use by another recording or another search \
+                 for cameras, try again when it has ended"
+            ),
+        }
     }
 }
 
 impl Error for DeviceError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
+        match &self.problem {
+            DeviceProblem::Open(error) | DeviceProblem::Lock(error) => Some(error),
+            DeviceProblem::InUse => None,
+        }
     }
 }
 
@@ -338,6 +452,12 @@ impl fmt::Display for StartError {
             Self::Version(wrong) => write!(f, "cannot use the camera program: {wrong}"),
             Self::NoAnswer { exit, output } => {
                 write!(f, "the camera program did not answer: {exit}")?;
+                if *exit == Exit::Code(LIBRARY_MISSING) {
+                    f.write_str(
+                        ", because a library is missing: install the version of the Framegrabber \
+                         SDK that this release needs",
+                    )?;
+                }
                 match output.text.trim() {
                     "" => Ok(()),
                     text => write!(f, "\n{text}"),
@@ -353,3 +473,34 @@ impl fmt::Display for StartError {
 }
 
 impl Error for StartError {}
+
+/// What [`Supervisor::discover`] has reached.
+#[derive(Debug)]
+pub struct Search {
+    pub found: Result<Inventory, DiscoverError>,
+    /// The library of the vendor prints here what its errors leave out. No error in `found`
+    /// repeats it.
+    pub output: Output,
+}
+
+/// Why [`Supervisor::discover`] found nothing.
+#[derive(Debug)]
+pub enum DiscoverError {
+    Start(StartError),
+    /// The board or the cameras could not be read.
+    Cameras(CameraError),
+    /// The process ended without an answer, for this reason.
+    NoAnswer(String),
+}
+
+impl fmt::Display for DiscoverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start(error) => error.fmt(f),
+            Self::Cameras(error) => error.fmt(f),
+            Self::NoAnswer(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl Error for DiscoverError {}

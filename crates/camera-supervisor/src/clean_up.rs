@@ -1,16 +1,13 @@
 use std::{
+    fs::File,
+    sync::Arc,
     thread::{self, JoinHandle},
     time::Instant,
 };
 
-use cam_recorder_camera_protocol::{
-    ExitReason, FromCameras, MessageReader, ReadError, ReleaseReport, Role,
-};
+use cam_recorder_camera_protocol::{FromCameras, ReleaseReport, Role};
 
-use crate::{
-    CameraProgram, Exit, Limits, Output, StartError,
-    child::{Child, ReadUntil},
-};
+use crate::{CameraProgram, Exit, Limits, Output, StartError, child::Child};
 
 /// What the cleanup after a camera process has reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,11 +48,15 @@ pub struct CleanUp(JoinHandle<(CleanUpEnd, Option<Child>)>);
 
 impl CleanUp {
     /// Returns at once.
-    pub fn start(program: &CameraProgram, limits: &Limits) -> Result<Self, Box<CleanUpEnd>> {
-        let (program, limits) = (program.clone(), limits.clone());
+    pub fn start(
+        program: &CameraProgram,
+        limits: &Limits,
+        device: &Arc<File>,
+    ) -> Result<Self, Box<CleanUpEnd>> {
+        let (program, limits, device) = (program.clone(), limits.clone(), Arc::clone(device));
         let thread = thread::Builder::new().name("camera cleanup".to_owned());
         thread
-            .spawn(move || clean_up(&program, &limits))
+            .spawn(move || clean_up(&program, &limits, &device))
             .map(Self)
             .map_err(|error| {
                 Box::new(CleanUpEnd::failed(format!(
@@ -72,55 +73,29 @@ impl CleanUp {
     }
 }
 
-fn clean_up(program: &CameraProgram, limits: &Limits) -> (CleanUpEnd, Option<Child>) {
+fn clean_up(
+    program: &CameraProgram,
+    limits: &Limits,
+    device: &Arc<File>,
+) -> (CleanUpEnd, Option<Child>) {
     let deadline = Instant::now() + limits.clean_up;
-    let (mut child, socket) = match Child::start(program, Role::CleanUp) {
+    let (mut child, socket) = match Child::start(program, Role::CleanUp, device) {
         Ok(started) => started,
         Err(error) => {
             let error = StartError::Program(error);
             return (CleanUpEnd::failed(error.to_string()), None);
         }
     };
-    let has_answered = child.greet(&socket, deadline).is_ok();
-    let mut reader = MessageReader::new();
-    let mut next = |deadline| {
-        let source = ReadUntil {
-            socket: &socket,
-            deadline,
-        };
-        match reader.read(source) {
-            Ok(message) => message.map(Ok),
-            Err(ReadError::Io(_)) => None,
-            Err(error) => Some(Err(error)),
-        }
-    };
-    let message = if has_answered { next(deadline) } else { None };
-    let rest = deadline.saturating_duration_since(Instant::now());
-    let mut exit = child.wait(rest);
-    let killed = exit == Exit::StillRunning;
-    if killed {
-        exit = child.kill(limits.kill);
-    }
-    let report = match message {
-        Some(Ok(FromCameras::CleanedUp(report))) => {
-            // The connection has ended with the process.
-            let is_last = next(Instant::now() + limits.exit).is_none();
-            let is_denied =
-                report.outputs_are_safe() && exit == Exit::Reason(ExitReason::OutputsUnknown);
-            if is_last && !is_denied {
-                Ok(report)
-            } else {
-                Err(format!(
-                    "the cleanup of the cameras contradicts its own report: {exit}"
-                ))
-            }
-        }
-        _ if killed => Err("the cleanup of the cameras did not end in time".to_owned()),
-        _ => Err(format!("the cleanup of the cameras failed: {exit}")),
+    // Another version can mean something else with the same bytes.
+    let greeted = child.greet(&socket, deadline).is_ok();
+    let mut answer = child.report(&socket, deadline, limits.kill);
+    let report = match answer.message.take() {
+        Some(FromCameras::CleanedUp(report)) if greeted => Ok(report),
+        _ => Err(answer.failure("the cleanup of the cameras")),
     };
     let end = CleanUpEnd {
         report,
         output: child.output(),
     };
-    (end, (exit == Exit::StillRunning).then_some(child))
+    (end, (answer.exit == Exit::StillRunning).then_some(child))
 }

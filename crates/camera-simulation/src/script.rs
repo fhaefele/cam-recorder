@@ -1,6 +1,6 @@
 use std::{fmt::Write, time::Duration};
 
-use cam_recorder_camera_protocol::{Input, Malformed, Wire, wire_enum, wire_struct};
+use cam_recorder_camera_protocol::{Input, Inventory, Malformed, Wire, wire_enum, wire_struct};
 use cam_recorder_model::CameraName;
 
 /// What the simulated cameras do.
@@ -23,8 +23,12 @@ pub struct Script {
     /// Lets the front input change its level each time this has passed, as a loose
     /// contact would. `front_input` means nothing then.
     pub front_input_flutter: Option<Duration>,
+    /// What a search for cameras finds. `None` is [`inventory`](crate::inventory).
+    pub inventory: Option<Inventory>,
     /// A file that stands for the board, see [`Board`](crate::Board).
     pub board: Option<String>,
+    /// Lets several processes use the board at once, as the driver of a real board does.
+    pub board_is_shared: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,6 +124,10 @@ pub enum Step {
     ReadLostImages {
         camera: CameraName,
     },
+    /// Asking the driver how many images wait for the recorder.
+    ReadWaitingImages {
+        camera: CameraName,
+    },
     ReadPulseCount,
     StopTriggers,
     StopAcquisition,
@@ -133,6 +141,9 @@ pub enum Step {
     GroundTriggerOutput,
     Close,
     CleanUp,
+    Discover,
+    /// Setting all outputs to ground, right after the board was opened.
+    MakeSafe,
 }
 
 /// A fault and when it happens.
@@ -216,7 +227,9 @@ wire_struct!(Script {
     faults,
     front_input,
     front_input_flutter,
+    inventory,
     board,
+    board_is_shared,
 });
 wire_enum!(Pace { 1 => WhenTaken, 2 => RealTime });
 wire_struct!(DifferentSetting {
@@ -266,6 +279,9 @@ wire_enum!(Step {
     16 => ReadPulseCount,
     17 => ReadLinkErrors { camera },
     18 => GroundTriggerOutput,
+    19 => Discover,
+    20 => MakeSafe,
+    21 => ReadWaitingImages { camera },
 });
 wire_struct!(PlannedFault {
     step,
