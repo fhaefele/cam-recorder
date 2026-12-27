@@ -146,15 +146,15 @@ fn failed(reason: String) -> Failure {
 
 /// Turns a panic into a failure. Nothing that it left half done is used again,
 /// except the status, which still has to say how the session ended.
-fn contained<T>(work: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
-    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| Err(panicked(&*panic)))
+fn contained<T, E: From<RecordError>>(work: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| Err(panicked(&*panic).into()))
 }
 
-fn panicked(panic: &(dyn Any + Send)) -> Failure {
+fn panicked(panic: &(dyn Any + Send)) -> RecordError {
     let text = panic.downcast_ref::<&str>().copied();
     let message = text.or_else(|| panic.downcast_ref::<String>().map(String::as_str));
     let message = message.unwrap_or("no message");
-    failed(format!("internal error: {message}"))
+    RecordError::new(RecordProblem::Other, format!("internal error: {message}"))
 }
 
 fn prepare_unless_stopped(

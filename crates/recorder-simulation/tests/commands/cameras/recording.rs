@@ -59,9 +59,13 @@ impl Rig {
     }
 
     fn inspect(&self) -> Value {
+        self.inspect_with_code(0)
+    }
+
+    fn inspect_with_code(&self, expected: i32) -> Value {
         let directory = self.session.run_directory();
         let (code, shown, error) = self.run(&["inspect", directory.to_str().unwrap(), "--json"]);
-        assert_eq!(code, 0, "{shown}\n{error}");
+        assert_eq!(code, expected, "{shown}\n{error}");
         serde_json::from_str(&shown).unwrap()
     }
 }
@@ -195,7 +199,7 @@ fn failed_capture(fault: Fault) {
     assert_eq!(last["code"], "acquisition_failed", "{last}");
     assert!(
         rig.output("stderr")
-            .contains("Automatic recovery is not available")
+            .contains(". Automatic recovery is not available")
     );
     let log = rig.log();
     assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
@@ -369,6 +373,7 @@ fn confirmed_ctrl_c_ends_a_blocked_publication_and_names_the_recording() {
     assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
     assert_eq!(log.last().unwrap()["outstanding_segments"], 1);
     assert!(one(&log, "failure").to_string().contains(name));
+    assert_ne!(rig.inspect_with_code(1)["outcome"], "complete");
 }
 
 #[test]
@@ -698,6 +703,7 @@ fn unsafe_outputs_are_reported_before_waiting_for_a_stalled_writer() {
     assert_eq!(end_of(rig.give_up(child)).code(), Some(3));
     let errors = rig.output("stderr");
     assert!(errors.contains("clip-0001"));
+    assert!(errors.contains(". Unfinished recording:"), "{errors}");
     assert!(early.contains("may still be on"), "{early}");
     assert!(errors[early.len()..].contains("outputs"), "{errors}");
     assert!(
@@ -723,6 +729,7 @@ fn a_failed_final_cleanup_names_the_outputs_that_may_be_on() {
         "{last}"
     );
     assert!(rig.output("stderr").contains("outputs"));
+    assert!(!rig.output("stderr").contains("initialization failed"));
     assert_eq!(
         rig.log().last().unwrap()["acknowledgement_output"],
         "unknown"

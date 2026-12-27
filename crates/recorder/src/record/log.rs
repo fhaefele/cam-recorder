@@ -131,7 +131,7 @@ impl<'a> Log<'a> {
     pub fn failed(&mut self, error: &RecordError) {
         let error_type = match error.problem {
             RecordProblem::Interrupted => return,
-            RecordProblem::Hardware => ErrorType::Hardware,
+            RecordProblem::Hardware | RecordProblem::HardwareClose => ErrorType::Hardware,
             RecordProblem::Configuration => ErrorType::Configuration,
             RecordProblem::Resources => ErrorType::Resources,
             RecordProblem::Acquisition => ErrorType::Acquisition,

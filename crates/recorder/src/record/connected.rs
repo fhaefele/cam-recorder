@@ -21,7 +21,6 @@ use cam_recorder_requests::{Input, Keyboard, MonotonicNanos, Step, StopCause};
 use cam_recorder_session::{Outcome, Plan, Report, Session};
 use std::{
     io,
-    panic::{AssertUnwindSafe, catch_unwind},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -166,10 +165,7 @@ pub(crate) fn record(
             &mut outputs,
         )
     };
-    let result = catch_unwind(AssertUnwindSafe(capture)).unwrap_or_else(|panic| {
-        let failure = super::panicked(&*panic);
-        Err(RecordError::new(RecordProblem::Other, failure.to_string()))
-    });
+    let result = super::contained(capture);
     let (run, mut finished) = match result {
         Err(mut error) => {
             let mut warning = None;
@@ -210,6 +206,16 @@ pub(crate) fn record(
     finished
 }
 
+#[test]
+fn the_recorder_names_a_panic_only_once() {
+    let error = super::contained::<(), RecordError>(|| panic!("synthetic")).unwrap_err();
+    let failure = cam_recorder_events::Failure::from(error);
+    assert_eq!(
+        failure.to_string(),
+        "Recording failed: internal error: synthetic"
+    );
+}
+
 fn unsafe_outputs(message: String) -> EventBody {
     EventBody::CleanupFailure(CleanupFailure {
         stage: CleanupStage::HardwareClose,
@@ -241,7 +247,7 @@ fn outcome(
     let kind = match problem.kind {
         ErrorType::Acquisition => RecordProblem::Acquisition,
         ErrorType::Publication => RecordProblem::Publication,
-        ErrorType::Hardware => RecordProblem::Hardware,
+        ErrorType::Hardware => RecordProblem::HardwareClose,
         ErrorType::Configuration => RecordProblem::Configuration,
         ErrorType::Resources => RecordProblem::Resources,
         _ => RecordProblem::Other,
@@ -249,15 +255,23 @@ fn outcome(
     let mut reason = problem.message;
     for path in outcome.unfinished {
         if !reason.contains(&path) {
-            reason.push_str(&format!(" Unfinished recording: {path}"));
+            sentence(&mut reason, &format!("Unfinished recording: {path}"));
         }
     }
     if recovery && kind == RecordProblem::Acquisition {
         let notice = "Automatic recovery is not available. The session ended at the fault.";
         log.notice(notice);
-        reason.push_str(&format!(" {notice}"));
+        sentence(&mut reason, notice);
     }
     Err(RecordError::new(kind, reason))
+}
+
+fn sentence(text: &mut String, next: &str) {
+    if !text.ends_with(['.', '?', '!']) {
+        text.push('.');
+    }
+    text.push(' ');
+    text.push_str(next);
 }
 
 fn capture(
