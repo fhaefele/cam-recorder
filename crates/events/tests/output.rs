@@ -7,7 +7,7 @@ use cam_recorder_events::{
     ShutdownRequested, StatusStream, StopReason, Stopped, Style, Validity, deliver_failure,
     deliver_report, usage_error_event,
 };
-use common::{SESSION, event, events};
+use common::{RUN, Recorder, SESSION, event, events, log_with};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
@@ -145,9 +145,6 @@ fn show(
     (output, errors)
 }
 
-/// The run directory of the example session.
-const RUN: &str = "/data/record-20300102T030405.000006Z";
-
 fn clip(number: usize) -> String {
     format!("{RUN}/clip-{number:06}.h5")
 }
@@ -175,51 +172,6 @@ fn adapted(event: &Value, from: &str, number: usize) -> Value {
         event["capture_acquisition_index"] = json!(1);
     }
     event
-}
-
-/// A whole session with one recording for every result, which is "valid",
-/// "invalid", "incomplete", "not stored" or something else if nothing is known.
-/// All events agree with each other.
-fn log_with(results: &[&str]) -> String {
-    let first = SESSION.lines().take(12);
-    let mut lines: Vec<Value> = first
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let mut summary = json!({"saved_valid": 0, "saved_invalid": 0, "incomplete": 0,
-        "publication_failures": 0, "rejected": 0});
-    for (result, number) in results.iter().zip(1..) {
-        let (template, names, count): (_, &[&str], _) = match *result {
-            "valid" => (
-                "clip-000001",
-                &["frame-loss", "writer-complete"],
-                "saved_valid",
-            ),
-            "invalid" => (
-                "clip-000002",
-                &["frame-loss", "writer-complete"],
-                "saved_invalid",
-            ),
-            "incomplete" => ("clip-000003", &["segment-incomplete"], "incomplete"),
-            "not stored" => ("clip-000004", &["writer-failure"], "publication_failures"),
-            _ => ("clip-000001", &[], "publication_failures"),
-        };
-        lines.push(adapted(&example("request", template), template, number));
-        if names.contains(&"writer-complete") {
-            let captured = example("capture-complete", "clip-000001");
-            lines.push(adapted(&captured, "clip-000001", number));
-        }
-        for name in names {
-            lines.push(adapted(&example(name, template), template, number));
-        }
-        summary[count] = json!(summary[count].as_u64().unwrap() + 1);
-    }
-    summary["accepted"] = json!(results.len());
-    let mut stopped = example("shutdown-complete", "");
-    stopped["summary"] = summary;
-    stopped["acquisition_index"] = json!(1);
-    stopped["configuration_revision"] = json!(0);
-    lines.push(stopped);
-    lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
 fn session_with(results: &[&str]) -> Vec<Event> {
@@ -450,7 +402,7 @@ fn a_session_that_its_events_do_not_confirm_has_failed() {
             without("writer-complete"),
             run,
             &both,
-            "counts 1 valid recording",
+            "does not fit to what the lines before it tell",
         ),
         (wrong_total, run, &both, "counts 2 valid recordings"),
         (with(0, last()), run, &both, "goes on after the end"),
@@ -499,21 +451,25 @@ fn a_session_that_its_events_do_not_confirm_has_failed() {
 /// The live session and the reader of its log find the same trouble.
 #[test]
 fn a_session_that_reports_trouble_itself_is_no_success() {
+    // The cameras still run before the operator ends the session.
     let session = session_with(&["valid"]);
-    let last = session.len() - 1;
+    let last = session
+        .iter()
+        .position(|event| event.body.name() == "shutdown-requested")
+        .unwrap();
     // The outcome, and what stderr and the log say.
     let judge = |events: &[Event], run, paths: &[String]| {
         let log: String = events.iter().map(|event| event.to_json() + "\n").collect();
         let mut reader = LogReader::new(log.as_bytes());
         reader.by_ref().for_each(drop);
-        assert!(matches!(reader.session_end(), SessionEnd::Stopped(_)));
+        let is_whole = matches!(reader.session_end(), SessionEnd::Stopped(_));
         let mut outcome = Outcome::Interrupted;
         let (_, errors) = show(RecordStatus::json, |status| {
             show_all(status, events);
             outcome = status.finished(run, paths);
         });
         let trouble = reader.reported_trouble();
-        assert_eq!(outcome == Outcome::Ok, trouble.is_none());
+        assert_eq!(outcome == Outcome::Ok, is_whole && trouble.is_none());
         assert!(errors.contains(trouble.unwrap_or_default()), "{errors}");
         trouble.map(|trouble| (outcome, trouble.to_owned()))
     };
@@ -597,6 +553,14 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
         (&[body("recovery-complete"), lost.clone()], "a frame"),
         // Only an operator can want the session to end like that.
         (
+            &[cancelled_by(StopReason::IntegrityFault)],
+            "did not recover",
+        ),
+        (
+            &[cancelled_by(StopReason::Other("no time".into()))],
+            "did not recover",
+        ),
+        (
             &[started.clone(), cancelled_by(StopReason::IntegrityFault)],
             "did not recover",
         ),
@@ -609,9 +573,22 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
         ),
         (
             &[cancelled_by(StopReason::IntegrityFault), fault.clone()],
-            "no frame",
+            "did not recover",
         ),
+        // After that, no step of a recovery can come.
         (&[cancelled.clone(), started.clone()], "did not recover"),
+        (
+            &[fault.clone(), cancelled.clone(), body("recovery-retry")],
+            "did not recover",
+        ),
+        (
+            &[
+                fault.clone(),
+                cancelled.clone(),
+                body("recovery-history-ready"),
+            ],
+            "did not recover",
+        ),
         // Every step of a recovery says that one is needed.
         (&[body("recovery-retry")], "did not recover"),
         (&[body("recovery-acquisition-stopped")], "did not recover"),
@@ -627,22 +604,16 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
     }
     for added in [
         &[cleanup(CleanupStage::TerminalRestore)][..],
+        &[fault.clone(), cancelled.clone()],
         &[
-            lost.clone(),
             fault.clone(),
             started.clone(),
-            acquisition(&["no frame"], 1),
-            body("recovery-acquisition-stopped"),
-            body("recovery-retry"),
-            body("recovery-history-ready"),
-            body("recovery-complete"),
-            acquisition(&[], 0),
+            cancelled_by(StopReason::Sigterm),
+            lost,
+            fault.clone(),
         ],
-        &[fault.clone(), cancelled.clone()],
-        &[cancelled_by(StopReason::Sigterm), lost, fault.clone()],
-        &[started.clone(), cancelled_by(StopReason::Sighup)],
-        &[started, cancelled_by(StopReason::TerminalClosed)],
-        &[cancelled, fault.clone()],
+        &[fault.clone(), cancelled_by(StopReason::Sighup)],
+        &[fault.clone(), cancelled_by(StopReason::TerminalClosed)],
         &[stop(StopReason::CtrlC)],
         &[stop(StopReason::Other("tests are over".into()))],
         &[body("preview-failure"), body("tuning-operation-failed")],
@@ -719,9 +690,19 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
         is_told(ended(results, Low, Some(true), 1), "1 outstanding");
         is_told(ended(results, NotOpened, Some(false), 0), "without");
     }
-    assert_eq!(ended(&[], NotOpened, None, 0), None);
-    is_told(ended(&["valid"], NotOpened, None, 0), "does not know");
-    is_told(ended(&["valid"], NotOpened, Some(true), 0), "not-opened");
+    // These sessions opened their cameras, whether they recorded or not.
+    for results in [&["valid"][..], &[]] {
+        is_told(ended(results, NotOpened, None, 0), "does not know");
+        is_told(ended(results, NotOpened, Some(true), 0), "not-opened");
+    }
+    let unopened = |stopped: Value| {
+        let log = Recorder::new().end(stopped).log();
+        judge(&events(&log), Some(RUN), &[])
+    };
+    let not_opened =
+        json!({"acknowledgement_output": "not-opened", "frame_triggers_stopped": null});
+    assert_eq!(unopened(not_opened), None);
+    is_told(unopened(json!({})), "never opened");
 }
 
 /// The settings of an event about a recording are those of its acceptance, also
@@ -766,46 +747,51 @@ fn totals(events: &[Event]) -> (Value, String) {
 
 #[test]
 fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
-    // Nothing more is known about the first one than that it was accepted.
-    let session = session_with(&["?", "valid", "invalid", "incomplete", "not stored"]);
-    let counts = |accepted, failures| {
-        json!({"accepted": accepted, "saved_valid": 1, "saved_invalid": 1, "incomplete": 1,
-            "publication_failures": failures, "rejected": 0})
+    // The writer never said what became of the first one.
+    let session = session_with(&["lost", "valid", "invalid", "incomplete", "not stored"]);
+    let counts = |valid, invalid| {
+        json!({"accepted": 5, "saved_valid": valid, "saved_invalid": invalid, "incomplete": 1,
+            "publication_failures": 2, "rejected": 0})
     };
-    let expected = counts(5, 2);
     let without = |name: &str| {
         let mut events = session.clone();
         events.retain(|event| event.body.name() != name);
         events
     };
-    for (events, expected) in [
-        (without("session-start"), &expected),
-        (without("startup"), &expected),
-        (without("frame-loss"), &expected),
-        (without("request"), &counts(4, 1)),
-        // Everything before the first request is missing.
-        (session[12..].to_vec(), &expected),
-    ] {
-        let (summary, errors) = totals(&events);
-        assert_eq!(summary, *expected, "{errors}");
-        assert!(errors.contains("clip-000005.h5: not stored"), "{errors}");
-        assert!(
-            !errors.contains("clip-000002.h5: ") && !errors.contains(" in \n"),
-            "{errors}"
-        );
-    }
+    let first_request = session
+        .iter()
+        .position(|event| event.body.name() == "request")
+        .unwrap();
     // The capture was not valid, whatever the writer says.
-    let mut events = session;
-    for event in &mut events {
+    let mut praised = session.clone();
+    for event in &mut praised {
         if let EventBody::WriterComplete(facts) = &mut event.body {
             facts.validity = Validity::Valid;
         }
     }
-    assert_eq!(totals(&events).0, expected);
+    let proven = counts(1, 1);
+    // All files are still known, but nothing proves that one is valid.
+    let unproven = counts(0, 2);
+    for (events, expected) in [
+        (without("session-start"), &proven),
+        (without("lifecycle"), &unproven),
+        (without("startup"), &unproven),
+        (without("frame-loss"), &unproven),
+        (without("capture-complete"), &unproven),
+        (without("request"), &unproven),
+        (session[first_request..].to_vec(), &unproven),
+        (praised, &proven),
+    ] {
+        let (summary, errors) = totals(&events);
+        assert_eq!(summary, *expected, "{errors}");
+        assert!(errors.contains("clip-000005.h5: not stored"), "{errors}");
+        let is_named = errors.contains("clip-000002.h5: invalid");
+        assert_eq!(is_named, expected == &unproven, "{errors}");
+        assert!(!errors.contains(" in \n"), "{errors}");
+    }
 }
 
 /// It does not matter whether the evidence comes before or after the file is stored.
-/// Only a failure before that says nothing, because the recorder can try again.
 #[test]
 fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
     let session = session_with(&["valid", "valid"]);
@@ -816,29 +802,26 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
     };
     let summary = about("frame-loss", "clip-000001");
     let complete = about("writer-complete", "clip-000001");
-    let failed = about("acknowledgement", "clip-000001");
+    let mut failed = about("acknowledgement", "clip-000001");
+    failed["phase"] = json!("low-failed");
     let other_path = changed(complete.clone(), "path", json!(clip(1)));
     let other_acquisition = changed(complete, "capture_acquisition_index", json!(2));
     let captured = about("capture-complete", "clip-000001");
     let queued = about("segment-incomplete-queued", "clip-000003");
     let other_start = changed(about("writer-start", "clip-000001"), "path", json!(clip(1)));
-    // Without the summary, only the acknowledgement speaks against the recording.
-    let is_summary = |event: &Event| event.body.name() == "frame-loss";
-    let without_summary: Vec<_> = session
-        .iter()
-        .filter(|event| !is_summary(event))
-        .cloned()
-        .collect();
-    let after = session.len() - 1;
-    let both = [after - 1, after];
-    let anywhere = [after - 2, after - 1, after];
-    let cases: [(&Vec<Event>, Value, &[usize]); 14] = [
+    let last = session.len() - 1;
+    let place_of = |name: &str| {
+        let mut events = session.iter();
+        events.rposition(|event| event.body.name() == name).unwrap()
+    };
+    let (judged, stored) = (place_of("frame-loss"), place_of("writer-complete"));
+    let anywhere = [judged, stored, stored + 1, last];
+    let cases: [(Value, &[usize]); 14] = [
         // Two requests for one file.
-        (&session, about("request", "clip-000001"), &anywhere),
-        (&session, about("integrity-fault", "clip-000003"), &anywhere),
+        (about("request", "clip-000001"), &anywhere),
+        (about("integrity-fault", "clip-000003"), &anywhere),
         // The capture was already complete with 200 frames.
         (
-            &session,
             changed(
                 captured,
                 "frame_counts",
@@ -846,35 +829,26 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
             ),
             &anywhere,
         ),
-        (&session, queued, &anywhere),
-        (&session, other_start, &anywhere),
-        (&session, other_acquisition, &both),
+        (queued, &anywhere),
+        (other_start, &anywhere),
+        (other_acquisition, &anywhere),
         (
-            &session,
             changed(failed.clone(), "failure", json!("stayed high")),
-            &both,
+            &anywhere,
         ),
+        (failed, &anywhere),
+        (about("frame-loss", "clip-000002"), &anywhere),
+        (changed(summary, "losses", json!(["one frame"])), &anywhere),
+        (about("writer-complete", "clip-000002"), &anywhere),
+        (other_path, &anywhere),
+        (about("writer-failure", "clip-000004"), &anywhere),
+        // Before that, only the unfinished file is known to be there.
         (
-            &without_summary,
-            changed(failed, "phase", json!("low-failed")),
-            &[after - 3, after - 2],
-        ),
-        (&session, about("frame-loss", "clip-000002"), &both),
-        (
-            &session,
-            changed(summary, "losses", json!(["one frame"])),
-            &both,
-        ),
-        (&session, about("writer-complete", "clip-000002"), &both),
-        (&session, other_path, &both),
-        (&session, about("writer-failure", "clip-000004"), &[after]),
-        (
-            &session,
             about("segment-incomplete", "clip-000003"),
-            &[after],
+            &[stored + 1, last],
         ),
     ];
-    for (session, evidence, places) in cases {
+    for (evidence, places) in cases {
         for &place in places {
             let mut events = session.clone();
             events.splice(place..place, common::events(&format!("{evidence}\n")));
@@ -889,7 +863,7 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
 /// These are the counts of the only `capture-complete`. A second one would be
 /// refused whatever it says.
 #[test]
-fn a_capture_without_the_same_frames_of_every_camera_is_not_valid() {
+fn a_capture_without_all_frames_of_every_camera_is_not_valid() {
     let captured_with = |counts: &[(&str, u64)]| {
         let mut events = session_with(&["valid"]);
         let mut captures = 0;
@@ -906,7 +880,12 @@ fn a_capture_without_the_same_frames_of_every_camera_is_not_valid() {
     for counts in [
         &[("SYN-LEFT", 0), ("SYN-RIGHT", 0)][..],
         &[("SYN-LEFT", 200), ("SYN-RIGHT", 199)],
+        // As many as before each request and after it, but not together.
+        &[("SYN-LEFT", 50), ("SYN-RIGHT", 150)],
+        &[("SYN-LEFT", 7), ("SYN-RIGHT", 7)],
+        &[("SYN-LEFT", 201), ("SYN-RIGHT", 201)],
         &[("SYN-LEFT", 200)],
+        &[("SYN-LEFT", 200), ("SYN-TOP", 200)],
         &[("SYN-LEFT", 200), ("SYN-RIGHT", 200), ("SYN-TOP", 200)],
         &[],
     ] {
@@ -915,12 +894,73 @@ fn a_capture_without_the_same_frames_of_every_camera_is_not_valid() {
         assert_eq!(saved, (&json!(0), &json!(1)), "{counts:?}");
         assert!(errors.contains("\n  clip-000001.h5: invalid\n"), "{errors}");
     }
-    // Any other number would do.
-    let events = captured_with(&[("SYN-LEFT", 7), ("SYN-RIGHT", 7)]);
-    show(RecordStatus::json, |status| {
-        show_all(status, &events);
-        assert_eq!(status.finished(Some(RUN), &[clip(1)]), Outcome::Ok);
-    });
+}
+
+/// The number of frames is that of the settings with which it was accepted.
+#[test]
+fn a_change_of_settings_changes_what_a_whole_capture_is() {
+    let captured_with = |frames: u64| {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        recorder.accept();
+        recorder.capture(true);
+        recorder.apply_settings([20, 30]);
+        recorder.accept();
+        let mut events = events(&recorder.stop().log());
+        let mut captures = events.iter_mut().filter_map(|event| match &mut event.body {
+            EventBody::CaptureComplete(facts) => Some(facts),
+            _ => None,
+        });
+        for (capture, frames) in captures.by_ref().zip([200, frames]) {
+            for count in capture.frame_counts.values_mut() {
+                *count = frames;
+            }
+        }
+        events
+    };
+    for (frames, outcome) in [(50, Outcome::Ok), (200, Outcome::RecordingFailed)] {
+        let (_, errors) = show(RecordStatus::json, |status| {
+            show_all(status, &captured_with(frames));
+            assert_eq!(status.finished(Some(RUN), &[1, 2].map(clip)), outcome);
+        });
+        let is_invalid = errors.contains("\n  clip-000002.h5: invalid\n");
+        assert_eq!(is_invalid, frames == 200, "{errors}");
+        assert!(!errors.contains("clip-000001"), "{errors}");
+    }
+}
+
+/// Such a file was never announced, so it is not what was accepted.
+#[test]
+fn a_whole_chain_of_another_acquisition_is_no_proof() {
+    let log = log_with(&["valid"]).replace(
+        "\"capture_acquisition_index\":1",
+        "\"capture_acquisition_index\":2",
+    );
+    let (summary, errors) = totals(&events(&log));
+    assert_eq!(summary["saved_valid"], 0);
+    assert!(errors.contains("\n  clip-000001.h5: invalid\n"), "{errors}");
+}
+
+/// Without an event that names the path of the recording, no file is known.
+#[test]
+fn a_recording_at_another_path_is_not_known_to_be_stored() {
+    for (result, name) in [
+        ("valid", "writer-complete"),
+        ("invalid", "writer-complete"),
+        ("incomplete", "segment-incomplete"),
+    ] {
+        let mut lines: Vec<Value> = json_lines(&log_with(&[result]));
+        let mut stored = lines.iter_mut().filter(|event| event["event"] == name);
+        stored.next().unwrap()["path"] = json!(clip(9));
+        assert!(stored.next().is_none());
+        let (summary, errors) = totals(&events(&common::text(&lines)));
+        assert_eq!(summary["publication_failures"], 1, "{result}");
+        assert_eq!(summary["accepted"], 1, "{result}");
+        assert!(
+            errors.contains("\n  clip-000001.h5: without a known result\n"),
+            "{errors}"
+        );
+    }
 }
 
 /// A file that belongs to another acquisition or to other settings is not the
@@ -1324,6 +1364,8 @@ fn a_line_of_any_length_neither_delays_the_recording_nor_hides_the_failure() {
 fn stderr_names_the_recordings_that_are_not_valid() {
     let account = |events: &[Event], paths: &[String]| {
         let shown = [RecordStatus::json, text_status].map(|status| {
+            // These are more events at once than stdout has room for.
+            let status = |_, errors| status(StatusStream::disabled(), errors);
             let session = |status: &mut RecordStatus| {
                 show_all(status, events);
                 status.finished(Some(RUN), paths);
@@ -1368,8 +1410,9 @@ fn stderr_says_that_output_was_lost() {
         let mut errors = tempfile::tempfile().unwrap();
         let status = RecordStatus::json;
         let mut status = status(output, StatusStream::new(errors.try_clone().unwrap()));
-        show_all(&mut status, &session_with(&["valid"; 20]));
-        let paths: Vec<_> = (1..=20).map(clip).collect();
+        // Not more events than can wait.
+        show_all(&mut status, &session_with(&["valid"; 10]));
+        let paths: Vec<_> = (1..=10).map(clip).collect();
         assert_eq!(status.finished(Some(RUN), &paths), Outcome::Ok);
         status.close();
         let mut text = String::new();

@@ -1,6 +1,9 @@
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
+
+mod recorder;
 
 use cam_recorder_events::{Event, LogReader, Record};
+pub use recorder::{RUN, Recorder, log_with, text};
 
 /// A session with every kind of event. It was not written by this crate.
 pub const SESSION: &str = include_str!("../session.jsonl");

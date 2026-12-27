@@ -695,7 +695,7 @@ fn long_lines_are_skipped_and_long_logs_are_cut() {
         assert_eq!(end, SessionEnd::Unknown(UnknownEnd::NotRead));
     }
 
-    let other = event("tuning-locked").to_json() + "\n";
+    let other = event("trigger-eligibility").to_json() + "\n";
     let exact = first.clone() + &other.repeat(10);
     let exact_limits = ReadLimits {
         total_bytes: exact.len() as u64,

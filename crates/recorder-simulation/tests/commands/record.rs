@@ -81,7 +81,7 @@ fn a_reader_that_stops_reading_neither_blocks_the_recording_nor_gets_a_hole() {
     let log = fs::read(session.run_directory().join("runtime.jsonl")).unwrap();
     let logged = lines(&log);
     let streamed = |event: &&Value| {
-        let hidden = ["capture-complete", "writer-start"];
+        let hidden = ["acknowledgement", "capture-complete", "writer-start"];
         !hidden.iter().any(|name| event["event"] == *name)
             && !(event["event"] == "frame-loss" && event["valid"] == true)
     };

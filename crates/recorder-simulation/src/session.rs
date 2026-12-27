@@ -3,11 +3,12 @@
 use cam_recorder::FinishedSession;
 use cam_recorder_config::{LoadedSession, Settings};
 use cam_recorder_events::{
-    AcknowledgementOutput, Capacity, CapacityReleased, CaptureComplete, Decision, Event, EventBody,
-    EventId, FrameLoss, HostNanos, Lifecycle, LifecycleState, Machine, RecordStatus,
-    RecordingSummary, Request, RequestGate, RequestRoute, RequestSource, SegmentLosses, SegmentRef,
-    SessionLog, SessionStart, ShutdownComplete, ShutdownRequested, Startup, StopReason, Stopped,
-    TriggerEligibility, Validity, WriterComplete, WriterStart,
+    Acknowledgement, AcknowledgementOutput, AcknowledgementPhase, AcquisitionStopped, Capacity,
+    CapacityReleased, CaptureComplete, Decision, Event, EventBody, EventId, FrameLoss, HostNanos,
+    Lifecycle, LifecycleState, Machine, ProcessResources, RecordStatus, RecordingSummary, Request,
+    RequestGate, RequestRoute, RequestSource, SegmentLosses, SegmentRef, SessionLog, SessionStart,
+    ShutdownComplete, ShutdownRequested, Startup, StopReason, Stopped, TriggerEligibility,
+    Validity, WriterComplete, WriterStart,
 };
 use cam_recorder_model::RunId;
 use cam_recorder_output::RunDirectory;
@@ -157,6 +158,7 @@ pub(crate) fn record(
     // A plan that is over ends like a session after Ctrl+C.
     let reason = stopped.unwrap_or(StopReason::CtrlC);
     reporter.emit(EventBody::ShutdownRequested(ShutdownRequested { reason }))?;
+    stop_cameras(&mut reporter)?;
     if plan.has_totals {
         reporter.emit(EventBody::ShutdownComplete(ShutdownComplete {
             summary,
@@ -256,11 +258,56 @@ fn accept(
     })))?;
     let window = &recording.window;
     let frames = u64::from(window.pre_trigger_frames()) + u64::from(window.post_trigger_frames());
-    let cameras = settings.cameras.keys();
+    let cameras = settings.cameras.values();
+    let frame_counts = cameras.map(|camera| (camera.hardware_id.clone(), frames));
+    let mut acknowledgement = Acknowledgement {
+        segment: segment.clone(),
+        phase: AcknowledgementPhase::CommandIssued,
+        failure: None,
+        repeated_failure: false,
+        high_started_ns: now,
+        high_completed_ns: now,
+        low_started_ns: None,
+        low_completed_ns: None,
+    };
+    reporter.emit(EventBody::Acknowledgement(acknowledgement.clone()))?;
     reporter.emit(EventBody::CaptureComplete(CaptureComplete {
         segment: segment.clone(),
-        frame_counts: cameras.map(|name| (name.to_string(), frames)).collect(),
-    }))
+        frame_counts: frame_counts.collect(),
+    }))?;
+    acknowledgement.phase = AcknowledgementPhase::Completed;
+    acknowledgement.low_started_ns = Some(reporter.now());
+    acknowledgement.low_completed_ns = Some(reporter.now());
+    reporter.emit(EventBody::Acknowledgement(acknowledgement))
+}
+
+/// Without this, no session is known to have ended cleanly.
+fn stop_cameras(reporter: &mut Reporter) -> Result<(), Box<dyn Error>> {
+    reporter.emit(EventBody::Lifecycle(Lifecycle {
+        state: LifecycleState::FrameTriggersStopped,
+        request_gate: Some(RequestGate::Closed),
+    }))?;
+    reporter.emit(EventBody::AcquisitionStopped(Box::new(
+        AcquisitionStopped {
+            frame_triggers_stopped: Some(true),
+            preallocated_image_bytes: 0,
+            camera_timing: Default::default(),
+            capture_timeout_ms: 0,
+            frame_ids: Default::default(),
+            frame_id_sources: Default::default(),
+            trigger_eligible: false,
+            observed_counts: Default::default(),
+            observation_losses: 0,
+            outstanding_segments: 0,
+            transport_counters: None,
+            transport_counter_error: None,
+            integrity_faults: Vec::new(),
+            preview_failure_message: None,
+            ready_frame_counts: None,
+            ready_frame_count_error: None,
+            resources: ProcessResources::default(),
+        },
+    )))
 }
 
 fn store(
