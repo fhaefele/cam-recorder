@@ -90,7 +90,8 @@ fn is_installed(directory: &Path) -> bool {
 static HELD: Mutex<Option<File>> = Mutex::new(None);
 
 /// Keeps the installed version of this program from being deleted by an update
-/// until the program ends. Every installed program calls this when it starts.
+/// until the program ends. A program calls this when it starts. So far only the
+/// installer does.
 ///
 /// An update also looks for running programs, but Linux hides from it what a
 /// program with special rights runs.

@@ -24,7 +24,8 @@
 //!   that, also a power failure, leaves the version working that was active. That
 //!   one is deleted only after the new link is synced to disk.
 //! - Only one process changes an installation at a time. Others are refused.
-//! - A running program keeps its version, see [`keep_version_in_use`].
+//! - A version stays while Linux shows a process that runs a program of it, or
+//!   while a program holds it with [`keep_version_in_use`].
 //! - A command that belongs to somebody else is never replaced. The installer
 //!   names the owner and changes nothing.
 //! - Only files that a manifest of the installation names are deleted, never a
@@ -32,6 +33,9 @@
 //!
 //! # What is not protected
 //!
+//! - Linux hides what a program with special rights runs. Only the installer calls
+//!   [`keep_version_in_use`] so far, so an update can delete the version of another
+//!   program that runs with such rights.
 //! - The checksums find damage. They do not prove who made a release.
 //! - In the moment in which an update deletes the old version, a program that is
 //!   just being started through the old link may not be found.
