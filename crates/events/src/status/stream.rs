@@ -155,11 +155,12 @@ impl StatusStream {
     }
 
     /// Waits at most `timeout` until the reader has got every line that must not
-    /// be left out. Tells what is missing then, like [`close`](Self::close).
-    pub(super) fn wait(&self, timeout: Duration) -> Option<String> {
+    /// be left out, and returns whether that is so. Without a stream that anybody
+    /// expects, nothing is missing.
+    pub(super) fn wait(&self, timeout: Duration) -> bool {
         match &self.lines {
-            Ok(lines) => lines.wait(timeout).loss(),
-            Err(reason) => reason.as_deref().map(nothing_shown),
+            Ok(lines) => lines.wait(timeout),
+            Err(reason) => reason.is_none(),
         }
     }
 
@@ -176,13 +177,9 @@ impl StatusStream {
     pub fn close(self) -> Option<String> {
         match self.lines {
             Ok(lines) => lines.close(CLOSE_TIMEOUT).loss(),
-            Err(reason) => reason.as_deref().map(nothing_shown),
+            Err(reason) => reason.map(|reason| format!("nothing was shown: {reason}")),
         }
     }
-}
-
-fn nothing_shown(reason: &str) -> String {
-    format!("nothing was shown: {reason}")
 }
 
 struct Destination {

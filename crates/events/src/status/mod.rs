@@ -43,7 +43,7 @@ const NAMED_RECORDINGS: usize = 10;
 ///
 /// Whatever the outcome, stderr gets one account at the end: why the session
 /// failed, which recordings are not valid, and that a part of stdout was lost.
-/// If a part of stderr is lost, the last event for a client says so. If both are
+/// If stderr did not take all of that, the last event for a client says so. If both are
 /// lost, only the exit code and the session log are left.
 pub struct RecordStatus {
     /// First, so that it is dropped before the stream that it needs.
@@ -73,6 +73,7 @@ struct FinalEvent<'a> {
     #[serde(flatten)]
     outcome: Outcome,
     /// Only there if it is true. A panic or a failure can be missing on stderr.
+    /// Lines of the camera library do not count.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stderr_incomplete: bool,
     #[serde(flatten)]
@@ -428,7 +429,7 @@ impl RecordStatus {
             event,
             event_version: Event::VERSION,
             outcome,
-            stderr_incomplete: self.errors.wait(CLOSE_TIMEOUT).is_some(),
+            stderr_incomplete: !self.errors.wait(CLOSE_TIMEOUT),
             details,
         };
         self.output.send_json(&event, label);

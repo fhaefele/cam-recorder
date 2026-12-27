@@ -1309,6 +1309,37 @@ fn the_last_event_says_that_stderr_was_lost() {
         for errors in [StatusStream::new(full()), closed, waiting, silent] {
             assert_eq!(last(errors, "invalid"), true);
         }
+        // A long event is shortened for a pipe, but not by this.
+        let (mut reader, output) = pipe();
+        let mut status = RecordStatus::json(output, StatusStream::new(full()));
+        let reason = "no cameras ".repeat(900);
+        status.failed(&Failure::new(
+            Outcome::AcquisitionFailed,
+            "Recording failed",
+            &*reason,
+        ));
+        status.close();
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        let error = json_lines(&text).pop().unwrap();
+        assert_eq!(error["details_omitted"], true);
+        assert_eq!(error["stderr_incomplete"], true);
+
+        // Only lines of the camera library are missing.
+        let output = tempfile::tempfile().unwrap();
+        let mut read = output.try_clone().unwrap();
+        let mut status = RecordStatus::json(StatusStream::new(output), StatusStream::new(full()));
+        status.camera_output("board 0 opened\n");
+        show_all(&mut status, &session_with(&["valid"]));
+        status.finished(Some(RUN), &[clip(1)]);
+        status.close();
+        let mut text = String::new();
+        read.rewind().unwrap();
+        read.read_to_string(&mut text).unwrap();
+        let finished = json_lines(&text).pop().unwrap();
+        assert_eq!(finished["event"], "finished");
+        assert_eq!(finished["stderr_incomplete"], Value::Null);
+
         // Nothing is missing if there was nothing to say, or nobody to hear it.
         assert_eq!(last(StatusStream::new(full()), "valid"), Value::Null);
         assert_eq!(last(StatusStream::disabled(), "invalid"), Value::Null);
