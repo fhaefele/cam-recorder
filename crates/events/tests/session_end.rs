@@ -822,3 +822,29 @@ fn a_flood_of_recordings_or_settings_is_refused_before_it_fills_the_memory() {
         assert_eq!(reader.session_end(), end);
     }
 }
+
+/// The lines after the limit are not compared with anything.
+#[test]
+fn a_reader_that_is_full_does_not_repeat_the_last_contradiction() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    let first = recorder.events.len();
+    recorder.accept();
+    recorder.capture(true);
+    recorder.finish(None);
+    let recorder = recorder.stop();
+    // The first line about the recording makes it one too many.
+    let mut events = recorder.events;
+    events.remove(first);
+    let log = text(&events);
+    let limits = ReadLimits {
+        session_bytes: 100,
+        ..ReadLimits::default()
+    };
+    let mut reader = LogReader::with_limits(log.as_bytes(), limits);
+    let mut conflicts = Vec::new();
+    while let Some(entry) = reader.next() {
+        conflicts.extend(reader.conflict().map(|conflict| (entry.line, conflict)));
+    }
+    assert_eq!(conflicts, [(first as u64 + 1, Conflict::NeverAccepted)]);
+}
