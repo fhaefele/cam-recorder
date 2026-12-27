@@ -335,6 +335,24 @@ fn a_recording_is_not_valid_if_the_camera_process_ends_before_the_next_counter_r
     assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
 }
 
+/// The window is full, but the readings that would prove it are missing.
+#[test]
+fn a_recording_without_a_proof_is_kept_as_invalid_if_the_camera_process_ends() {
+    let story = Story {
+        requests_ms: vec![400],
+        troubles: vec![
+            Trouble::NoPulseReadings { ms: 0 },
+            Trouble::Dies { ms: 460 },
+        ],
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    assert_eq!(done.outcome.summary.saved_invalid, 1, "{}", done.log());
+    let problem = done.outcome.problem.unwrap();
+    assert!(problem.message.contains("synthetic end"), "{problem:?}");
+}
+
 /// Nobody else says that no more readings come. The camera process can hang in one.
 #[test]
 fn counters_that_are_not_read_any_more_end_the_session() {

@@ -211,6 +211,11 @@ impl Core {
             self.capture.phase = Phase::Ended;
             // The fault has to come first, because an end can prove a recording.
             self.found(vec![fault]);
+            // Nobody could tell the camera process to stop, but its images have ended. Without
+            // this the comparison would wait for more of them.
+            if let Some(selector) = &mut self.selector {
+                selector.stop_generator(self.now, || ());
+            }
             self.end_acquisition(Err(reason), Vec::new());
         } else if let Some(reason) = reason {
             self.fail(

@@ -199,6 +199,7 @@ pub fn check(story: &Story, done: &Done) {
         assert!(done.outcome.problem.is_some(), "{}", show());
     }
     if done.had_late_work {
+        assert!(story.disk_hangs_ms.is_some(), "{}", show());
         assert!(!done.outcome.unfinished.is_empty());
         assert!(done.outcome.problem.is_some());
         return;
