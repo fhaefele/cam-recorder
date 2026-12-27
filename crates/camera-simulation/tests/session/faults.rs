@@ -66,10 +66,14 @@ fn a_camera_that_answers_every_second_pulse_ends_the_session_with_a_clear_messag
 
 #[test]
 fn a_trigger_that_does_not_reach_a_camera_asks_for_its_cable() {
-    let done = fails(with(vec![Incident::SkippedPulse {
-        camera: Camera2,
-        pulse: 60,
-    }]));
+    // The window has to be open when it happens. A recording from before that is right.
+    let done = fails(Setup {
+        post: 100,
+        ..with(vec![Incident::SkippedPulse {
+            camera: Camera2,
+            pulse: 60,
+        }])
+    });
     let problem = done.outcome.problem.as_ref().unwrap();
     let advice = "Check cable, connector and port of camera SYN-2.";
     assert!(problem.message.contains(advice), "{}", problem.message);
@@ -96,28 +100,43 @@ fn nothing_is_accepted_from_cameras_that_never_deliver() {
 #[test]
 fn images_that_are_lost_or_damaged_never_give_a_valid_recording() {
     let incidents = [
-        Incident::LostImage {
-            camera: Camera2,
-            pulse: 50,
-        },
-        Incident::CorruptImage {
-            camera: Camera1,
-            pulse: 50,
-        },
-        Incident::ShortImage {
-            camera: Camera1,
-            pulse: 50,
-        },
-        Incident::Silent {
-            camera: Camera2,
-            from_pulse: 50,
-        },
-        Incident::SkippedPulse {
-            camera: Camera1,
-            pulse: 50,
-        },
+        (
+            "SYN-2",
+            Incident::LostImage {
+                camera: Camera2,
+                pulse: 50,
+            },
+        ),
+        (
+            "SYN-1",
+            Incident::CorruptImage {
+                camera: Camera1,
+                pulse: 50,
+            },
+        ),
+        (
+            "SYN-1",
+            Incident::ShortImage {
+                camera: Camera1,
+                pulse: 50,
+            },
+        ),
+        (
+            "SYN-2",
+            Incident::Silent {
+                camera: Camera2,
+                from_pulse: 50,
+            },
+        ),
+        (
+            "SYN-1",
+            Incident::SkippedPulse {
+                camera: Camera1,
+                pulse: 50,
+            },
+        ),
     ];
-    for incident in incidents {
+    for (serial, incident) in incidents {
         // The pairing has settled after about 34 groups, and the window is open for long.
         let done = fails(Setup {
             post: 100,
@@ -125,6 +144,8 @@ fn images_that_are_lost_or_damaged_never_give_a_valid_recording() {
         });
         assert_eq!(done.outcome.summary.accepted(), 1, "{}", done.log());
         assert_eq!(done.outcome.summary.saved_valid, 0);
+        let problem = &done.outcome.problem.as_ref().unwrap().message;
+        assert!(problem.contains(serial), "{problem}");
     }
 }
 
@@ -228,7 +249,7 @@ fn outputs_that_may_be_switched_on_are_the_first_problem() {
         (
             Step::GroundTriggerOutput,
             vec![damaged],
-            Some("frame observation"),
+            Some("Camera SYN-1: failed frame observation ("),
         ),
         (Step::LowerAcknowledgement, vec![], None),
     ] {

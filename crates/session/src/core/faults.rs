@@ -41,6 +41,31 @@ impl Found {
     }
 }
 
+/// What happened, with the camera and the facts that the log has apart from the reason.
+fn told(fault: &Fault) -> String {
+    let (camera, facts) = match &fault.evidence {
+        FaultEvidence::FailedObservation(frame) => {
+            let status = frame.status.as_str();
+            let description = frame.error_description.as_deref();
+            let facts = [Some(status), description].into_iter().flatten();
+            (&frame.camera_id, facts.collect::<Vec<_>>().join(", "))
+        }
+        FaultEvidence::DeliveryIdDiscontinuity(frame) => {
+            let number = |id: Option<u64>| id.map_or("unknown".into(), |id| id.to_string());
+            let (before, now) = (number(frame.previous_frame_id), number(frame.frame_id));
+            (&frame.camera_id, format!("{now} after {before}"))
+        }
+        FaultEvidence::Transport(fault) => {
+            let rises = fault.increments.iter();
+            let rises = rises.map(|(counter, more)| format!("{counter} +{more}"));
+            (&fault.camera_id, rises.collect::<Vec<_>>().join(", "))
+        }
+        // The reason names the cameras if there are some.
+        _ => return fault.reason.clone(),
+    };
+    format!("Camera {camera}: {} ({facts})", fault.reason)
+}
+
 fn too_late(segment: &SegmentRef) -> String {
     format!(
         "{} already has its final name, but a fault that was found later speaks against it. Do \
@@ -194,7 +219,7 @@ impl Core {
             self.is_fault_shown = true;
             self.problem = Some(Problem {
                 kind: ErrorType::Acquisition,
-                message: fault.reason.clone(),
+                message: told(fault),
             });
         }
     }
