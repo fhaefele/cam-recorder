@@ -129,15 +129,15 @@ fn an_exposure_with_its_margin_has_to_fit_into_a_period() {
         fields,
         ["camera1.exposure_time_us", "camera4.exposure_time_us"]
     );
-    // 1 / (12000 us * 1.005) = 82.918 Hz
+    // A camera needs 270 us after the exposure: 1 / (12270 us * 1.005) = 81.095 Hz
     assert_eq!(
         conflict.suggestions,
         [
-            Suggestion::LowerRate(82.91),
-            Suggestion::ShorterExposure(by_camera([(Camera1, 9950.0), (Camera4, 9950.0)])),
+            Suggestion::LowerRate(81.09),
+            Suggestion::ShorterExposure(by_camera([(Camera1, 9680.0), (Camera4, 9680.0)])),
         ]
     );
-    assert_eq!(exposure_conflict(82.91, [9951.0, 6.0, 12_000.0]), None);
+    assert_eq!(exposure_conflict(81.09, [9951.0, 6.0, 12_000.0]), None);
     // Nothing is short enough for a trigger pulse of 12 us at 90 kHz.
     let conflict = exposure_conflict(90_000.0, [6.0; 3]).unwrap();
     assert_eq!(conflict.errors[0].field, "hardware.frame_rate_hz");

@@ -99,7 +99,9 @@ impl Suggestion {
 /// Refuses exposures that cannot fit into a frame period, whatever the camera is.
 ///
 /// This needs no camera, so it comes before an Apply stops anything. Afterwards
-/// [`check_rate`] decides with what the cameras report.
+/// [`check_rate`] decides with what the cameras report. The suggestions leave as much
+/// time after the exposure as the measured cameras need, which is no reason to refuse
+/// anything here.
 pub fn check_exposure(settings: &Settings, limits: &Limits) -> Result<(), Conflict> {
     let share = 1.0 + limits.rate_margin;
     let longest_us = 1e6 / settings.hardware.frame_rate_hz / share;
@@ -112,10 +114,11 @@ pub fn check_exposure(settings: &Settings, limits: &Limits) -> Result<(), Confli
             continue;
         }
         longest_exposure_us = longest_exposure_us.max(exposure_us);
-        let possible = limits
-            .cameras
-            .get(name)
-            .and_then(|ranges| ranges.exposure_time_us.at_most(longest_us, 1.0));
+        let possible = limits.cameras.get(name).and_then(|ranges| {
+            ranges
+                .exposure_time_us
+                .at_most(longest_us - AFTER_EXPOSURE_US, 1.0)
+        });
         collect(&mut shorter, *name, possible);
         let problem = Problem::ExposureTooLong {
             exposure_us,
@@ -132,7 +135,8 @@ pub fn check_exposure(settings: &Settings, limits: &Limits) -> Result<(), Confli
             ..Conflict::default()
         });
     }
-    let lower = lower_rate(1e6 / longest_exposure_us / share, limits);
+    let shortest_us = longest_exposure_us + AFTER_EXPOSURE_US;
+    let lower = lower_rate(1e6 / shortest_us / share, limits);
     conflict.suggestions.extend(lower);
     let shorter = shorter.map(Suggestion::ShorterExposure);
     conflict.suggestions.extend(shorter);
