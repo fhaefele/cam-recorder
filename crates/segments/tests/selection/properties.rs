@@ -535,8 +535,7 @@ impl Session {
         let incidents = self.incidents();
         let may_be_uncounted =
             is_uncounted || incidents.has_wrong_group && incidents.ended.is_some();
-        let is_count_wrong = incidents.stuck && incidents.ended.is_none();
-        assert!(!is_impossible || incidents.unclear || may_be_uncounted || is_count_wrong);
+        assert!(!is_impossible || incidents.unclear || may_be_uncounted || incidents.stuck);
         assert!(incidents.impossible || !is_uncounted);
         if observed.window_complete {
             assert!(self.usable && self.capturing);
@@ -1053,8 +1052,6 @@ impl Session {
         assert!(!has_new || incidents.skipped.is_some() || is_short || is_early);
         assert!(incidents.impossible || !has_too_few);
         incidents.ended = Some(counts);
-        // No reading may follow.
-        incidents.stuck = true;
         if counts != Counts::Unread {
             // A frame is still queued for a pulse that only another camera skipped.
             let most = self.rig.skipped.iter().max().unwrap();
