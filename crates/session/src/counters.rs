@@ -8,8 +8,8 @@ use cam_recorder_events::{
     TransportFault as FaultEvent,
 };
 use cam_recorder_timing::{
-    CounterReading as Reading, CounterSample, PulseRole, TransportCounter, TransportFault,
-    TransportMonitor,
+    CounterReading as Reading, CounterSample, EventCount, PulseRole, TransportCounter,
+    TransportFault, TransportMonitor,
 };
 
 use crate::plan::Cameras;
@@ -198,7 +198,7 @@ impl Counters {
                         &mut counters,
                         fault.camera,
                         counter,
-                        "the counter overflowed",
+                        TransportCounters::OVERFLOWED,
                     ),
                     Reading::Unavailable => self.explain(
                         &mut counters,
@@ -210,31 +210,25 @@ impl Counters {
             }
             counters
         };
-        let increments = TransportCounter::ALL.into_iter().filter_map(|counter| {
-            let is_event = !matches!(
-                counter,
-                TransportCounter::TriggerInput | TransportCounter::CameraTriggerOutput
-            );
-            let (Reading::Value(before), Reading::Value(after)) =
-                (fault.before.get(counter), fault.after.get(counter))
-            else {
-                return None;
-            };
-            // A counter that has begun again shows less than before. It has 16 bits then.
-            let rise = after.checked_sub(before).unwrap_or_else(|| {
-                if counter.maximum() == 1 {
-                    0
-                } else {
-                    u64::from((after as u16).wrapping_sub(before as u16))
+        let mut increments = std::collections::BTreeMap::new();
+        let mut unknown = std::collections::BTreeSet::new();
+        for rise in &fault.increases {
+            let name = rise.counter.name().to_owned();
+            match rise.events {
+                EventCount::AtLeast(count) => {
+                    increments.insert(name, count);
                 }
-            });
-            (is_event && rise > 0).then(|| (counter.name().to_owned(), rise))
-        });
+                EventCount::Unknown => {
+                    unknown.insert(name);
+                }
+            }
+        }
         Fault {
             reason: TransportFault::REASON.into(),
             evidence: FaultEvidence::Transport(Box::new(FaultEvent {
                 camera_id: cameras.ids[fault.camera].clone(),
-                increments: increments.collect(),
+                increments,
+                unknown_increments: Some(unknown),
                 before: of(&fault.before),
                 after: of(&fault.after),
             })),
@@ -285,7 +279,7 @@ impl Counters {
                     self.explain(&mut values, camera, counter, reason);
                 }
                 CounterReading::Overflowed | CounterReading::Value(_) => {
-                    self.explain(&mut values, camera, counter, "the counter overflowed");
+                    self.explain(&mut values, camera, counter, TransportCounters::OVERFLOWED);
                 }
             }
             let diagnostics = &mut values.raw_diagnostics;
@@ -368,6 +362,71 @@ pub(crate) fn events_since(start: u64, end: u64, expected: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_faults_preserve_the_monitors_known_and_unknown_increases() {
+        use CounterReading::{Overflowed, Value};
+        use cam_recorder_camera_protocol::MonotonicNanos;
+        use cam_recorder_model::CameraName;
+        use cam_recorder_timing::{CameraTiming, FrameRate};
+
+        let camera = CameraName::Camera1;
+        let cameras = Cameras {
+            names: vec![camera],
+            ids: vec!["SYN-A".into()],
+            timings: vec![CameraTiming::new(100.0, 100.0).unwrap()],
+            roles: vec![PulseRole::Generator],
+            channels: vec![0],
+            generator_channel: 0,
+            rate: FrameRate::from_hz(100.0).unwrap(),
+            deadline: Duration::from_secs(1),
+            quiet: Duration::ZERO,
+            reading_interval: Duration::from_secs(1),
+        };
+        let mut counters = Counters::new(&cameras);
+        let mut observe = |at, overflows, lost, corrupt, missed, unconfirmed| {
+            let mut values = CameraCounters::unavailable("unread");
+            values.packet_buffer_overflows = Value(overflows);
+            values.frames_lost = lost;
+            values.frames_corrupt = Value(corrupt);
+            values.missed_triggers = Value(missed);
+            values.trigger_acks_missing = Value(unconfirmed);
+            let report = CounterReport {
+                at: MonotonicNanos(at),
+                cameras: [(camera, values)].into(),
+            };
+            counters
+                .observe(&cameras, &report, Duration::from_nanos(at))
+                .faults
+        };
+        assert!(observe(1, 4094, Value(5), 1, 8, 0).is_empty());
+        let faults = observe(2, 1, Overflowed, 70_000, 3, 1);
+        assert_eq!(faults.len(), 1);
+        let FaultEvidence::Transport(fault) = &faults[0].0.evidence else {
+            panic!("expected a transport fault");
+        };
+        let event = serde_json::to_value(fault).unwrap();
+        assert_eq!(
+            event["increments"],
+            serde_json::json!({
+                "camera_frame_corrupt_count": 69_999, "frame_trigger_missed_count": 3
+            })
+        );
+        assert_eq!(
+            event["unknown_increments"],
+            serde_json::json!(["camera_frame_lost_count", "overflow_count"])
+        );
+        assert_eq!(fault.after.overflow_count, Some(1));
+        assert_eq!(fault.after.camera_frame_lost_count, None);
+        assert_eq!(
+            fault.after.unavailable_reasons["camera_frame_lost_count"],
+            TransportCounters::OVERFLOWED
+        );
+        assert_eq!(
+            serde_json::from_value::<FaultEvent>(event).unwrap(),
+            **fault
+        );
+    }
 
     #[test]
     fn a_wrapped_counter_tells_the_events_that_come_closest() {
