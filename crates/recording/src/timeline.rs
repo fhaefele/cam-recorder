@@ -656,6 +656,8 @@ mod tests {
         let unexplained = [
             (vec![501, 503], json!([elsewhere])),
             (vec![501, 503], json!([lost(1, 502)])),
+            // This is the frame after the jump.
+            (vec![501, 503], json!([lost(0, 503)])),
             (vec![501, 504], json!([unnumbered(1)])),
             // These frames were lost before and after the jump.
             (vec![501, 502, 504, 505], json!([unnumbered(1)])),
