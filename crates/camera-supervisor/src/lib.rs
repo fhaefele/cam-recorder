@@ -385,9 +385,19 @@ impl Supervisor {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         self.settle();
-        if matches!(self.stuck, Some(Stuck::Running(_))) {
-            // The file stays open until the recorder ends.
-            mem::forget(Arc::clone(&self.device));
+        if let Some(Stuck::Running(child)) = self.stuck.take() {
+            let device = Arc::clone(&self.device);
+            let worker = thread::Builder::new().name("wait for cameras".into());
+            let waiting = worker.spawn(move || {
+                child.reap();
+                thread::sleep(BOARD_SETTLES);
+                drop(device);
+            });
+            if waiting.is_err() {
+                // Without a waiter only the end of the recorder can release it.
+                mem::forget(Arc::clone(&self.device));
+            }
+            return;
         }
         if let Some(at) = self.settled_at {
             thread::sleep(at.saturating_duration_since(Instant::now()));
@@ -598,11 +608,37 @@ mod tests {
             work.join().unwrap();
             result.unwrap();
             assert!(matches!(locked, Err(TryLockError::WouldBlock)));
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while device.as_file().try_lock().is_err() {
-                assert!(Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(10));
-            }
+            wait_for_unlock(device.as_file());
+        }
+    }
+
+    #[test]
+    fn a_stuck_process_releases_the_lock_after_it_ends() {
+        let device = tempfile::NamedTempFile::new().unwrap();
+        let program = CameraProgram {
+            path: "/bin/sh".into(),
+            arguments: ["-c", "read line"].map(Into::into).into(),
+            ..CameraProgram::default()
+        };
+        let mut supervisor = Supervisor::new(program, device.path(), Limits::default()).unwrap();
+        let (child, input) =
+            Child::start(&supervisor.program, Role::Serve, &supervisor.device).unwrap();
+        // Stand in for a process still in the driver after SIGKILL.
+        supervisor.stuck = Some(Stuck::Running(child));
+        drop(supervisor);
+        assert!(matches!(
+            device.as_file().try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(input);
+        wait_for_unlock(device.as_file());
+    }
+
+    fn wait_for_unlock(device: &File) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while device.try_lock().is_err() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }

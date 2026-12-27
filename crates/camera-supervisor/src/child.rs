@@ -145,7 +145,7 @@ impl Child {
                 if let Err(mpsc::SendError(Ok((mut child, socket)))) = send.send(started) {
                     drop(socket);
                     child.kill(LAST_ATTEMPT);
-                    while child.wait(LAST_ATTEMPT) == Exit::StillRunning {}
+                    child.reap();
                 }
             })
             .map_err(|error| (error, None))?;
@@ -255,6 +255,17 @@ impl Child {
         self.output.finish();
         self.exit = Some(exit);
         exit
+    }
+
+    /// Only a detached worker can wait this long. Leave the id reserved
+    /// until wait has ended the rest of the group.
+    pub fn reap(mut self) {
+        while self.wait(Duration::ZERO) == Exit::StillRunning {
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+            if waitid(WaitId::Pid(self.id), options).is_err() {
+                thread::sleep(LAST_ATTEMPT);
+            }
+        }
     }
 
     pub fn kill(&mut self, limit: Duration) -> Exit {
