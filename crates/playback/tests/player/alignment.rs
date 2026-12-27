@@ -141,9 +141,10 @@ fn without_a_usable_log_the_reason_is_given_and_nothing_is_guessed() {
     }
 }
 
-/// Its images cannot be paired, and nothing about the others follows from that.
+/// Its images cannot be paired, so nobody knows whether its trigger was the
+/// earliest one.
 #[test]
-fn a_camera_with_a_wrong_readout_time_does_not_move_the_trigger() {
+fn a_camera_with_a_wrong_readout_time_leaves_the_trigger_unknown() {
     let recording = Recording::new((1..4).map(|slot| Camera::new(slot, 0..10)).collect());
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("clip.h5");
@@ -153,10 +154,11 @@ fn a_camera_with_a_wrong_readout_time_does_not_move_the_trigger() {
     fs::write(directory.path().join("runtime.jsonl"), wrong.log(&path)).unwrap();
     let browser = Browser::of_files(&[&path]);
     let described = browser.recording();
-    assert_eq!(described["timestamps"]["first_trigger_relative"], -2);
+    let first = &described["timestamps"]["first_trigger_relative"];
+    assert_eq!(*first, json!(null));
     let id = described["recording_id"].as_str().unwrap();
     let trigger = browser.frame(id, 2, "timestamps").unwrap();
-    assert_eq!(trigger.header["trigger_relative"], 0);
+    assert_eq!(trigger.header["trigger_relative"], json!(null));
     let all = "0 1 2 3 4 5 6 7 8 9";
     let doubted = "? ? ? ? ? ? ? ? ? ?";
     assert_eq!(

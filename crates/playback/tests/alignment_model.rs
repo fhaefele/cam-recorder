@@ -131,14 +131,9 @@ fn judge(recorded: &Recorded, alignment: &Alignment) -> Shown {
     votes.sort_unstable();
     let offset = votes[votes.len() / 2];
     if let Some(first) = alignment.first_trigger_relative() {
-        let triggers = recorded.triggers.iter().enumerate();
-        let triggers = triggers.map(|(camera, &pulse)| (pulse as i64, offsets(camera).next()));
-        // A camera without any known pulse has no say.
-        let earliest = triggers.clone().map(|(pulse, _)| pulse).min().unwrap();
-        let shown_ones = triggers.filter(|(_, shown)| shown.is_some());
-        let earliest_shown = shown_ones.map(|(pulse, _)| pulse).min().unwrap();
+        let earliest = recorded.triggers.iter().min();
         let named = offset - first;
-        shown.wrong += usize::from(!(earliest..=earliest_shown).contains(&named));
+        shown.wrong += usize::from(earliest.is_none_or(|&earliest| earliest as i64 != named));
     }
     for (camera, stored) in stored.iter().enumerate() {
         shown.images += stored.len();
