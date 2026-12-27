@@ -199,6 +199,36 @@ fn a_fault_during_tuning_needs_recovery_that_returns_disarmed() {
 }
 
 #[test]
+fn a_failed_lock_requires_another_restart_before_recording() {
+    for before in [
+        Some("hardware-configuration"),
+        Some("acknowledgement-startup"),
+        None,
+    ] {
+        for (action, retry, expected) in [
+            ("lock", false, None),
+            ("lock", true, Some(Outcome::Ok)),
+            ("save", false, Some(Outcome::Ok)),
+        ] {
+            let mut run = applied();
+            restart(&mut run);
+            start(&mut run);
+            run.emit("tuning-operation-failed", json!({"action": action}));
+            if let Some(next) = before {
+                run.move_before("tuning-operation-failed", next);
+            }
+            if retry {
+                restart(&mut run);
+                start(&mut run);
+            }
+            run.emit("tuning-locked", run.history());
+            run.accept();
+            verify(&run.stop().events, expected);
+        }
+    }
+}
+
+#[test]
 fn an_apply_cannot_double_as_the_restart_for_lock() {
     // All acquisition numbers and revisions agree even when the start needed
     // to clear the history is omitted.
