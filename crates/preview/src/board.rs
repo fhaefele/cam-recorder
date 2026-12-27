@@ -268,7 +268,7 @@ impl Board {
         state.number += 1;
         state.published = now;
         let selection = state.page.focus;
-        state.focus.publish(selection, sample);
+        state.focus.publish(selection, &frame.cameras, sample);
         let older = state.frame.replace(Arc::new(frame));
         drop(state);
         self.changed.notify_all();
@@ -552,7 +552,12 @@ impl Drop for Visit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::{self, tests::status};
+    use crate::{
+        focus::live::Sampler,
+        simulation::{Cameras, settings},
+        status::{self, tests::status},
+    };
+    use cam_recorder_model::PixelFormat;
     use std::thread;
 
     fn crop(x: usize) -> Crop {
@@ -595,26 +600,64 @@ mod tests {
         }
     }
 
-    #[test]
-    fn live_focus_replacement_retires_old_scores_even_at_the_same_revision() {
-        use crate::{
-            focus::live::Sampler,
-            simulation::{Cameras, settings},
-        };
-        use cam_recorder_model::PixelFormat;
-        let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
-        let config = || Configuration::new(&settings, &settings.preview);
-        let board = Board::new(status::channel().1, config());
-        let select = |generation| {
-            board.set_focus(
+    fn focus_settings() -> cam_recorder_config::Settings {
+        settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "")
+    }
+
+    fn select(board: &Board, generation: Generation) -> Result<Selection, &'static str> {
+        board
+            .set_focus(
                 generation,
                 0,
                 CameraName::Camera1,
                 Some(Region::whole(16, 8)),
                 false,
             )
+            .map(|(_, active)| active)
+    }
+
+    #[test]
+    fn live_focus_needs_two_reliable_frames_after_a_missing_camera() {
+        let settings = focus_settings();
+        let config = Configuration::new(&settings, &settings.preview);
+        let board = Board::new(status::channel().1, config);
+        let active = select(&board, Generation::INITIAL).unwrap();
+        let source = Cameras::new(&settings, 1);
+        let mut sampler = Sampler::default();
+        let mut reliable = || {
+            let images = source
+                .group(|_, x, _| if x % 8 < 4 { 64 } else { 192 })
+                .unwrap();
+            let patch = sampler.copy(active, &images, Instant::now()).unwrap();
+            drop(images);
+            board.publish_measured(frame(Vec::new()), Some(patch.measure()));
+            let report = board.lock().focus.latest.unwrap().document();
+            assert_eq!(report["quality"], "reliable");
+            report
         };
-        let (_, active) = select(Generation::INITIAL).unwrap();
+        let missing = || {
+            let mut partial = frame(Vec::new());
+            partial.cameras = BTreeMap::from([(CameraName::Camera2, sent())]);
+            board.publish(partial);
+            assert!(board.lock().focus.latest.is_none());
+        };
+
+        assert!(reliable()["peak"].is_null());
+        missing();
+        assert!(reliable()["peak"].is_null());
+        let confirmed = reliable();
+        let score = confirmed["score"].as_f64().unwrap();
+        assert_eq!(confirmed["peak"], score);
+        missing();
+        assert_eq!(reliable()["peak"], score);
+    }
+
+    #[test]
+    fn live_focus_replacement_retires_old_scores_even_at_the_same_revision() {
+        let settings = focus_settings();
+        let config = || Configuration::new(&settings, &settings.preview);
+        let board = Board::new(status::channel().1, config());
+        let active = select(&board, Generation::INITIAL).unwrap();
         let source = Cameras::new(&settings, 1);
         let images = source
             .group(|_, x, _| if x < 8 { 64 } else { 192 })
@@ -625,8 +668,8 @@ mod tests {
             .unwrap()
             .measure();
         let next = board.replace(config());
-        assert!(select(Generation::INITIAL).is_err());
-        let (_, fresh) = select(next).unwrap();
+        assert!(select(&board, Generation::INITIAL).is_err());
+        let fresh = select(&board, next).unwrap();
         assert_eq!(fresh.revision, active.revision);
         board.publish_measured(frame(Vec::new()), Some(old));
         let state = board.lock();

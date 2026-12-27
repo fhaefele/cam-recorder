@@ -164,12 +164,10 @@ impl Comparisons {
             self.meter.reset(camera);
             None
         };
-        // Keep the established peak but don't pair two samples across a switch.
         if let Some(old) = current.target
             && old.camera != camera
-            && let Some(history) = self.meter.cameras.get_mut(&old.camera)
         {
-            history.previous = None;
+            self.interrupt(old.camera);
         }
         self.latest = None;
         Ok(Selection {
@@ -178,19 +176,37 @@ impl Comparisons {
         })
     }
 
-    pub fn publish(&mut self, current: Selection, sample: Option<Sample>) {
-        self.latest = sample.and_then(|sample| {
-            let target = current.target?;
-            if sample.revision != current.revision {
-                return None;
-            }
-            Some(Report {
-                camera: target.camera,
-                revision: sample.revision,
-                reading: self
-                    .meter
-                    .record(target.camera, target.area, sample.shape, sample.result),
-            })
+    /// Keep a proven peak, but don't pair samples across a gap or camera switch.
+    fn interrupt(&mut self, camera: CameraName) {
+        if let Some(history) = self.meter.cameras.get_mut(&camera) {
+            history.previous = None;
+        }
+    }
+
+    pub fn publish<T>(
+        &mut self,
+        current: Selection,
+        cameras: &BTreeMap<CameraName, T>,
+        sample: Option<Sample>,
+    ) {
+        self.latest = None;
+        let Some(target) = current.target else {
+            return;
+        };
+        // A repeated frame has no new sample either, but it isn't a gap.
+        if !cameras.contains_key(&target.camera) {
+            self.interrupt(target.camera);
+            return;
+        }
+        let Some(sample) = sample.filter(|s| s.revision == current.revision) else {
+            return;
+        };
+        self.latest = Some(Report {
+            camera: target.camera,
+            revision: sample.revision,
+            reading: self
+                .meter
+                .record(target.camera, target.area, sample.shape, sample.result),
         });
     }
 }
@@ -252,9 +268,12 @@ mod tests {
         let storage = pending.frame.samples.as_ptr();
         let repeated = first.clone();
         drop(first);
-        comparisons.publish(choice, Some(pending.measure()));
+        comparisons.publish(choice, &settings.cameras, Some(pending.measure()));
         assert!(comparisons.latest.unwrap().reading.peak.is_none());
-        assert!(sampler.copy(choice, &repeated, now).is_none());
+        let duplicate = sampler.copy(choice, &repeated, now);
+        assert!(duplicate.is_none());
+        comparisons.publish(choice, &settings.cameras, duplicate.map(Pending::measure));
+        assert!(comparisons.latest.is_none());
         drop(repeated);
         assert_eq!(source.pool.usage().retained, 0);
 
@@ -264,7 +283,7 @@ mod tests {
         assert_eq!(storage, pending.frame.samples.as_ptr());
         drop(second);
         assert_eq!(source.pool.usage().retained, 0);
-        comparisons.publish(choice, Some(pending.measure()));
+        comparisons.publish(choice, &settings.cameras, Some(pending.measure()));
         let reading = comparisons.latest.unwrap().reading;
         assert!(reading.score.is_some());
         assert_eq!(reading.peak, reading.score);
@@ -294,27 +313,27 @@ mod tests {
         let first = history
             .change(Selection::default(), Camera1, &shown(), area, false)
             .unwrap();
-        history.publish(first, Some(next(first)));
-        history.publish(first, Some(next(first)));
+        history.publish(first, &settings.cameras, Some(next(first)));
+        history.publish(first, &settings.cameras, Some(next(first)));
         let peak = history.latest.unwrap().reading.peak.unwrap();
         let other = history
             .change(first, Camera2, &shown(), area, false)
             .unwrap();
         assert!(history.latest.is_none());
-        history.publish(other, Some(next(other)));
+        history.publish(other, &settings.cameras, Some(next(other)));
         assert!(history.latest.unwrap().reading.peak.is_none());
         let back = history
             .change(other, Camera1, &shown(), area, false)
             .unwrap();
-        history.publish(back, Some(next(back)));
+        history.publish(back, &settings.cameras, Some(next(back)));
         assert_eq!(history.latest.unwrap().reading.peak, Some(peak));
         let delayed = next(back);
         let reset = history.change(back, Camera1, &shown(), area, true).unwrap();
-        history.publish(reset, Some(delayed));
+        history.publish(reset, &settings.cameras, Some(delayed));
         assert!(history.latest.is_none());
-        history.publish(reset, Some(next(reset)));
+        history.publish(reset, &settings.cameras, Some(next(reset)));
         assert!(history.latest.unwrap().reading.peak.is_none());
-        history.publish(reset, Some(next(reset)));
+        history.publish(reset, &settings.cameras, Some(next(reset)));
         // The centre 512 columns stay the same but the operator's region changed.
         let smaller = Some(Region {
             x: 4,
@@ -323,7 +342,7 @@ mod tests {
         let moved = history
             .change(reset, Camera1, &shown(), smaller, false)
             .unwrap();
-        history.publish(moved, Some(next(moved)));
+        history.publish(moved, &settings.cameras, Some(next(moved)));
         assert!(history.latest.unwrap().reading.peak.is_none());
         let off = history
             .change(moved, Camera1, &shown(), None, false)
