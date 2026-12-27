@@ -42,6 +42,6 @@ mod simulation;
 pub use configuration::Generation;
 pub use handover::Feed;
 pub use limits::memory_headroom;
-pub use preview::{Preview, Started};
+pub use preview::{PreparedChange, Preview, Started};
 pub use services::Services;
 pub use status::{Ending, Outcome, Reporter, Status, Warning};
