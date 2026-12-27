@@ -8,7 +8,9 @@ use crate::{
     tally::Tally,
     timing::Irregularity,
 };
-use cam_recorder_events::{EventBody, Fault, FaultEvidence, FrameLoss, HostNanos, Record};
+use cam_recorder_events::{
+    EventBody, Fault, FaultEvidence, FrameLoss, HostNanos, LINK_ERROR_RISE_PREFIX, Record,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
@@ -146,6 +148,15 @@ impl Incidents {
         body: &EventBody,
         meaning: Meaning,
     ) {
+        for (camera, counter, count) in link_errors(body) {
+            let camera = shortened_id(camera);
+            let errors = plural(count, "link error", "link errors");
+            let description = format!("camera {camera} counted {errors} ({counter})");
+            self.add(Incident {
+                cameras: vec![camera],
+                ..Incident::new(line, record, body, description)
+            });
+        }
         let description = match meaning {
             Meaning::Harmless => return,
             Meaning::Shown(description) => description,
@@ -331,6 +342,24 @@ impl Incidents {
     }
 }
 
+/// Only rises on the camera side of the link. A raw total can be years old.
+fn link_errors(body: &EventBody) -> impl Iterator<Item = (&str, &str, u64)> {
+    let cameras = match body {
+        EventBody::AcquisitionStopped(event) => event.transport_counters.as_ref(),
+        _ => None,
+    };
+    cameras.into_iter().flatten().flat_map(|(camera, values)| {
+        values
+            .raw_diagnostics
+            .iter()
+            .filter_map(move |(key, rise)| {
+                let counter = key.strip_prefix(LINK_ERROR_RISE_PREFIX)?;
+                let count = u64::try_from((*rise)?).ok()?;
+                (count > 0 && !counter.is_empty()).then_some((camera.as_str(), counter, count))
+            })
+    })
+}
+
 impl Incident {
     fn new(line: u64, record: &Record, body: &EventBody, description: String) -> Self {
         let recording = body.segment();
@@ -411,12 +440,11 @@ impl Described {
             facts: (!facts.is_empty()).then_some(facts),
         };
         match evidence {
-            FaultEvidence::Transport(fault) => {
-                let increments = fault.increments.iter();
-                let increments = increments.map(|(counter, more)| format!("{counter} +{more}"));
-                let facts = increments.collect::<Vec<_>>().join(", ");
-                described("transport", vec![fault.camera_id.clone()], facts)
-            }
+            FaultEvidence::Transport(fault) => described(
+                "transport",
+                vec![fault.camera_id.clone()],
+                crate::counters::describe_increases(fault),
+            ),
             FaultEvidence::FailedObservation(fault)
             | FaultEvidence::DeliveryIdDiscontinuity(fault) => {
                 let kind = match evidence {

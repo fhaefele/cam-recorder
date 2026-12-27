@@ -908,6 +908,40 @@ fn a_rise_until_a_late_hand_over_is_noticed() {
     }
 }
 
+#[test]
+fn an_unknown_increase_still_casts_doubt_on_recordings() {
+    for (overflow, legacy) in [(false, false), (true, false), (true, true)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let mut fault = doubts::transport(0);
+        let name = "camera_frame_lost_count";
+        fault["before"][name] = if overflow { json!(0) } else { json!(42) };
+        if overflow {
+            fault["after"][name] = Value::Null;
+            fault["after"]["unavailable_reasons"][name] = json!("the counter overflowed");
+        }
+        fault["increments"] = json!({});
+        if !legacy {
+            fault["unknown_increments"] = json!([name]);
+        }
+        run.event("integrity-fault", fault);
+        // Zero again at stop. Only the overflow report proves the loss.
+        run.stop_acquisition();
+        run.shut_down();
+        let report = run.report();
+        assert_eq!(report.outcome(), Outcome::Doubtful, "{}", report.text());
+        assert_eq!(report.errors().len(), 1, "{}", report.text());
+        assert_eq!(states(&report), [("one", Doubtful)], "{}", report.text());
+        assert!(
+            report
+                .text()
+                .contains("camera_frame_lost_count increased by an unknown amount"),
+            "{}",
+            report.text()
+        );
+    }
+}
+
 /// Another version of the recorder can have more counters.
 #[test]
 fn a_rise_of_an_unknown_counter_concerns_every_recording_before_it() {

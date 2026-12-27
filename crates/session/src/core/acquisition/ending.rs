@@ -221,7 +221,7 @@ impl Core {
         if self.can_recover() && delivery && self.capture.phase == Phase::Running {
             self.disposition = Disposition::Recovering;
             self.ready_since = None;
-        } else if self.managed {
+        } else if self.managed && !(delivery && self.capture.phase == Phase::Running) {
             self.fail(ErrorType::Hardware, reason.to_owned());
         } else {
             self.close_gate();
@@ -288,9 +288,17 @@ impl Core {
     }
 
     fn log_acquisition_stopped(&mut self, closed: &Closed) {
-        let capture = &self.capture;
-        let transport_counters = capture.counters.last(&self.cameras);
+        let capture = &mut self.capture;
+        let mut transport_counters = capture.counters.last(&self.cameras);
+        // Link diagnostics alone cannot stand in for a missing board report.
         let has_counters = transport_counters.is_some();
+        for (id, rises) in std::mem::take(&mut capture.link_rises) {
+            let counters = transport_counters
+                .get_or_insert_default()
+                .entry(id)
+                .or_default();
+            counters.raw_diagnostics.extend(rises);
+        }
         let resources = capture.resources.clone();
         let ids = &self.cameras.ids;
         let numbers = ids.iter().zip(&capture.deliveries.numbers);

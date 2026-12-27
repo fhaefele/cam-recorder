@@ -5,7 +5,9 @@ use crate::{
     Searched, check::compare,
 };
 use cam_recorder_camera_protocol as protocol;
-use cam_recorder_camera_supervisor::{CameraProgram, CleanUpEnd, Limits, Supervisor};
+use cam_recorder_camera_supervisor::{
+    CameraProgram, CleanUpEnd, DiscoverError, Limits, Search, Supervisor,
+};
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::{RecordStatus, error_text};
 use cam_recorder_install::InstalledVersion;
@@ -53,13 +55,56 @@ impl ConnectedCameras {
         }
     }
 
-    /// Opens the board for camera processes. The error is for the operator.
-    pub(crate) fn supervisor(&self) -> Result<Supervisor, String> {
-        let (program, board) = match &self.chosen {
+    fn program(&self) -> Result<(CameraProgram, PathBuf), String> {
+        let (mut program, board) = match &self.chosen {
             Some(chosen) => chosen.clone(),
             None => (own_program()?, BOARD.into()),
         };
-        Supervisor::new(program, Path::new(&board), Limits::default())
+        // Command searches PATH for a bare name. Resolve it in both
+        // processes so the keeper verifies the image the recorder starts.
+        if !program.path.as_os_str().as_encoded_bytes().contains(&b'/') {
+            use rustix::fs::{Access, AtFlags, CWD, accessat};
+            let path = program
+                .environment
+                .iter()
+                .rev()
+                .find(|(name, _)| name == "PATH")
+                .map(|(_, value)| value.clone())
+                .or_else(|| env::var_os("PATH"))
+                .ok_or("cannot locate the camera program without PATH")?;
+            program.path = env::split_paths(&path)
+                .map(|directory| directory.join(&program.path))
+                .find(|candidate| {
+                    candidate.is_file()
+                        && accessat(CWD, candidate, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+                })
+                .and_then(|candidate| std::path::absolute(candidate).ok())
+                .ok_or("cannot find an executable camera program on PATH")?;
+        }
+        Ok((program, board))
+    }
+
+    /// Dispatch the private device holder before parsing recorder arguments.
+    pub fn run(&mut self, arguments: &[std::ffi::OsString]) -> std::process::ExitCode {
+        use cam_recorder_camera_supervisor::{KEEPER_ARGUMENT, keep_device};
+        use std::process::ExitCode;
+        if matches!(arguments, [arg] if arg == KEEPER_ARGUMENT) {
+            cam_recorder_cli::keep_version_in_use();
+            let Ok((program, board)) = self.program() else {
+                return ExitCode::FAILURE;
+            };
+            return match keep_device(program, board) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        crate::run(arguments, self)
+    }
+
+    /// Opens the board for camera processes. The error is for the operator.
+    pub(crate) fn supervisor(&self) -> Result<Supervisor, String> {
+        let (program, board) = self.program()?;
+        Supervisor::guarded(program, Path::new(&board), Limits::default())
             .map_err(|error| error_text(&error))
     }
 
@@ -82,21 +127,111 @@ impl ConnectedCameras {
     ) -> Searched<protocol::Inventory> {
         let search = supervisor.discover();
         camera_output.push_str(&search.output.text);
-        let outputs = match supervisor.settle() {
-            Some(end) => {
-                camera_output.push('\n');
-                camera_output.push_str(&end.output.text);
-                problem(end)
-            }
-            None => (!search.board_was_opened).then(unknown_outputs),
-        };
-        Searched {
-            found: search
-                .found
-                .map_err(|error| DiscoveryError::Failed(error.to_string())),
-            outputs,
+        let cleanup = supervisor.settle();
+        if let Some(end) = cleanup {
+            camera_output.push('\n');
+            camera_output.push_str(&end.output.text);
         }
+        checked_search(search, cleanup)
     }
+}
+
+fn checked_search(search: Search, cleanup: Option<&CleanUpEnd>) -> Searched<protocol::Inventory> {
+    let mut outputs = match cleanup {
+        Some(end) => problem(end),
+        None => (!search.board_was_opened).then(unknown_outputs),
+    };
+    let mut failures = Vec::new();
+    let inventory = match search.found {
+        Ok(inventory) => Some(inventory),
+        Err(DiscoverError::Incomplete { inventory, reason }) => {
+            failures.push(reason);
+            Some(*inventory)
+        }
+        Err(error) => {
+            failures.push(error.to_string());
+            None
+        }
+    };
+    if let Some(end) = cleanup
+        && !end.is_complete()
+    {
+        if let Ok(report) = &end.report
+            && let Err(error) = &report.released
+        {
+            failures.push(format!(
+                "could not release the board during cleanup: {error}"
+            ));
+        }
+        failures.extend(end.exit_error.iter().cloned());
+    }
+    let found = match (inventory, &mut outputs) {
+        (Some(inventory), _) if failures.is_empty() => Ok(inventory),
+        // List and check still show cameras alongside an unsafe-output
+        // warning. The same warning prevents record from opening them.
+        (Some(inventory), Some(warning)) => {
+            warning.push_str(&format!("; {}", failures.join("; ")));
+            Ok(inventory)
+        }
+        _ => Err(DiscoveryError::Failed(failures.join("; "))),
+    };
+    Searched { found, outputs }
+}
+
+#[test]
+fn discovery_rejects_failed_cleanup_even_with_both_outputs_low() {
+    let inventory = protocol::Inventory {
+        board: protocol::BoardFacts {
+            serial: "synthetic".into(),
+            model: "board".into(),
+            applet: "applet".into(),
+            sdk_version: "test".into(),
+        },
+        connection: None,
+        cameras: Vec::new(),
+    };
+    let search = |found| Search {
+        found,
+        board_was_opened: true,
+        output: Default::default(),
+    };
+    let mut end = CleanUpEnd {
+        launch: None,
+        report: Ok(protocol::ReleaseReport {
+            triggers_stopped: Ok(()),
+            acknowledgement_low: Ok(()),
+            released: Ok(()),
+        }),
+        exit_error: Some("cleanup timed out".into()),
+        output: Default::default(),
+    };
+    let result = checked_search(search(Ok(inventory.clone())), Some(&end));
+    assert!(result.outputs.is_none());
+    assert_eq!(
+        result.found,
+        Err(DiscoveryError::Failed("cleanup timed out".into()))
+    );
+
+    end.exit_error = None;
+    end.report.as_mut().unwrap().released = Err(protocol::CameraError::failed("still held"));
+    let result = checked_search(search(Ok(inventory.clone())), Some(&end));
+    assert!(result.outputs.is_none());
+    assert!(
+        matches!(result.found, Err(DiscoveryError::Failed(reason)) if reason.contains("still held"))
+    );
+
+    // A later successful cleanup cannot cure an earlier failed search.
+    end.report.as_mut().unwrap().released = Ok(());
+    let partial = DiscoverError::Incomplete {
+        inventory: Box::new(inventory),
+        reason: "release failed".into(),
+    };
+    let result = checked_search(search(Err(partial)), Some(&end));
+    assert!(result.outputs.is_none());
+    assert_eq!(
+        result.found,
+        Err(DiscoveryError::Failed("release failed".into()))
+    );
 }
 
 /// The camera program that belongs to this recorder.

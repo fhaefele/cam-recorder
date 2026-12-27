@@ -93,7 +93,8 @@ pub struct Limits {
     pub writers: Duration,
     /// So much is written in each second at least, unless the disk hangs.
     pub written_bytes_per_second: u64,
-    /// For the answer of the disk to a question about the run directory at the end.
+    /// For outstanding filename reservations after a recovery start and for
+    /// checking the run directory at the end.
     pub files: Duration,
 }
 

@@ -86,6 +86,8 @@ pub struct Story {
     pub stop_ms: u64,
     pub troubles: Vec<Trouble>,
     pub replacements: Vec<Vec<Trouble>>,
+    /// Pause before the first session turn with each replacement.
+    pub restart_pauses_ms: Vec<u64>,
     pub retries: usize,
     /// How long the recorder does other things before it looks at the messages again.
     /// So long the session needs between the last message and its decisions.
@@ -119,6 +121,7 @@ impl Default for Story {
             stop_ms: 1000,
             troubles: vec![],
             replacements: vec![],
+            restart_pauses_ms: vec![],
             retries: 0,
             late_us: 0,
             busy_ms: 0,
@@ -351,6 +354,7 @@ impl Bench {
         with_signals: bool,
     ) -> Self {
         let mut replacements = story.replacements.iter();
+        let mut restart_pauses = story.restart_pauses_ms.iter();
         let (sender, queue) = mpsc::channel();
         let stopping = Cell::new(false);
         let stopped = || stopping.get();
@@ -472,7 +476,8 @@ impl Bench {
                     }
                     self.core.announce(body, now);
                 }
-                controls.take(&mut self.core, true, || now);
+                self.now += restart_pauses.next().copied().unwrap_or(0) * MS;
+                controls.take(&mut self.core, true, || HostNanos(self.now));
                 self.perform(true);
             }
         }
@@ -1181,13 +1186,20 @@ fn retiring_a_process_lost_while_high_requires_safe_cleanup_and_exit() {
     let mut release = safe.clone();
     release.released = Err(CameraError::failed("still held"));
     let died = Exit::Signal(9);
-    for (exit, report, recover) in [
-        (died, Some(safe.clone()), true),
-        (died, None, false),
-        (died, Some(triggers), false),
-        (died, Some(output), false),
-        (died, Some(release), false),
-        (Exit::Reason(ExitReason::WrongMessage), Some(safe), false),
+    let panic = "The cleanup process panicked";
+    for (exit, report, exit_error, recover) in [
+        (died, Some(safe.clone()), None, true),
+        (died, Some(safe.clone()), Some(panic), false),
+        (died, None, None, false),
+        (died, Some(triggers), None, false),
+        (died, Some(output), None, false),
+        (died, Some(release), None, false),
+        (
+            Exit::Reason(ExitReason::WrongMessage),
+            Some(safe),
+            None,
+            false,
+        ),
     ] {
         let (mut bench, _root) = captured(&dies_while_high(), true, false);
         assert_eq!(bench.core.disposition, Disposition::Recovering);
@@ -1214,6 +1226,7 @@ fn retiring_a_process_lost_while_high_requires_safe_cleanup_and_exit() {
         };
         let cleanup = report.map(|report| CleanUpEnd {
             launch: Some(launch),
+            exit_error: exit_error.map(str::to_owned),
             report: Ok(report),
             output: Default::default(),
         });
@@ -1222,7 +1235,10 @@ fn retiring_a_process_lost_while_high_requires_safe_cleanup_and_exit() {
             assert_eq!(result.unwrap().unwrap().id(), id);
             assert_eq!(session.disposition(), Disposition::Recovering);
         } else {
-            assert!(result.is_err());
+            let failure = result.unwrap_err();
+            if let Some(reason) = exit_error {
+                assert_eq!(failure.message, reason);
+            }
             assert_eq!(session.disposition(), Disposition::Stopping);
         }
         let report = session.finish_retired();
@@ -1248,6 +1264,7 @@ fn finishing_rejects_stale_release_or_cleanup() {
             ended.process.outputs = Outputs::Unknown;
             CleanUpEnd {
                 launch: Some(stale),
+                exit_error: None,
                 report: Ok(ended.process.release.take().unwrap()),
                 output: Default::default(),
             }

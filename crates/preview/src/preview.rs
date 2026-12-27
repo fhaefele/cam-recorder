@@ -146,6 +146,15 @@ impl Preview {
         generation
     }
 
+    /// Starts another acquisition with unchanged cameras and settings. This
+    /// never waits for a preview thread. As for [`Self::replace`], withdraw
+    /// previous offers and use the new generation with [`Feed::offer_for`].
+    pub fn restart(&mut self) -> Generation {
+        let generation = self.board.restart();
+        self.handover.switch_to(generation);
+        generation
+    }
+
     pub fn url(&self) -> &str {
         &self.ready.url
     }

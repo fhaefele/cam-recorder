@@ -136,8 +136,11 @@ pub(crate) struct Core {
     /// Exists once the counts from before the first pulse are known.
     selector: Option<Selector<CapturedImage>>,
     pending: Option<Pending>,
-    /// The requests that were given to the files thread and to the camera process.
+    /// Filename requests issued and answered, including abandoned tickets.
     asked: u64,
+    answered: u64,
+    /// The first replacement that started with filename requests outstanding.
+    reservation_wait_since: Option<HostNanos>,
     pulse: Pulse,
     /// When we stopped frame triggers and began waiting for the last acknowledgement.
     waiting_for_pulse: Option<HostNanos>,
@@ -155,6 +158,8 @@ pub(crate) struct Core {
 
     /// The faults of this acquisition, each once.
     faults: Vec<Fault>,
+    /// One counter per configured camera, in the fixed order of cameras.ids.
+    camera_faults: Vec<faults::CameraFaults>,
     /// Last acquisition for which we logged a shutdown request. A process loss closes
     /// the gate earlier, while its queued events still have to be judged.
     shutdown_requested: Option<NonZeroU64>,
@@ -202,6 +207,7 @@ impl Core {
         Ok(Self {
             capture: Capture::new(CaptureId(1), &cameras, plan.revision.settings(), now),
             plan,
+            camera_faults: vec![faults::CameraFaults::default(); cameras.ids.len()],
             cameras,
             processes: vec![std::process::id(), camera_process],
             pool_bytes,
@@ -211,6 +217,8 @@ impl Core {
             selector: None,
             pending: None,
             asked: 0,
+            answered: 0,
+            reservation_wait_since: None,
             pulse: Pulse::Idle,
             waiting_for_pulse: None,
             recordings: Vec::new(),
@@ -391,6 +399,7 @@ impl Core {
         // A request whose time is over must not be accepted although everything is there now.
         self.expire_pending();
         self.watch_writers();
+        self.watch_reservations();
         // The stop flag may precede the stop message. Keep servicing deadlines
         // (including the last acknowledgement) even while acceptance is blocked.
         if can_commit {
@@ -647,13 +656,16 @@ impl Core {
         // A failed publication determines the status even if another error
         // stopped the cameras first. Unknown outputs still require attention.
         let unsafe_outputs = self.closed.as_ref().is_some_and(|end| !end.is_safe());
-        if let Some(earlier) = &self.problem
-            && (kind != ErrorType::Publication
-                || earlier.kind == ErrorType::Publication
-                || unsafe_outputs)
-        {
-            self.notices.push(message);
-            return;
+        if let Some(earlier) = &self.problem {
+            let publication =
+                kind == ErrorType::Publication && earlier.kind != ErrorType::Publication;
+            // A capture fault can be followed by a failed release even when
+            // the settings disable recovery. Keep the hardware failure visible.
+            let hardware = kind == ErrorType::Hardware && earlier.kind == ErrorType::Acquisition;
+            if unsafe_outputs || !(publication || hardware) {
+                self.notices.push(message);
+                return;
+            }
         }
         if let Some(earlier) = self.problem.replace(Problem { kind, message }) {
             self.notices.push(earlier.message);
@@ -667,6 +679,7 @@ impl Core {
             self.refuse_pending();
         }
         self.expire_pending();
+        self.watch_reservations();
         if self.is_stopping() {
             self.stop_pulses();
         }
