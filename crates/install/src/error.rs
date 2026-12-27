@@ -40,6 +40,15 @@ pub enum Error {
     ForeignCommand {
         path: PathBuf,
         owner: Owner,
+        /// Whether an installation exists, whose directory for the commands
+        /// cannot be changed.
+        is_installed: bool,
+    },
+    /// Somebody else replaced commands that were created for a change, which
+    /// then failed.
+    TakenOver {
+        paths: Vec<PathBuf>,
+        source: Box<Error>,
     },
     /// The installed files were changed or are lost.
     Damaged {
@@ -52,6 +61,8 @@ pub enum Error {
     NotInstalled(PathBuf),
     /// The commands were created in another directory than the one asked for.
     OtherCommandDirectory(PathBuf),
+    /// The file with the settings is missing, although a version is installed.
+    UnknownCommandDirectory(PathBuf),
     /// The file with the settings of the installation cannot be used.
     Settings {
         path: PathBuf,
@@ -60,7 +71,7 @@ pub enum Error {
     /// Programs that are running need the files.
     Running {
         processes: Vec<u32>,
-        /// The files that programs have locked whose processes are not known.
+        /// The versions that programs have locked whose processes are not known.
         hidden: Vec<PathBuf>,
     },
     /// Versions that could not be removed, one sentence each.
@@ -100,6 +111,10 @@ impl Error {
     }
 }
 
+/// How the installer learns again where its commands are.
+const FIND_COMMANDS: &str = "install the release again and name the directory that has the \
+                             commands with --command-directory, usually ~/.local/bin";
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -131,18 +146,37 @@ impl fmt::Display for Error {
                  new one. Build it from the source of the release and pass it with \
                  --camera-program, or pass --without-camera-program",
             ),
-            Self::ForeignCommand { path, owner } => write!(
-                f,
-                "{} belongs to {owner}. Choose another directory for the commands with \
-                 --command-directory, or move it away if you no longer need it",
-                path.display()
-            ),
+            Self::ForeignCommand {
+                path,
+                owner,
+                is_installed,
+            } => {
+                let next = if *is_installed {
+                    "Move it away if you no longer need it. Otherwise uninstall, and install \
+                     again with another directory for the commands as --command-directory"
+                } else {
+                    "Choose another directory for the commands with --command-directory, or \
+                     move it away if you no longer need it"
+                };
+                write!(f, "{} belongs to {owner}. {next}", path.display())
+            }
+            Self::TakenOver { paths, source } => {
+                write!(f, "{source}")?;
+                paths.iter().try_for_each(|path| {
+                    write!(
+                        f,
+                        ". Somebody else has replaced {} since, so it stays as it is",
+                        path.display()
+                    )
+                })
+            }
             Self::Damaged { version, problem } => {
                 write!(f, "the installed version {version} is damaged: {problem}")
             }
             Self::Unexpected(path) => write!(
                 f,
-                "{} was not created by this installer, so it stays as it is",
+                "{} was not created by this installer, so it stays as it is. Move \
+                 it away and try again",
                 path.display()
             ),
             Self::NotInstalled(root) => write!(
@@ -155,14 +189,17 @@ impl fmt::Display for Error {
                 "the commands are in {}. Uninstall first to choose another directory",
                 directory.display()
             ),
-            Self::Settings { path, problem } => {
-                write!(
-                    f,
-                    "{} cannot be used: {problem}. Delete this file and install the release \
-                     again, with --command-directory if you had chosen another directory",
-                    path.display()
-                )
-            }
+            Self::Settings { path, problem } => write!(
+                f,
+                "{} cannot be used: {problem}. Move it away, then {FIND_COMMANDS}",
+                path.display()
+            ),
+            Self::UnknownCommandDirectory(path) => write!(
+                f,
+                "{} is missing, so it is not known which directory has the commands. To \
+                 continue, {FIND_COMMANDS}",
+                path.display()
+            ),
             Self::Running { processes, hidden } => {
                 f.write_str("programs of this installation are still running")?;
                 for (index, process) in processes.iter().enumerate() {
@@ -195,7 +232,7 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Disk { source, .. } => Some(source),
-            Self::Incomplete { source, .. } => Some(source),
+            Self::Incomplete { source, .. } | Self::TakenOver { source, .. } => Some(source),
             _ => None,
         }
     }

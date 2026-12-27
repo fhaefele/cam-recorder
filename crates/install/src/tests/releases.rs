@@ -450,3 +450,36 @@ fn an_archive_with_anything_more_is_refused() {
         }
     }
 }
+
+/// An old version can still be wanted when the new one turns out to be unusable.
+#[test]
+fn an_unusable_release_removes_nothing() {
+    let scene = Scene::with_old();
+    let installation = scene.installation();
+    let lock = crate::running::lock_version(&scene.active()).unwrap();
+    installation
+        .install(&scene.release(NEW), &Options::default())
+        .unwrap();
+    drop(lock);
+    let before = scene.versions();
+    assert_eq!(before.len(), 2);
+
+    let wrong_checksum = scene.release("1.2.0");
+    fs::write(wrong_checksum.join("cam-recorder-viewer"), "").unwrap();
+    let fails = scene.release("1.3.0");
+    write_program(&fails.join("cam-recorder"), "#!/bin/sh\nexit 1\n");
+    write_manifest(&fails, "1.3.0", &["cam-recorder", "cam-recorder-viewer"]);
+    let without_viewer = scene.release_with("1.4.0", &["cam-recorder"]);
+    let missing = scene.path("missing");
+    for release in [missing, wrong_checksum, fails, without_viewer] {
+        installation
+            .install(&release, &Options::default())
+            .unwrap_err();
+        assert_eq!(scene.versions(), before, "{}", release.display());
+        scene.assert_runs(NEW);
+    }
+    installation
+        .install(&scene.release("1.5.0"), &Options::default())
+        .unwrap();
+    assert_eq!(scene.versions().len(), 1);
+}

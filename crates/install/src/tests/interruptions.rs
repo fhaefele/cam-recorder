@@ -399,9 +399,12 @@ fn a_failed_attempt_after_an_interrupted_one_leaves_no_commands() {
         .unwrap_err();
     assert_eq!(names(&scene.path("own")).len(), 2);
 
+    let release = scene.release(NEW);
+    write_program(&release.join("cam-recorder"), "#!/bin/sh\nexit 1\n");
+    write_manifest(&release, NEW, &["cam-recorder", "cam-recorder-viewer"]);
     let installation = scene.installation();
     installation
-        .install(&scene.path("nowhere"), &Options::default())
+        .install(&release, &Options::default())
         .unwrap_err();
     assert_eq!(names(&scene.path("own")), [""; 0]);
     assert!(!scene.root().exists());

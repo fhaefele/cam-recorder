@@ -25,17 +25,26 @@
 //!   one is deleted only after the new link is synced to disk.
 //! - Only one process changes an installation at a time. Others are refused.
 //! - A version stays while Linux shows a process that runs a program of it, or
-//!   while a program holds it with [`keep_version_in_use`].
-//! - A command that belongs to somebody else is never replaced. The installer
-//!   names the owner and changes nothing.
-//! - Only files that a manifest of the installation names are deleted, never a
-//!   whole directory. Whatever else somebody put there stays.
+//!   while a program holds its directory with [`keep_version_in_use`].
+//! - The installer only removes or replaces what it recognises as its own right
+//!   before that: a link by its name and where it leads, a file by its name and
+//!   content. A version is always a directory itself. Everything else stays and is
+//!   named, also a command that belongs to somebody else.
+//! - Something of somebody else in a place that a change needs stops the change
+//!   before it begins. So do settings that are lost, because only they say where
+//!   the commands are.
+//! - A release is read completely and compared with its manifest before anything
+//!   is changed.
 //!
 //! # What is not protected
 //!
 //! - Linux hides what a program with special rights runs. Only the installer calls
 //!   [`keep_version_in_use`] so far, so an update can delete the version of another
 //!   program that runs with such rights.
+//! - Some network file systems only lock a directory for programs that share it.
+//!   There, old versions stay and are named.
+//! - A program that somebody else puts in the place of a file between the last look
+//!   at it and the change right after that is not noticed.
 //! - The checksums find damage. They do not prove who made a release.
 //! - In the moment in which an update deletes the old version, a program that is
 //!   just being started through the old link may not be found.
@@ -51,6 +60,8 @@ mod disk;
 mod error;
 #[cfg(target_os = "linux")]
 mod installation;
+#[cfg(target_os = "linux")]
+mod ownership;
 #[cfg(target_os = "linux")]
 mod probe;
 #[cfg(target_os = "linux")]

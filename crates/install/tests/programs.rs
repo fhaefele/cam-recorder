@@ -251,7 +251,8 @@ mod installed {
         fs::write(&manifest, intact).unwrap();
         let old =
             home.join(".local/share/cam-recorder-install/versions/0.9.0-aaaaaaaaaaaa-bbbbbbbbbbbb");
-        fs::create_dir(old).unwrap();
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("cam-recorder"), "").unwrap();
         let settings = home.join(".local/share/cam-recorder-install/settings.json");
         fs::write(settings, "{").unwrap();
         let (is_good, text) = status();
