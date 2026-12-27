@@ -192,14 +192,16 @@ fn a_log_that_arrives_later_is_used_when_the_recording_is_selected_again() {
 /// The images would be paired rightly, but with wrong numbers.
 #[test]
 fn a_trigger_that_contradicts_the_window_is_refused_in_both_orders() {
-    let mut recording = Recording::simple(0);
-    recording.boundary_error = 1;
-    let (_directory, browser) = written(&recording);
-    let described = browser.recording();
-    assert_eq!(described["alignment"], json!(null));
-    for order in ["timestamps", "recorded"] {
-        let error = described[order]["error"].as_str().unwrap();
-        assert!(error.contains("contradicts"), "{order}: {error}");
+    for pre in [2, 0] {
+        let mut recording = Recording::simple(0);
+        (recording.pre, recording.boundary_error) = (pre, 1);
+        let (_directory, browser) = written(&recording);
+        let described = browser.recording();
+        assert_eq!(described["alignment"], json!(null));
+        for order in ["timestamps", "recorded"] {
+            let error = described[order]["error"].as_str().unwrap();
+            assert!(error.contains("contradicts"), "{pre}, {order}: {error}");
+        }
     }
 }
 
