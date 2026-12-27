@@ -254,7 +254,7 @@ impl Tuning {
         }
         // A delayed Save or export failure says nothing about the camera attempt.
         if matches!(action, "apply" | "lock" | "restore" | "roi-context")
-            && let (Phase::Restarting(restart) | Phase::Refused(restart)) = self.phase
+            && let Phase::Restarting(restart) | Phase::Refused(restart) = self.phase
         {
             self.phase = if cameras != Cameras::Unopened {
                 Phase::Failed
