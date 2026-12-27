@@ -171,7 +171,9 @@ impl Default for Limits {
 
 /// Starts camera processes, one after the other.
 ///
-/// Dropping it waits for a cleanup that still runs.
+/// Dropping it waits for a cleanup that still runs. If a process outlasts
+/// even the wait after killing it, a worker keeps the lock and attempts
+/// cleanup when the process ends, for as long as the recorder lives.
 #[derive(Debug)]
 pub struct Supervisor {
     program: CameraProgram,
@@ -389,10 +391,18 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         self.settle();
         if let Some(Stuck::Running(child)) = self.stuck.take() {
+            let program = self.program.clone();
+            let limits = self.limits.clone();
             let device = Arc::clone(&self.device);
             let worker = thread::Builder::new().name("wait for cameras".into());
             let waiting = worker.spawn(move || {
                 child.reap();
+                // Only now can another process touch the board. Try once, even
+                // if the process that was stuck was itself a cleanup.
+                let (_, stuck) = clean_up::run(&program, &limits, &device);
+                if let Some(Stuck::Running(cleaner)) = stuck {
+                    cleaner.reap();
+                }
                 thread::sleep(BOARD_SETTLES);
                 drop(device);
             });
@@ -657,14 +667,28 @@ mod tests {
     }
 
     #[test]
-    fn a_stuck_process_releases_the_lock_after_it_ends() {
+    fn a_stuck_process_is_cleaned_up_after_it_ends_and_before_unlock() {
         let device = tempfile::NamedTempFile::new().unwrap();
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        // The camera process records its exit after EOF. Cleanup records its
+        // start, then refuses to answer so it has to be killed at its deadline.
+        let script = r#"
+            if [ "$0" = serve ]; then read line; fi
+            echo "$0" >> "$TRACE"
+            if [ "$0" = clean-up ]; then while read line; do :; done; fi
+        "#;
         let program = CameraProgram {
             path: "/bin/sh".into(),
-            arguments: ["-c", "read line"].map(Into::into).into(),
+            arguments: ["-c", script].map(Into::into).into(),
+            environment: vec![("TRACE".into(), trace.path().into())],
             ..CameraProgram::default()
         };
-        let mut supervisor = Supervisor::new(program, device.path(), Limits::default()).unwrap();
+        let clean_up = Duration::from_secs(1);
+        let limits = Limits {
+            clean_up,
+            ..Limits::default()
+        };
+        let mut supervisor = Supervisor::new(program, device.path(), limits).unwrap();
         let (child, input) =
             Child::start(&supervisor.program, Role::Serve, &supervisor.device).unwrap();
         // Stand in for a process still in the driver after SIGKILL.
@@ -674,8 +698,15 @@ mod tests {
             device.as_file().try_lock(),
             Err(TryLockError::WouldBlock)
         ));
+        assert_eq!(trace.as_file().metadata().unwrap().len(), 0);
+        let begin = Instant::now();
         drop(input);
         wait_for_unlock(device.as_file());
+        assert_eq!(
+            std::fs::read_to_string(trace.path()).unwrap(),
+            "serve\nclean-up\n"
+        );
+        assert!(begin.elapsed() >= clean_up + BOARD_SETTLES);
     }
 
     fn wait_for_unlock(device: &File) {
