@@ -1,6 +1,6 @@
-//! Telling the content of a file from another one under the same name.
+//! Telling the content of a file from what it had before.
 
-use std::{fs::Metadata, path::Path, time::SystemTime};
+use std::{fs::Metadata, time::SystemTime};
 
 /// Changes when the file is written to or replaced by another one.
 ///
@@ -8,7 +8,7 @@ use std::{fs::Metadata, path::Path, time::SystemTime};
 /// systems it stays the same if somebody overwrites a file in place with content
 /// of the same length and sets back its time of modification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileState {
+pub struct FileState {
     file: system::File,
     bytes: u64,
     modified: Option<SystemTime>,
@@ -16,8 +16,16 @@ pub(crate) struct FileState {
     changed: Option<system::Time>,
 }
 
+/// What is different about a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    Content,
+    /// Only its name or permissions, or its content by somebody who hides that.
+    PerhapsOnlyName,
+}
+
 impl FileState {
-    pub(crate) fn of(metadata: &Metadata) -> Self {
+    pub fn of(metadata: &Metadata) -> Self {
         Self {
             file: system::file(metadata),
             bytes: metadata.len(),
@@ -26,34 +34,40 @@ impl FileState {
         }
     }
 
-    /// Whether an open file has the same content as before. If it has lost its last
-    /// name, that was the last change, and nobody can open it any more.
-    pub(crate) fn is_still(&self, metadata: &Metadata) -> bool {
-        let mut now = Self::of(metadata);
-        if system::is_deleted(metadata) {
-            now.changed = self.changed;
-        }
-        now == *self
+    /// Whether nothing else than the name or the permissions is different, as far
+    /// as the system tells. Somebody can hide a change of the content like that, so
+    /// only the content itself proves that it is the same.
+    pub fn seems_renamed_from(&self, before: &Self) -> bool {
+        let changed = before.changed;
+        *self != *before && Self { changed, ..*self } == *before
     }
-}
 
-/// The same for all names of a file.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Identity(system::Identity);
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
 
-impl Identity {
-    pub(crate) fn of(path: &Path, metadata: &Metadata) -> Self {
-        Self(system::identity(path, metadata))
+    /// Compares an open file with what it was before. If it has lost its last
+    /// name, that was the last change, and nobody can open it any more.
+    pub(crate) fn change(&self, metadata: &Metadata) -> Option<Change> {
+        let now = Self::of(metadata);
+        if now == *self {
+            None
+        } else if !now.seems_renamed_from(self) {
+            Some(Change::Content)
+        } else if system::is_deleted(metadata) {
+            None
+        } else {
+            Some(Change::PerhapsOnlyName)
+        }
     }
 }
 
 #[cfg(unix)]
 mod system {
-    use std::{fs::Metadata, os::unix::fs::MetadataExt, path::Path};
+    use std::{fs::Metadata, os::unix::fs::MetadataExt};
 
     /// Device and inode.
     pub(super) type File = (u64, u64);
-    pub(super) type Identity = File;
     /// Seconds and nanoseconds.
     pub(super) type Time = (i64, i64);
 
@@ -68,27 +82,18 @@ mod system {
     pub(super) fn is_deleted(metadata: &Metadata) -> bool {
         metadata.nlink() == 0
     }
-
-    pub(super) fn identity(_: &Path, metadata: &Metadata) -> Identity {
-        file(metadata)
-    }
 }
 
 /// The number of a file and the time of its last change are not available here.
 #[cfg(not(unix))]
 mod system {
-    use std::{
-        fs::Metadata,
-        path::{Path, PathBuf},
-        time::SystemTime,
-    };
+    use std::{fs::Metadata, time::SystemTime};
+
+    pub(super) type File = Option<SystemTime>;
+    pub(super) type Time = SystemTime;
 
     /// The time of creation. A file can inherit it from one that had the same
     /// name seconds before.
-    pub(super) type File = Option<SystemTime>;
-    pub(super) type Identity = PathBuf;
-    pub(super) type Time = SystemTime;
-
     pub(super) fn file(metadata: &Metadata) -> File {
         metadata.created().ok()
     }
@@ -99,9 +104,5 @@ mod system {
 
     pub(super) fn is_deleted(_: &Metadata) -> bool {
         false
-    }
-
-    pub(super) fn identity(path: &Path, _: &Metadata) -> Identity {
-        path.canonicalize().unwrap_or_else(|_| path.into())
     }
 }

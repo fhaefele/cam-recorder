@@ -48,8 +48,10 @@
 //! 2. The frames on time of all cameras together show when the pulses come. This
 //!    measures the clock again and again, so that its error counts only from one
 //!    such frame to the next: less than 0.05, as they may be 250 pulses apart at
-//!    most. A frame on time is off by less than 0.5 + 0.15 + 0.05 from there, so its
-//!    nearest pulse within the tolerance is its own. It is an *anchor*.
+//!    most. The expected time can stay behind the clock by the tolerance as well,
+//!    but frames on time are closer than 0.5 by at least as much. So such a frame
+//!    is off by less than 0.5 + 0.15 + 0.05 from there, and its nearest pulse
+//!    within the tolerance is its own. It is an *anchor*.
 //! 3. From an anchor on, every frame belongs at least as many pulses later as it is
 //!    frames later. If it comes no more than 0.2 after just that pulse, none was
 //!    skipped: a frame after a skipped pulse comes at least 1 - 0.5 - 0.15 - 0.05 =
@@ -69,7 +71,9 @@
 //! An image with a known pulse is still shown only if it arrived within the
 //! tolerance of the expected time or together with an image of another camera.
 //! Everything else is [`Cell::Uncertain`]. [`Cell::Missing`] means that the camera
-//! has no image of this pulse.
+//! has no image of this pulse. A frame without a known pulse can belong to every
+//! one between its known neighbours, and after the last of them to every one up to
+//! 0.7 after its arrival, because by step 2 no frame comes earlier than that.
 
 mod camera;
 mod grid;
@@ -105,8 +109,8 @@ pub struct Frame {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraFrames {
     pub frames: Vec<Frame>,
-    /// The ID of the first frame from the Recording Trigger on.
-    pub trigger_id: u64,
+    /// The ID of the first frame from the Recording Trigger on, if it is certain.
+    pub trigger_id: Option<u64>,
 }
 
 /// What a camera has at a position.
@@ -138,7 +142,7 @@ impl Alignment {
 
     /// The first position relative to the pulse of the earliest trigger frame, or
     /// `None` if that pulse is not known. A camera without any known pulse does
-    /// not count.
+    /// not count, but each of the others could have the earliest one.
     pub fn first_trigger_relative(&self) -> Option<i64> {
         self.first
     }
@@ -182,7 +186,9 @@ impl fmt::Display for AlignmentError {
             Self::Bias => {
                 "the cameras are constantly further apart than their exposure and readout times explain"
             }
-            Self::NoMatch => "frame grabber timestamps have no confident cross-camera matches",
+            Self::NoMatch => {
+                "frame grabber timestamps have no confident cross-camera matches; the recording may be too short"
+            }
         })
     }
 }
@@ -257,9 +263,11 @@ pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, Alignm
         .map(|(camera, readings)| Slots::new(&camera.frames, readings, &limits))
         .collect();
 
-    let has_trigger =
-        |camera: &CameraFrames| camera.frames.iter().any(|f| f.id == camera.trigger_id);
-    if !cameras.iter().any(has_trigger) {
+    let has_no_time = |camera: &CameraFrames| {
+        let is_trigger = |id| camera.frames.iter().any(|frame| frame.id == id);
+        camera.trigger_id.is_some_and(|id| !is_trigger(id))
+    };
+    if cameras.iter().all(has_no_time) {
         return Err(AlignmentError::NoTriggerTime);
     }
     let used = || slots.iter().filter_map(|slots| slots.range());
@@ -272,7 +280,7 @@ pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, Alignm
     }
     let mut cells = vec![vec![Cell::Missing; length as usize]; cameras.len()];
     for (cells, slots) in cells.iter_mut().zip(&slots) {
-        for &(from, to) in &slots.uncertain {
+        for (from, to) in slots.uncertain() {
             let (from, to) = (from.max(first), to.min(last));
             if from <= to {
                 cells[(from - first) as usize..=(to - first) as usize].fill(Cell::Uncertain);
@@ -309,10 +317,11 @@ pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, Alignm
 /// The pulse of the earliest trigger frame.
 fn trigger(cameras: &[CameraFrames], slots: &[Slots]) -> Option<i64> {
     let cameras = cameras.iter().zip(slots);
-    let possible: Vec<_> = cameras
+    let possible: Option<Vec<_>> = cameras
         .filter(|(_, slots)| !slots.known.is_empty())
-        .map(|(camera, slots)| slots.possible(&camera.frames, camera.trigger_id))
+        .map(|(camera, slots)| Some(slots.possible(&camera.frames, camera.trigger_id?)))
         .collect();
+    let possible = possible?;
     let certain = possible.iter().filter(|(from, to)| from == to);
     let earliest = certain.filter_map(|&(from, _)| from).min()?;
     let is_earliest = |&(from, _): &(Option<i64>, _)| from.is_some_and(|from| from >= earliest);

@@ -1,6 +1,6 @@
 //! What a recording says about itself, whether or not it is right.
 
-use crate::{images::Images, json::Object, value::Attributes};
+use crate::{json::Object, session_file, value::Attributes};
 use cam_recorder_model::{Orientation, PixelFormat};
 use std::collections::BTreeMap;
 
@@ -72,6 +72,7 @@ pub struct Configuration {
     pub requested: StoredJson,
     /// `None` if the whole configuration is missing.
     pub has_effective_toml: Option<bool>,
+    pub(crate) session_file: Option<Result<String, session_file::Problem>>,
 }
 
 impl Configuration {
@@ -159,7 +160,6 @@ pub struct Camera {
     pub orientation: Option<Orientation>,
     pub(crate) stored_orientation: Option<serde_json::Value>,
     pub stored_images: Option<StoredImages>,
-    pub(crate) images: Option<Images>,
     /// One per image.
     pub frame_ids: Option<Vec<u64>>,
     /// Which counter the frame IDs come from.
@@ -203,8 +203,11 @@ pub enum Compression {
 pub struct Observations {
     pub count: Option<u64>,
     pub by_status: Option<Counts>,
+    pub(crate) sources: Option<Counts>,
     pub clock_sources: Option<Counts>,
     pub device_clock_sources: Option<Counts>,
     pub with_device_timestamp: Option<u64>,
     pub with_raw_ticks: Option<u64>,
+    /// The ID of the last frame that was counted before the trigger.
+    pub(crate) last_before_trigger: Option<u64>,
 }

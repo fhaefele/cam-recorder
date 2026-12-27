@@ -2,11 +2,13 @@
 
 use crate::{
     budget::{MAX_VALUE_BYTES, MetadataUse},
-    container::{ByteOrder, Container, Dataset, Element, Place, Storage, Unreadable, product},
+    container::{Container, Dataset, Element, Place, Storage, Unreadable, WRONG_SIZE, product},
     contents::Counts,
     findings::{Findings, Impact},
+    layout::{Column, DICTIONARY, Group},
     value::{Attributes, Value, booleans, decode, numbers, texts, unsupported},
 };
+use std::collections::HashSet;
 
 /// Rows of a column, and frames of a recording window.
 pub(crate) const MAX_ROWS: u64 = 100_000;
@@ -16,37 +18,24 @@ const MAX_STATUS_BYTES: usize = 64;
 
 type Result<T> = std::result::Result<T, Unreadable>;
 
-/// The type of a column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Column {
-    U8,
-    U32,
-    U64,
-    I64,
-    F64,
-    Boolean,
-    Text,
-}
-
 impl Column {
-    /// Bytes are dictionaries, everything else has a value per row.
     fn max_rows(self) -> u64 {
         match self {
-            Self::U8 => MAX_VALUE_BYTES,
+            Self::DictionaryTexts => MAX_VALUE_BYTES,
             _ => MAX_ROWS,
         }
     }
 
     fn matches(self, element: &Element) -> bool {
         match element {
-            Element::Unsigned { bytes, .. } => match self {
-                Self::U8 => *bytes == 1,
-                Self::U32 => *bytes == 4,
+            Element::Unsigned { bytes } => match self {
+                Self::DictionaryTexts => *bytes == 1,
+                Self::Dictionary => *bytes == 4,
                 Self::U64 => *bytes == 8,
                 _ => false,
             },
-            Element::Signed { bytes, .. } => self == Self::I64 && *bytes == 8,
-            Element::Float { bytes, .. } => self == Self::F64 && *bytes == 8,
+            Element::Signed { bytes } => self == Self::I64 && *bytes == 8,
+            Element::Float { bytes } => self == Self::F64 && *bytes == 8,
             Element::Boolean => self == Self::Boolean,
             Element::Text { .. } => self == Self::Text,
             Element::Unsupported(_) => false,
@@ -124,6 +113,29 @@ impl<'a> Loader<'a> {
         attributes
     }
 
+    /// The attributes of a group with known names. An unknown name can be a known
+    /// one that was damaged, so that its part would seem to be missing.
+    pub(crate) fn known_group(&mut self, place: &str, layout: &Group) -> Attributes {
+        for name in self.container.members(place).unwrap_or_default() {
+            if !layout.has_member(name) {
+                let problem = format!("unexpected member {name}");
+                self.findings.add(Impact::Evidence, place, problem);
+            }
+        }
+        self.known_attributes(place, layout)
+    }
+
+    pub(crate) fn known_attributes(&mut self, place: &str, layout: &Group) -> Attributes {
+        let attributes = self.attributes(place, layout.required);
+        for (name, _) in attributes.iter() {
+            if !layout.has_attribute(name) {
+                let problem = format!("unexpected attribute {name}");
+                self.findings.add(Impact::Evidence, place, problem);
+            }
+        }
+        attributes
+    }
+
     fn reserve_values(&mut self, element: &Element, count: u64) -> Result<u64> {
         let bytes = width(element)?.saturating_mul(count);
         self.used.reserve(bytes)?;
@@ -145,41 +157,35 @@ impl<'a> Loader<'a> {
                     && column.matches(&dataset.element)
             })
             .ok_or_else(|| Unreadable(format!("{name}: unsupported or excessive metadata vector")))
-            .and_then(|dataset| {
+            .and_then(|dataset| match &dataset.storage {
                 // Other readers see zeros here, which can look like real values.
-                if dataset.storage == Storage::Whole(Place::Nowhere) && dataset.shape[0] > 0 {
-                    return Err(Unreadable(format!("{name}: was never written")));
+                Storage::Whole(Place::Nowhere) if dataset.shape[0] > 0 => {
+                    Err(Unreadable(format!("{name}: was never written")))
                 }
-                Ok(dataset)
+                Storage::Whole(Place::Wrong(problem)) => Err(Unreadable(problem.clone())),
+                _ => Ok(dataset),
             })
     }
 
     fn stored(&mut self, dataset: &Dataset) -> Result<Vec<u8>> {
         let count = product(&dataset.shape).unwrap_or(u64::MAX);
         let bytes = self.reserve_values(&dataset.element, count)?;
-        let stored = self.container.read(dataset, bytes)?;
-        exactly(&stored, bytes)?;
-        Ok(stored)
+        self.container.read(dataset, bytes)
     }
 
     pub(crate) fn unsigned(&mut self, group: &str, name: &str) -> Result<Vec<u64>> {
         let dataset = self.column(group, name, Column::U64)?;
-        let order = byte_order(&dataset.element);
-        Ok(numbers(&self.stored(dataset)?, 8, order, |bits| bits))
+        Ok(numbers(&self.stored(dataset)?, 8, |bits| bits))
     }
 
     pub(crate) fn floats(&mut self, group: &str, name: &str) -> Result<Vec<f64>> {
         let dataset = self.column(group, name, Column::F64)?;
-        let order = byte_order(&dataset.element);
-        Ok(numbers(&self.stored(dataset)?, 8, order, f64::from_bits))
+        Ok(numbers(&self.stored(dataset)?, 8, f64::from_bits))
     }
 
     pub(crate) fn signed(&mut self, group: &str, name: &str) -> Result<Vec<i64>> {
         let dataset = self.column(group, name, Column::I64)?;
-        let order = byte_order(&dataset.element);
-        Ok(numbers(&self.stored(dataset)?, 8, order, |bits| {
-            bits as i64
-        }))
+        Ok(numbers(&self.stored(dataset)?, 8, |bits| bits as i64))
     }
 
     pub(crate) fn booleans(&mut self, group: &str, name: &str) -> Result<Vec<bool>> {
@@ -189,37 +195,36 @@ impl<'a> Loader<'a> {
 
     pub(crate) fn texts(&mut self, group: &str, name: &str) -> Result<Vec<String>> {
         let dataset = self.column(group, name, Column::Text)?;
-        let Element::Text { bytes, padding } = dataset.element else {
+        let Element::Text { bytes } = dataset.element else {
             return Err(unsupported("this type of text"));
         };
-        texts(&self.stored(dataset)?, bytes, padding)
+        texts(&self.stored(dataset)?, bytes)
     }
 
     /// One text that is the whole dataset.
     pub(crate) fn text(&mut self, path: &str) -> Result<String> {
-        let dataset = self
-            .container
-            .dataset(path)
-            .filter(|dataset| dataset.shape.is_empty());
-        let Some(
-            dataset @ Dataset {
-                element: Element::Text { bytes, padding },
-                ..
-            },
-        ) = dataset
-        else {
-            return Err("expected one text of a fixed size".into());
+        let dataset = self.container.dataset(path);
+        let dataset = dataset.filter(|dataset| dataset.shape.is_empty());
+        let (dataset, bytes) = match dataset.map(|found| (found, &found.element)) {
+            Some((dataset, &Element::Text { bytes })) => (dataset, bytes),
+            _ => return Err("expected one text of a fixed size".into()),
         };
-        let text = texts(&self.stored(dataset)?, *bytes, *padding)?.pop();
+        if let Storage::Whole(Place::Wrong(problem)) = &dataset.storage {
+            return Err(Unreadable(problem.clone()));
+        }
+        let text = texts(&self.stored(dataset)?, bytes)?.pop();
         text.ok_or("the text is missing".into())
     }
 
     /// Text that is stored as codes of a dictionary.
     pub(crate) fn dictionary(&mut self, group: &str, name: &str) -> Result<DictionaryColumn> {
-        let codes = self.column(group, name, Column::U32)?;
-        let dictionary = self.column(group, &format!("{name}_dictionary"), Column::U8)?;
-        let order = byte_order(&codes.element);
-        let codes = numbers(&self.stored(codes)?, 4, order, |bits| bits as usize);
+        let codes = self.column(group, name, Column::Dictionary)?;
+        let dictionary = self.column(
+            group,
+            &format!("{name}{DICTIONARY}"),
+            Column::DictionaryTexts,
+        )?;
+        let codes = numbers(&self.stored(codes)?, 4, |bits| bits as usize);
         let longest = if name == "status" {
             MAX_STATUS_BYTES
         } else {
@@ -227,7 +232,13 @@ impl<'a> Loader<'a> {
         };
         let entries = unpack(&self.stored(dictionary)?, codes.len(), longest)
             .map_err(|problem| Unreadable(format!("{name}: {problem}")))?;
-        if codes.iter().any(|&code| code >= entries.len()) {
+        // The recorder adds a text when a row needs it for the first time.
+        let mut known = 0;
+        let is_in_order = codes.iter().all(|&code| {
+            known = known.max(code + 1).min(known + 1);
+            code < known
+        });
+        if !is_in_order || known != entries.len() {
             return Err(Unreadable(format!("{name}: invalid dictionary code")));
         }
         Ok(DictionaryColumn { codes, entries })
@@ -260,16 +271,7 @@ fn exactly(stored: &[u8], bytes: u64) -> Result<&[u8]> {
     if stored.len() as u64 == bytes {
         Ok(stored)
     } else {
-        Err("the stored value does not have its declared size".into())
-    }
-}
-
-fn byte_order(element: &Element) -> ByteOrder {
-    match element {
-        Element::Unsigned { order, .. }
-        | Element::Signed { order, .. }
-        | Element::Float { order, .. } => *order,
-        _ => ByteOrder::Little,
+        Err(WRONG_SIZE.into())
     }
 }
 
@@ -306,9 +308,11 @@ impl DictionaryColumn {
     }
 }
 
-/// Entries are a length in four little-endian bytes and that much UTF-8.
+/// Entries are a length in four little-endian bytes and that much UTF-8. No text
+/// is there twice.
 fn unpack(mut packed: &[u8], rows: usize, longest: usize) -> Result<Vec<String>> {
     let mut entries = Vec::new();
+    let mut seen = HashSet::new();
     while let Some((length, rest)) = packed.split_first_chunk() {
         let length = u32::from_le_bytes(*length) as usize;
         // More entries than rows cannot all be used.
@@ -317,6 +321,9 @@ fn unpack(mut packed: &[u8], rows: usize, longest: usize) -> Result<Vec<String>>
         }
         let (entry, rest) = rest.split_at(length);
         let entry = std::str::from_utf8(entry).map_err(|_| "invalid UTF-8 in dictionary")?;
+        if entry.contains('\0') || !seen.insert(entry) {
+            return Err("invalid dictionary".into());
+        }
         entries.push(entry.to_owned());
         packed = rest;
     }
@@ -341,5 +348,8 @@ mod tests {
         assert!(unpack(&packed[..8], 3, 2).is_err(), "a cut length");
         assert!(unpack(b"\xff\xff\xff\xff", 3, usize::MAX).is_err());
         assert!(unpack(b"\x01\0\0\0\xff", 3, 2).is_err(), "not UTF-8");
+        let twice = b"\x01\0\0\0a\x01\0\0\0a";
+        assert!(unpack(twice, 3, 2).is_err(), "the same text twice");
+        assert!(unpack(b"\x02\0\0\0a\0", 3, 2).is_err(), "a lost character");
     }
 }

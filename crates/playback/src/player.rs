@@ -93,7 +93,7 @@ impl Player {
                     EntryState::Pending => ("pending", None),
                     EntryState::Ready => ("ready", None),
                     EntryState::Failed(problem) => ("failed", Some(problem.as_str())),
-                    EntryState::Gone => ("gone", Some("the file was deleted or replaced")),
+                    EntryState::Gone => ("gone", Some("the file was deleted, moved or replaced")),
                 };
                 json!({
                     "id": listed.id.0.to_string(),
@@ -159,10 +159,11 @@ impl Player {
             .turns
             .take(render::needed_bytes(clip.sizes(), &settings));
         let turn = turn.ok_or(Problem::Busy)?;
-        let images = render::images(&clip, &cells, &settings, &reductions);
-        if images.iter().any(|image| image.is_err()) {
-            // If somebody has written to the file, this fails with the reason.
-            self.collection.clip(id)?;
+        let mut images = render::images(&clip, &cells, &settings, &reductions);
+        if images.iter().any(|image| image.is_err()) && !clip.is_untouched() {
+            // It fails with the reason if this was more than a new name.
+            let again = self.collection.clip(id)?;
+            images = render::images(&again, &cells, &settings, &reductions);
         }
 
         let mut files = Vec::new();

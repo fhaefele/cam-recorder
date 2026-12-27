@@ -13,6 +13,9 @@ const LONGEST_PROOF: usize = 31;
 /// How far, in periods, a frame can seem to be from the pulse that the count of
 /// the frames gives. A skipped pulse makes it more.
 const NEAR: f64 = 0.2;
+/// How much earlier than expected, in periods, the image of a pulse can come: the
+/// 0.5, 0.15 and 0.05 of the first two steps.
+const EARLIEST: f64 = 0.7;
 
 /// Which frames are proven to be on time by those that follow (step 1).
 pub(super) fn on_time(frames: &[Frame], limits: &Limits) -> Vec<bool> {
@@ -62,8 +65,10 @@ const END: i64 = i64::MAX;
 pub(super) struct Slots {
     period_ns: f64,
     pub(super) known: Vec<Known>,
-    /// Ranges of pulses, both ends included, that can belong to other frames.
-    pub(super) uncertain: Vec<(i64, i64)>,
+    uncertain: Vec<(i64, i64)>,
+    /// The pulse after these ranges, if the last frame can belong to it as well. A
+    /// recording does not become longer by that.
+    beyond: Option<i64>,
 }
 
 impl Slots {
@@ -72,6 +77,7 @@ impl Slots {
             period_ns: limits.period_ns,
             known: Vec::with_capacity(frames.len()),
             uncertain: Vec::new(),
+            beyond: None,
         };
         let camera = Camera { frames, readings };
         let anchors = camera.anchors();
@@ -118,6 +124,13 @@ impl Slots {
             .chain(self.uncertain.iter().copied())
             .filter(|&(from, to)| from != BEGINNING && to != END)
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+
+    /// The pulses, both ends of a range included, that can belong to frames without
+    /// a known one.
+    pub(super) fn uncertain(&self) -> impl Iterator<Item = (i64, i64)> {
+        let beyond = self.beyond.map(|pulse| (pulse, pulse));
+        self.uncertain.iter().copied().chain(beyond)
     }
 
     /// These frames and the anchor answered pulses without a skipped one between
@@ -188,8 +201,11 @@ impl Slots {
             self.know(camera, anchor, anchor + 1..=end);
         }
         if end < last {
-            let latest = camera.readings[last].slot.max(camera.counted(anchor, last));
+            let nearest = camera.readings[last].slot;
+            let latest = nearest.max(camera.counted(anchor, last));
             self.doubt(camera.counted(anchor, end) + 1, latest);
+            let possible = camera.latest(last, self.period_ns);
+            self.beyond = (possible > latest).then_some(possible);
         }
     }
 }
@@ -237,6 +253,12 @@ impl Camera<'_> {
     /// How much later than the counted pulse the frame came, in periods.
     fn lateness(&self, anchor: usize, frame: usize, period_ns: f64) -> f64 {
         self.phase_ns(frame, self.counted(anchor, frame), period_ns) / period_ns
+    }
+
+    /// The last pulse that can have caused a frame. It can be any earlier one.
+    fn latest(&self, frame: usize, period_ns: f64) -> i64 {
+        let Reading { slot, phase_ns, .. } = self.readings[frame];
+        slot + (phase_ns / period_ns + EARLIEST).floor() as i64
     }
 
     /// The last frame up to `end` before which the camera skipped no pulse after

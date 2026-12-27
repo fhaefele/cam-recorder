@@ -36,6 +36,26 @@ fn replace(path: &Path, shade: u16) {
     fs::rename(new, path).unwrap();
 }
 
+/// Writes other content of the same length into the same file. Many programs that
+/// copy give the file the time of the original.
+fn overwrite(path: &Path, shade: u16) {
+    // Clocks of file systems can stand still for some milliseconds.
+    thread::sleep(Duration::from_millis(30));
+    // The path is a part of the content.
+    let other = path.with_extension("xx");
+    Recording::simple(shade).write(&other);
+    let content = fs::read(&other).unwrap();
+    fs::remove_file(other).unwrap();
+    let before = fs::metadata(path).unwrap();
+    assert_eq!(content.len() as u64, before.len());
+    fs::write(path, content).unwrap();
+    // Nothing else than the length and this time is known on other systems.
+    if cfg!(unix) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn files_come_before_the_directory_and_nothing_is_listed_twice() {
     let directory = tempfile::tempdir().unwrap();
@@ -183,7 +203,7 @@ fn a_replaced_recording_goes_on_while_it_is_open_and_the_new_one_has_its_own_id(
     wait_until("another file is ready", || browser.ids("b.h5").len() == 1);
     let other = browser.ids("b.h5").remove(0);
     assert_eq!(shade(&browser, &other), Ok(3));
-    let error = "the file of this recording was deleted or replaced";
+    let error = "the file of this recording was deleted, moved or replaced";
     assert_eq!(shade(&browser, &old), Err(error.into()));
     assert_eq!(browser.select(&old).unwrap_err(), error);
     assert_eq!(browser.ids("a.h5"), [new]);
@@ -220,49 +240,125 @@ fn a_deleted_recording_goes_on_while_it_is_open() {
     assert_eq!(shade(&browser, &id), Ok(1));
 }
 
-/// The recorder never does this, but a copy over an existing file does. Many
-/// programs that copy give the file the time of the original.
+/// The recorder never does this, but a copy over an existing file does.
 #[test]
 fn a_recording_that_is_overwritten_while_it_is_open_is_not_shown_any_more() {
     let directory = tempfile::tempdir().unwrap();
-    let (path, other) = (directory.path().join("a.h5"), directory.path().join("b"));
+    let path = directory.path().join("a.h5");
     Recording::simple(1).write(&path);
-    Recording::simple(2).write(&other);
     let browser = Browser::of_files(&[&path]);
     let id = browser.ids("a.h5").remove(0);
     assert_eq!(shade(&browser, &id), Ok(1));
-
-    // Clocks of file systems can stand still for some milliseconds.
-    thread::sleep(Duration::from_millis(30));
-    let content = fs::read(&other).unwrap();
-    let before = fs::metadata(&path).unwrap();
-    assert_eq!(content.len() as u64, before.len());
-    fs::write(&path, content).unwrap();
-    let file = fs::File::options().write(true).open(&path).unwrap();
-    // Nothing else than the length and this time is known on other systems.
-    if cfg!(unix) {
-        file.set_modified(before.modified().unwrap()).unwrap();
-    }
-    drop(file);
-    assert!(shade(&browser, &id).is_err());
+    overwrite(&path, 2);
+    let error = shade(&browser, &id).unwrap_err();
+    assert!(error.contains("another file has replaced"), "{error}");
     assert_eq!(shade(&browser, &browser.ids("a.h5")[0]), Ok(2));
 }
 
-/// That counts as a change, but nobody has to do anything about it.
+/// The deletion is the last change of the file and hides the one before.
+#[cfg(unix)]
 #[test]
-fn a_renamed_recording_is_listed_again() {
+fn a_recording_that_is_overwritten_and_then_deleted_is_not_shown_any_more() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("a.h5");
     Recording::simple(1).write(&path);
+    let browser = Browser::of_files(&[&path]);
+    let id = browser.ids("a.h5").remove(0);
+    assert_eq!(shade(&browser, &id), Ok(1));
+    overwrite(&path, 2);
+    fs::remove_file(&path).unwrap();
+    assert!(shade(&browser, &id).is_err());
+}
+
+/// Only its content tells that it is not the same recording under a new name.
+#[cfg(unix)]
+#[test]
+fn a_closed_recording_that_is_overwritten_loses_its_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = ["a.h5", "b.h5", "c.h5"].map(|name| directory.path().join(name));
+    for (shade, path) in (1..).zip(&paths) {
+        Recording::simple(shade).write(path);
+    }
     let browser = Browser::watching(directory.path());
-    let old = browser.ids("a.h5").remove(0);
-    assert_eq!(shade(&browser, &old), Ok(1));
+    let ids = ["a.h5", "b.h5", "c.h5"].map(|name| browser.ids(name).remove(0));
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
+    assert_eq!(shade(&browser, &ids[2]), Ok(3));
+    overwrite(&paths[1], 9);
+    fs::rename(&paths[1], directory.path().join("d.h5")).unwrap();
+    wait_until("the new name is listed", || !browser.ids("d.h5").is_empty());
+    let error = shade(&browser, &ids[1]).unwrap_err();
+    assert!(error.contains("replaced"), "{error}");
+    let new = browser.ids("d.h5").remove(0);
+    assert_ne!(new, ids[1]);
+    assert_eq!(shade(&browser, &new), Ok(9));
+}
+
+/// Nothing but the name in the list changes, for nobody who looks at it.
+#[cfg(unix)]
+#[test]
+fn a_renamed_recording_stays_the_same() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    for (shade, name) in [(1, "a.h5"), (2, "b.h5"), (3, "c.h5")] {
+        Recording::simple(shade).write(&path(name));
+    }
+    let browser = Browser::watching(directory.path());
+    let ids = ["a.h5", "b.h5", "c.h5"].map(|name| browser.ids(name).remove(0));
+    let shades = || [0, 1, 2].map(|file: usize| shade(&browser, &ids[file]));
+    assert_eq!(shades(), [Ok(1), Ok(2), Ok(3)]);
+    browser.select(&ids[2]).unwrap();
     thread::sleep(Duration::from_millis(30));
-    fs::rename(&path, directory.path().join("b.h5")).unwrap();
-    wait_until("the new name is ready", || {
-        browser.names().contains(&("b.h5".into(), "ready".into()))
+    // One that is open and one that is not.
+    fs::rename(path("c.h5"), path("renamed-c.h5")).unwrap();
+    fs::rename(path("a.h5"), path("renamed-a.h5")).unwrap();
+    Recording::simple(4).write(&path("a.h5"));
+    wait_until("the new names are listed", || {
+        ["renamed-a.h5", "renamed-c.h5"].map(|name| browser.ids(name))
+            == [vec![ids[0].clone()], vec![ids[2].clone()]]
     });
-    assert_eq!(shade(&browser, &browser.ids("b.h5")[0]), Ok(1));
+    assert_eq!(browser.recording()["recording_id"], ids[2]);
+    assert_eq!(shades(), [Ok(1), Ok(2), Ok(3)]);
+    assert_eq!(shade(&browser, &browser.ids("a.h5")[0]), Ok(4));
+    assert_eq!(browser.names().len(), 4);
+
+    // The open one leaves the directory and comes back.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let moved = elsewhere.path().join("c.h5");
+    fs::rename(path("renamed-c.h5"), &moved).unwrap();
+    let state = |browser: &Browser| {
+        let names = browser.names();
+        let entry = names.iter().find(|(name, _)| name == "renamed-c.h5");
+        entry.unwrap().1.clone()
+    };
+    wait_until("the move is noticed", || state(&browser) == "gone");
+    assert_eq!(shade(&browser, &ids[2]), Ok(3));
+    fs::rename(&moved, path("renamed-c.h5")).unwrap();
+    wait_until("it is there again", || state(&browser) == "ready");
+    assert_eq!(browser.ids("renamed-c.h5"), [ids[2].clone()]);
+}
+
+/// Without watching nobody looks for the new name.
+#[cfg(unix)]
+#[test]
+fn a_recording_that_was_moved_away_goes_on_until_it_is_closed_and_can_come_back() {
+    let (directory, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = ["a.h5", "b.h5", "c.h5"].map(|name| directory.path().join(name));
+    for (shade, path) in (1..).zip(&paths) {
+        Recording::simple(shade).write(path);
+    }
+    let browser = Browser::of_files(&[&paths[0], &paths[1], &paths[2]]);
+    let ids = ["a.h5", "b.h5", "c.h5"].map(|name| browser.ids(name).remove(0));
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
+    let moved = elsewhere.path().join("b.h5");
+    fs::rename(&paths[1], &moved).unwrap();
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
+
+    // The selected one stays open, so this closes it.
+    assert_eq!(shade(&browser, &ids[2]), Ok(3));
+    let error = "the file of this recording was deleted, moved or renamed";
+    assert_eq!(shade(&browser, &ids[1]), Err(error.into()));
+    fs::rename(&moved, &paths[1]).unwrap();
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
 }
 
 /// Two files are replaced and overwritten all the time while the browser shows

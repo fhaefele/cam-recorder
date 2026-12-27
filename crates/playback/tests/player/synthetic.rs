@@ -30,6 +30,8 @@ pub struct Camera {
     /// Observed, on receipt and in the segment. Not every file has them.
     pub rates_hz: Option<[f64; 3]>,
     pub drift_ppm: f64,
+    /// More than one image is read and decoded as a whole.
+    pub images_per_chunk: usize,
     pub frames: Vec<Frame>,
 }
 
@@ -41,6 +43,8 @@ pub struct Frame {
     pub late_ns: u64,
     /// It arrived damaged and has no image.
     pub is_lost: bool,
+    /// Nobody knows the number of this lost frame.
+    pub has_no_id: bool,
     /// Bits of the stored timestamp that are not those of the clock.
     pub flipped_bits: u64,
 }
@@ -65,6 +69,7 @@ impl Camera {
             pulse,
             late_ns: 0,
             is_lost: false,
+            has_no_id: false,
             flipped_bits: 0,
         };
         Self {
@@ -80,6 +85,7 @@ impl Camera {
             is_noise: false,
             rates_hz: None,
             drift_ppm: 0.0,
+            images_per_chunk: 1,
             frames: pulses.into_iter().map(frame).collect(),
         }
     }
@@ -288,16 +294,18 @@ impl Recording {
         let mut losses = Vec::new();
         for camera in &self.cameras {
             let frames = camera.frames.iter().enumerate();
-            for (index, _) in frames.filter(|(_, frame)| frame.is_lost) {
-                let (id, frame_id) = (&camera.id, camera.first_id + index as u64);
+            for (index, frame) in frames.filter(|(_, frame)| frame.is_lost) {
+                let id = &camera.id;
+                let frame_id = (!frame.has_no_id).then(|| camera.first_id + index as u64);
                 let entry = json!({
                     "kind": "dropped_frame", "source": "framegrabber_sdk", "camera_id": id,
                     "expected_position": index, "frame_id": frame_id,
                     "reported_by_transport": true,
                 });
+                let known = frame_id.map_or(String::new(), |id| format!("frame_id={id}; "));
                 let text = format!(
                     "kind=dropped_frame; source=framegrabber_sdk; camera={id}; \
-                     expected_position={index}; frame_id={frame_id}; reported_by_transport=True"
+                     expected_position={index}; {known}reported_by_transport=True"
                 );
                 losses.push((text, entry));
             }
@@ -393,7 +401,12 @@ impl Recording {
             let id_type = text_type(id_source.len());
             column.set_attr_typed("source", id_type, bytes).unwrap();
         };
-        write_ids(&seen, &ids);
+        let has_id: Vec<_> = camera.frames.iter().map(|frame| !frame.has_no_id).collect();
+        let seen_ids = ids.iter().zip(&has_id);
+        let seen_ids: Vec<_> = seen_ids
+            .map(|(&id, &has_id)| if has_id { id } else { 0 })
+            .collect();
+        write_ids(&seen, &seen_ids);
         seen.column("timestamp_ns", &received);
         seen.column("received_timestamp_ns", &received);
         let stored_times = camera.frames.iter().zip(&times);
@@ -402,11 +415,9 @@ impl Recording {
             .collect();
         seen.column("device_timestamp_ns", &stored_times);
         seen.column("raw_ticks", &times);
-        for name in [
-            "frame_id_available",
-            "device_timestamp_available",
-            "raw_ticks_available",
-        ] {
+        let has_id: Vec<_> = has_id.into_iter().map(HBool::from).collect();
+        seen.column("frame_id_available", &has_id);
+        for name in ["device_timestamp_available", "raw_ticks_available"] {
             seen.column(name, &vec![HBool::from(true); count]);
         }
         seen.column("tick_frequency_hz", &vec![1e9_f64; count]);
@@ -436,10 +447,14 @@ impl Recording {
         convert: impl Fn(u16) -> T,
     ) {
         let (width, height) = (camera.width as u64, camera.height as u64);
+        let rows = match camera.images_per_chunk {
+            1 => height.min(256),
+            _ => height,
+        };
         let images = group
             .new_dataset::<T>()
             .shape([stored.len() as u64, height, width])
-            .chunk(&[1, height.min(256), width])
+            .chunk(&[camera.images_per_chunk as u64, rows, width])
             .filter_pipeline(checksums())
             .create("images")
             .unwrap();
@@ -470,22 +485,6 @@ fn text_type(bytes: usize) -> DatatypeMessage {
         size: bytes as u32,
         padding: 1,
         charset: 1,
-    }
-}
-
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct Text([u8; 256]);
-
-// SAFETY: the type is an array of bytes without padding, all bytes are valid, and
-// the datatype describes all of them.
-unsafe impl H5Type for Text {
-    fn hdf5_type() -> DatatypeMessage {
-        text_type(256)
-    }
-
-    fn element_size() -> usize {
-        256
     }
 }
 
@@ -522,12 +521,20 @@ impl Write for H5Group {
     }
 
     fn texts(&self, name: &str, values: &[&str]) {
-        let texts = values.iter().map(|value| {
-            let mut text = [0; 256];
-            text[..value.len()].copy_from_slice(value.as_bytes());
-            Text(text)
-        });
-        self.column(name, &texts.collect::<Vec<_>>());
+        let size = values
+            .iter()
+            .map(|value| value.len())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let mut bytes = Vec::new();
+        for (row, value) in values.iter().enumerate() {
+            bytes.extend(value.as_bytes());
+            bytes.resize((row + 1) * size, 0);
+        }
+        let column = self.new_dataset::<u8>().datatype(text_type(size));
+        let column = column.shape([values.len() as u64]).create(name).unwrap();
+        column.write_raw_bytes(&bytes).unwrap();
     }
 
     fn dictionary<'a>(&self, name: &str, values: impl Iterator<Item = &'a str>) {

@@ -150,6 +150,31 @@ fn images_that_are_too_large_are_refused_with_their_size() {
     );
 }
 
+/// The images themselves are not too large.
+#[test]
+fn a_recording_whose_chunks_need_too_much_memory_is_refused() {
+    let cameras = [1, 2].map(|slot| {
+        let mut camera = Camera::new(slot, 0..2);
+        (camera.width, camera.height) = (5500, 4000);
+        camera.images_per_chunk = 2;
+        camera
+    });
+    let mut recording = Recording::new(cameras.into());
+    recording.pre = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let problem = Collection::open(Sources {
+        files: vec![path],
+        ..Sources::default()
+    });
+    let problem = problem.err().unwrap();
+    assert!(
+        problem.contains("so many images share a chunk"),
+        "{problem}"
+    );
+}
+
 #[test]
 fn a_damaged_image_is_withheld_with_a_reason_and_no_other() {
     let recording = Recording::simple(5);

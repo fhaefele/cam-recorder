@@ -203,16 +203,38 @@ fn a_trigger_that_contradicts_the_window_is_refused_in_both_orders() {
     }
 }
 
+/// Images still belong together then, but every number would be off by one.
 #[test]
-fn the_trigger_is_checked_for_a_whole_camera_although_another_one_lost_an_image() {
-    let mut recording = Recording::simple(0);
-    recording.boundary_error = 1;
-    recording.cameras[1].frames[4].is_lost = true;
+fn the_trigger_is_checked_for_every_camera_whatever_was_lost() {
+    for lost in [[None, Some(4)], [Some(6), Some(6)], [Some(3), Some(9)]] {
+        let mut recording = Recording::simple(0);
+        recording.boundary_error = 1;
+        for (camera, lost) in recording.cameras.iter_mut().zip(lost) {
+            if let Some(frame) = lost {
+                camera.frames[frame].is_lost = true;
+            }
+        }
+        let (_directory, browser) = written(&recording);
+        let timestamps = &browser.recording()["timestamps"];
+        assert_eq!(timestamps["first_trigger_relative"], json!(null));
+        let error = timestamps["error"].as_str().unwrap();
+        assert!(error.contains("contradicts"), "{lost:?}: {error}");
+    }
+}
+
+/// The number of the last frame before the trigger is unknown, so nothing says
+/// whether that of the trigger is right.
+#[test]
+fn a_trigger_that_nothing_proves_has_no_position() {
+    let mut recording = Recording::new((1..3).map(|slot| Camera::new(slot, 0..20)).collect());
+    recording.pre = 9;
+    for camera in &mut recording.cameras {
+        (camera.frames[8].is_lost, camera.frames[8].has_no_id) = (true, true);
+    }
     let (_directory, browser) = written(&recording);
     let timestamps = &browser.recording()["timestamps"];
+    assert_eq!(timestamps["position_count"], 20, "{timestamps}");
     assert_eq!(timestamps["first_trigger_relative"], json!(null));
-    let error = timestamps["error"].as_str().unwrap();
-    assert!(error.contains("contradicts"), "{error}");
 }
 
 /// The changed time moves the first image of camera 2 to a pulse that it skipped.

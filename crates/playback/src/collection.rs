@@ -126,23 +126,32 @@ impl Collection {
 
     /// The recording with this ID, and never another one that has its name now.
     pub fn clip(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
-        if let Some(clip) = lock(&self.entries).open_clip(id) {
+        let open_clip = || lock(&self.entries).open_clip(id);
+        if let Some(clip) = open_clip().filter(|clip| clip.is_untouched()) {
             return Ok(clip);
         }
         let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
-        let path = {
-            let mut entries = lock(&self.entries);
-            // Another request can have opened it in the meantime.
-            if let Some(clip) = entries.open_clip(id) {
+        // Another request can have opened it in the meantime.
+        if let Some(clip) = open_clip() {
+            if clip.is_untouched() {
                 return Ok(clip);
             }
+            if let Some(same) = clip.again().map(Arc::new) {
+                lock(&self.entries).renew(id, &same);
+                return Ok(same);
+            }
+            lock(&self.entries).close(id);
+        }
+        let path = {
+            let entries = lock(&self.entries);
             entries.path(id).ok_or_else(|| entries.absence(id))?
         };
         // From before the attempt, so that a change during it is noticed.
         let found = Found::at(&path);
         let opened = clip::check(&path).and_then(|checked| Clip::new(checked, &path));
         let clip = opened.map(Arc::new);
-        let file = clip.as_ref().map(|clip| clip.file()).map_err(String::clone);
+        let file = clip.as_ref().map(|clip| (clip.file(), clip.content()));
+        let file = file.map_err(String::clone);
         let mut entries = lock(&self.entries);
         entries.settle(id, found, file)?;
         let clip = clip?;

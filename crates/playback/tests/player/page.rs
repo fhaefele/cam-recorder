@@ -341,6 +341,138 @@ fn a_replaced_recording_can_be_chosen_again_without_watching() {
     browser.wait_for(&format!("{open} === 'Choose recording'"));
 }
 
+/// Runs a request as another window of the page does.
+fn select_elsewhere(browser: &mut Chromium, name: &str) {
+    browser.run(&format!(
+        "fetch('/api/collection').then(answer => answer.json()).then(({{entries}}) => \
+         fetch('/api/selection?id=' + entries.find(({{label}}) => label === '{name}').id,
+           {{method: 'POST'}})).then(() => 0)"
+    ));
+}
+
+/// The images, the camera and the position stay, for this window and the others.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_recording_with_a_new_name_goes_on_where_it_was() {
+    let recordings = [Recording::simple(0), Recording::simple(50)];
+    let directory = tempfile::tempdir().unwrap();
+    let files = write(directory.path(), &recordings).files;
+    let watched = |directory: &Path| Sources {
+        directory: Some(Directory {
+            path: directory.into(),
+            recursive: true,
+        }),
+        watch: true,
+        ..Sources::default()
+    };
+    let mut browser = Chromium::start();
+    browser.open(&serve(watched(directory.path())));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.click("#large");
+    browser.click("[aria-label='Select camera2']");
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    browser.wait_for("!document.querySelector('#recordings').textContent.includes('checking')");
+    select_elsewhere(&mut browser, "clip-1.h5");
+
+    // The log of the session is not there yet.
+    let moved = directory.path().join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    std::fs::rename(&files[0], moved.join("renamed.h5")).unwrap();
+    browser.wait_for("document.title === 'renamed.h5 · Player'");
+    let second = image(&recordings[0].cameras[1], 0, 1);
+    assert_eq!(browser.run(SHOWN)[1], second);
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
+    assert_eq!(text(&mut browser, "alignment"), "Timestamp estimate");
+    let selected = "document.querySelector('[data-selected]').ariaLabel";
+    assert_eq!(browser.run(selected), "camera2");
+    let elsewhere =
+        "fetch('/api/recording').then(answer => answer.json()).then(({label}) => label)";
+    assert_eq!(browser.run(elsewhere), "clip-1.h5");
+}
+
+/// Nothing but its content tells that it is another recording.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_recording_that_was_overwritten_is_not_followed() {
+    let recordings = [Recording::simple(0), Recording::simple(50)];
+    let directory = tempfile::tempdir().unwrap();
+    let sources = write(directory.path(), &recordings[..1]);
+    let file = sources.files[0].clone();
+    let mut browser = Chromium::start();
+    browser.open(&serve(Sources {
+        directory: Some(Directory {
+            path: directory.path().into(),
+            recursive: true,
+        }),
+        watch: true,
+        ..Sources::default()
+    }));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+
+    let other = file.with_extension("xx");
+    recordings[1].write(&other);
+    let log = recordings[1].log(&other);
+    let content = std::fs::read(&other).unwrap();
+    let before = std::fs::metadata(&file).unwrap();
+    assert_eq!(content.len() as u64, before.len());
+    std::fs::write(&file, content).unwrap();
+    std::fs::write(file.with_file_name("runtime.jsonl"), log).unwrap();
+    let writer = std::fs::File::options().write(true).open(&file).unwrap();
+    writer.set_modified(before.modified().unwrap()).unwrap();
+    thread::sleep(std::time::Duration::from_millis(2500));
+    let old = image(&recordings[0].cameras[0], 0, 1);
+    assert_eq!(browser.run(SHOWN)[0], old);
+
+    browser.press("ArrowRight");
+    browser.wait_for(
+        "/^Cannot display position 3: another file has replaced this recording/
+         .test(document.querySelector('#status').textContent)",
+    );
+    let open = "document.querySelector('#recordings').selectedOptions[0].text";
+    browser.wait_for(&format!("{open} === 'Choose recording'"));
+    thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(browser.run(SHOWN)[0], old);
+    assert_eq!(browser.run(&format!("{open} === 'Choose recording'")), true);
+}
+
+/// Two other recordings are opened, so the viewer has to open the first one again.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_position_outlasts_a_file_that_cannot_be_reached_for_a_while() {
+    let recordings = [0, 50, 100].map(Recording::simple);
+    let directory = tempfile::tempdir().unwrap();
+    let sources = write(directory.path(), &recordings);
+    let file = sources.files[0].clone();
+    let mut browser = Chromium::start();
+    browser.open(&serve(sources));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    let away = file.with_extension("away");
+    std::fs::rename(&file, &away).unwrap();
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
+    for name in ["clip-1.h5", "clip-2.h5"] {
+        select_elsewhere(&mut browser, name);
+    }
+    browser.press("ArrowRight");
+    let problem = "Cannot display position 4: \
+                   the file of this recording was deleted, moved or renamed";
+    status(&mut browser, problem);
+    std::fs::rename(&away, &file).unwrap();
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 5 · trigger-relative 2");
+    let expected = image(&recordings[0].cameras[0], 0, 4);
+    assert_eq!(browser.run(SHOWN)[0], expected);
+}
+
 #[test]
 #[ignore = "needs a Chromium"]
 fn a_single_image_is_not_played() {
@@ -750,7 +882,7 @@ fn an_adjustment_during_a_change_of_the_order_is_applied() {
 #[test]
 #[ignore = "needs a Chromium"]
 fn a_gap_does_not_move_the_view_of_native_pixels() {
-    let mut cameras = vec![Camera::new(1, (0..3).chain(4..13)), Camera::new(2, 0..12)];
+    let mut cameras = vec![Camera::new(1, (0..8).chain(9..18)), Camera::new(2, 0..17)];
     for camera in &mut cameras {
         (camera.width, camera.height) = (2400, 1500);
     }
@@ -763,31 +895,26 @@ fn a_gap_does_not_move_the_view_of_native_pixels() {
       return [view.scrollLeft, view.scrollTop]; })()";
     let before = browser.run(place);
     assert_ne!(before, json!([0, 0]));
-    for _ in 0..3 {
+    for _ in 0..8 {
         browser.press("ArrowRight");
     }
-    status(&mut browser, "Paused · position 4 · trigger-relative 1");
+    status(&mut browser, "Paused · position 9 · trigger-relative 6");
     let gap = "document.querySelector('.gap').textContent";
     let expected = "Frame unavailable · no frame at this timestamp";
     assert_eq!(browser.run(gap), expected);
     browser.run("new Promise(requestAnimationFrame).then(() => 0)");
     browser.press("ArrowRight");
-    status(&mut browser, "Paused · position 5 · trigger-relative 2");
+    status(&mut browser, "Paused · position 10 · trigger-relative 7");
     browser.run("new Promise(requestAnimationFrame).then(() => 0)");
     assert_eq!(browser.run(place), before);
 }
 
-/// Both cameras skipped a pulse next to the trigger while they were late.
+/// Both cameras skipped a pulse right after the trigger. So few images before it
+/// prove nothing.
 #[test]
 #[ignore = "needs a Chromium"]
 fn an_unknown_trigger_is_not_given_a_number() {
-    let camera = |slot| {
-        let mut camera = Camera::new(slot, (0..2).chain(3..16));
-        for (frame, late_ns) in [(2, 1_600_000), (3, 1_200_000)] {
-            camera.frames[frame].late_ns = late_ns;
-        }
-        camera
-    };
+    let camera = |slot| Camera::new(slot, (0..3).chain(4..16));
     let (_directory, mut browser) = open(&[Recording::new(vec![camera(1), camera(2)])]);
     status(
         &mut browser,

@@ -159,7 +159,8 @@ fn random_damage_neither_crashes_nor_blocks_the_reader() {
             .parse()
             .expect("CAM_RECORDER_DAMAGED_FILES is a number")
     });
-    let valid = ["valid.h5", "valid-latest.h5"].map(|name| std::fs::read(fixture(name)).unwrap());
+    let valid = ["valid.h5", "valid-latest.h5", "valid-ordered.h5"];
+    let valid = valid.map(|name| std::fs::read(fixture(name)).unwrap());
     let directory = tempfile::tempdir().unwrap();
     // This file stays if the reader ends the process.
     let path = directory.path().join("damaged.h5");
@@ -176,7 +177,7 @@ fn random_damage_neither_crashes_nor_blocks_the_reader() {
         }
     });
     for seed in 0..count {
-        std::fs::write(&path, damage(&valid[seed as usize % 2], seed)).unwrap();
+        std::fs::write(&path, damage(&valid[seed as usize % 3], seed)).unwrap();
         files.send(path.clone()).unwrap();
         match results.recv_timeout(TIME_LIMIT) {
             Ok(true) => {}
@@ -328,4 +329,37 @@ fn many_small_values_in_stored_text_are_limited() {
     let (recording, peak) = opened(&path);
     assert!(recording.unwrap().metadata_use().exhausted);
     assert!(peak < 32 << 20, "{peak}");
+}
+
+/// The parser needs about 50 bytes for each line break.
+#[test]
+fn a_long_session_file_is_not_parsed() {
+    let _alone = alone();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lines.h5");
+    std::fs::copy(fixture("valid.h5"), &path).unwrap();
+    let text = "\n".repeat(2 << 20);
+    let file = H5File::open_rw(&path).unwrap();
+    let configuration = file.root_group().group("Video/recording/configuration");
+    let configuration = configuration.unwrap();
+    let name = "effective-session.toml";
+    configuration.delete_link(name).unwrap();
+    let file_of_session =
+        configuration
+            .new_dataset::<u8>()
+            .datatype(DatatypeMessage::FixedString {
+                size: text.len() as u32,
+                padding: 1,
+                charset: 1,
+            });
+    let file_of_session = file_of_session.scalar().create(name).unwrap();
+    file_of_session.write_raw_bytes(text.as_bytes()).unwrap();
+    file.close().unwrap();
+    drop(text);
+    let (recording, peak) = opened(&path);
+    let recording = recording.unwrap();
+    assert!(recording.metadata_use().exhausted);
+    assert!(recording.effective_toml().is_err());
+    assert!(recording.read_image(0, 0).is_ok());
+    assert!(peak < 16 << 20, "{peak}");
 }

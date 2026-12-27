@@ -12,11 +12,13 @@
 //! The library may panic on damaged blocks, so the caller contains that.
 
 mod chunks;
+mod extents;
 mod structure;
 
 use crate::{budget::MetadataUse, file::PinnedFile};
+use extents::{Allocated, Extents, Use};
 use rust_hdf5::{
-    DatatypeMessage, FloatNormalization,
+    ByteOrder, DatatypeMessage, FloatNormalization,
     format::{
         FormatError, UNDEF_ADDR,
         messages::{
@@ -27,8 +29,13 @@ use rust_hdf5::{
         },
     },
 };
-use std::{collections::BTreeMap, fmt, sync::Arc};
-use structure::{Link, Object, Reader};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    ops::Range,
+    sync::Arc,
+};
+use structure::{GroupBlocks, Link, Object, Origin, Reader};
 
 pub(crate) use chunks::{Chunk, Index, MAX_CHUNKS};
 
@@ -37,7 +44,11 @@ const MAX_MEMBERS: usize = 4096;
 /// The recorder nests four groups. A limit also ends a group that contains
 /// itself.
 const MAX_DEPTH: usize = 16;
+/// The padding of text in the file format.
+const FILLED_WITH_ZEROS: u8 = 1;
 const MAX_CHUNK_BYTES: u64 = 64 << 20;
+
+pub(crate) const WRONG_SIZE: &str = "the stored value does not have its declared size";
 
 /// Why something in a file cannot be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,51 +84,33 @@ impl From<std::io::Error> for Unreadable {
 
 pub(crate) type Result<T> = std::result::Result<T, Unreadable>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ByteOrder {
-    Little,
-    Big,
-}
-
-/// The types of a recording.
+/// The types of a recording. Every recorder writes numbers with the low byte
+/// first, so another order is damage. It would turn a dark image into another
+/// one that nothing tells from a sound one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Element {
     Unsigned {
         bytes: u8,
-        order: ByteOrder,
     },
     Signed {
         bytes: u8,
-        order: ByteOrder,
     },
     Float {
         bytes: u8,
-        order: ByteOrder,
     },
     Boolean,
-    /// Text of a fixed number of bytes, filled up with `padding`.
+    /// Text of a fixed number of bytes. One that is shorter has zeros at its end.
     Text {
         bytes: u32,
-        padding: Padding,
     },
     Unsupported(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Padding {
-    /// Ends at the first zero byte.
-    Terminated,
-    Zeros,
-    Spaces,
-}
-
 impl Element {
     fn of(datatype: &DatatypeMessage) -> Self {
-        let order = |order: &rust_hdf5::ByteOrder| match order {
-            rust_hdf5::ByteOrder::LittleEndian => Some(ByteOrder::Little),
-            rust_hdf5::ByteOrder::BigEndian => Some(ByteOrder::Big),
-            rust_hdf5::ByteOrder::Vax => None,
-        };
+        // A single byte has no order.
+        let is_little =
+            |size: u32, order: &ByteOrder| size == 1 || *order == ByteOrder::LittleEndian;
         let supported = match datatype {
             DatatypeMessage::FixedPoint {
                 size: size @ (1 | 2 | 4 | 8),
@@ -126,14 +119,14 @@ impl Element {
                 bit_offset: 0,
                 bit_precision,
                 ..
-            } if u32::from(*bit_precision) == size * 8 => order(byte_order).map(|order| {
+            } if u32::from(*bit_precision) == size * 8 && is_little(*size, byte_order) => {
                 let bytes = *size as u8;
-                if *signed {
-                    Self::Signed { bytes, order }
+                Some(if *signed {
+                    Self::Signed { bytes }
                 } else {
-                    Self::Unsigned { bytes, order }
-                }
-            }),
+                    Self::Unsigned { bytes }
+                })
+            }
             DatatypeMessage::FloatingPoint {
                 size,
                 byte_order,
@@ -146,7 +139,7 @@ impl Element {
                 exponent_bias,
                 normalization: FloatNormalization::Implied,
                 ..
-            } => {
+            } if is_little(*size, byte_order) => {
                 let layout = (
                     *sign_location,
                     *exponent_location,
@@ -155,11 +148,9 @@ impl Element {
                     *exponent_bias,
                 );
                 match (size, layout) {
-                    (4, (31, 23, 8, 23, 127)) | (8, (63, 52, 11, 52, 1023)) => order(byte_order)
-                        .map(|order| Self::Float {
-                            bytes: *size as u8,
-                            order,
-                        }),
+                    (4, (31, 23, 8, 23, 127)) | (8, (63, 52, 11, 52, 1023)) => {
+                        Some(Self::Float { bytes: *size as u8 })
+                    }
                     _ => None,
                 }
             }
@@ -171,16 +162,11 @@ impl Element {
             {
                 Some(Self::Boolean)
             }
-            DatatypeMessage::FixedString { size, padding, .. } if *size > 0 => match padding {
-                0 => Some(Padding::Terminated),
-                1 => Some(Padding::Zeros),
-                2 => Some(Padding::Spaces),
-                _ => None,
-            }
-            .map(|padding| Self::Text {
-                bytes: *size,
-                padding,
-            }),
+            DatatypeMessage::FixedString {
+                size: size @ 1..,
+                padding: FILLED_WITH_ZEROS,
+                ..
+            } => Some(Self::Text { bytes: *size }),
             _ => None,
         };
         supported.unwrap_or_else(|| {
@@ -191,7 +177,7 @@ impl Element {
                     DatatypeMessage::Compound { .. } => "compound data",
                     DatatypeMessage::Reference { .. } => "references",
                     DatatypeMessage::Enum { .. } => "an enumeration that is not Boolean",
-                    _ => "an unusual number or data type",
+                    _ => "such numbers or other data",
                 }
                 .into(),
             )
@@ -201,11 +187,11 @@ impl Element {
     /// The size of one value, unless values of this type are never read.
     pub(crate) fn bytes(&self) -> Option<u64> {
         match self {
-            Self::Unsigned { bytes, .. }
-            | Self::Signed { bytes, .. }
-            | Self::Float { bytes, .. } => Some(u64::from(*bytes)),
+            Self::Unsigned { bytes } | Self::Signed { bytes } | Self::Float { bytes } => {
+                Some(u64::from(*bytes))
+            }
             Self::Boolean => Some(1),
-            Self::Text { bytes, .. } => Some(u64::from(*bytes)),
+            Self::Text { bytes } => Some(u64::from(*bytes)),
             Self::Unsupported(_) => None,
         }
     }
@@ -216,9 +202,11 @@ impl Element {
 pub(crate) enum Place {
     /// The dataset was created, but never written.
     Nowhere,
-    At(u64),
+    At(Range<u64>),
     /// Small values can be part of the structure.
     Inside(Vec<u8>),
+    /// The values cannot be the ones that were written.
+    Wrong(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,24 +238,36 @@ pub(crate) struct Dataset {
 }
 
 impl Dataset {
-    fn describe(parts: structure::DatasetParts) -> Result<Self> {
+    fn describe(parts: structure::DatasetParts, file: &Allocated) -> Result<Self> {
         let shape = shape(&parts.space)?;
+        let element_bytes = u64::from(parts.datatype.element_size());
+        let has_size = |stored| {
+            let declared = product(&shape).and_then(|count| count.checked_mul(element_bytes));
+            declared == Some(stored)
+        };
         let storage = match parts.layout {
-            DataLayoutMessage::Contiguous { address, .. } => Storage::Whole(match address {
+            DataLayoutMessage::Contiguous { address, size, .. } => Storage::Whole(match address {
                 UNDEF_ADDR => Place::Nowhere,
-                address => Place::At(address),
+                _ if !has_size(size) => Place::Wrong(WRONG_SIZE.into()),
+                _ => match file.part(address, size) {
+                    Ok(part) => Place::At(part),
+                    Err(error) => Place::Wrong(Unreadable::from(error).0),
+                },
             }),
-            DataLayoutMessage::Compact { data, .. } => Storage::Whole(Place::Inside(data)),
+            DataLayoutMessage::Compact { data, .. } => {
+                Storage::Whole(if has_size(data.len() as u64) {
+                    Place::Inside(data)
+                } else {
+                    Place::Wrong(WRONG_SIZE.into())
+                })
+            }
             DataLayoutMessage::Virtual { .. } => {
                 return Err("external and virtual HDF5 datasets are not supported".into());
             }
             layout => {
                 let (index, mut chunk) = Index::of(layout)?;
                 // The last dimension is the bytes of an element.
-                let element_bytes = chunk.pop().unwrap_or(0);
-                if chunk.len() != shape.len()
-                    || element_bytes != u64::from(parts.datatype.element_size())
-                {
+                if chunk.pop() != Some(element_bytes) || chunk.len() != shape.len() {
                     return Err("the chunk shape does not match the dataset".into());
                 }
                 let bytes = product(&chunk).and_then(|count| count.checked_mul(element_bytes));
@@ -331,38 +331,63 @@ pub(crate) struct Attribute<'a> {
 }
 
 struct Node {
+    /// Where the object starts. Several names can lead to it.
+    address: u64,
     attributes: structure::Attributes,
     content: Content,
 }
 
 enum Content {
-    Group { members: Vec<String> },
+    Group {
+        members: Vec<String>,
+        has_more: bool,
+    },
     Dataset(Dataset),
+}
+
+fn is_inside(path: &str, group: &str) -> bool {
+    let rest = path.strip_prefix(group);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// An HDF5 file. Paths start with `/` and have no final `/`.
 pub(crate) struct Container {
-    file: Arc<PinnedFile>,
+    file: Allocated,
     /// The members of the root group.
     root: Vec<(String, Link)>,
+    /// The blocks of the root group and the header of the file.
+    root_blocks: Vec<Range<u64>>,
+    group_blocks: Option<GroupBlocks>,
     nodes: BTreeMap<String, Node>,
+    /// Without the chunks and their indexes.
+    extents: Extents,
 }
 
 impl Container {
     pub(crate) fn open(file: &Arc<PinnedFile>, used: &mut MetadataUse) -> Result<Self> {
-        let mut reader = Reader { file, used };
+        let mut reader = Reader::new(Allocated::whole(file), used);
         let root = reader
             .root()
-            .and_then(|address| reader.object(address))
+            .and_then(|address| reader.object(address, Origin::Anybody))
             .map_err(|error| Unreadable(format!("cannot read this as an HDF5 file: {error}")))?;
         let structure::Content::Group(root) = root.content else {
             return Err("cannot read this as an HDF5 file: it has no root group".into());
         };
         Ok(Self {
-            file: file.clone(),
-            root,
+            root: root.links,
+            root_blocks: reader.blocks,
+            group_blocks: reader.group_blocks,
+            file: reader.file,
             nodes: BTreeMap::new(),
+            extents: Extents::default(),
         })
+    }
+
+    fn reader<'a>(&'a self, used: &'a mut MetadataUse) -> Reader<'a> {
+        Reader {
+            group_blocks: self.group_blocks,
+            ..Reader::new(self.file.clone(), used)
+        }
     }
 
     /// Whether the root group has a member, without a look at it.
@@ -375,12 +400,13 @@ impl Container {
     pub(crate) fn enter(&mut self, name: &str, used: &mut MetadataUse) -> Result<()> {
         let link = self.root.iter().find(|(member, _)| member == name);
         let address = link.ok_or("there is no such object")?.1.address()?;
-        let file = &self.file;
-        let object = Reader { file, used }.object(address)?;
+        let object = self.reader(used).object(address, Origin::Recorder)?;
         let node = Node {
+            address,
             attributes: object.attributes,
             content: Content::Group {
                 members: Vec::new(),
+                has_more: false,
             },
         };
         self.nodes.insert(format!("/{name}"), node);
@@ -390,8 +416,13 @@ impl Container {
     /// Looks at the type, shape and place of every object. Fails for links that
     /// lead out of the file and for anything a recording cannot contain.
     pub(crate) fn index(&mut self, used: &mut MetadataUse) -> Result<()> {
-        let file = &self.file;
-        let mut reader = Reader { file, used };
+        let mut reader = self.reader(used);
+        let mut nodes = BTreeMap::new();
+        let mut extents = Extents::default();
+        for block in &self.root_blocks {
+            extents.add(block.clone(), Use::Structure);
+        }
+        let mut seen = HashSet::new();
         let mut count = 0;
         let mut pending = Vec::new();
         let mut members_of = |path: &str, depth, links: Vec<(String, Link)>| {
@@ -411,36 +442,114 @@ impl Container {
         pending.extend(found);
         while let Some((path, address, depth)) = pending.pop() {
             let of_path = |error: Unreadable| Unreadable(format!("{path}: {error}"));
+            let origin = if is_inside(&path, "/Video") {
+                Origin::Recorder
+            } else {
+                Origin::Anybody
+            };
             let Object {
                 attributes,
                 content,
-            } = reader.object(address).map_err(of_path)?;
+            } = reader.object(address, origin).map_err(of_path)?;
+            let blocks = std::mem::take(&mut reader.blocks);
+            let is_new = seen.insert(address);
+            for block in blocks.into_iter().filter(|_| is_new) {
+                extents.add(block, Use::Structure);
+            }
             let content = match content {
-                structure::Content::Group(links) => {
-                    let (members, found) = members_of(&path, depth, links)?;
+                structure::Content::Group(found) => {
+                    let has_more = found.has_more;
+                    let (members, found) = members_of(&path, depth, found.links)?;
                     pending.extend(found);
-                    Content::Group { members }
+                    Content::Group { members, has_more }
                 }
                 structure::Content::Dataset(parts) => {
-                    Content::Dataset(Dataset::describe(*parts).map_err(of_path)?)
+                    let dataset = Dataset::describe(*parts, &reader.file).map_err(of_path)?;
+                    if let Storage::Whole(Place::At(part)) = &dataset.storage
+                        && is_new
+                    {
+                        extents.add(part.clone(), Use::Values(address));
+                    }
+                    Content::Dataset(dataset)
                 }
                 structure::Content::Neither => {
                     return Err(of_path("neither an HDF5 group nor a dataset".into()));
                 }
             };
             let node = Node {
+                address,
                 attributes,
                 content,
             };
-            self.nodes.insert(path, node);
+            nodes.insert(path, node);
+        }
+        self.nodes = nodes;
+        self.refuse_shared(&mut extents)?;
+        self.extents = extents;
+        Ok(())
+    }
+
+    /// Nobody knows which of two datasets has the wrong address, so none of them
+    /// has values.
+    fn refuse_shared(&mut self, extents: &mut Extents) -> Result<()> {
+        for (one, other) in extents.shared() {
+            for (used, other) in [(one, other), (other, one)] {
+                let problem = match (used, other) {
+                    (Use::Structure, Use::Structure) => {
+                        return Err("two HDF5 objects share a part of the file".into());
+                    }
+                    (Use::Structure, Use::Values(_)) => continue,
+                    (Use::Values(_), Use::Structure) => "lies in the structure of the file".into(),
+                    (Use::Values(_), Use::Values(address)) => {
+                        let mut names = self.nodes.iter();
+                        let name = names.find(|(_, node)| node.address == address);
+                        let name = name.map(|(name, _)| name.as_str()).unwrap_or_default();
+                        format!("shares a part of the file with {name}")
+                    }
+                };
+                for node in self.nodes.values_mut() {
+                    if let Content::Dataset(dataset) = &mut node.content
+                        && used == Use::Values(node.address)
+                    {
+                        dataset.storage = Storage::Whole(Place::Wrong(problem.clone()));
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// The parts of the file that are used, except by chunks and their indexes.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = Range<u64>> {
+        self.extents.parts()
+    }
+
+    /// Pairs of names inside a group that lead to the same object. An object with
+    /// more than two names is in several pairs.
+    pub(crate) fn same_objects(&self, path: &str) -> Vec<(&str, &str)> {
+        let nodes = self.nodes.iter().filter(|(name, _)| is_inside(name, path));
+        let mut nodes: Vec<_> = nodes.map(|(name, node)| (node.address, name)).collect();
+        nodes.sort_unstable();
+        let pairs = nodes.windows(2).filter(|pair| pair[0].0 == pair[1].0);
+        pairs
+            .map(|pair| (pair[0].1.as_str(), pair[1].1.as_str()))
+            .collect()
+    }
+
+    /// The indexed groups inside a group that can have members which the index
+    /// does not count.
+    pub(crate) fn groups_with_more(&self, path: &str) -> impl Iterator<Item = &str> {
+        let has_more = |node: &Node| matches!(node.content, Content::Group { has_more: true, .. });
+        self.nodes
+            .iter()
+            .filter(move |(name, node)| has_more(node) && is_inside(name, path))
+            .map(|(name, _)| name.as_str())
     }
 
     /// The names in an indexed group, or `None` if there is no such group.
     pub(crate) fn members(&self, path: &str) -> Option<&[String]> {
         match &self.nodes.get(path)?.content {
-            Content::Group { members } => Some(members),
+            Content::Group { members, .. } => Some(members),
             Content::Dataset(_) => None,
         }
     }
@@ -450,6 +559,13 @@ impl Container {
             Content::Dataset(dataset) => Some(dataset),
             Content::Group { .. } => None,
         }
+    }
+
+    /// Whether two groups have the same column under a name. HDF5 can link an
+    /// object from several groups.
+    pub(crate) fn is_same_data(&self, group: &str, other: &str, name: &str) -> bool {
+        let address = |group| Some(self.nodes.get(&format!("{group}/{name}"))?.address);
+        address(group) == address(other)
     }
 
     pub(crate) fn contains(&self, path: &str) -> bool {
@@ -484,34 +600,38 @@ impl Container {
         node.attributes.as_deref().map_err(Clone::clone)
     }
 
-    /// The first `bytes` of a dataset as stored.
+    /// The `bytes` of a dataset as stored.
     pub(crate) fn read(&self, dataset: &Dataset, bytes: u64) -> Result<Vec<u8>> {
         match &dataset.storage {
             _ if bytes == 0 => Ok(Vec::new()),
-            Storage::Whole(Place::At(address)) => Ok(self.file.read(*address, bytes)?),
+            Storage::Whole(Place::At(part)) => Ok(self.file.read(part.start, bytes)?),
             Storage::Whole(Place::Inside(stored)) => Ok(stored.clone()),
             Storage::Whole(Place::Nowhere) => Err("the values were never written".into()),
+            Storage::Whole(Place::Wrong(problem)) => Err(Unreadable(problem.clone())),
             Storage::Chunked { .. } => Err("the values are stored in chunks".into()),
         }
     }
 
     /// Finds every chunk of a dataset. See [`Index::list`].
-    pub(crate) fn chunks(&self, dataset: &Dataset, limit: u64) -> Result<Vec<Chunk>> {
+    pub(crate) fn chunks(&self, dataset: &Dataset, left: &mut u64) -> Result<Vec<Option<Chunk>>> {
         let Storage::Chunked { shape, index, .. } = &dataset.storage else {
             return Err("the values are not stored in chunks".into());
         };
-        index.list(&self.file, &dataset.shape, shape, limit)
+        index.list(&self.file, &dataset.shape, shape, left)
     }
 
     pub(crate) fn read_chunk(&self, chunk: Chunk) -> Result<Vec<u8>> {
-        Ok(self.file.read(chunk.address, chunk.bytes.into())?)
+        Ok(self.file.read(chunk.address, chunk.bytes.get().into())?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_hdf5::{FilterPipeline, H5Dataset, H5File, format::LibverBound};
+    use rust_hdf5::{
+        FilterPipeline, H5Dataset, H5File,
+        format::{LibverBound, checksum::checksum_metadata},
+    };
 
     const VERSIONS: [LibverBound; 6] = [
         LibverBound::Earliest,
@@ -559,6 +679,16 @@ mod tests {
     }
 
     fn checked_bytes(file: &H5File, name: &str, shape: [u64; 2], chunk: [u64; 2]) -> H5Dataset {
+        growing_bytes(file, name, shape, chunk, shape)
+    }
+
+    fn growing_bytes(
+        file: &H5File,
+        name: &str,
+        shape: [u64; 2],
+        chunk: [u64; 2],
+        largest: [u64; 2],
+    ) -> H5Dataset {
         let checksum = rust_hdf5::Filter {
             id: FILTER_FLETCHER32,
             flags: 0,
@@ -566,6 +696,7 @@ mod tests {
             name: None,
         };
         let dataset = file.new_dataset::<u8>().shape(shape).chunk(&chunk);
+        let dataset = dataset.max_shape(&largest.map(Some));
         let filters = FilterPipeline {
             filters: vec![checksum],
         };
@@ -617,36 +748,73 @@ mod tests {
                 };
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
-                let chunks = container.chunks(dataset, MAX_CHUNKS).unwrap();
-                assert_eq!(chunks.len(), 2 * usize::from(rows));
+                let mut left = 2 * u64::from(rows);
+                let chunks = container.chunks(dataset, &mut left).unwrap();
+                assert_eq!((chunks.len(), left), (2 * usize::from(rows), 0));
                 for (row, pair) in chunks.as_chunks::<2>().0.iter().enumerate() {
                     // Four bytes of checksum follow the values.
-                    let read = |chunk| container.read_chunk(chunk).unwrap();
+                    let read = |chunk| container.read_chunk(Option::unwrap(chunk)).unwrap();
                     assert_eq!(read(pair[0])[..3], [row as u8, 1, 2]);
                     assert_eq!(read(pair[1])[..2], [3, 4]);
                 }
-                let too_many = container.chunks(dataset, 2 * u64::from(rows) - 1);
+                let too_many = container.chunks(dataset, &mut (2 * u64::from(rows) - 1));
                 let problem = "the images have too many chunks";
                 assert_eq!(too_many.unwrap_err().0, problem);
             }
         }
     }
 
+    /// The chunk after a missing one keeps its place, also after a whole page or
+    /// block of the index that does not exist.
     #[test]
-    fn missing_chunks_are_named_in_every_version() {
+    fn missing_chunks_leave_their_place_empty_in_every_version() {
+        let cases = [
+            (1, 0..1),
+            (3, 0..3),
+            (3, 1..2),
+            (3, 2..3),
+            (2500, 900..2100),
+        ];
         for version in VERSIONS {
-            for (rows, written) in [(1_u64, 0), (3, 0), (3, 2), (2500, 1500)] {
+            for (rows, missing) in cases.clone() {
                 let write = |file: &H5File| {
                     let dataset = checked_bytes(file, "values", [rows, 3], [1, 3]);
-                    for row in (0..rows).filter(|&row| row != written) {
-                        dataset.write_chunk_at(&[row, 0], &[1, 2, 3]).unwrap();
+                    for row in (0..rows).filter(|row| !missing.contains(row)) {
+                        dataset
+                            .write_chunk_at(&[row, 0], &[row as u8, 2, 3])
+                            .unwrap();
                     }
                 };
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
-                let missing = container.chunks(dataset, MAX_CHUNKS).unwrap_err();
-                let problem = format!("image {written} or a part of it was never written");
-                assert_eq!(missing.0, problem, "{version:?} {rows}");
+                let chunks = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
+                assert_eq!(chunks.len() as u64, rows);
+                for (row, chunk) in (0..rows).zip(chunks) {
+                    let first = chunk.map(|chunk| container.read_chunk(chunk).unwrap()[0]);
+                    let expected = (!missing.contains(&row)).then_some(row as u8);
+                    assert_eq!(first, expected, "{version:?} {rows} {row}");
+                }
+            }
+        }
+    }
+
+    /// Such a file is not damaged.
+    #[test]
+    fn a_maxshape_larger_than_the_data_is_named_as_the_problem() {
+        for version in VERSIONS {
+            let write = |file: &H5File| {
+                let dataset = growing_bytes(file, "values", [2, 3], [1, 3], [5, 3]);
+                dataset.write_raw(&[1, 2, 3, 4, 5, 6]).unwrap();
+            };
+            let container = container(version, write, |_| {}).unwrap();
+            let dataset = container.dataset("/values").unwrap();
+            let chunks = container.chunks(dataset, &mut { MAX_CHUNKS });
+            if [LibverBound::Earliest, LibverBound::V18].contains(&version) {
+                assert_eq!(chunks.unwrap().len(), 2);
+            } else {
+                let problem = "a maxshape larger than the images is not supported \
+                               in this HDF5 version";
+                assert_eq!(chunks.unwrap_err().0, problem, "{version:?}");
             }
         }
     }
@@ -666,6 +834,7 @@ mod tests {
             assert!(problem.0.contains("checksum"), "{problem}");
         }
     }
+
     /// They need much more memory than the few bytes in the file.
     #[test]
     fn attributes_are_charged_with_the_memory_that_they_need() {
@@ -705,13 +874,17 @@ mod tests {
     }
 
     fn two_rows(damage: impl FnOnce(&mut Vec<u8>)) -> Unreadable {
+        two_rows_in(LibverBound::Earliest, damage)
+    }
+
+    fn two_rows_in(version: LibverBound, damage: impl FnOnce(&mut Vec<u8>)) -> Unreadable {
         let write = |file: &H5File| {
             let dataset = checked_bytes(file, "values", [2, 3], [1, 3]);
             dataset.write_raw(&[1, 2, 3, 4, 5, 6]).unwrap();
         };
-        let container = container(LibverBound::Earliest, write, damage).unwrap();
+        let container = container(version, write, damage).unwrap();
         let dataset = container.dataset("/values").unwrap();
-        container.chunks(dataset, MAX_CHUNKS).unwrap_err()
+        container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap_err()
     }
 
     #[test]
@@ -724,6 +897,15 @@ mod tests {
             bytes[address..][..8].copy_from_slice(&end.to_le_bytes());
         });
         assert_eq!(outside.0, "the index of the chunks is damaged");
+
+        // Only multiples of 1 row, 3 columns and 0 bytes are the start of a chunk.
+        for dimension in [1, 2] {
+            let beside = two_rows(|bytes| {
+                let offsets = node(bytes) + 24 + ENTRY_BYTES + 8;
+                bytes[offsets + 8 * dimension] = 1;
+            });
+            assert_eq!(beside.0, "the index of the chunks is damaged");
+        }
 
         // One row, but the second chunk stays and is also for the first row.
         let twice = two_rows(|bytes| {
@@ -748,5 +930,34 @@ mod tests {
             bytes[child..][..8].copy_from_slice(&(node as u64).to_le_bytes());
         });
         assert_eq!(contains_itself.0, "an HDF5 index is damaged");
+    }
+
+    /// Contradictions that the checksums of the newer versions cover.
+    #[test]
+    fn impossible_arrays_of_chunks_are_refused() {
+        const HEADER_BYTES: usize = 24;
+        let changed = |signature: &'static [u8], length: usize, at: usize, new: &'static [u8]| {
+            two_rows_in(LibverBound::V110, move |bytes| {
+                let block = &mut bytes[..];
+                let start = position(block, signature);
+                let (body, checksum) = block[start..][..length + 4].split_at_mut(length);
+                assert_eq!(*checksum, checksum_metadata(body).to_le_bytes());
+                body[at..][..new.len()].copy_from_slice(new);
+                checksum.copy_from_slice(&checksum_metadata(body).to_le_bytes());
+            })
+        };
+        let element_bytes = 8 + 2 + 4;
+        let elements = 14 + 2 * element_bytes;
+        let cases = [
+            ("fewer chunks", changed(b"FAHD", HEADER_BYTES, 8, &[1])),
+            ("larger pages", changed(b"FAHD", HEADER_BYTES, 7, &[17])),
+            (
+                "a size but no place",
+                changed(b"FADB", elements, 14, &[0xff; 8]),
+            ),
+        ];
+        for (case, problem) in cases {
+            assert_eq!(problem.0, "the index of the chunks is damaged", "{case}");
+        }
     }
 }
