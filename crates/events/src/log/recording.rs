@@ -1,8 +1,8 @@
 //! The evidence for one accepted recording.
 
 use super::session::{Conflict, agree};
-use crate::{AcknowledgementPhase, EventBody, FrameLoss, PerCamera, SegmentRef, Validity};
-use std::{mem, num::NonZeroU64};
+use crate::{AcknowledgementPhase, EventBody, EventId, FrameLoss, PerCamera, SegmentRef, Validity};
+use std::{mem, num::NonZeroU64, sync::Arc};
 
 /// What the events prove about a recording.
 ///
@@ -40,7 +40,7 @@ pub(super) struct Recording {
     pub number: usize,
     pub segment: SegmentRef,
     /// The frames that a whole capture has. Without known settings, it is disputed.
-    expected: Option<PerCamera<u64>>,
+    expected: Option<Arc<PerCamera<u64>>>,
     /// By [`Fact`].
     known: [bool; 5],
     /// A fact speaks against it.
@@ -61,19 +61,24 @@ enum Fact {
     Writing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum RecordingResult {
+/// How a recording ended, as far as its events prove it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingResult {
+    /// It is stored under its reserved path, and all evidence is there.
     Valid,
     /// It is stored as valid, but the events do not prove that.
     Unproven,
     /// It is stored, and an event speaks against it.
     Invalid,
+    /// The capture was cut off. What there is of it has the path of an unfinished
+    /// file.
     Incomplete,
+    /// It could not be stored.
     Failed,
 }
 
 impl Recording {
-    pub fn new(number: usize, segment: &SegmentRef, expected: Option<PerCamera<u64>>) -> Self {
+    pub fn new(number: usize, segment: &SegmentRef, expected: Option<Arc<PerCamera<u64>>>) -> Self {
         Self {
             number,
             segment: segment.clone(),
@@ -135,7 +140,7 @@ impl Recording {
             }
             EventBody::IntegrityFault(_) => self.doubt(),
             EventBody::CaptureComplete(event) => {
-                let expected = self.expected.as_ref();
+                let expected = self.expected.as_deref();
                 let is_whole = expected.is_none_or(|it| *it == event.frame_counts);
                 self.note(Fact::Captured, is_whole)
             }
@@ -221,8 +226,7 @@ impl Recording {
     }
 
     fn has_incomplete_path(&self, path: &str) -> Result<(), Conflict> {
-        let (stem, extension) = split_extension(self.segment.event_id.as_str());
-        let expected = format!("{stem}{INCOMPLETE}{extension}");
+        let expected = incomplete_path(&self.segment.event_id);
         agree(path == expected, Conflict::RecordingPath)
     }
 }
@@ -230,11 +234,20 @@ impl Recording {
 /// Comes before the extension of an unfinished recording.
 const INCOMPLETE: &str = ".incomplete";
 
-/// Whether a file of that name can be a recording and not an unfinished one.
-pub(super) fn is_recording_name(name: &str) -> bool {
-    matches!(split_extension(name), (stem, ".h5") if !stem.is_empty())
+/// The name of the file that a request reserves. Nothing if a file of that name
+/// cannot be a recording, or only an unfinished one.
+pub fn recording_name(id: &EventId) -> Option<&str> {
+    let (_, name) = split(id.as_str());
+    let is_usual = matches!(split_extension(name), (stem, ".h5") if !stem.is_empty())
         && !name.contains(INCOMPLETE)
-        && !name.contains('\0')
+        && !name.contains('\0');
+    is_usual.then_some(name)
+}
+
+/// Where the recorder stores what there is of a capture that was cut off.
+pub fn incomplete_path(id: &EventId) -> String {
+    let (stem, extension) = split_extension(id.as_str());
+    format!("{stem}{INCOMPLETE}{extension}")
 }
 
 /// The directory and the name in a path of the recorder. The text counts, not

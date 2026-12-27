@@ -5,7 +5,7 @@ use std::{
     fmt,
     num::NonZeroU64,
     ops::Deref,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -61,7 +61,8 @@ impl DeclaredSession {
     /// which becomes part of the canonical JSON and its hash.
     ///
     /// One directory must not give several hashes, so a path with `.`, `..` or
-    /// a superfluous slash is refused. Links are for the caller to resolve.
+    /// a superfluous slash is refused. Links are for the caller to resolve. The
+    /// path has the form of Unix on every system.
     pub fn with_directory(self, directory: &Path) -> Result<RequestedSession, ConfigError> {
         Session::new(self.settings, directory).map(RequestedSession)
     }
@@ -225,21 +226,19 @@ pub struct Session {
 impl Session {
     fn new(settings: Settings, directory: &Path) -> Result<Self, ConfigError> {
         let refuse = |problem| ConfigError::new("recording.directory", problem);
-        if !directory.is_absolute() {
-            return Err(refuse("must resolve to an absolute path"));
-        }
-        let climbs = directory
-            .components()
-            .any(|part| part == Component::ParentDir);
-        let normal: PathBuf = directory.components().collect();
-        if climbs || normal.as_os_str() != directory.as_os_str() {
+        let text = directory
+            .to_str()
+            .ok_or_else(|| refuse("must resolve to a UTF-8 path"))?;
+        // It is a path of the computer that records, whatever system reads it.
+        let inner = text
+            .strip_prefix('/')
+            .ok_or_else(|| refuse("must resolve to an absolute path"))?;
+        let mut names = inner.split('/').filter(|_| !inner.is_empty());
+        if names.any(|name| matches!(name, "" | "." | "..")) {
             return Err(refuse(
                 "must resolve to a path without ., .. or extra slashes",
             ));
         }
-        let text = directory
-            .to_str()
-            .ok_or_else(|| refuse("must resolve to a UTF-8 path"))?;
         if text.contains('\0') {
             return Err(refuse("must not contain a NUL character"));
         }
