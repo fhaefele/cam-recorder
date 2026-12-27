@@ -1,17 +1,18 @@
-//! Looking at the board and its cameras without changing a setting.
+//! Looking at the board and its cameras. No setting is written here.
 
 use basler_framegrabber::{
-    Camera, Error, Result,
-    parameter::{self as p, Limits, Number},
+    Camera, Error, Parameter,
+    parameter::{self as p, Number},
 };
 use cam_recorder_camera_protocol::{
-    BoardConnection, CameraState, FoundCamera, Inventory, SettingRange, SettingRanges,
-    TriggerRouting,
+    BoardConnection, CameraError, CameraState, CurrentSettings, Fact, FoundCamera, Inventory,
+    SettingRange, SettingRanges, TriggerRouting,
 };
-use cam_recorder_config::{CameraReadback, CameraSettings};
-use cam_recorder_model::{PixelFormat, ReadoutRegion};
 
-use crate::{driver, error::Channels, grabber::FrameGrabber};
+use crate::{
+    driver, error,
+    grabber::{FrameGrabber, Readable},
+};
 
 pub fn inventory(grabber: &impl FrameGrabber, connection: Option<BoardConnection>) -> Inventory {
     let mut cameras = grabber.cameras();
@@ -25,110 +26,124 @@ pub fn inventory(grabber: &impl FrameGrabber, connection: Option<BoardConnection
 }
 
 fn found(grabber: &impl FrameGrabber, camera: Camera) -> FoundCamera {
-    let state = state(grabber, camera.dma);
-    let link = grabber.read(camera.dma, p::LINK_CONFIGURATION_STATUS);
-    // The camera has no name yet, and the reader sees which one it is.
-    let error = |error| Channels::default().error(error);
+    let reader = Reader {
+        grabber,
+        camera: &camera,
+    };
+    let (link, state) = (reader.read(p::LINK_CONFIGURATION_STATUS), reader.state());
     FoundCamera {
-        serial: camera.serial,
-        model: camera.model,
         connector: driver::connector(camera.port),
         channel: camera.dma as u8,
-        link: link.map_err(error),
-        state: state.map_err(error),
+        link,
+        state,
+        serial: camera.serial,
+        model: camera.model,
     }
 }
 
-fn state(grabber: &impl FrameGrabber, channel: u32) -> Result<CameraState> {
-    let sensor_width = grabber.read(channel, p::SENSOR_WIDTH)? as f64;
-    let sensor_height = grabber.read(channel, p::SENSOR_HEIGHT)? as f64;
-    let pixels = |parameter, highest| {
-        let limits = grabber.limits(channel, parameter)?;
-        // The current region takes a part of the sensor away.
-        Ok::<_, Error>(SettingRange {
-            highest,
-            ..range(limits, |pixels: i64| pixels as f64)
-        })
-    };
-    let numbers = |parameter| {
-        let limits = grabber.limits(channel, parameter)?;
-        Ok::<_, Error>(range(limits, |number: f64| number))
-    };
-    let ranges = SettingRanges {
-        offset_x: pixels(p::OFFSET_X, sensor_width - 1.0)?,
-        offset_y: pixels(p::OFFSET_Y, sensor_height - 1.0)?,
-        width: pixels(p::WIDTH, sensor_width)?,
-        height: pixels(p::HEIGHT, sensor_height)?,
-        exposure_time_us: numbers(p::EXPOSURE_TIME)?,
-        gain_db: numbers(p::GAIN)?,
-        black_level: numbers(p::BLACK_LEVEL)?,
-        gamma: numbers(p::GAMMA)?,
-        frame_rate_hz: numbers(p::TRIGGER_OUTPUT_FREQUENCY)?,
-        pulse_width_us: numbers(p::PULSE_GENERATOR_WIDTH)?,
-    };
-    Ok(CameraState {
-        settings: read_back(grabber, channel)?,
-        limits: driver::limits(grabber, channel, grabber.read(channel, p::EXPOSURE_TIME)?)?,
-        ranges,
-        trigger: TriggerRouting {
-            area_trigger_mode: grabber.read(channel, p::AREA_TRIGGER_MODE)?.to_string(),
-            link_trigger_source: grabber.read(channel, p::LINK_TRIGGER_SOURCE)?.to_string(),
-            trigger_state: grabber.read(channel, p::TRIGGER_STATE)?.to_string(),
-            pulse_width_us: grabber.read(channel, p::PULSE_GENERATOR_WIDTH)?,
-        },
-    })
+/// Reads one camera and its channel.
+struct Reader<'a, G> {
+    grabber: &'a G,
+    camera: &'a Camera,
 }
 
-fn range<T: Number>(limits: Limits<T>, number: impl Fn(T) -> f64) -> SettingRange {
-    SettingRange {
-        lowest: number(limits.min),
-        highest: number(limits.max),
-        step: limits.increment.map(number),
+impl<G: FrameGrabber> Reader<'_, G> {
+    fn state(&self) -> Fact<CameraState> {
+        // Every camera has a width. Without an answer to this, each of the many others could
+        // take until its time limit, and the search has only a short time for all cameras.
+        let width = self.pixels(p::WIDTH)?;
+        let settings = CurrentSettings {
+            offset_x: self.pixels(p::OFFSET_X),
+            offset_y: self.pixels(p::OFFSET_Y),
+            width: Ok(width),
+            height: self.pixels(p::HEIGHT),
+            pixel_format: self.name(p::PIXEL_FORMAT),
+            exposure_time_us: self.read(p::EXPOSURE_TIME),
+            gain_db: self.read(p::GAIN),
+            black_level: self.read(p::BLACK_LEVEL),
+            gamma: self.read(p::GAMMA),
+            reverse_horizontal: self.read(p::REVERSE_X),
+            reverse_vertical: self.read(p::REVERSE_Y),
+        };
+        let limits = settings.exposure_time_us.clone().and_then(|exposure_us| {
+            driver::limits(self.grabber, self.camera.dma, exposure_us)
+                .map_err(|error| self.error(error))
+        });
+        let sensor_width = self.read(p::SENSOR_WIDTH);
+        let sensor_height = self.read(p::SENSOR_HEIGHT);
+        Ok(CameraState {
+            settings,
+            limits,
+            ranges: SettingRanges {
+                offset_x: self.pixel_range(p::OFFSET_X, &sensor_width, 1),
+                offset_y: self.pixel_range(p::OFFSET_Y, &sensor_height, 1),
+                width: self.pixel_range(p::WIDTH, &sensor_width, 0),
+                height: self.pixel_range(p::HEIGHT, &sensor_height, 0),
+                exposure_time_us: self.range(p::EXPOSURE_TIME),
+                gain_db: self.range(p::GAIN),
+                black_level: self.range(p::BLACK_LEVEL),
+                gamma: self.range(p::GAMMA),
+                frame_rate_hz: self.range(p::TRIGGER_OUTPUT_FREQUENCY),
+                pulse_width_us: self.range(p::PULSE_GENERATOR_WIDTH),
+            },
+            trigger: TriggerRouting {
+                area_trigger_mode: self.name(p::AREA_TRIGGER_MODE),
+                link_trigger_source: self.name(p::LINK_TRIGGER_SOURCE),
+                trigger_state: self.name(p::TRIGGER_STATE),
+                pulse_width_us: self.read(p::PULSE_GENERATOR_WIDTH),
+            },
+        })
     }
-}
 
-/// The settings in effect, or the reason why they cannot describe a recording.
-fn read_back(
-    grabber: &impl FrameGrabber,
-    channel: u32,
-) -> Result<std::result::Result<CameraReadback, String>> {
-    let read = |parameter| grabber.read(channel, parameter);
-    let [x, y, width, height] = [
-        read(p::OFFSET_X)?,
-        read(p::OFFSET_Y)?,
-        read(p::WIDTH)?,
-        read(p::HEIGHT)?,
-    ]
-    .map(|pixels| u64::try_from(pixels).unwrap_or(0));
-    let format = grabber.read(channel, p::PIXEL_FORMAT)?;
-    let settings = |readout_region| {
-        Ok::<_, Error>(CameraSettings {
-            readout_region,
-            exposure_time_us: grabber.read(channel, p::EXPOSURE_TIME)?,
-            gain_db: grabber.read(channel, p::GAIN)?,
-            black_level: grabber.read(channel, p::BLACK_LEVEL)?,
-            gamma: grabber.read(channel, p::GAMMA)?,
-            reverse_horizontal: grabber.read(channel, p::REVERSE_X)?,
-            reverse_vertical: grabber.read(channel, p::REVERSE_Y)?,
+    fn error(&self, error: Error) -> CameraError {
+        error::of_found(self.camera, error)
+    }
+
+    fn read<T: Readable, A>(&self, parameter: Parameter<T, A>) -> Fact<T::Reading> {
+        let value = self.grabber.read(self.camera.dma, parameter);
+        value.map_err(|error| self.error(error))
+    }
+
+    fn name<T: Readable<Reading: ToString>>(&self, parameter: Parameter<T>) -> Fact<String> {
+        self.read(parameter).map(|value| value.to_string())
+    }
+
+    fn pixels(&self, parameter: Parameter<i64>) -> Fact<u64> {
+        let pixels = self.read(parameter)?;
+        u64::try_from(pixels).map_err(|_| {
+            let (name, serial) = (parameter.name(), &self.camera.serial);
+            CameraError::failed(format_args!("camera {serial} reports the {name} {pixels}"))
         })
-    };
-    let region = match ReadoutRegion::new(x, y, width, height) {
-        Ok(region) => region,
-        Err(error) => return Ok(Err(error.to_string())),
-    };
-    let Some(pixel_format) = format.clone().known().map(of_model) else {
-        return Ok(Err(format!("pixel format {format} is not supported")));
-    };
-    Ok(Ok(CameraReadback {
-        pixel_format,
-        settings: settings(region)?,
-    }))
-}
+    }
 
-fn of_model(format: p::PixelFormat) -> PixelFormat {
-    match format {
-        p::PixelFormat::Mono8 => PixelFormat::Mono8,
-        p::PixelFormat::Mono10 => PixelFormat::Mono10,
-        p::PixelFormat::Mono12 => PixelFormat::Mono12,
+    fn range(&self, parameter: Parameter<f64>) -> Fact<SettingRange> {
+        self.limits(parameter, |number| number)
+    }
+
+    /// The current region takes a part of the sensor away from the highest value, so it comes
+    /// from the size of the sensor.
+    fn pixel_range(
+        &self,
+        parameter: Parameter<i64>,
+        sensor: &Fact<i64>,
+        less: i64,
+    ) -> Fact<SettingRange> {
+        let highest = (sensor.clone()? - less) as f64;
+        let range = self.limits(parameter, |pixels| pixels as f64)?;
+        Ok(SettingRange { highest, ..range })
+    }
+
+    fn limits<T: Number + 'static>(
+        &self,
+        parameter: Parameter<T>,
+        number: impl Fn(T) -> f64,
+    ) -> Fact<SettingRange> {
+        let limits = self.grabber.limits(self.camera.dma, parameter);
+        let limits = limits.map_err(|error| self.error(error))?;
+        Ok(SettingRange {
+            lowest: number(limits.min),
+            highest: number(limits.max),
+            step: limits.increment.map(number),
+        })
     }
 }

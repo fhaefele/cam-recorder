@@ -1,9 +1,9 @@
 //! Errors of the library in the words of the recorder.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Display};
 
 use basler_framegrabber::{
-    Error,
+    Camera, Error,
     parameter::{FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1},
 };
 use cam_recorder_camera_protocol::{CameraError, FailedImage, ImageStatus};
@@ -84,15 +84,32 @@ impl Channels {
     }
 
     /// The other texts name a camera only by its channel.
-    fn name_channels(&self, mut text: String) -> String {
-        for (channel, camera) in &self.0 {
-            text = text.replace(
-                &format!("DMA channel {channel}"),
-                &format!("{camera} (DMA channel {channel})"),
-            );
-        }
-        text
+    fn name_channels(&self, text: String) -> String {
+        let cameras = self.0.iter();
+        cameras.fold(text, |text, (&channel, camera)| {
+            name_channel(&text, channel, camera)
+        })
     }
+}
+
+/// An error in reading a camera that has no name yet, only its serial number.
+pub fn of_found(camera: &Camera, error: Error) -> CameraError {
+    let name = format!("camera {}", camera.serial);
+    match error {
+        Error::Unreadable {
+            parameter, fault, ..
+        } => CameraError::failed(format_args!(
+            "could not read {name} parameter {parameter}: {fault}"
+        )),
+        other => CameraError::failed(name_channel(&other.to_string(), camera.dma, &name)),
+    }
+}
+
+fn name_channel(text: &str, channel: u32, camera: impl Display) -> String {
+    text.replace(
+        &format!("DMA channel {channel}"),
+        &format!("{camera} (DMA channel {channel})"),
+    )
 }
 
 fn image_facts(error: &Error) -> (Option<u64>, ImageStatus, Option<i32>) {

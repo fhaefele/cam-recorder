@@ -49,6 +49,8 @@ pub struct State {
     pub calls: Vec<String>,
     /// The number of a call, and what goes wrong with it.
     pub trouble: Option<(usize, Trouble)>,
+    /// Every call for these fails.
+    pub unreadable: Vec<(u32, &'static str)>,
     values: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
     ranges: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
     pub images: BTreeMap<u32, VecDeque<Frame>>,
@@ -73,6 +75,20 @@ pub fn fault(message: &str) -> Fault {
         library: Library::Fglib5,
         code: -7,
         message: message.to_owned(),
+    }
+}
+
+pub struct Unlisted(Value);
+
+impl From<i64> for Unlisted {
+    fn from(number: i64) -> Self {
+        Self(Value::Int(number))
+    }
+}
+
+impl From<&str> for Unlisted {
+    fn from(text: &str) -> Self {
+        Self(Value::Text(text.to_owned()))
     }
 }
 
@@ -154,6 +170,7 @@ impl Fake {
             open_error: None,
             calls: Vec::new(),
             trouble: None,
+            unreadable: Vec::new(),
             values: BTreeMap::new(),
             ranges: BTreeMap::new(),
             images: BTreeMap::new(),
@@ -187,6 +204,20 @@ impl Fake {
         self.state()
             .values
             .insert((channel, parameter.name()), value);
+    }
+
+    /// A value that the library does not know.
+    pub fn put_unlisted<T, A>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T, A>,
+        value: impl Into<Unlisted>,
+    ) where
+        T: Readable<Reading = Reading<T>>,
+    {
+        let value = Reading::<T>::Unlisted(value.into().0);
+        let key = (channel, parameter.name());
+        self.state().values.insert(key, Box::new(value));
     }
 
     pub fn put_range<T: Number + Send + 'static>(
@@ -253,6 +284,10 @@ impl State {
     fn get<T: Readable>(&self, channel: u32, name: &'static str) -> Option<T::Reading> {
         let value = self.values.get(&(channel, name))?;
         value.downcast_ref::<T::Reading>().cloned()
+    }
+
+    fn is_unreadable(&self, channel: u32, name: &'static str) -> bool {
+        self.unreadable.contains(&(channel, name))
     }
 
     /// Whether this output cannot be put to ground.
@@ -346,7 +381,8 @@ impl FrameGrabber for Fake {
 
     fn read<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>) -> Result<T::Reading> {
         let trouble = self.call(format!("read {channel} {}", parameter.name()));
-        let value = self.get(channel, parameter);
+        let is_unreadable = self.state().is_unreadable(channel, parameter.name());
+        let value = self.get(channel, parameter).filter(|_| !is_unreadable);
         match (trouble, value) {
             (Some(Trouble::Error), _) | (_, None) => Err(Error::Unreadable {
                 channel,
@@ -415,6 +451,7 @@ impl FrameGrabber for Fake {
         let trouble = self.call(format!("limits {channel} {name}"));
         let state = self.state();
         let limits = state.ranges.get(&(channel, name));
+        let limits = limits.filter(|_| !state.is_unreadable(channel, name));
         let limits = limits.and_then(|limits| limits.downcast_ref::<Limits<T>>());
         match (trouble, limits) {
             (None, Some(&limits)) => Ok(limits),

@@ -1,7 +1,5 @@
 //! What is installed, for a command that looks at it and records nothing.
 
-use cam_recorder_config::CameraReadback;
-
 use crate::{
     BoardConnection, BoardFacts, CameraError, CameraLimits, PciLink, ReleaseReport, wire_struct,
 };
@@ -38,54 +36,82 @@ pub struct FoundCamera {
     /// The errors that a camera has counted on its link are not here. Their number alone
     /// says nothing, see [`LinkErrorRise`](crate::LinkErrorRise).
     pub link: Result<String, CameraError>,
-    /// Another camera than the supported ones may lack some of it, which is no
-    /// reason to hide it.
+    /// An error only if the camera does not answer.
     pub state: Result<CameraState, CameraError>,
 }
 
-/// How a camera and its channel are set, which looking does not change.
+/// Something that a camera or its channel tells. One that cannot be read says nothing about
+/// the others.
+pub type Fact<T> = Result<T, CameraError>;
+
+/// What a camera and its channel tell while a search has the board open.
+///
+/// This need not be what the last recording has used. An exposure below 121 us was 121 us
+/// after the board had been closed and opened again, and longer ones had stayed. The settings
+/// of the channel are the defaults of the vendor after each opening.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraState {
-    /// The current settings, or why no recording can have them.
-    pub settings: Result<CameraReadback, String>,
+    pub settings: CurrentSettings,
     /// For exactly these settings.
-    pub limits: CameraLimits,
+    pub limits: Fact<CameraLimits>,
     pub ranges: SettingRanges,
     pub trigger: TriggerRouting,
 }
 
-/// What can be set. Region and offsets have the range of the whole sensor, whatever
-/// the current region leaves.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Another program can leave settings here that no recording can have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurrentSettings {
+    pub offset_x: Fact<u64>,
+    pub offset_y: Fact<u64>,
+    pub width: Fact<u64>,
+    pub height: Fact<u64>,
+    /// The name that the camera uses, also if the format is not supported.
+    pub pixel_format: Fact<String>,
+    pub exposure_time_us: Fact<f64>,
+    pub gain_db: Fact<f64>,
+    pub black_level: Fact<f64>,
+    pub gamma: Fact<f64>,
+    pub reverse_horizontal: Fact<bool>,
+    pub reverse_vertical: Fact<bool>,
+}
+
+/// The ends of each setting, whatever the current region leaves. A value between them can
+/// still be refused: the offsets end at the last pixel of the sensor, but offset and size
+/// together must fit on it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SettingRanges {
-    pub offset_x: SettingRange,
-    pub offset_y: SettingRange,
-    pub width: SettingRange,
-    pub height: SettingRange,
-    pub exposure_time_us: SettingRange,
-    pub gain_db: SettingRange,
-    pub black_level: SettingRange,
-    pub gamma: SettingRange,
-    pub frame_rate_hz: SettingRange,
-    pub pulse_width_us: SettingRange,
+    pub offset_x: Fact<SettingRange>,
+    pub offset_y: Fact<SettingRange>,
+    pub width: Fact<SettingRange>,
+    pub height: Fact<SettingRange>,
+    pub exposure_time_us: Fact<SettingRange>,
+    pub gain_db: Fact<SettingRange>,
+    pub black_level: Fact<SettingRange>,
+    pub gamma: Fact<SettingRange>,
+    /// That of the board. It says nothing about the camera, see [`CameraState::limits`].
+    pub frame_rate_hz: Fact<SettingRange>,
+    pub pulse_width_us: Fact<SettingRange>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SettingRange {
     pub lowest: f64,
     pub highest: f64,
-    /// Distance between two values, or `None` if every value is possible.
+    /// Distance between two values, or `None` if the camera does not tell it. It can still
+    /// round a value then.
     pub step: Option<f64>,
 }
 
-/// The names are those of the vendor.
+/// How the channel is set after the board was opened, which resets it. The names are those of
+/// the vendor, or a number if the library has no name for the value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TriggerRouting {
-    pub area_trigger_mode: String,
-    pub link_trigger_source: String,
+    pub area_trigger_mode: Fact<String>,
+    /// Usually `0`, the default. Each camera listens to the generator of its own channel then.
+    pub link_trigger_source: Fact<String>,
     /// Always stopped, because opening the board does that.
-    pub trigger_state: String,
-    pub pulse_width_us: f64,
+    pub trigger_state: Fact<String>,
+    pub pulse_width_us: Fact<f64>,
 }
 
 wire_struct!(Discovery { found, released });
@@ -107,6 +133,19 @@ wire_struct!(CameraState {
     limits,
     ranges,
     trigger,
+});
+wire_struct!(CurrentSettings {
+    offset_x,
+    offset_y,
+    width,
+    height,
+    pixel_format,
+    exposure_time_us,
+    gain_db,
+    black_level,
+    gamma,
+    reverse_horizontal,
+    reverse_vertical,
 });
 wire_struct!(SettingRanges {
     offset_x,

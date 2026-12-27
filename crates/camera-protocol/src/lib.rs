@@ -50,7 +50,8 @@ pub use capacity::{
 pub use framing::{MAX_MESSAGE_BYTES, MessageReader, MessageTooLong, ReadError, encode, send_all};
 pub use hello::{Hello, VERSION, WrongHello};
 pub use inventory::{
-    CameraState, Discovery, FoundCamera, Inventory, SettingRange, SettingRanges, TriggerRouting,
+    CameraState, CurrentSettings, Discovery, Fact, FoundCamera, Inventory, SettingRange,
+    SettingRanges, TriggerRouting,
 };
 pub use messages::{
     BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,

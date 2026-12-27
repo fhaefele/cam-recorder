@@ -8,8 +8,9 @@ use basler_framegrabber::{
 };
 use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, OpenFailure};
 use cam_recorder_camera_protocol::{
-    BoardConnection, CameraCounters, CameraError, CounterReading, ImageStatus, OpenRequest, Opened,
-    PciLink, ReleaseReport, RequestedCamera, SettingRange,
+    BoardConnection, CameraCounters, CameraError, CameraState, CounterReading, CurrentSettings,
+    Fact, ImageStatus, OpenRequest, Opened, PciLink, ReleaseReport, RequestedCamera, SettingRange,
+    SettingRanges, TriggerRouting,
 };
 use cam_recorder_config::{CameraSettings, Hardware};
 use cam_recorder_model::{
@@ -496,8 +497,8 @@ fn installed() -> Fake {
             fake.put_range(channel, parameter, (lowest, lowest + 5.0, None));
         }
         fake.put(channel, p::AREA_TRIGGER_MODE, p::AreaTriggerMode::Generator);
-        let source = p::LinkTriggerSource(p::Generator::of_channel(channel).unwrap());
-        fake.put(channel, p::LINK_TRIGGER_SOURCE, source);
+        // What a real board has after it was opened.
+        fake.put_unlisted(channel, p::LINK_TRIGGER_SOURCE, 0);
     }
     fake
 }
@@ -533,55 +534,74 @@ fn a_search_reads_all_cameras_and_changes_none() {
     assert_eq!(inventory.cameras[0].link, Ok("CXP12_X3".to_owned()));
 
     let state = inventory.cameras[0].state.as_ref().unwrap();
-    let settings = state.settings.as_ref().unwrap();
-    assert_eq!(settings.pixel_format, PixelFormat::Mono10);
-    let settings = &settings.settings;
-    assert_eq!(settings.readout_region.to_array(), [16, 32, 1024, 768]);
-    assert_eq!((settings.exposure_time_us, settings.gamma), (501.0, 531.0));
-    assert_eq!(
-        (state.limits.sensor_hz, state.limits.link_hz),
-        (260.0, 240.0)
-    );
-    let shown = |range: SettingRange| (range.lowest, range.highest, range.step);
+    let expected = CurrentSettings {
+        offset_x: Ok(16),
+        offset_y: Ok(32),
+        width: Ok(1024),
+        height: Ok(768),
+        pixel_format: Ok("Mono10".to_owned()),
+        exposure_time_us: Ok(501.0),
+        gain_db: Ok(511.0),
+        black_level: Ok(521.0),
+        gamma: Ok(531.0),
+        reverse_horizontal: Ok(false),
+        reverse_vertical: Ok(true),
+    };
+    assert_eq!(state.settings, expected);
+    let limits = state.limits.as_ref().unwrap();
+    assert_eq!((limits.sensor_hz, limits.link_hz), (260.0, 240.0));
+    assert_eq!((limits.exposure_us, limits.readout_us), (501.0, 4_700.0));
+    let shown = |range: &Fact<SettingRange>| {
+        let range = range.as_ref().unwrap();
+        (range.lowest, range.highest, range.step)
+    };
     let ranges = &state.ranges;
     // The whole sensor, and not what the current region leaves.
-    assert_eq!(shown(ranges.offset_x), (0.0, 2447.0, Some(4.0)));
-    assert_eq!(shown(ranges.offset_y), (0.0, 2047.0, Some(2.0)));
-    assert_eq!(shown(ranges.width), (8.0, 2448.0, Some(4.0)));
-    assert_eq!(shown(ranges.height), (6.0, 2048.0, Some(2.0)));
+    assert_eq!(shown(&ranges.offset_x), (0.0, 2447.0, Some(4.0)));
+    assert_eq!(shown(&ranges.offset_y), (0.0, 2047.0, Some(2.0)));
+    assert_eq!(shown(&ranges.width), (8.0, 2448.0, Some(4.0)));
+    assert_eq!(shown(&ranges.height), (6.0, 2048.0, Some(2.0)));
     for (range, lowest) in [
-        (ranges.exposure_time_us, 500.0),
-        (ranges.gain_db, 510.0),
-        (ranges.black_level, 520.0),
-        (ranges.gamma, 530.0),
-        (ranges.frame_rate_hz, 540.0),
-        (ranges.pulse_width_us, 550.0),
+        (&ranges.exposure_time_us, 500.0),
+        (&ranges.gain_db, 510.0),
+        (&ranges.black_level, 520.0),
+        (&ranges.gamma, 530.0),
+        (&ranges.frame_rate_hz, 540.0),
+        (&ranges.pulse_width_us, 550.0),
     ] {
         assert_eq!(shown(range), (lowest, lowest + 5.0, None));
     }
-    assert_eq!(state.trigger.area_trigger_mode, "Generator");
-    assert_eq!(state.trigger.trigger_state, "SyncStop");
-    assert_eq!(state.trigger.pulse_width_us, 551.0);
+    let expected = TriggerRouting {
+        area_trigger_mode: Ok("Generator".to_owned()),
+        link_trigger_source: Ok("0".to_owned()),
+        trigger_state: Ok("SyncStop".to_owned()),
+        pulse_width_us: Ok(551.0),
+    };
+    assert_eq!(state.trigger, expected);
 }
 
 #[test]
 fn a_search_shows_what_it_can() {
-    // One camera cannot be read, and the kernel says nothing about the board.
+    // One camera does not answer, and the kernel says nothing about the board.
     let fake = installed();
     fake.state().connection = None;
-    let first = "read 2 SensorWidth";
-    let _ = Driver::new(fake.clone()).discover();
-    let calls = fake.state().calls.clone();
-    let number = calls.iter().position(|call| call == first).unwrap();
-    let fake = installed();
-    fake.state().connection = None;
-    fake.state().trouble = Some((number, Trouble::Error));
+    fake.state().unreadable = vec![(2, p::WIDTH.name())];
     let discovery = Driver::new(fake.clone()).discover();
     assert!(discovery.released.unwrap().outputs_are_safe());
     let inventory = discovery.found.unwrap();
     assert_eq!(inventory.connection, None);
     let error = inventory.cameras[0].state.as_ref().unwrap_err();
-    assert!(error.to_string().contains("SensorWidth"), "{error}");
+    let error = error.to_string();
+    let expected = "could not read camera 32 parameter Width: ";
+    assert!(error.starts_with(expected), "{error}");
+    let reads = fake
+        .state()
+        .calls
+        .iter()
+        .filter(|call| call.starts_with("read 2 "))
+        .count();
+    // Each further one could take long.
+    assert_eq!(reads, 2);
     assert!(inventory.cameras[1].state.is_ok());
 
     // No camera at all is no error, a board that does not open is.
@@ -592,6 +612,56 @@ fn a_search_shows_what_it_can() {
     fake.state().open_error = Some((Error::BoardInUse, OutputState::Untouched));
     let discovery = Driver::new(fake).discover();
     assert!(discovery.found.is_err() && discovery.released.is_none());
+}
+
+/// Another program or another model can leave a camera like this.
+#[test]
+fn a_fact_that_cannot_be_read_hides_no_other() {
+    let look = |fake: Fake| {
+        let found = Driver::new(fake).discover().found.unwrap();
+        let [camera, _] = <[_; 2]>::try_from(found.cameras).unwrap();
+        camera.state.unwrap()
+    };
+    let good = look(installed());
+
+    let fake = installed();
+    fake.state().unreadable = vec![(2, p::GAMMA.name())];
+    let state = look(fake);
+    assert!(state.settings.gamma.is_err() && state.ranges.gamma.is_err());
+    let settings = CurrentSettings {
+        gamma: good.settings.gamma.clone(),
+        ..state.settings
+    };
+    let ranges = SettingRanges {
+        gamma: good.ranges.gamma.clone(),
+        ..state.ranges
+    };
+    assert_eq!(
+        CameraState {
+            settings,
+            ranges,
+            ..state
+        },
+        good
+    );
+
+    let fake = installed();
+    fake.state().unreadable = vec![(2, p::SENSOR_WIDTH.name())];
+    let state = look(fake);
+    assert!(state.ranges.offset_x.is_err() && state.ranges.width.is_err());
+    assert_eq!(state.ranges.height, good.ranges.height);
+    assert_eq!(state.settings, good.settings);
+
+    let fake = installed();
+    fake.put_unlisted(2, p::PIXEL_FORMAT, "BayerRG8");
+    let state = look(fake);
+    assert_eq!(state.settings.pixel_format, Ok("BayerRG8".to_owned()));
+    let pixel_format = good.settings.pixel_format.clone();
+    let settings = CurrentSettings {
+        pixel_format,
+        ..state.settings
+    };
+    assert_eq!(settings, good.settings);
 }
 
 #[test]

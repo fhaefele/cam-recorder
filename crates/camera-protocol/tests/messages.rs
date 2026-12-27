@@ -5,8 +5,8 @@ use std::{
 use cam_recorder_camera_protocol::{
     BoardConnection, BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts,
     CameraLimits, CameraState, CaptureEnd, CaptureFault, CaptureStart, CompletedGroup,
-    CounterReading, CounterReport, Deliveries, Discovery, ExitReason, FailedImage, FoundCamera,
-    Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample, Inventory,
+    CounterReading, CounterReport, CurrentSettings, Deliveries, Discovery, ExitReason, FailedImage,
+    FoundCamera, Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample, Inventory,
     LinkErrorRise, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened, PciLink,
     PulseReading, QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema,
     SettingRange, SettingRanges, StartCapture, StopCapture, Switched, ToCameras, TriggerRouting,
@@ -281,20 +281,32 @@ fn inventory() -> Inventory {
     let mut number = 300.0;
     let mut range = |step: Option<f64>| {
         number += 2.0;
-        SettingRange {
+        Ok(SettingRange {
             lowest: number,
             highest: number + 1.0,
             step,
-        }
+        })
     };
     let state = CameraState {
-        settings: Err("another format".to_owned()),
-        limits: CameraLimits {
+        settings: CurrentSettings {
+            offset_x: Ok(211),
+            offset_y: Ok(212),
+            width: Ok(213),
+            height: Ok(214),
+            pixel_format: Ok("format".to_owned()),
+            exposure_time_us: Ok(215.0),
+            gain_db: Ok(216.0),
+            black_level: Ok(217.0),
+            gamma: Err(CameraError::Failed("no gamma".to_owned())),
+            reverse_horizontal: Ok(false),
+            reverse_vertical: Ok(true),
+        },
+        limits: Ok(CameraLimits {
             sensor_hz: 201.0,
             link_hz: 202.0,
             exposure_us: 203.0,
             readout_us: 204.0,
-        },
+        }),
         ranges: SettingRanges {
             offset_x: range(Some(4.0)),
             offset_y: range(None),
@@ -308,10 +320,10 @@ fn inventory() -> Inventory {
             pulse_width_us: range(None),
         },
         trigger: TriggerRouting {
-            area_trigger_mode: "mode".to_owned(),
-            link_trigger_source: "source".to_owned(),
-            trigger_state: "state".to_owned(),
-            pulse_width_us: 205.0,
+            area_trigger_mode: Ok("mode".to_owned()),
+            link_trigger_source: Ok("source".to_owned()),
+            trigger_state: Ok("state".to_owned()),
+            pulse_width_us: Ok(205.0),
         },
     };
     let camera = |connector, state| FoundCamera {
@@ -416,7 +428,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (11, 15_531_307_428_362_033_540, 13_823_431_868_670_074_847),
+        (11, 14_875_896_098_635_287_274, 3_436_503_647_112_277_755),
         "{structure}"
     );
 }

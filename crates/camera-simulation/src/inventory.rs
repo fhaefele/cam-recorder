@@ -1,9 +1,8 @@
 use cam_recorder_camera_protocol::{
-    BoardConnection, BoardFacts, CameraLimits, CameraState, FoundCamera, Inventory, PciLink,
-    SettingRange, SettingRanges, TriggerRouting,
+    BoardConnection, BoardFacts, CameraLimits, CameraState, CurrentSettings, FoundCamera,
+    Inventory, PciLink, SettingRange, SettingRanges, TriggerRouting,
 };
-use cam_recorder_config::{CameraReadback, CameraSettings};
-use cam_recorder_model::{PixelFormat, ReadoutRegion};
+use cam_recorder_model::PixelFormat;
 
 use crate::readout_us;
 
@@ -35,24 +34,12 @@ pub fn inventory() -> Inventory {
 fn camera(connector: u8) -> FoundCamera {
     let exposure_us = 1000.0;
     let readout_us = readout_us(HEIGHT);
-    // The whole sensor is a valid region.
-    let region = ReadoutRegion::new(0, 0, WIDTH, HEIGHT).map_err(|error| error.to_string());
-    let settings = region.map(|readout_region| CameraReadback {
-        pixel_format: PixelFormat::Mono8,
-        settings: CameraSettings {
-            readout_region,
-            exposure_time_us: exposure_us,
-            gain_db: 0.0,
-            black_level: 0.0,
-            gamma: 1.0,
-            reverse_horizontal: false,
-            reverse_vertical: false,
-        },
-    });
-    let range = |lowest, highest, step| SettingRange {
-        lowest,
-        highest,
-        step,
+    let range = |lowest, highest, step| {
+        Ok(SettingRange {
+            lowest,
+            highest,
+            step,
+        })
     };
     let (width, height) = (WIDTH as f64, HEIGHT as f64);
     FoundCamera {
@@ -62,13 +49,25 @@ fn camera(connector: u8) -> FoundCamera {
         channel: connector - 1,
         link: Ok("simulated".to_owned()),
         state: Ok(CameraState {
-            settings,
-            limits: CameraLimits {
+            settings: CurrentSettings {
+                offset_x: Ok(0),
+                offset_y: Ok(0),
+                width: Ok(WIDTH),
+                height: Ok(HEIGHT),
+                pixel_format: Ok(PixelFormat::Mono8.name().to_owned()),
+                exposure_time_us: Ok(exposure_us),
+                gain_db: Ok(0.0),
+                black_level: Ok(0.0),
+                gamma: Ok(1.0),
+                reverse_horizontal: Ok(false),
+                reverse_vertical: Ok(false),
+            },
+            limits: Ok(CameraLimits {
                 sensor_hz: 1e6 / readout_us,
                 link_hz: 1.25e6 / readout_us,
                 exposure_us,
                 readout_us,
-            },
+            }),
             ranges: SettingRanges {
                 offset_x: range(0.0, width - 1.0, Some(4.0)),
                 offset_y: range(0.0, height - 1.0, Some(4.0)),
@@ -82,10 +81,10 @@ fn camera(connector: u8) -> FoundCamera {
                 pulse_width_us: range(0.1, 1e6, None),
             },
             trigger: TriggerRouting {
-                area_trigger_mode: "Generator".to_owned(),
-                link_trigger_source: "Simulated".to_owned(),
-                trigger_state: "Stopped".to_owned(),
-                pulse_width_us: 100.0,
+                area_trigger_mode: Ok("Generator".to_owned()),
+                link_trigger_source: Ok("Simulated".to_owned()),
+                trigger_state: Ok("Stopped".to_owned()),
+                pulse_width_us: Ok(100.0),
             },
         }),
     }
