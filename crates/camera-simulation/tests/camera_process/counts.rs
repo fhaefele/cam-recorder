@@ -979,6 +979,47 @@ fn the_last_counts_contain_an_image_that_cannot_be_used() {
     }
 }
 
+/// The driver does not say whether such an error was an image. If the camera has skipped a
+/// pulse before, counting it makes the counts agree although one image is missing.
+#[test]
+fn counts_with_a_failed_image_without_a_number_are_not_settled() {
+    let (camera, pulse, taken) = (Camera1, 4, 8);
+    let fail = Fault::Fail("no buffer".to_owned());
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![Incident::SkippedPulse { camera, pulse }],
+        faults: vec![PlannedFault::new(Step::WaitImage { camera, taken }, fail)],
+        ..Script::default()
+    });
+    let pool = recorder.capture(&request(2), 7, START);
+    let mut has_started = false;
+    let fault = loop {
+        match recorder.next() {
+            FromCameras::Fault(fault) => break fault,
+            FromCameras::Group(group) => drop(accept(&pool, group)),
+            FromCameras::Started(result) => has_started = result.is_ok(),
+            other => panic!("unexpected {other:?}"),
+        }
+        if has_started {
+            recorder.grant(&pool);
+        }
+    };
+    let numbers: Vec<_> = fault
+        .images()
+        .map(|(of, image)| (of, image.number))
+        .collect();
+    assert_eq!(numbers, [(camera, None)]);
+    let begin = Instant::now();
+    let (_, end) = stop(&mut recorder, &pool);
+    // Waiting any longer would not make them any more certain.
+    assert!(begin.elapsed() < STOP.limit / 2, "{:?}", begin.elapsed());
+    for counted in end.boundaries.later.cameras.values() {
+        assert_eq!(counted.received, pulses(&end));
+        assert_eq!(counted.queued, Ok(0));
+    }
+    assert!(!end.boundaries.settled());
+    close(recorder);
+}
+
 /// Nothing but the counts says when a failed image came, so each one is in a message.
 #[test]
 fn a_fault_names_every_image_of_the_group_that_failed() {

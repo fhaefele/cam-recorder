@@ -244,6 +244,9 @@ pub struct QuietBoundaries {
     /// Whether every image that the driver has given away is in the later reading.
     /// At a stop it comes after the last group was sent. `false` if the capture still
     /// had an image in hand when the time was over, and then the counts are not final.
+    /// Also `false` after a [failed image without a number](FailedImage::number). It is
+    /// counted, but the driver did not say whether there was an image, so the counts of its
+    /// capture prove nothing.
     pub is_complete: bool,
     /// Whether each camera has as many images as pulses were counted since the start, with
     /// those that cannot be used and those that the driver lost, or
@@ -344,7 +347,9 @@ pub enum Frame {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedImage {
-    /// See [`FrameFacts::number`]. `None` if the driver did not tell.
+    /// See [`FrameFacts::number`]. `None` if the driver did not tell. The error may then have
+    /// been no image at all, so the counts of the capture never
+    /// [settle](QuietBoundaries::settled).
     pub number: Option<u64>,
     pub status: ImageStatus,
     /// Of the vendor's library.

@@ -87,6 +87,8 @@ struct Context<C: Cameras> {
 #[derive(Debug)]
 struct Sent {
     images: BTreeMap<CameraName, Delivered>,
+    /// An image without a number was counted, which may have been none.
+    is_uncertain: bool,
     /// The last counts were read, so nothing may follow that they do not contain.
     is_final: bool,
 }
@@ -106,6 +108,8 @@ struct Counts {
     reading: BoundaryReading,
     /// Whether each camera has made as many images as pulses came.
     all_answered: bool,
+    /// See [`Sent::is_uncertain`].
+    is_uncertain: bool,
 }
 
 /// Who hears about an error of the capture thread.
@@ -136,6 +140,7 @@ impl<C: Cameras> Capture<C> {
             shared: Arc::clone(shared),
             sent: Mutex::new(Sent {
                 images: images.collect(),
+                is_uncertain: false,
                 is_final: false,
             }),
             names,
@@ -221,9 +226,11 @@ impl<C: Cameras> Capture<C> {
                 earlier: Some(earlier.reading),
                 is_none_on_its_way: later.is_none_on_its_way(stopped),
                 later: later.reading.clone(),
-                is_complete: counted,
+                is_complete: counted && !later.is_uncertain,
             };
-            if boundaries.settled() || Instant::now() >= give_up {
+            // Uncertain counts never settle, however long this waits.
+            let is_over = later.is_uncertain && boundaries.is_none_on_its_way;
+            if boundaries.settled() || is_over || Instant::now() >= give_up {
                 return boundaries;
             }
             earlier = later;
@@ -254,7 +261,7 @@ impl<C: Cameras> Capture<C> {
                 earlier: quiet.earlier,
                 is_none_on_its_way: later.is_none_on_its_way(stopped),
                 later: later.reading,
-                is_complete: has_ended,
+                is_complete: has_ended && !later.is_uncertain,
             },
             // Last, because the driver can still lose an image of the last pulses.
             lost: lost
@@ -411,17 +418,17 @@ impl<C: Cameras> Context<C> {
         let cameras = self.names.iter();
         let waiting = cameras.map(|&camera| (camera, self.cameras.waiting_images(camera)));
         let waiting: Vec<_> = waiting.collect();
-        let delivered = {
+        let (delivered, is_uncertain) = {
             let mut sent = self.sent();
             sent.is_final |= is_last;
-            sent.images.clone()
+            (sent.images.clone(), sent.is_uncertain)
         };
         let pulse_count = self.cameras.pulse_count();
         // Before the first pulse no image is expected.
         let pulses = self.count_before.get().zip(pulse_count.as_ref().ok());
         // The counter has at least 16 bits and wraps.
         let pulses = pulses.map(|(before, count)| count.wrapping_sub(*before) as u16);
-        let mut all_answered = true;
+        let mut all_answered = !is_uncertain;
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
             let delivered = delivered[&camera];
             let queued = waiting.map(|waiting| waiting + delivered.in_hand);
@@ -444,6 +451,7 @@ impl<C: Cameras> Context<C> {
         Counts {
             reading,
             all_answered,
+            is_uncertain,
         }
     }
 
@@ -475,7 +483,8 @@ impl<C: Cameras> Context<C> {
         // no reading may come in between.
         let mut sent = self.sent();
         if !sent.is_final {
-            for (camera, _) in fault.images() {
+            for (camera, image) in fault.images() {
+                sent.is_uncertain |= image.number.is_none();
                 let images = sent.images.entry(camera).or_default();
                 images.in_hand = 0;
                 images.reported += 1;
