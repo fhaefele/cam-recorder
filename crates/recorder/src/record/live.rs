@@ -100,6 +100,9 @@ impl Live {
     fn guard(&mut self, work: impl FnOnce(&mut Self)) {
         if !self.failed && catch_unwind(AssertUnwindSafe(|| work(self))).is_err() {
             self.failed = true;
+            if let Some(started) = &self.started {
+                started.reporter.fail();
+            }
             self.failure = Some(failure("internal error updating the preview"));
         }
     }
@@ -237,7 +240,9 @@ impl Live {
         let status = self.status;
         let returned = feed.withdraw();
         let stopped = bounded("stop preview", move || {
-            reporter.report(status);
+            if !self.failed {
+                reporter.report(status);
+            }
             Ok(preview.stop(Some(outcome)))
         });
         // A lease keeps its mapping alive even if the worker never comes back.
@@ -316,6 +321,11 @@ fn bounded<T: Send + 'static>(
 }
 
 #[cfg(test)]
+#[path = "../../../preview/tests/live/page.rs"]
+#[allow(dead_code, reason = "the other requests are used by preview tests")]
+mod page;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use cam_recorder_events::{LogReader, ShutdownRequested, StatusStream};
@@ -325,10 +335,37 @@ mod tests {
         let error = bounded::<()>("start preview", || panic!("test")).unwrap_err();
         assert!(error.message.contains("start preview"));
         let mut live = Live::new();
+        let data = include_bytes!("../../../session-file/tests/data/session.toml");
+        let session = cam_recorder_config::DeclaredSession::parse(data).unwrap();
+        let mut settings = session.settings().clone();
+        settings.preview.port = 0;
+        settings.preview.enabled = true;
+        let mut events = Vec::new();
+        let directory = tempfile::tempdir().unwrap();
+        live.start(settings, directory.path(), None, &mut events);
+        let [EventBody::PreviewReady(ready)] = events.as_slice() else {
+            panic!("preview unavailable: {events:?}")
+        };
+        let address: std::net::SocketAddr = ready
+            .url
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        let mut page = page::Page::new(address.port(), "watch");
+        live.status.state = "armed";
+        live.changed = true;
+        assert!(live.update().is_none());
+        page.ask();
+        assert_eq!(page.state["status"]["state"], "armed");
         live.guard(|_| panic!("test"));
         assert!(live.update().unwrap().message.contains("internal error"));
         live.guard(|_| panic!("should not run"));
         assert!(live.update().is_none());
+        page.ask();
+        assert_eq!(page.state["failure"], "Preview stopped updating");
+        assert!(page.state["status"].is_null());
+        assert_eq!(page.state["is_over"], false);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex, PoisonError,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// A page has room for a few warnings. The session log has all of them.
@@ -184,6 +184,7 @@ pub(crate) struct Reports {
 }
 
 struct Places {
+    failed: AtomicBool,
     /// The number of the third place, with [`IS_NEW`] if the preview has not
     /// taken what is in it.
     third: AtomicUsize,
@@ -195,6 +196,7 @@ const IS_NEW: usize = 4;
 
 pub(crate) fn channel() -> (Reporter, Reports) {
     let places = Arc::new(Places {
+        failed: AtomicBool::new(false),
         third: AtomicUsize::new(2),
         places: Default::default(),
     });
@@ -214,6 +216,11 @@ impl Places {
 }
 
 impl Reporter {
+    /// Tell pages to discard stale status after a panic. Does not wait for a browser.
+    pub fn fail(&self) {
+        self.places.failed.store(true, Ordering::Release);
+    }
+
     /// Replaces the state that the page shows. It does not wait.
     pub fn report(&mut self, status: Status) {
         self.places.replace(self.own, Some(status));
@@ -223,6 +230,10 @@ impl Reporter {
 }
 
 impl Reports {
+    pub(crate) fn failed(&self) -> bool {
+        self.places.failed.load(Ordering::Acquire)
+    }
+
     /// The newest state, if it was not read yet.
     pub(crate) fn read(&mut self) -> Option<Status> {
         if self.places.third.load(Ordering::Relaxed) & IS_NEW == 0 {
