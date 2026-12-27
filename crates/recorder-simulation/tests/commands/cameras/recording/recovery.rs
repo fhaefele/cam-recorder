@@ -115,9 +115,11 @@ fn live_follows_the_gate_and_new_images_across_a_replacement() {
         ..Script::default()
     });
     let (mut screen, _terminal, child, _) = rig.armed_keyboard(None);
-    let mut page = live::watch(&rig);
+    let port = live::port(&rig);
+    let mut page = live::watch_on(port);
     live::until(&mut page, "armed");
     let (before, _) = page.images();
+    let player = live::empty_player(port);
     live::until(&mut page, "recovering");
     let recovery = Instant::now();
     press(&mut screen);
@@ -127,8 +129,13 @@ fn live_follows_the_gate_and_new_images_across_a_replacement() {
         assert_eq!(page.state["status"]["state"], "recovering");
         assert!(recovery.elapsed() < Duration::from_secs(10));
     }
+    if let Some(id) = &player {
+        wait_for(&rig.session, "recovery-restarting");
+        live::selection_paused(port, id);
+    }
     live::until(&mut page, "armed");
     let (after, images) = page.images();
+    assert_eq!(live::empty_player(port), player);
     assert_eq!(before["session"], after["session"]);
     assert_eq!(before["generation"], "1");
     assert_eq!(after["generation"], "2");
@@ -141,6 +148,10 @@ fn live_follows_the_gate_and_new_images_across_a_replacement() {
     }
     press(&mut screen);
     wait_for(&rig.session, "writer-complete");
+    let listed = player.map(|id| {
+        wait_for(&rig.session, "capacity-released");
+        live::select_first(port, &id)
+    });
     signal(&child, Signal::INT);
     while page.state["is_over"] != true {
         page.ask();
@@ -156,6 +167,9 @@ fn live_follows_the_gate_and_new_images_across_a_replacement() {
     assert!(events(&log, "preview-failure").is_empty());
     let saved = one(&log, "writer-complete");
     assert_eq!(saved["capture_acquisition_index"], 2);
+    if let Some(path) = listed {
+        assert_eq!(path, saved["path"]);
+    }
     check_window(saved["path"].as_str().unwrap(), 1, None);
     assert_eq!(rig.inspect()["outcome"], "explained");
 }

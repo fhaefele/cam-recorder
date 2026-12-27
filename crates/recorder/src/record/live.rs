@@ -4,11 +4,14 @@ use crate::{FinishedSession, RecordError, RecordProblem};
 use cam_recorder_camera_protocol::MonotonicNanos;
 use cam_recorder_config::{AppliedSession, Settings};
 use cam_recorder_events::{
-    Capacity, Decision, EventBody, EventId, LifecycleState, PreviewFailure, RecordStatus,
-    StopReason, Validity,
+    Capacity, Decision, Event, EventBody, EventId, LifecycleState, PreviewFailure, RecordStatus,
+    RejectionReason, SegmentRef, StopReason, Validity,
 };
 use cam_recorder_images::ImageLease;
-use cam_recorder_preview::{Ending, Generation, Outcome, PreparedChange, Preview, Started, Status};
+use cam_recorder_playback::{Player, Publications, page as player_page};
+use cam_recorder_preview::{
+    Ending, Generation, Outcome, PreparedChange, Preview, Services, Started, Status,
+};
 use cam_recorder_requests::Step;
 use cam_recorder_session::Disposition;
 use std::{
@@ -30,6 +33,7 @@ enum Phase {
 
 pub(super) struct Live {
     started: Option<Started>,
+    publications: Option<Publications>,
     generation: Generation,
     // A failed attempt can discard its own proposal but cannot undo a
     // preceding commit that a slow browser has not picked up yet.
@@ -41,6 +45,7 @@ pub(super) struct Live {
     changed: bool,
     last: Option<Instant>,
     phase: Phase,
+    retiring: bool,
     recovery_failed: bool,
     withdrawing: bool,
     failed: bool,
@@ -51,6 +56,7 @@ impl Live {
     pub fn new() -> Self {
         Self {
             started: None,
+            publications: None,
             generation: Generation::INITIAL,
             staged: None,
             committed: None,
@@ -70,6 +76,7 @@ impl Live {
             changed: false,
             last: None,
             phase: Phase::Recording,
+            retiring: false,
             recovery_failed: false,
             withdrawing: false,
             failed: false,
@@ -82,8 +89,9 @@ impl Live {
         settings: Settings,
         directory: &Path,
         warning: Option<String>,
+        player_enabled: bool,
         events: &mut Vec<EventBody>,
-        services: cam_recorder_preview::Services,
+        services: Services,
     ) {
         if !settings.preview.enabled {
             return;
@@ -92,8 +100,22 @@ impl Live {
             return events.push(EventBody::PreviewFailure(PreviewFailure { message }));
         }
         let directory = directory.to_owned();
-        let start = move || Preview::start_with(&settings, &directory, services);
-        let started = match bounded("start preview", start) {
+        let start = move || {
+            let (services, publications) = if player_enabled {
+                let (player, feed) = Player::embedded();
+                let services = services.player(
+                    player.collection_id().to_owned(),
+                    player_page,
+                    move |request| player.answer(request),
+                );
+                (services, Some(feed))
+            } else {
+                (services, None)
+            };
+            let started = Preview::start_with(&settings, &directory, services)?;
+            Ok((started, publications))
+        };
+        let (started, publications) = match bounded("start preview", start) {
             Ok(started) => started,
             Err(failure) => return events.push(EventBody::PreviewFailure(failure)),
         };
@@ -110,8 +132,21 @@ impl Live {
             *command = command.replace("<camera-host>", host);
         }
         self.changed = false;
+        if let Some(message) = started.preview.player_warning() {
+            events.push(EventBody::Notice(cam_recorder_events::Notice {
+                message: message.into(),
+            }));
+        } else {
+            self.publications = publications;
+        }
         self.started = Some(started);
         events.push(EventBody::PreviewReady(ready));
+    }
+
+    /// Admission includes the task and descriptor checks during server
+    /// startup. Even paused playback can still hold its memory reservation.
+    pub fn player_running(&self) -> bool {
+        self.publications.is_some()
     }
 
     // A panic on the recorder's thread must never unwind into the session.
@@ -124,6 +159,9 @@ impl Live {
 
     fn fail(&mut self, message: &str) {
         self.failed = true;
+        if let Some(feed) = &self.publications {
+            feed.pause(true);
+        }
         self.staged = None;
         self.committed = None;
         if let Some(started) = &mut self.started {
@@ -180,12 +218,32 @@ impl Live {
         });
     }
 
-    pub fn observe(&mut self, event: &EventBody) {
+    pub fn observe(&mut self, event: &Event) {
         // The camera and pool warnings precede startup.
-        if self.started.is_none() && !matches!(event, EventBody::Notice(_)) {
+        if self.started.is_none() && !matches!(event.body, EventBody::Notice(_)) {
             return;
         }
-        self.guard(|live| live.apply(event));
+        self.guard(|live| {
+            live.apply(&event.body);
+            if let Some(feed) = &mut live.publications {
+                feed.pause(
+                    live.failed
+                        || live.retiring
+                        || live.status.capacity.outstanding_segments > 0
+                        || live.status.publishing > 0
+                        || !matches!(live.phase, Phase::Recording),
+                );
+                feed.observe(event);
+            }
+        });
+    }
+
+    pub fn published(&mut self, path: &Path, metadata: &std::fs::Metadata, segment: &SegmentRef) {
+        self.guard(|live| {
+            if let Some(feed) = &mut live.publications {
+                feed.published(path, metadata, segment);
+            }
+        });
     }
 
     fn apply(&mut self, event: &EventBody) {
@@ -205,7 +263,14 @@ impl Live {
         }
         let status = &mut self.status;
         match event {
-            EventBody::Startup(start) => status.capacity = start.capacity,
+            EventBody::Startup(start) => {
+                status.capacity = start.capacity;
+                // Apply, Restore and Lock announce startup only after a
+                // confirmed baseline. Recovery waits for RecoveryComplete.
+                if self.unlocked && matches!(self.phase, Phase::Recording) {
+                    self.retiring = false;
+                }
+            }
             EventBody::Lifecycle(change) => {
                 status.state = match change.state {
                     LifecycleState::Arming | LifecycleState::Armed if self.unlocked => "tuning",
@@ -226,6 +291,18 @@ impl Live {
                 status.capacity = request.capacity;
                 status.last_decline = match &request.decision {
                     Decision::Accepted { .. } => None,
+                    Decision::Rejected {
+                        reason: RejectionReason::WriterBusy,
+                        ..
+                    } => {
+                        let Capacity {
+                            outstanding_segments,
+                            recording_capacity,
+                        } = request.capacity;
+                        Some(format!(
+                            "writer busy ({outstanding_segments}/{recording_capacity} in flight at refusal)"
+                        ))
+                    }
                     Decision::Rejected { reason, .. } => {
                         Some(reason.as_str().replace(['_', '-'], " "))
                     }
@@ -280,6 +357,7 @@ impl Live {
                 status.state = "tuning";
             }
             EventBody::RecoveryRestarting(_) | EventBody::TuningRestarting(_) => {
+                self.retiring = true;
                 self.staged = None;
                 if matches!(event, EventBody::RecoveryRestarting(_)) {
                     self.phase = Phase::Recovering;
@@ -294,6 +372,7 @@ impl Live {
             }
             EventBody::RecoveryComplete(complete) => {
                 self.phase = Phase::Recording;
+                self.retiring = false;
                 status.capacity.outstanding_segments = complete.outstanding_segments;
                 status.state = if self.unlocked || !complete.trigger_gate_open {
                     "tuning"
@@ -358,6 +437,10 @@ impl Live {
         self.staged = None;
         self.withdrawn();
         self.guard(|live| {
+            if let Some(feed) = &live.publications {
+                feed.pause(true);
+            }
+            live.retiring = true;
             live.status.state = match disposition {
                 Disposition::Recovering => "recovering",
                 Disposition::Replacing(_) => "tuning",
@@ -510,6 +593,7 @@ mod tests {
             settings,
             directory.path(),
             None,
+            false,
             &mut events,
             Default::default(),
         );
@@ -545,11 +629,11 @@ mod tests {
         assert_eq!(page.state["is_over"], false);
     }
 
-    fn event(name: &str) -> EventBody {
+    fn event(name: &str) -> Event {
         let events = include_bytes!("../../../events/tests/session.jsonl");
         LogReader::new(&events[..])
-            .map(|entry| entry.content.unwrap().into_event().unwrap().body)
-            .find(|body| body.name() == name)
+            .map(|entry| entry.content.unwrap().into_event().unwrap())
+            .find(|event| event.body.name() == name)
             .unwrap()
     }
 
@@ -606,14 +690,15 @@ mod tests {
         live.prepare_change(&proposed);
         let document: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(proposed.canonical_json()).unwrap();
-        live.observe(&EventBody::ConfigurationApplied(
-            cam_recorder_events::ConfigurationApplied {
+        live.observe(&Event {
+            body: EventBody::ConfigurationApplied(cam_recorder_events::ConfigurationApplied {
                 configuration_sha256: proposed.sha256().into(),
                 resolved_configuration: document.clone(),
                 requested_configuration: document,
                 snapshot: "/recordings/effective-session-0001.toml".into(),
-            },
-        ));
+            }),
+            ..event("configuration-applied")
+        });
         let started = Instant::now();
         while live.committed.is_some() {
             assert!(started.elapsed() < LIMIT);
@@ -638,9 +723,9 @@ mod tests {
     fn recovery_cannot_arm_an_unlocked_session() {
         use cam_recorder_events::{Lifecycle, RequestGate};
         let mut live = Live::new();
-        live.apply(&event("tuning-unlocked"));
-        live.apply(&event("recovery-started"));
-        live.apply(&event("recovery-complete"));
+        live.apply(&event("tuning-unlocked").body);
+        live.apply(&event("recovery-started").body);
+        live.apply(&event("recovery-complete").body);
         assert_eq!(live.status.state, "tuning");
         let armed = EventBody::Lifecycle(Lifecycle {
             state: LifecycleState::Armed,
@@ -648,7 +733,7 @@ mod tests {
         });
         live.apply(&armed);
         assert_eq!(live.status.state, "tuning");
-        live.apply(&event("tuning-locked"));
+        live.apply(&event("tuning-locked").body);
         live.apply(&armed);
         assert_eq!(live.status.state, "armed");
     }
@@ -760,9 +845,20 @@ mod tests {
             live.apply(&event.body);
             match event.body {
                 EventBody::Request(request) => {
-                    let rejected = matches!(request.decision, Decision::Rejected { .. });
-                    assert_eq!(live.status.last_decline.is_some(), rejected);
-                    refusals += usize::from(rejected);
+                    let expected = match request.decision {
+                        Decision::Accepted { .. } => None,
+                        Decision::Rejected {
+                            reason: RejectionReason::CapturingPost,
+                            ..
+                        } => Some("capturing post"),
+                        Decision::Rejected {
+                            reason: RejectionReason::FilenameUnavailable,
+                            ..
+                        } => Some("recording filename unavailable"),
+                        other => panic!("unexpected decision {other:?}"),
+                    };
+                    assert_eq!(live.status.last_decline.as_deref(), expected);
+                    refusals += usize::from(expected.is_some());
                     assert_eq!(live.status.capacity, request.capacity);
                 }
                 EventBody::WriterStart(_) => assert_eq!(live.status.publishing, 1),

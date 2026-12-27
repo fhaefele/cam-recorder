@@ -22,6 +22,9 @@ const CHUNK_ROWS: u128 = 256;
 /// after the first.
 const PROCESS_OVERHEAD: u128 = 512 * MIB;
 const LEAST_WRITER_OVERHEAD: u128 = 64 * MIB;
+/// Rendering is limited to 900 MB of answers. Allow also for allocator
+/// retention, open recordings, alignment and the publication list.
+const PLAYER: u128 = 2048 * MIB;
 const LEAST_MARGIN: u128 = 512 * MIB;
 const FILE_OVERHEAD: u128 = MIB;
 const FRAME_METADATA: u128 = 128;
@@ -43,6 +46,8 @@ pub struct Budget {
     pub writer_overhead_bytes: u128,
     pub process_overhead_bytes: u128,
     pub preview_worker_bytes: u128,
+    /// Reserved only when the embedded Player fits alongside Live.
+    pub player_bytes: u128,
     /// The image worker has one thread. HTTP requests run separately.
     pub preview_worker_cpu_percent: u8,
     pub safety_margin_bytes: u128,
@@ -84,10 +89,22 @@ impl Budget {
         settings: &Settings,
         buffer_counts: &BTreeMap<String, u64>,
     ) -> Result<Self, EstimateTooLarge> {
+        Self::for_session(settings, buffer_counts, false)
+    }
+
+    /// When changing settings the Player can already be serving requests.
+    /// Include its reservation in the peak before checking the new settings.
+    pub fn for_session(
+        settings: &Settings,
+        buffer_counts: &BTreeMap<String, u64>,
+        player_running: bool,
+    ) -> Result<Self, EstimateTooLarge> {
         let slot_bytes = slot_layout(settings)
             .map_err(|TooLarge| EstimateTooLarge)?
             .slot_bytes();
-        Self::checked(settings, slot_bytes as u128, buffer_counts).ok_or(EstimateTooLarge)
+        let player_bytes = if player_running { PLAYER } else { 0 };
+        Self::checked(settings, slot_bytes as u128, buffer_counts, player_bytes)
+            .ok_or(EstimateTooLarge)
     }
 
     /// Returns nothing if a number does not fit into 128 bits.
@@ -95,6 +112,7 @@ impl Budget {
         settings: &Settings,
         slot_bytes: u128,
         buffer_counts: &BTreeMap<String, u64>,
+        player_bytes: u128,
     ) -> Option<Self> {
         let recording = &settings.recording;
         let pre_trigger = u128::from(recording.window.pre_trigger_frames());
@@ -144,7 +162,8 @@ impl Budget {
             .checked_add(buffers)?
             .checked_add(writers)?
             .checked_add(PROCESS_OVERHEAD)?
-            .checked_add(preview_worker_bytes)?;
+            .checked_add(preview_worker_bytes)?
+            .checked_add(player_bytes)?;
         let margin = LEAST_MARGIN.max(five_percent(subtotal));
 
         // Without compression, chunks reach the disk with their unused rows.
@@ -165,6 +184,7 @@ impl Budget {
             writer_overhead_bytes: writers,
             process_overhead_bytes: PROCESS_OVERHEAD,
             preview_worker_bytes,
+            player_bytes,
             preview_worker_cpu_percent,
             safety_margin_bytes: margin,
             peak_memory_bytes: subtotal.checked_add(margin)?,
@@ -184,6 +204,9 @@ impl Budget {
         available: u64,
         headroom: impl FnOnce() -> std::io::Result<u64>,
     ) -> Option<String> {
+        if self.player_bytes != 0 {
+            self.set_player(0);
+        }
         if self.preview_worker_bytes == 0 {
             return None;
         }
@@ -209,6 +232,48 @@ impl Budget {
         self.safety_margin_bytes = margin;
         self.peak_memory_bytes = subtotal + margin;
         Some(format!("preview unavailable: {reason}"))
+    }
+
+    /// Keep recording first, then Live. Return their preview warning and
+    /// any separate Player warning. Neither warning refuses recording.
+    pub fn fit_web(
+        &mut self,
+        available: u64,
+        headroom: impl Fn() -> std::io::Result<u64>,
+    ) -> (Option<String>, Option<String>) {
+        let preview = self.fit_preview(available, &headroom);
+        if self.preview_worker_bytes == 0 || self.memory_shortage(available).is_some() {
+            return (preview, None);
+        }
+
+        // The current peak fits in u64, so the extra allowance and its
+        // share of the margin fit in the u128 estimate.
+        self.set_player(PLAYER);
+        let warning = match self.memory_shortage(available) {
+            Some(shortage) => Some(format!("Player unavailable: {shortage} with playback")),
+            None => match headroom() {
+                Ok(bytes) if u128::from(bytes) >= self.peak_memory_bytes => None,
+                Ok(bytes) => Some(format!(
+                    "Player unavailable: memory limits leave {bytes} B, playback and recording need {} B",
+                    self.peak_memory_bytes,
+                )),
+                Err(error) => Some(format!(
+                    "Player unavailable: cannot check memory limits ({error})"
+                )),
+            },
+        };
+        if warning.is_some() {
+            self.set_player(0);
+        }
+        (None, warning)
+    }
+
+    fn set_player(&mut self, bytes: u128) {
+        let subtotal =
+            self.peak_memory_bytes - self.safety_margin_bytes - self.player_bytes + bytes;
+        self.player_bytes = bytes;
+        self.safety_margin_bytes = LEAST_MARGIN.max(five_percent(subtotal));
+        self.peak_memory_bytes = subtotal + self.safety_margin_bytes;
     }
 
     /// The number of image slots to allocate.

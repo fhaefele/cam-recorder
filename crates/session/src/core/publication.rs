@@ -13,7 +13,7 @@ use cam_recorder_segments::{
     CapturedSegment, HandoffId, Loss, NotCleared, NotReleased, SegmentOutcome, Selector, Slot,
     State,
 };
-use cam_recorder_writer::{Publication, SessionRecord};
+use cam_recorder_writer::{Publication, PublishedFile, SessionRecord};
 
 use super::{Core, Disposition, Effect};
 use crate::{
@@ -226,9 +226,9 @@ impl Core {
                     is_back: true,
                 };
             }
-            (WriterAnswer::Finished(publication), Stage::Permitted(permission)) => {
+            (WriterAnswer::Finished(publication, file), Stage::Permitted(permission)) => {
                 recording.stage = Stage::Published(Arc::clone(&permission));
-                self.published(index, permission.clearance().outcome(), publication);
+                self.published(index, permission.clearance().outcome(), publication, file);
             }
             (WriterAnswer::Failed(failure), stage) => {
                 recording.stage = match stage {
@@ -248,7 +248,13 @@ impl Core {
         }
     }
 
-    fn published(&mut self, index: usize, outcome: &SegmentOutcome, publication: Publication) {
+    fn published(
+        &mut self,
+        index: usize,
+        outcome: &SegmentOutcome,
+        publication: Publication,
+        file: Option<Box<PublishedFile>>,
+    ) {
         match publication {
             Publication::Failed(failure, state) => {
                 self.recordings[index].failed_after_link_attempt = state != Published::No;
@@ -273,7 +279,7 @@ impl Core {
                 self.log(EventBody::FrameLoss(FrameLoss::SegmentSummary(losses(
                     segment, outcome,
                 ))));
-                self.log(EventBody::WriterComplete(event));
+                self.log_with_file(EventBody::WriterComplete(event), file);
             }
         }
     }

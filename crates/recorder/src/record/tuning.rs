@@ -292,6 +292,7 @@ impl Active {
                                 &change.requested,
                                 state.tuning.limits(),
                                 self.pool,
+                                session.sink_mut().live.player_running(),
                             )
                         } else {
                             Err(

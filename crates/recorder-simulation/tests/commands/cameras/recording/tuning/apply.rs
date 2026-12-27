@@ -58,6 +58,7 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
     let rig = candidate(2.0005);
     let (mut screen, _terminal, mut recorder, _) = rig.guarded_keyboard(None);
     let original = fs::read(&rig.session.config).unwrap();
+    let player = live::empty_player(live::port(&rig));
     let tab = apply(&rig);
     rig.wait_for_event(recorder.child(), "configuration-applied", 1);
     let status = tab.completed("apply");
@@ -67,11 +68,13 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
     assert_eq!(status["has_unsaved_changes"], true);
     assert_eq!(status["has_unapplied_changes"], false);
     still_unlocked(&rig, &status);
+    assert_eq!(live::empty_player(tab.port), player);
     try_while_disabled(&rig, &mut screen, 1);
 
     tab.send("lock");
     let locked = tab.wait("lock", |s| s["phase"] == "Locked");
     assert_eq!(locked["revision"], 1);
+    assert_eq!(live::empty_player(tab.port), player);
     record_and_verify(&rig, &mut screen, recorder, &original);
 }
 
@@ -126,8 +129,11 @@ fn live_sidebar_records_the_confirmed_settings_after_lock() {
 }
 
 fn record_and_verify(rig: &Rig, screen: &mut File, mut recorder: Recorder, original: &[u8]) {
+    let port = live::port(rig);
+    let player = live::empty_player(port);
     press(screen);
     wait_for(&rig.session, "capacity-released");
+    let listed = player.map(|id| live::select_first(port, &id));
     signal(recorder.child(), Signal::INT);
     let last = rig.finish(recorder.into_child(), 0);
     assert_eq!(last["summary"]["saved_valid"], 1);
@@ -190,6 +196,9 @@ fn record_and_verify(rig: &Rig, screen: &mut File, mut recorder: Recorder, origi
     assert_eq!(request["event_id"], requests[1]["event_id"]);
     assert_eq!(request["capture_acquisition_index"], 3);
     assert_eq!(request["configuration_revision"], 1);
+    if let Some(path) = listed {
+        assert_eq!(path, one(&log, "writer-complete")["path"]);
+    }
     let stored = &report["artifacts"][0]["configuration"];
     assert_eq!(stored, &report["runtime"]["configuration_revisions"][1]);
     assert_eq!(stored["configuration_revision"], 1);

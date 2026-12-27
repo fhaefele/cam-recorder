@@ -71,10 +71,167 @@ fn memory_for_recording_alone_is_enough() {
     .unwrap();
     let child = rig.with_stall(start("", &rig.session), "small memory");
     warning(&rig, child, "memory");
-    assert_eq!(
-        one(&rig.log(), "resource-preflight")["preview_worker_bytes"],
-        0
+    let log = rig.log();
+    let preflight = one(&log, "resource-preflight");
+    assert_eq!(preflight["preview_worker_bytes"], 0);
+    assert_eq!(preflight["player_bytes"], 0);
+}
+
+#[test]
+fn a_player_shortage_still_allows_live_and_recording() {
+    drop(TcpListener::bind("127.0.0.1:0").unwrap());
+    let mut rig = configured("port = 0");
+    rig.trigger();
+    fs::write(
+        rig.session.directory.path().join("waiting"),
+        "MemAvailable: 2097152 kB\n",
+    )
+    .unwrap();
+    let child = rig.with_stall(start("", &rig.session), "small memory");
+    let log = live_without_player(&rig, child);
+    assert_eq!(one(&log, "resource-preflight")["player_bytes"], 0);
+    assert!(player_notice(&log).contains("memory"));
+}
+
+fn player_notice(log: &[Value]) -> &str {
+    log.iter()
+        .filter(|e| e["event"] == "notice")
+        .filter_map(|e| e["message"].as_str())
+        .find(|message| message.starts_with("Player unavailable:"))
+        .expect("missing notice about unavailable playback")
+}
+
+fn live_without_player(rig: &Rig, child: Child) -> Vec<Value> {
+    let port = port(rig);
+    let state = page::get(port, "/api/state");
+    assert_eq!(state.status, 200);
+    assert!(state.json().get("player_id").is_none());
+    let home = page::get(port, "/");
+    assert!(
+        !String::from_utf8(home.body)
+            .unwrap()
+            .contains("href=\"/player\"")
     );
+    assert_eq!(page::get(port, "/api/collection").status, 404);
+    wait_for(&rig.session, "request");
+    signal(&child, Signal::INT);
+    verified(rig, child);
+    let log = rig.log();
+    assert_eq!(
+        one(&log, "resource-preflight")["preview_worker_bytes"],
+        512 << 20
+    );
+    ordered(&log, "preview-ready");
+    assert!(!log.iter().any(|e| e["event"] == "preview-failure"));
+    log
+}
+
+pub(super) fn empty_player(port: u16) -> Option<String> {
+    // A task or file limit can still prevent playback after memory preflight.
+    let state = page::get(port, "/api/state");
+    assert_eq!(state.status, 200);
+    let state = state.json();
+    let collection = page::get(port, "/api/collection");
+    let Some(player) = state.get("player_id") else {
+        assert_eq!(collection.status, 404);
+        return None;
+    };
+    assert_eq!(collection.status, 200);
+    let list = collection.json();
+    assert_eq!(list["collection_id"], *player);
+    assert_eq!(list["entries"], serde_json::json!([]));
+    // Listing the collection also works while paused. An active Player
+    // must reject a missing recording rather than defer the selection.
+    let id = player.as_str().unwrap();
+    let answer = page::post(port, &format!("/api/selection?id=1&collection_id={id}"));
+    assert_eq!(answer.status, 422);
+    Some(id.to_owned())
+}
+
+pub(super) fn selection_paused(port: u16, id: &str) {
+    let answer = page::post(port, &format!("/api/selection?id=1&collection_id={id}"));
+    assert_eq!(answer.status, 503);
+    assert_eq!(answer.json()["error"], "playback is paused while recording");
+}
+
+pub(super) fn select_first(port: u16, id: &str) -> Value {
+    let start = Instant::now();
+    let list = loop {
+        let list = page::get(port, "/api/collection").json();
+        if list["entries"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            break list;
+        }
+        assert!(start.elapsed() < page::PATIENCE, "{list}");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(list["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(list["collection_id"], id);
+    let answer = page::post(port, &format!("/api/selection?id=1&collection_id={id}"));
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    let selection = answer.json();
+    assert_eq!(selection["collection_id"], id);
+    assert_eq!(selection["recording_id"], "1");
+    assert_eq!(selection["valid"], true, "{selection}");
+    let url = format!("/api/frame?collection_id={id}&recording_id=1&position=0&alignment=recorded");
+    let (header, files) = page::get(port, &url).packet();
+    assert_eq!(header["recording_id"], "1");
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|file| file.starts_with(b"\x89PNG")));
+    list["entries"][0]["path"].clone()
+}
+
+#[test]
+fn the_player_sees_only_final_publications_and_pauses_for_the_writer() {
+    drop(TcpListener::bind("127.0.0.1:0").unwrap());
+    let rig = configured("port = 0");
+    let (mut screen, _terminal, child, _) = rig.armed_keyboard(Some("wait for release"));
+    let port = port(&rig);
+    let player = empty_player(port);
+    if player.is_some() {
+        assert!(
+            String::from_utf8(page::get(port, "/").body)
+                .unwrap()
+                .contains("href=\"/player\"")
+        );
+        assert_eq!(page::get(port, "/player").status, 200);
+    }
+    press(&mut screen);
+    wait_for(&rig.session, "writer-start");
+    if let Some(id) = &player {
+        assert_eq!(
+            page::get(port, "/api/collection").json()["entries"],
+            serde_json::json!([])
+        );
+        selection_paused(port, id);
+    }
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    wait_for(&rig.session, "writer-complete");
+    wait_for(&rig.session, "capacity-released");
+    let listed_path = player.map(|id| select_first(port, &id));
+    signal(&child, Signal::INT);
+    verified(&rig, child);
+    let log = rig.log();
+    let reserved = one(&log, "resource-preflight")["player_bytes"]
+        .as_u64()
+        .unwrap()
+        > 0;
+    if let Some(path) = listed_path {
+        assert!(reserved);
+        assert_eq!(path, one(&log, "writer-complete")["path"]);
+    } else {
+        let notice = player_notice(&log);
+        if reserved {
+            assert!(
+                notice.contains("task") || notice.contains("file"),
+                "{notice}"
+            );
+        } else {
+            assert!(notice.contains("memory"), "{notice}");
+        }
+    }
 }
 
 /// The service itself is unlimited, but shares its parent with other users.
@@ -160,14 +317,39 @@ fn check_and_record_skip_preview_at_the_same_service_memory_limit() {
     assert_eq!(one(&log, "resource-preflight")["preview_worker_bytes"], 0);
 }
 
+// Simulate task headroom without changing any process limits.
+fn with_spare_tasks(rig: &Rig, spare: u64) -> Child {
+    let directory = rig.session.directory.path();
+    let maximum = directory.join("pids.max");
+    fs::write(directory.join("waiting"), "50\n").unwrap();
+    fs::write(&maximum, format!("{}\n", 50 + spare)).unwrap();
+    let mut command = start("", &rig.session);
+    command.env("STALLED_PIDS_MAX", maximum);
+    rig.with_stall(command, "low task limit")
+}
+
 #[test]
 fn low_task_capacity_costs_only_the_preview() {
-    // Simulate a full cgroup without changing the limits of any real process.
     let mut rig = configured("port = 0");
     rig.trigger();
-    fs::write(rig.session.directory.path().join("waiting"), "50\n").unwrap();
-    let child = rig.with_stall(start("", &rig.session), "low task limit");
-    warning(&rig, child, "cgroup task limit");
+    warning(&rig, with_spare_tasks(&rig, 0), "cgroup task limit");
+}
+
+#[test]
+fn enough_tasks_for_live_but_not_the_player_reader() {
+    drop(TcpListener::bind("127.0.0.1:0").unwrap());
+    let mut rig = configured("port = 0");
+    rig.trigger();
+    // Writer helpers, listener and connections, Live images, recording reserve.
+    let child = with_spare_tasks(&rig, 8 + 33 + 1 + 32);
+    let log = live_without_player(&rig, child);
+    let notice = player_notice(&log);
+    if one(&log, "resource-preflight")["player_bytes"] == 0 {
+        // A tight memory limit can rule out the Player even earlier.
+        assert!(notice.contains("memory"), "{notice}");
+    } else {
+        assert!(notice.contains("cgroup task limit"), "{notice}");
+    }
 }
 
 #[test]
@@ -255,7 +437,11 @@ pub(super) fn port(rig: &Rig) -> u16 {
 }
 
 pub(super) fn watch(rig: &Rig) -> Page {
-    let mut page = Page::new(port(rig), "watch");
+    watch_on(port(rig))
+}
+
+pub(super) fn watch_on(port: u16) -> Page {
+    let mut page = Page::new(port, "watch");
     page.ask();
     page
 }
@@ -369,6 +555,15 @@ fn a_slow_camera_close_never_leaves_the_page_armed() {
 
 #[test]
 fn the_page_reports_refusal_and_saving_until_the_writer_finishes() {
+    writer_refusal(true);
+}
+
+#[test]
+fn the_page_keeps_the_capacity_at_refusal_after_the_slot_is_free() {
+    writer_refusal(false);
+}
+
+fn writer_refusal(stop_while_busy: bool) {
     drop(TcpListener::bind("127.0.0.1:0").unwrap());
     let rig = configured("port = 0");
     let (mut screen, _terminal, child, _) = rig.armed_keyboard(Some("wait for release"));
@@ -378,13 +573,31 @@ fn the_page_reports_refusal_and_saving_until_the_writer_finishes() {
     wait_for(&rig.session, "writer-start");
     press(&mut screen);
     wait_for_all(&rig.session, "request", 2);
-    signal(&child, Signal::INT);
-    until(&mut page, "saving");
+    if stop_while_busy {
+        signal(&child, Signal::INT);
+        until(&mut page, "saving");
+    } else {
+        let start = Instant::now();
+        while page.state["status"]["last_decline"].is_null() {
+            page.ask();
+            assert!(start.elapsed() < page::PATIENCE, "{}", page.state);
+        }
+    }
     for key in ["in_flight", "publishing", "capacity"] {
         assert_eq!(page.state["status"][key], 1);
     }
-    assert_eq!(page.state["status"]["last_decline"], "writer busy");
+    let reason = "writer busy (1/1 in flight at refusal)";
+    assert_eq!(page.state["status"]["last_decline"], reason);
     fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    if !stop_while_busy {
+        wait_for(&rig.session, "capacity-released");
+        until(&mut page, "armed");
+        assert_eq!(page.state["status"]["in_flight"], 0);
+        assert_eq!(page.state["status"]["publishing"], 0);
+        assert_eq!(page.state["status"]["capacity"], 1);
+        assert_eq!(page.state["status"]["last_decline"], reason);
+        signal(&child, Signal::INT);
+    }
     while page.state["is_over"] != true {
         page.ask();
     }

@@ -120,24 +120,74 @@ impl Configured {
     }
 }
 
-/// The sensor readout time in microseconds of every camera of a recording, as
-/// the hardware reported it when the capture started. Fails if the recording and
-/// the log do not agree about its other settings.
-pub(crate) fn readout_times_us(path: &Path, contents: &Contents) -> Result<Vec<f64>, String> {
-    let request = AcceptedRequest::of(contents)
-        .ok_or("the recording does not say which request it belongs to")?;
-    let log = open_beside(path).map_err(|error| {
-        format!("there is no readable {FILE_NAME} beside the recording: {error}")
-    })?;
-    let configured = configuration_at(&request, log)?;
+#[derive(Clone, Copy)]
+pub(crate) enum Evidence<'a> {
+    Beside(&'a Path),
+    /// The recorder retains the hardware description at acceptance. A writer
+    /// can finish after a replacement, when the current cameras are different.
+    Captured(&'a Request, &'a [u8]),
+}
+
+impl Evidence<'_> {
+    pub(crate) fn check_request(self, contents: &Contents) -> Result<(), String> {
+        if let Self::Captured(accepted, _) = self {
+            let segment = AcceptedRequest::of(contents)
+                .and_then(|r| r.segment_in(accepted))
+                .ok_or("the recording does not match the accepted request")?;
+            check_revision(contents, segment.configuration_revision)?;
+        }
+        Ok(())
+    }
+
+    fn configuration(self, contents: &Contents) -> Result<Configured, String> {
+        let request = AcceptedRequest::of(contents)
+            .ok_or("the recording does not say which request it belongs to")?;
+        match self {
+            Self::Beside(path) => {
+                let log = open_beside(path).map_err(|error| {
+                    format!("there is no readable {FILE_NAME} beside the recording: {error}")
+                })?;
+                configuration_at(&request, log)
+            }
+            Self::Captured(accepted, cameras) => {
+                let segment = request
+                    .segment_in(accepted)
+                    .ok_or("the recording does not match the accepted request")?;
+                let hardware = serde_json::from_slice(cameras)
+                    .map_err(|_| "the hardware description is unavailable")?;
+                Ok(Configured {
+                    hardware,
+                    acquisition: segment.capture_acquisition_index.get(),
+                    started_with: segment.configuration_revision,
+                    requested_with: segment.configuration_revision,
+                    ..Configured::default()
+                })
+            }
+        }
+    }
+}
+
+fn check_revision(contents: &Contents, requested_with: u64) -> Result<(), String> {
     if let Some(revision) = contents
         .configuration
         .attributes
         .integer("configuration_revision")
-        && revision != i128::from(configured.requested_with)
+        && revision != i128::from(requested_with)
     {
         return Err("the recording and its request have different settings revisions".into());
     }
+    Ok(())
+}
+
+/// The sensor readout time in microseconds of every camera of a recording, as
+/// the hardware reported it when the capture started. Fails if the recording and
+/// the log do not agree about its other settings.
+pub(crate) fn readout_times_us(
+    evidence: Evidence<'_>,
+    contents: &Contents,
+) -> Result<Vec<f64>, String> {
+    let configured = evidence.configuration(contents)?;
+    check_revision(contents, configured.requested_with)?;
     let period_us = contents.configuration.frame_rate().map(|rate| 1e6 / rate);
     let mut times = Vec::new();
     for camera in &contents.cameras {
@@ -206,6 +256,11 @@ fn configuration_at(request: &AcceptedRequest, log: impl BufRead) -> Result<Conf
             Decoded::Event(EventBody::TuningUnlocked(event)) => {
                 explicit |= event.explicit_restarts;
             }
+            Decoded::Event(EventBody::TuningLocked(event)) => {
+                // A fresh history count also identifies an explicit session
+                // when the unlock and restart markers have been lost.
+                explicit |= event.pre_trigger_frames.is_some();
+            }
             Decoded::Event(EventBody::TuningRestarting(_)) => {
                 explicit = true;
                 configured = Err("the new acquisition has no hardware configuration".into());
@@ -254,7 +309,10 @@ fn configuration_at(request: &AcceptedRequest, log: impl BufRead) -> Result<Conf
             Decoded::Invalid(problem)
                 if matches!(
                     record.name.as_str(),
-                    "hardware-configuration" | "tuning-restarting" | "tuning-unlocked"
+                    "hardware-configuration"
+                        | "tuning-restarting"
+                        | "tuning-unlocked"
+                        | "tuning-locked"
                 ) =>
             {
                 explicit |= record.name != "hardware-configuration";
@@ -446,6 +504,11 @@ mod tests {
                 .map(|found| found.hardware["SYN-LEFT"]["camera"]["sensor_readout_time_us"].clone())
         };
         assert_eq!(read(&log), Ok(json!(23.5)));
+        let mut unmarked = log.clone();
+        unmarked.retain(|line| {
+            line["event"] != "tuning-unlocked" && line["event"] != "tuning-restarting"
+        });
+        assert!(read(&unmarked).is_err());
         for index in [first - 1, first, hardware, hardware + 1, hardware + 2] {
             let mut damaged = log.clone();
             damaged.remove(index);

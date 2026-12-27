@@ -42,6 +42,7 @@ struct Job {
     applied: AppliedSession,
     opened: Opened,
     old: Option<ImagePool>,
+    player_running: bool,
     deadline: Instant,
     reply: SyncSender<Answer>,
 }
@@ -90,6 +91,7 @@ impl Allocator {
         applied: &AppliedSession,
         opened: &Opened,
         old: Option<ImagePool>,
+        player_running: bool,
     ) -> Result<(), String> {
         let matches = match (&self.state, &old) {
             (State::Initial, Some(_)) | (State::Restore, None) => true,
@@ -107,6 +109,7 @@ impl Allocator {
             applied: applied.clone(),
             opened: opened.clone(),
             old,
+            player_running,
             deadline,
             reply,
         };
@@ -236,8 +239,8 @@ impl Job {
             }
             counts.insert(camera.serial.clone(), u64::from(camera.driver_buffers));
         }
-        let budget =
-            Budget::new(settings, &counts).map_err(|error| Failure::Refused(error.to_string()))?;
+        let budget = Budget::for_session(settings, &counts, self.player_running)
+            .map_err(|error| Failure::Refused(error.to_string()))?;
         Ok((budget, layout))
     }
 }
@@ -343,6 +346,7 @@ enabled = true
             requested,
             opened,
             old: Some(ImagePool::allocate(layout, 1u32.try_into().unwrap(), 1 << 20).unwrap()),
+            player_running: false,
             deadline: Instant::now() + LIMIT,
             reply: mpsc::sync_channel(0).0,
         }
@@ -382,6 +386,31 @@ enabled = true
     }
 
     #[test]
+    fn replacement_and_restore_keep_the_running_player_in_the_budget() {
+        let mut job = fixture();
+        let (mut startup, _) = job.budget().unwrap();
+        assert_eq!(startup.player_bytes, 0);
+        assert_eq!(startup.fit_web(u64::MAX, || Ok(u64::MAX)), (None, None));
+        assert!(startup.player_bytes > 0);
+        let mut machine = Machine {
+            memory: startup.peak_memory_bytes as u64 - 1,
+            disk: startup.disk_total_bytes as u64,
+        };
+        job.player_running = true;
+        let stop = AtomicBool::new(false);
+        for replacing in [true, false] {
+            assert_eq!(job.old.is_some(), replacing);
+            assert!(matches!(
+                job.replace(&stop, &machine, None),
+                Err(Failure::Refused(reason)) if reason.contains("memory")
+            ));
+        }
+        machine.memory += 1;
+        let pool = job.replace(&stop, &machine, None).unwrap();
+        assert_eq!(u128::from(pool.bytes()), startup.shared_memory_bytes);
+    }
+
+    #[test]
     fn outstanding_grants_and_leases_prevent_any_replacement() {
         let machine = Machine { disk: 0, memory: 0 };
         let stop = AtomicBool::new(false);
@@ -417,7 +446,7 @@ enabled = true
         };
         let mut job = fixture();
         let begin = |allocator: &mut Allocator, old| {
-            allocator.start(&job.requested, &job.applied, &job.opened, old)
+            allocator.start(&job.requested, &job.applied, &job.opened, old, false)
         };
         assert!(begin(&mut allocator, None).is_err());
         begin(&mut allocator, job.old.take()).unwrap();
