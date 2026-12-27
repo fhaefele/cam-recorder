@@ -836,15 +836,21 @@ fn counters_can_begin_again_from_the_start_of_the_tuning() {
             run.wait(10);
             run.read_counters();
             run.event("tuning-unlocked", json!({}));
+        }
+        run.reject("rejected-not-armed");
+        if is_tuning {
             let mut fault = doubts::transport(1);
             fault["camera_id"] = json!("SYN-C");
             run.event("integrity-fault", fault);
+            run.read_counters();
         }
-        run.reject("rejected-not-armed");
         let stopped = run.stop_acquisition();
         stopped["transport_counters"]["SYN-C"]["overflow_count"] = json!(0);
         run.shut_down();
-        assert_eq!(states(&run.report()), [("one", state)]);
+        let report = run.report();
+        assert_eq!(states(&report), [("one", state)]);
+        let is_untold = |one: &String| one.contains("no line before it tells of a change");
+        assert_eq!(report.warnings().iter().any(is_untold), !is_tuning);
     }
 }
 
