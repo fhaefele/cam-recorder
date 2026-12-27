@@ -41,6 +41,8 @@ impl Preview {
         let start = || {
             limits::lower_priority()
                 .map_err(|error| format!("cannot lower the priority: {error}"))?;
+            limits::check_file_descriptors(settings.recording.writer_workers)?;
+            limits::check_tasks(settings.recording.writer_workers)?;
             Self::start_threads(settings, run_directory)
         };
         let result = thread::scope(|scope| {

@@ -19,6 +19,7 @@ cam-recorder-images.workspace = true
 cam-recorder-install.workspace = true
 cam-recorder-model.workspace = true
 cam-recorder-output.workspace = true
+cam-recorder-preview.workspace = true
 cam-recorder-requests.workspace = true
 cam-recorder-session.workspace = true
 sha2.workspace = true
