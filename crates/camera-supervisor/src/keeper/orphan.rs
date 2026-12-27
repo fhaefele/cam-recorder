@@ -6,7 +6,7 @@ use std::{
     fs,
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::fs::MetadataExt,
+        unix::fs::{FileTypeExt, MetadataExt},
     },
     path::{Path, PathBuf},
     time::Duration,
@@ -27,8 +27,26 @@ pub(super) struct Camera {
 }
 
 impl Camera {
-    pub fn verified(fd: OwnedFd, program: &Path, recorder: &OwnedFd, role: Role) -> Option<Self> {
-        let identity = Identity::verify(&fd, program, role).filter(|_| !ready(recorder))?;
+    pub fn capture(fd: OwnedFd, program: &Path, recorder: &OwnedFd) -> Option<Self> {
+        let identity = Identity::verify(&fd, program, Role::Serve)?;
+        let status = fs::read_to_string(identity.directory().join("status")).ok()?;
+        if number(&status, "PPid:")? != getppid()? || ready(recorder) || ready(&fd) {
+            return None;
+        }
+        Some(Self {
+            fd,
+            identity: Some(identity),
+        })
+    }
+
+    /// Only the recorder can send this pidfd. A queued notification can
+    /// outlive it, so identify the cleaner by its inherited writer even
+    /// when the kernel has already changed its parent.
+    pub fn cleaner(fd: OwnedFd, program: &Path, barrier: &OwnedFd) -> Option<Self> {
+        let identity = Identity::verify(&fd, program, Role::CleanUp)?;
+        if !holds_writer(&identity.directory(), barrier) || ready(&fd) {
+            return None;
+        }
         Some(Self {
             fd,
             identity: Some(identity),
@@ -86,8 +104,7 @@ struct Identity {
 }
 
 impl Identity {
-    /// At registration the recorder must still be the parent of both
-    /// processes. An unreadable identity only permits waiting for exit.
+    /// An unreadable identity only permits waiting for exit.
     fn verify(fd: &OwnedFd, program: &Path, role: Role) -> Option<Self> {
         if role == Role::Discover {
             return None;
@@ -99,11 +116,6 @@ impl Identity {
             role,
             executable: (metadata.dev(), metadata.ino()),
         };
-        let status = fs::read_to_string(identity.directory().join("status")).ok()?;
-        let parent = number(&status, "PPid:")?;
-        if parent != getppid()? || getsid(Some(pid)).ok()? != pid {
-            return None;
-        }
         identity.state(fd)?;
         Some(identity)
     }
@@ -117,6 +129,7 @@ impl Identity {
         let role = command.strip_suffix(&[0])?.rsplit(|b| *b == 0).next()?;
         if (executable.dev(), executable.ino()) != self.executable
             || role != self.role.argument().as_bytes()
+            || getsid(Some(self.pid)).ok()? != self.pid
             || target(fd)? != self.pid
             || ready(fd)
         {
@@ -134,6 +147,39 @@ impl Identity {
     fn directory(&self) -> PathBuf {
         format!("/proc/{}", self.pid.as_raw_nonzero()).into()
     }
+}
+
+/// Both ends of a pipe share its device and inode. Only its writer
+/// belongs to the cleanup helper. Read metadata without opening the pipe.
+fn holds_writer(process: &Path, barrier: &OwnedFd) -> bool {
+    let Ok(reader) = fs::metadata(format!("/proc/self/fd/{}", barrier.as_raw_fd())) else {
+        return false;
+    };
+    let Ok(files) = fs::read_dir(process.join("fd")) else {
+        return false;
+    };
+    let pipe = PathBuf::from(format!("pipe:[{}]", reader.ino()));
+    reader.file_type().is_fifo()
+        && files.flatten().any(|entry| {
+            // Do not stat the helper's other files, including its device.
+            if fs::read_link(entry.path()).as_ref().ok() != Some(&pipe) {
+                return false;
+            }
+            let Ok(file) = fs::metadata(entry.path()) else {
+                return false;
+            };
+            if (file.dev(), file.ino()) != (reader.dev(), reader.ino()) {
+                return false;
+            }
+            let Ok(info) = fs::read_to_string(process.join("fdinfo").join(entry.file_name()))
+            else {
+                return false;
+            };
+            info.lines()
+                .find_map(|line| line.strip_prefix("flags:"))
+                .and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok())
+                .is_some_and(|flags| flags & libc::O_ACCMODE == libc::O_WRONLY)
+        })
 }
 
 fn target(fd: &OwnedFd) -> Option<Pid> {
@@ -155,6 +201,17 @@ fn number(text: &str, name: &str) -> Option<Pid> {
 mod tests {
     use super::*;
     use rustix::process::{PidfdFlags, getpid, pidfd_open};
+
+    #[test]
+    fn only_a_writer_on_the_exact_barrier_identifies_a_cleanup() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let barrier = OwnedFd::from(reader);
+        let here = Path::new("/proc/self");
+        assert!(holds_writer(here, &barrier));
+        let (_other_reader, _other_writer) = std::io::pipe().unwrap();
+        drop(writer);
+        assert!(!holds_writer(here, &barrier));
+    }
 
     #[test]
     fn a_pidfd_for_an_unrelated_process_does_not_authorize_signalling() {

@@ -316,18 +316,15 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
         }
         match message {
             (CLEANER, Some(process)) => {
-                // A notification can come too late to verify the parent or
-                // the executable. Only the pipe is authoritative in that case.
-                if let Some(cleaner) =
-                    orphan::Camera::verified(process, &program.path, &parent, Role::CleanUp)
-                {
+                // The recorder may already be dead when the keeper
+                // receives this pidfd. The cleaner inherited the barrier.
+                if let Some(cleaner) = orphan::Camera::cleaner(process, &program.path, &barrier) {
                     watching = Some(cleaner);
                 }
             }
             (role @ (WATCH | DISCOVER), Some(process)) if pending.is_none() => {
                 let camera = if role == WATCH {
-                    let Some(camera) =
-                        orphan::Camera::verified(process, &program.path, &parent, Role::Serve)
+                    let Some(camera) = orphan::Camera::capture(process, &program.path, &parent)
                     else {
                         let _ = socket.write_all(&[UNVERIFIED]);
                         break;

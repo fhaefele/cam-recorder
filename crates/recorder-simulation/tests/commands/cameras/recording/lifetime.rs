@@ -4,7 +4,7 @@ use super::*;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::retry_on_intr,
-    process::{PidfdFlags, pidfd_open},
+    process::{PidfdFlags, pidfd_open, pidfd_send_signal},
 };
 use std::{fs::TryLockError, os::fd::OwnedFd};
 
@@ -143,22 +143,34 @@ fn orphan(step: Step, fault: Fault) {
 #[test]
 fn the_keeper_resumes_a_stopped_simulated_camera_after_recorder_death() {
     let rig = Rig::recording();
-    resume_after_death(&rig, Recorder::running(&rig));
+    resume_after_death(&rig, Recorder::running(&rig), None);
 }
 
 #[test]
 fn the_keeper_resumes_a_stopped_cleanup_before_retrying_it() {
+    stopped_cleanup(false);
+}
+
+#[test]
+fn the_keeper_recognises_a_cleanup_queued_before_the_recorder_died() {
+    stopped_cleanup(true);
+}
+
+fn stopped_cleanup(pause_keeper: bool) {
     let mut rig = Rig::recording();
     rig.script.faults.push(PlannedFault::new(
         Step::CleanUp,
         Fault::Slow(Duration::from_secs(2)),
     ));
     let recorder = Recorder::running(&rig);
+    // If paused, the keeper cannot inspect the cleaner before its
+    // parent dies, and cleanup must still start without an acknowledgement.
+    let paused = pause_keeper.then(|| stop(watch(&recorder.0, PROGRAM).expect("keeper")));
     let camera = watch(&recorder.0, CAMERAS).expect("camera process");
-    rustix::process::pidfd_send_signal(&camera, Signal::KILL).unwrap();
+    pidfd_send_signal(&camera, Signal::KILL).unwrap();
     rig.wait_on_board(|board| board.has_begun(Step::CleanUp));
     assert!(ended(&camera));
-    resume_after_death(&rig, recorder);
+    resume_after_death(&rig, recorder, paused);
 
     // The first cleanup holds the simulated board exclusively. It must
     // finish lowering the outputs before the keeper can open the board.
@@ -178,63 +190,44 @@ fn the_keeper_resumes_a_stopped_cleanup_before_retrying_it() {
     );
 }
 
-fn resume_after_death(rig: &Rig, mut recorder: Recorder) {
-    use rustix::process::pidfd_send_signal;
-    use std::os::fd::AsRawFd;
+// Even a failed assertion must leave simulated processes able to exit.
+struct Resume(OwnedFd);
 
-    // Even a failed assertion must leave the simulated camera able to exit.
-    struct Resume(OwnedFd);
-    impl Drop for Resume {
-        fn drop(&mut self) {
-            let _ = pidfd_send_signal(&self.0, Signal::CONT);
-        }
+impl Drop for Resume {
+    fn drop(&mut self) {
+        let _ = pidfd_send_signal(&self.0, Signal::CONT);
     }
+}
 
-    let camera = Resume(watch(&recorder.0, CAMERAS).expect("camera process"));
-    let keeper = watch(&recorder.0, PROGRAM).expect("device keeper");
-    let device = File::open(&rig.device).unwrap();
-    let pid_line = |fd: &OwnedFd| {
-        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).unwrap();
-        info.lines()
-            .find(|line| line.starts_with("Pid:"))
-            .unwrap()
-            .to_owned()
-    };
-    let target = pid_line(&camera.0);
-    let pid = target.strip_prefix("Pid:").unwrap().trim();
-    let keeper_info = pid_line(&keeper);
-    let keeper_pid = keeper_info.strip_prefix("Pid:").unwrap().trim();
-    pidfd_send_signal(&camera.0, Signal::STOP).unwrap();
+fn stop(fd: OwnedFd) -> Resume {
+    use std::os::fd::AsRawFd;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).unwrap();
+    let pid = info
+        .lines()
+        .find_map(|line| line.strip_prefix("Pid:"))
+        .unwrap()
+        .trim();
+    let guard = Resume(fd);
+    pidfd_send_signal(&guard.0, Signal::STOP).unwrap();
     let begin = Instant::now();
     loop {
         let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
         if status.lines().any(|line| line.starts_with("State:\tT")) {
-            break;
+            return guard;
         }
         assert!(begin.elapsed() < Duration::from_secs(2));
         thread::sleep(Duration::from_millis(1));
     }
-    // The cleaner's notification is one-way. Let the keeper inspect
-    // the actual child while the recorder is still its parent.
-    let registered = || {
-        fs::read_dir(format!("/proc/{keeper_pid}/fdinfo"))
-            .unwrap()
-            .flatten()
-            .filter_map(|entry| fs::read_to_string(entry.path()).ok())
-            .any(|info| info.lines().any(|line| line == target))
-    };
-    while !registered() {
-        assert!(
-            begin.elapsed() < Duration::from_secs(5),
-            "unregistered helper"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-    thread::sleep(Duration::from_millis(50));
-    assert!(registered());
+}
+
+fn resume_after_death(rig: &Rig, mut recorder: Recorder, paused_keeper: Option<Resume>) {
+    let camera = stop(watch(&recorder.0, CAMERAS).expect("camera process"));
+    let keeper = watch(&recorder.0, PROGRAM).expect("device keeper");
+    let device = File::open(&rig.device).unwrap();
     let begin = Instant::now();
     recorder.0.kill().unwrap();
     recorder.0.wait().unwrap();
+    drop(paused_keeper);
     while !ended(&camera.0) {
         assert!(locked(&device), "camera still exists");
         assert!(
