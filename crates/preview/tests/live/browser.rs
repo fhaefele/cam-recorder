@@ -131,14 +131,14 @@ fn at_one_to_one_every_visible_pixel_is_a_sample() {
             (1500, 1600)
         };
         browser.wait_for(&is_drawn(width - 200, height - 200));
-        // What is not visible any more is not kept.
-        let corner =
-            format!("{card} canvas.getContext('2d').getImageData(0, 0, 9, 9).data.some(Boolean)");
-        let corner = format!(
-            "(() => {{ {} }})()",
-            corner.replacen("; canvas.", "; return canvas.", 1)
-        );
-        browser.wait_for(&format!("!{corner}"));
+        // What is not visible any more is not kept. The canvas is opaque, so every
+        // fourth value says nothing.
+        browser.wait_for(&format!(
+            "(() => {{ {card}
+               const {{data}} = canvas.getContext('2d').getImageData(0, 0, 9, 9);
+               return data.every((sample, index) => index % 4 === 3 || sample === 0);
+             }})()"
+        ));
         browser.click("#fit");
         browser.wait_for(&format!(
             "(() => {{ {card} return canvas.width < 640; }})()"

@@ -9,7 +9,7 @@ mod simulation;
 
 use cam_recorder_model::{CameraName, PixelFormat};
 use cam_recorder_preview::{Preview, Started};
-use recorder::{PATIENCE, Page, get, post};
+use recorder::{PATIENCE, Page, get};
 use simulation::{Cameras, settings};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -109,6 +109,7 @@ fn the_recorder_never_waits_and_memory_has_a_limit() {
         "the pages were hardly a burden: {most_files} B"
     );
     assert!(most_files < 256 << 20, "{most_files} B");
+    eprintln!("{most_files} B of files, {offers} offers, {waits} waits");
     let grown = (most_resident - resident_before) >> 10;
     assert!(grown < 300, "{grown} MiB");
 
@@ -117,21 +118,12 @@ fn the_recorder_never_waits_and_memory_has_a_limit() {
     assert!(start.elapsed() < Duration::from_secs(2));
 }
 
-/// Pages with coloured images of all cameras that stop reading, each at another
-/// group.
+/// Pages that stop reading, each with another camera at full size and so with
+/// other files.
 fn four_stalled_pages(port: u16) -> Vec<TcpStream> {
-    let session = get(port, "/api/state").json()["session"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    for camera in 1..=4 {
-        let target = format!(
-            "/api/display?session={session}&camera=camera{camera}&settings={{%22edges%22:true}}"
-        );
-        assert_eq!(post(port, &target).status, 200);
-    }
     let pages = (0..4).map(|number| {
         let mut page = Page::new(port, &format!("page{number}"));
+        page.wish = format!("&crop=camera{}:0,0,2448,2048", number + 1);
         page.images();
         let mut stream = page.send();
         stream.read_exact(&mut [0; 1]).unwrap();

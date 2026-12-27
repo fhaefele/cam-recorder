@@ -3,14 +3,14 @@
 use crate::simulation::{Cameras, settings};
 use cam_recorder_events::Capacity;
 use cam_recorder_model::{CameraName, PixelFormat};
-use cam_recorder_preview::{Feed, Preview, Reporter, Started, Status};
+use cam_recorder_preview::{Preview, Reporter, Started, Status};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
     net::TcpStream,
     num::NonZeroU64,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -25,7 +25,6 @@ type Sample = Arc<dyn Fn(u64, CameraName, usize, usize) -> u16 + Send + Sync>;
 pub struct Recorder {
     pub preview: Preview,
     pub reporter: Reporter,
-    pub feed: Arc<Mutex<Feed>>,
     pub port: u16,
     is_over: Arc<AtomicBool>,
     is_stalled: Arc<AtomicBool>,
@@ -55,22 +54,21 @@ impl Recorder {
         let started = Preview::start(&settings, "/runs/run-7".as_ref());
         let Started {
             preview,
-            feed,
+            mut feed,
             reporter,
         } = started.unwrap_or_else(|failure| panic!("{}", failure.message));
         let port = preview.url().trim_end_matches('/').rsplit(':').next();
         let port = port.unwrap().parse().unwrap();
-        let feed = Arc::new(Mutex::new(feed));
         let (is_over, is_stalled) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
         let offered = Arc::<AtomicU64>::default();
         let thread = thread::spawn({
-            let (feed, is_over) = (Arc::clone(&feed), Arc::clone(&is_over));
+            let is_over = Arc::clone(&is_over);
             let (is_stalled, offered) = (Arc::clone(&is_stalled), Arc::clone(&offered));
             move || {
                 while !is_over.load(Ordering::Relaxed) {
                     if !is_stalled.load(Ordering::Relaxed) {
                         let number = offered.fetch_add(1, Ordering::Relaxed);
-                        feed.lock().unwrap().offer(&groups[number as usize % 10]);
+                        feed.offer(&groups[number as usize % 10]);
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -79,7 +77,6 @@ impl Recorder {
         Self {
             preview,
             reporter,
-            feed,
             port,
             is_over,
             is_stalled,
@@ -123,7 +120,6 @@ pub fn status(state: &'static str) -> Status {
 
 pub struct Answer {
     pub status: u16,
-    pub head: String,
     pub body: Vec<u8>,
 }
 
@@ -134,7 +130,6 @@ impl Answer {
         let head = String::from_utf8(bytes[..end].to_vec()).unwrap();
         Self {
             status: head.split(' ').nth(1).unwrap().parse().unwrap(),
-            head,
             body: bytes[end + 4..].to_vec(),
         }
     }
