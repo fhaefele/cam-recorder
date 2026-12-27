@@ -90,14 +90,17 @@ impl Configured {
         is_current.then_some((self.hardware.get(id)?.get("camera")?, false))
     }
 
-    /// Whether a camera of the same model with the same region and format needs
-    /// another time to read out its sensor.
+    /// Whether a camera of the same model with the same format and image size needs
+    /// another time to read out its sensor. Where the region lies does not matter,
+    /// because the time depends on the number of its lines.
     fn has_other_readout(&self, camera: &Value) -> bool {
         let mut others = self.hardware.values().map(|other| &other["camera"]);
         others.any(|other| {
-            let is_same = |key: &&str| other[*key] == camera[*key];
-            ["model", "roi", "pixel_format"].iter().all(is_same)
-                && !is_same(&"sensor_readout_time_us")
+            let is_same = |name| other.pointer(name) == camera.pointer(name);
+            ["/model", "/pixel_format", "/roi/2", "/roi/3"]
+                .into_iter()
+                .all(is_same)
+                && !is_same("/sensor_readout_time_us")
         })
     }
 
@@ -366,6 +369,25 @@ mod tests {
             changed[key] = value;
             assert!(readout_time_us(&changed, settings).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn cameras_are_equal_wherever_their_regions_lie() {
+        let camera = |roi: [i64; 4], readout_us: f64| {
+            json!({"camera": {"model": "x", "pixel_format": "Mono8", "roi": roi,
+                              "sensor_readout_time_us": readout_us}})
+        };
+        let is_other = |roi, readout_us| {
+            let cameras = json!({"a": camera([0, 0, 7, 5], 50.0), "b": camera(roi, readout_us)});
+            let configured = Configured {
+                hardware: cameras.as_object().unwrap().clone(),
+                ..Configured::default()
+            };
+            configured.has_other_readout(&cameras["b"]["camera"])
+        };
+        assert!(is_other([16, 8, 7, 5], 40.0));
+        assert!(!is_other([16, 8, 7, 5], 50.0));
+        assert!(!is_other([0, 0, 7, 4], 40.0));
     }
 
     /// Settings can be changed while the cameras run. A request keeps those that it
