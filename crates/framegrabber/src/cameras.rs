@@ -3,16 +3,14 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use basler_framegrabber::{
-    Count, Counter, Error,
+    Count, Counter, Error, ImageLayout,
     parameter::{
         FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, MISSING_CAMERA_FRAME_RESPONSE,
         TRIGGER_EXCEEDED_PERIOD_LIMITS, TRIGGER_STATE, TriggerState,
     },
 };
 use cam_recorder_camera_process::{Cameras, CapturedImage, ImageFacts, LinkErrorCounts};
-use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, CounterReading, FailedImage, Opened,
-};
+use cam_recorder_camera_protocol::{CameraCounters, CameraError, CounterReading, FailedImage};
 use cam_recorder_model::CameraName;
 
 use crate::{
@@ -24,23 +22,21 @@ use crate::{
 /// Front input 0 receives the recording requests.
 const RECORDING_REQUEST: u32 = 1 << 0;
 
+/// Buffer count and image layout approved together at open, by DMA channel.
+pub type Buffers = BTreeMap<u32, (u32, ImageLayout)>;
+
 pub struct RealCameras<G> {
     grabber: G,
     channels: Channels,
     /// The channel whose generator all cameras listen to.
     generator: u32,
-    /// Images that the board can write before one has to be taken, for each channel.
-    buffers: BTreeMap<u32, u32>,
+    buffers: Buffers,
 }
 
 impl<G: FrameGrabber> RealCameras<G> {
-    pub fn new(grabber: G, channels: Channels, generator: u32, opened: &Opened) -> Self {
-        let buffers = channels.0.iter().filter_map(|(&channel, name)| {
-            let facts = opened.cameras.get(name)?;
-            Some((channel, facts.driver_buffers))
-        });
+    pub fn new(grabber: G, channels: Channels, generator: u32, buffers: Buffers) -> Self {
         Self {
-            buffers: buffers.collect(),
+            buffers,
             grabber,
             channels,
             generator,
@@ -81,9 +77,10 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
     type Image<'a> = RealImage<'a, G>;
 
     fn start_acquisition(&self) -> Result<(), CameraError> {
-        let mut channels = self.buffers.iter();
-        channels
-            .try_for_each(|(&channel, &buffers)| self.named(self.grabber.start(channel, buffers)))
+        for (&channel, &(count, layout)) in &self.buffers {
+            self.named(self.grabber.start_checked(channel, count, layout))?;
+        }
+        Ok(())
     }
 
     fn stop_acquisition(&self) -> Result<(), CameraError> {

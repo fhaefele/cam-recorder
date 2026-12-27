@@ -1062,6 +1062,52 @@ fn ground_proves_nothing_with_another_front_gpio_bank() {
 }
 
 #[test]
+fn each_start_requires_the_layout_approved_for_that_camera() {
+    // Camera 1 is on the second DMA channel. The first can already be listening
+    // when the second refuses to start.
+    for (camera, expected, actual) in [
+        (Camera1, "1024 x 768 Mono12", "1024 x 768 Mono10"),
+        (Camera2, "1280 x 512 Mono12", "8192 x 4096 Mono12"),
+    ] {
+        let fake = Fake::new(&[SERIALS[1], SERIALS[0]]);
+        let cameras = cameras(&fake);
+        if camera == Camera1 {
+            cameras.start_acquisition().unwrap();
+            cameras.stop_acquisition().unwrap();
+            // The samples still occupy two bytes each.
+            fake.put(1, p::PIXEL_FORMAT, p::PixelFormat::Mono10);
+        } else {
+            // The original buffer count would now require 2 GiB.
+            fake.put(0, p::WIDTH, 8192);
+            fake.put(0, p::HEIGHT, 4096);
+        }
+        assert_eq!(
+            cameras.start_acquisition(),
+            Err(CameraError::SettingDiffers {
+                camera: Some(camera),
+                setting: "image layout at start".into(),
+                requested: expected.into(),
+                actual: actual.into(),
+            })
+        );
+        if camera == Camera1 {
+            assert_eq!(fake.state().acquiring, [(0, 32)].into());
+        } else {
+            assert!(fake.state().acquiring.is_empty());
+        }
+        for channel in [0, 1] {
+            assert_eq!(
+                fake.get(channel, p::TRIGGER_STATE),
+                Some(Reading::Known(TriggerState::SyncStop))
+            );
+        }
+        cameras.stop_acquisition().unwrap();
+        cameras.close().unwrap();
+        assert!(fake.is_given_back());
+    }
+}
+
+#[test]
 fn a_stop_reaches_every_camera_although_one_fails() {
     let fake = Fake::new(&SERIALS);
     let cameras = cameras(&fake);
