@@ -250,3 +250,16 @@ fn a_file_with_the_names_of_two_requests_counts_once() {
     assert_eq!(document["artifacts"][0]["second_name_of"], json!(null));
     assert_eq!(document["artifacts"][1]["second_name_of"], json!("one.h5"));
 }
+
+/// JSON readers keep only one of two values with the same key.
+#[test]
+fn a_word_that_is_called_others_does_not_replace_the_other_ones() {
+    let mut run = Run::start();
+    for name in ["others", "other", "others", &"x".repeat(513)] {
+        run.event(name, json!({}));
+    }
+    run.stop();
+    let report = run.report();
+    let counts = &document(&report)["runtime"]["unknown_events"];
+    assert_eq!(*counts, json!({"other": 1, "others": 3}));
+}

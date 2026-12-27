@@ -7,7 +7,7 @@
 use crate::{
     Condition, Excerpt, Facts, Incident, Omitted, OtherRole, Outcome, RecordingReport,
     RequestReport, RequestState, RunReport, SettingsState, Tally, accounting::FileRole,
-    history::LoggedSettings,
+    history::LoggedSettings, tally::OTHERS,
 };
 use cam_recorder_events::{RecordingResult, SessionEnd, ShutdownComplete};
 use cam_recorder_recording::report;
@@ -572,7 +572,7 @@ impl Serialize for Tally {
             map.serialize_entry(word, &count)?;
         }
         if self.others() > 0 {
-            map.serialize_entry("others", &self.others())?;
+            map.serialize_entry(OTHERS, &self.others())?;
         }
         map.end()
     }
