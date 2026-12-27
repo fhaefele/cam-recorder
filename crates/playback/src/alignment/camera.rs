@@ -105,7 +105,10 @@ impl Lasting {
             return self;
         }
         let half = frames.div_ceil(2).max(2);
-        let recovery_ns = (half - 1) as f64 * self.limits.period_ns / RECOVERY_OF_FEW;
+        // The drift is allowed on top, to both sides.
+        let drift_ns = 2.0 * self.limits.drift_ns(1.0);
+        let step_ns = self.limits.period_ns / RECOVERY_OF_FEW - drift_ns;
+        let recovery_ns = (half - 1) as f64 * step_ns;
         Self {
             frames: half,
             waver_ns: self.waver_ns.min(recovery_ns),
