@@ -2,7 +2,7 @@ use crate::{
     Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
     EndRefused, Group, Handoff, HandoffId, NoAcknowledgementExpected, NoFinalCounts, NotCleared,
     NotReady, NotRecording, Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome,
-    Slot, StillHeld, Ticket, TriggerRequest, UnknownTicket,
+    Slot, StartRefused, StillHeld, Ticket, TriggerRequest, UnknownTicket,
     acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
     publication::{Outstanding, Standing},
@@ -10,7 +10,7 @@ use crate::{
 };
 use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, RejectionReason};
 use cam_recorder_timing::{
-    CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused, WrongBoundary,
+    CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused,
 };
 use std::{collections::VecDeque, num::NonZeroU64, sync::Arc};
 
@@ -141,6 +141,8 @@ impl<H> Selector<H> {
     /// lost images and gaps make a segment invalid, and everything else ends it, also a
     /// lost pulse counter.
     ///
+    /// Refuses counts with which nothing could be proven. Read them again or give up.
+    ///
     /// # Panics
     ///
     /// If there is no camera, or not one timing per camera.
@@ -150,7 +152,7 @@ impl<H> Selector<H> {
         auto_recovery: bool,
         now: HostNanos,
         start: AcquisitionStart,
-    ) -> Result<Self, WrongBoundary> {
+    ) -> Result<Self, StartRefused> {
         Ok(Self {
             acquisition: Acquisition::new(camera_ids.len(), start)?,
             camera_ids,
@@ -786,6 +788,9 @@ impl<H> Selector<H> {
     /// End the acquisition and hand over every captured segment before. The
     /// outcome of segments that are still being written is final from here on.
     ///
+    /// If this is refused, nothing has changed. Counts with which nothing could be proven are
+    /// refused like in [`new`](Self::new).
+    ///
     /// # Panics
     ///
     /// If there is not one timing per camera.
@@ -805,8 +810,7 @@ impl<H> Selector<H> {
         if start.capture == self.acquisition.evidence.pairing.capture() {
             return Err(RestartRefused::SameCapture);
         }
-        let next = Acquisition::new(self.camera_ids.len(), start)
-            .map_err(|_| RestartRefused::WrongBoundary)?;
+        let next = Acquisition::new(self.camera_ids.len(), start)?;
         for segment in &mut self.handed_over {
             if let Standing::Current(claim) = &segment.standing {
                 let outcome = self.acquisition.evidence.judge(claim, &self.camera_ids);

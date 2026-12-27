@@ -95,7 +95,9 @@ pub use acquisition::{AcquisitionStart, NoFinalCounts};
 pub use fault::AfterFault;
 pub use group::{Boundary, Damage, DamageKind, FailedFrame, Frame, Group, Received};
 pub use publication::{Clearance, Handoff, HandoffId, NotCleared, Slot, StillHeld};
-pub use refusal::{EndRefused, NoAcknowledgementExpected, NotReady, NotRecording, RestartRefused};
+pub use refusal::{
+    EndRefused, NoAcknowledgementExpected, NotReady, NotRecording, RestartRefused, StartRefused,
+};
 pub use rejection::{MAX_REJECTION_ROWS, MAX_REJECTION_TEXT_BYTES, Rejection, Rejections};
 pub use request::{Admission, Commitment, Obstacle, Route, Ticket, TriggerRequest, UnknownTicket};
 pub use segment::{

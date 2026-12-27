@@ -5,8 +5,10 @@ use cam_recorder_events::HostNanos;
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 use cam_recorder_timing::{
-    CaptureId, FrameRate, OtherCapture, PulseReading, Refused, WrongBoundary,
+    BoundaryReading, CameraDeliveries, CaptureId, FrameRate, OtherCapture, PulseCountError,
+    PulseReading, QuietBoundary, Refused, WrongBoundary,
 };
+use std::num::NonZeroU64;
 
 /// Runs a script on two cameras and returns the answers to all requests and
 /// the outcomes of all segments.
@@ -402,9 +404,44 @@ fn an_acquisition_starts_only_with_its_own_number_and_counts() {
     for (counted, cameras) in [(1, 2), (2, 3)] {
         let mut start = start(2);
         start.baseline = boundary(CaptureId(counted), 0, std::iter::repeat_n(0, cameras));
-        let refused = rig.selector.restart(start);
-        assert_eq!(refused, Err(RestartRefused::WrongBoundary));
+        assert!(matches!(
+            rig.selector.restart(start),
+            Err(RestartRefused::Start(StartRefused::WrongBoundary(_)))
+        ));
     }
+    rig.restart(window(1, 1)).unwrap();
+}
+
+/// Nothing that is read later could prove a recording.
+#[test]
+fn an_acquisition_does_not_start_with_a_count_that_the_counter_cannot_show() {
+    let rate = FrameRate::from_hz(50.0).unwrap();
+    let start = |number, now| {
+        let capture = CaptureId(number);
+        let mut start = start(capture, 1, window(1, 1), rate, now);
+        let reading = BoundaryReading {
+            capture,
+            pulse_count: 65_536,
+            cameras: vec![CameraDeliveries {
+                received: 0,
+                queued: 0,
+            }],
+        };
+        start.baseline = QuietBoundary::settled(&reading, reading.clone()).unwrap();
+        start
+    };
+    let refused = StartRefused::NotCountable(PulseCountError::OutOfRange { value: 65_536 });
+    let now = HostNanos(1000);
+    let ids = vec![camera_id(0)];
+    let selector = Selector::<()>::new(ids, NonZeroU64::MIN, true, now, start(1, now));
+    assert_eq!(selector.err(), Some(refused));
+
+    let mut rig = Rig::new(1, 1, 1, 1);
+    rig.fault("cable", rig.next_group, AfterFault::Recover);
+    assert!(!rig.end());
+    let restarted = rig.selector.restart(start(2, rig.host_now()));
+    assert_eq!(restarted, Err(RestartRefused::Start(refused)));
+    assert_eq!(rig.selector.state(), State::Recovering);
     rig.restart(window(1, 1)).unwrap();
 }
 
