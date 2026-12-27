@@ -16,6 +16,8 @@ use std::{
 
 const MAX_WAITING_LINES: usize = 64;
 const MAX_WAITING_BYTES: usize = 16 * 1024 * 1024;
+/// A shortened event of this size still has its outcome, see [`shorten`].
+const LEAST_ROOM: usize = 512;
 pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// A way to stdout or stderr that cannot disturb a recording.
@@ -120,16 +122,19 @@ impl StatusStream {
     }
 
     /// Sends an event as one line, shortened if it is too long for the stream or
-    /// for what is left of the room for waiting lines. `label` is empty or the first part of its `message`, as for [`shorten`].
+    /// for what is left of the room for waiting lines. `label` is empty or the
+    /// first part of its `message`, as for [`shorten`].
     pub(super) fn send_json(&self, event: &impl Serialize, label: &str) {
         let Ok(lines) = &self.lines else {
             return;
         };
         let line = json::line(event);
         // Only the writer thread changes the room meanwhile, and it makes more.
-        let limit = self.line_limit.unwrap_or(usize::MAX).min(lines.room());
-        // The line end is written too.
-        self.send_text(if line.len() < limit {
+        let room = lines.room();
+        let limit = self.line_limit.unwrap_or(usize::MAX).min(room);
+        // The line end is written too. Without room for an outcome, the whole line
+        // ends the stream, so that `close` tells of the loss.
+        self.send_text(if line.len() < limit || room < LEAST_ROOM {
             line
         } else {
             shorten(&json::fields(event), label, limit.saturating_sub(1))
@@ -346,5 +351,27 @@ mod tests {
             assert_eq!(last["details_omitted"], true);
             assert_eq!(last["artifact_paths"], Value::Null);
         }
+    }
+
+    /// Better no last event than one without its outcome.
+    #[cfg(unix)]
+    #[test]
+    fn a_queue_without_room_for_the_outcome_is_full() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let stream = StatusStream::new(std::os::fd::OwnedFd::from(writer).into());
+        // The pipe takes only a part, so all of it still counts as waiting.
+        stream.send_text("y".repeat(MAX_WAITING_BYTES - 101));
+        let event = json!({"event": "finished", "event_version": 2, "command_version": 1,
+            "code": "ok", "severity": "info", "exit_code": 0, "run_directory": "/data/run"});
+        stream.send_json(&event, "");
+        let reading = thread::spawn(move || {
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            text
+        });
+        stream.wait(Duration::from_secs(60));
+        let loss = stream.close().unwrap();
+        assert!(loss.contains("1 of 2 messages"), "{loss}");
+        assert!(!reading.join().unwrap().contains("finished"));
     }
 }
