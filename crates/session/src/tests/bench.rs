@@ -7,7 +7,11 @@ use std::{
     num::NonZeroUsize,
     panic,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, SystemTime},
 };
 
@@ -16,8 +20,8 @@ use cam_recorder_camera_supervisor::LaunchId;
 use cam_recorder_config::{CameraReadback, DeclaredSession, Readback, RequestedSession};
 use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, Decision, Event, EventBody, FrontGpio,
-    HardwareConfiguration, HostNanos, Machine, RouteDetails, SessionLog, SessionStart, Startup,
-    Validity, WriterFailure,
+    HardwareConfiguration, HostNanos, Machine, RejectionReason, RouteDetails, SessionLog,
+    SessionStart, Startup, Validity, WriterFailure,
 };
 use cam_recorder_images::{ImagePool, Usage};
 use cam_recorder_model::{CameraName, RunId};
@@ -31,7 +35,7 @@ use cam_recorder_writer::{Publication, Written};
 
 use super::camera::{Cameras, MS, PERIOD, Trouble, picture, transfer_time, waited};
 use crate::{
-    Limits, Outcome, Plan, Revision,
+    Admission, Limits, Outcome, Plan, RestartPurpose, Revision,
     core::{Closed, Core, Effect},
     files::{FilesAnswer, FilesOrder, follow as follow_files},
     run::Inputs,
@@ -67,6 +71,39 @@ impl DiskTurn {
     };
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Command {
+    Unlock,
+    Lock,
+    Apply,
+    RefuseCommit,
+    ExpectDraining,
+    ExpectUnlocked,
+}
+
+#[derive(Default)]
+struct Controller {
+    since: Option<HostNanos>,
+    refuse: Arc<AtomicBool>,
+}
+
+impl Admission for Controller {
+    fn ready(&mut self, now: HostNanos) -> bool {
+        self.since = Some(now);
+        true
+    }
+
+    fn may_record(&self, detected: HostNanos) -> Result<u32, RejectionReason> {
+        if self.refuse.load(Ordering::Relaxed) {
+            return Err(RejectionReason::Tuning);
+        }
+        if self.since.is_none_or(|since| detected <= since) {
+            return Err(RejectionReason::NotArmed);
+        }
+        Ok(0)
+    }
+}
+
 /// Everything that happens in a session. Times count from its start.
 #[derive(Clone, Debug)]
 pub struct Story {
@@ -81,6 +118,7 @@ pub struct Story {
     pub front: bool,
     pub auto_recovery: bool,
     pub requests_ms: Vec<u64>,
+    pub tuning: Vec<(u64, Command)>,
     /// How long each request takes until it is complete, as a key that sends several bytes.
     pub keys_ms: Vec<u64>,
     pub stop_ms: u64,
@@ -115,6 +153,7 @@ impl Default for Story {
             front: false,
             auto_recovery: true,
             requests_ms: vec![],
+            tuning: vec![],
             keys_ms: vec![0],
             stop_ms: 1000,
             troubles: vec![],
@@ -197,6 +236,7 @@ pub struct Done {
     pub starts: u64,
     /// The disk did what it still had to do only after the session was over.
     pub had_late_work: bool,
+    pub names_released: usize,
     _root: tempfile::TempDir,
 }
 
@@ -216,6 +256,8 @@ struct Bench {
     written: HashMap<u64, Written>,
     turns: Vec<DiskTurn>,
     next_turn: usize,
+    names_released: usize,
+    refuse: Arc<AtomicBool>,
     hangs_from: u64,
     log: SessionLog,
     events: Vec<Event>,
@@ -320,6 +362,8 @@ fn captured(story: &Story, managed: bool, with_signals: bool) -> (Bench, tempfil
         written: HashMap::new(),
         turns: story.disk.clone(),
         next_turn: 0,
+        names_released: 0,
+        refuse: Arc::default(),
         hangs_from: story.disk_hangs_ms.map_or(u64::MAX, |ms| START + ms * MS),
         log,
         events: Vec::new(),
@@ -334,6 +378,15 @@ fn captured(story: &Story, managed: bool, with_signals: bool) -> (Bench, tempfil
         was_accused: false,
     };
     bench.core.managed = managed;
+    if !story.tuning.is_empty() {
+        bench
+            .core
+            .set_admission(Controller {
+                since: None,
+                refuse: Arc::clone(&bench.refuse),
+            })
+            .unwrap();
+    }
     for body in &begin {
         bench.core.announce(body.clone(), HostNanos(START));
     }
@@ -351,6 +404,7 @@ impl Bench {
         with_signals: bool,
     ) -> Self {
         let mut replacements = story.replacements.iter();
+        let mut tuning = VecDeque::from(story.tuning.clone());
         let (sender, queue) = mpsc::channel();
         let stopping = Cell::new(false);
         let stopped = || stopping.get();
@@ -407,6 +461,26 @@ impl Bench {
                     }),
                 };
                 sender.send(input).unwrap();
+            }
+            while let Some((_, command)) =
+                tuning.pop_front_if(|(at, _)| START + *at * MS <= self.now)
+            {
+                let now = HostNanos(self.now);
+                match command {
+                    Command::Unlock => self.core.begin_tuning(now),
+                    Command::Lock => {
+                        assert!(self.core.retire_for_tuning(RestartPurpose::Lock, now))
+                    }
+                    Command::Apply => {
+                        assert!(self.core.retire_for_tuning(RestartPurpose::Apply, now))
+                    }
+                    Command::RefuseCommit => {
+                        assert!(self.core.is_deciding());
+                        self.refuse.store(true, Ordering::Relaxed);
+                    }
+                    Command::ExpectDraining => assert!(!self.core.tuning_drained()),
+                    Command::ExpectUnlocked => assert!(self.core.tuning_drained()),
+                }
             }
             controls.take(&mut self.core, idle, || HostNanos(self.now));
             self.perform(true);
@@ -520,6 +594,7 @@ impl Bench {
             starts: self.cameras.starts,
             usage: self.cameras.pool.usage(),
             had_late_work,
+            names_released: self.names_released,
             _root: root,
         }
     }
@@ -542,6 +617,7 @@ impl Bench {
                     }
                 }
                 Effect::Files(order) => {
+                    self.names_released += usize::from(matches!(order, FilesOrder::Release(_)));
                     self.next_turn += 1;
                     self.work.push_back((due, answered, DiskWork::Files(order)));
                 }
@@ -563,6 +639,10 @@ impl Bench {
     }
 
     fn log_event(&mut self, event: Event) {
+        if let EventBody::TuningRestarting(restart) = &event.body {
+            self.last_boundary = None;
+            self.cameras.acquisition = restart.next_acquisition_index.get();
+        }
         if let EventBody::TriggerEligibility(event) = &event.body {
             assert!(!event.eligible || self.watches_inputs, "nobody looks there");
         }
@@ -1265,5 +1345,45 @@ fn finishing_rejects_stale_release_or_cleanup() {
             cam_recorder_events::ErrorType::Hardware
         );
         assert_shutdown(bench.log, report, AcknowledgementOutput::Unknown);
+    }
+}
+
+#[test]
+fn tuning_apply_requires_the_matching_pool_and_a_clean_retirement() {
+    use crate::{Disposition, Session};
+    for same_pool in [true, false] {
+        let (bench, _root) = captured(
+            &Story {
+                tuning: vec![(300, Command::Unlock), (350, Command::Apply)],
+                ..Story::default()
+            },
+            true,
+            false,
+        );
+        let pool = bench.cameras.pool;
+        let id = pool.id();
+        let mut ended = safely_ended(Some(pool));
+        let mut session = Session::with_core(
+            bench.core,
+            bench.run,
+            ended.process.launch.clone(),
+            same_pool.then_some(id),
+            &bench.log,
+        )
+        .unwrap();
+        let retired = session.retire(&mut ended, None);
+        if same_pool {
+            assert_eq!(retired.unwrap().unwrap().id(), id);
+            assert_eq!(
+                session.disposition(),
+                Disposition::Replacing(RestartPurpose::Apply)
+            );
+        } else {
+            assert!(retired.is_err());
+            assert_eq!(session.disposition(), Disposition::Stopping);
+        }
+        let report = session.finish_retired();
+        assert!(report.outcome.problem.is_some());
+        assert_shutdown(bench.log, report, AcknowledgementOutput::Low);
     }
 }

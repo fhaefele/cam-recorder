@@ -5,3 +5,4 @@ mod camera;
 mod cases;
 mod random;
 mod snapshots;
+mod tuning;

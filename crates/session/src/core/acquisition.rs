@@ -22,7 +22,7 @@ use cam_recorder_timing::{
     BoundaryReading, CameraDeliveries, CaptureId, PulseReading, QuietBoundary,
 };
 
-use super::{CameraOrder, Core, Disposition, Effect, faults::Found, since};
+use super::{CameraOrder, Core, Disposition, Effect, Gate, faults::Found, since};
 use crate::{
     counters::Counters,
     groups::{self, Deliveries},
@@ -211,6 +211,10 @@ impl Capture {
         matches!(self.phase, Phase::Starting | Phase::Running)
     }
 
+    pub(super) fn running(&self) -> bool {
+        self.phase == Phase::Running
+    }
+
     pub fn waiting(&self) -> bool {
         self.phase == Phase::Waiting
     }
@@ -264,7 +268,9 @@ impl Capture {
 
 impl Core {
     pub(super) fn filling(&self) -> bool {
-        self.disposition == Disposition::Recovering
+        (self.disposition == Disposition::Recovering
+            || self.disposition == Disposition::Recording
+                && matches!(self.gate, Gate::Arming | Gate::Locking))
             && self.capture.is_wanted()
             && self.faults.is_empty()
             && !self.capture.is_lost()
@@ -287,7 +293,9 @@ impl Core {
                 received: self.capture.deliveries.last_received,
                 worked: self.capture.watch.worked,
             });
-            self.history_ready();
+            if self.disposition == Disposition::Recovering {
+                self.history_ready();
+            }
         }
     }
 
@@ -309,8 +317,29 @@ impl Core {
         let Some(selector) = &mut self.selector else {
             return;
         };
+        // The initial selector starts open. The controller still needs
+        // all the same proof as after a restart.
+        let recovering = self.disposition == Disposition::Recovering;
+        if !recovering && self.gate == Gate::Arming {
+            if selector.is_eligible() {
+                self.locked();
+            }
+            return;
+        }
         match selector.reopen(self.now) {
-            Ok(()) => self.recovered(),
+            Ok(()) => {
+                if self.gate.tuning() && self.gate != Gate::Locking {
+                    // Unlock may have arrived after the fault. The selector
+                    // then just reopened into Open, with admission still shut
+                    // here. Otherwise it already returned to tuning.
+                    self.drain_selector();
+                } else {
+                    self.locked();
+                }
+                if recovering && !self.is_stopping() {
+                    self.recovered();
+                }
+            }
             Err(NotReady::HistoryNotFull | NotReady::NoFreeSlot) => {}
             Err(error) => self.fail(ErrorType::Acquisition, error.to_string()),
         }
@@ -381,7 +410,10 @@ impl Core {
             CameraEvent::Stopped(result) => self.stopped(result),
             CameraEvent::AcknowledgementRaised(result) => self.raised(result),
             CameraEvent::AcknowledgementLowered(result) => self.lowered(result),
-            CameraEvent::LinkErrors(errors) => self.link_errors(&errors),
+            CameraEvent::LinkErrors(errors) => {
+                self.link_errors(&errors);
+                self.restart_lock();
+            }
             CameraEvent::BoundaryFound { request } => self.boundary_found(request),
             CameraEvent::Input(samples) => self.front_samples(&samples),
             CameraEvent::InputPaused { from, to } => {
@@ -509,6 +541,8 @@ impl Core {
         self.capture.selecting = true;
         if self.is_stopping() {
             selector.stop();
+        } else if self.gate == Gate::Draining {
+            selector.begin_tuning().map_err(|error| error.to_string())?;
         }
         if self.capture.phase == Phase::Stopping {
             selector.stop_generator(self.now, || ());

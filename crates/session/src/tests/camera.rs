@@ -137,6 +137,8 @@ pub enum Trouble {
     LowerFails,
     /// The counts of the end are not final.
     Unsettled,
+    ImageInTransit,
+    NoFinalPulseCount,
     /// They have one image of each camera less than came, which cannot be.
     ImageUncounted,
     /// Nobody can read at the end how many images the driver has lost.
@@ -177,7 +179,11 @@ impl Trouble {
             | Self::NoReports { ms }
             | Self::Dies { ms } => ms * MS,
             // It only concerns what was not proven before.
-            Self::Unsettled | Self::ImageUncounted | Self::LossesUnknown => return None,
+            Self::Unsettled
+            | Self::ImageInTransit
+            | Self::NoFinalPulseCount
+            | Self::ImageUncounted
+            | Self::LossesUnknown => return None,
         })
     }
 }
@@ -860,7 +866,13 @@ impl Cameras {
             && !self.troubles.contains(&Trouble::Unsettled);
         let missing = u64::from(self.troubles.contains(&Trouble::ImageUncounted));
         let counted: Vec<u64> = running.sent.iter().map(|sent| sent - missing).collect();
-        let boundaries = self.boundaries(COUNT_BEFORE + running.made, &counted, is_complete);
+        let mut boundaries = self.boundaries(COUNT_BEFORE + running.made, &counted, is_complete);
+        if self.troubles.contains(&Trouble::ImageInTransit) {
+            boundaries.is_none_on_its_way = false;
+        }
+        if self.troubles.contains(&Trouble::NoFinalPulseCount) {
+            boundaries.later.pulse_count = Err(CameraError::Failed("no final pulse count".into()));
+        }
         let is_known = !self.troubles.contains(&Trouble::LossesUnknown);
         let unknown = || CameraError::Failed("a synthetic refusal".into());
         let lost = running.lost.iter();
@@ -893,9 +905,7 @@ impl Cameras {
                 errors.insert(self.names[camera], Ok(rises));
             }
         }
-        if !errors.is_empty() {
-            self.send(now + 300_000, CameraEvent::LinkErrors(errors));
-        }
+        self.send(now + 300_000, CameraEvent::LinkErrors(errors));
         true
     }
 }

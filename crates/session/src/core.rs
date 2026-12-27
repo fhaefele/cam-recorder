@@ -11,6 +11,7 @@ pub(crate) mod faults;
 mod publication;
 mod recovery;
 mod requests;
+mod tuning;
 
 use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
 
@@ -27,11 +28,13 @@ use cam_recorder_timing::CaptureId;
 use cam_recorder_writer::CapturedImage;
 
 pub use self::acquisition::Pauses;
+pub use self::tuning::{Admission, RestartPurpose};
 use self::{
     acknowledgement::Pulse,
     acquisition::{Capture, InputPauses},
     publication::{KeptRecording, PublishedHandoff, Recording, Stage},
     requests::Pending,
+    tuning::Gate,
 };
 use crate::{
     files::{FilesAnswer, FilesOrder},
@@ -119,6 +122,8 @@ pub struct Outcome {
 pub enum Disposition {
     Recording,
     Recovering,
+    /// A planned change with no accepted recordings left.
+    Replacing(RestartPurpose),
     Stopping,
 }
 
@@ -161,6 +166,9 @@ pub(crate) struct Core {
     /// the gate earlier, while its queued events still have to be judged.
     shutdown_requested: Option<NonZeroU64>,
     pub disposition: Disposition,
+    /// Admission while the cameras run. A tuning drain keeps receiving groups.
+    gate: Gate,
+    tuning: Option<Box<tuning::Controller>>,
     /// The caller can replace an acquisition and wants interrupted windows cut.
     pub managed: bool,
     recovery: Option<recovery::Recovery>,
@@ -225,6 +233,8 @@ impl Core {
             faults: Vec::new(),
             shutdown_requested: None,
             disposition: Disposition::Recording,
+            gate: Gate::Open,
+            tuning: None,
             managed: false,
             recovery: None,
             recovery_cancelled: false,
@@ -254,6 +264,9 @@ impl Core {
     /// Writes an event of somebody else into the log, for example about the start.
     pub fn announce(&mut self, body: EventBody, now: HostNanos) {
         self.advance(now);
+        if let Some(tuning) = &mut self.tuning {
+            tuning.remember(&body);
+        }
         if let EventBody::PreviewFailure(failure) = &body {
             self.preview_failure_message = Some(failure.message.clone());
         }
@@ -297,8 +310,10 @@ impl Core {
         self.capture_closed(closed);
         self.writer_wait_since.get_or_insert(self.now);
         self.settle();
-        if self.disposition == Disposition::Recovering {
-            self.replacing();
+        match self.disposition {
+            Disposition::Recovering => self.replacing(),
+            Disposition::Replacing(_) => self.tuning_replacing(),
+            _ => {}
         }
     }
 
@@ -328,6 +343,11 @@ impl Core {
         self.plan.revision.check_request(request)?;
         self.cameras = Cameras::reopened(&self.plan.revision, &self.plan.opened, opened)?;
         self.processes[1] = process;
+        self.reset_capture();
+        Ok(())
+    }
+
+    fn reset_capture(&mut self) {
         let id = CaptureId(self.capture.id.0 + 1);
         self.capture = Capture::new(id, &self.cameras, self.plan.revision.settings(), self.now);
         self.pauses.last_group = None;
@@ -336,7 +356,6 @@ impl Core {
         self.shown = None;
         self.opening = false;
         self.closed = None;
-        Ok(())
     }
 
     pub fn input(&mut self, input: Input, now: HostNanos) {
@@ -394,6 +413,7 @@ impl Core {
         // A request whose time is over must not be accepted although everything is there now.
         self.expire_pending();
         self.watch_writers();
+        self.check_links();
         // The stop flag may precede the stop message. Keep servicing deadlines
         // (including the last acknowledgement) even while acceptance is blocked.
         if can_commit {
@@ -437,6 +457,7 @@ impl Core {
         let is_captured = |one: &Recording| matches!(one.stage, Stage::Captured(_));
         self.capture.is_lost()
             || self.capture.has_ended()
+                && self.disposition != Disposition::Replacing(RestartPurpose::Lock)
                 && self.pulse.is_idle()
                 && self.pending.is_none()
                 && !self.recordings.iter().any(is_captured)
@@ -633,7 +654,7 @@ impl Core {
     }
 
     fn gate_closed(&self) -> bool {
-        self.disposition != Disposition::Recording
+        self.disposition != Disposition::Recording || self.gate != Gate::Open
     }
 
     fn close_gate(&mut self) {
@@ -685,6 +706,7 @@ impl Core {
         self.watch_history();
         self.show_state();
         self.report_handoffs();
+        self.finish_tuning_drain();
     }
 
     /// Notes since when requests count. The state that is shown does not tell this, because
@@ -725,6 +747,9 @@ impl Core {
                 LifecycleState::Arming
             });
         }
+        if self.disposition == Disposition::Recording && self.gate == Gate::Draining {
+            return Some(LifecycleState::TuningDraining);
+        }
         if self.gate_closed() || !self.capture.is_wanted() {
             return None;
         }
@@ -753,7 +778,7 @@ impl Core {
             self.shown = Some(state.clone());
             let gate = match state {
                 LifecycleState::Armed => Some(RequestGate::Open),
-                _ if self.filling() => Some(RequestGate::Closed),
+                _ if self.gate_closed() => Some(RequestGate::Closed),
                 _ => None,
             };
             self.log(EventBody::Lifecycle(Lifecycle {

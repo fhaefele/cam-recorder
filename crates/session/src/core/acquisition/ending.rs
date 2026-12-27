@@ -42,6 +42,7 @@ impl Core {
                     self.notices.push(notice);
                 }
                 self.show_stop(&end.triggers_stopped);
+                self.wait_for_links();
             }
             // There was nothing to stop, because the start had failed.
             Err(error) => {
@@ -107,12 +108,30 @@ impl Core {
         let Some(selector) = &mut self.selector else {
             return;
         };
+        // The selector can settle a recording from earlier proof even when
+        // the final counts are missing. That is not clearance to tune.
+        let replacing = matches!(self.disposition, Disposition::Replacing(_));
+        let next = selector.received_groups();
+        if replacing && let Err(reason) = &counts {
+            let fault = acquisition_error(
+                format!("Cannot change capture because {reason}"),
+                ErrorType::Timeout,
+            );
+            found.push(Found::from_group(fault, next));
+        }
         let counts = counts.map_err(|error| NoFinalCounts::Failed { capture, error });
         match selector.end_acquisition(counts, self.now) {
             Ok(fault) => found.extend(fault.map(Found::applied)),
             // Without counts nothing can be refused.
             Err(error) => {
                 let error = error.to_string();
+                if replacing {
+                    let fault = acquisition_error(
+                        format!("The final counts were refused: {error}"),
+                        ErrorType::Acquisition,
+                    );
+                    found.push(Found::from_group(fault, next));
+                }
                 let counts = NoFinalCounts::Failed { capture, error };
                 let _ = selector.end_acquisition(Err(counts), self.now);
             }
@@ -255,7 +274,10 @@ impl Core {
                 format!("The cameras could not be closed as usual: {reason}"),
             );
         }
-        if self.disposition != Disposition::Recovering {
+        if !matches!(
+            self.disposition,
+            Disposition::Recovering | Disposition::Replacing(_)
+        ) {
             self.close_gate();
         }
         self.refuse_pending();
@@ -287,7 +309,7 @@ impl Core {
         self.fault_needs_advice = false;
     }
 
-    fn log_acquisition_stopped(&mut self, closed: &Closed) {
+    pub(in crate::core) fn log_acquisition_stopped(&mut self, closed: &Closed) {
         let capture = &mut self.capture;
         let mut transport_counters = capture.counters.last(&self.cameras);
         // Link diagnostics alone cannot stand in for a missing board report.
