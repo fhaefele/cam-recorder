@@ -1,0 +1,442 @@
+//! Which settings fit the cameras, and what an attempt with them means.
+
+use cam_recorder_model::{
+    CameraName::{self, *},
+    Orientation, PixelFormat, ReadoutRegion,
+};
+use cam_recorder_tuning::{
+    CameraField, CameraOutcome, CameraSpeed, Conflict, Field, Problem, Suggestion, SuggestionKind,
+    changes, check_draft, check_exposure, check_rate, from_upright, judge, nearest_region,
+    smaller_region, to_upright,
+};
+use proptest::prelude::*;
+
+use crate::support::*;
+
+fn region(x: u64, y: u64, width: u64, height: u64) -> ReadoutRegion {
+    ReadoutRegion::new(x, y, width, height).unwrap()
+}
+
+/// The fields that are refused, with the kind of problem.
+fn refused(
+    change: impl FnOnce(&mut cam_recorder_config::TunedValues),
+) -> Vec<(String, &'static str)> {
+    let errors = check_draft(&applied(&session()), &changed(change), &limits()).unwrap_err();
+    errors
+        .into_iter()
+        .map(|error| {
+            assert!(!error.to_string().is_empty());
+            let kind = match error.problem {
+                Problem::Rule(_) => "rule",
+                Problem::OutOfRange { .. } => "range",
+                Problem::OffStep { .. } => "step",
+                Problem::BeyondSensor { .. } => "sensor",
+                Problem::UnsupportedFormat(_) => "format",
+                other => panic!("{other:?}"),
+            };
+            (error.field, kind)
+        })
+        .collect()
+}
+
+#[test]
+fn every_field_that_the_cameras_cannot_have_is_named() {
+    let found = refused(|values| {
+        values.frame_rate_hz = 20_000.0;
+        values.post_trigger_frames = 0;
+        values.pixel_format = PixelFormat::Mono10;
+        camera(values, Camera1).gain_db = -1.0;
+        camera(values, Camera2).exposure_time_us = 5.0;
+        camera(values, Camera2).readout_region = [8, 32, 800, 602];
+        camera(values, Camera4).black_level = 64.0;
+        camera(values, Camera4).readout_region = [1664, 32, 800, 600];
+    });
+    let found: Vec<(&str, &str)> = found
+        .iter()
+        .map(|(field, kind)| (&**field, *kind))
+        .collect();
+    // The gain breaks the rule and the range, but one reason is enough.
+    assert_eq!(
+        found,
+        [
+            ("recording.post_trigger_frames", "rule"),
+            ("camera1.gain_db", "rule"),
+            ("hardware.frame_rate_hz", "range"),
+            ("camera2.exposure_time_us", "range"),
+            ("camera4.black_level", "range"),
+            ("camera2.roi.x", "step"),
+            ("camera2.roi.height", "step"),
+            ("camera4.roi.width", "sensor"),
+            ("camera.pixel_format", "format"),
+        ]
+    );
+}
+
+#[test]
+fn values_in_effect_are_never_refused() {
+    let mut limits = limits();
+    let ranges = limits.cameras.get_mut(&Camera1).unwrap();
+    ranges.gain_db = range(0.0, 5.0, None);
+    ranges.offset_x = range(0.0, 2000.0, Some(64.0));
+    let applied = applied(&session());
+    let mut values = applied.tuned_values();
+    camera(&mut values, Camera1).gamma = 0.5;
+    check_draft(&applied, &values, &limits).unwrap();
+    camera(&mut values, Camera1).gain_db = 5.5;
+    assert!(check_draft(&applied, &values, &limits).is_err());
+}
+
+#[test]
+fn an_apply_changes_only_what_the_operator_changed() {
+    let applied = applied(&session());
+    let values = changed(|values| {
+        values.frame_rate_hz = 50.0;
+        camera(values, Camera4).readout_region = [0, 0, 640, 480];
+        camera(values, Camera2).orientation_degrees = 180;
+    });
+    let draft = check_draft(&applied, &values, &limits()).unwrap();
+    let changed: Vec<Field> = changes(&applied, &draft).into_iter().collect();
+    assert_eq!(
+        changed,
+        [
+            Field::FrameRate,
+            Field::Camera(Camera2, CameraField::Orientation),
+            Field::Camera(Camera4, CameraField::ReadoutRegion),
+        ]
+    );
+    assert_eq!("camera4.roi".parse(), Ok(changed[2]));
+    assert!("camera4.hardware_id".parse::<Field>().is_err());
+}
+
+fn exposure_conflict(rate: f64, exposures: [f64; 3]) -> Option<Conflict> {
+    let values = changed(|values| {
+        values.frame_rate_hz = rate;
+        for (camera, exposure) in values.cameras.values_mut().zip(exposures) {
+            camera.exposure_time_us = exposure;
+        }
+    });
+    let draft = session().with_tuned_values(&values).unwrap();
+    check_exposure(draft.settings(), &limits()).err()
+}
+
+#[test]
+fn an_exposure_with_its_margin_has_to_fit_into_a_period() {
+    // A period of 10000 us divided by 1.005 leaves 9950.2 us.
+    assert_eq!(exposure_conflict(100.0, [9950.0, 6.0, 9950.0]), None);
+    let conflict = exposure_conflict(100.0, [9951.0, 6.0, 12_000.0]).unwrap();
+    let fields: Vec<&str> = conflict.errors.iter().map(|error| &*error.field).collect();
+    assert_eq!(
+        fields,
+        ["camera1.exposure_time_us", "camera4.exposure_time_us"]
+    );
+    // 1 / (12000 us * 1.005) = 82.918 Hz
+    assert_eq!(
+        conflict.suggestions,
+        [
+            Suggestion::LowerRate(82.91),
+            Suggestion::ShorterExposure(by_camera([(Camera1, 9950.0), (Camera4, 9950.0)])),
+        ]
+    );
+    assert_eq!(exposure_conflict(82.91, [9951.0, 6.0, 12_000.0]), None);
+    // Nothing is short enough for a trigger pulse of 12 us at 90 kHz.
+    let conflict = exposure_conflict(90_000.0, [6.0; 3]).unwrap();
+    assert_eq!(conflict.errors[0].field, "hardware.frame_rate_hz");
+    assert_eq!(conflict.suggestions, []);
+}
+
+/// Applies the settings to cameras that behave like the measured ones.
+fn rate_conflict(values: &cam_recorder_config::TunedValues) -> Option<Conflict> {
+    let requested = session().with_tuned_values(values).unwrap();
+    judge(&requested, &trial(&requested), &limits())
+        .err()
+        .map(|rejected| {
+            assert_eq!(rejected.problem, None);
+            rejected.conflict
+        })
+}
+
+#[test]
+fn a_long_readout_can_be_avoided_with_a_lower_rate_or_a_smaller_region() {
+    let values = changed(|values| {
+        values.frame_rate_hz = 300.0;
+        camera(values, Camera2).readout_region = [0, 0, 2448, 2048];
+    });
+    let conflict = rate_conflict(&values).unwrap();
+    assert_eq!(conflict.errors.len(), 1);
+    // The readout takes 4679.5 us: 213.70 Hz without and 212.63 Hz with the margin.
+    let highest = conflict.highest_rate_hz.unwrap();
+    assert!((212.6..212.7).contains(&highest), "{highest}");
+    let kinds: Vec<_> = conflict.suggestions.iter().map(Suggestion::kind).collect();
+    assert_eq!(
+        kinds,
+        [SuggestionKind::LowerRate, SuggestionKind::SmallerRegion]
+    );
+}
+
+#[test]
+fn a_long_exposure_can_be_avoided_with_a_lower_rate_or_a_shorter_one() {
+    let values = changed(|values| {
+        values.frame_rate_hz = 300.0;
+        camera(values, Camera1).exposure_time_us = 3200.0;
+        camera(values, Camera4).exposure_time_us = 3300.0;
+    });
+    let conflict = rate_conflict(&values).unwrap();
+    assert_eq!(conflict.errors.len(), 2);
+    // The period without its margin is 3316.7 us, and the camera needs 263 us more
+    // than the exposure.
+    let shorter = by_camera([(Camera1, 3053.5), (Camera4, 3053.5)]);
+    assert_eq!(
+        conflict.suggestions[1..],
+        [Suggestion::ShorterExposure(shorter)]
+    );
+}
+
+#[test]
+fn a_slow_connection_is_no_reason_for_a_shorter_exposure() {
+    let session = session();
+    let fast = CameraSpeed {
+        sensor_hz: 500.0,
+        link_hz: 500.0,
+        readout_us: 1000.0,
+    };
+    let slow = CameraSpeed {
+        link_hz: 90.0,
+        ..fast
+    };
+    let speeds = by_camera([(Camera1, fast), (Camera2, slow), (Camera4, fast)]);
+    let check = |speeds, board_hz| check_rate(session.settings(), &speeds, board_hz, &limits());
+    let conflict = check(speeds.clone(), None).unwrap_err();
+    let kinds: Vec<_> = conflict.suggestions.iter().map(Suggestion::kind).collect();
+    assert_eq!(
+        kinds,
+        [SuggestionKind::LowerRate, SuggestionKind::SmallerRegion]
+    );
+
+    // Nothing but the rate is suggested if all cameras together are too much.
+    let all_fast = by_camera([(Camera1, fast), (Camera2, fast), (Camera4, fast)]);
+    check(all_fast.clone(), Some(100.0)).unwrap();
+    let conflict = check(all_fast, Some(99.999)).unwrap_err();
+    assert_eq!(conflict.suggestions, [Suggestion::LowerRate(99.99)]);
+
+    // Without an answer of a camera nothing is known.
+    for unknown in [0.0, f64::NAN, f64::INFINITY] {
+        let mut speeds = speeds.clone();
+        speeds.get_mut(&Camera2).unwrap().link_hz = unknown;
+        let conflict = check(speeds, None).unwrap_err();
+        assert_eq!(conflict.errors[0].problem, Problem::UnknownRate);
+        assert_eq!(
+            (conflict.highest_rate_hz, conflict.suggestions),
+            (None, vec![])
+        );
+    }
+    let conflict = check(by_camera([(Camera1, fast), (Camera4, fast)]), None).unwrap_err();
+    assert_eq!(conflict.errors[0].field, "camera2");
+}
+
+proptest! {
+    #[test]
+    fn every_suggestion_is_enough(
+        rate in 20.0..900.0_f64,
+        exposures in proptest::array::uniform3(6.0..20_000.0_f64),
+        heights in proptest::array::uniform3(2..512_i64),
+    ) {
+        let values = changed(|values| {
+            values.frame_rate_hz = rate;
+            for ((camera, exposure), height) in
+                values.cameras.values_mut().zip(exposures).zip(heights)
+            {
+                camera.exposure_time_us = exposure;
+                camera.readout_region = [0, 0, 2448, height * 4];
+            }
+        });
+        let conflict_of = |values: &cam_recorder_config::TunedValues| {
+            let draft = session().with_tuned_values(values).unwrap();
+            match check_exposure(draft.settings(), &limits()) {
+                Err(conflict) => Some((true, conflict)),
+                Ok(()) => rate_conflict(values).map(|conflict| (false, conflict)),
+            }
+        };
+        if let Some((before_the_trial, conflict)) = conflict_of(&values) {
+            prop_assert!(!conflict.suggestions.is_empty());
+            for suggestion in conflict.suggestions {
+                let mut better = values.clone();
+                match &suggestion {
+                    Suggestion::LowerRate(rate) => better.frame_rate_hz = *rate,
+                    Suggestion::ShorterExposure(exposures) => for (name, exposure) in exposures {
+                        camera(&mut better, *name).exposure_time_us = *exposure;
+                    },
+                    Suggestion::SmallerRegion(regions) => for (name, region) in regions {
+                        camera(&mut better, *name).readout_region =
+                            region.to_array().map(|pixels| pixels as i64);
+                    },
+                }
+                check_draft(&applied(&session()), &better, &limits()).unwrap();
+                let left = conflict_of(&better);
+                // Before a trial the readout is not known.
+                prop_assert!(
+                    left.is_none() || (before_the_trial && !left.as_ref().unwrap().0),
+                    "{:?} leaves {:?}", suggestion, left
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reported_value_has_to_be_the_requested_one() {
+    let requested = session();
+    let outcome = |change: &dyn Fn(&mut cam_recorder_tuning::Trial)| {
+        let mut trial = trial(&requested);
+        change(&mut trial);
+        judge(&requested, &trial, &limits())
+    };
+    let rounded = outcome(&|trial| {
+        report(trial, Camera2).readback.settings.exposure_time_us = 2999.5;
+        report(trial, Camera2).readback.settings.gain_db = 0.0;
+    });
+    assert_eq!(
+        rounded.unwrap().tuned_values().cameras[&Camera2].exposure_time_us,
+        2999.5
+    );
+
+    let differs = |change: &dyn Fn(&mut cam_recorder_config::CameraReadback)| {
+        let rejected = outcome(&|trial| change(&mut report(trial, Camera2).readback)).unwrap_err();
+        assert_eq!(rejected.cameras[&Camera1], CameraOutcome::Confirmed);
+        match &rejected.cameras[&Camera2] {
+            CameraOutcome::Differs(errors) => errors[0].field.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let field = differs(&|back| back.settings.readout_region = region(16, 32, 784, 600));
+    assert_eq!(field, "camera2.roi");
+    assert_eq!(differs(&|back| back.settings.gamma = 1.1), "camera2.gamma");
+    assert_eq!(
+        differs(&|back| back.settings.gamma = f64::NAN),
+        "camera2.gamma"
+    );
+    assert_eq!(
+        differs(&|back| back.settings.reverse_vertical = true),
+        "camera2.reverse_vertical"
+    );
+    let field = differs(&|back| back.pixel_format = PixelFormat::Mono12);
+    assert_eq!(field, "camera.pixel_format");
+
+    let swapped = outcome(&|trial| report(trial, Camera2).hardware_id = "cam-back".into());
+    let swapped = swapped.unwrap_err();
+    assert!(matches!(
+        swapped.cameras[&Camera2],
+        CameraOutcome::Failed(_)
+    ));
+    let slower = outcome(&|trial| trial.trigger.as_mut().unwrap().frame_rate_hz = 90.0);
+    assert!(
+        slower
+            .unwrap_err()
+            .problem
+            .unwrap()
+            .contains("hardware.frame_rate_hz")
+    );
+    let silent = outcome(&|trial| trial.trigger = Err("no answer".into()));
+    assert!(silent.unwrap_err().problem.unwrap().contains("no answer"));
+}
+
+#[test]
+fn a_turned_image_shows_the_region_at_the_right_place() {
+    // Sensor of 100 x 60 with a region near its upper left corner.
+    let near_corner = region(10, 5, 30, 20);
+    for (orientation, upright) in [
+        (Orientation::Deg0, region(10, 5, 30, 20)),
+        // The upper left corner is on the right after a quarter turn clockwise.
+        (Orientation::Deg90, region(35, 10, 20, 30)),
+        (Orientation::Deg180, region(60, 35, 30, 20)),
+        (Orientation::Deg270, region(5, 60, 20, 30)),
+    ] {
+        assert_eq!(
+            to_upright(near_corner, (100, 60), orientation),
+            Some(upright)
+        );
+        assert_eq!(
+            from_upright(upright, (100, 60), orientation),
+            Some(near_corner)
+        );
+        assert_eq!(
+            to_upright(region(71, 5, 30, 20), (100, 60), orientation),
+            None
+        );
+    }
+}
+
+#[test]
+fn a_smaller_region_keeps_its_middle_and_its_proportions() {
+    let smaller = |x, y, width, height, rows| {
+        smaller_region(region(x, y, width, height), rows, &ranges()).map(ReadoutRegion::to_array)
+    };
+    assert_eq!(
+        smaller(0, 0, 2048, 2048, 1024.0),
+        Some([512, 512, 1024, 1024])
+    );
+    assert_eq!(
+        smaller(800, 400, 1600, 800, 401.9),
+        Some([1200, 600, 800, 400])
+    );
+    // Never larger, also without a need.
+    assert_eq!(smaller(16, 32, 800, 600, 5000.0), Some([16, 32, 800, 600]));
+    // 32 columns are the least that the camera reads.
+    assert_eq!(smaller(0, 0, 64, 2048, 1000.0), None);
+    assert_eq!(smaller(0, 0, 2048, 2048, -3.0), None);
+}
+
+proptest! {
+    #[test]
+    fn a_drawn_region_moves_to_the_nearest_possible_one(
+        drawn in proptest::array::uniform4(-5000.0..5000.0_f64),
+        steps in proptest::array::uniform4(proptest::sample::select(&[1.0, 2.0, 4.0, 16.0][..])),
+        sensor in (40..2500_u32, 40..2500_u32),
+    ) {
+        let (width, height) = (f64::from(sensor.0), f64::from(sensor.1));
+        let mut ranges = ranges();
+        ranges.offset_x = range(0.0, width - 1.0, Some(steps[0]));
+        ranges.offset_y = range(0.0, height - 1.0, Some(steps[1]));
+        ranges.width = range(32.0, width, Some(steps[2]));
+        ranges.height = range(8.0, height, Some(steps[3]));
+        let mut limits = limits();
+        limits.cameras.insert(Camera2, ranges.clone());
+        let found = nearest_region(drawn, &ranges).unwrap();
+        let place = |region: ReadoutRegion| region.to_array().map(|pixels| pixels as i64);
+        let values = changed(|values| {
+            camera(values, CameraName::Camera2).readout_region = place(found);
+        });
+        // The session file and the camera accept it, so it is inside of the sensor.
+        check_draft(&applied(&session()), &values, &limits).unwrap();
+        // A region that is possible already does not move.
+        prop_assert_eq!(nearest_region(place(found).map(|part| part as f64), &ranges), Some(found));
+        // Each part is within half a step, unless an edge is in the way.
+        let [x, y, w, h] = place(found).map(|part| part as f64);
+        for (part, drawn, step, low, high) in [
+            (w, drawn[2], steps[2], 32.0, width),
+            (h, drawn[3], steps[3], 8.0, height),
+            (x, drawn[0], steps[0], 0.0, width - w),
+            (y, drawn[1], steps[1], 0.0, height - h),
+        ] {
+            let reachable = drawn.clamp(low, high);
+            prop_assert!((part - reachable).abs() < step, "{} for {}", part, drawn);
+        }
+    }
+
+    #[test]
+    fn turning_a_region_can_be_undone(
+        sensor in (1..5000_u64, 1..5000_u64),
+        parts in proptest::array::uniform4(0.0..1.0_f64),
+        quarter in 0..4_usize,
+    ) {
+        let along = |length: u64, start: f64, size: f64| {
+            let start = (length as f64 * start) as u64;
+            (start, 1 + ((length - start - 1) as f64 * size) as u64)
+        };
+        let (x, width) = along(sensor.0, parts[0], parts[1]);
+        let (y, height) = along(sensor.1, parts[2], parts[3]);
+        let region = region(x, y, width, height);
+        let orientation = Orientation::ALL[quarter];
+        let upright = to_upright(region, sensor, orientation).unwrap();
+        prop_assert_eq!(from_upright(upright, sensor, orientation), Some(region));
+    }
+}

@@ -288,7 +288,7 @@ enum State {
     },
     Draining(ActionId),
     Unlocked,
-    Applying(Box<Step>),
+    Applying(Step),
     Locking {
         /// `None` until the cameras are back.
         restart: Option<ActionId>,
@@ -302,13 +302,13 @@ enum State {
 enum Step {
     Trying {
         action: ActionId,
-        candidate: RequestedSession,
+        candidate: Box<RequestedSession>,
         /// What the cameras go back to if nothing was changed.
         before: CameraState,
     },
     Committing {
         action: ActionId,
-        revision: Revision,
+        revision: Box<Revision>,
     },
     Restoring(ActionId),
     Resuming(ActionId),
@@ -625,17 +625,17 @@ impl Tuning {
         check_exposure(self.draft.settings(), &self.limits)
             .map_err(|conflict| invalid(conflict.errors))?;
 
-        let candidate = self.draft.clone();
+        let candidate = Box::new(self.draft.clone());
         self.last_apply = Some(ApplyReport {
             changes: changes(&self.current.applied, &candidate),
             result: ApplyResult::Running,
         });
-        let action = self.action(Task::Configure(Box::new(candidate.clone())));
-        self.state = State::Applying(Box::new(Step::Trying {
+        let action = self.action(Task::Configure(candidate.clone()));
+        self.state = State::Applying(Step::Trying {
             action: action.id,
             candidate,
             before: std::mem::replace(&mut self.cameras, CameraState::Changing),
-        }));
+        });
         Ok(action)
     }
 
@@ -660,7 +660,7 @@ impl Tuning {
         let State::Applying(step) = &self.state else {
             return None;
         };
-        let next = match step.as_ref() {
+        let next = match step {
             Step::Trying {
                 action,
                 candidate,
@@ -678,7 +678,7 @@ impl Tuning {
                     None
                 }
                 Ok(trial) => {
-                    let candidate = candidate.clone();
+                    let candidate = RequestedSession::clone(candidate);
                     match judge(&candidate, &trial, &self.limits) {
                         Ok(applied) => Some(self.commit(candidate, applied)),
                         Err(rejected) => {
@@ -698,7 +698,7 @@ impl Tuning {
                     }
                     Ok(()) => {
                         let action = self.action(Task::Resume);
-                        self.state = State::Applying(Box::new(Step::Resuming(action.id)));
+                        self.state = State::Applying(Step::Resuming(action.id));
                         Some(action)
                     }
                     Err(reason) => {
@@ -714,16 +714,16 @@ impl Tuning {
     }
 
     fn commit(&mut self, requested: RequestedSession, applied: AppliedSession) -> Action {
-        let revision = Revision {
+        let revision = Box::new(Revision {
             number: self.current.number.saturating_add(1),
             requested,
             applied,
-        };
-        let action = self.action(Task::Commit(Box::new(revision.clone())));
-        self.state = State::Applying(Box::new(Step::Committing {
+        });
+        let action = self.action(Task::Commit(revision.clone()));
+        self.state = State::Applying(Step::Committing {
             action: action.id,
             revision,
-        }));
+        });
         action
     }
 
@@ -733,7 +733,7 @@ impl Tuning {
         let State::Applying(step) = &self.state else {
             return Committed::Ignored;
         };
-        let revision = match step.as_ref() {
+        let revision = match step {
             Step::Committing { action, revision } if *action == id => revision,
             _ => return Committed::Ignored,
         };
@@ -749,7 +749,7 @@ impl Tuning {
             Ok(number) => {
                 self.current = Revision {
                     number,
-                    ..revision.clone()
+                    ..Revision::clone(revision)
                 };
                 self.cameras = CameraState::Verified;
                 self.draft = self.unchanged_draft();
@@ -776,7 +776,7 @@ impl Tuning {
             return None;
         }
         let action = self.action(Task::Configure(Box::new(self.current.requested.clone())));
-        self.state = State::Applying(Box::new(Step::Restoring(action.id)));
+        self.state = State::Applying(Step::Restoring(action.id));
         Some(action)
     }
 
@@ -784,7 +784,7 @@ impl Tuning {
     pub fn resumed(&mut self, id: ActionId, result: Result<(), String>) {
         let is_current = matches!(
             &self.state,
-            State::Applying(step) if matches!(**step, Step::Resuming(action) if action == id)
+            State::Applying(Step::Resuming(action)) if *action == id
         );
         if !is_current {
             return;
@@ -880,7 +880,7 @@ impl Tuning {
                 };
             }
             State::Applying(step) => {
-                let failed_before = matches!(**step, Step::Restoring(_) | Step::Resuming(_));
+                let failed_before = matches!(step, Step::Restoring(_) | Step::Resuming(_));
                 self.state = State::Unlocked;
                 if !failed_before {
                     self.fail_apply(ApplyResult::CamerasLost(reason.to_owned()));
