@@ -1,8 +1,10 @@
 //! `record`: a recording session and its display.
 
+mod budget;
 mod connected;
 mod live;
 mod log;
+mod recovery;
 mod startup;
 
 pub(crate) use connected::record as connected;
@@ -37,7 +39,10 @@ use std::{
 /// press Ctrl+C again after the prompt. The command then fails and names the
 /// unfinished recordings. SIGTERM and a closed terminal never give them up.
 ///
-/// An acquisition fault ends the session even with auto_recovery enabled.
+/// With auto_recovery enabled, a recoverable fault closes admission and
+/// starts a fresh acquisition only after the outputs are safe. Openings are
+/// at least 12 seconds apart. A recovery has one minute to start its last
+/// attempt. A stop cancels recovery. Incomplete recordings remain incomplete.
 ///
 /// Showing the status never delays the recording. If nobody reads the output,
 /// the recording goes on and its exit code stays the same. At the end, stderr

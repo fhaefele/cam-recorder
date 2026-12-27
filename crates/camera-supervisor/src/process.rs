@@ -536,6 +536,15 @@ impl<'a> CameraProcess<'a> {
         self.end(true)
     }
 
+    /// Interrupt an unanswered open without waiting for its deadline. This ends
+    /// the process as dropping it would, preserving its last messages and the
+    /// identity that ties its shutdown to the cleanup.
+    ///
+    /// Call [`Supervisor::settle`] afterwards, even when stopping the recorder.
+    pub fn abort(mut self) -> End {
+        self.end(false)
+    }
+
     fn request(
         &mut self,
         operation: Operation,
@@ -713,7 +722,15 @@ impl<'a> CameraProcess<'a> {
         Ok(Some(match message {
             FromCameras::Opened(result) => {
                 self.answered(Operation::Open, arrived)?;
-                self.has_used_board |= result.is_ok();
+                // A search or a setting readback also proves board access,
+                // even if the group could not be opened for capture.
+                self.has_used_board |= matches!(
+                    &result,
+                    Ok(_)
+                        | Err(
+                            CameraError::CamerasMissing { .. } | CameraError::SettingDiffers { .. }
+                        )
+                );
                 self.opened = result.as_ref().ok().cloned();
                 Event::Opened(result)
             }
@@ -796,6 +813,17 @@ impl<'a> CameraProcess<'a> {
                 }
                 return Ok(None);
             }
+            FromCameras::CleanedUp(_) => {
+                return Err("a cleanup was reported that nobody asked for".to_owned());
+            }
+            FromCameras::Found(_) => {
+                return Err("cameras were reported that nobody asked for".to_owned());
+            }
+            // Capture reports can precede Started, but never a successful
+            // Opened. This also applies while draining a failed open.
+            _ if self.opened.is_none() => {
+                return Err("a capture report before the cameras opened".to_owned());
+            }
             FromCameras::Group(group) => {
                 // The first ones can come before the answer to the start.
                 if !self.is_capturing && !self.expected.can_answer(Operation::Start, arrived) {
@@ -814,12 +842,6 @@ impl<'a> CameraProcess<'a> {
             FromCameras::Fault(fault) => {
                 self.expected.end(Operation::DeliverGroup, arrived);
                 Event::Fault(fault)
-            }
-            FromCameras::CleanedUp(_) => {
-                return Err("a cleanup was reported that nobody asked for".to_owned());
-            }
-            FromCameras::Found(_) => {
-                return Err("cameras were reported that nobody asked for".to_owned());
             }
         }))
     }

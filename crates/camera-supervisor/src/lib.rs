@@ -102,7 +102,7 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, ExitReason, FromCameras, Inventory, Role, WrongHello,
+    CameraError, Discovery, ExitReason, FromCameras, Inventory, Role, WrongHello,
 };
 
 use crate::{
@@ -292,6 +292,10 @@ impl Supervisor {
     /// An unreadable count or a check taking over a second ends recovery.
     /// A vendor program can still open the device after this check.
     pub fn recheck(&self) -> Result<(), DeviceError> {
+        let failed = |problem| DeviceError {
+            path: self.device_path.clone(),
+            problem,
+        };
         if self.stuck.is_some()
             || self.clean_up.is_some()
             || self.needs_cleanup
@@ -300,12 +304,9 @@ impl Supervisor {
                 .as_ref()
                 .is_some_and(|end| !end.is_complete())
         {
-            return Err(DeviceError {
-                path: self.device_path.clone(),
-                problem: DeviceProblem::Check(io::Error::other(
-                    "the previous camera process or its cleanup has not released the board",
-                )),
-            });
+            return Err(failed(DeviceProblem::Check(io::Error::other(
+                "the previous camera process or its cleanup has not released the board",
+            ))));
         }
         check_access(&self.device, &self.device_path)
     }
@@ -365,7 +366,7 @@ impl Supervisor {
             self.retired(true);
         }
         let found = match discovery {
-            Some(discovery) => search_result(discovery.found, report.exit),
+            Some(discovery) => search_result(discovery, report.exit, report.timed_out),
             None => Err(DiscoverError::NoAnswer(
                 report.failure("the search for cameras"),
             )),
@@ -687,30 +688,69 @@ pub struct Search {
     pub output: Output,
 }
 
-/// A complete release report still counts if the process crashed afterwards.
+/// A release report still describes the outputs after a crash. Only a
+/// timely normal exit and a successful release authorize using the inventory.
 fn search_result(
-    found: Result<Inventory, CameraError>,
+    discovery: Discovery,
     exit: Exit,
+    timed_out: bool,
 ) -> Result<Inventory, DiscoverError> {
-    if matches!(
-        exit,
-        Exit::Reason(ExitReason::Finished | ExitReason::OutputsUnknown)
-    ) {
+    let Discovery { found, released } = discovery;
+    let mut failures = Vec::new();
+    if timed_out {
+        failures.push("the search for cameras did not end in time".to_owned());
+    } else if exit != Exit::Reason(ExitReason::Finished) {
+        failures.push(format!("{exit} after reporting the search result"));
+    }
+    if let Some(report) = released {
+        if let Err(error) = report.triggers_stopped {
+            failures.push(format!(
+                "could not stop frame triggers during the search: {error}"
+            ));
+        }
+        if let Err(error) = report.acknowledgement_low {
+            failures.push(format!(
+                "could not lower the acknowledgement during the search: {error}"
+            ));
+        }
+        if let Err(error) = report.released {
+            failures.push(format!(
+                "could not release the board after the search: {error}"
+            ));
+        }
+    }
+    if failures.is_empty() {
         return found.map_err(DiscoverError::Cameras);
     }
-    let mut reason = format!("{exit} after reporting the search result");
-    if let Err(error) = found {
-        reason.push_str(&format!(": {error}"));
+    let can_display = !timed_out
+        && matches!(
+            exit,
+            Exit::Reason(ExitReason::Finished | ExitReason::OutputsUnknown)
+        );
+    match found {
+        Ok(inventory) if can_display => {
+            return Err(DiscoverError::Incomplete {
+                inventory: Box::new(inventory),
+                reason: failures.join("; "),
+            });
+        }
+        Ok(_) => {}
+        Err(error) => failures.push(error.to_string()),
     }
-    Err(DiscoverError::NoAnswer(reason))
+    Err(DiscoverError::NoAnswer(failures.join("; ")))
 }
 
-/// Why [`Supervisor::discover`] found nothing.
+/// Why [`Supervisor::discover`] cannot authorize using the cameras.
 #[derive(Debug)]
 pub enum DiscoverError {
     Start(StartError),
     /// The board or the cameras could not be read.
     Cameras(CameraError),
+    /// The board was not safely released. The inventory is for display only.
+    Incomplete {
+        inventory: Box<Inventory>,
+        reason: String,
+    },
     /// The process failed to answer or ended unexpectedly.
     NoAnswer(String),
 }
@@ -720,7 +760,7 @@ impl fmt::Display for DiscoverError {
         match self {
             Self::Start(error) => error.fmt(f),
             Self::Cameras(error) => error.fmt(f),
-            Self::NoAnswer(reason) => f.write_str(reason),
+            Self::NoAnswer(reason) | Self::Incomplete { reason, .. } => f.write_str(reason),
         }
     }
 }
@@ -746,10 +786,26 @@ mod tests {
             cameras: Vec::new(),
         };
         let crash = Exit::Signal(libc::SIGSEGV);
-        let error = search_result(Ok(inventory), crash).unwrap_err().to_string();
+        let discovery = Discovery {
+            found: Ok(inventory),
+            released: None,
+        };
+        let error = search_result(discovery.clone(), Exit::Reason(ExitReason::Finished), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not end in time"), "{error}");
+        let error = search_result(discovery, crash, false)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(&crash.to_string()), "{error}");
         let failure = CameraError::failed("no board");
-        let error = search_result(Err(failure), crash).unwrap_err().to_string();
+        let discovery = Discovery {
+            found: Err(failure),
+            released: None,
+        };
+        let error = search_result(discovery, crash, false)
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("no board") && error.contains(&crash.to_string()),
             "{error}"
@@ -805,6 +861,7 @@ mod tests {
         supervisor.keep_device();
         let complete = CleanUpEnd {
             launch: None,
+            exit_error: None,
             report: Ok(cam_recorder_camera_protocol::ReleaseReport {
                 triggers_stopped: Ok(()),
                 acknowledgement_low: Ok(()),

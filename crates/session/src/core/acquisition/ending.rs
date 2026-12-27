@@ -221,7 +221,7 @@ impl Core {
         if self.can_recover() && delivery && self.capture.phase == Phase::Running {
             self.disposition = Disposition::Recovering;
             self.ready_since = None;
-        } else if self.managed {
+        } else if self.managed && !(delivery && self.capture.phase == Phase::Running) {
             self.fail(ErrorType::Hardware, reason.to_owned());
         } else {
             self.close_gate();

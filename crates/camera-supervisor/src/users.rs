@@ -33,6 +33,7 @@ pub(crate) fn initial(file: Arc<File>, device: PathBuf) -> io::Result<Option<Str
     })
 }
 
+/// Only the device which was locked at startup may be used for recovery.
 pub(crate) fn recheck(file: Arc<File>, device: PathBuf) -> io::Result<bool> {
     within_limit(move || same_and_free(&file, &device))
 }

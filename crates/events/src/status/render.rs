@@ -1,9 +1,9 @@
 use crate::{
     Capacity, Decision, Event, EventBody, FrameLoss, LifecycleState, RecordingSummary,
-    RejectionReason, Request, Startup, StopReason, Style, Validity, json,
+    RecoveryEpisode, RejectionReason, Request, Startup, StopReason, Style, Validity, json,
     style::{Role, one_line},
 };
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, path::Path, time::Duration};
 
 /// Turns the events of a session into text for people.
 ///
@@ -48,6 +48,7 @@ impl EventRenderer {
             .join("\n"),
             EventBody::Startup(startup) => {
                 self.stopping = false;
+                self.last_state = None;
                 self.inputs_enabled =
                     startup.keyboard_binding.is_some() || startup.front_gpio_enabled;
                 self.capacity = startup.capacity.recording_capacity.get();
@@ -153,14 +154,17 @@ impl EventRenderer {
                 Warning,
                 "Recovery started. Pending recordings continue writing",
             ),
-            EventBody::RecoveryRestarting(_) => self.detail(
+            EventBody::RecoveryRestarting(restart) => self.status(
                 Info,
-                "Restarting camera acquisition",
-                "Filling a fresh pre-trigger window",
+                &format!(
+                    "Preparing for acquisition {}",
+                    restart.next_acquisition_index
+                ),
             ),
-            EventBody::RecoveryRetry(retry) => {
-                self.detail(Warning, "Waiting to reopen cameras", &retry.reason)
-            }
+            EventBody::RecoveryRetry(retry) => progress(
+                self.detail(Warning, "Could not reopen cameras", &retry.reason),
+                &retry.episode,
+            ),
             EventBody::RecoveryHistoryReady(ready)
                 if ready.outstanding_segments >= self.capacity =>
             {
@@ -172,16 +176,20 @@ impl EventRenderer {
             }
             EventBody::RecoveryComplete(complete) => {
                 let label = "Camera acquisition recovered";
-                if complete.trigger_gate_open {
+                let message = if complete.trigger_gate_open {
                     self.status(Success, label)
                 } else {
                     self.detail(Success, label, "Settings unlocked")
-                }
+                };
+                progress(message, &complete.episode)
             }
-            EventBody::RecoveryCancelled(_) => "Recovery cancelled".into(),
-            EventBody::RecoveryFailed(failure) => {
-                self.detail(Error, "Acquisition recovery failed", &failure.message)
+            EventBody::RecoveryCancelled(cancelled) => {
+                progress("Recovery cancelled".into(), &cancelled.episode)
             }
+            EventBody::RecoveryFailed(failure) => progress(
+                self.detail(Error, "Acquisition recovery failed", &failure.message),
+                &failure.episode,
+            ),
             EventBody::CleanupFailure(failure) => self.detail(
                 Error,
                 "Cleanup failed",
@@ -363,4 +371,11 @@ impl EventRenderer {
         let (first, second) = (one_line(first), one_line(second));
         format!("{}  {first}  /  {second}", self.status(role, label))
     }
+}
+
+fn progress(message: String, episode: &RecoveryEpisode) -> String {
+    let elapsed = Duration::from_nanos(episode.elapsed_ns).as_secs_f64();
+    let attempts = episode.episode_attempts;
+    let suffix = if attempts == 1 { "" } else { "s" };
+    format!("{message}\n  {attempts} open attempt{suffix} in {elapsed:.1} s since the first fault")
 }

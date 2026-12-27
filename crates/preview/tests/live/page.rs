@@ -114,8 +114,9 @@ impl Page {
             wish,
             ..
         } = self;
+        let generation = self.state["generation"].as_str().unwrap_or("1");
         let target = format!(
-            "/api/live?client={client}&session={session}&seen={seen}&version={version}{wish}"
+            "/api/live?client={client}&session={session}&generation={generation}&seen={seen}&version={version}{wish}"
         );
         send(
             *port,

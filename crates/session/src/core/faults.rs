@@ -94,6 +94,56 @@ fn told(fault: &Fault) -> String {
     format!("Camera {camera}: {} ({facts})", fault.reason)
 }
 
+#[derive(Clone, Default)]
+pub(super) struct CameraFaults {
+    last_acquisition: u64,
+    total: u64,
+    consecutive: u64,
+}
+
+impl CameraFaults {
+    /// One failure can be seen in several frames, then again at the final count.
+    fn notice(&mut self, acquisition: u64, id: &str, found: &[Found]) -> Option<String> {
+        if self.last_acquisition == acquisition {
+            return None;
+        }
+        let one = found.iter().find(|one| match &one.fault.evidence {
+            FaultEvidence::FailedObservation(frame)
+            | FaultEvidence::DeliveryIdDiscontinuity(frame) => frame.camera_id == id,
+            FaultEvidence::Transport(fault) => fault.camera_id == id,
+            FaultEvidence::SkippedFrameTriggers(skipped) => skipped.camera_id == id,
+            FaultEvidence::MissingGroupMember { expected, observed } => {
+                expected.iter().any(|name| name == id) && !observed.iter().any(|name| name == id)
+            }
+            _ => false,
+        })?;
+        self.consecutive = if self.last_acquisition + 1 == acquisition {
+            self.consecutive + 1
+        } else {
+            1
+        };
+        self.total += 1;
+        self.last_acquisition = acquisition;
+        let camera = match one.fault.evidence {
+            FaultEvidence::FailedObservation(_)
+            | FaultEvidence::DeliveryIdDiscontinuity(_)
+            | FaultEvidence::Transport(_) => told(&one.fault),
+            _ => format!("Camera {id}"),
+        };
+        Some(format!(
+            "{camera}. Faults in {} {} this session ({} in a row). \
+             Check its cable, connector and port.",
+            self.total,
+            if self.total == 1 {
+                "acquisition"
+            } else {
+                "acquisitions"
+            },
+            self.consecutive
+        ))
+    }
+}
+
 fn too_late(segment: &SegmentRef, confirmed: bool) -> String {
     let name = if confirmed {
         "already has"
@@ -147,6 +197,15 @@ impl Core {
         self.refuse_pending();
         self.stop_pulses();
         self.log_unconcerned_captures();
+        // Collect the camera IDs before a late count is reduced to an acquisition error.
+        let mut warnings = Vec::new();
+        if self.disposition == Disposition::Recovering {
+            for (counter, id) in self.camera_faults.iter_mut().zip(&self.cameras.ids) {
+                if let Some(message) = counter.notice(self.acquisition.get(), id, &found) {
+                    warnings.push(message);
+                }
+            }
+        }
         let mut names: Vec<Option<SegmentRef>> = spoiled.into_iter().map(Some).collect();
         for Found { mut fault, origin } in found {
             if matches!(origin, Origin::Explained) && self.has_proven_recording() {
@@ -172,6 +231,9 @@ impl Core {
                 self.explain(&fault, origin);
                 self.faults.push(fault);
             }
+        }
+        for warning in warnings {
+            self.acquisition_notice(warning);
         }
         first.then_some(after)
     }
@@ -334,6 +396,33 @@ mod tests {
     use cam_recorder_events::{
         CorrespondenceFault, FrameIdSource, FrameSource, FrameStatus, TransportFault,
     };
+
+    #[test]
+    fn recurring_camera_counts_skip_duplicates_and_reset_the_streak() {
+        let missing = [Found::applied(Fault {
+            reason: "a missing camera".into(),
+            evidence: FaultEvidence::MissingGroupMember {
+                expected: vec!["A".into(), "B".into()],
+                observed: vec!["A".into()],
+            },
+        })];
+        let mut count = CameraFaults::default();
+        assert!(count.notice(1, "A", &missing).is_none());
+        assert!(count.notice(1, "B", &missing).is_some());
+        assert!(count.notice(1, "B", &missing).is_none());
+        assert!(
+            count
+                .notice(2, "B", &missing)
+                .unwrap()
+                .contains("2 acquisitions this session (2 in a row)")
+        );
+        assert!(
+            count
+                .notice(4, "B", &missing)
+                .unwrap()
+                .contains("3 acquisitions this session (1 in a row)")
+        );
+    }
 
     #[test]
     fn only_known_acquisition_faults_allow_recovery() {

@@ -340,7 +340,7 @@ fn every_image_survives_idle_busy_stalled_and_killed_clients() {
     }
 }
 
-fn until(page: &mut Page, state: &str) {
+pub(super) fn until(page: &mut Page, state: &str) {
     let start = Instant::now();
     while page.state["status"]["state"] != state {
         page.ask();
