@@ -9,7 +9,7 @@ use basler_framegrabber::{
 use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, OpenFailure};
 use cam_recorder_camera_protocol::{
     BoardConnection, CameraCounters, CameraError, CounterReading, ImageStatus, OpenRequest, Opened,
-    PciLink, RequestedCamera,
+    PciLink, ReleaseReport, RequestedCamera,
 };
 use cam_recorder_config::{CameraSettings, Hardware};
 use cam_recorder_model::{
@@ -194,7 +194,10 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
             };
             assert!(fake.is_given_back(), "{trouble:?} at {number}, {call}");
             let released = failure.released.unwrap();
-            assert!(released.outputs_are_safe() && released.released.is_ok());
+            // Without this answer nobody knows what ground means.
+            let is_known = !call.starts_with("front GPIO bank");
+            assert_eq!(released.outputs_are_safe(), is_known, "{call}");
+            assert!(released.released.is_ok());
             let words: Vec<_> = call.split(' ').collect();
             let ["read" | "write", channel, parameter, ..] = words[..] else {
                 continue;
@@ -379,6 +382,7 @@ fn a_cleanup_tries_every_step_and_reports_each() {
         calls,
         [
             "open None []",
+            "front GPIO bank 0",
             "write 0 TriggerState SyncStop",
             "write 1 TriggerState SyncStop",
             "write 0 TriggerOutSelectFrontGPO1 GND",
@@ -395,8 +399,48 @@ fn a_cleanup_tries_every_step_and_reports_each() {
             report.acknowledgement_low.is_err(),
             report.released.is_err(),
         ];
-        assert_eq!(failed, [number < 3, number == 3, number == 4]);
+        // Without the first answer nobody knows what ground means.
+        let expected = [
+            [2, 3].contains(&number),
+            [1, 4].contains(&number),
+            number == 5,
+        ];
+        assert_eq!(failed, expected, "{}", calls[number]);
     }
+}
+
+/// With inverted outputs ground is a high level.
+#[test]
+fn ground_proves_nothing_with_another_front_gpio_bank() {
+    let inverted = || {
+        let fake = Fake::new(&SERIALS);
+        fake.state().bank.outputs = "in";
+        fake
+    };
+    let unsafe_outputs = |report: ReleaseReport| {
+        assert!(!report.outputs_are_safe());
+        assert_eq!(report.triggers_stopped, Ok(()));
+        let error = report.acknowledgement_low.unwrap_err().to_string();
+        assert!(error.contains("settings are se,pu,in"), "{error}");
+        assert_eq!(report.released, Ok(()));
+    };
+    let fake = inverted();
+    unsafe_outputs(*error(open(&fake)).released.unwrap());
+    // The other settings can only be better.
+    assert!(fake.is_given_back());
+
+    let fake = inverted();
+    unsafe_outputs(Driver::new(fake.clone()).clean_up());
+    assert!(fake.is_given_back());
+
+    // The library has set the outputs to ground, and then it did not find a camera.
+    let fake = inverted();
+    let missing = Error::MissingCameras {
+        missing: vec!["10001".to_owned()],
+        found: vec![],
+    };
+    fake.state().open_error = Some((missing, OutputState::Grounded));
+    unsafe_outputs(*error(open(&fake)).released.unwrap());
 }
 
 #[test]

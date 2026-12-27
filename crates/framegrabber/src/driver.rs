@@ -31,6 +31,9 @@ use crate::{
 /// The part of an opening that the library does. With two cameras it takes about 2 s.
 const BOARD_AND_CAMERAS: Duration = Duration::from_secs(10);
 const CAMERA_MODEL: &str = "a2A2448-210cm";
+/// The board that the library opens, as the number for the vendor's tool. A cleanup has no
+/// settings that could name it.
+const OPENED_BOARD: u64 = 0;
 /// With this clock a tick is a nanosecond.
 const CLOCK_HZ: u64 = 1_000_000_000;
 /// Front input 1 is wired high, so that the acknowledgement can follow it.
@@ -57,26 +60,31 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let serials: Vec<_> = cameras.map(|camera| camera.hardware_id.clone()).collect();
         // This stops the generators and puts both outputs to ground before it searches
         // the cameras.
+        let index = request.front_gpio_board_index;
         let opened = self.installation.open(Some(&board), &serials);
-        let grabber = opened.map_err(not_opened)?;
+        let grabber = opened.map_err(|failure| self.not_opened(failure, index))?;
+        let bank = self.check_bank(index);
         let channels = Channels::new(&grabber, request);
-        match self.set_up(&grabber, &channels, request) {
+        match self.set_up(&grabber, &channels, request, &bank) {
             Ok((opened, generator)) => {
                 let cameras = RealCameras::new(grabber, channels, generator, &opened);
                 Ok((cameras, opened))
             }
             Err(error) => Err(OpenFailure {
                 error,
-                released: Some(Box::new(give_back(grabber, &channels))),
+                released: Some(Box::new(give_back(grabber, &channels, bank))),
             }),
         }
     }
 
     fn clean_up(self) -> ReleaseReport {
         match self.installation.open(None, &[]) {
-            Ok(grabber) => give_back(grabber, &Channels::default()),
+            Ok(grabber) => {
+                let bank = self.check_bank(OPENED_BOARD);
+                give_back(grabber, &Channels::default(), bank)
+            }
             Err(failure) => {
-                let failure = not_opened(failure);
+                let failure = self.not_opened(failure, OPENED_BOARD);
                 let unknown = || Err(failure.error.clone());
                 failure.released.map_or_else(
                     || ReleaseReport {
@@ -98,6 +106,7 @@ impl<I: Installation> Driver<I> {
         grabber: &I::Grabber,
         channels: &Channels,
         request: &OpenRequest,
+        bank: &Result<(), CameraError>,
     ) -> Result<(Opened, u32), CameraError> {
         let library = |error| channels.error(error);
         let cameras = connected(grabber, request)?;
@@ -116,7 +125,10 @@ impl<I: Installation> Driver<I> {
                 )));
             }
         }
-        self.check_front_connector(grabber, channels, request)?;
+        // Only with these settings and a high reference does the acknowledgement have the
+        // levels that are read back.
+        bank.clone()?;
+        check_reference(grabber, channels)?;
 
         // Only the string order of the serial numbers decides, not the cable.
         let first = cameras
@@ -192,30 +204,38 @@ impl<I: Installation> Driver<I> {
         Ok(())
     }
 
-    /// Only with these settings and a high reference does the acknowledgement have
-    /// the levels that are read back.
-    fn check_front_connector(
-        &self,
-        grabber: &I::Grabber,
-        channels: &Channels,
-        request: &OpenRequest,
-    ) -> Result<(), CameraError> {
-        let index = request.front_gpio_board_index;
-        let bank = self.installation.front_gpio_bank(index)?;
+    /// Fails unless an output that is set to ground is known to be low.
+    fn check_bank(&self, board_index: u64) -> Result<(), CameraError> {
+        let bank = self.installation.front_gpio_bank(board_index)?;
         if bank != GpioBank::REQUIRED {
             return Err(CameraError::failed(format_args!(
                 "front GPIO bank 0 must be configured {}; persistent gpioTool settings are {bank}",
                 GpioBank::REQUIRED
             )));
         }
-        let inputs = grabber.read(FRONT_CONNECTOR, FRONT_INPUTS);
-        if inputs.map_err(|error| channels.error(error))? & HIGH_REFERENCE == 0 {
-            return Err(CameraError::failed(
-                "Front GPI1 known-high reference is low, so the acknowledgement cannot work",
-            ));
-        }
         Ok(())
     }
+
+    /// The library has given back what it could.
+    fn not_opened(&self, failure: NotOpened, board_index: u64) -> OpenFailure {
+        let mut failure = not_opened(failure);
+        if let Some(report) = &mut failure.released
+            && report.acknowledgement_low.is_ok()
+        {
+            report.acknowledgement_low = self.check_bank(board_index);
+        }
+        failure
+    }
+}
+
+fn check_reference(grabber: &impl FrameGrabber, channels: &Channels) -> Result<(), CameraError> {
+    let inputs = grabber.read(FRONT_CONNECTOR, FRONT_INPUTS);
+    if inputs.map_err(|error| channels.error(error))? & HIGH_REFERENCE == 0 {
+        return Err(CameraError::failed(
+            "Front GPI1 known-high reference is low, so the acknowledgement cannot work",
+        ));
+    }
+    Ok(())
 }
 
 impl Channels {
@@ -311,15 +331,20 @@ fn inspect(
     })
 }
 
-/// Makes the outputs safe and gives the board back. Tries every step.
-fn give_back(grabber: impl FrameGrabber, channels: &Channels) -> ReleaseReport {
+/// Makes the outputs safe and gives the board back. Tries every step. With another `bank`
+/// than the required one, ground is written as well, but it proves no level.
+fn give_back(
+    grabber: impl FrameGrabber,
+    channels: &Channels,
+    bank: Result<(), CameraError>,
+) -> ReleaseReport {
     let triggers_stopped = stop_generators(&grabber);
     let acknowledgement_low = grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_1, FrontOutput::Ground);
     let released = grabber.close();
     let done = |result: Result<(), Error>| result.map_err(|error| channels.error(error));
     ReleaseReport {
         triggers_stopped: done(triggers_stopped),
-        acknowledgement_low: done(acknowledgement_low),
+        acknowledgement_low: done(acknowledgement_low).and(bank),
         released: done(released),
     }
 }
@@ -332,7 +357,7 @@ pub fn stop_generators(grabber: &impl FrameGrabber) -> Result<(), Error> {
     cameras.into_iter().map(stop).fold(Ok(()), Result::and)
 }
 
-/// The library has given back what it could.
+/// Takes ground for low.
 fn not_opened(NotOpened { error, outputs }: NotOpened) -> OpenFailure {
     let none = Channels::default();
     let (cause, released) = match error {
