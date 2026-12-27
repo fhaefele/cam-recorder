@@ -84,7 +84,7 @@ pub struct Sources {
 }
 
 /// Raises the alarm if the recorder is gone or frozen, if a signal arrives, or if switching
-/// an output off hangs.
+/// an output hangs.
 /// After any alarm it sees to it that the process ends.
 ///
 /// The end of the socket is the first sign of a dead recorder: the kernel closes

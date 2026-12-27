@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 cam-recorder-config.workspace = true
 cam-recorder-images.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 cam-recorder-model.workspace = true

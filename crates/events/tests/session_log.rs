@@ -6,6 +6,7 @@ use cam_recorder_events::{
 };
 use common::{SESSION, event, events};
 use proptest::prelude::*;
+use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Cursor},
@@ -333,6 +334,44 @@ fn an_event_that_fits_no_line_ends_the_log() {
     assert_eq!(events(&fs::read_to_string(&path).unwrap()).len(), 1);
 }
 
+/// Otherwise the reader would call the session unreadable, and the recorder a
+/// success.
+#[test]
+fn an_event_that_is_nested_too_deep_for_the_reader_ends_the_log() {
+    let nested = |levels| {
+        let mut startup = event("startup");
+        let EventBody::Startup(facts) = &mut startup.body else {
+            unreachable!()
+        };
+        // Brackets in a text are no levels.
+        let text = Value::from(format!("\\\"{}", "[{".repeat(200)));
+        let nested = (0..levels).fold(text, |inner, _| Value::Array(vec![inner]));
+        facts.resolved_configuration.insert("nested".into(), nested);
+        startup
+    };
+    // The event and the configuration are two levels more.
+    for (levels, is_taken) in [(98, true), (99, false), (150, false)] {
+        let event = nested(levels);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.jsonl");
+        let log = SessionLog::start(create(&path)).unwrap();
+        let taken = log.append(&event);
+        assert_eq!(taken.is_ok(), is_taken, "{levels}");
+        let report = log.close(LONG);
+        assert_eq!((report.written, report.synced), (is_taken.into(), is_taken));
+        if is_taken {
+            assert_eq!(events(&fs::read_to_string(&path).unwrap()), [event]);
+        } else {
+            assert!(matches!(taken, Err(LogFailure::EventTooLarge)));
+            // The reader has the same limit.
+            let line = event.to_json() + "\n";
+            let entry = LogReader::new(line.as_bytes()).next().unwrap();
+            let problem = entry.content.unwrap_err().to_string();
+            assert!(problem.contains("more than 100 levels"), "{problem}");
+        }
+    }
+}
+
 #[test]
 fn damaged_and_unknown_lines_do_not_hide_the_others() {
     let session = SESSION.lines().next().unwrap();
@@ -656,7 +695,7 @@ fn long_lines_are_skipped_and_long_logs_are_cut() {
         assert_eq!(end, SessionEnd::Unknown(UnknownEnd::NotRead));
     }
 
-    let other = event("tuning-locked").to_json() + "\n";
+    let other = event("trigger-eligibility").to_json() + "\n";
     let exact = first.clone() + &other.repeat(10);
     let exact_limits = ReadLimits {
         total_bytes: exact.len() as u64,

@@ -33,6 +33,8 @@ pub struct Recorder {
     pub process: Child,
     pub socket: UnixStream,
     reader: MessageReader,
+    /// How many pools it has handed over.
+    pub handovers: u64,
     life: Arc<Life>,
 }
 
@@ -101,6 +103,7 @@ impl Recorder {
             life: Life::new(&socket),
             socket,
             reader: MessageReader::new(),
+            handovers: 0,
         }
     }
 
@@ -179,13 +182,15 @@ impl Recorder {
     }
 
     pub fn hand_over(&mut self, pool: &ImagePool) {
+        self.handovers += 1;
+        let handover = self.handovers;
         {
             let _writing = self.life.writing.lock().unwrap();
-            let take = encode(ToCameras::TakePool).unwrap();
+            let take = encode(ToCameras::TakePool { handover }).unwrap();
             self.socket.write_all(&take).unwrap();
             pool.send_to(&self.socket).unwrap();
         }
-        assert_eq!(self.next(), FromCameras::PoolTaken);
+        assert_eq!(self.next(), FromCameras::PoolTaken { handover });
     }
 
     /// Lets the process fill all free slots.
@@ -239,7 +244,7 @@ impl Recorder {
         let mut messages = Vec::new();
         loop {
             match self.next() {
-                FromCameras::PoolReturned(_) => return messages,
+                FromCameras::PoolReturned { .. } => return messages,
                 message => messages.push(message),
             }
         }

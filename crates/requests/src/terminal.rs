@@ -374,6 +374,11 @@ fn has_foreground(terminal: BorrowedFd<'_>) -> Result<bool, Errno> {
     Ok(tcgetpgrp(terminal)? == getpgrp())
 }
 
+/// Also true for a terminal that is closed, unlike `isatty`.
+pub fn is_terminal(file: BorrowedFd<'_>) -> bool {
+    !matches!(tcgetattr(file), Err(Errno::NOTTY))
+}
+
 pub fn is_closed(terminal: BorrowedFd<'_>) -> bool {
     let mut state = [PollFd::from_borrowed_fd(terminal, PollFlags::empty())];
     let now = Timespec {

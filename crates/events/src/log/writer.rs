@@ -1,6 +1,7 @@
 use super::MAX_LINE_BYTES;
 use crate::{
     Event, EventBody, FrameLoss,
+    json::{MAX_DEPTH, is_too_deep},
     queue::{Limits, LineQueue, Sink, Stop},
     style::one_line,
 };
@@ -104,7 +105,8 @@ pub enum LogFailure {
     /// The time for closing ran out before the last events were written and
     /// synced.
     Unfinished,
-    /// An event is larger than a line may be.
+    /// An event is larger than a line may be, or nested deeper than the reader
+    /// takes it.
     EventTooLarge,
 }
 
@@ -123,7 +125,8 @@ impl fmt::Display for LogFailure {
             Self::Unfinished => f.write_str("the disk did not finish the session log in time"),
             Self::EventTooLarge => write!(
                 f,
-                "a session event is larger than a log line of {MAX_LINE_BYTES} bytes"
+                "a session event has more than {MAX_LINE_BYTES} bytes or {MAX_DEPTH} levels, \
+                 so no reader would take it"
             ),
         }
     }
@@ -218,6 +221,9 @@ impl SessionLog {
 /// The complete line, or nothing if the event cannot be made to fit.
 fn line(event: &Event) -> Option<Vec<u8>> {
     let json = event.to_json();
+    if is_too_deep(json.as_bytes()) {
+        return None;
+    }
     let json = if json.len() < MAX_LINE_BYTES {
         json
     } else {

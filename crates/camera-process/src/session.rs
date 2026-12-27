@@ -59,9 +59,15 @@ pub struct Shared {
     pub acknowledgement: Sender<Command>,
 }
 
-/// What no driver has to check. It reserves memory for the images before it knows whether
+/// What no driver has to check. It divides by the frame rate. It reserves memory for the images before it knows whether
 /// it gets them. And two names for one camera would share its settings.
 fn check(request: &OpenRequest) -> Result<(), CameraError> {
+    let rate = request.hardware.frame_rate_hz;
+    if !(rate.is_finite() && rate > 0.0) {
+        return Err(CameraError::failed(format_args!(
+            "a frame rate of {rate} Hz is not possible"
+        )));
+    }
     let mut names = BTreeMap::new();
     for (name, camera) in &request.cameras {
         if let Some(other) = names.insert(&camera.hardware_id, name) {
@@ -122,6 +128,7 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
             Ok(Some(ToCameras::ReturnPool)) => Work::ReturnPool,
             Ok(Some(ToCameras::Close)) => {
                 // At once, whatever the main thread still has to do before.
+                shared.outputs.closing();
                 let _ = shared.acknowledgement.send(Command::End);
                 Work::Close
             }
@@ -140,16 +147,16 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
                 }
                 continue;
             }
-            Ok(Some(ToCameras::TakePool)) => {
+            Ok(Some(ToCameras::TakePool { handover })) => {
                 if shared.slots.current().is_some() {
                     return wrong(&"image slots arrived before the previous ones were returned");
                 }
                 match CameraPool::receive_from(socket) {
-                    Ok(pool) => shared.slots.set(pool),
+                    Ok(pool) => shared.slots.set(handover, pool),
                     Err(error) => return wrong(&error),
                 }
                 shared.out.contact().received_pool(Instant::now());
-                shared.out.send(FromCameras::PoolTaken);
+                shared.out.send(FromCameras::PoolTaken { handover });
                 continue;
             }
             // It has told the contact everything that it says.
@@ -243,7 +250,10 @@ impl<D: CameraDriver> Session<D> {
                         _ => continue,
                     }
                 }
-                Work::ReturnPool => FromCameras::PoolReturned(self.return_pool()),
+                Work::ReturnPool => FromCameras::PoolReturned {
+                    handover: self.shared.slots.handover(),
+                    result: self.return_pool(),
+                },
                 Work::Close | Work::End => break,
             };
             self.shared.out.send(answer);

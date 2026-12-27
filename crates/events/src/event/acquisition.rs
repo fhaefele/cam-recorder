@@ -181,7 +181,11 @@ pub struct CorrespondenceFault {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Fields")]
 pub struct IntegrityFault {
-    /// The segment that was being captured.
+    /// The segment that the fault spoils, if it is known. With or without it, the
+    /// fault also spoils every other one of its acquisition whose request or
+    /// `capture-complete` is written after it. A fault that is found later must
+    /// name the segment that it spoils, and one that spoils none must not name
+    /// one. See [the rules for a recorder](crate#what-a-recorder-has-to-write).
     #[serde(flatten)]
     pub segment: Option<SegmentRef>,
     #[serde(flatten)]
@@ -260,7 +264,9 @@ pub struct PublicationMonitor {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stopped {
     pub acknowledgement_output: AcknowledgementOutput,
-    /// `None` if they never started or could not be stopped for certain.
+    /// `None` if no camera was opened, or if nobody knows whether they stopped.
+    /// If they never started on open cameras, it is `true` after a stop that
+    /// succeeded. A session is no success without that.
     pub frame_triggers_stopped: Option<bool>,
     pub outstanding_segments: u64,
 }

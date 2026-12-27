@@ -376,6 +376,15 @@ fn a_hang_is_noticed_however_rarely_the_recorder_looks() {
 /// Its times are not those of the capture that has to stop.
 #[test]
 fn a_refused_start_does_not_make_a_stop_longer() {
+    // The refusal arrives before or after the request to stop.
+    for is_answered in [true, false] {
+        let failure_after = stop_after_a_refused_start(is_answered);
+        assert!(failure_after < Duration::from_secs(6), "{failure_after:?}");
+    }
+}
+
+/// Returns when a stop that hangs is given up.
+fn stop_after_a_refused_start(is_answered: bool) -> Duration {
     let bench = Bench::new();
     let limits = Limits {
         stop: Duration::from_secs(1),
@@ -394,7 +403,7 @@ fn a_refused_start_does_not_make_a_stop_longer() {
         ..START
     };
     process.start_capture(long).unwrap();
-    while !matches!(next(&mut process).unwrap(), Event::Started(Err(_))) {}
+    while is_answered && !matches!(next(&mut process).unwrap(), Event::Started(Err(_))) {}
     let limit = Duration::from_millis(100);
     process.stop_capture(StopCapture { limit }).unwrap();
     let begin = Instant::now();
@@ -404,7 +413,7 @@ fn a_refused_start_does_not_make_a_stop_longer() {
         }
     };
     assert_eq!(failure, Failure::TimedOut(Operation::Stop));
-    assert!(begin.elapsed() < Duration::from_secs(6));
+    begin.elapsed()
 }
 
 /// They only hint at a bad cable, and the counts of the recording must not be lost for them.

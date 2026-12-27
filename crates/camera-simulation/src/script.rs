@@ -73,8 +73,9 @@ pub enum Incident {
     /// The cameras answer only the pulses with an odd number. Nothing else shows
     /// it. Real cameras do this if they make more images than the link can carry.
     HalfRate,
-    /// The camera delivers an image after each start before any pulse.
-    StrayImage { camera: CameraName },
+    /// The camera delivers an image without a pulse this long after each start of the
+    /// acquisition.
+    StrayImage { camera: CameraName, after: Duration },
     /// Something else sends pulses during every acquisition, whatever the generator
     /// was asked to do.
     ForeignPulses,
@@ -226,7 +227,7 @@ wire_enum!(Incident {
     3 => LateImage { camera, pulse, by },
     4 => Silent { camera, from_pulse },
     5 => HalfRate,
-    6 => StrayImage { camera },
+    6 => StrayImage { camera, after },
     7 => ForeignPulses,
     8 => LostAfterStop { camera },
     9 => ShortImage { camera, pulse },

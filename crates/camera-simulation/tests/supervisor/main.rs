@@ -431,7 +431,7 @@ fn only_a_process_that_keeps_the_rules_has_left_the_outputs_untouched() {
     let bench = Bench::new();
     let file = bench.path("messages");
     let hello = Hello::of_this_process().into_bytes().to_vec();
-    let unasked = encode(FromCameras::PoolTaken).unwrap();
+    let unasked = encode(FromCameras::PoolTaken { handover: 1 }).unwrap();
     for (messages, outputs) in [
         (hello.clone(), Outputs::Untouched),
         ([hello, unasked].concat(), Outputs::Unknown),
@@ -618,12 +618,14 @@ fn a_cleanup_that_contradicts_itself_has_not_made_the_outputs_safe() {
     };
     let safe = report(Ok(()));
     let unsafe_one = report(Err(CameraError::Failed("still high".to_owned())));
+    let part = safe[..1].to_vec();
     let (finished, unknown) = (ExitReason::Finished, ExitReason::OutputsUnknown);
     for (messages, reason, is_safe) in [
         (vec![&safe], finished, true),
         (vec![&safe], unknown, false),
         (vec![&safe, &unsafe_one], finished, false),
         (vec![&safe, &safe], finished, false),
+        (vec![&safe, &part], finished, false),
     ] {
         fs::write(&file, hello).unwrap();
         let cleaned: Vec<u8> = messages.into_iter().flatten().copied().collect();
@@ -840,6 +842,9 @@ fn ending_during_a_stop_still_gets_all_groups() {
     capture(&mut process, &request(2), 6, START).unwrap();
     let held: Vec<_> = (0..6).map(|_| group(&mut process).unwrap()).collect();
     process.stop_capture(STOP).unwrap();
+    // It would get no more slots then.
+    let refused = Err(RequestError::NotAnsweredYet(Operation::Stop));
+    assert_eq!(process.request_pool(), refused);
     // The process has asked for a slot in vain by now.
     std::thread::sleep(Duration::from_millis(50));
     drop(held);
@@ -1285,9 +1290,12 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
     let time = MonotonicNanos(77);
     let valid = (0..10_u8).prop_map(move |kind| {
         let message = match kind {
-            0 => FromCameras::PoolTaken,
+            0 => FromCameras::PoolTaken { handover: 1 },
             1 => FromCameras::Opened(Err(failed())),
-            2 => FromCameras::PoolReturned(Ok(())),
+            2 => FromCameras::PoolReturned {
+                handover: Some(1),
+                result: Ok(()),
+            },
             3 => FromCameras::AcknowledgementRaised(Err(failed())),
             4 => FromCameras::AcknowledgementLowered(Err(failed())),
             5 => FromCameras::Closed(Some(report.clone())),

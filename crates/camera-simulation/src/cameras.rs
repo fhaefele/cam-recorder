@@ -299,6 +299,8 @@ struct Stream {
     trigger_acks_missing: u64,
     /// Counted by the camera since the process began.
     link_errors: u64,
+    /// When an image arrives that no pulse asked for.
+    stray_at: Option<u64>,
     waiting: VecDeque<Arrived>,
     held: usize,
     /// Those that no held image occupies, so an image waits in some of them.
@@ -436,6 +438,14 @@ impl SimulatedCameras {
         let Some(stream) = streams.get_mut(&name) else {
             return;
         };
+        if let Some(transferred_ns) = stream.stray_at.take_if(|at| *at <= now) {
+            stream.number += 1;
+            stream.waiting.push_back(Arrived {
+                pulse: stream.pulse,
+                number: stream.number,
+                transferred_ns,
+            });
+        }
         while stream.pulse < generator.sent {
             let pulse = stream.pulse + 1;
             let (mut skipped, mut lost, mut late) = (false, false, Duration::ZERO);
@@ -586,13 +596,12 @@ impl Cameras for SimulatedCameras {
                     link_errors: stream.link_errors,
                     ..Stream::default()
                 };
-                if self.has(&Incident::StrayImage { camera }) {
-                    stream.number = 1;
-                    stream.waiting.push_back(Arrived {
-                        pulse: sent,
-                        number: 1,
-                        transferred_ns: MonotonicNanos::now().0,
-                    });
+                for incident in &self.hardware.script.incidents {
+                    if let Incident::StrayImage { camera: of, after } = *incident
+                        && of == camera
+                    {
+                        stream.stray_at = Some(MonotonicNanos::now().0 + after.as_nanos() as u64);
+                    }
                 }
             }
             Ok(())
