@@ -73,7 +73,7 @@ fn answers_carry_their_status_length_and_protection() {
     let port = start(&Arc::default(), &Arc::default());
     let text = answer(send(
         port,
-        "POST /x?a=%C3%A5 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nOrigin: http://localhost:1\r\n\r\n",
+        "POST /x?a=%C3%A5 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nOrigin: http://127.0.0.1:1\r\n\r\n",
     ));
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
     assert!(text.contains("Content-Length: 4\r\n"));
