@@ -61,6 +61,8 @@ pub struct LastCounts {
     pub boundaries: QuietBoundaries,
     /// Images that the driver discarded.
     pub lost: BTreeMap<CameraName, Result<u64, CameraError>>,
+    /// See [`CaptureEnd::has_last_counters`](cam_recorder_camera_protocol::CaptureEnd::has_last_counters).
+    pub has_last_counters: bool,
     /// Whether no thread can have an image any more.
     pub has_ended: bool,
 }
@@ -89,6 +91,8 @@ struct Sent {
     images: BTreeMap<CameraName, Delivered>,
     /// An image without a number was counted, which may have been none.
     is_uncertain: bool,
+    /// The counters of the board were read once more after the pulses, and reported.
+    has_last_counters: bool,
     /// The last counts were read, so nothing may follow that they do not contain.
     is_final: bool,
 }
@@ -155,6 +159,7 @@ impl<C: Cameras> Capture<C> {
             sent: Mutex::new(Sent {
                 images: images.collect(),
                 is_uncertain: false,
+                has_last_counters: false,
                 is_final: false,
             }),
             names,
@@ -184,7 +189,7 @@ impl<C: Cameras> Capture<C> {
         self.delivery = Some(self.spawn("capture", move |context| {
             context.deliver_groups(&pool, request.group_limit);
         })?);
-        self.context.report_counters();
+        self.context.report_counters(false);
         let (counters, closed) = channel();
         self.counters = Some(counters);
         let observer = self.spawn("read counters", move |context| {
@@ -281,6 +286,7 @@ impl<C: Cameras> Capture<C> {
             lost: lost
                 .map(|&camera| (camera, self.context.cameras.lost_images(camera)))
                 .collect(),
+            has_last_counters: self.context.sent().has_last_counters,
             has_ended,
         };
         if has_ended {
@@ -705,19 +711,24 @@ impl<C: Cameras> Context<C> {
             next += COUNTER_INTERVAL;
             let rest = next.saturating_duration_since(Instant::now());
             let ended = closed.recv_timeout(rest) != Err(RecvTimeoutError::Timeout);
-            self.report_counters();
+            self.report_counters(ended);
             if ended {
                 return;
             }
         }
     }
 
-    fn report_counters(&self) {
+    fn report_counters(&self, is_last: bool) {
         let at = MonotonicNanos::now();
         let cameras = self.names.iter();
         let cameras = cameras.map(|&camera| (camera, self.cameras.counters(camera)));
         let cameras = cameras.collect();
-        self.send(FromCameras::Counters(CounterReport { at, cameras }));
+        let report = FromCameras::Counters(CounterReport { at, cameras });
+        let mut sent = self.sent();
+        if !sent.is_final {
+            self.shared.out.send(report);
+            sent.has_last_counters = is_last;
+        }
     }
 }
 

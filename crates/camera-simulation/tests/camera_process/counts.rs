@@ -684,13 +684,28 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
                     recorder.send(ToCameras::Stop(STOP));
                 }
             }
-            FromCameras::Stopped(_) => break,
+            FromCameras::Stopped(end) => break assert!(end.unwrap().has_last_counters),
             _ => {}
         }
     }
     let counts = |numbers: [u64; 2]| Some(numbers.map(CounterReading::Value));
     assert_eq!(reports.first().cloned(), counts([0, 0]));
     assert_eq!(reports.last().cloned(), counts([0, 1]));
+}
+
+/// The stop does not wait for the board, but it says what is missing.
+#[test]
+fn a_stop_says_that_the_last_reading_of_the_counters_did_not_come() {
+    let slow = Fault::Slow(Duration::from_millis(1400));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::ReadCounters, slow)],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(1));
+    recorder.group(&pool);
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(end.boundaries.settled() && !end.has_last_counters);
+    assert_eq!(end.acquisition_stopped, Ok(()));
 }
 
 /// The process itself reports this, so its counts say what happened. Nobody has to

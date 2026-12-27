@@ -73,11 +73,13 @@ pub enum FromCameras {
     Closed(Option<ReleaseReport>),
 
     Group(CompletedGroup),
-    /// Once before the pulses of a capture start, then about every second, and once
-    /// after they have stopped. So the reports of one capture show every change.
+    /// Once before the pulses of a capture start, then about every second, and once after
+    /// the request to stop has switched them off, unless that reading takes too long. If
+    /// [it came](CaptureEnd::has_last_counters), the reports of one capture show every change.
     Counters(CounterReport),
     Pulses(PulseReading),
-    /// The next samples of the front input, oldest first.
+    /// The next samples of the front input, oldest first. If a reading takes too long at a
+    /// stop, the last ones are missing.
     Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
     InputPaused {
@@ -315,6 +317,9 @@ pub struct CaptureEnd {
     pub boundaries: QuietBoundaries,
     /// Images since the start that the driver discarded, read after the last one.
     pub lost: BTreeMap<CameraName, Result<u64, CameraError>>,
+    /// Whether the last [`FromCameras::Counters`] of the capture was sent, before this
+    /// answer. Without it nothing says what the board counted since the report before.
+    pub has_last_counters: bool,
     /// An error also if the capture could not be ended in time. After any error it counts as
     /// running, so no other one can start, and another request to stop tries again. The
     /// counts stay the same if they were [complete](QuietBoundaries::is_complete).
@@ -721,6 +726,7 @@ wire_struct!(CaptureEnd {
     triggers_stopped,
     boundaries,
     lost,
+    has_last_counters,
     acquisition_stopped,
 });
 wire_struct!(CompletedGroup {

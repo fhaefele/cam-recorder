@@ -158,6 +158,7 @@ fn from_cameras() -> Vec<FromCameras> {
             boundaries: boundaries(),
             triggers_stopped: Err(error()),
             lost: [(CameraName::Camera1, Ok(2))].into(),
+            has_last_counters: true,
             acquisition_stopped: Ok(()),
         })),
         FromCameras::PoolReturned(Err(CameraError::NotPossibleNow("capturing".to_owned()))),
@@ -304,7 +305,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (8, 1_829_320_762_913_424_058, 15_523_492_871_612_077_463),
+        (8, 1_706_913_863_618_406_681, 11_913_946_655_753_914_239),
         "{structure}"
     );
 }
