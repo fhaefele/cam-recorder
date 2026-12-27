@@ -91,7 +91,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_protocol::{CameraError, FromCameras, Inventory, Role, WrongHello};
+use cam_recorder_camera_protocol::{
+    CameraError, ExitReason, FromCameras, Inventory, Role, WrongHello,
+};
 
 use crate::{
     child::{Child, GreetError, Stuck},
@@ -267,7 +269,7 @@ impl Supervisor {
             self.begin_clean_up();
         }
         let found = match discovery {
-            Some(discovery) => discovery.found.map_err(DiscoverError::Cameras),
+            Some(discovery) => search_result(discovery.found, report.exit),
             None => Err(DiscoverError::NoAnswer(
                 report.failure("the search for cameras"),
             )),
@@ -525,13 +527,31 @@ pub struct Search {
     pub output: Output,
 }
 
+/// A complete release report still counts if the process crashed afterwards.
+fn search_result(
+    found: Result<Inventory, CameraError>,
+    exit: Exit,
+) -> Result<Inventory, DiscoverError> {
+    if matches!(
+        exit,
+        Exit::Reason(ExitReason::Finished | ExitReason::OutputsUnknown)
+    ) {
+        return found.map_err(DiscoverError::Cameras);
+    }
+    let mut reason = format!("{exit} after reporting the search result");
+    if let Err(error) = found {
+        reason.push_str(&format!(": {error}"));
+    }
+    Err(DiscoverError::NoAnswer(reason))
+}
+
 /// Why [`Supervisor::discover`] found nothing.
 #[derive(Debug)]
 pub enum DiscoverError {
     Start(StartError),
     /// The board or the cameras could not be read.
     Cameras(CameraError),
-    /// The process ended without an answer, for this reason.
+    /// The process failed to answer or ended unexpectedly.
     NoAnswer(String),
 }
 
@@ -552,6 +572,29 @@ mod tests {
     use std::sync::{Mutex, mpsc};
 
     use super::*;
+
+    #[test]
+    fn a_crash_after_a_complete_search_answer_is_reported() {
+        let inventory = Inventory {
+            board: cam_recorder_camera_protocol::BoardFacts {
+                serial: "synthetic".into(),
+                model: "board".into(),
+                applet: "applet".into(),
+                sdk_version: "test".into(),
+            },
+            connection: None,
+            cameras: Vec::new(),
+        };
+        let crash = Exit::Signal(libc::SIGSEGV);
+        let error = search_result(Ok(inventory), crash).unwrap_err().to_string();
+        assert!(error.contains(&crash.to_string()), "{error}");
+        let failure = CameraError::failed("no board");
+        let error = search_result(Err(failure), crash).unwrap_err().to_string();
+        assert!(
+            error.contains("no board") && error.contains(&crash.to_string()),
+            "{error}"
+        );
+    }
 
     #[test]
     fn device_errors_tell_the_operator_what_to_check() {
