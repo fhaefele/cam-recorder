@@ -260,7 +260,8 @@ impl RunEnd {
 /// it: a frame says nothing if its camera may have sent an earlier pulse than that of its
 /// group, or if its time is missing or cannot be true. If a frame ended before its own pulse
 /// could have caused it, or a reading does not count a pulse whose frames had ended long
-/// enough before, that is a [contradiction](Self::contradiction).
+/// enough before, that is a [contradiction](Self::contradiction). A reading is compared with
+/// the groups that are passed on before and after it.
 ///
 /// This needs the following, and nothing about delays or jitter:
 ///

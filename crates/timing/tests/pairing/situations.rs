@@ -1544,6 +1544,44 @@ fn fast_rises_add_up_to_an_error() {
 }
 
 #[test]
+fn a_group_passed_on_late_still_contradicts_a_reading() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(30); 2]);
+    rig.host.readings = Some((1..=20).map(|p| Reading::at(p * 5 * MS - 1000)).collect());
+    let mut groups = rig.groups();
+    let mut run = rig.begin();
+    for group in &groups[..29] {
+        run.observe(group).unwrap();
+    }
+    run.read(&Reading::at(155 * MS), 29);
+    // One camera is enough to show it.
+    groups[29][1].as_mut().unwrap().timestamp_ns = None;
+    run.observe(&groups[29]).unwrap_err();
+    let fewer = Contradiction::FewerPulsesThanGroups {
+        group: 29,
+        pulses: 29,
+    };
+    assert_eq!(run.contradictions(), [fewer]);
+    assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
+}
+
+/// The reading before pulse 29 did not count it, and its frames ended too soon for that pulse.
+/// The second fact says more.
+#[test]
+fn a_frame_that_came_too_early_is_reported_before_the_count() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(30); 2]);
+    rig.early_ns = vec![0; 30];
+    rig.early_ns[29] = 4_000_000;
+    let readings = (1..30).map(|pulse| Reading::at(pulse * 5 * MS - 1000));
+    rig.host.readings = Some(readings.collect());
+    let (run, _, _) = play(&rig);
+    let early = run.contradictions();
+    assert!(
+        matches!(early, [Contradiction::FrameBeforePulse { group: 29, .. }]),
+        "{early:?}"
+    );
+}
+
+#[test]
 fn a_reading_after_the_last_pulse_refutes_no_right_group() {
     for stops_first in [false, true] {
         let mut rig = Rig::at(200.0, vec![Camera::steady(40); 2]);

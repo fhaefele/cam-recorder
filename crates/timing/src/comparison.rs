@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 use cam_recorder_events::HostNanos;
 
@@ -41,6 +41,7 @@ pub(crate) struct RunningComparison {
     rate: FrameRate,
     cameras: Vec<Camera>,
     latest: Option<Transfers>,
+    readings: EarlierReadings,
     next_pulse: Option<NextPulse>,
     /// From the last reading, until a later one shows that the pulses went on.
     unconfirmed: Option<NextPulse>,
@@ -119,6 +120,35 @@ impl GroupTimes {
     }
 }
 
+/// Readings that groups which are passed on later may contradict. Each has the number of pulses
+/// and a time before it.
+#[derive(Debug, Default)]
+struct EarlierReadings(VecDeque<(u64, HostNanos)>);
+
+impl EarlierReadings {
+    /// More only wait if the groups are far behind. Without the others a contradiction can be
+    /// missed, but none is made up.
+    const MOST: usize = 1024;
+
+    fn add(&mut self, pulses: u64, began: HostNanos) {
+        // The later one of two with the same count says more.
+        self.0.pop_back_if(|(before, _)| *before == pulses);
+        if self.0.len() < Self::MOST {
+            self.0.push_back((pulses, began));
+        }
+    }
+
+    /// The last reading that did not count the pulse of this group. Those before it are not
+    /// needed for later groups either.
+    fn last_without(&mut self, group: u64) -> Option<(u64, HostNanos)> {
+        let misses = |&(pulses, _): &(u64, HostNanos)| pulses <= group;
+        while self.0.get(1).is_some_and(misses) {
+            self.0.pop_front();
+        }
+        self.0.front().copied().filter(misses)
+    }
+}
+
 /// The earliest time on the clock of the transfers at which the counter can have shown a
 /// pulse. It also holds for all others if whole periods are added, because it leaves room for
 /// one that the counter shows sooner than this one.
@@ -152,6 +182,7 @@ impl RunningComparison {
                 })
                 .collect(),
             latest: None,
+            readings: EarlierReadings::default(),
             next_pulse: None,
             unconfirmed: None,
             shown: None,
@@ -211,12 +242,17 @@ impl RunningComparison {
             received,
         };
         self.latest = Some(Transfers { times, ended_ns });
+        // If a frame came too early, that says more than the count.
         self.compare();
+        let reading = self.readings.last_without(group);
+        let fewer = reading.and_then(|(pulses, began)| times.contradicts(pulses, began));
+        self.contradict(fewer);
     }
 
     /// Adds a reading that took place between `began` and `ended` and found that many
     /// `pulses`.
     pub fn read(&mut self, pulses: u64, began: HostNanos, ended: HostNanos) {
+        self.readings.add(pulses, began);
         let latest = self.latest.as_ref();
         let fewer = latest.and_then(|latest| latest.times.contradicts(pulses, began));
         self.contradict(fewer);
