@@ -370,6 +370,61 @@ fn a_bandwidth_change_keeps_the_native_view_panned_while_images_are_paused() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_dropped_bandwidth_reply_is_reconciled_with_live_in_either_order() {
+    let cameras = [(1, 320, 128, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono8,
+        "port = 0\nmax_width = 160",
+        still,
+    );
+    let mut browser = open(&recorder, "?panel=adjustments");
+    wait_for_images(&mut browser);
+    browser.run(
+        "{
+           const load = window.fetch;
+           window.holdLive = true;
+           window.fetch = async (url, options) => {
+             if (url.startsWith('/api/live') && window.holdLive) {
+               await new Promise(done => window.resumeLive = done);
+             }
+             const response = await load(url, options);
+             if (url.startsWith('/api/bandwidth')) {
+               await response.text();
+               if (!window.holdLive) await new Promise(done => window.dropReply = done);
+               throw Error('connection lost');
+             }
+             return response;
+           };
+         } 0",
+    );
+    // The POST was accepted but no Live answer can confirm it yet.
+    browser.wait_for("Boolean(window.resumeLive)");
+    browser.click("#low-bandwidth");
+    browser.wait_for(
+        "document.querySelector('#bandwidth-problem').textContent.includes('unconfirmed')",
+    );
+    assert_eq!(recorder.state()["low_bandwidth"], true);
+    browser.run("window.holdLive = false; window.resumeLive(); 0");
+    browser.wait_for("document.querySelector('#low-bandwidth').checked");
+    assert_eq!(text(&mut browser, "#bandwidth-problem"), "");
+
+    // This time Live confirms the mode before the POST fails.
+    browser.click("#low-bandwidth");
+    browser.wait_for(
+        "Boolean(window.dropReply) && document.querySelector('#bandwidth-status').hidden",
+    );
+    browser.run("window.dropReply(); 0");
+    browser.wait_for("!document.querySelector('#low-bandwidth').disabled");
+    assert_eq!(
+        browser.run("document.querySelector('#low-bandwidth').checked"),
+        false
+    );
+    assert_eq!(text(&mut browser, "#bandwidth-problem"), "");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn a_late_jpeg_cannot_return_after_another_viewer_turns_bandwidth_saving_off() {
     let cameras = [(1, 320, 128, 0), (2, 64, 64, 0)];
     let recorder = Recorder::start(

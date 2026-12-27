@@ -60,6 +60,7 @@ const connection = new Connection({
 function applyEncoding({encoding_version: version, low_bandwidth: enabled}) {
   if (version <= encodingVersion) return;
   encodingVersion = version;
+  $('bandwidth-problem').textContent = '';
   bandwidth.checked = enabled;
   $('bandwidth-status').hidden = !enabled;
   stage.discard();
@@ -67,12 +68,17 @@ function applyEncoding({encoding_version: version, low_bandwidth: enabled}) {
 }
 
 bandwidth.addEventListener('change', async () => {
+  const revision = encodingVersion;
   changingBandwidth = bandwidth.disabled = true;
   $('bandwidth-problem').textContent = '';
   try {
-    await sendChange('bandwidth', {revision: encodingVersion, enabled: bandwidth.checked});
+    await sendChange('bandwidth', {revision, enabled: bandwidth.checked});
   } catch (error) {
-    $('bandwidth-problem').textContent = `The change was not accepted: ${error.message}`;
+    // The recorder can apply a change even if the POST reply is lost. A
+    // newer Live revision already describes the mode that actually won.
+    if (revision === encodingVersion) {
+      $('bandwidth-problem').textContent = `Bandwidth change unconfirmed. ${error.message}`;
+    }
   } finally {
     bandwidth.checked = !$('bandwidth-status').hidden;
     changingBandwidth = false;
