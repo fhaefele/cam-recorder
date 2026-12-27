@@ -178,6 +178,11 @@ impl<'a> Loader<'a> {
         Ok(numbers(&self.stored(dataset)?, 8, |bits| bits))
     }
 
+    pub(crate) fn floats(&mut self, group: &str, name: &str) -> Result<Vec<f64>> {
+        let dataset = self.column(group, name, Column::F64)?;
+        Ok(numbers(&self.stored(dataset)?, 8, f64::from_bits))
+    }
+
     pub(crate) fn signed(&mut self, group: &str, name: &str) -> Result<Vec<i64>> {
         let dataset = self.column(group, name, Column::I64)?;
         Ok(numbers(&self.stored(dataset)?, 8, |bits| bits as i64))

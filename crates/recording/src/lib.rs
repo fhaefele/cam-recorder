@@ -41,6 +41,7 @@ mod json;
 pub mod layout;
 mod load;
 mod loader;
+mod observed;
 mod recording;
 pub mod report;
 mod session_file;
@@ -52,9 +53,11 @@ pub use contents::{
     Camera, CompletionState, Compression, Configuration, Contents, Counts, Observations, Omitted,
     Rejections, StoredImages, StoredJson, Trigger, Window,
 };
+pub use file_state::FileState;
 pub use findings::{Finding, Findings, Impact};
 pub use images::{FrameError, Samples};
 pub use json::Object;
+pub use observed::ObservedFrame;
 pub use recording::{FoundLayout, OpenError, OpenProblem, Playback, Recording, SCHEMA_VERSION};
 pub use timeline::Timeline;
 pub use value::{Attributes, Value};
