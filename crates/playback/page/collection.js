@@ -85,9 +85,14 @@ export class Collection {
     const signal = this.lists.start();
     let goesOn = true;
     try {
-      const fields = this.id === null ? {} : {collection_id: this.id};
-      const answer = await getJson('/api/collection', fields, {signal});
+      const answer = await getJson('/api/collection', {}, {signal});
       if (signal.aborted) return;
+      if (this.id !== null && this.id !== answer.collection_id) {
+        // Its numbers mean other recordings, so somebody has to choose.
+        this.selected = null;
+        this.opensFirst = false;
+        this.error.textContent = 'The viewer was started again. Choose a recording from the list.';
+      }
       this.id = answer.collection_id;
       this.show(answer);
       goesOn = answer.watch || answer.entries.some(({state}) => state === 'pending');

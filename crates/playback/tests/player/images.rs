@@ -264,7 +264,7 @@ fn positions_outside_of_the_recording_and_unknown_requests_are_refused() {
         (Post, "/api/selection"),
     ] {
         let error = browser.json(method, path, &other).unwrap_err();
-        assert!(error.contains("reload"), "{path}: {error}");
+        assert!(error.contains("started again"), "{path}: {error}");
         let wrong = if method == Get { Post } else { Get };
         assert_eq!(browser.send(wrong, path, &[]).status(), 405);
     }

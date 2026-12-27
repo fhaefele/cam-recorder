@@ -1265,6 +1265,47 @@ fn a_new_tab_that_gets_no_answer_selects_nothing() {
     browser.wait_for("document.title === 'clip-1.h5 · Player'");
 }
 
+/// The numbers of the recordings can mean other ones then.
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_open_tab_can_choose_again_after_the_viewer_was_restarted() {
+    let recordings = [Recording::simple(0), Recording::simple(120)];
+    let directory = tempfile::tempdir().unwrap();
+    let mut sources = write(directory.path(), &recordings);
+    let current = Arc::new(RwLock::new(viewer(sources.clone())));
+    let mut browser = Chromium::start();
+    with_answers(&mut browser, "(url, load) => load()");
+    browser.open(&serve_current(&current));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let images = |shade, recording: &Recording| {
+        json!([0, 1].map(|camera| image(&recording.cameras[camera], shade, 0)))
+    };
+
+    sources.files.reverse();
+    *current.write().unwrap() = viewer(sources);
+    browser.run("document.dispatchEvent(new Event('visibilitychange'))");
+    let error = "document.querySelector('#collection-error').textContent";
+    browser.wait_for(&format!("{error}.includes('was started again')"));
+    browser.press("ArrowRight");
+    browser.wait_for(
+        "document.querySelector('#status').textContent.startsWith('Cannot display position 2: \
+         the viewer was started again')",
+    );
+    thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(browser.run("document.title"), "clip-0.h5 · Player");
+    assert_eq!(browser.run(SHOWN), images(0, &recordings[0]));
+    let selected = "document.querySelector('#recordings').selectedOptions[0].text";
+    assert_eq!(browser.run(selected), "Choose recording");
+    let selections = "window.asked.filter(url => url.startsWith('/api/selection')).length";
+    assert_eq!(browser.run(selections), 0);
+
+    choose(&mut browser, "clip-1.h5");
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    assert_eq!(browser.run(SHOWN), images(120, &recordings[1]));
+    assert_eq!(browser.run(error), "");
+}
+
 /// Playback has gone on in the meantime, but nothing follows a failure.
 #[test]
 #[ignore = "needs a Chromium"]
