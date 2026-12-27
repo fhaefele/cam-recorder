@@ -680,15 +680,26 @@ fn ctrl_c_during_search_open_start_and_history_stops_before_admission() {
 #[test]
 fn replacing_the_log_or_settings_fails_the_run_and_preserves_the_recording() {
     for name in ["runtime.jsonl", "effective-session.toml"] {
-        let mut rig = Rig::recording();
+        let mut rig = live::configured("port = 0");
         rig.trigger();
         let child = rig.start();
+        let mut page = live::watch(&rig);
         wait_for(&rig.session, "writer-complete");
         let run = rig.session.run_directory();
         let original = run.join("rotated");
         fs::rename(run.join(name), &original).unwrap();
         fs::write(run.join(name), "another program").unwrap();
         signal(&child, Signal::INT);
+        while page.state["is_over"] != true {
+            page.ask();
+        }
+        let outcome = &page.state["outcome"];
+        assert_eq!(outcome["is_failure"], true, "{outcome}");
+        assert_eq!(outcome["saved_valid"], 1);
+        assert!(
+            outcome["cause"].as_str().unwrap().contains(name),
+            "{outcome}"
+        );
         let last = rig.finish(child, 1);
         assert_eq!(last["event"], "error");
         assert_eq!(last["summary"]["saved_valid"], 1);

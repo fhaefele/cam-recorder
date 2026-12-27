@@ -115,12 +115,6 @@ impl<'a> Log<'a> {
         self.status.event(event);
     }
 
-    pub fn stop_preview(&mut self, outcome: Option<&cam_recorder_session::Outcome>) {
-        if let Some(failure) = self.live.stop(outcome) {
-            self.emit(EventBody::PreviewFailure(failure));
-        }
-    }
-
     pub fn end(&mut self, end: &End, failed: bool) {
         let failed = failed
             || end.failure.is_some()
@@ -171,8 +165,6 @@ impl<'a> Log<'a> {
 
     /// The notices of the session are known only after it has given us its totals.
     pub fn close(mut self, run: Option<RunDirectory>, outputs: Outputs) -> Result<bool> {
-        // Capture may have unwound before the session produced an outcome.
-        self.stop_preview(None);
         let shutdown = self.shutdown.take().unwrap_or_else(|| {
             let mut end = ShutdownComplete::without_hardware();
             (end.summary, end.stopped.outstanding_segments) = self.status.counts_so_far();

@@ -1,9 +1,10 @@
 //! The optional browser follows the same events as the terminal.
 
+use crate::{FinishedSession, RecordError, RecordProblem};
 use cam_recorder_camera_protocol::MonotonicNanos;
 use cam_recorder_config::Settings;
 use cam_recorder_events::{
-    Capacity, Decision, ErrorType, EventBody, LifecycleState, PreviewFailure, Validity,
+    Capacity, Decision, EventBody, LifecycleState, PreviewFailure, RecordStatus, Validity,
 };
 use cam_recorder_images::ImageLease;
 use cam_recorder_preview::{Ending, Outcome, Preview, Started, Status};
@@ -193,20 +194,21 @@ impl Live {
     }
 
     pub fn stop(
-        &mut self,
-        result: Option<&cam_recorder_session::Outcome>,
+        mut self,
+        terminal: &RecordStatus,
+        result: &Result<FinishedSession, RecordError>,
     ) -> Option<PreviewFailure> {
         let Started {
             preview,
             mut feed,
             mut reporter,
         } = self.started.take()?;
-        let outcome = result.map(|result| self.outcome(result));
-        let status = self.status.clone();
+        let outcome = self.outcome(terminal, result);
+        let status = self.status;
         let returned = feed.withdraw();
         let stopped = bounded("stop preview", move || {
             reporter.report(status);
-            Ok(preview.stop(outcome))
+            Ok(preview.stop(Some(outcome)))
         });
         // A lease keeps its mapping alive even if the worker never comes back.
         let free = returned || feed.withdraw();
@@ -227,23 +229,41 @@ impl Live {
         })
     }
 
-    fn outcome(&self, result: &cam_recorder_session::Outcome) -> Outcome {
-        let ending = match &result.problem {
-            None if self.stopping => Ending::StoppedByOperator,
-            None => Ending::Stopped,
-            Some(problem) => {
-                let cause = problem.message.clone();
-                match problem.kind {
-                    ErrorType::Acquisition => Ending::AcquisitionFailed(cause),
-                    ErrorType::Hardware => Ending::HardwareFailure(cause),
-                    ErrorType::Publication => Ending::PublicationFailed(cause),
+    fn outcome(
+        &self,
+        terminal: &RecordStatus,
+        result: &Result<FinishedSession, RecordError>,
+    ) -> Outcome {
+        let ending = match result {
+            Ok(session) => match terminal
+                .proven_summary(session.run_directory.as_deref(), &session.recordings)
+            {
+                Ok(summary) => {
+                    let ending = if self.stopping {
+                        Ending::StoppedByOperator
+                    } else {
+                        Ending::Stopped
+                    };
+                    return Outcome { ending, summary };
+                }
+                Err((_, reason)) => Ending::RecordingFailed(reason),
+            },
+            Err(error) => {
+                let cause = error.reason.clone();
+                match error.problem {
+                    RecordProblem::Acquisition => Ending::AcquisitionFailed(cause),
+                    RecordProblem::Hardware | RecordProblem::HardwareFault => {
+                        Ending::HardwareFailure(cause)
+                    }
+                    RecordProblem::Publication => Ending::PublicationFailed(cause),
+                    RecordProblem::Interrupted if cause.is_empty() => Ending::Stopped,
                     _ => Ending::RecordingFailed(cause),
                 }
             }
         };
         Outcome {
             ending,
-            summary: result.summary,
+            summary: terminal.counts_so_far().0,
         }
     }
 }
@@ -268,8 +288,7 @@ fn bounded<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cam_recorder_events::{LogReader, ShutdownRequested, StopReason};
-    use cam_recorder_session::Problem;
+    use cam_recorder_events::{LogReader, ShutdownRequested, StatusStream, StopReason};
 
     #[test]
     fn panics_are_reported_once_and_leave_the_session_running() {
@@ -310,15 +329,10 @@ mod tests {
             reason: StopReason::IntegrityFault,
         }));
         assert_eq!(live.status.state, "saving");
-        let result = cam_recorder_session::Outcome {
-            problem: Some(Problem {
-                kind: ErrorType::Acquisition,
-                message: "lost image".into(),
-            }),
-            ..Default::default()
-        };
+        let terminal = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+        let result = Err(RecordError::new(RecordProblem::Acquisition, "lost image"));
         assert!(matches!(
-            live.outcome(&result).ending,
+            live.outcome(&terminal, &result).ending,
             Ending::AcquisitionFailed(_)
         ));
     }

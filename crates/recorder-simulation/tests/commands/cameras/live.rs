@@ -161,6 +161,12 @@ fn port(rig: &Rig) -> u16 {
     port.parse().unwrap()
 }
 
+pub(super) fn watch(rig: &Rig) -> Page {
+    let mut page = Page::new(port(rig), "watch");
+    page.ask();
+    page
+}
+
 fn images(page: &mut Page) {
     let (header, files) = page.images();
     assert_eq!(files.len(), 2);
@@ -254,7 +260,7 @@ fn the_page_reports_refusal_and_saving_until_the_writer_finishes() {
     drop(TcpListener::bind("127.0.0.1:0").unwrap());
     let rig = configured("port = 0");
     let (mut screen, _terminal, child, _) = rig.armed_keyboard(Some("wait for release"));
-    let mut page = Page::new(port(&rig), "watch");
+    let mut page = watch(&rig);
     until(&mut page, "armed");
     press(&mut screen);
     wait_for(&rig.session, "writer-start");

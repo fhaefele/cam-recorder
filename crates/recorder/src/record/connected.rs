@@ -197,6 +197,8 @@ pub(crate) fn record(
             (report.run, finished)
         }
     };
+    // Keep serving Live until the disk has confirmed the session files.
+    let live = std::mem::replace(&mut log.live, super::live::Live::new());
     match log.close(run, outputs) {
         Ok(true) => {
             if let Ok(session) = &mut finished {
@@ -205,9 +207,13 @@ pub(crate) fn record(
         }
         Ok(false) => {}
         Err(error) => match &mut finished {
-            Ok(_) => return Err(error),
+            Ok(_) => finished = Err(error),
             Err(first) => first.reason.push_str(&format!("; {}", error.reason)),
         },
+    }
+    if let Some(failure) = live.stop(status, &finished) {
+        // The last log event must remain shutdown-complete.
+        status.warning(&failure.message);
     }
     finished
 }
@@ -379,7 +385,6 @@ fn capture(
     for notice in report.outcome.notices.drain(..) {
         log.notice(notice);
     }
-    log.stop_preview(Some(&report.outcome));
     log.end(&ended.process, report.outcome.problem.is_some());
     if let Some(end) = cleanup {
         log.status
