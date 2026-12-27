@@ -38,6 +38,14 @@ flags=(
     "--remap-path-prefix=$(path_of "$CARGO_TARGET_DIR")=/target"
 )
 suffix=
+if [[ $target == x86_64-unknown-linux-musl ]]; then
+    # HDF5 also puts its source paths in error messages and debug information.
+    export CC_x86_64_unknown_linux_musl=${CC_x86_64_unknown_linux_musl:-musl-gcc}
+    flags=("--remap-path-prefix=$HOME=/build" "${flags[@]}")
+    cflags=("${flags[@]/--remap-path-prefix=/-ffile-prefix-map=}")
+    export CFLAGS_x86_64_unknown_linux_musl="${CFLAGS_x86_64_unknown_linux_musl:-} ${cflags[*]}"
+    export CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_musl="$PWD/scripts/archive.cmake"
+fi
 if [[ $target == *-windows-* ]]; then
     suffix=.exe
     # Otherwise it needs the Visual C++ runtime, which not every computer has.
