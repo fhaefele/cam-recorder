@@ -70,6 +70,28 @@ fn assert_cleaned_up(bench: &Bench, supervisor: &mut Supervisor) {
 }
 
 #[test]
+fn a_missing_camera_with_a_safe_release_needs_no_cleanup() {
+    let bench = Bench::new();
+    let script = Script {
+        absent: vec!["synthetic-2".into()],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    process.open(request(2)).unwrap();
+    assert!(matches!(
+        next(&mut process).unwrap(),
+        Event::Opened(Err(CameraError::CamerasMissing { .. }))
+    ));
+    let end = process.finish();
+    assert_eq!(end.failure, None);
+    assert_eq!(end.outputs, Outputs::Safe);
+    assert!(end.release.unwrap().outputs_are_safe());
+    assert!(supervisor.settle().is_none());
+    assert!(!bench.board().has_begun(Step::CleanUp));
+}
+
+#[test]
 fn a_rate_refusal_preserves_the_measurements_and_requires_release() {
     let bench = Bench::new();
     let script = Script {

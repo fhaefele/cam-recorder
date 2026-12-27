@@ -704,11 +704,15 @@ impl<'a> CameraProcess<'a> {
                 self.answered(Operation::Open, arrived)?;
                 self.has_used_board |= match &result {
                     Ok(_) => true,
-                    // Even a single difference proves a setting was read,
-                    // before readback of the whole group could finish.
+                    // Both a scan for missing cameras and a setting read
+                    // require the board, even without a complete readback.
                     Err(refusal) => {
                         refusal.readback.is_some()
-                            || matches!(refusal.error, CameraError::SettingDiffers { .. })
+                            || matches!(
+                                refusal.error,
+                                CameraError::SettingDiffers { .. }
+                                    | CameraError::CamerasMissing { .. }
+                            )
                     }
                 };
                 self.opening = Some(result.clone());

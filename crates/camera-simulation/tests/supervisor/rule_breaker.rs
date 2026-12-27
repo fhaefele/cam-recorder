@@ -74,18 +74,25 @@ fn is_started_as_a_camera_process() {
                 });
             }
         }
-        "refuses then denies the board" | "differs then denies the board" => {
+        "refuses then denies the board"
+        | "differs then denies the board"
+        | "missing then denies the board" => {
             assert!(matches!(next(), ToCameras::Open(_)));
-            let refusal = if case == "refuses then denies the board" {
-                opened().refused(CameraError::failed("rate refused"))
-            } else {
-                CameraError::SettingDiffers {
+            let refusal = match case.as_str() {
+                "refuses then denies the board" => {
+                    opened().refused(CameraError::failed("rate refused"))
+                }
+                "missing then denies the board" => CameraError::CamerasMissing {
+                    missing: vec!["synthetic-2".into()],
+                }
+                .into(),
+                _ => CameraError::SettingDiffers {
                     camera: Some(Camera1),
                     setting: "Width".into(),
                     requested: "120".into(),
                     actual: "124".into(),
                 }
-                .into()
+                .into(),
             };
             send(FromCameras::Opened(Err(refusal)));
             send(FromCameras::Closed(None));
@@ -382,6 +389,7 @@ fn contradictory_last_messages_leave_the_outputs_unknown() {
         ("denies the board", Outputs::Unknown),
         ("refuses then denies the board", Outputs::Unknown),
         ("differs then denies the board", Outputs::Unknown),
+        ("missing then denies the board", Outputs::Unknown),
     ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
