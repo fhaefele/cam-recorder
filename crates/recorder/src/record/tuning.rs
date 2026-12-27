@@ -3,6 +3,7 @@
 mod change;
 mod file;
 mod pool;
+mod return_pool;
 
 use super::{
     log::Log,
