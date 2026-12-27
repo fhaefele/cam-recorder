@@ -727,6 +727,47 @@ fn no_errors_are_read_while_an_image_may_still_come() {
     assert_eq!(link_errors(&mut recorder), [(Camera1, unknown)].into());
 }
 
+#[test]
+fn a_stop_without_a_pulse_count_cannot_rule_out_an_image_in_transit() {
+    let bench = Bench::new();
+    let failure = Fault::Fail("pulse count unavailable".into());
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        faults: vec![
+            PlannedFault::new(Step::ReadPulseCount, failure).after(5),
+            fail_second_reading(Camera1),
+        ],
+        ..bench.script()
+    });
+    let pool = recorder.default_capture(&request(1));
+    // The baseline succeeds. Wait for the fault to persist into every
+    // reading at Stop, independently of how many the baseline needed.
+    let readings = pulse_readings(&mut recorder, &pool, 5);
+    assert!(readings.last().unwrap().count.is_err());
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let end = stopped(&mut recorder, &pool);
+    assert_eq!(end.triggers_stopped, Ok(()));
+    assert_eq!(
+        end.boundaries.later.pulse_count,
+        Err(CameraError::failed("pulse count unavailable"))
+    );
+    assert!(!end.boundaries.is_none_on_its_way);
+    assert!(!end.boundaries.settled());
+    let errors = link_errors(&mut recorder);
+    assert!(matches!(
+        errors[&Camera1],
+        Err(CameraError::NotPossibleNow(_))
+    ));
+    // Only the pre-acquisition reading can have touched the camera.
+    assert_eq!(
+        bench
+            .board()
+            .calls(Step::ReadLinkErrors { camera: Camera1 }),
+        1
+    );
+    close(recorder);
+}
+
 /// After a fault the state of the connections is of most interest, and the counts can then
 /// be uncertain for good.
 #[test]
