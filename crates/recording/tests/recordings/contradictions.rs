@@ -978,6 +978,71 @@ fn a_text_has_the_length_that_it_declares() {
     }
 }
 
+#[test]
+fn settings_are_in_the_ranges_of_the_recorder() {
+    let cases = [
+        ("exposure_time_us", 0.0, "positive"),
+        ("exposure_time_us", -1000.0, "positive"),
+        (
+            "exposure_time_us",
+            10_000.5,
+            "at most the time between two frames",
+        ),
+        ("gamma", -1.0, "positive"),
+        ("gamma", 0.0, "positive"),
+        ("gain_db", -0.5, "at least 0"),
+    ];
+    for (name, value, range) in cases {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let settings = root.at(CAMERA_1).at("settings");
+            settings.set_attr_numeric(name, &value).unwrap();
+        });
+        let problem = format!("Camera_1: settings/{name} must be {range}");
+        let problems = copy.problems();
+        assert!(problems.contains(&problem), "{problems:#?}");
+    }
+    let sound = Copy::of("valid.h5").edit(|root| {
+        let settings = root.at(CAMERA_1).at("settings");
+        for (name, value) in [
+            ("exposure_time_us", 10_000.0),
+            ("gain_db", 0.0),
+            ("black_level", -2.0),
+        ] {
+            settings.set_attr_numeric(name, &value).unwrap();
+        }
+    });
+    assert_eq!(sound.problems(), [""; 0]);
+    let copy = Copy::of("bare.h5").edit(|root| {
+        let settings = root.at(CAMERA_1).at("settings");
+        settings
+            .set_attr_numeric("reverse_vertical", &1_i64)
+            .unwrap();
+    });
+    let problem = "Camera_1: settings/reverse_vertical must be a Boolean";
+    assert_eq!(copy.problems(), [problem]);
+    for roi in [[-16_i64, 8, 3, 2], [16, -8, 3, 2]] {
+        let copy = Copy::of("bare.h5").edit(|root| {
+            let settings = root.at(CAMERA_1).at("settings");
+            settings.set_attr_array_numeric("roi", &roi).unwrap();
+        });
+        let problem = "Camera_1: settings/roi must start inside the sensor";
+        assert_eq!(copy.problems(), [problem]);
+    }
+}
+
+#[test]
+fn no_command_of_the_acknowledgement_ends_before_it_starts() {
+    for level in ["high", "low"] {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let started = format!("acknowledgement_{level}_started_ns");
+            root.at(TRIGGER).number(&started, 7_015_000_107);
+        });
+        let place = "/Video/recording/recording_trigger";
+        let problem = format!("acknowledgement_{level}_completed_ns is before its start");
+        assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
+    }
+}
+
 /// Python adds a text to a dictionary when a row needs it for the first time.
 #[test]
 fn codes_of_a_dictionary_are_in_the_order_of_their_first_use() {
@@ -997,5 +1062,24 @@ fn codes_of_a_dictionary_are_in_the_order_of_their_first_use() {
                        clock_source: invalid dictionary code";
         let problems = copy.problems();
         assert_eq!(problems, if is_sound { vec![] } else { vec![problem] });
+    }
+}
+
+/// Nothing in a recording depends on these, so they are only wrong by themselves.
+#[test]
+fn statistics_are_no_negative_numbers() {
+    let cases = [
+        ("stall_count", -1.0),
+        ("interval_stddev_ns", -0.5),
+        ("segment_rate_hz", f64::INFINITY),
+    ];
+    for (name, value) in cases {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let timing = root.at(CAMERA_1).at("timing");
+            timing.set_attr_numeric(name, &value).unwrap();
+        });
+        let problem = format!("Camera_1: timing/{name} must be a nonnegative number");
+        assert_eq!(copy.problems(), [problem]);
+        assert!(matches!(copy.open().playback(), Playback::Ready(_)));
     }
 }

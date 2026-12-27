@@ -290,6 +290,9 @@ impl Loader<'_> {
 
     fn trigger(&mut self, group: &str) -> Trigger {
         let attributes = self.known_group(group, &layout::TRIGGER);
+        for problem in consistency::acknowledgement(&attributes) {
+            self.findings.add(Impact::Evidence, group, problem);
+        }
         let [names, ids] = ["boundary_camera_id", "boundary_frame_id"];
         let cameras = self.texts(group, names);
         let boundary_cameras = self.note(Impact::Evidence, &format!("{group}/{names}"), cameras);
@@ -663,9 +666,13 @@ impl Loader<'_> {
                 let result = consistency::settings(camera, images).map_err(Unreadable::from);
                 self.note(Impact::Images, &camera.group, result);
             }
-            for problem in consistency::numbers(settings) {
+            let rate = contents.configuration.frame_rate();
+            for problem in consistency::ranges(settings, rate) {
                 self.findings.add(Impact::Images, &camera.group, problem);
             }
+        }
+        for problem in camera.timing.iter().flat_map(consistency::statistics) {
+            self.findings.add(Impact::Evidence, &camera.group, problem);
         }
         for problem in consistency::repeated(camera, &contents.configuration) {
             self.findings.add(Impact::Evidence, &camera.group, problem);

@@ -15,6 +15,8 @@
 //! | boundary | frame IDs before the trigger | [`boundary`], and the timeline for the positions |
 //! | boundary cameras, configured cameras, groups | each other | [`boundaries`], [`has_known_boundaries`], [`membership`] |
 //! | settings | shape and type of the images | [`settings`] |
+//! | exposure | `fps` | [`ranges`] |
+//! | start of a command | its end | [`acknowledgement`] |
 //! | settings, rate, source of the frames | applied configuration, `fps`, `frame_id/@source` | [`repeated`] |
 //! | `losses`, stored cameras | evidence | [`evidence`], and the timeline if there are other losses |
 //! | names of groups, columns and attributes | [`layout`] | the loader |
@@ -504,13 +506,75 @@ pub(crate) fn settings(camera: &Camera, images: &Images) -> Result<(), &'static 
     }
 }
 
-/// The settings that can have a fraction.
-pub(crate) fn numbers(settings: &Attributes) -> impl Iterator<Item = String> {
-    ["exposure_time_us", "gain_db", "black_level", "gamma"]
+/// The ranges that a camera can be set to. A setting that is not there at all is
+/// a matter of the loader.
+pub(crate) fn ranges(settings: &Attributes, frame_rate: Option<f64>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for name in ["exposure_time_us", "gain_db", "black_level", "gamma"] {
+        if settings.get(name).is_none() {
+            continue;
+        }
+        let number = settings.number(name).filter(|number| number.is_finite());
+        let range = match (name, number) {
+            (_, None) => "a finite number",
+            ("exposure_time_us" | "gamma", Some(number)) if number <= 0.0 => "positive",
+            ("gain_db", Some(number)) if number < 0.0 => "at least 0",
+            ("exposure_time_us", Some(exposure))
+                if frame_rate.is_some_and(|rate| exposure > 1_000_000.0 / rate) =>
+            {
+                "at most the time between two frames"
+            }
+            _ => continue,
+        };
+        problems.push(format!("settings/{name} must be {range}"));
+    }
+    for name in ["reverse_horizontal", "reverse_vertical"] {
+        if settings.get(name).is_some() && settings.boolean(name).is_none() {
+            problems.push(format!("settings/{name} must be a Boolean"));
+        }
+    }
+    if let Some([x, y, ..]) = settings.integers::<4>("roi")
+        && (x < 0 || y < 0)
+    {
+        problems.push("settings/roi must start inside the sensor".into());
+    }
+    problems
+}
+
+/// Counts, lengths of time and rates are never negative, whatever happened
+/// during a recording. The drift of a clock can be.
+pub(crate) fn statistics(timing: &Attributes) -> impl Iterator<Item = String> {
+    [
+        "frame_id_gaps",
+        "nonmonotonic_timestamps",
+        "stall_count",
+        "longest_interval_ns",
+        "interval_stddev_ns",
+        "observed_rate_hz",
+        "receive_rate_hz",
+        "segment_rate_hz",
+    ]
+    .into_iter()
+    .filter(|name| timing.get(name).is_some())
+    .filter(|name| {
+        let number = timing.number(name);
+        !number.is_some_and(|number| number.is_finite() && number >= 0.0)
+    })
+    .map(|name| format!("timing/{name} must be a nonnegative number"))
+}
+
+/// A command that is not completed has the time 0 there. The times of different
+/// steps are not compared.
+pub(crate) fn acknowledgement(trigger: &Attributes) -> impl Iterator<Item = String> {
+    let time = |name: String| trigger.integer(&name);
+    ["high", "low"]
         .into_iter()
-        .filter(|name| settings.get(name).is_some())
-        .filter(|name| !settings.number(name).is_some_and(f64::is_finite))
-        .map(|name| format!("settings/{name} must be a finite number"))
+        .filter(move |level| {
+            let started = time(format!("acknowledgement_{level}_started_ns"));
+            let completed = time(format!("acknowledgement_{level}_completed_ns"));
+            completed.is_some_and(|completed| completed != 0 && started > Some(completed))
+        })
+        .map(|level| format!("acknowledgement_{level}_completed_ns is before its start"))
 }
 
 /// The attributes of the configuration that are also in its JSON. Yields the
