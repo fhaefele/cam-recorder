@@ -3,7 +3,7 @@
 import {Connection, LOST_MS} from './connection.js';
 import {DisplayPanel} from './display.js';
 import {FocusPanel} from './focus.js';
-import {LiveStage} from './stage.js';
+import {LiveStage, SharedView} from './stage.js';
 import {WarningsPanel} from './warnings.js';
 import {setUpView} from '/shared/view.js';
 
@@ -19,7 +19,20 @@ const bandwidth = $('low-bandwidth');
 let encodingVersion = 0;
 let changingBandwidth = false;
 const stage = new LiveStage($('stage'), () => focus.place());
-const focus = new FocusPanel(stage, fields => post('focus', fields));
+const focus = new FocusPanel(stage, (fields, owner) => post('focus', fields, owner));
+let authority = null;
+let viewProblem = '';
+const sharedView = new SharedView(stage, async (fields, owner) => {
+  try {
+    const reply = await post('viewport', fields, owner);
+    if (authority !== owner) throw Error('Control changed.');
+    viewProblem = '';
+    return reply;
+  } catch (error) {
+    if (authority === owner) viewProblem = 'View change unconfirmed. ' + error.message;
+    throw error;
+  }
+});
 const warnings = new WarningsPanel({
   list: $('warning-list'), none: $('no-warnings'), omitted: $('omitted-warnings'), badge: $('warning-count'),
 });
@@ -30,7 +43,7 @@ const display = new DisplayPanel({
 }, sendDisplay);
 const connection = new Connection({
   wish() {
-    const crop = stage.part();
+    const crop = state?.viewport ? null : stage.part();
     return {
       ...(crop && {crop}),
       ...(!$('adjustments').hidden && stage.selected && {histogram: stage.selected}),
@@ -45,15 +58,15 @@ const connection = new Connection({
       queueMicrotask(updateSettings);
     }
     state = newState;
+    updatePresentation();
     focus.update(state);
     applyEncoding(state);
-    bandwidth.disabled = changingBandwidth || state.is_over || Boolean(state.failure);
     display.update(state.display, state.version);
     warnings.update(state.status?.warnings ?? [], state.status?.omitted_warnings ?? 0);
     showState();
   },
-  draw(images, displayVersion, captureRateHz) {
-    if (displayVersion < encodingVersion || !stage.draw(images)) return;
+  draw(images, displayVersion, captureRateHz, viewport) {
+    if (displayVersion < encodingVersion || !stage.draw(images, viewport)) return;
     $('capture-rate').textContent = hasLiveGroup() && Number.isFinite(captureRateHz) && captureRateHz > 0
       ? captureRateHz.toFixed(1) : '—';
     focus.render();
@@ -61,6 +74,27 @@ const connection = new Connection({
     display.source(stage.selectedCard?.isFresh ? images.find(({name}) => name === stage.selected) : null);
   },
 });
+
+// Object identity fences queued edits and replies, including a return to
+// the same lease after a period when the page could not verify control.
+function updatePresentation() {
+  if (!state) return;
+  const {session, generation} = connection;
+  const proof = state.viewport ? settings?.commands.presentation(generation) : {};
+  const next = proof && !state.is_over && !state.failure ? {session, generation, ...proof} : null;
+  if (next !== authority && (!next || !authority
+      || next.session !== authority.session || next.generation !== authority.generation
+      || next.run !== authority.run || next.client !== authority.client
+      || next.lease !== authority.lease || next.unclaimed_epoch !== authority.unclaimed_epoch)) {
+    authority = next;
+    viewProblem = '';
+    $('bandwidth-problem').textContent = '';
+  }
+  display.authorize(authority);
+  focus.authorize(authority);
+  bandwidth.disabled = !authority || changingBandwidth;
+  sharedView.update(state.viewport, authority);
+}
 
 // Both the POST and the Live stream can bring the new mode first. A group
 // already decoding in another turn must never replace it with an older one.
@@ -78,38 +112,40 @@ function applyEncoding({encoding_version: version, low_bandwidth: enabled}) {
 
 bandwidth.addEventListener('change', async () => {
   const revision = encodingVersion;
+  const owner = authority;
   changingBandwidth = bandwidth.disabled = true;
   $('bandwidth-problem').textContent = '';
   try {
-    await sendChange('bandwidth', {revision, enabled: bandwidth.checked});
+    await sendChange('bandwidth', {revision, enabled: bandwidth.checked}, owner);
   } catch (error) {
     // The recorder can apply a change even if the POST reply is lost. A
     // newer Live revision already describes the mode that actually won.
-    if (revision === encodingVersion) {
+    if (owner === authority && revision === encodingVersion) {
       $('bandwidth-problem').textContent = `Bandwidth change unconfirmed. ${error.message}`;
     }
   } finally {
     bandwidth.checked = !$('bandwidth-status').hidden;
     changingBandwidth = false;
-    bandwidth.disabled = state.is_over || Boolean(state.failure);
+    bandwidth.disabled = !authority;
   }
 });
 
-function sendDisplay(camera, settings) {
-  return sendChange('display', {camera, settings: JSON.stringify(settings)});
+function sendDisplay(camera, settings, owner) {
+  return sendChange('display', {camera, settings: JSON.stringify(settings)}, owner);
 }
 
-async function sendChange(path, change) {
-  const answer = await post(path, change);
+async function sendChange(path, change, owner) {
+  const answer = await post(path, change, owner);
+  if (owner !== authority) throw Error('Control changed.');
   if (!Number.isSafeInteger(answer.encoding_version)
       || typeof answer.low_bandwidth !== 'boolean') throw Error('the answer is incomplete');
   applyEncoding(answer);
   return answer.version;
 }
 
-async function post(path, change) {
-  const {session, generation} = connection;
-  const fields = new URLSearchParams({session, generation, ...change});
+async function post(path, change, owner) {
+  if (!owner || authority !== owner) throw Error('Control changed.');
+  const fields = new URLSearchParams({...owner, ...change});
   const options = {method: 'POST', signal: AbortSignal.timeout(5000)};
   let response;
   let answer;
@@ -119,6 +155,7 @@ async function post(path, change) {
   } catch {
     throw Error('the recorder does not answer');
   }
+  if (owner !== authority) throw Error('Control changed.');
   if (!response.ok) throw Object.assign(Error(answer.error), {refused: response.status === 422});
   if (!Number.isSafeInteger(answer.version)) throw Error('the answer is incomplete');
   return answer;
@@ -191,6 +228,11 @@ function headline(link) {
   }
   const {status, failure} = state;
   const items = [plain('Mode: Record')];
+  if (state.viewport && !authority) {
+    items.push(plain(settings?.commands.status?.controller && !settings.commands.mine
+      ? 'Following the controlling tab' : 'Checking view control…'));
+  }
+  if (viewProblem) items.push(strong(viewProblem));
   if (failure) items.unshift(strong(`${failure}. The recorder goes on without it`));
   if (status) {
     items.push(
@@ -214,7 +256,7 @@ function counts({accepted, saved_valid, saved_invalid, incomplete, publication_f
 // The sidebar is optional. A failed Settings load must leave Live usable.
 let settings = null;
 const updateSettings = () => settings?.update(
-  connectionState() === 'connected' ? connection.session : null, connection.generation);
+  connectionState() === 'connected' ? connection.session : null, connection.generation, Boolean(state?.viewport));
 const linked = location.hash === '#settings';
 const showPanel = setUpView(stage, {
   adjustments: $('display'), focus: $('show-focus'),
@@ -242,7 +284,7 @@ connection.run();
 $('startup').remove();
 
 import('./settings.js').then(({SettingsPanel}) => {
-  settings = new SettingsPanel(stage);
+  settings = new SettingsPanel(stage, updatePresentation);
   document.addEventListener('visibilitychange', updateSettings);
   setInterval(updateSettings, 200);
   updateSettings();
