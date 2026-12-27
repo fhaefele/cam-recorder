@@ -1480,3 +1480,45 @@ fn a_fault_without_a_consequence_still_counts() {
     assert_eq!(shown.len(), 1);
     assert_eq!((shown[0].count, shown[0].last_line), (2, shown[0].line + 1));
 }
+
+/// The line of the writer says that the recording is valid. If another line
+/// speaks against it, the file is not to blame.
+#[test]
+fn a_file_is_compared_with_what_the_writer_says() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.stop();
+    let judged = run
+        .events
+        .iter()
+        .position(|one| one["event"] == "frame-loss");
+    let judged = &mut run.events[judged.unwrap()];
+    judged["valid"] = json!(false);
+    judged["losses"] = json!(["synthetic"]);
+    let report = run.report();
+    assert_ne!(states(&report), [("one", Valid)]);
+    assert!(
+        !reason(&report, 0).contains("in the file"),
+        "{}",
+        reason(&report, 0)
+    );
+    assert_eq!(report.outcome(), Outcome::Unknown);
+}
+
+/// A restart that cannot be read leaves the fault before it in force.
+#[test]
+fn a_damaged_restart_does_not_make_the_file_contradict_the_log() {
+    let mut run = Run::start();
+    run.event("integrity-fault", acquisition_error());
+    run.recover();
+    run.record("one", End::Valid);
+    run.stop();
+    let restarts = |event: &Value| event["event"] == "recovery-restarting";
+    let line = run.events.iter().position(restarts).unwrap();
+    let mut lines: Vec<_> = run.events.iter().map(ToString::to_string).collect();
+    lines[line].insert(0, '#');
+    run.write("runtime.jsonl", (lines.join("\n") + "\n").as_bytes());
+    let report = RunReport::new(run.path());
+    assert_eq!(states(&report), [("one", Doubtful)]);
+    assert_eq!(report.outcome(), Outcome::Unknown);
+}

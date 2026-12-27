@@ -66,6 +66,9 @@ pub(crate) struct LoggedRequest {
     pub(crate) segment: SegmentRef,
     /// What all events together prove.
     pub(crate) result: Option<RecordingResult>,
+    /// What the line says that tells that it was stored. Another line can speak
+    /// against it.
+    pub(crate) called_valid: Option<bool>,
     /// Nothing if the line that accepts it is missing.
     pub(crate) acceptance: Option<Acceptance>,
     /// Why the recording was not stored, or not as valid.
@@ -474,6 +477,7 @@ impl History {
         }
         match body {
             EventBody::WriterComplete(complete) => {
+                request.called_valid = Some(complete.validity == Validity::Valid);
                 request.cause = match &complete.validity {
                     Validity::Valid => None,
                     Validity::Invalid { cause } => Some(Excerpt::new(cause)),
@@ -524,6 +528,7 @@ impl History {
             line,
             segment: segment.clone(),
             result: None,
+            called_valid: None,
             acceptance: None,
             cause: None,
             frame_counts: None,

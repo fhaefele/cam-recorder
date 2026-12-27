@@ -520,7 +520,7 @@ impl Judge<'_> {
         }
         let state = match result {
             Some(Valid) => return self.valid(),
-            Some(Unproven) => {
+            Some(Unproven | Invalid) if self.request.called_valid == Some(true) => {
                 // What is missing or wrong is in another line.
                 let reason = "the log calls it valid, but does not prove it";
                 return match self.valid() {
@@ -528,7 +528,7 @@ impl Judge<'_> {
                     doubtful => doubtful,
                 };
             }
-            Some(Invalid) => RequestState::Invalid,
+            Some(Unproven | Invalid) => RequestState::Invalid,
             Some(Incomplete) => RequestState::Incomplete,
             None => {
                 let reason = "there is a published recording, but the log has no result for it";
@@ -682,10 +682,8 @@ impl Judge<'_> {
         let result = self.request.result;
         let is_incomplete = result == Some(Incomplete);
         let valid = match result {
-            Some(Valid | Unproven) => Some(true),
-            // If the log contradicts itself, that is the better reason.
-            Some(Invalid) if self.request.conflict.is_some() => None,
-            Some(Invalid | Incomplete) => Some(false),
+            Some(Valid | Unproven | Invalid) => self.request.called_valid,
+            Some(Incomplete) => Some(false),
             _ => None,
         };
         let expected = if is_incomplete {
