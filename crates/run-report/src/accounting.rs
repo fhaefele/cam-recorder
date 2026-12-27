@@ -27,6 +27,9 @@ pub enum RequestState {
     Failed,
     /// There is no file for the request, and the log does not say why.
     Missing,
+    /// The log only ends before the result, and there is no file yet. The recorder
+    /// can still be at work.
+    Pending,
     /// The log ends before the result. There is only an unfinished file.
     Unfinished,
     /// The log says that the recording was stored, but its file still has the
@@ -69,12 +72,13 @@ pub enum FileRole {
 }
 
 impl RequestState {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Valid,
         Self::Invalid,
         Self::Incomplete,
         Self::Failed,
         Self::Missing,
+        Self::Pending,
         Self::Unfinished,
         Self::Unpublished,
         Self::Unconfirmed,
@@ -94,6 +98,7 @@ impl RequestState {
             Self::Incomplete => "incomplete",
             Self::Failed => "failed",
             Self::Missing => "missing",
+            Self::Pending => "pending",
             Self::Unfinished => "unfinished",
             Self::Unpublished => "unpublished",
             Self::Unconfirmed => "unconfirmed",
@@ -152,6 +157,8 @@ pub(crate) struct Accounts {
 pub(crate) struct Knowledge {
     /// The log has one whole session without a contradiction.
     pub(crate) log_is_whole: bool,
+    /// The log is not damaged and only has no end yet.
+    pub(crate) log_is_open: bool,
     /// All names in the directory are known.
     pub(crate) files_are_complete: bool,
     /// Something in the directory was changed while it was read.
@@ -436,7 +443,11 @@ impl Judge<'_> {
             }
             Some(_) => "the log says that it was stored, but there is no file",
             None if self.known.log_is_whole => "the log has no result for it, and there is no file",
-            None => "the log ends or is damaged before its result, and there is no file",
+            None if self.known.log_is_open => {
+                let reason = "the log ends before its result, and there is no file yet";
+                return (RequestState::Pending, Some(reason.into()));
+            }
+            None => "the log is damaged, has no result for it, and there is no file",
         };
         (RequestState::Missing, Some(reason.into()))
     }
@@ -750,6 +761,7 @@ impl Judge<'_> {
                     Severity::Warning
                 }
             }
+            RequestState::Pending => Severity::Warning,
             RequestState::Doubtful => Severity::Unmarked,
             _ => Severity::Error,
         };

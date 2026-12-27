@@ -185,7 +185,7 @@ fn the_text_tells_when_a_recording_was_requested() {
     run.events.last_mut().unwrap()["detected_ns"] = json!(61_250_001_010_u64);
     let text = run.report().text();
     assert!(
-        text.contains("\n    At 1 min 1.250 s: one.h5: missing"),
+        text.contains("\n    At 1 min 1.250 s: one.h5: pending"),
         "{text}"
     );
 }

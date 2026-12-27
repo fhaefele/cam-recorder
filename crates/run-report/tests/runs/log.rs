@@ -62,7 +62,7 @@ fn a_killed_recorder_leaves_an_unknown_outcome_without_an_error() {
             ("two", Invalid),
             ("three", Unfinished),
             ("four", Unconfirmed),
-            ("five", Missing)
+            ("five", Pending)
         ]
     );
     assert_eq!(report.outcome(), Outcome::Unknown);

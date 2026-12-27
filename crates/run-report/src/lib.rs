@@ -235,6 +235,10 @@ impl RunReport {
         }
         let known = Knowledge {
             log_is_whole: log.history.is_whole(),
+            log_is_open: matches!(
+                log.history.end,
+                SessionEnd::Unknown(UnknownEnd::NoShutdown | UnknownEnd::Truncated)
+            ),
             files_are_complete: has_all_names,
             files_changed: changed,
         };

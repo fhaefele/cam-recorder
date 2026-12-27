@@ -117,6 +117,7 @@ fn expected(
     step: &Step,
     lines: &Lines,
     intact: &dyn Fn(usize) -> bool,
+    is_cut: bool,
     is_doubtful: bool,
 ) -> Option<RequestState> {
     use RequestState as State;
@@ -129,6 +130,7 @@ fn expected(
         || step.end == End::Incomplete && step.damage != Damage::Accompanied;
     Some(match (step.end, step.damage) {
         (End::Failed, _) if has_result => State::Failed,
+        (End::Failed, _) | (_, Damage::Removed) if is_cut && !has_result => State::Pending,
         (End::Failed, _) | (_, Damage::Removed) => State::Missing,
         (_, Damage::Exchanged) => State::Replaced,
         (_, Damage::Moved) => State::Renamed,
@@ -291,7 +293,8 @@ proptest! {
             // A line that cannot be read can tell of a fault.
             let is_doubtful = matches!(log_damage, LogDamage::Garbled(_))
                 || unexplained.get(&lines.acquisition).into_iter().flatten().any(|line| intact(*line));
-            if let Some(state) = expected(step, lines, &intact, is_doubtful) {
+            let is_cut = matches!(log_damage, LogDamage::Cut(_));
+            if let Some(state) = expected(step, lines, &intact, is_cut, is_doubtful) {
                 model.push((format!("r{index}"), state));
             }
         }
