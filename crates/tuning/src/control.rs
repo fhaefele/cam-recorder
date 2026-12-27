@@ -168,10 +168,10 @@ pub enum Task {
     /// everything back and call [`Tuning::configured`]. The images stay stopped.
     ///
     /// Before anything is stopped, check whether there is enough memory for them.
-    Configure(RequestedSession),
+    Configure(Box<RequestedSession>),
     /// Store these settings as a new file in the run directory, start live images with
     /// them and call [`Tuning::committed`].
-    Commit(Revision),
+    Commit(Box<Revision>),
     /// Start live images with the settings of the current revision, which the cameras
     /// have again, and call [`Tuning::resumed`].
     Resume,
@@ -180,9 +180,20 @@ pub enum Task {
     /// [`Tuning::restart_failed`].
     Restart,
     /// Write these settings to the session file and call [`Tuning::file_done`].
-    Save(AppliedSession),
+    Save(Box<AppliedSession>),
     /// Read the session file again and call [`Tuning::file_done`].
     Reload,
+}
+
+/// What the end of [`Task::Commit`] means.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use = "settings that are not in effect have to be taken back"]
+pub enum Committed {
+    /// The settings are now [`Tuning::current`].
+    InEffect,
+    TakeBack(Action),
+    /// The result came too late to matter.
+    Ignored,
 }
 
 /// Settings that all cameras confirmed.
@@ -277,7 +288,7 @@ enum State {
     },
     Draining(ActionId),
     Unlocked,
-    Applying(Step),
+    Applying(Box<Step>),
     Locking {
         /// `None` until the cameras are back.
         restart: Option<ActionId>,
@@ -619,12 +630,12 @@ impl Tuning {
             changes: changes(&self.current.applied, &candidate),
             result: ApplyResult::Running,
         });
-        let action = self.action(Task::Configure(candidate.clone()));
-        self.state = State::Applying(Step::Trying {
+        let action = self.action(Task::Configure(Box::new(candidate.clone())));
+        self.state = State::Applying(Box::new(Step::Trying {
             action: action.id,
             candidate,
             before: std::mem::replace(&mut self.cameras, CameraState::Changing),
-        });
+        }));
         Ok(action)
     }
 
@@ -649,7 +660,7 @@ impl Tuning {
         let State::Applying(step) = &self.state else {
             return None;
         };
-        let next = match step {
+        let next = match step.as_ref() {
             Step::Trying {
                 action,
                 candidate,
@@ -659,6 +670,11 @@ impl Tuning {
                     self.cameras = before.clone();
                     self.state = State::Unlocked;
                     self.fail_apply(ApplyResult::NotStarted(reason));
+                    None
+                }
+                Ok(_) if self.stopping => {
+                    self.cannot_verify("the recorder is stopping".to_owned());
+                    self.finish_operation(OperationState::Cancelled);
                     None
                 }
                 Ok(trial) => {
@@ -676,9 +692,13 @@ impl Tuning {
             },
             Step::Restoring(action) if *action == id => {
                 match trial.and_then(|trial| self.check_current(&trial)) {
+                    Ok(()) if self.stopping => {
+                        self.cannot_verify("the recorder is stopping".to_owned());
+                        None
+                    }
                     Ok(()) => {
                         let action = self.action(Task::Resume);
-                        self.state = State::Applying(Step::Resuming(action.id));
+                        self.state = State::Applying(Box::new(Step::Resuming(action.id)));
                         Some(action)
                     }
                     Err(reason) => {
@@ -699,28 +719,24 @@ impl Tuning {
             requested,
             applied,
         };
-        let action = self.action(Task::Commit(revision.clone()));
-        self.state = State::Applying(Step::Committing {
+        let action = self.action(Task::Commit(Box::new(revision.clone())));
+        self.state = State::Applying(Box::new(Step::Committing {
             action: action.id,
             revision,
-        });
+        }));
         action
     }
 
     /// The end of [`Task::Commit`], with the number of the file that was stored. It is
-    /// higher than requested if that one was taken. Returns whether the settings are in
-    /// effect, or else the action that takes them back.
-    pub fn committed(
-        &mut self,
-        id: ActionId,
-        stored: Result<u32, String>,
-    ) -> Result<(), Option<Action>> {
-        let State::Applying(Step::Committing { action, revision }) = &self.state else {
-            return Err(None);
+    /// higher than requested if that one was taken.
+    pub fn committed(&mut self, id: ActionId, stored: Result<u32, String>) -> Committed {
+        let State::Applying(step) = &self.state else {
+            return Committed::Ignored;
         };
-        if *action != id {
-            return Err(None);
-        }
+        let revision = match step.as_ref() {
+            Step::Committing { action, revision } if *action == id => revision,
+            _ => return Committed::Ignored,
+        };
         self.version += 1;
         let stored = stored.and_then(|number| {
             if number >= revision.number {
@@ -741,11 +757,14 @@ impl Tuning {
                 self.state = State::Unlocked;
                 self.end_apply(ApplyResult::Applied { revision: number });
                 self.finish_operation(OperationState::Complete);
-                Ok(())
+                Committed::InEffect
             }
             Err(reason) => {
                 self.fail_apply(ApplyResult::NotCommitted(reason));
-                Err(self.restore())
+                match self.restore() {
+                    Some(action) => Committed::TakeBack(action),
+                    None => Committed::Ignored,
+                }
             }
         }
     }
@@ -756,14 +775,18 @@ impl Tuning {
             self.cannot_verify("the recorder is stopping".to_owned());
             return None;
         }
-        let action = self.action(Task::Configure(self.current.requested.clone()));
-        self.state = State::Applying(Step::Restoring(action.id));
+        let action = self.action(Task::Configure(Box::new(self.current.requested.clone())));
+        self.state = State::Applying(Box::new(Step::Restoring(action.id)));
         Some(action)
     }
 
     /// The end of [`Task::Resume`].
     pub fn resumed(&mut self, id: ActionId, result: Result<(), String>) {
-        if !matches!(self.state, State::Applying(Step::Resuming(action)) if action == id) {
+        let is_current = matches!(
+            &self.state,
+            State::Applying(step) if matches!(**step, Step::Resuming(action) if action == id)
+        );
+        if !is_current {
             return;
         }
         self.version += 1;
@@ -857,7 +880,7 @@ impl Tuning {
                 };
             }
             State::Applying(step) => {
-                let failed_before = matches!(step, Step::Restoring(_) | Step::Resuming(_));
+                let failed_before = matches!(**step, Step::Restoring(_) | Step::Resuming(_));
                 self.state = State::Unlocked;
                 if !failed_before {
                     self.fail_apply(ApplyResult::CamerasLost(reason.to_owned()));
@@ -931,7 +954,7 @@ impl Tuning {
 
     fn use_file(&mut self, kind: FileKind) -> Action {
         let action = self.action(match kind {
-            FileKind::Save => Task::Save(self.current.applied.clone()),
+            FileKind::Save => Task::Save(Box::new(self.current.applied.clone())),
             FileKind::Reload => Task::Reload,
         });
         self.file = Some((action.id, kind));

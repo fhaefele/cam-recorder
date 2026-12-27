@@ -35,8 +35,9 @@ pub use apply::{
     ApplyReport, ApplyResult, CameraOutcome, CameraReport, Rejected, Trial, TriggerReadback, judge,
 };
 pub use control::{
-    Accepted, Action, ActionId, CameraState, Command, FileKind, Handled, Lease, Operation,
-    OperationState, Phase, Refusal, RefusalReason, Request, Revision, Status, Task, Tuning,
+    Accepted, Action, ActionId, CameraState, Command, Committed, FileKind, Handled, Lease,
+    Operation, OperationState, Phase, Refusal, RefusalReason, Request, Revision, Status, Task,
+    Tuning,
 };
 pub use field::{CameraField, Field, UnknownField, changes};
 pub use limits::{CameraRanges, FieldError, Limits, Problem, SettingRange, check_draft};
