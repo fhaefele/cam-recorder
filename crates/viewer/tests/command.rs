@@ -253,12 +253,9 @@ fn recordings_are_served_at_the_printed_address() {
     let serving = Serving::start(&[&recording("missing.h5"), &recording("valid.h5")]);
     let list = serving.request("GET /api/collection");
     assert!(list.starts_with("HTTP/1.1 200 "), "{list}");
-    assert!(list.contains("\"filename\":\"missing.h5\"") && list.contains("valid.h5"));
+    assert!(list.contains("\"label\":\"missing.h5\"") && list.contains("valid.h5"));
     let described = serving.request("GET /api/recording");
-    assert!(
-        described.contains("\"filename\":\"valid.h5\""),
-        "{described}"
-    );
+    assert!(described.contains("\"label\":\"valid.h5\""), "{described}");
     // There is no log beside it, so nothing is paired without being asked.
     assert!(described.contains("runtime.jsonl"), "{described}");
     assert!(serving.request("GET /other").starts_with("HTTP/1.1 404 "));
