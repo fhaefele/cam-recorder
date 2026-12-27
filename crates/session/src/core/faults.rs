@@ -41,6 +41,14 @@ impl Found {
     }
 }
 
+fn too_late(segment: &SegmentRef) -> String {
+    format!(
+        "{} already has its final name, but a fault that was found later speaks against it. Do \
+         not use it as a valid recording.",
+        segment.event_id.as_str()
+    )
+}
+
 impl Core {
     /// Ends the acquisition because of these faults.
     ///
@@ -91,8 +99,8 @@ impl Core {
         self.stop(StopReason::IntegrityFault);
     }
 
-    /// A fault that no camera process can send at present: it speaks against everything that
-    /// was ever recorded, at any time.
+    /// A fault that speaks against everything that was ever recorded, at any time. The counts of
+    /// the end can do that too, but only then.
     #[cfg(test)]
     pub fn accuse_everything(&mut self, now: cam_recorder_events::HostNanos) {
         self.advance(now);
@@ -108,11 +116,12 @@ impl Core {
     /// Whether the comparison with the pulses has shown that a recording is right. This only
     /// means something once the acquisition has ended.
     fn has_proven_recording(&self) -> bool {
-        self.summary.saved_valid > 0 || self.recordings.iter().any(|one| !one.is_spoiled)
+        !self.kept.is_empty() || self.recordings.iter().any(|one| !one.is_spoiled)
     }
 
     /// The recordings against which nothing spoke before. Whoever was about to publish one of
-    /// them may not do so any more.
+    /// them may not do so any more. Those that have their final name keep it, and the operator
+    /// is told.
     fn newly_spoiled(&mut self) -> Vec<SegmentRef> {
         let Some(selector) = &self.selector else {
             return Vec::new();
@@ -121,6 +130,8 @@ impl Core {
         for recording in &mut self.recordings {
             let outcome = recording.handoff.as_ref();
             let outcome = outcome.and_then(|id| selector.outcome_of(id));
+            let mut is_final =
+                matches!(recording.stage, Stage::Published(_)) && recording.is_published();
             let is_refuted = match &outcome {
                 Some(outcome) => !outcome.is_valid(),
                 None => selector.captured().any(|captured| {
@@ -136,19 +147,27 @@ impl Core {
                         permission,
                         is_back: false,
                     };
-                } else if !recording.is_spoiled {
-                    self.notices.push(format!(
-                        "{} already has its final name, but a fault that was found later speaks \
-                         against it. Do not use it as a valid recording.",
-                        recording.segment.event_id.as_str()
-                    ));
+                } else {
+                    is_final = true;
                 }
             }
             if is_refuted && !recording.is_spoiled {
                 recording.is_spoiled = true;
                 spoiled.push(recording.segment.clone());
+                if is_final {
+                    self.notices.push(too_late(&recording.segment));
+                }
             }
         }
+        self.kept.retain(|kept| {
+            let outcome = selector.outcome_of(&kept.handoff);
+            let is_refuted = outcome.is_some_and(|outcome| !outcome.is_valid());
+            if is_refuted {
+                self.notices.push(too_late(&kept.segment));
+                spoiled.push(kept.segment.clone());
+            }
+            !is_refuted
+        });
         spoiled
     }
 

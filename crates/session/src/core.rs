@@ -29,7 +29,7 @@ pub use self::acquisition::Pauses;
 use self::{
     acknowledgement::Pulse,
     acquisition::{Capture, InputPauses},
-    publication::{PublishedHandoff, Recording, Stage},
+    publication::{KeptRecording, PublishedHandoff, Recording, Stage},
     requests::Pending,
 };
 use crate::{
@@ -113,6 +113,8 @@ pub(crate) struct Core {
     /// Complete files whose place in the session was not reported yet.
     handoffs: Vec<PublishedHandoff>,
     stored: Vec<(u64, String)>,
+    /// The valid recordings of this acquisition whose slots are free again.
+    kept: Vec<KeptRecording>,
     summary: RecordingSummary,
 
     /// The faults of this acquisition, each once.
@@ -162,6 +164,7 @@ impl Core {
             recordings: Vec::new(),
             handoffs: Vec::new(),
             stored: Vec::new(),
+            kept: Vec::new(),
             summary: RecordingSummary::default(),
             faults: Vec::new(),
             is_closed: false,

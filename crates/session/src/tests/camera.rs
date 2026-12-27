@@ -97,6 +97,8 @@ pub enum Trouble {
     },
     /// The counts of the end are not final.
     Unsettled,
+    /// They have one image of each camera less than came, which cannot be.
+    ImageUncounted,
     /// The counts before the first pulse are not final, for so many starts.
     UnsettledStart {
         starts: u64,
@@ -123,7 +125,7 @@ impl Trouble {
             | Self::NoReports { ms }
             | Self::Dies { ms } => ms * MS,
             // It only concerns what was not proven before.
-            Self::Unsettled => return None,
+            Self::Unsettled | Self::ImageUncounted => return None,
         })
     }
 }
@@ -682,7 +684,9 @@ impl Cameras {
         // After a fault, images are left that nobody has sent.
         let is_complete = running.images.iter().all(VecDeque::is_empty)
             && !self.troubles.contains(&Trouble::Unsettled);
-        let boundaries = self.boundaries(COUNT_BEFORE + running.made, &running.sent, is_complete);
+        let missing = u64::from(self.troubles.contains(&Trouble::ImageUncounted));
+        let counted: Vec<u64> = running.sent.iter().map(|sent| sent - missing).collect();
+        let boundaries = self.boundaries(COUNT_BEFORE + running.made, &counted, is_complete);
         let lost = running.lost.iter().map(|&lost| Ok(lost));
         let end = CaptureEnd {
             triggers_stopped: Ok(()),

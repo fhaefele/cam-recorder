@@ -67,6 +67,12 @@ pub(crate) struct PublishedHandoff {
     facts: HandoffFacts,
 }
 
+/// A valid recording that has its final name. A fault can still show that it is wrong.
+pub(crate) struct KeptRecording {
+    pub segment: SegmentRef,
+    pub handoff: HandoffId,
+}
+
 impl Recording {
     pub fn new(
         number: u64,
@@ -95,6 +101,10 @@ impl Recording {
 
     fn has_result(&self) -> bool {
         matches!(self.stage, Stage::Published(_) | Stage::Failed(_))
+    }
+
+    pub fn is_published(&self) -> bool {
+        self.published.is_some()
     }
 
     /// The temporary path of a recording that has no result at the end of the session. If its
@@ -339,6 +349,22 @@ impl Core {
         let recording = &mut self.recordings[index];
         let slot = match recording.take_stage() {
             Stage::Published(permission) => match Permission::into_clearance(permission) {
+                Ok(clearance) if recording.is_published() && !recording.is_spoiled => {
+                    return match selector.release(clearance) {
+                        Ok(()) => {
+                            self.kept.extend(recording.handoff.clone().map(|handoff| {
+                                let segment = recording.segment.clone();
+                                KeptRecording { segment, handoff }
+                            }));
+                            true
+                        }
+                        Err(NotReleased::Unknown(_)) => true,
+                        Err(NotReleased::StillHeld(clearance)) => {
+                            recording.stage = Stage::Published(Permission::new(clearance));
+                            false
+                        }
+                    };
+                }
                 Ok(clearance) => clearance.into_slot(),
                 Err(permission) => {
                     recording.stage = Stage::Published(permission);

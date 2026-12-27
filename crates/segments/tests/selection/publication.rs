@@ -39,6 +39,23 @@ fn an_audit_refutes_a_segment_that_is_being_written() {
     assert_eq!(rig.selector.capacity().outstanding_segments, 0);
 }
 
+#[test]
+fn a_segment_that_is_released_is_still_judged_until_the_next_acquisition() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    let (slot, outcome) = written(&mut rig);
+    let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+    let id = clearance.handoff_id().clone();
+    rig.selector.release(clearance).unwrap();
+    assert_eq!(rig.selector.capacity().outstanding_segments, 0);
+    assert_eq!(rig.selector.outcome_of(&id), Some(SegmentOutcome::Valid));
+
+    // The driver has delivered fewer frames than the program has got.
+    rig.silent[1] = 1;
+    assert!(rig.end());
+    let outcome = rig.selector.outcome_of(&id).unwrap();
+    assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+}
+
 /// A log has to say that a window was complete before it says that something failed.
 #[test]
 fn a_complete_segment_stays_so_after_a_fault_that_comes_later() {

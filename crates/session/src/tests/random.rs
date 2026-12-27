@@ -215,8 +215,12 @@ pub fn check(story: &Story, done: &Done) {
     }
     assert!(done.outcome.unfinished.is_empty());
     if done.was_accused && summary.saved_valid > 0 {
-        // The log tells of a fault against a recording that already had its name.
+        // Its recordings keep their names, but the operator and the log say which they are.
         assert!(done.outcome.problem.is_some());
+        assert_eq!(done.report.count(RequestState::Valid), 0, "{}", show());
+        let is_named = |path: &str| done.outcome.notices.iter().any(|one| one.contains(path));
+        let named = done.accepted.iter().filter(|one| is_named(&one.path));
+        assert_eq!(named.count() as u64, summary.saved_valid, "{}", show());
         return;
     }
     let states = [

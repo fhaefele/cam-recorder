@@ -112,6 +112,8 @@ pub struct Selector<H> {
     /// Segments whose capture ended, oldest first.
     captured: VecDeque<Capture<H>>,
     handed_over: Vec<Outstanding>,
+    /// The released segments of this acquisition. Something can still speak against them.
+    released: Vec<Outstanding>,
     accepted: u64,
     output: Output,
     rejections: RejectionHistory,
@@ -163,6 +165,7 @@ impl<H> Selector<H> {
             capture: None,
             captured: VecDeque::new(),
             handed_over: Vec::new(),
+            released: Vec::new(),
             accepted: 0,
             output: Output::Ready,
             rejections: RejectionHistory::default(),
@@ -718,13 +721,15 @@ impl<H> Selector<H> {
             || !segment.frame_losses(&self.camera_ids).is_empty()
     }
 
-    /// The outcome of a segment that was handed over, as it stands now. Nothing if it is
-    /// not one of this selector or its slot is free already.
+    /// The outcome of a segment that was handed over, as it stands now. One that was
+    /// [released](Self::release) is judged as well, until the next acquisition begins, because
+    /// a fault can still show that its recording is wrong. Nothing if it is not one of this
+    /// selector, or if it was abandoned.
     ///
     /// This is no permission to publish it, see
     /// [`clear_for_publication`](Self::clear_for_publication).
     pub fn outcome_of(&self, segment: &HandoffId) -> Option<SegmentOutcome> {
-        let mut segments = self.handed_over.iter();
+        let mut segments = self.handed_over.iter().chain(&self.released);
         let segment = segments.find(|outstanding| outstanding.id == *segment)?;
         Some(match &segment.standing {
             Standing::Current(claim) => self.acquisition.evidence.judge(claim, &self.camera_ids),
@@ -753,16 +758,22 @@ impl<H> Selector<H> {
     /// The segment is published and reported. Its slot is free once the
     /// [`Segment`](crate::Segment) with its images is dropped, so do that before.
     pub fn release(&mut self, clearance: Clearance) -> Result<(), NotReleased<Clearance>> {
-        self.free(clearance, Clearance::handoff_id)
+        let released = self.free(clearance, Clearance::handoff_id)?;
+        self.released.push(released);
+        Ok(())
     }
 
     /// Like [`release`](Self::release) for a segment that is not published, for
     /// example because it could not be written.
     pub fn abandon(&mut self, slot: Slot) -> Result<(), NotReleased<Slot>> {
-        self.free(slot, |slot| &slot.id)
+        self.free(slot, |slot| &slot.id).map(drop)
     }
 
-    fn free<T>(&mut self, owner: T, id: fn(&T) -> &HandoffId) -> Result<(), NotReleased<T>> {
+    fn free<T>(
+        &mut self,
+        owner: T,
+        id: fn(&T) -> &HandoffId,
+    ) -> Result<Outstanding, NotReleased<T>> {
         let id = id(&owner);
         let mut segments = self.handed_over.iter();
         let Some(index) = segments.position(|segment| segment.id == *id) else {
@@ -771,9 +782,9 @@ impl<H> Selector<H> {
         if id.0.strong_count() > 0 {
             return Err(NotReleased::StillHeld(owner));
         }
-        self.handed_over.remove(index);
+        let segment = self.handed_over.remove(index);
         self.finish_draining();
-        Ok(())
+        Ok(segment)
     }
 
     /// Stops accepting requests for good. An open capture goes on.
@@ -854,6 +865,7 @@ impl<H> Selector<H> {
                 segment.standing = Standing::Settled(outcome);
             }
         }
+        self.released.clear();
         if is_recovery {
             // Startup proved again that the output is low.
             self.output = Output::Ready;

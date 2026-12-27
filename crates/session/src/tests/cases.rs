@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use cam_recorder_events::{Decision, EventBody, RejectionReason};
-use cam_recorder_run_report::Outcome as RunOutcome;
+use cam_recorder_run_report::{Outcome as RunOutcome, RequestState};
 
 use super::{
     bench::{DiskTurn, Done, Fate, Story, play},
@@ -305,8 +305,36 @@ fn a_fault_takes_back_a_permission_that_the_writer_has_not_used() {
     assert_eq!(done.report.outcome(), RunOutcome::Explained);
     assert_eq!(done.usage.retained, 0);
 
-    let done = play(&story(1000));
+    // Then its slot is free already. The file stays, and everybody can find out which it is.
+    let story = story(1000);
+    let done = play(&story);
+    check(&story, &done);
     assert_eq!(done.outcome.summary.saved_valid, 1);
+    let path = &done.accepted[0].path;
+    assert!(Path::new(path).exists());
+    let is_told = |notice: &String| notice.contains(path);
+    assert!(done.outcome.notices.iter().any(is_told));
+    let is_logged = done.events.iter().any(|event| {
+        matches!(&event.body, EventBody::IntegrityFault(fault)
+            if fault.segment.as_ref().is_some_and(|segment| segment.event_id.as_str() == path))
+    });
+    assert!(is_logged, "{}", done.log());
+}
+
+/// The numbers of a whole acquisition can be wrong, and then no image is sure.
+#[test]
+fn counts_that_contradict_a_published_recording_are_told_with_its_name() {
+    let done = play(&Story {
+        requests_ms: vec![400],
+        troubles: vec![Trouble::ImageUncounted],
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    let path = &done.accepted[0].path;
+    let is_told = |notice: &String| notice.contains(path);
+    assert!(done.outcome.notices.iter().any(is_told), "{}", done.log());
+    assert_eq!(done.report.count(RequestState::Valid), 0);
+    assert!(done.outcome.problem.is_some());
 }
 
 /// Then nobody knows what the board has counted in the meantime.
