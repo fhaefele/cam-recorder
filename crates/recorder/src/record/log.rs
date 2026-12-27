@@ -2,7 +2,7 @@
 
 use super::connected::{Result, resources};
 use crate::{RecordError, RecordProblem};
-use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos};
+use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos, ReleaseReport};
 use cam_recorder_camera_supervisor::{End, Exit, Outputs};
 use cam_recorder_events::{
     AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, Failure,
@@ -22,6 +22,33 @@ use std::{
 };
 
 const CLOSE: Duration = Duration::from_secs(3);
+
+/// Safe outputs and a successful release are separate facts.
+pub(super) fn release_failure(report: &ReleaseReport) -> Option<EventBody> {
+    let error = report.released.as_ref().err()?;
+    Some(EventBody::CleanupFailure(CleanupFailure {
+        stage: CleanupStage::HardwareClose,
+        error_type: ErrorType::Hardware,
+        message: error.to_string(),
+    }))
+}
+
+#[test]
+fn a_cleanup_can_fail_release_even_after_stopping_both_outputs() {
+    let report = ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Err(cam_recorder_camera_protocol::CameraError::failed(
+            "release failed",
+        )),
+    };
+    assert!(report.outputs_are_safe());
+    let Some(EventBody::CleanupFailure(event)) = release_failure(&report) else {
+        panic!("missing release failure");
+    };
+    assert_eq!(event.stage, CleanupStage::HardwareClose);
+    assert_eq!(event.message, "release failed");
+}
 
 /// Hash the actual writes on the log thread. Reopening the path could make
 /// somebody else's changes look like part of the log.
@@ -147,14 +174,8 @@ impl<'a> Log<'a> {
             || end.release.as_ref().is_some_and(|r| r.released.is_err());
         self.routine &= !failed;
         self.status.camera_output(&end.output.text, failed);
-        if let Some(release) = &end.release
-            && let Err(error) = &release.released
-        {
-            self.emit(EventBody::CleanupFailure(CleanupFailure {
-                stage: CleanupStage::HardwareClose,
-                error_type: ErrorType::Hardware,
-                message: error.to_string(),
-            }));
+        if let Some(failure) = end.release.as_ref().and_then(release_failure) {
+            self.emit(failure);
         }
         match end.exit {
             Exit::Reason(ExitReason::Finished) => {}

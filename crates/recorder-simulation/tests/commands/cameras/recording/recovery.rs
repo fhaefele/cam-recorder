@@ -288,3 +288,24 @@ fn a_failed_release_takes_precedence_over_the_failed_open() {
     assert_eq!(rig.board().calls(Step::StartTriggers), 1);
     assert!(events(&log, "recovery-retry").is_empty());
 }
+
+#[test]
+fn failed_release_overrides_a_capture_fault_even_with_recovery_disabled() {
+    let mut rig = Rig::damaged_image();
+    rig.without_recovery();
+    rig.script.faults.push(PlannedFault::new(
+        Step::Close,
+        Fault::Fail("camera release failed".into()),
+    ));
+    let last = rig.finish(rig.start(), 3);
+    assert_eq!(last["code"], "hardware_unavailable", "{last}");
+    assert_eq!(rig.board().calls(Step::Open), 1);
+    let log = rig.log();
+    assert!(
+        one(&log, "cleanup-failure")
+            .to_string()
+            .contains("camera release failed")
+    );
+    assert!(one(&log, "integrity-fault")["reason"].is_string());
+    assert!(events(&log, "recovery-started").is_empty());
+}

@@ -80,6 +80,12 @@ impl Recovery {
             if let Some(message) = cleanup.and_then(problem) {
                 session.announce(unsafe_outputs(message));
             }
+            if let Some(failure) = cleanup
+                .and_then(|end| end.report.as_ref().ok())
+                .and_then(super::log::release_failure)
+            {
+                session.announce(failure);
+            }
             session.sink_mut().end(&ended.process, retry.is_some());
             if let Some(end) = cleanup {
                 session

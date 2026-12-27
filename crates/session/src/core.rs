@@ -645,13 +645,16 @@ impl Core {
         // A failed publication determines the status even if another error
         // stopped the cameras first. Unknown outputs still require attention.
         let unsafe_outputs = self.closed.as_ref().is_some_and(|end| !end.is_safe());
-        if let Some(earlier) = &self.problem
-            && (kind != ErrorType::Publication
-                || earlier.kind == ErrorType::Publication
-                || unsafe_outputs)
-        {
-            self.notices.push(message);
-            return;
+        if let Some(earlier) = &self.problem {
+            let publication =
+                kind == ErrorType::Publication && earlier.kind != ErrorType::Publication;
+            // A capture fault can be followed by a failed release even when
+            // the settings disable recovery. Keep the hardware failure visible.
+            let hardware = kind == ErrorType::Hardware && earlier.kind == ErrorType::Acquisition;
+            if unsafe_outputs || !(publication || hardware) {
+                self.notices.push(message);
+                return;
+            }
         }
         if let Some(earlier) = self.problem.replace(Problem { kind, message }) {
             self.notices.push(earlier.message);
