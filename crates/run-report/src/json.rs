@@ -166,6 +166,7 @@ impl<'a> Summary<'a> {
             validity_unavailable_count: count(&|file| says_valid(file).is_none()),
             stored_frame_count,
             stored_frame_count_complete: is_sum_right
+                && report.has_all_names
                 && files.iter().all(|file| frames(file).is_some()),
             total_size_bytes: total(files.iter().filter_map(|file| file.bytes)).0,
             hardware_ids: report.stored_cameras(),

@@ -916,6 +916,8 @@ mod tests {
         });
         assert_eq!(report.outcome(), Outcome::Unknown);
         assert!(report.errors()[0].contains("more than 3 entries"));
+        let document: Value = serde_json::from_str(&report.json(&())).unwrap();
+        assert_eq!(document["summary"]["stored_frame_count_complete"], false);
         let report = with(Limits {
             facts_bytes: 0,
             ..LIMITS

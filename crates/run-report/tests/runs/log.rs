@@ -248,7 +248,9 @@ fn a_directory_without_a_listing_did_not_change() {
         assert_eq!(states(&report), [("one", Missing), ("two", Missing)]);
         let reason = report.requests()[0].reason.as_deref().unwrap();
         assert!(reason.starts_with("not all files of the directory are known"));
-        assert_eq!(document(&report)["changed_during_inspection"], false);
+        let document = document(&report);
+        assert_eq!(document["changed_during_inspection"], false);
+        assert_eq!(document["summary"]["stored_frame_count_complete"], false);
         assert_eq!(report.outcome(), Outcome::Unknown);
     }
 }
