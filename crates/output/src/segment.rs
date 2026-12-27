@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     error::Error,
     fmt,
-    fs::File,
+    fs::{File, Metadata},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -404,13 +404,23 @@ impl NamedSegment {
     /// Makes the final name survive a power failure, takes the temporary one
     /// away and returns where the recording is.
     pub fn finish(self) -> Result<PathBuf, PublishError> {
+        self.finish_with_metadata().map(|(path, _)| path)
+    }
+
+    /// Like [`finish`](Self::finish), with a best-effort snapshot of the
+    /// original file after removing its temporary name. Reading the path
+    /// again could observe a different recording.
+    pub fn finish_with_metadata(self) -> Result<(PathBuf, Option<Metadata>), PublishError> {
         let Self {
             mut segment,
             linked,
         } = self;
         let result = linked.and_then(|()| segment.staged.settle());
         let result = segment.staged.conclude(Goal::Publish, result);
-        result.map_err(|problem| PublishError::new(problem, segment))
+        match result {
+            Ok(path) => Ok((path, segment.file().metadata().ok())),
+            Err(problem) => Err(PublishError::new(problem, segment)),
+        }
     }
 }
 

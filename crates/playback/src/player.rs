@@ -3,6 +3,7 @@
 //! | Request | Fields | Answer |
 //! | --- | --- | --- |
 //! | `GET /api/collection` | | The list of recordings |
+//! | `GET /api/publication` | `collection_id`, `recording_id` | Late invalidation, only while recording |
 //! | `POST /api/selection` | `id` | Like `/api/recording`, for all browsers from now on |
 //! | `GET /api/recording` | `recording_id` | Cameras and positions, or `null` if nothing is selected |
 //! | `GET /api/frame` | `recording_id`, `position`, `alignment`, `settings`, `reduction` | A [packet](cam_recorder_web::packet) with one PNG file per image |
@@ -14,6 +15,7 @@
 //! request cannot be fulfilled and 503 if it can be repeated soon.
 
 use crate::{
+    Publications,
     alignment::Cell,
     clip::{Clip, ClipCamera, Order, Positions},
     collection::{Collection, EntryState, RecordingId},
@@ -61,11 +63,27 @@ impl Player {
         }
     }
 
+    /// An initially empty Player for the recorder's low-priority web server.
+    /// No directory watcher, render threads or log reads are needed.
+    pub fn embedded() -> (Self, Publications) {
+        let feed = Publications::new();
+        let collection = Collection::published(feed.run());
+        (Self::new(collection), feed)
+    }
+
+    /// Binds the recorder's status and the Player to the same run.
+    pub fn collection_id(&self) -> &str {
+        self.collection.id()
+    }
+
     /// Nothing if the path does not belong to the Player.
     pub fn answer(&self, request: &Request) -> Option<Response> {
         type Route = fn(&Player, &Query) -> Result<Response>;
         let (method, route): (_, Route) = match request.path.as_str() {
             "/api/collection" => (Method::Get, Self::list),
+            "/api/publication" if self.collection.run().is_some() => {
+                (Method::Get, Self::publication)
+            }
             "/api/selection" => (Method::Post, Self::select),
             "/api/recording" => (Method::Get, Self::recording),
             "/api/frame" => (Method::Get, Self::frame),
@@ -74,11 +92,30 @@ impl Player {
         if request.method != method {
             return Some(Response::error(405, "method not allowed"));
         }
-        let result = route(self, &request.query);
-        Some(result.unwrap_or_else(|problem| match problem {
+        let visit = if let Some(run) = self.collection.run()
+            && request.path != "/api/publication"
+        {
+            let Some(visit) = run.enter() else {
+                return Some(Response::error(503, "the Player is busy"));
+            };
+            let empty = request.path == "/api/recording"
+                && request.query.get("recording_id").is_none()
+                && self.collection.selected().is_none();
+            if !empty && request.path != "/api/collection" && run.paused() {
+                return Some(Response::error(503, "playback is paused while recording"));
+            }
+            Some(visit)
+        } else {
+            None
+        };
+        let response = route(self, &request.query).unwrap_or_else(|problem| match problem {
             Problem::Refused(problem) => Response::error(422, &problem),
             Problem::Busy => Response::error(503, "the viewer is busy"),
-        }))
+        });
+        Some(match visit {
+            Some(visit) => response.holding(visit),
+            None => response,
+        })
     }
 
     fn list(&self, query: &Query) -> Result<Response> {
@@ -110,6 +147,20 @@ impl Player {
             "watch": self.collection.watch(),
             "omitted_failures": overview.omitted_failures,
             "directory_error": overview.directory_problem,
+        })))
+    }
+
+    fn publication(&self, query: &Query) -> Result<Response> {
+        self.check_collection(query)?;
+        let run = self.collection.run().ok_or("no recording session")?;
+        let id = recording_id(query, "recording_id")?.ok_or("the request names no recording")?;
+        if query.get("collection_id").is_none() {
+            return Err("the request names no collection".into());
+        }
+        Ok(Response::json(&json!({
+            "collection_id": self.collection.id(),
+            "recording_id": id.0.to_string(),
+            "invalidation": run.invalidation(id)?,
         })))
     }
 
@@ -158,17 +209,26 @@ impl Player {
             .collect();
         let cells = cells.ok_or("frame position outside recording")?;
         let reductions = reductions(query.get("reduction"), cells.len())?;
-        let turn = self
-            .turns
-            .take(render::needed_bytes(clip.sizes(), &settings));
-        let turn = turn.ok_or(Problem::Busy)?;
+        let run = self.collection.run().map(AsRef::as_ref);
+        let turn = if run.is_none() {
+            Some(
+                self.turns
+                    .take(render::needed_bytes(clip.sizes(), &settings))
+                    .ok_or(Problem::Busy)?,
+            )
+        } else {
+            None
+        };
         // The images can be drawn, so they may close another recording.
         self.collection.keep_open(id, &clip);
-        let mut images = render::images(&clip, &cells, &settings, &reductions);
+        let render = |clip: &Clip| {
+            render::images(clip, &cells, &settings, &reductions, run).ok_or(Problem::Busy)
+        };
+        let mut images = render(&clip)?;
         if images.iter().any(|image| image.is_err()) && !clip.is_untouched() {
             // It fails with the reason if this was more than a new name.
             let again = self.collection.clip(id)?;
-            images = render::images(&again, &cells, &settings, &reductions);
+            images = render(&again)?;
         }
 
         let mut files = Vec::new();
@@ -199,14 +259,22 @@ impl Player {
             "cameras": cameras,
         });
         let body = packet(&header, files).map_err(|error| error.to_string())?;
-        Ok(Response::new("application/octet-stream", body).holding(turn))
+        let response = Response::new("application/octet-stream", body);
+        Ok(match turn {
+            Some(turn) => response.holding(turn),
+            None => response,
+        })
     }
 
     /// A page of an earlier program must not show recordings of this one.
     fn check_collection(&self, query: &Query) -> Result<()> {
         match query.get("collection_id") {
             Some(id) if id != self.collection.id() => {
-                Err("the viewer was started again; choose a recording from the list".into())
+                if self.collection.run().is_some() {
+                    Err("Recorder restarted. Reload the Player.".into())
+                } else {
+                    Err("the viewer was started again; choose a recording from the list".into())
+                }
             }
             _ => Ok(()),
         }
@@ -215,12 +283,22 @@ impl Player {
     fn describe(&self, id: RecordingId, clip: &Clip) -> Response {
         let contents = clip.contents();
         let cameras = clip.cameras().iter().zip(&contents.cameras);
+        let invalidation = match self.collection.run().map(|run| run.invalidation(id)) {
+            Some(Ok(value)) => value,
+            Some(Err(message)) => return Response::error(422, message),
+            None => None,
+        };
         Response::json(&RecordingDocument {
             collection_id: self.collection.id(),
             recording_id: id.0.to_string(),
             label: self.collection.label(id),
             configured_rate_hz: contents.configuration.frame_rate(),
-            valid: contents.valid(),
+            valid: if invalidation.is_some() {
+                Some(false)
+            } else {
+                contents.valid()
+            },
+            invalidation,
             unfinished: clip.is_unfinished(),
             losses: contents.losses.as_deref(),
             problems: clip.problems(),
@@ -273,6 +351,8 @@ struct RecordingDocument<'a> {
     label: Option<String>,
     configured_rate_hz: Option<f64>,
     valid: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalidation: Option<String>,
     unfinished: bool,
     losses: Option<&'a [String]>,
     /// Contradictions in the file.

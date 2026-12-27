@@ -1,6 +1,7 @@
 use crate::{
     clip::Clip,
     identity::{AlignmentKey, ContentKey, FileIdentity},
+    publications::Run,
 };
 use cam_recorder_recording::FileState;
 use std::{
@@ -165,6 +166,54 @@ pub(super) struct Entries {
 }
 
 impl Entries {
+    /// Published IDs are permanent. No directory search or automatic file
+    /// checking runs alongside recording. A reader opens the file on demand.
+    pub(super) fn include_publications(&mut self, run: &Run) {
+        let range = run.range();
+        let first = *range.start();
+        let last = *range.end();
+        if last != self.last_id {
+            self.all.retain(|entry| entry.id.0 >= first);
+            self.open.retain(|(id, _)| id.0 >= first);
+            self.selected = self.selected.filter(|id| id.0 >= first);
+            for number in first.max(self.last_id + 1)..=last {
+                let id = RecordingId(number);
+                let Some(path) = run.path(id) else { continue };
+                self.all.push(Entry {
+                    id,
+                    content: None,
+                    alignment: None,
+                    file: Found { path, file: None },
+                    state: EntryState::Ready,
+                });
+            }
+            self.last_id = last;
+        }
+        self.directory_problem = run.warning();
+    }
+
+    /// Keep a single open recording in the recorder, including during selection.
+    pub(super) fn forget_open(&mut self) {
+        self.open.clear();
+    }
+
+    pub(super) fn checked_publication(
+        &mut self,
+        id: RecordingId,
+        opened: &Result<Arc<Clip>, String>,
+    ) {
+        let Some(entry) = self.all.iter_mut().find(|entry| entry.id == id) else {
+            return;
+        };
+        match opened {
+            Ok(clip) => {
+                entry.state = EntryState::Ready;
+                self.keep_open(id, clip);
+            }
+            Err(problem) => entry.state = EntryState::Failed(problem.clone()),
+        }
+    }
+
     /// Builds the initial list from the command line and then the directory.
     pub(super) fn add(&mut self, files: impl Iterator<Item = Found>) {
         let mut listed = ListedFiles::default();

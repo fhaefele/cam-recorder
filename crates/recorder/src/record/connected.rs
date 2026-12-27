@@ -162,6 +162,9 @@ pub(crate) fn record(
         run_directory: run.path().display().to_string(),
     }));
     log.emit(preflight.space.event());
+    if let Some(warning) = &preflight.space.player_warning {
+        log.notice(warning);
+    }
     // Retain the last evidence across an unwind, even after capture and before
     // the session has produced its summary.
     let mut outputs = Outputs::Untouched;
@@ -415,6 +418,7 @@ fn capture(
         mut space,
         inventory,
     } = preflight;
+    let player_enabled = space.player_enabled();
     let preview_warning = space.preview_warning.take();
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
@@ -483,10 +487,14 @@ fn capture(
     } else {
         Default::default()
     };
-    session
-        .sink_mut()
-        .live
-        .start(settings, &directory, preview_warning, &mut events, services);
+    session.sink_mut().live.start(
+        settings,
+        &directory,
+        preview_warning,
+        player_enabled,
+        &mut events,
+        services,
+    );
     for event in events {
         session.announce(event);
     }

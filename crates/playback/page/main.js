@@ -1,6 +1,6 @@
 // The Player: one recording at a time, shown in one order.
 
-import {about, getFrame, getJson, release} from './api.js';
+import {about, bindCollection, getFrame, getJson, release} from './api.js';
 import {Collection} from './collection.js';
 import {Latest} from './latest.js';
 import {Playhead} from './playhead.js';
@@ -61,6 +61,7 @@ function openRecording(opened) {
   history.replaceState({...history.state, recording: {collection_id, recording_id}}, '');
   if (opened.alignment) playhead.open(source(opened.alignment));
   showRecording();
+  if (embedded) showVerdict(opened, opened.invalidation);
 }
 
 /** The name of the file, with its directory if there are several of this name. */
@@ -333,21 +334,97 @@ addEventListener('keydown', event => {
 const showPanel = setUpView(stage, {adjustments: $('adjust'), session: $('about')});
 setInterval(() => stage.showRates(playhead.rate, playhead.isPlaying), 200);
 
+// A fault can invalidate a recording after the writer finished. This check
+// is independent of Live and of the busy response that carries the images.
+function showVerdict(opened, invalidation) {
+  if (recording !== opened) return;
+  if (invalidation) {
+    opened.invalidation = invalidation;
+    opened.valid = false;
+    $('validity').textContent = invalidation;
+    showPosition();
+  }
+  const verdict = $('session-verdict');
+  verdict.hidden = !opened.invalidation;
+  verdict.textContent = opened.invalidation ?? '';
+}
+
+async function checkPublication() {
+  const opened = recording;
+  if (opened && !opened.invalidation) {
+    const {collection_id, recording_id} = opened;
+    try {
+      const result = await getJson('/api/publication', {collection_id, recording_id},
+        {signal: AbortSignal.timeout(1500)});
+      showVerdict(opened, about(opened, result).invalidation);
+    } catch (problem) {
+      if (recording === opened) {
+        $('session-verdict').hidden = false;
+        $('session-verdict').textContent = `Cannot verify recording. ${problem.message}`;
+      }
+    }
+  }
+  setTimeout(checkPublication, 500);
+}
+
+// A stalled frame or selection must never hide a lost connection.
+const embedded = location.pathname === '/player';
+let initialCollection;
+if (embedded) {
+  const recorder = $('recorder-status');
+  recorder.hidden = false;
+  recorder.textContent = 'Checking recorder…';
+  const refreshStatus = async () => {
+    try {
+      const state = await getJson('/api/state', {}, {signal: AbortSignal.timeout(1500)});
+      if (!state.player_id || (initialCollection && state.player_id !== initialCollection)) {
+        recorder.textContent = 'Recorder restarted. Reload the Player.';
+        return;
+      }
+      initialCollection = state.player_id;
+      bindCollection(initialCollection);
+      const {status} = state;
+      if (state.is_over) {
+        recorder.textContent = state.outcome?.title ?? 'Recording stopped';
+        return;
+      }
+      if (state.failure || !status) {
+        recorder.textContent = 'Recorder status unavailable';
+      } else {
+        const notes = [`Recorder · ${status.state}`];
+        if (status.in_flight || status.publishing) notes.push('Playback paused while recording');
+        if (status.warnings.length || status.omitted_warnings) notes.push('Check warnings in Live');
+        recorder.textContent = notes.join(' · ');
+      }
+    } catch {
+      recorder.textContent = 'Recorder status unavailable';
+    }
+    if (initialCollection) setTimeout(refreshStatus, 500);
+  };
+  await refreshStatus();
+  checkPublication();
+}
+
 // ---- Start ----
 
 for (const control of document.querySelectorAll('.transport button, #timeline, #align')) control.disabled = true;
 say('Waiting for completed recordings');
 // A reload stays with its recording, a new tab takes the one selected last.
-const bound = history.state?.recording;
+const previous = history.state?.recording;
+const bound = !embedded || previous?.collection_id === initialCollection ? previous : null;
 let isNoneSelected = false;
-try {
-  const first = await getJson('/api/recording', bound);
-  if (bound) about(bound, first);
-  isNoneSelected = first === null;
-  if (first) openRecording(first);
-} catch (problem) {
-  if (bound) showMissing(problem);
-  else complain(`Cannot display recording: ${problem.message}`);
+if (embedded && !initialCollection) {
+  complain('Cannot identify the recorder. Reload the Player.');
+} else {
+  try {
+    const first = await getJson('/api/recording', bound);
+    if (bound) about(bound, first);
+    isNoneSelected = first === null;
+    if (first) openRecording(first);
+  } catch (problem) {
+    if (bound) showMissing(problem);
+    else complain(`Cannot display recording: ${problem.message}`);
+  }
+  await collection.start(recording, {opensFirst: isNoneSelected});
 }
-await collection.start(recording, {opensFirst: isNoneSelected});
 $('startup').remove();
