@@ -190,11 +190,14 @@ impl Installation {
 
     /// What [`Self::repair`] would do, one sentence each.
     pub fn plan_repair(&self) -> Result<Vec<String>, Error> {
-        let (_lock, active) = self.look()?;
+        let (lock, active) = self.look()?;
         let is_active = active.is_some();
         let name = self.version_to_repair(active)?;
         let settings = self.usable_settings()?;
         let mut plan = Vec::new();
+        if lock.is_none() {
+            plan.push("create the missing lock file".to_owned());
+        }
         match self.inspect(&name, &Options::default(), &settings) {
             Ok((manifest, is_asked)) => {
                 plan.extend(plan_commands(&self.commands(&settings), &manifest)?);

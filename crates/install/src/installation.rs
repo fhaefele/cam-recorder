@@ -868,6 +868,7 @@ impl Installation {
     /// Restores the files of the active version, its commands and what was written
     /// into the startup files of the shells.
     pub fn repair(&self) -> Result<Change, Error> {
+        let missing_lock = !exists(&self.root.join(LOCK));
         let (_lock, active) = self.begin()?;
         let is_active = active.is_some();
         let name = self.version_to_repair(active)?;
@@ -906,6 +907,9 @@ impl Installation {
                 Ok(BlockState::Changed) => change.notes.push(changed_block(block)),
                 Err(error) => change.notes.push(error.to_string()),
             }
+        }
+        if missing_lock {
+            change.notes.push("the lock file is there again".to_owned());
         }
         if change.notes.is_empty() {
             change.notes.push("everything was in order".to_owned());

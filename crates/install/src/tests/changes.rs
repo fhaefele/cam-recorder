@@ -384,8 +384,12 @@ fn status_reports_a_lost_lock_without_recreating_it() {
     let version = scene.installation().status().unwrap().active.unwrap();
     let error = version.manifest.unwrap_err();
     assert!(matches!(error, Error::Damaged { .. }), "{error}");
+    let plan = scene.installation().plan_repair().unwrap();
     assert!(!lock.exists());
-    scene.installation().repair().unwrap();
+    let change = scene.installation().repair().unwrap();
+    for notes in [plan, change.notes] {
+        assert!(notes.iter().any(|note| note.contains("lock")), "{notes:?}");
+    }
     assert!(lock.exists());
     scene.assert_runs(OLD);
 }
