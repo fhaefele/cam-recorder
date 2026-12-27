@@ -20,6 +20,11 @@ while [ "$1" != --manifest-path ]; do shift; done
 cd "${2%/Cargo.toml}" || exit 1
 [ -f fails ] && exit 101
 if [ -f waits ]; then echo $$ >"$(cat waits)"; exec sleep 600; fi
+if [ -f pauses ]; then
+    pause=$(cat pauses)
+    : >"$pause"
+    while [ -e "$pause" ]; do sleep 0.01; done
+fi
 while [ "$1" != --target-dir ]; do shift; done
 mkdir -p "$2/this-computer/release"
 program=$2/this-computer/release/cam-recorder-framegrabber
@@ -221,6 +226,14 @@ fn only_the_source_and_the_own_settings_decide_what_is_built() {
     assert_eq!(seen, "", "the program of another user has run");
 }
 
+fn wait_until(is_true: &dyn Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !is_true() {
+        assert!(Instant::now() < end, "this takes too long");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A process that is killed in any case, also if the test fails before that.
 struct Killed(Child);
 
@@ -263,13 +276,6 @@ fn a_build_ends_with_the_installer_and_leaves_nothing_for_long() {
         .spawn()
         .unwrap();
     let installer = Killed(installer);
-    let wait_until = |is_true: &dyn Fn() -> bool| {
-        let end = Instant::now() + Duration::from_secs(20);
-        while !is_true() {
-            assert!(Instant::now() < end, "this takes too long");
-            thread::sleep(Duration::from_millis(5));
-        }
-    };
     let process = || fs::read_to_string(&waits).unwrap_or_default();
     wait_until(&|| process().ends_with('\n'));
     let program = Path::new("/proc").join(process().trim()).join("exe");
@@ -310,52 +316,66 @@ fn a_recording_that_begins_during_the_build_is_noticed() {
     let options = cameras(Channel::Main);
     installation.install_from_channel(None, &options).unwrap();
     online.build(&[NEW, OLD]);
-    set_good_source(&online, NEW);
-    let root = online.scene.root();
+    let versions = online.scene.root().join("versions");
     let active = online.scene.active();
-    for moment in [
-        root.join("built").join("CACHEDIR.TAG"),
-        root.join("current.new"),
-    ] {
-        let recorder = Arc::new(Mutex::new(None));
-        // The first one is while something is built. The last one is when it is over.
-        let is_late = moment.ends_with("current.new");
-        let is_it = {
-            let versions = root.join("versions");
-            move |step, path: &Path| {
-                if is_late {
-                    step == Step::Rename && path.parent() == Some(&versions)
-                } else {
-                    step == Step::SyncFile && path == moment
+    let refused = |gate: Gate| {
+        let installation = Scene::with_computer(online.computer(), gate);
+        let error = installation.update(None, &Options::default()).unwrap_err();
+        assert!(matches!(error, Error::Running { .. }), "{error}");
+        online.scene.assert_runs(OLD);
+        assert_eq!(online.scene.versions().len(), 1);
+    };
+
+    // While cargo runs. Then no new program is started beside the recording.
+    let pause = online.scene.path("pause");
+    let files = [
+        ("rust-toolchain.toml", TOOLCHAIN),
+        ("version", NEW),
+        ("pauses", pause.to_str().unwrap()),
+    ];
+    set_source(&online, NEW, NEW, &files);
+    thread::scope(|scope| {
+        let recorder = scope.spawn(|| {
+            wait_until(&|| pause.exists());
+            let recorder = running::Recorder::start(&active, true);
+            fs::remove_file(&pause).unwrap();
+            recorder
+        });
+        let staged = Arc::new(Mutex::new(false));
+        refused(gate_when(
+            {
+                let versions = versions.clone();
+                move |step, path: &Path| {
+                    step == Step::CreateDirectory && path.parent() == Some(&versions)
                 }
-            }
-        };
-        let begin = gate_when(is_it, {
-            let (recorder, active) = (recorder.clone(), active.clone());
+            },
+            {
+                let staged = staged.clone();
+                move || {
+                    *staged.lock().unwrap() = true;
+                    Ok(())
+                }
+            },
+        ));
+        assert!(!*staged.lock().unwrap());
+        drop(recorder.join().unwrap());
+    });
+
+    // Right before the new version becomes active.
+    set_good_source(&online, NEW);
+    let recorder = Arc::new(Mutex::new(None));
+    refused(gate_when(
+        move |step, path: &Path| step == Step::Rename && path.parent() == Some(&versions),
+        {
+            let recorder = recorder.clone();
             move || {
                 *recorder.lock().unwrap() = Some(running::Recorder::start(&active, true));
                 Ok(())
             }
-        });
-        let is_copied = Arc::new(Mutex::new(false));
-        let gate: Gate = Arc::new({
-            let (is_copied, versions) = (is_copied.clone(), root.join("versions"));
-            move |step, path| {
-                *is_copied.lock().unwrap() |=
-                    step == Step::CreateDirectory && path.parent() == Some(&versions);
-                begin(step, path)
-            }
-        });
-        let result =
-            Scene::with_computer(online.computer(), gate).update(None, &Options::default());
-        let error = result.unwrap_err();
-        assert!(matches!(error, Error::Running { .. }), "{error}");
-        online.scene.assert_runs(OLD);
-        assert_eq!(online.scene.versions().len(), 1);
-        // No new program was started beside the recording.
-        assert_eq!(*is_copied.lock().unwrap(), is_late);
-        drop(recorder.lock().unwrap().take());
-    }
+        },
+    ));
+    drop(recorder.lock().unwrap().take());
+
     installation.update(None, &Options::default()).unwrap();
     online.scene.assert_runs(NEW);
 }
