@@ -71,7 +71,7 @@ impl CameraDriver for SimulatedDriver {
             error,
             released: None,
         };
-        let hardware = Hardware::connect(self.script).map_err(untouched)?;
+        let hardware = Hardware::connect(self.script, Step::Open).map_err(untouched)?;
         let mut is_open = false;
         let opened = hardware.call(Step::Open, || {
             is_open = true;
@@ -110,7 +110,7 @@ impl CameraDriver for SimulatedDriver {
     }
 
     fn discover(self) -> Discovery {
-        let hardware = match Hardware::connect(self.script) {
+        let hardware = match Hardware::connect(self.script, Step::Discover) {
             Ok(hardware) => hardware,
             Err(error) => {
                 return Discovery {
@@ -132,7 +132,7 @@ impl CameraDriver for SimulatedDriver {
     }
 
     fn clean_up(self) -> ReleaseReport {
-        let connected = Hardware::connect(self.script).and_then(|hardware| {
+        let connected = Hardware::connect(self.script, Step::CleanUp).and_then(|hardware| {
             hardware.call(Step::CleanUp, || Ok(()))?;
             Ok(hardware)
         });
@@ -157,6 +157,7 @@ fn unknown(error: &CameraError) -> ReleaseReport {
 struct Hardware {
     script: Script,
     board: Connection,
+    picture_offset: u64,
     /// How many calls there were at the moment of each fault of the script.
     happened: Vec<AtomicU32>,
     /// Held for ever by a call that hangs with it.
@@ -164,12 +165,30 @@ struct Hardware {
 }
 
 impl Hardware {
-    fn connect(script: Script) -> Result<Self, CameraError> {
+    fn connect(mut script: Script, step: Step) -> Result<Self, CameraError> {
         let board = Connection::new(script.board.as_deref()).map_err(CameraError::failed)?;
         if !script.board_is_shared {
             board.claim().map_err(CameraError::failed)?;
         }
+        let mut picture_offset = 0;
+        if step == Step::Open && !script.later_opens.is_empty() {
+            let path = script.board.as_deref().ok_or_else(|| {
+                CameraError::failed("a sequence of opens needs a simulated board")
+            })?;
+            let previous = crate::Board::read(path.as_ref())
+                .map_err(CameraError::failed)?
+                .calls(Step::Open);
+            if previous > 0 {
+                let next = script
+                    .later_opens
+                    .get(previous - 1)
+                    .ok_or_else(|| CameraError::failed("no script for this extra camera open"))?;
+                script = Script::from_argument(next).map_err(CameraError::failed)?;
+                picture_offset = (previous as u64) << 24;
+            }
+        }
         Ok(Self {
+            picture_offset,
             happened: script.faults.iter().map(|_| AtomicU32::new(0)).collect(),
             script,
             board,
@@ -716,7 +735,12 @@ impl Cameras for SimulatedCameras {
             drop(state);
             if let Some((pulse, facts, buffer)) = arrived {
                 let mut pixels = buffer.unwrap_or_else(|| picture::new_buffer(camera, shape));
-                picture::deliver(&mut pixels, camera, pulse, shape);
+                picture::deliver(
+                    &mut pixels,
+                    camera,
+                    pulse + self.hardware.picture_offset,
+                    shape,
+                );
                 // Dropping it gives the buffer back if the script lets this fail.
                 let image = SimulatedImage {
                     cameras: self,
