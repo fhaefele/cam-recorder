@@ -69,8 +69,6 @@
 //!   it can be deleted when no recorder is saving.
 //! - The value of a camera that is written in braces stays there, also if it is the
 //!   common one now. A later edit of the common value does not reach this camera.
-//! - A comment inside of a common value is lost with that value if the value is none
-//!   that a camera could have. Such a value is allowed while no camera uses it.
 //! - A file with several names (hard links) gets its new content only under the name
 //!   that the session was read from.
 //! - An attribute that the file system does not list is not noticed.

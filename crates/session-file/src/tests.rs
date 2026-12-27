@@ -242,6 +242,37 @@ camera4.gamma = 1
 }
 
 #[test]
+fn comments_inside_an_unused_default_stay_in_order() {
+    // When every camera overrides it, even a table is accepted as a default.
+    let own = "gain_db = 1\n";
+    for default in [
+        "{ old = [1, # first\n 2, # second\n] }",
+        "[1, # first\n 2, # second\n]",
+    ] {
+        let line = format!("gain_db = {default}");
+        let before = with_tables([&format!("{line}\n"), own, "gain_db = 2\n"]);
+        let inline = before
+            .replace(&format!("[camera]\nroi = [0, 0, 64, 32]\n{line}\n"), "")
+            .replace(
+                "[hardware]",
+                &format!("camera = {{ {line}, roi = [0, 0, 64, 32] }}\n[hardware]"),
+            );
+        for text in [before, inline] {
+            for gain in [1.0, 3.0] {
+                let after = with_gain(&text, Camera2, gain);
+                let (_, rest) = after
+                    .split_once("# first")
+                    .unwrap_or_else(|| panic!("{after}"));
+                assert!(rest.contains("# second"), "{after}");
+                for note in ["# first", "# second"] {
+                    assert_eq!(after.matches(note).count(), 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_changed_setting_is_arranged_again_for_all_cameras() {
     let three = |common: &str, gains: [&str; 3]| {
         let [left, right, back] = gains;
