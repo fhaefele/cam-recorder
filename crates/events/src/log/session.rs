@@ -1,6 +1,6 @@
 use super::{
     RecordingResult,
-    reader::{Decoded, Entry},
+    reader::{Decoded, Entry, Record},
     run::Run,
     trouble::Trouble,
 };
@@ -184,17 +184,6 @@ impl<'a> Facts<'a> {
     }
 }
 
-impl<'a> From<&'a Event> for Facts<'a> {
-    fn from(event: &'a Event) -> Self {
-        Self {
-            monotonic_ns: event.monotonic_ns,
-            acquisition_index: event.acquisition_index,
-            configuration_revision: event.written_revision(),
-            body: Some(&event.body),
-        }
-    }
-}
-
 /// Judges from the events of a session how it ended, for the reader of a log and
 /// for the command that shows the session.
 #[derive(Default)]
@@ -207,13 +196,20 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    /// Takes the next event as the log tells it. Some values mean something else there,
+    /// for example a time of 0, and the verdict must not depend on who reads them.
+    pub(crate) fn observe_event(&mut self, line: u64, event: &Event) {
+        let content = Record::written(event);
+        self.observe_entry(&Entry { line, content });
+    }
+
     pub(super) fn observe_entry(&mut self, entry: &Entry) {
         self.observe(entry.line, Facts::of(entry));
     }
 
     /// Takes the next event, or nothing for a damaged line. The session is also
     /// followed after a problem, as far as possible.
-    pub(crate) fn observe(&mut self, line: u64, facts: Option<Facts>) {
+    fn observe(&mut self, line: u64, facts: Option<Facts>) {
         let is_over = self.summary().is_some();
         let taken = match facts {
             Some(facts) => self.take(line, facts),

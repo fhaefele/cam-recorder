@@ -278,8 +278,6 @@ impl<R: BufRead> LogReader<R> {
     }
 
     fn parse(&mut self, line: &[u8]) -> Result<Record, LineProblem> {
-        let malformed =
-            |error: serde_json::Error| LineProblem::Malformed(one_line(&error.to_string()).into());
         let fields = json::object(line).map_err(malformed)?;
         if !matches!(fields.get("event"), Some(Value::String(_))) {
             return Err(LineProblem::Malformed("`event` is not a text".into()));
@@ -291,6 +289,10 @@ impl<R: BufRead> LogReader<R> {
         self.version = LogVersion::Supported;
         Record::new(fields).map_err(malformed)
     }
+}
+
+fn malformed(error: serde_json::Error) -> LineProblem {
+    LineProblem::Malformed(one_line(&error.to_string()).into())
 }
 
 impl Record {
@@ -309,6 +311,11 @@ impl Record {
             configuration_revision: self.configuration_revision,
             body,
         })
+    }
+
+    /// What a reader gets from the line of this event.
+    pub(super) fn written(event: &Event) -> Result<Self, LineProblem> {
+        Self::new(json::fields(&event.encoded())).map_err(malformed)
     }
 
     fn new(fields: Fields) -> Result<Self, serde_json::Error> {

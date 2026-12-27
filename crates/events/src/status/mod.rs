@@ -165,7 +165,7 @@ impl RecordStatus {
 
     pub fn event(&mut self, event: &Event) {
         self.events += 1;
-        self.session.observe(self.events, Some(event.into()));
+        self.session.observe_event(self.events, event);
         match &mut self.form {
             Form::Text(renderer) => {
                 if let Some(text) = renderer.render(event) {

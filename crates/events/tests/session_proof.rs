@@ -7,7 +7,9 @@
 
 mod common;
 
-use cam_recorder_events::{Event, Outcome};
+use cam_recorder_events::{
+    AcknowledgementOutput, AcknowledgementPhase, Event, EventBody, HostNanos, Outcome,
+};
 use common::{Recorder, SESSION, judge, judge_log, read};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -867,6 +869,44 @@ fn the_documentation_warns_of_what_goes_unnoticed() {
             assert_eq!(judge(right), None, "{right:?}: {warning}");
         }
     }
+}
+
+/// These events were not read from a log, where the same value can mean something
+/// else.
+#[test]
+fn an_event_means_the_same_live_and_in_the_log() {
+    let sound = common::events(&common::log_with(&["valid", "incomplete"]));
+    let change = |change: &dyn Fn(&mut EventBody)| {
+        let mut events = sound.clone();
+        events.iter_mut().for_each(|event| change(&mut event.body));
+        assert_ne!(events, sound);
+        let lines = events.iter().map(Event::to_json);
+        let log: Vec<Value> = lines
+            .map(|line| serde_json::from_str(&line).unwrap())
+            .collect();
+        (judge(&events), judge_log(&log))
+    };
+    let no_time = change(&|body| {
+        if let EventBody::Acknowledgement(event) = body {
+            event.low_completed_ns = event.low_completed_ns.map(|_| HostNanos(0));
+        }
+    });
+    assert_eq!(no_time, (None, None));
+    // A word that this version knows, although it is not given as one.
+    let words = change(&|body| match body {
+        EventBody::Acknowledgement(event) => {
+            event.phase = AcknowledgementPhase::Other(event.phase.to_string());
+        }
+        EventBody::ShutdownComplete(event) => {
+            let output = &mut event.stopped.acknowledgement_output;
+            *output = AcknowledgementOutput::Other(output.to_string());
+        }
+        _ => {}
+    });
+    assert_eq!(
+        words,
+        (Some(Outcome::CaptureInvalid), Some(Outcome::CaptureInvalid))
+    );
 }
 
 /// An earlier recovery does not make it one that the operator could give up.

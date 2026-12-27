@@ -70,6 +70,7 @@
 //! 7. `acknowledgement` command-issued and completed, `capture-complete`, the
 //!    segment summary and `writer-start` come once each, in any order, before
 //!    `writer-complete`. The verdict of `writer-complete` is that of the summary.
+//!    Completed has the time at which the output was low again, which is not 0.
 //! 8. A capture that was cut off has neither `capture-complete` nor a summary. Its
 //!    result is `segment-incomplete`, with the path of the `.incomplete.h5` file.
 //!    `segment-incomplete-queued` comes before it.
