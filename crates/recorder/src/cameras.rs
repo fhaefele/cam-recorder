@@ -1,10 +1,10 @@
 //! The boundary between the commands and the work with cameras.
 
-use crate::{HardwareFindings, Inventory};
+use crate::{HardwareFindings, Inventory, hardware::UNKNOWN_OUTPUTS};
 use cam_recorder_config::LoadedSession;
-use cam_recorder_events::{Diagnostic, Failure, Outcome, RecordStatus};
+use cam_recorder_events::{Diagnostic, Failure, Outcome, RecordStatus, error_text};
 use cam_recorder_requests::{Input, StopSignals};
-use std::sync::mpsc::Receiver;
+use std::{io, sync::mpsc::Receiver};
 
 /// What the commands need from the cameras.
 ///
@@ -13,17 +13,24 @@ use std::sync::mpsc::Receiver;
 /// [`RecordStatus::camera_output`]. The commands show them on stderr and never
 /// on stdout.
 pub trait Cameras {
-    /// Finds frame grabbers and cameras without changing a setting. Finding
-    /// nothing is a success.
-    fn inventory(&mut self, camera_output: &mut String) -> Result<Inventory, DiscoveryError>;
+    /// Finds the frame grabber and its cameras. A frame grabber without cameras is
+    /// a success.
+    ///
+    /// This writes no setting of a camera, but it has to open the frame grabber.
+    /// That stops its pulses, sets its outputs to ground and resets its trigger
+    /// settings. Some cameras lose a very short exposure by it.
+    ///
+    /// Signals do not end the process meanwhile, so that it can give the frame
+    /// grabber back. The caller notices them afterwards.
+    fn inventory(&mut self, camera_output: &mut String) -> Searched<Inventory>;
 
-    /// Compares the connected hardware with the session without changing a
-    /// setting. A difference is a part of the findings, not an error.
+    /// Compares the connected hardware with the session, after a search like that
+    /// of [`Self::inventory`]. A difference is a part of the findings, not an error.
     fn compare(
         &mut self,
         session: &LoadedSession,
         camera_output: &mut String,
-    ) -> Result<HardwareFindings, DiscoveryError>;
+    ) -> Searched<HardwareFindings>;
 
     /// Records until the operator or a failure ends the session, and passes the
     /// events to `status` in the order of the session log.
@@ -83,6 +90,71 @@ pub struct FinishedSession {
     /// The valid and invalid recordings in the order of their acceptance, with
     /// the paths from the events.
     pub recordings: Vec<String>,
+}
+
+/// What a search for hardware has reached.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Searched<T> {
+    pub found: Result<T, DiscoveryError>,
+    /// Why outputs of the frame grabber may still be on, and what to do. Nothing if they
+    /// are known to be off.
+    pub outputs: Option<String>,
+}
+
+impl<T> Searched<T> {
+    pub(crate) fn map<U>(self, change: impl FnOnce(T) -> U) -> Searched<U> {
+        Searched {
+            found: self.found.map(change),
+            outputs: self.outputs,
+        }
+    }
+
+    /// Searches while signals do not end the process. Afterwards one of them has the same
+    /// result as an interruption that the search itself noticed. `interrupted` says what the
+    /// operator interrupted.
+    ///
+    /// A failure names the outputs as well. What was found comes with their problem.
+    pub(crate) fn wait_for(
+        interrupted: &str,
+        search: impl FnOnce() -> Self,
+    ) -> Result<(T, Option<String>), Failure> {
+        let (signals, inputs) = StopSignals::install().map_err(|error| no_signals(&error))?;
+        let Self { mut found, outputs } = search();
+        if signals.is_stopping() {
+            found = Err(match inputs.try_recv() {
+                Ok(Input::Failed(error)) => DiscoveryError::Failed(error_text(&error)),
+                _ => DiscoveryError::Interrupted,
+            });
+        }
+        match found {
+            Ok(found) => Ok((found, outputs)),
+            Err(error) => {
+                let mut failure = error.into_failure(interrupted);
+                let reasons = failure.reason.into_iter().chain(outputs);
+                let reasons: Vec<_> = reasons.collect();
+                failure.reason = (!reasons.is_empty()).then(|| reasons.join("; "));
+                // Another Ctrl+C must not cut off what is said now.
+                if failure.outcome == Outcome::Interrupted {
+                    signals.keep_until_exit(failure.outcome.exit_code());
+                }
+                Err(failure)
+            }
+        }
+    }
+}
+
+/// The problem if the hardware was found, but its outputs may still be on.
+pub(crate) fn unsafe_outputs(outputs: String) -> Failure {
+    let label = "Outputs of the frame grabber";
+    Failure::new(Outcome::HardwareUnavailable, label, outputs)
+}
+
+fn no_signals(error: &io::Error) -> Failure {
+    let reason = format!(
+        "could not receive signals: {}; {UNKNOWN_OUTPUTS}",
+        error_text(error)
+    );
+    DiscoveryError::Failed(reason).into_failure("")
 }
 
 /// Why the connected hardware is not known.

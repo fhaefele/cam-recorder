@@ -11,6 +11,22 @@ use crate::{
 /// The only model that a recording accepts.
 pub const CAMERA_MODEL: &str = "a2A2448-210cm";
 
+/// The names of the only supported board, which depend on the source.
+pub const BOARD_MODELS: [&str; 3] = ["iW-CXP12-Q", "imaWorx CXP-12 Quad", "imaWorx iW-CXP12-Q"];
+
+/// The distance between two exposures of [`CAMERA_MODEL`] in microseconds, and between two
+/// black levels, as measured. The camera does not tell them, but it rounds to them.
+pub const EXPOSURE_STEP_US: f64 = 1.0;
+pub const BLACK_LEVEL_STEP: f64 = 1.0 / 16.0;
+
+/// The serial number of a board as [`BoardFacts`] has it. People also write it with a prefix
+/// or with capital letters.
+pub fn board_serial(configured: &str) -> String {
+    let last = configured.split_whitespace().next_back();
+    let serial = last.unwrap_or_default().to_lowercase();
+    serial.strip_prefix("sn_").unwrap_or(&serial).to_owned()
+}
+
 /// Refuses a camera of another model than [`CAMERA_MODEL`]. `camera` is its name in the error.
 pub fn check_camera_model(camera: impl Display, model: &str) -> Result<(), CameraError> {
     if model == CAMERA_MODEL {
@@ -122,6 +138,21 @@ pub struct SettingRange {
     /// Distance between two values, or `None` if the camera does not tell it. It can still
     /// round a value then.
     pub step: Option<f64>,
+    /// How far the value in effect may be from the requested one. The start of a recording
+    /// refuses a larger difference.
+    pub tolerance: f64,
+}
+
+impl SettingRange {
+    /// Whether a recording can have this value, if the steps are known.
+    pub fn accepts(&self, value: f64) -> bool {
+        let is_on_step = self.step.filter(|step| *step > 0.0).is_none_or(|step| {
+            let nearest = self.lowest + ((value - self.lowest) / step).round() * step;
+            // The ends and the step are no exact numbers either.
+            (value - nearest).abs() <= self.tolerance.max(step * 1e-7)
+        });
+        self.lowest <= value && value <= self.highest && is_on_step
+    }
 }
 
 /// How the channel is set after the board was opened, which resets it. The names are those of
@@ -186,6 +217,7 @@ wire_struct!(SettingRange {
     lowest,
     highest,
     step,
+    tolerance,
 });
 wire_struct!(TriggerRouting {
     area_trigger_mode,

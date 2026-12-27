@@ -1,0 +1,377 @@
+//! Comparing the hardware that a search has found with a session.
+
+use super::{Comparison, HardwareFindings};
+use crate::inventory::{has_generator, interface_id, ranges};
+use cam_recorder_camera_protocol::{
+    BLACK_LEVEL_STEP, BOARD_MODELS, CAMERA_MODEL, CameraState, EXPOSURE_STEP_US, Fact, FoundCamera,
+    Inventory, SettingRange, board_serial, camera_link_rate_hz, check_camera_link,
+    check_camera_model, driver_buffers,
+};
+use cam_recorder_config::{Camera, Hardware, Settings};
+use cam_recorder_images::ImageShape;
+use cam_recorder_model::CameraName;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// Makes all [required comparisons](super::required_comparisons) that this hardware allows.
+/// A fact that could not be read fits nothing, and its comparison says why.
+pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFindings {
+    let rate_hz = settings.hardware.frame_rate_hz;
+    let shape =
+        |camera: &Camera| ImageShape::new(camera.settings.readout_region, settings.pixel_format);
+    let shapes: Result<Vec<_>, _> = settings.cameras.values().map(shape).collect();
+    // Such images are refused by the size of the sensor as well.
+    let shapes = shapes.map_err(|error| error.to_string());
+
+    let is_board = found.board.serial == board_serial(&settings.hardware.board_serial);
+    let mut comparisons = board(&settings.hardware, found, is_board, &shapes);
+    for (&name, camera) in &settings.cameras {
+        let mut same = found
+            .cameras
+            .iter()
+            .filter(|other| other.serial == camera.hardware_id);
+        let (first, second) = (same.next(), same.next());
+        let serials: Vec<_> = first
+            .iter()
+            .chain(&second)
+            .map(|camera| camera.serial.as_str())
+            .collect();
+        let id = format!("{name}.hardware_id");
+        let is_found = Comparison::new(id, camera.hardware_id.as_str(), serials, second.is_none());
+        let Some(first) = first else {
+            let connected = found.cameras.iter().map(|camera| camera.serial.as_str());
+            let connected: Vec<_> = connected.collect();
+            let note = if connected.is_empty() {
+                format!("{name} is not connected, and no other camera is")
+            } else {
+                format!("{name} is not connected, only {}", connected.join(", "))
+            };
+            comparisons.push(is_found.refused(note));
+            continue;
+        };
+        comparisons.push(is_found);
+        let one = OneCamera {
+            name,
+            camera,
+            settings,
+        };
+        comparisons.extend(one.compare(first, found, is_board));
+    }
+    let buffers = settings.cameras.values().filter_map(|camera| {
+        let buffers = driver_buffers(shape(camera).ok()?, rate_hz);
+        Some((camera.hardware_id.clone(), buffers.into()))
+    });
+    HardwareFindings {
+        comparisons,
+        buffer_counts: buffers.collect::<BTreeMap<_, _>>(),
+    }
+}
+
+fn board(
+    hardware: &Hardware,
+    found: &Inventory,
+    is_board: bool,
+    shapes: &Result<Vec<ImageShape>, String>,
+) -> Vec<Comparison> {
+    let (board, configured) = (&found.board, hardware.board_serial.as_str());
+    let name = "hardware.board_serial";
+    if !is_board {
+        let none: [&str; 0] = [];
+        let missing = Comparison::new(name, configured, none, false);
+        let note = format!(
+            "the frame grabber {configured} is not connected, only {}",
+            board.serial
+        );
+        return vec![missing.refused(note)];
+    }
+    let is_model = BOARD_MODELS.contains(&board.model.as_str());
+    let is_applet = board.applet == Hardware::APPLET;
+    vec![
+        Comparison::new(name, configured, [board.serial.as_str()], true),
+        Comparison::new(
+            "hardware.applet",
+            Hardware::APPLET,
+            board.applet.as_str(),
+            is_applet,
+        ),
+        Comparison::new(
+            "hardware.model",
+            BOARD_MODELS,
+            board.model.as_str(),
+            is_model,
+        ),
+        board_rate(hardware.frame_rate_hz, found, shapes),
+    ]
+}
+
+/// Whether the board can pass on the images of all cameras.
+fn board_rate(
+    rate_hz: f64,
+    found: &Inventory,
+    shapes: &Result<Vec<ImageShape>, String>,
+) -> Comparison {
+    let name = "hardware.data_rate_hz";
+    let known = match (&found.connection, shapes) {
+        (Some(connection), Ok(shapes)) => Ok((connection, shapes)),
+        (None, _) => Err(
+            "the system does not tell how the frame grabber is connected, so nothing \
+                          has checked whether it can pass on all images"
+                .to_owned(),
+        ),
+        (_, Err(error)) => Err(error.clone()),
+    };
+    let (connection, shapes) = match known {
+        Ok(known) => known,
+        Err(reason) => return Comparison::new(name, rate_hz, (), false).refused(reason),
+    };
+    let rate = Comparison::rate(name, rate_hz, connection.highest_rate_hz(shapes)).estimated();
+    match connection.check(shapes, rate_hz) {
+        Ok(()) => Comparison {
+            note: connection.warning(),
+            ..rate
+        },
+        Err(error) => rate.refused(error),
+    }
+}
+
+/// A camera of the session.
+struct OneCamera<'a> {
+    name: CameraName,
+    camera: &'a Camera,
+    settings: &'a Settings,
+}
+
+impl OneCamera<'_> {
+    fn compare(&self, found: &FoundCamera, all: &Inventory, is_board: bool) -> Vec<Comparison> {
+        let name = |name: &str| format!("{}.{name}", self.name);
+        let (board, hardware) = (&all.board, &self.settings.hardware);
+        let model = Comparison::new(name("model"), CAMERA_MODEL, found.model.as_str(), true);
+        let expected_board = interface_id(&board.model, &board_serial(&hardware.board_serial));
+        let state = found.state.as_ref();
+        let has_generator = state.is_ok_and(has_generator);
+        let mut comparisons = vec![
+            match check_camera_model(self.name, &found.model) {
+                Ok(()) => model,
+                Err(error) => model.refused(error),
+            },
+            Comparison::new(
+                name("board"),
+                expected_board,
+                interface_id(&board.model, &board.serial),
+                is_board,
+            ),
+            Comparison::new(
+                name("internal_generator"),
+                true,
+                has_generator,
+                has_generator,
+            ),
+            self.buffers(),
+        ];
+        let capabilities = name("capabilities");
+        match state {
+            Ok(state) => {
+                comparisons.push(Comparison::new(
+                    capabilities,
+                    "available",
+                    "available",
+                    true,
+                ));
+                comparisons.extend(self.capabilities(state));
+            }
+            Err(error) => comparisons
+                .push(Comparison::new(capabilities, "available", (), false).refused(error)),
+        }
+        comparisons
+    }
+
+    fn shape(&self) -> Result<ImageShape, String> {
+        let region = self.camera.settings.readout_region;
+        ImageShape::new(region, self.settings.pixel_format).map_err(|error| error.to_string())
+    }
+
+    /// The camera process takes this many when a session starts.
+    fn buffers(&self) -> Comparison {
+        let rate_hz = self.settings.hardware.frame_rate_hz;
+        let name = format!("{}.allocated_buffer_count", self.name);
+        let buffers = Comparison {
+            exclusive_minimum: Some(0),
+            unit: Some("buffers"),
+            ..Comparison::new(name, "> 0", (), false)
+        };
+        match self.shape() {
+            Ok(shape) => {
+                let count = driver_buffers(shape, rate_hz);
+                Comparison {
+                    actual: count.into(),
+                    passed: count > 0,
+                    ..buffers
+                }
+            }
+            Err(error) => buffers.refused(error),
+        }
+    }
+
+    fn capabilities(&self, state: &CameraState) -> Vec<Comparison> {
+        let name = |name: &str| format!("{}.{name}", self.name);
+        let wanted = &self.camera.settings;
+        let [x, y, width, height] = wanted.readout_region.to_array();
+        let hardware = &self.settings.hardware;
+        let format = self.settings.pixel_format;
+
+        let fact = Comparison::new(name("pixel_format"), format.name(), (), false);
+        let mut comparisons = vec![match &state.pixel_formats {
+            Ok(formats) => Comparison {
+                actual: formats.iter().map(|format| format.name()).collect(),
+                passed: formats.contains(&format),
+                ..fact
+            },
+            Err(error) => fact.refused(error),
+        }];
+        for (setting, range) in ranges(state) {
+            let (value, step) = match setting {
+                "offset_x" => (json!(x), None),
+                "offset_y" => (json!(y), None),
+                "width" => (json!(width), None),
+                "height" => (json!(height), None),
+                "exposure_us" => (json!(wanted.exposure_time_us), Some(EXPOSURE_STEP_US)),
+                "gain" => (json!(wanted.gain_db), None),
+                "black_level" => (json!(wanted.black_level), Some(BLACK_LEVEL_STEP)),
+                "gamma" => (json!(wanted.gamma), None),
+                "frame_rate_hz" => (json!(hardware.frame_rate_hz), None),
+                "pulse_width_us" => (json!(hardware.pulse_width_us), None),
+                // Nobody has compared it then, so the session is not ready.
+                _ => continue,
+            };
+            comparisons.push(in_range(name(setting), value, range, step));
+        }
+        for (setting, current) in [
+            ("reverse_x", &state.settings.reverse_horizontal),
+            ("reverse_y", &state.settings.reverse_vertical),
+        ] {
+            let switch = Comparison::new(name(setting), "supported", (), false);
+            comparisons.push(match current {
+                Ok(_) => Comparison {
+                    actual: "supported".into(),
+                    passed: true,
+                    ..switch
+                },
+                Err(error) => switch.refused(error),
+            });
+        }
+        for (setting, end, size) in [
+            ("roi_x_bounds", x.checked_add(width), &state.ranges.width),
+            ("roi_y_bounds", y.checked_add(height), &state.ranges.height),
+        ] {
+            let bounds = Comparison::new(name(setting), end, (), false);
+            comparisons.push(match size {
+                Ok(size) => Comparison {
+                    actual: json!({"maximum": size.highest}),
+                    passed: end.is_some_and(|end| end as f64 <= size.highest),
+                    ..bounds
+                },
+                Err(error) => bounds.refused(error),
+            });
+        }
+        comparisons.push(self.rate(state));
+        comparisons
+    }
+
+    /// Whether the camera can deliver its images at the rate of the session.
+    fn rate(&self, state: &CameraState) -> Comparison {
+        let rate_hz = self.settings.hardware.frame_rate_hz;
+        let name = format!("{}.data_rate_hz", self.name);
+        let unknown = |reason: &dyn ToString| {
+            Comparison::new(name.as_str(), rate_hz, (), false).refused(reason.to_string())
+        };
+        let shape = match self.shape() {
+            Ok(shape) => shape,
+            Err(error) => return unknown(&error),
+        };
+        let estimate = Comparison::rate(&name, rate_hz, camera_link_rate_hz(shape)).estimated();
+        if let Err(error) = check_camera_link(self.name, shape, rate_hz) {
+            return estimate.refused(error);
+        }
+        if !self.is_set(state) {
+            return Comparison {
+                note: Some(format!(
+                    "{} has other settings now, so `record` checks its exact highest rate when it \
+                     starts",
+                    self.name
+                )),
+                ..estimate
+            };
+        }
+        match &state.limits {
+            Ok(limits) => {
+                let reported = Comparison::rate(&name, rate_hz, limits.highest_rate_hz());
+                match limits.check(self.name, rate_hz) {
+                    Ok(()) => reported,
+                    Err(error) => reported.refused(error),
+                }
+            }
+            Err(error) => unknown(error),
+        }
+    }
+
+    /// Whether the camera has the settings already that decide about its highest rate.
+    fn is_set(&self, state: &CameraState) -> bool {
+        let (now, wanted) = (&state.settings, &self.camera.settings);
+        let region = [&now.offset_x, &now.offset_y, &now.width, &now.height];
+        let wanted_region = wanted.readout_region.to_array();
+        let mut region = region.into_iter().zip(wanted_region);
+        region.all(|(now, wanted)| *now == Ok(wanted))
+            && now.pixel_format.as_deref() == Ok(self.settings.pixel_format.name())
+            && now.exposure_time_us == Ok(wanted.exposure_time_us)
+    }
+}
+
+/// `step` is what the camera keeps to if it does not tell it.
+fn in_range(
+    name: String,
+    value: Value,
+    range: &Fact<SettingRange>,
+    step: Option<f64>,
+) -> Comparison {
+    let number = value.as_f64();
+    let comparison = Comparison::new(name, value, (), false);
+    let range = match range {
+        Ok(range) => SettingRange {
+            step: range.step.or(step),
+            ..*range
+        },
+        Err(error) => return comparison.refused(error),
+    };
+    Comparison {
+        actual: json!({"minimum": range.lowest, "maximum": range.highest, "increment": range.step}),
+        passed: number.is_some_and(|number| range.accepts(number)),
+        ..comparison
+    }
+}
+
+impl Comparison {
+    /// Of a frame rate with the highest possible one.
+    fn rate(name: &str, rate_hz: f64, highest_hz: f64) -> Self {
+        // Never more than possible.
+        let highest_hz = (highest_hz * 100.0).floor() / 100.0;
+        Self {
+            unit: Some("Hz"),
+            ..Self::new(name, rate_hz, json!({"maximum": highest_hz}), true)
+        }
+    }
+
+    fn estimated(self) -> Self {
+        Self {
+            estimated: true,
+            ..self
+        }
+    }
+
+    fn refused(self, reason: impl ToString) -> Self {
+        Self {
+            passed: false,
+            note: Some(reason.to_string()),
+            ..self
+        }
+    }
+}

@@ -10,6 +10,8 @@ use std::{
 fn command(arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cam-recorder"));
     command.args(arguments).stdin(Stdio::null());
+    // It names a program that could open a real board.
+    command.env_remove("CAM_RECORDER_CAMERA_PROGRAM");
     command
 }
 
@@ -84,6 +86,10 @@ fn help_can_be_asked_for_in_every_usual_way() {
         let help = recorder(&[command, "--help"]);
         assert!(help.status.success());
         let shown = text(&help.stdout);
+        if ["check", "list"].contains(&command) {
+            // Either would stop the recording of a program that does not know the lock.
+            assert!(shown.contains("Other programs are not noticed"), "{shown}");
+        }
         assert!(shown.contains(&format!("Usage: cam-recorder {command} ")));
         assert!(shown.contains(option), "{shown}");
         for other in [["help", command], [command, "help"], [command, "-h"]] {
@@ -206,7 +212,13 @@ fn an_exposure_that_is_too_long_is_named_for_every_camera() {
 
     let output = recorder(&["check", "--config", path, "--json"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(text(&output.stderr).ends_with(&format!("{expected}\n")));
+    // The search failed as well, so nobody has looked at the outputs.
+    let errors = text(&output.stderr);
+    assert!(errors.contains(&format!("{expected}; ")), "{errors}");
+    assert!(
+        errors.contains("nothing has checked the outputs"),
+        "{errors}"
+    );
     let document = json_of(&output.stdout);
     assert_eq!(document["code"], "invalid_configuration");
     let reasons = &document["operations"]["record"]["reasons"];
@@ -226,7 +238,7 @@ fn an_exposure_that_is_too_long_is_named_for_every_camera() {
     let output = recorder(&["check", "--config", path]);
     assert_eq!(output.status.code(), Some(2));
     assert!(text(&output.stdout).starts_with("Recording readiness  NOT READY\n"));
-    assert!(text(&output.stderr).ends_with(&format!("{expected}\n")));
+    assert!(text(&output.stderr).contains(&format!("{expected}; ")));
 }
 
 #[test]
@@ -313,12 +325,11 @@ fn keyboard_requests_need_a_terminal_before_anything_is_created() {
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 }
 
-/// Remove this test when the commands can use cameras.
+/// `record` has no cameras yet.
 #[test]
-fn commands_without_their_work_fail_and_say_so() {
+fn commands_without_a_camera_program_fail_and_say_how_to_get_it() {
     let directory = tempfile::tempdir().unwrap();
     let path = session(directory.path(), WITHOUT_KEYBOARD, "");
-    let reason = "Hardware discovery failed: this version cannot use cameras yet\n";
     for arguments in [
         &["list"][..],
         &["check", "--config", &path],
@@ -328,7 +339,15 @@ fn commands_without_their_work_fail_and_say_so() {
         assert_eq!(output.status.code(), Some(3));
         // Everything that needs no camera can be checked.
         assert_eq!(output.stdout.is_empty(), arguments[0] != "check");
-        assert_eq!(text(&output.stderr), reason);
+        let reason = match arguments[0] {
+            "record" => "this version cannot use cameras yet",
+            _ => "this recorder was not installed, so it has no camera program",
+        };
+        let errors = text(&output.stderr);
+        let reason = format!("Hardware discovery failed: {reason}");
+        assert!(errors.starts_with(&reason), "{errors}");
+        let is_unknown = errors.contains("nothing has checked the outputs");
+        assert_eq!(is_unknown, arguments[0] != "record", "{errors}");
     }
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 }

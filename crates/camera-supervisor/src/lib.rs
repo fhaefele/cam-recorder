@@ -232,6 +232,7 @@ impl Supervisor {
                 };
                 return Search {
                     found: Err(DiscoverError::Start(error)),
+                    board_was_opened: false,
                     output,
                 };
             }
@@ -247,10 +248,10 @@ impl Supervisor {
             let released = discovery.released.as_ref();
             released.is_none_or(|report| report.outputs_are_safe() && report.released.is_ok())
         });
-        if discovery
+        let board_was_opened = discovery
             .as_ref()
-            .is_none_or(|discovery| discovery.released.is_some())
-        {
+            .is_some_and(|discovery| discovery.released.is_some());
+        if discovery.is_none() || board_was_opened {
             // The outputs are no longer as an earlier cleanup left them.
             self.last_clean_up = None;
         }
@@ -265,7 +266,11 @@ impl Supervisor {
                 report.failure("the search for cameras"),
             )),
         };
-        Search { found, output }
+        Search {
+            found,
+            board_was_opened,
+            output,
+        }
     }
 
     /// Starts a process for `role` and exchanges the versions with it.
@@ -478,6 +483,9 @@ impl Error for StartError {}
 #[derive(Debug)]
 pub struct Search {
     pub found: Result<Inventory, DiscoverError>,
+    /// Whether the search has told what it did to the outputs. If not, and
+    /// [`Supervisor::settle`] returns nothing, nobody has checked them.
+    pub board_was_opened: bool,
     /// The library of the vendor prints here what its errors leave out. No error in `found`
     /// repeats it.
     pub output: Output,

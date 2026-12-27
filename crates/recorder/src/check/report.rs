@@ -1,13 +1,12 @@
 //! What `check` prints.
 
 use super::{Comparison, Output, required::not_compared};
+use crate::{cameras::unsafe_outputs, session::Message};
 use cam_recorder_budget::{
     Available, Budget, EstimateTooLarge, MeasureError, Shortage, System, unknown_buffer_counts,
 };
 use cam_recorder_config::{LoadedSession, Settings, TimingLimit};
-use cam_recorder_events::{
-    Diagnostic, Failure, Outcome, Role, Style, error_text, json_document, one_line,
-};
+use cam_recorder_events::{Failure, Outcome, Role, Style, error_text, json_document, one_line};
 use cam_recorder_model::RunId;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 use serde_json::Value;
@@ -20,6 +19,8 @@ pub(super) struct Report<'a> {
     pub broken_timing: Option<Failure>,
     /// Why nothing could be compared, if the search for hardware failed.
     pub not_found: Option<Failure>,
+    /// Why outputs of the frame grabber may still be on.
+    pub outputs: Option<String>,
     pub output: Output,
     pub resources: Resources,
 }
@@ -55,13 +56,6 @@ struct Document<'a> {
     /// Where every command has the reason why it could not do its work.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<Message<'a>>,
-}
-
-#[derive(Serialize)]
-struct Message<'a> {
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    diagnostic: Option<&'a Diagnostic>,
 }
 
 #[derive(Serialize)]
@@ -247,8 +241,24 @@ impl Report<'_> {
         self.broken_timing.as_ref().or(self.not_found.as_ref())
     }
 
+    /// What has to be said beside the report, which can go to a file that nobody reads.
+    pub fn problem(&self) -> Option<Failure> {
+        let Some(timing) = &self.broken_timing else {
+            // A search that failed names the outputs itself.
+            let outputs = self.outputs.clone().map(unsafe_outputs);
+            return self.not_found.clone().or(outputs);
+        };
+        let mut problem = timing.clone();
+        let search = self.not_found.as_ref().map(ToString::to_string);
+        let reasons = problem.reason.into_iter().chain(search);
+        let reasons: Vec<_> = reasons.chain(self.outputs.clone()).collect();
+        problem.reason = (!reasons.is_empty()).then(|| reasons.join("; "));
+        Some(problem)
+    }
+
     fn hardware_fits(&self) -> bool {
-        self.comparisons.iter().all(|comparison| comparison.passed)
+        self.outputs.is_none()
+            && self.comparisons.iter().all(|comparison| comparison.passed)
             && self.not_compared().is_empty()
     }
 
@@ -260,6 +270,7 @@ impl Report<'_> {
     fn reasons(&self) -> Vec<String> {
         let timing = self.session.session.settings().timing_errors();
         let mut reasons: Vec<_> = timing.iter().map(ToString::to_string).collect();
+        reasons.extend(self.outputs.clone());
         reasons.extend(self.resources.shortages());
         if let Some(failure) = &self.not_found {
             // It is also the reason why nothing else is known about the hardware.
@@ -278,6 +289,7 @@ impl Report<'_> {
             reasons.push(
                 "configured hardware or camera capabilities do not support this session".into(),
             );
+            reasons.extend(self.notes(false));
         }
         let unknown = self.not_compared();
         if !unknown.is_empty() {
@@ -293,6 +305,13 @@ impl Report<'_> {
                 .map(|camera| format!("acquisition buffer count unavailable for {camera}")),
         );
         reasons
+    }
+
+    /// Those of the comparisons that failed, or of the others.
+    fn notes(&self, passed: bool) -> impl Iterator<Item = String> {
+        let comparisons = self.comparisons.iter();
+        let comparisons = comparisons.filter(move |comparison| comparison.passed == passed);
+        comparisons.filter_map(|comparison| comparison.note.clone())
     }
 
     fn timing_checks(&self) -> Vec<TimingCheck> {
@@ -318,10 +337,7 @@ impl Report<'_> {
             configuration_sha256: session.sha256(),
             resolved_configuration: serde_json::from_str(session.canonical_json())
                 .expect("the canonical form of a session is JSON"),
-            error: self.failure().map(|failure| Message {
-                message: failure.to_string(),
-                diagnostic: failure.diagnostic.as_ref(),
-            }),
+            error: self.failure().map(Message::of),
         })
     }
 
@@ -341,6 +357,11 @@ impl Report<'_> {
             shown
                 .map(|item| {
                     let (expected, actual) = (describe(&item.expected), describe(&item.actual));
+                    let actual = if item.estimated {
+                        format!("{actual}, estimated")
+                    } else {
+                        actual
+                    };
                     comparison_line(style, item.passed, &item.name, &expected, &actual)
                 })
                 .collect(),
@@ -471,6 +492,8 @@ impl Report<'_> {
         let mark = verdict(false, "!");
         let reasons = reasons.iter();
         lines.extend(reasons.map(|reason| format!("  {mark} {}", one_line(reason))));
+        let notes = self.notes(true);
+        lines.extend(notes.map(|note| format!("  Note: {}", one_line(&note))));
         if let Some(path) = &output.retained {
             lines.push(format!("  Retained probe: {}", one_line(path)));
         }
@@ -520,6 +543,7 @@ fn describe(value: &Value) -> String {
                 (Some(minimum), Some(maximum), Some(step)) => {
                     format!("{minimum} to {maximum}, step {step}")
                 }
+                (None, Some(maximum), None) => format!("at most {maximum}"),
                 _ => value.to_string(),
             }
         }
@@ -611,17 +635,14 @@ mod tests {
             comparisons: required_comparisons(settings)
                 .into_iter()
                 .filter(|name| connected || !name.starts_with("camera1.") || name == LEFT)
-                .map(|name| Comparison {
-                    passed: connected || name != LEFT,
-                    name,
-                    expected: json!("synthetic"),
-                    actual: json!([]),
-                    exclusive_minimum: None,
-                    unit: None,
+                .map(|name| {
+                    let passed = connected || name != LEFT;
+                    Comparison::new(name, json!("synthetic"), json!([]), passed)
                 })
                 .collect(),
             broken_timing: None,
             not_found: None,
+            outputs: None,
             output: Output {
                 will_create: false,
                 problem: Some("Cannot prepare /syn/recordings".into()),
@@ -686,9 +707,9 @@ mod tests {
         let mut report = report(&session, &ample, true);
         report.output.problem = None;
         assert_eq!(report.outcome(), Outcome::Ok);
-        assert_eq!(report.comparisons.len(), 3 + 2 * 20);
+        assert_eq!(report.comparisons.len(), 4 + 2 * 22);
         let text = report.text(false, plain());
-        assert!(text.contains("  Hardware checks: 43/43 passed\n"), "{text}");
+        assert!(text.contains("  Hardware checks: 48/48 passed\n"), "{text}");
 
         let all = std::mem::take(&mut report.comparisons);
         assert_eq!(report.outcome(), Outcome::HardwareUnavailable);
@@ -792,7 +813,8 @@ mod tests {
                 json!({"minimum": 4, "maximum": 64, "increment": 4}),
                 "4 to 64, step 4",
             ),
-            (json!({"maximum": 64}), "{\"maximum\":64}"),
+            (json!({"maximum": 64}), "at most 64"),
+            (json!({"minimum": 4}), "{\"minimum\":4}"),
             (json!(null), "nothing"),
         ] {
             assert_eq!(describe(&value), text);
