@@ -1067,17 +1067,39 @@ fn a_session_without_readings_of_all_cameras_is_not_complete() {
     );
 }
 
+/// What is recorded, whether the settings name the cameras, which ones the
+/// readings name, and the expected warning.
+type ReadingsCase<'a> = (fn(&mut Run), bool, &'a Value, Option<&'a str>);
+
 /// The settings in a damaged log can lack the cameras that the files have.
 #[test]
-fn the_files_tell_too_which_cameras_the_readings_have_to_name() {
-    let warnings = |with_file: bool, named: Value| {
+fn settings_and_files_tell_which_cameras_the_readings_have_to_name() {
+    let without_one = "Not every reading of the transport counters names camera SYN-C, so a fault \
+                       of it can be missing";
+    let without_any =
+        "The readings of the transport counters name no camera, so a fault can be missing";
+    let (none, one) = (json!({}), json!({"SYN-A": []}));
+    let both = json!({"SYN-A": [], "SYN-C": []});
+    let foreign = |run: &mut Run| run.store("other", End::Valid);
+    let own = |run: &mut Run| run.record("one", End::Valid);
+    let nothing = |_: &mut Run| ();
+    let cases: [ReadingsCase; 8] = [
+        (nothing, true, &one, Some(without_one)),
+        (nothing, true, &both, None),
+        (nothing, false, &none, Some(without_any)),
+        (nothing, false, &one, None),
+        (own, false, &none, Some("names camera SYN-A")),
+        (own, false, &one, Some(without_one)),
+        (own, false, &both, None),
+        // It says nothing about the cameras of this session.
+        (foreign, false, &one, None),
+    ];
+    for (index, (prepare, has_settings, named, expected)) in cases.into_iter().enumerate() {
         let mut run = Run::start();
-        if with_file {
-            run.record("one", End::Valid);
-        }
+        prepare(&mut run);
         run.stop();
         for event in &mut run.events {
-            if event["event"] == "startup" {
+            if event["event"] == "startup" && !has_settings {
                 event["resolved_configuration"] = json!({});
             }
             if event["event"] == "integrity-counters" {
@@ -1085,26 +1107,11 @@ fn the_files_tell_too_which_cameras_the_readings_have_to_name() {
             }
         }
         let report = run.report();
-        assert_ne!(report.outcome(), Outcome::Unknown);
-        let is_about_readings = |one: &&String| one.contains("transport counters");
-        let warnings = report.warnings().iter().filter(is_about_readings);
-        warnings.cloned().collect::<Vec<_>>()
-    };
-    assert_eq!(
-        warnings(true, json!({"SYN-A": []})),
-        [
-            "Not every reading of the transport counters names camera SYN-C, so a fault of it can be \
-          missing"
-        ]
-    );
-    assert_eq!(warnings(true, json!({})).len(), 1);
-    assert_eq!(
-        warnings(false, json!({})),
-        ["The readings of the transport counters name no camera, so a fault can be missing"]
-    );
-    for with_file in [true, false] {
-        let named = json!({"SYN-A": [], "SYN-C": []});
-        assert_eq!(warnings(with_file, named), [""; 0]);
+        assert_ne!(report.outcome(), Outcome::Unknown, "{index}");
+        let mut warnings = report.warnings().iter();
+        let warning = warnings.find(|one| one.contains("transport counters"));
+        assert_eq!(warning.is_some(), expected.is_some(), "{index} {warning:?}");
+        assert!(warning.is_none_or(|one| one.contains(expected.unwrap())));
     }
 }
 
@@ -1175,6 +1182,7 @@ fn a_rise_during_a_handover_concerns_the_acquisition_of_the_recording() {
     run.accept("after");
     run.recover();
     read_counters(&mut run, Value::Null, &[]);
+    run.record("new", End::Valid);
     run.about(
         "one",
         "publication-continuity",
@@ -1182,7 +1190,8 @@ fn a_rise_during_a_handover_concerns_the_acquisition_of_the_recording() {
     );
     run.finish("after", End::Valid);
     for event in &mut run.events {
-        if event.get("capture_acquisition_index").is_some() {
+        if event["event_id"] != json!(id("new")) && event.get("capture_acquisition_index").is_some()
+        {
             event["capture_acquisition_index"] = json!(1);
         }
     }
@@ -1194,7 +1203,8 @@ fn a_rise_during_a_handover_concerns_the_acquisition_of_the_recording() {
             ("before", Valid),
             ("one", Doubtful),
             ("next", Doubtful),
-            ("after", Doubtful)
+            ("after", Doubtful),
+            ("new", Doubtful)
         ]
     );
     assert!(reason(&report, 1).contains("around the end of this recording"));
