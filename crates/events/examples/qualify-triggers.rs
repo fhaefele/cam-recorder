@@ -213,11 +213,20 @@ struct Acquisition {
 }
 
 impl Acquisition {
-    fn check_acceptance(&self, request: &Request) -> Result<(), &'static str> {
+    fn check_acceptance(
+        &self,
+        request: &Request,
+        low_since: Option<HostNanos>,
+    ) -> Result<(), &'static str> {
         // Core::commit can already have announced capturing_post. Use the
         // first arming of this acquisition, not the last lifecycle state.
         if self.armed.is_none_or(|armed| request.detected_ns < armed) {
             return Err("accepted request detected before arming");
+        }
+        // A queued detection can predate the previous low report. The
+        // selector must have processed it before admitting the next request.
+        if low_since.is_none_or(|low| request.decision_timestamp_ns < low) {
+            return Err("request admitted before the previous acknowledgement ended");
         }
         if let RequestRoute::Changed(route) = &request.route
             && route != &self.route
@@ -362,7 +371,7 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                 let settings = revisions.get(&revision).ok_or("request without settings")?;
                 settings.check(&request, start.ok_or("request before session start")?, now)?;
                 if matches!(request.decision, Decision::Accepted { .. }) {
-                    acquisition.check_acceptance(&request)?;
+                    acquisition.check_acceptance(&request, low_since.take())?;
                 }
                 let limit = settings.limit;
                 let counts = totals.source(&request.source)?;
@@ -375,9 +384,6 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                         // acceptance, then queues the command that raises the output.
                         if committed != now {
                             return Err("acceptance time differs from the boundary commitment");
-                        }
-                        if low_since.take().is_none_or(|low| committed < low) {
-                            return Err("overlapping acknowledgements");
                         }
                         last_commit = committed;
                         counts.accepted += 1;
@@ -900,6 +906,28 @@ mod tests {
             ack["monotonic_ns"] = json!(early);
             fails(&session);
         }
+    }
+
+    #[test]
+    fn only_detection_can_precede_the_previous_low_report() {
+        let session = trial("keyboard", true);
+        let mut request = common::events(&session.log())
+            .into_iter()
+            .find_map(|event| match event.body {
+                EventBody::Request(request) => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        let acquisition = Acquisition {
+            armed: Some(HostNanos(ARMED)),
+            ..Acquisition::default()
+        };
+        let report = Some(request.decision_timestamp_ns);
+        assert!(request.detected_ns < request.decision_timestamp_ns);
+        acquisition.check_acceptance(&request, report).unwrap();
+        assert!(acquisition.check_acceptance(&request, None).is_err());
+        request.decision_timestamp_ns.0 -= 1;
+        assert!(acquisition.check_acceptance(&request, report).is_err());
     }
 
     #[test]
