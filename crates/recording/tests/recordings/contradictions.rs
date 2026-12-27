@@ -1041,6 +1041,12 @@ fn no_command_of_the_acknowledgement_ends_before_it_starts() {
         let problem = format!("acknowledgement_{level}_completed_ns is before its start");
         assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
     }
+    // Python writes this if the pulse still lasts when the file is written.
+    let copy = Copy::of("valid.h5").edit(|root| {
+        root.at(TRIGGER)
+            .number("acknowledgement_low_completed_ns", 0);
+    });
+    assert_eq!(copy.problems(), [""; 0]);
 }
 
 /// Python adds a text to a dictionary when a row needs it for the first time.
