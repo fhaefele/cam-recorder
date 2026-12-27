@@ -148,6 +148,7 @@ impl Live {
                     LifecycleState::Arming => "arming",
                     LifecycleState::Armed => "armed",
                     LifecycleState::CapturingPost => "recording",
+                    LifecycleState::TuningDraining => "draining for tuning",
                     LifecycleState::WriterBusy => "writer busy",
                     LifecycleState::FrameTriggersStopped => "frame triggers stopped",
                     LifecycleState::FrameTriggerStopFailed => "frame trigger stop failed",
@@ -192,8 +193,13 @@ impl Live {
             EventBody::AcquisitionStopped(_) => status.state = "acquisition stopped",
             // A fault stops this acquisition. The recording session can continue.
             EventBody::RecoveryStarted(_) => self.phase = Phase::Recovering,
-            EventBody::RecoveryRestarting(_) => {
-                self.phase = Phase::Recovering;
+            EventBody::TuningUnlocked(_) => status.state = "tuning",
+            EventBody::RecoveryRestarting(_) | EventBody::TuningRestarting(_) => {
+                if matches!(event, EventBody::RecoveryRestarting(_)) {
+                    self.phase = Phase::Recovering;
+                } else {
+                    status.state = "tuning";
+                }
                 // Once per new acquisition, even if opening it takes several tries.
                 if let Some(started) = &mut self.started {
                     self.generation = started.preview.restart();
@@ -236,6 +242,12 @@ impl Live {
         if matches!(
             event,
             EventBody::ShutdownRequested(_)
+                | EventBody::TuningUnlocked(_)
+                | EventBody::TuningRestarting(_)
+                | EventBody::Lifecycle(cam_recorder_events::Lifecycle {
+                    state: LifecycleState::TuningDraining,
+                    ..
+                })
                 | EventBody::RecoveryStarted(_)
                 | EventBody::RecoveryCancelled(_)
                 | EventBody::RecoveryFailed(_)
@@ -434,6 +446,22 @@ mod tests {
         assert_eq!(page.state["failure"], "Preview stopped updating");
         assert!(page.state["status"].is_null());
         assert_eq!(page.state["is_over"], false);
+    }
+
+    #[test]
+    fn closing_admission_for_tuning_clears_the_armed_status() {
+        use cam_recorder_events::{Lifecycle, RequestGate, TuningUnlocked};
+        let mut live = Live::new();
+        live.status.state = "armed";
+        live.apply(&EventBody::Lifecycle(Lifecycle {
+            state: LifecycleState::TuningDraining,
+            request_gate: Some(RequestGate::Closed),
+        }));
+        assert_eq!(live.status.state, "draining for tuning");
+        live.apply(&EventBody::TuningUnlocked(TuningUnlocked {
+            explicit_restarts: true,
+        }));
+        assert_eq!(live.status.state, "tuning");
     }
 
     #[test]
