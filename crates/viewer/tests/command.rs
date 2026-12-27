@@ -69,6 +69,24 @@ fn wrong_arguments_are_a_usage_error() {
     assert!(message.contains("<PATH>"));
 }
 
+/// A signal would end it without a message.
+#[cfg(unix)]
+#[test]
+fn a_limit_for_the_size_of_files_is_an_error_of_the_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let report = directory.path().join("report");
+    let output = Command::new("sh")
+        .args(["-c", "ulimit -f 0; exec \"$@\" > \"$REPORT\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_cam-recorder-viewer"))
+        .args(["inspect", "--json"])
+        .env("REPORT", &report)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{:?}", output.status);
+    assert!(text(&output.stderr).contains("Cannot write the output: "));
+    assert_eq!(std::fs::read(report).unwrap(), b"");
+}
+
 #[test]
 fn a_directory_cannot_have_an_embedded_session_file() {
     let directory = env!("CARGO_MANIFEST_DIR");

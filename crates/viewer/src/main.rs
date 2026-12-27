@@ -2,7 +2,7 @@
 
 mod play;
 
-use cam_recorder_cli::{SharedCommand, parse, update};
+use cam_recorder_cli::{SharedCommand, parse, refuse_too_large_files, update};
 use clap::{Parser, Subcommand};
 use std::{env, ffi::OsString, process::ExitCode};
 
@@ -41,6 +41,8 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // Every command writes something.
+    refuse_too_large_files();
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let program = match parse::<Program>(&arguments) {
         Ok(program) => program,

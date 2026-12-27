@@ -22,8 +22,8 @@ use crate::{
 /// Turns `SIGINT`, `SIGTERM` and `SIGHUP` into [`Input::Stop`] instead of ending the
 /// process, and makes `SIGTSTP` do nothing, because a suspended recorder loses images.
 ///
-/// `SIGXFSZ` is not for a session but for the whole program, see
-/// [`refuse_too_large_files`](crate::refuse_too_large_files).
+/// `SIGXFSZ` is not for a session but for the whole program, which handles it before
+/// anything else.
 ///
 /// Keep it until everything that was recorded is on disk. Once it is dropped, these
 /// signals end or suspend the process at once. A program that has told its outcome keeps it

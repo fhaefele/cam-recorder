@@ -110,6 +110,7 @@ dependencies = [
  "cam-recorder-events",
  "clap",
  "clap_complete",
+ "libc",
 ]
 
 [[package]]
