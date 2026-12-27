@@ -12,9 +12,11 @@
 //! The library may panic on damaged blocks, so the caller contains that.
 
 mod chunks;
+mod extents;
 mod structure;
 
 use crate::{budget::MetadataUse, file::PinnedFile};
+use extents::{Allocated, Extents, Use};
 use rust_hdf5::{
     DatatypeMessage, FloatNormalization,
     format::{
@@ -27,7 +29,12 @@ use rust_hdf5::{
         },
     },
 };
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    ops::Range,
+    sync::Arc,
+};
 use structure::{GroupBlocks, Link, Object, Origin, Reader};
 
 pub(crate) use chunks::{Chunk, Index, MAX_CHUNKS};
@@ -218,11 +225,11 @@ impl Element {
 pub(crate) enum Place {
     /// The dataset was created, but never written.
     Nowhere,
-    At(u64),
+    At(Range<u64>),
     /// Small values can be part of the structure.
     Inside(Vec<u8>),
-    /// The stored bytes are not as many as the shape and the type say.
-    OfAnotherSize,
+    /// The values cannot be the ones that were written.
+    Wrong(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,7 +261,7 @@ pub(crate) struct Dataset {
 }
 
 impl Dataset {
-    fn describe(parts: structure::DatasetParts) -> Result<Self> {
+    fn describe(parts: structure::DatasetParts, file: &Allocated) -> Result<Self> {
         let shape = shape(&parts.space)?;
         let element_bytes = u64::from(parts.datatype.element_size());
         let has_size = |stored| {
@@ -264,14 +271,17 @@ impl Dataset {
         let storage = match parts.layout {
             DataLayoutMessage::Contiguous { address, size, .. } => Storage::Whole(match address {
                 UNDEF_ADDR => Place::Nowhere,
-                address if has_size(size) => Place::At(address),
-                _ => Place::OfAnotherSize,
+                _ if !has_size(size) => Place::Wrong(WRONG_SIZE.into()),
+                _ => match file.part(address, size) {
+                    Ok(part) => Place::At(part),
+                    Err(error) => Place::Wrong(Unreadable::from(error).0),
+                },
             }),
             DataLayoutMessage::Compact { data, .. } => {
                 Storage::Whole(if has_size(data.len() as u64) {
                     Place::Inside(data)
                 } else {
-                    Place::OfAnotherSize
+                    Place::Wrong(WRONG_SIZE.into())
                 })
             }
             DataLayoutMessage::Virtual { .. } => {
@@ -344,6 +354,8 @@ pub(crate) struct Attribute<'a> {
 }
 
 struct Node {
+    /// Where the object starts. Several names can lead to it.
+    address: u64,
     attributes: structure::Attributes,
     content: Content,
 }
@@ -363,20 +375,20 @@ fn is_inside(path: &str, group: &str) -> bool {
 
 /// An HDF5 file. Paths start with `/` and have no final `/`.
 pub(crate) struct Container {
-    file: Arc<PinnedFile>,
+    file: Allocated,
     /// The members of the root group.
     root: Vec<(String, Link)>,
+    /// The blocks of the root group and the header of the file.
+    root_blocks: Vec<Range<u64>>,
     group_blocks: Option<GroupBlocks>,
     nodes: BTreeMap<String, Node>,
+    /// Without the chunks and their indexes.
+    extents: Extents,
 }
 
 impl Container {
     pub(crate) fn open(file: &Arc<PinnedFile>, used: &mut MetadataUse) -> Result<Self> {
-        let mut reader = Reader {
-            file,
-            used,
-            group_blocks: None,
-        };
+        let mut reader = Reader::new(Allocated::whole(file), used);
         let root = reader
             .root()
             .and_then(|address| reader.object(address, Origin::Anybody))
@@ -385,18 +397,19 @@ impl Container {
             return Err("cannot read this as an HDF5 file: it has no root group".into());
         };
         Ok(Self {
-            file: file.clone(),
             root: root.links,
+            root_blocks: reader.blocks,
             group_blocks: reader.group_blocks,
+            file: reader.file,
             nodes: BTreeMap::new(),
+            extents: Extents::default(),
         })
     }
 
     fn reader<'a>(&'a self, used: &'a mut MetadataUse) -> Reader<'a> {
         Reader {
-            file: &self.file,
-            used,
             group_blocks: self.group_blocks,
+            ..Reader::new(self.file.clone(), used)
         }
     }
 
@@ -412,6 +425,7 @@ impl Container {
         let address = link.ok_or("there is no such object")?.1.address()?;
         let object = self.reader(used).object(address, Origin::Recorder)?;
         let node = Node {
+            address,
             attributes: object.attributes,
             content: Content::Group {
                 members: Vec::new(),
@@ -427,6 +441,11 @@ impl Container {
     pub(crate) fn index(&mut self, used: &mut MetadataUse) -> Result<()> {
         let mut reader = self.reader(used);
         let mut nodes = BTreeMap::new();
+        let mut extents = Extents::default();
+        for block in &self.root_blocks {
+            extents.add(block.clone(), Use::Structure);
+        }
+        let mut seen = HashSet::new();
         let mut count = 0;
         let mut pending = Vec::new();
         let mut members_of = |path: &str, depth, links: Vec<(String, Link)>| {
@@ -455,6 +474,11 @@ impl Container {
                 attributes,
                 content,
             } = reader.object(address, origin).map_err(of_path)?;
+            let blocks = std::mem::take(&mut reader.blocks);
+            let is_new = seen.insert(address);
+            for block in blocks.into_iter().filter(|_| is_new) {
+                extents.add(block, Use::Structure);
+            }
             let content = match content {
                 structure::Content::Group(found) => {
                     let has_more = found.has_more;
@@ -463,20 +487,76 @@ impl Container {
                     Content::Group { members, has_more }
                 }
                 structure::Content::Dataset(parts) => {
-                    Content::Dataset(Dataset::describe(*parts).map_err(of_path)?)
+                    let dataset = Dataset::describe(*parts, &reader.file).map_err(of_path)?;
+                    if let Storage::Whole(Place::At(part)) = &dataset.storage
+                        && is_new
+                    {
+                        extents.add(part.clone(), Use::Values(address));
+                    }
+                    Content::Dataset(dataset)
                 }
                 structure::Content::Neither => {
                     return Err(of_path("neither an HDF5 group nor a dataset".into()));
                 }
             };
             let node = Node {
+                address,
                 attributes,
                 content,
             };
             nodes.insert(path, node);
         }
         self.nodes = nodes;
+        self.refuse_shared(&mut extents)?;
+        self.extents = extents;
         Ok(())
+    }
+
+    /// Nobody knows which of two datasets has the wrong address, so none of them
+    /// has values.
+    fn refuse_shared(&mut self, extents: &mut Extents) -> Result<()> {
+        for (one, other) in extents.shared() {
+            for (used, other) in [(one, other), (other, one)] {
+                let problem = match (used, other) {
+                    (Use::Structure, Use::Structure) => {
+                        return Err("two HDF5 objects share a part of the file".into());
+                    }
+                    (Use::Structure, Use::Values(_)) => continue,
+                    (Use::Values(_), Use::Structure) => "lies in the structure of the file".into(),
+                    (Use::Values(_), Use::Values(address)) => {
+                        let mut names = self.nodes.iter();
+                        let name = names.find(|(_, node)| node.address == address);
+                        let name = name.map(|(name, _)| name.as_str()).unwrap_or_default();
+                        format!("shares a part of the file with {name}")
+                    }
+                };
+                for node in self.nodes.values_mut() {
+                    if let Content::Dataset(dataset) = &mut node.content
+                        && used == Use::Values(node.address)
+                    {
+                        dataset.storage = Storage::Whole(Place::Wrong(problem.clone()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The parts of the file that are used, except by chunks and their indexes.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = Range<u64>> {
+        self.extents.parts()
+    }
+
+    /// Pairs of names inside a group that lead to the same object. An object with
+    /// more than two names is in several pairs.
+    pub(crate) fn same_objects(&self, path: &str) -> Vec<(&str, &str)> {
+        let nodes = self.nodes.iter().filter(|(name, _)| is_inside(name, path));
+        let mut nodes: Vec<_> = nodes.map(|(name, node)| (node.address, name)).collect();
+        nodes.sort_unstable();
+        let pairs = nodes.windows(2).filter(|pair| pair[0].0 == pair[1].0);
+        pairs
+            .map(|pair| (pair[0].1.as_str(), pair[1].1.as_str()))
+            .collect()
     }
 
     /// The indexed groups inside a group that can have members which the index
@@ -507,8 +587,8 @@ impl Container {
     /// Whether two groups have the same column under a name. HDF5 can link an
     /// object from several groups.
     pub(crate) fn is_same_data(&self, group: &str, other: &str, name: &str) -> bool {
-        let [one, other] = [group, other].map(|group| self.dataset(&format!("{group}/{name}")));
-        one == other
+        let address = |group| Some(self.nodes.get(&format!("{group}/{name}"))?.address);
+        address(group) == address(other)
     }
 
     pub(crate) fn contains(&self, path: &str) -> bool {
@@ -547,10 +627,10 @@ impl Container {
     pub(crate) fn read(&self, dataset: &Dataset, bytes: u64) -> Result<Vec<u8>> {
         match &dataset.storage {
             _ if bytes == 0 => Ok(Vec::new()),
-            Storage::Whole(Place::At(address)) => Ok(self.file.read(*address, bytes)?),
+            Storage::Whole(Place::At(part)) => Ok(self.file.read(part.start, bytes)?),
             Storage::Whole(Place::Inside(stored)) => Ok(stored.clone()),
             Storage::Whole(Place::Nowhere) => Err("the values were never written".into()),
-            Storage::Whole(Place::OfAnotherSize) => Err(WRONG_SIZE.into()),
+            Storage::Whole(Place::Wrong(problem)) => Err(Unreadable(problem.clone())),
             Storage::Chunked { .. } => Err("the values are stored in chunks".into()),
         }
     }

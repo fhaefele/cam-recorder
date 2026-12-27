@@ -154,6 +154,20 @@ pub const CAMERA: Group = Group {
     ..Group::EMPTY
 };
 
+/// Whether these are the columns of the images and the observations of a camera.
+/// The recorder stores them once if no frame was lost. Nothing else has two
+/// names.
+pub(crate) fn is_shared(one: &str, other: &str) -> bool {
+    let is_column_of = |images: &str, observations: &str| {
+        let Some((camera, name)) = images.rsplit_once('/') else {
+            return false;
+        };
+        observations == format!("{camera}/observations/{name}")
+            && CAMERA.columns.iter().any(|(column, _)| *column == name)
+    };
+    is_column_of(one, other) || is_column_of(other, one)
+}
+
 pub const SETTINGS: Group = Group {
     required: &[
         "roi",

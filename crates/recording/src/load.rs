@@ -52,6 +52,12 @@ impl Loader<'_> {
             let problem = "the index of this group has more entries than it says";
             self.findings.add(Impact::Evidence, group, problem);
         }
+        for (one, other) in self.container.same_objects(VIDEO) {
+            if !layout::is_shared(one, other) {
+                let problem = format!("is the same HDF5 object as {one}");
+                self.findings.add(Impact::Images, other, problem);
+            }
+        }
         if let Some(recording) = self.group(VIDEO, "recording", Some(Impact::Images)) {
             contents.recording = self.known_group(&recording, &layout::RECORDING);
             contents.configuration = self.configuration(&recording);
@@ -356,10 +362,8 @@ impl Loader<'_> {
             let problem = "one image of every camera takes more than 64 MiB";
             self.findings.add(Impact::Images, VIDEO, problem);
         }
-        if !images::are_separate(found()) {
-            let problem = "two images share a part of the file";
-            self.findings.add(Impact::Images, VIDEO, problem);
-        }
+        let result = images::check_separate(found(), self.container.parts());
+        self.note(Impact::Images, VIDEO, result);
         contents.camera_list_complete = complete;
         images
     }

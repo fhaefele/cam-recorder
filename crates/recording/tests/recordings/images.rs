@@ -26,7 +26,7 @@ fn index_entries(bytes: &[u8], lines: u64) -> Vec<usize> {
     entries.collect()
 }
 
-fn first_camera_entries(bytes: &[u8]) -> Vec<usize> {
+pub fn first_camera_entries(bytes: &[u8]) -> Vec<usize> {
     index_entries(bytes, 0)
 }
 
@@ -35,7 +35,7 @@ fn second_camera_entries(bytes: &[u8]) -> Vec<usize> {
     index_entries(bytes, 256)
 }
 
-fn is_refused(copy: &Copy, problem: &str) {
+pub fn is_refused(copy: &Copy, problem: &str) {
     let recording = copy.open();
     let problems = copy.problems();
     assert!(problems.iter().any(|p| p == problem), "{problems:#?}");

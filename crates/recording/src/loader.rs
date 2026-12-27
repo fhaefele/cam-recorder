@@ -158,12 +158,12 @@ impl<'a> Loader<'a> {
                     && column.matches(&dataset.element)
             })
             .ok_or_else(|| Unreadable(format!("{name}: unsupported or excessive metadata vector")))
-            .and_then(|dataset| match dataset.storage {
+            .and_then(|dataset| match &dataset.storage {
                 // Other readers see zeros here, which can look like real values.
                 Storage::Whole(Place::Nowhere) if dataset.shape[0] > 0 => {
                     Err(Unreadable(format!("{name}: was never written")))
                 }
-                Storage::Whole(Place::OfAnotherSize) => Err(WRONG_SIZE.into()),
+                Storage::Whole(Place::Wrong(problem)) => Err(Unreadable(problem.clone())),
                 _ => Ok(dataset),
             })
     }
@@ -209,8 +209,8 @@ impl<'a> Loader<'a> {
             Some((dataset, &Element::Text { bytes, padding })) => (dataset, bytes, padding),
             _ => return Err("expected one text of a fixed size".into()),
         };
-        if dataset.storage == Storage::Whole(Place::OfAnotherSize) {
-            return Err(WRONG_SIZE.into());
+        if let Storage::Whole(Place::Wrong(problem)) = &dataset.storage {
+            return Err(Unreadable(problem.clone()));
         }
         let text = texts(&self.stored(dataset)?, bytes, padding)?.pop();
         text.ok_or("the text is missing".into())

@@ -260,11 +260,7 @@ fn damage_beside_the_images_is_an_error_but_leaves_them_playable() {
 #[test]
 fn unexplained_losses_leave_the_positions_unknown() {
     let copy = Copy::of("dropped-frame.h5").edit(|root| {
-        let recording = root.at(RECORDING);
-        recording.delete_link("losses").unwrap();
-        // Any other text will do.
-        let cameras = "/Video/recording/recording_trigger/boundary_camera_id";
-        recording.link("losses", cameras).unwrap();
+        root.at(RECORDING).texts("losses", &["something else"]);
     });
     let recording = copy.open();
     let problem = "unexplained or contradictory recording losses";

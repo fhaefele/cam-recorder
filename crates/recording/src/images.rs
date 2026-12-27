@@ -283,12 +283,27 @@ fn name_missing(images: impl Iterator<Item = Range<u64>>) -> Option<String> {
     })
 }
 
-/// No part of the file can belong to two places. Then a wrong address in an
-/// index shows even if a sound chunk lies there.
-pub(crate) fn are_separate<'a>(images: impl Iterator<Item = &'a Images>) -> bool {
-    let mut ranges: Vec<_> = images.flat_map(Images::chunks).map(Chunk::range).collect();
-    ranges.sort_unstable_by_key(|range| range.start);
-    ranges.windows(2).all(|pair| pair[0].end <= pair[1].start)
+/// No part of the file can belong to two places, and `others` are used by
+/// something else. Then a wrong address in an index shows even if a sound chunk
+/// lies there.
+pub(crate) fn check_separate<'a>(
+    images: impl Iterator<Item = &'a Images>,
+    mut others: impl Iterator<Item = Range<u64>>,
+) -> Result<(), Unreadable> {
+    let mut chunks: Vec<_> = images.flat_map(Images::chunks).map(Chunk::range).collect();
+    chunks.sort_unstable_by_key(|chunk| chunk.start);
+    if !chunks.windows(2).all(|pair| pair[0].end <= pair[1].start) {
+        return Err("two images share a part of the file".into());
+    }
+    let has_chunk = |other: Range<u64>| {
+        let before = chunks.partition_point(|chunk| chunk.end <= other.start);
+        let next = chunks.get(before);
+        next.is_some_and(|chunk| chunk.start < other.end)
+    };
+    if others.any(has_chunk) {
+        return Err("an image shares a part of the file with something else".into());
+    }
+    Ok(())
 }
 
 /// Where a chunk lies in the image. Distances along a line are in bytes.
