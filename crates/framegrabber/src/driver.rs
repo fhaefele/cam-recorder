@@ -1,0 +1,426 @@
+//! Opening the board, setting everything up, and giving it back.
+
+use std::time::Duration;
+
+use basler_framegrabber::{
+    Camera, Error, OpenFailure as NotOpened, OutputState, Parameter,
+    parameter::{
+        FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, Generator,
+        LINK_CONFIGURATION_STATUS, RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE,
+        ReadOnly, SENSOR_READOUT_TIME, TRIGGER_STATE, TriggerState,
+    },
+};
+use cam_recorder_camera_process::{CameraDriver, OpenFailure};
+use cam_recorder_camera_protocol::{
+    CameraError, CameraFacts, CameraLimits, OpenRequest, Opened, ReleaseReport, RequestedCamera,
+    driver_buffers,
+};
+use cam_recorder_config::{CameraReadback, Hardware, TimingLimit};
+use cam_recorder_images::ImageShape;
+use cam_recorder_model::CameraName;
+
+use crate::{
+    cameras::RealCameras,
+    configuration::{self, Connected},
+    error::Channels,
+    gpio_bank::{self, GpioBank},
+    grabber::{FRONT_CONNECTOR, FrameGrabber, Installation},
+};
+
+/// The part of an opening that the library does. With two cameras it takes about 2 s.
+const BOARD_AND_CAMERAS: Duration = Duration::from_secs(10);
+const CAMERA_MODEL: &str = "a2A2448-210cm";
+/// The board that the library opens, as the number for the vendor's tool. A cleanup has no
+/// settings that could name it.
+const OPENED_BOARD: u64 = 0;
+/// With this clock a tick is a nanosecond.
+const CLOCK_HZ: u64 = 1_000_000_000;
+/// Front input 1 is wired high, so that the acknowledgement can follow it.
+pub const HIGH_REFERENCE: u32 = 1 << 1;
+
+pub struct Driver<I> {
+    installation: I,
+}
+
+impl<I> Driver<I> {
+    pub fn new(installation: I) -> Self {
+        Self { installation }
+    }
+}
+
+impl<I: Installation> CameraDriver for Driver<I> {
+    type Cameras = RealCameras<I::Grabber>;
+
+    const LONGEST_OPENING: Duration = BOARD_AND_CAMERAS.saturating_add(gpio_bank::LONGEST_READ);
+
+    fn open(self, request: &OpenRequest) -> Result<(Self::Cameras, Opened), OpenFailure> {
+        let Hardware {
+            pulse_width_us,
+            frame_rate_hz,
+            ..
+        } = request.hardware;
+        check_pulse(pulse_width_us, frame_rate_hz).map_err(|error| OpenFailure {
+            error,
+            released: None,
+        })?;
+        let board = board_serial(&request.hardware.board_serial);
+        let cameras = request.cameras.values();
+        let serials: Vec<_> = cameras.map(|camera| camera.hardware_id.clone()).collect();
+        // This stops the generators and puts both outputs to ground before it searches
+        // the cameras.
+        let index = request.front_gpio_board_index;
+        let opened = self.installation.open(Some(&board), &serials);
+        let grabber = opened.map_err(|failure| self.not_opened(failure, index))?;
+        let bank = self.check_bank(index);
+        let channels = Channels::new(&grabber, request);
+        match self.set_up(&grabber, &channels, request, &bank) {
+            Ok((opened, generator)) => {
+                let cameras = RealCameras::new(grabber, channels, generator, &opened);
+                Ok((cameras, opened))
+            }
+            Err(error) => Err(OpenFailure {
+                error,
+                released: Some(Box::new(give_back(grabber, &channels, bank))),
+            }),
+        }
+    }
+
+    fn clean_up(self) -> ReleaseReport {
+        match self.installation.open(None, &[]) {
+            Ok(grabber) => {
+                let bank = self.check_bank(OPENED_BOARD);
+                give_back(grabber, &Channels::default(), bank)
+            }
+            Err(failure) => {
+                let failure = self.not_opened(failure, OPENED_BOARD);
+                let unknown = || Err(failure.error.clone());
+                failure.released.map_or_else(
+                    || ReleaseReport {
+                        triggers_stopped: unknown(),
+                        acknowledgement_low: unknown(),
+                        released: unknown(),
+                    },
+                    |report| *report,
+                )
+            }
+        }
+    }
+}
+
+impl<I: Installation> Driver<I> {
+    /// Returns the channel of the generator as well.
+    fn set_up(
+        &self,
+        grabber: &I::Grabber,
+        channels: &Channels,
+        request: &OpenRequest,
+        bank: &Result<(), CameraError>,
+    ) -> Result<(Opened, u32), CameraError> {
+        let library = |error| channels.error(error);
+        let cameras = connected(grabber, request)?;
+        for (_, connected) in &cameras {
+            let channel = connected.channel;
+            grabber
+                .write(channel, TRIGGER_STATE, TriggerState::SyncStop)
+                .map_err(library)?;
+        }
+        for (name, connected) in &cameras {
+            let hz = grabber.clock_hz(connected.channel).map_err(library)?;
+            if hz != CLOCK_HZ {
+                return Err(CameraError::failed(format_args!(
+                    "the clock for the transfers of {name} counts {hz} ticks per second, \
+                     expected {CLOCK_HZ}"
+                )));
+            }
+        }
+        // Only with these settings and a high reference does the acknowledgement have the
+        // levels that are read back.
+        bank.clone()?;
+        check_reference(grabber, channels)?;
+
+        // Only the string order of the serial numbers decides, not the cable.
+        let first = cameras
+            .iter()
+            .min_by_key(|(_, camera)| &camera.request.hardware_id);
+        let (generator, triggering) =
+            *first.ok_or_else(|| CameraError::failed("no camera was requested"))?;
+        let source = Generator::of_channel(triggering.channel)
+            .ok_or_else(|| CameraError::failed("the board has no such channel"))?;
+        let (hardware, format) = (&request.hardware, request.pixel_format);
+        let all: Vec<_> = cameras.iter().map(|&(_, camera)| camera).collect();
+        let applied = configuration::apply(grabber, hardware, format, &all, source);
+        let applied = applied.map_err(library)?;
+        // The board rounds the width, which can make it as long as the period.
+        check_pulse(applied.pulse_width_us, applied.frame_rate_hz)?;
+        // The generators of the other cameras run idle, and nobody asks about them.
+        grabber
+            .count_missed_events(triggering.channel)
+            .map_err(library)?;
+
+        let mut opened = Opened {
+            board: grabber.board(),
+            applied,
+            cameras: [].into(),
+            generator,
+            warnings: Vec::new(),
+        };
+        for (name, camera) in cameras {
+            let applied = &opened.applied.cameras[&camera.request.hardware_id];
+            let facts = inspect(
+                grabber,
+                channels,
+                name,
+                camera.channel,
+                applied,
+                hardware.frame_rate_hz,
+            )?;
+            opened.warnings.extend(slow_link(name, &facts));
+            opened.cameras.insert(name, facts);
+        }
+        self.check_connection(request, &mut opened)?;
+        Ok((opened, triggering.channel))
+    }
+
+    /// Refuses images that the board cannot pass on to the computer.
+    fn check_connection(
+        &self,
+        request: &OpenRequest,
+        opened: &mut Opened,
+    ) -> Result<(), CameraError> {
+        let connection = match self.installation.connection() {
+            Ok(connection) => connection,
+            Err(error) => {
+                let text = "the PCIe connection of the frame grabber is unknown, so nothing \
+                            has checked whether it can carry all images";
+                opened.warnings.push(format!("{text}: {error}"));
+                return Ok(());
+            }
+        };
+        let layout = request.slot_layout(&opened.applied);
+        let layout = layout.ok_or_else(|| CameraError::failed("the images are too large"))?;
+        let images = layout.shapes().map(|(_, shape)| shape);
+        connection
+            .check(images, request.hardware.frame_rate_hz)
+            .map_err(CameraError::failed)?;
+        opened.warnings.extend(connection.warning());
+        Ok(())
+    }
+
+    /// Fails unless an output that is set to ground is known to be low.
+    fn check_bank(&self, board_index: u64) -> Result<(), CameraError> {
+        let bank = self.installation.front_gpio_bank(board_index)?;
+        if bank != GpioBank::REQUIRED {
+            return Err(CameraError::failed(format_args!(
+                "front GPIO bank 0 must be configured {}; persistent gpioTool settings are {bank}",
+                GpioBank::REQUIRED
+            )));
+        }
+        Ok(())
+    }
+
+    /// The library has given back what it could.
+    fn not_opened(&self, failure: NotOpened, board_index: u64) -> OpenFailure {
+        let mut failure = not_opened(failure);
+        if let Some(report) = &mut failure.released
+            && report.outputs_are_safe()
+        {
+            let bank = self.check_bank(board_index);
+            report.triggers_stopped = bank.clone();
+            report.acknowledgement_low = bank;
+        }
+        failure
+    }
+}
+
+fn check_reference(grabber: &impl FrameGrabber, channels: &Channels) -> Result<(), CameraError> {
+    let inputs = grabber.read(FRONT_CONNECTOR, FRONT_INPUTS);
+    if inputs.map_err(|error| channels.error(error))? & HIGH_REFERENCE == 0 {
+        return Err(CameraError::failed(
+            "Front GPI1 known-high reference is low, so the acknowledgement cannot work",
+        ));
+    }
+    Ok(())
+}
+
+/// Two pulses without a pause between them would be one for the cameras.
+fn check_pulse(pulse_width_us: f64, frame_rate_hz: f64) -> Result<(), CameraError> {
+    let limit = TimingLimit {
+        field: "hardware.pulse_width_us".to_owned(),
+        actual_us: pulse_width_us,
+        frame_period_us: 1e6 / frame_rate_hz,
+    };
+    if limit.is_met() {
+        return Ok(());
+    }
+    Err(CameraError::failed(format_args!(
+        "{} of {} must be shorter than the time between two frames, which is {:.1} us at {frame_rate_hz} Hz",
+        limit.field, limit.actual_us, limit.frame_period_us
+    )))
+}
+
+impl Channels {
+    fn new(grabber: &impl FrameGrabber, request: &OpenRequest) -> Self {
+        let name = |camera: Camera| {
+            let mut requested = request.cameras.iter();
+            let (&name, _) = requested.find(|(_, other)| other.hardware_id == camera.serial)?;
+            Some((camera.dma, name))
+        };
+        Self(grabber.cameras().into_iter().filter_map(name).collect())
+    }
+}
+
+/// The library compares it without case, and reports it without a prefix.
+fn board_serial(configured: &str) -> String {
+    let last = configured.split_whitespace().next_back();
+    let serial = last.unwrap_or_default().to_lowercase();
+    serial.strip_prefix("sn_").unwrap_or(&serial).to_owned()
+}
+
+/// All requested cameras in the order of their names.
+fn connected<'a>(
+    grabber: &impl FrameGrabber,
+    request: &'a OpenRequest,
+) -> Result<Vec<(CameraName, Connected<'a>)>, CameraError> {
+    let found = grabber.cameras();
+    let connect = |(&name, request): (&CameraName, &'a RequestedCamera)| {
+        let camera = found
+            .iter()
+            .find(|camera| camera.serial == request.hardware_id);
+        let camera = camera.ok_or_else(|| CameraError::CamerasMissing {
+            missing: vec![request.hardware_id.clone()],
+        })?;
+        if camera.model != CAMERA_MODEL {
+            return Err(CameraError::failed(format_args!(
+                "unsupported camera model {} of {name}, expected {CAMERA_MODEL}",
+                camera.model
+            )));
+        }
+        let channel = camera.dma;
+        Ok((name, Connected { channel, request }))
+    };
+    request.cameras.iter().map(connect).collect()
+}
+
+/// Refuses a rate that the camera cannot deliver. It would answer only some of the
+/// pulses and report no error.
+fn inspect(
+    grabber: &impl FrameGrabber,
+    channels: &Channels,
+    name: CameraName,
+    channel: u32,
+    applied: &CameraReadback,
+    frame_rate_hz: f64,
+) -> Result<CameraFacts, CameraError> {
+    let read = |parameter: Parameter<f64, ReadOnly>| {
+        let value = grabber.read(channel, parameter);
+        let value = value.map_err(|error| channels.error(error))?;
+        if value.is_finite() && value > 0.0 {
+            return Ok(value);
+        }
+        let setting = parameter.name();
+        Err(CameraError::failed(format_args!(
+            "{name} reports the unusable {setting} {value}"
+        )))
+    };
+    let limits = CameraLimits {
+        sensor_hz: read(RESULTING_ACQUISITION_FRAME_RATE)?,
+        link_hz: read(RESULTING_TRANSFER_FRAME_RATE)?,
+        exposure_us: applied.settings.exposure_time_us,
+        readout_us: read(SENSOR_READOUT_TIME)?,
+    };
+    limits
+        .check(name, frame_rate_hz)
+        .map_err(CameraError::failed)?;
+    let region = applied.settings.readout_region;
+    let shape = ImageShape::new(region, applied.pixel_format).map_err(CameraError::failed)?;
+    let found = grabber.cameras();
+    let found = found.iter().find(|found| found.dma == channel);
+    let port = found.map_or(0, |found| found.port);
+    let link = grabber.read(channel, LINK_CONFIGURATION_STATUS);
+    Ok(CameraFacts {
+        model: CAMERA_MODEL.to_owned(),
+        connector: port as u8 + 1,
+        channel: channel as u8,
+        driver_buffers: driver_buffers(shape, frame_rate_hz),
+        sensor_readout_us: limits.readout_us,
+        highest_acquisition_rate_hz: limits.sensor_hz,
+        highest_transfer_rate_hz: limits.link_hz,
+        // A camera without this setting works as well.
+        link: link.map_err(|error| channels.error(error)),
+    })
+}
+
+/// The camera works also with a slower link, but it can carry fewer images.
+fn slow_link(name: CameraName, facts: &CameraFacts) -> Option<String> {
+    let link = facts.link.as_ref().ok()?;
+    (!link.starts_with("CXP12_")).then(|| {
+        format!("{name} is connected with {link}, which is not CXP-12, check its cable and plugs")
+    })
+}
+
+/// Makes the outputs safe and gives the board back. Tries every step. With another `bank`
+/// than the required one, ground is written as well, but it proves no level.
+fn give_back(
+    grabber: impl FrameGrabber,
+    channels: &Channels,
+    bank: Result<(), CameraError>,
+) -> ReleaseReport {
+    let triggers_stopped = stop_generators(&grabber).and(ground_trigger_output(&grabber));
+    let acknowledgement_low = grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_1, FrontOutput::Ground);
+    let released = grabber.close();
+    let done = |result: Result<(), Error>| result.map_err(|error| channels.error(error));
+    ReleaseReport {
+        triggers_stopped: done(triggers_stopped).and(bank.clone()),
+        acknowledgement_low: done(acknowledgement_low).and(bank),
+        released: done(released),
+    }
+}
+
+/// Stops the generators of all cameras, also after an error, and returns the first
+/// one. A camera can listen to the generator of any other.
+pub fn stop_generators(grabber: &impl FrameGrabber) -> Result<(), Error> {
+    let cameras = grabber.cameras();
+    let stop = |camera: Camera| grabber.write(camera.dma, TRIGGER_STATE, TriggerState::SyncStop);
+    cameras.into_iter().map(stop).fold(Ok(()), Result::and)
+}
+
+/// The library does this as well when it gives the board back, but its error does not say
+/// whether an output or something else failed.
+pub fn ground_trigger_output(grabber: &impl FrameGrabber) -> Result<(), Error> {
+    grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_0, FrontOutput::Ground)
+}
+
+/// Takes ground for low.
+fn not_opened(NotOpened { error, outputs }: NotOpened) -> OpenFailure {
+    let none = Channels::default();
+    let (cause, released) = match error {
+        Error::Cleanup {
+            cause: Some(cause),
+            failures,
+        } => {
+            let cause = none.error(*cause);
+            let failures = Error::Cleanup {
+                cause: None,
+                failures,
+            };
+            (cause, Err(none.error(failures)))
+        }
+        error => (none.error(error), Ok(())),
+    };
+    let report = |safe: Result<(), CameraError>| {
+        Some(Box::new(ReleaseReport {
+            triggers_stopped: safe.clone(),
+            acknowledgement_low: safe,
+            released,
+        }))
+    };
+    OpenFailure {
+        released: match outputs {
+            OutputState::Untouched => None,
+            // The board was open for this, which has stopped its generators.
+            OutputState::Grounded => report(Ok(())),
+            OutputState::Unknown => report(Err(cause.clone())),
+        },
+        error: cause,
+    }
+}

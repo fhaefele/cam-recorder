@@ -97,6 +97,12 @@ impl PinnedFile {
     }
 }
 
+/// Opens a regular file for reading and nothing else. A link in its place is not
+/// followed, and a pipe or a device is refused without waiting for it.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    PinnedFile::open(path).map(|pinned| pinned.file)
+}
+
 fn replaced_by_link() -> io::Error {
     let problem = "the recording was replaced by a link while it was opened, open it again";
     io::Error::new(io::ErrorKind::InvalidInput, problem)

@@ -9,9 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
+use cam_recorder_camera_process::{
+    CameraDriver, Cameras, CapturedImage, ImageFacts, LinkErrorCounts, OpenFailure,
+};
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, CameraFacts, CounterReading, FailedImage, ImageStatus,
+    BoardFacts, CameraCounters, CameraError, CameraFacts, CounterReading, FailedImage, ImageStatus,
     MonotonicNanos, OpenRequest, Opened, ReleaseReport, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
@@ -21,7 +23,8 @@ use cam_recorder_model::{CameraName, ReadoutRegion};
 use crate::{
     DifferentSetting, Fault, Incident, Moment, Pace, Script, Setting, Step,
     board::{
-        ACKNOWLEDGEMENT_HIGH, ACKNOWLEDGEMENT_LOW, CLOSED, Connection, PULSES_OFF, PULSES_ON, begun,
+        ACKNOWLEDGEMENT_HIGH, ACKNOWLEDGEMENT_LOW, CLOSED, Connection, PASSES_PULSES_ON,
+        PULSES_OFF, PULSES_ON, TRIGGER_OUTPUT_LOW, begun,
     },
     picture,
 };
@@ -61,6 +64,8 @@ impl SimulatedDriver {
 impl CameraDriver for SimulatedDriver {
     type Cameras = SimulatedCameras;
 
+    const LONGEST_OPENING: Duration = Duration::from_secs(10);
+
     fn open(self, request: &OpenRequest) -> Result<(SimulatedCameras, Opened), OpenFailure> {
         let untouched = |error| OpenFailure {
             error,
@@ -91,6 +96,9 @@ impl CameraDriver for SimulatedDriver {
 
         match set_up(&hardware.script, request) {
             Ok((opened, cameras)) => {
+                if request.hardware.frame_trigger_output_enabled {
+                    hardware.board.note(PASSES_PULSES_ON);
+                }
                 let cameras = SimulatedCameras::new(hardware, &opened, cameras);
                 Ok((cameras, opened))
             }
@@ -127,7 +135,7 @@ fn unknown(error: &CameraError) -> ReleaseReport {
 struct Hardware {
     script: Script,
     board: Connection,
-    /// How often each fault of the script has happened.
+    /// How many calls there were at the moment of each fault of the script.
     happened: Vec<AtomicU32>,
     /// Held for ever by a call that hangs with it.
     library: Mutex<()>,
@@ -162,6 +170,7 @@ impl Hardware {
                 | Step::ReadFrontInput
                 | Step::ReadCounters
                 | Step::ReadLostImages { .. }
+                | Step::ReadLinkErrors { .. }
                 | Step::ReadPulseCount
         );
         // Thousands of lines would hide the others.
@@ -186,11 +195,12 @@ impl Hardware {
     ) -> Result<(), CameraError> {
         let mut library = Some(library);
         for (planned, happened) in self.script.faults.iter().zip(&self.happened) {
-            if (planned.step, planned.moment) != (step, moment)
-                || planned
-                    .times
-                    .is_some_and(|times| happened.fetch_add(1, Relaxed) >= times)
-            {
+            if (planned.step, planned.moment) != (step, moment) {
+                continue;
+            }
+            let calls = happened.fetch_add(1, Relaxed);
+            let is_over = |times| calls - planned.after >= times;
+            if calls < planned.after || planned.times.is_some_and(is_over) {
                 continue;
             }
             if planned.fault != Fault::HangWithLock {
@@ -213,6 +223,7 @@ impl Hardware {
         // Opening a board that the previous process left behind stops its pulses.
         self.board.note(PULSES_OFF);
         self.board.note(ACKNOWLEDGEMENT_LOW);
+        self.board.note(TRIGGER_OUTPUT_LOW);
         ReleaseReport {
             triggers_stopped: Ok(()),
             acknowledgement_low: Ok(()),
@@ -292,6 +303,8 @@ struct Stream {
     /// Counters of the board, which no start sets back.
     lost_on_board: u64,
     trigger_acks_missing: u64,
+    /// Counted by the camera since the process began.
+    link_errors: u64,
     /// When an image arrives that no pulse asked for.
     stray_at: Option<u64>,
     waiting: VecDeque<Arrived>,
@@ -334,10 +347,12 @@ fn set_up(
         let camera_facts = CameraFacts {
             model: "simulated".to_owned(),
             connector,
+            channel: connector - 1,
             sensor_readout_us,
             driver_buffers: driver_buffers(shape, request.hardware.frame_rate_hz),
             highest_acquisition_rate_hz: 1e6 / sensor_readout_us,
             highest_transfer_rate_hz: 1.25e6 / sensor_readout_us,
+            link: Ok("simulated".to_owned()),
         };
         facts.insert(name, camera_facts);
         let readback = CameraReadback {
@@ -348,6 +363,12 @@ fn set_up(
     }
     let generator = cameras.keys().next().copied();
     let opened = Opened {
+        board: BoardFacts {
+            serial: "simulated".to_owned(),
+            model: "simulated".to_owned(),
+            applet: "simulated".to_owned(),
+            sdk_version: "0".to_owned(),
+        },
         applied: Readback {
             frame_rate_hz: request.hardware.frame_rate_hz,
             pulse_width_us: request.hardware.pulse_width_us,
@@ -434,6 +455,7 @@ impl SimulatedCameras {
         while stream.pulse < generator.sent {
             let pulse = stream.pulse + 1;
             let (mut skipped, mut lost, mut late) = (false, false, Duration::ZERO);
+            let mut link_errors = 0;
             for incident in &self.hardware.script.incidents {
                 match *incident {
                     Incident::SkippedPulse { camera, pulse: at } => {
@@ -452,6 +474,9 @@ impl SimulatedCameras {
                         pulse: at,
                         by,
                     } if (camera, at) == (name, pulse) => late = by,
+                    Incident::LinkErrors { camera, per_pulse } if camera == name => {
+                        link_errors += per_pulse;
+                    }
                     Incident::HalfRate => skipped |= pulse.is_multiple_of(2),
                     Incident::LateImage { .. }
                     | Incident::StrayImage { .. }
@@ -460,6 +485,7 @@ impl SimulatedCameras {
                     | Incident::ShortImage { .. }
                     | Incident::CorruptImage { .. }
                     | Incident::NoPulseCount
+                    | Incident::LinkErrors { .. }
                     | Incident::SlowPulseCount { .. } => {}
                 }
             }
@@ -474,6 +500,7 @@ impl SimulatedCameras {
                 return;
             }
             stream.pulse = pulse;
+            stream.link_errors += link_errors;
             if skipped {
                 continue;
             }
@@ -572,6 +599,7 @@ impl Cameras for SimulatedCameras {
                     free_buffers: std::mem::take(&mut stream.free_buffers),
                     lost_on_board: stream.lost_on_board,
                     trigger_acks_missing: stream.trigger_acks_missing,
+                    link_errors: stream.link_errors,
                     ..Stream::default()
                 };
                 for incident in &self.hardware.script.incidents {
@@ -746,6 +774,10 @@ impl Cameras for SimulatedCameras {
                 frames_lost: count(stream.map_or(0, |stream| stream.lost_on_board)),
                 frames_corrupt: count(0),
                 trigger_acks_missing: count(stream.map_or(0, |stream| stream.trigger_acks_missing)),
+                triggers_skipped: count(0),
+                errors_corrected: count(0),
+                errors_uncorrected: count(0),
+                crc_errors: count(0),
                 period_limit_exceeded: count(0),
                 pulses_in: count(0),
                 pulses_out: of_generator(pulses),
@@ -754,6 +786,25 @@ impl Cameras for SimulatedCameras {
             })
         });
         counters.unwrap_or_else(CameraCounters::unavailable)
+    }
+
+    fn link_errors(&self, camera: CameraName) -> Result<LinkErrorCounts, CameraError> {
+        self.hardware.call(Step::ReadLinkErrors { camera }, || {
+            let state = self.state();
+            // An image that waits in the driver has crossed the connection.
+            let is_busy = |stream: &Stream| stream.pulse < state.generator.sent;
+            if state.generator.running || state.streams.values().any(is_busy) {
+                let text = "the counters of a camera are read while triggers or images come";
+                return Err(CameraError::failed(text));
+            }
+            let errors = state
+                .streams
+                .get(&camera)
+                .map_or(0, |stream| stream.link_errors);
+            // Each camera has seen other cables before.
+            let count = 1000 * (camera as u64 + 1) + errors;
+            Ok([("SimulatedErrors".to_owned(), Ok(count))].into())
+        })
     }
 
     fn front_input(&self) -> Result<bool, CameraError> {
@@ -778,6 +829,13 @@ impl Cameras for SimulatedCameras {
         };
         self.hardware.call(step, || {
             self.hardware.board.note(line);
+            Ok(())
+        })
+    }
+
+    fn ground_trigger_output(&self) -> Result<(), CameraError> {
+        self.hardware.call(Step::GroundTriggerOutput, || {
+            self.hardware.board.note(TRIGGER_OUTPUT_LOW);
             Ok(())
         })
     }

@@ -31,9 +31,9 @@ use crate::{
     recorder::has_ended,
     session::{
         assert_group, capture, capture_into, group, groups, long_limits, next, open, shell,
-        short_limits, simulated,
+        short_limits, simulated, started,
     },
-    support::{Bench, PROGRAM, QUIET, START, STOP, eventually, pool, request},
+    support::{Bench, PATIENCE, PROGRAM, QUIET, START, STOP, eventually, pool, request},
 };
 
 const FOREVER: Duration = Duration::from_secs(1000);
@@ -214,7 +214,8 @@ const STEPS: [(Step, Operation); 7] = [
     (Step::Close, Operation::Close),
 ];
 /// The camera process limits these itself.
-const SWITCHING_OFF: [(Step, Operation); 2] = [
+const SWITCHING_OFF: [(Step, Operation); 3] = [
+    (Step::GroundTriggerOutput, Operation::Close),
     (Step::LowerAcknowledgement, Operation::LowerAcknowledgement),
     (Step::StopTriggers, Operation::Stop),
 ];
@@ -239,7 +240,8 @@ fn with_fault_at_each_step(
             let failure = whole_session(&mut process).err();
             let id = process.id().to_string();
             let end = process.finish();
-            assert_eq!(failure.is_none(), step == Step::Close, "{step:?}");
+            let is_last = matches!(step, Step::GroundTriggerOutput | Step::Close);
+            assert_eq!(failure.is_none(), is_last, "{step:?}");
             check(operation, end.failure, end.exit);
             assert!(has_ended(&id));
             assert_eq!(end.outputs, Outputs::Unknown, "{step:?}");
@@ -283,6 +285,26 @@ fn a_crash_at_any_step_is_reported() {
     });
 }
 
+/// The pulses are stopped then, but the other devices may still see a high level.
+#[test]
+fn an_output_for_the_pulses_that_is_not_at_ground_is_cleaned_up() {
+    let bench = Bench::new();
+    let step = Step::GroundTriggerOutput;
+    let script = Script {
+        faults: vec![PlannedFault::new(step, Fault::Fail("still high".into()))],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    whole_session(&mut process).unwrap();
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Reason(ExitReason::OutputsUnknown));
+    assert_eq!(end.outputs, Outputs::Unknown);
+    let error = end.release.unwrap().triggers_stopped.unwrap_err();
+    assert_eq!(error.to_string(), "still high");
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
 #[test]
 fn an_error_at_a_start_is_an_answer_and_the_session_goes_on() {
     let bench = Bench::new();
@@ -318,7 +340,7 @@ fn a_stopped_process_is_noticed_and_killed() {
     let mut supervisor = bench.supervisor(simulated(bench.script()), short_limits());
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 4, START).unwrap();
-    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    started(&mut process).unwrap();
     stop(&process);
     let failure = loop {
         if let Err(failure) = next(&mut process) {
@@ -667,7 +689,7 @@ fn leases_that_hold_all_slots_are_not_a_failure() {
         let event = process.next(until).unwrap();
         assert!(matches!(
             event,
-            None | Some(Event::Counters(_) | Event::Pulses(_) | Event::Started(_))
+            None | Some(Event::Counters(_) | Event::Pulses(_) | Event::Started(Ok(_)))
         ));
     }
     // Also if the recorder itself was busy for that long.
@@ -680,8 +702,10 @@ fn leases_that_hold_all_slots_are_not_a_failure() {
 #[test]
 fn a_process_that_takes_long_for_a_large_pool_is_healthy() {
     let bench = Bench::new();
+    // So long takes a call that waits for the process.
+    let send = Duration::from_secs(3);
     let limits = Limits {
-        send: Duration::from_millis(100),
+        send,
         ..long_limits()
     };
     let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
@@ -694,7 +718,7 @@ fn a_process_that_takes_long_for_a_large_pool_is_healthy() {
     let begin = Instant::now();
     process.hand_over(pool).unwrap();
     process.start_capture(START).unwrap();
-    assert!(begin.elapsed() < Duration::from_millis(100));
+    assert!(begin.elapsed() < send);
     let nothing = process.next(Instant::now() + Duration::from_millis(400));
     assert!(matches!(nothing, Ok(None)), "{nothing:?}");
     signal(&process, Signal::CONT);
@@ -785,7 +809,9 @@ fn a_process_that_returns_its_slots_gets_no_other() {
     capture(&mut process, &request(2), 2, START).unwrap();
     let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
     process.stop_capture(STOP).unwrap();
-    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    // The last message of the stop, so nothing else is on its way.
+    let mut any = || process.next(Instant::now() + PATIENCE).unwrap().unwrap();
+    while !matches!(any(), Event::LinkErrors(_)) {}
     stop(&process);
     process.request_pool().unwrap();
     drop(held);
@@ -818,7 +844,7 @@ fn a_start_that_cannot_go_well_is_refused_before_anything_is_sent() {
     let refused = |operation| Err(RequestError::NotAnsweredYet(operation));
     assert_eq!(process.start_capture(START), refused(Operation::Start));
     assert_eq!(granted(&process), before);
-    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    started(&mut process).unwrap();
 
     // The process refuses this during a capture, but the answer is not there yet.
     process.request_pool().unwrap();
@@ -829,7 +855,7 @@ fn a_start_that_cannot_go_well_is_refused_before_anything_is_sent() {
     assert_eq!(process.start_capture(START), refused(Operation::Stop));
     while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
     process.start_capture(START).unwrap();
-    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    started(&mut process).unwrap();
     assert_eq!(process.finish().outputs, Outputs::Safe);
 }
 

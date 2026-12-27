@@ -42,8 +42,14 @@ impl FileState {
         *self != *before && Self { changed, ..*self } == *before
     }
 
-    pub(crate) fn bytes(&self) -> u64 {
+    pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// The same for all names of one file and different for any two files, where
+    /// the system tells it.
+    pub fn identity(&self) -> Option<(u64, u64)> {
+        system::identity(self.file)
     }
 
     /// Compares an open file with what it was before. If it has lost its last
@@ -75,6 +81,10 @@ mod system {
         (metadata.dev(), metadata.ino())
     }
 
+    pub(super) fn identity(file: File) -> Option<(u64, u64)> {
+        Some(file)
+    }
+
     pub(super) fn changed(metadata: &Metadata) -> Option<Time> {
         Some((metadata.ctime(), metadata.ctime_nsec()))
     }
@@ -96,6 +106,11 @@ mod system {
     /// name seconds before.
     pub(super) fn file(metadata: &Metadata) -> File {
         metadata.created().ok()
+    }
+
+    /// Two files can have been created at the same time.
+    pub(super) fn identity(_: File) -> Option<(u64, u64)> {
+        None
     }
 
     pub(super) fn changed(_: &Metadata) -> Option<Time> {

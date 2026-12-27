@@ -55,7 +55,7 @@ pub fn request(cameras: usize) -> OpenRequest {
             board_serial: "synthetic-board".to_owned(),
             frame_rate_hz: 200.0,
             pulse_width_us: 20.0,
-            frame_trigger_output_enabled: false,
+            frame_trigger_output_enabled: true,
         },
         pixel_format: PixelFormat::Mono12,
         cameras: cameras.collect(),

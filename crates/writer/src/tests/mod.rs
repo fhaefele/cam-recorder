@@ -5,5 +5,6 @@ mod failures;
 mod layout;
 mod mistakes;
 mod rig;
+mod run_report;
 mod sessions;
 mod speed;

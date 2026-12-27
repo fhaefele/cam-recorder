@@ -1,0 +1,702 @@
+//! The electrical settings of the front connector, as the vendor's `gpioTool` shows
+//! them. The applet has no parameter for them.
+
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fmt,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::process::ExitStatusExt,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use cam_recorder_camera_process::tool;
+use cam_recorder_camera_protocol::CameraError;
+use rustix::fs::{MemfdFlags, memfd_create};
+
+const TOOL: &str = "bin/impl/gpioTool";
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// The tool prints a few hundred bytes.
+const LONGEST_OUTPUT: u64 = 64 * 1024;
+
+/// The last words of the tool in an error.
+const LAST_LINES: usize = 5;
+const LAST_BYTES: u64 = 500;
+
+/// In 120 runs the tool of SDK 5.11.5 crashed 11 times, always before any output. With
+/// two attempts about 1 of 100 openings of the board would fail for this reason alone.
+/// A crash takes about 1.1 s, so even six fit into the time for an opening.
+const MOST_ATTEMPTS: usize = 6;
+/// An attempt that failed in any other way is repeated once.
+const MOST_OTHER_FAILURES: usize = 2;
+
+const LIMITS: Limits = Limits {
+    run: Duration::from_secs(5),
+    all: Duration::from_secs(12),
+    pause_after_crash: Duration::from_millis(100),
+    pause: Duration::from_secs(1),
+};
+/// How long [`read`] can take.
+pub const LONGEST_READ: Duration = LIMITS.all;
+
+/// How the inputs and outputs of the front connector work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpioBank {
+    /// `se` for single-ended or `ds` for differential.
+    pub inputs: &'static str,
+    /// `pu` for pull-ups or `pd` for pull-downs.
+    pub bias: &'static str,
+    /// `ni` for not inverted or `in` for inverted.
+    pub outputs: &'static str,
+}
+
+impl GpioBank {
+    /// With other settings an output that was set to ground is not low, or the inputs
+    /// mean something else.
+    pub const REQUIRED: Self = Self {
+        inputs: "se",
+        bias: "pu",
+        outputs: "ni",
+    };
+}
+
+impl fmt::Display for GpioBank {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{},{},{}", self.inputs, self.bias, self.outputs)
+    }
+}
+
+/// Reads the settings and changes nothing.
+pub fn read(board_index: u64) -> Result<GpioBank, CameraError> {
+    let path = find().ok_or_else(|| {
+        CameraError::failed("cannot read the front GPIO settings: no gpioTool installation found")
+    })?;
+    let command = || {
+        let mut command = tool(&path);
+        command.args(["-b", &board_index.to_string(), "-g"]);
+        if let Some(libraries) = library_path(&path) {
+            command.env("LD_LIBRARY_PATH", libraries);
+        }
+        command
+    };
+    read_with(command, LIMITS).map_err(|error| {
+        let path = path.display();
+        CameraError::failed(format_args!(
+            "cannot read the front GPIO settings with {path}: {error}"
+        ))
+    })
+}
+
+fn find() -> Option<PathBuf> {
+    let configured = env::var_os("BASLER_FG_SDK_DIR");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let candidates = candidates(configured.as_deref(), Path::new("/opt/Basler"), &path);
+    candidates.into_iter().find(|tool| tool.is_file())
+}
+
+/// Where the tool can be, the best place first.
+///
+/// `PATH` is the last one. An SDK has a script there that starts the tool and hides its
+/// crashes, so they would not be repeated often enough.
+fn candidates(configured: Option<&OsStr>, vendor: &Path, path: &OsStr) -> Vec<PathBuf> {
+    let configured = configured.map(|sdk| Path::new(sdk).join(TOOL));
+    let in_path = env::split_paths(path).map(|directory| directory.join("gpioTool"));
+    configured
+        .into_iter()
+        .chain(installed(vendor))
+        .chain(in_path)
+        .collect()
+}
+
+/// The tools of all installed SDKs, the newest version first.
+fn installed(vendor: &Path) -> Vec<PathBuf> {
+    let entries = vendor.read_dir().into_iter().flatten().flatten();
+    let mut found: Vec<(Vec<u64>, PathBuf)> = entries
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = name.strip_prefix("FramegrabberSDK")?;
+            let numbers = version.split('.').map(|part| part.parse().unwrap_or(0));
+            Some((numbers.collect(), entry.path().join(TOOL)))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().rev().map(|(_, path)| path).collect()
+}
+
+/// The tool does not find its libraries by itself.
+fn library_path(tool: &Path) -> Option<OsString> {
+    let sdk = tool.ancestors().nth(3)?;
+    if sdk.join(TOOL) != tool {
+        return None;
+    }
+    let existing = env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+    let existing = env::split_paths(&existing).filter(|path| !path.as_os_str().is_empty());
+    let paths = [sdk.join("lib64"), sdk.join("bin/impl")];
+    env::join_paths(paths.into_iter().chain(existing)).ok()
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    run: Duration,
+    /// For all attempts and the pauses between them.
+    all: Duration,
+    pause_after_crash: Duration,
+    /// After any other failure.
+    pause: Duration,
+}
+
+/// Why an attempt gave no settings.
+enum Failure {
+    /// A signal ended the tool before it had shown all settings.
+    Crash(ExitStatus),
+    Other(String),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Crash(status) => {
+                write!(f, "it crashed and showed no settings of bank 0, {status}")
+            }
+            Self::Other(text) => f.write_str(text),
+        }
+    }
+}
+
+/// Settings that the tool has shown are final, whatever they are.
+fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, String> {
+    let give_up = Instant::now() + limits.all;
+    let mut failures = Vec::new();
+    let mut others = 0;
+    loop {
+        let left = give_up.saturating_duration_since(Instant::now());
+        let (failure, last_words) = match attempt(&mut command(), limits.run.min(left)) {
+            Ok(bank) => return Ok(bank),
+            Err(failed) => failed,
+        };
+        let pause = match failure {
+            Failure::Crash(_) => {
+                let number = failures.len() + 1;
+                let _ = writeln!(
+                    io::stderr(),
+                    "gpioTool, attempt {number} of {MOST_ATTEMPTS}: {failure}{}",
+                    quoted(&last_words)
+                );
+                limits.pause_after_crash
+            }
+            Failure::Other(_) => {
+                others += 1;
+                limits.pause
+            }
+        };
+        failures.push(failure.to_string());
+        if failures.len() == MOST_ATTEMPTS
+            || others == MOST_OTHER_FAILURES
+            || Instant::now() + pause >= give_up
+        {
+            return Err(format!("{}{}", summary(&failures), quoted(&last_words)));
+        }
+        thread::sleep(pause);
+    }
+}
+
+/// An error has the last words of the tool with it.
+fn attempt(command: &mut Command, limit: Duration) -> Result<GpioBank, (Failure, String)> {
+    let run = run(command, limit).map_err(|error| {
+        let failure = Failure::Other(format!("cannot run it: {error}"));
+        (failure, String::new())
+    })?;
+    let failure = match (run.end, parse(&run.output)) {
+        // It also crashes when it ends, after its work is done. So the output counts.
+        (Some(status), Some(bank)) => {
+            if !status.success() {
+                let _ = writeln!(io::stderr(), "gpioTool printed {bank}, then {status}");
+            }
+            return Ok(bank);
+        }
+        (Some(status), None) if status.signal().is_some() => Failure::Crash(status),
+        (Some(status), None) => {
+            Failure::Other(format!("it showed no settings of bank 0, {status}"))
+        }
+        // What it had still to say is unknown.
+        (None, _) => {
+            let limit = Duration::from_millis(limit.as_millis() as u64);
+            Failure::Other(format!("it did not end within {limit:?}"))
+        }
+    };
+    Err((failure, run.last_words))
+}
+
+/// Equal failures one after the other are named once with their number.
+fn summary(failures: &[String]) -> String {
+    let groups = failures.chunk_by(|a, b| a == b);
+    let groups = groups.map(|equal| match equal.len() {
+        1 => equal[0].clone(),
+        2 => format!("{}, twice", equal[0]),
+        times => format!("{}, {times} times", equal[0]),
+    });
+    groups.collect::<Vec<_>>().join(", then ")
+}
+
+fn quoted(last_words: &str) -> String {
+    if last_words.is_empty() {
+        String::new()
+    } else {
+        format!(", its last words were \"{last_words}\"")
+    }
+}
+
+struct Run {
+    /// `None` if the program had to be killed.
+    end: Option<ExitStatus>,
+    output: String,
+    /// The end of what it wrote about errors, in one line.
+    last_words: String,
+}
+
+fn run(command: &mut Command, limit: Duration) -> io::Result<Run> {
+    // A pipe would have to be read while the program runs.
+    let mut output = File::from(memfd_create("gpioTool", MemfdFlags::CLOEXEC)?);
+    let mut errors = File::from(memfd_create("gpioTool errors", MemfdFlags::CLOEXEC)?);
+    let deadline = Instant::now() + limit;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(errors.try_clone()?)
+        .spawn()?;
+    let end = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+            ended => {
+                child.kill()?;
+                child.wait()?;
+                ended?;
+                break None;
+            }
+        }
+    };
+    output.rewind()?;
+    let written = errors.metadata()?.len();
+    errors.seek(SeekFrom::Start(written.saturating_sub(LAST_BYTES)))?;
+    Ok(Run {
+        end,
+        output: read_text(output, LONGEST_OUTPUT)?,
+        last_words: last_lines(&read_text(errors, LAST_BYTES)?),
+    })
+}
+
+fn read_text(file: File, most: u64) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The last lines with content as one line without control characters.
+fn last_lines(text: &str) -> String {
+    let lines = text.lines().map(|line| line.replace(char::is_control, " "));
+    let lines: Vec<_> = lines
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(LAST_LINES)..].join("; ")
+}
+
+/// The settings of bank 0, which is the front connector, in the short or the long
+/// form of the tool. `None` if one is missing or shown with two values.
+///
+/// Only what follows the name of this bank counts, because the tool also prints examples and
+/// the settings of other banks.
+fn parse(output: &str) -> Option<GpioBank> {
+    let mut is_front = false;
+    let (mut inputs, mut bias, mut outputs) = (Once::Unseen, Once::Unseen, Once::Unseen);
+    for line in output.lines() {
+        let line = line.trim().to_ascii_lowercase();
+        if let Some((bank, rest)) = named_bank(&line) {
+            is_front = bank == "0";
+            let short: Vec<_> = rest.split(',').map(str::trim).collect();
+            if let (true, [a @ ("se" | "ds"), b @ ("pu" | "pd"), c @ ("ni" | "in")]) =
+                (is_front, &short[..])
+            {
+                inputs.see(if *a == "se" { "se" } else { "ds" });
+                bias.see(if *b == "pu" { "pu" } else { "pd" });
+                outputs.see(if *c == "ni" { "ni" } else { "in" });
+            }
+            continue;
+        }
+        // Something else begins here.
+        if line.starts_with("board") || line.contains("bank") {
+            is_front = false;
+        }
+        if !is_front {
+            continue;
+        }
+        let words = line.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        let words: Vec<_> = words.filter(|word| !word.is_empty()).take(3).collect();
+        match words[..] {
+            ["inputs", "are", "single-ended"] => inputs.see("se"),
+            ["inputs", "are", "differential"] => inputs.see("ds"),
+            ["inputs", "have", "pull-ups"] => bias.see("pu"),
+            ["inputs", "have", "pull-downs"] => bias.see("pd"),
+            ["outputs", "are", "not-inverted"] => outputs.see("ni"),
+            ["outputs", "are", "inverted"] => outputs.see("in"),
+            _ => {}
+        }
+    }
+    Some(GpioBank {
+        inputs: inputs.value()?,
+        bias: bias.value()?,
+        outputs: outputs.value()?,
+    })
+}
+
+/// The number of the bank whose settings begin in this line, and what follows the colon. The
+/// line begins with `Bank 0`, `Board 0, bank 0` or `0:`.
+fn named_bank(line: &str) -> Option<(&str, &str)> {
+    let (name, rest) = line.split_once(':').unwrap_or((line, ""));
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if is_number(name) {
+        return Some((name, rest));
+    }
+    let name = match name.strip_prefix("board ") {
+        Some(board) => {
+            board
+                .split_once(',')
+                .filter(|(number, _)| is_number(number))?
+                .1
+        }
+        None => name,
+    };
+    // Its label can follow, such as "Front GPIO".
+    let number = name
+        .trim_start()
+        .strip_prefix("bank ")?
+        .split_whitespace()
+        .next()?;
+    is_number(number).then_some((number, rest))
+}
+
+/// A value that may be shown again but not changed.
+enum Once {
+    Unseen,
+    Seen(&'static str),
+    Contradicted,
+}
+
+impl Once {
+    fn see(&mut self, value: &'static str) {
+        *self = match self {
+            Self::Unseen => Self::Seen(value),
+            Self::Seen(seen) if *seen == value => Self::Seen(value),
+            Self::Seen(_) | Self::Contradicted => Self::Contradicted,
+        };
+    }
+
+    fn value(self) -> Option<&'static str> {
+        match self {
+            Self::Seen(value) => Some(value),
+            Self::Unseen | Self::Contradicted => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use cam_recorder_camera_process::{CameraDriver, ENDING_LIMIT};
+
+    use super::*;
+    use crate::{driver::Driver, grabber::InstalledBoard};
+
+    const QUICK: Limits = Limits {
+        run: Duration::from_secs(20),
+        all: Duration::from_secs(60),
+        pause_after_crash: Duration::ZERO,
+        pause: Duration::ZERO,
+    };
+
+    fn bank(inputs: &'static str, bias: &'static str, outputs: &'static str) -> Option<GpioBank> {
+        Some(GpioBank {
+            inputs,
+            bias,
+            outputs,
+        })
+    }
+
+    /// A tool that runs this text, with the path of its own file as `$1`.
+    fn script(text: &str, notes: &Path) -> impl Fn() -> Command {
+        let (text, notes) = (text.to_owned(), notes.to_owned());
+        move || {
+            let mut command = tool("/bin/sh");
+            command.args(["-c", &text, "sh"]).arg(&notes);
+            command
+        }
+    }
+
+    #[test]
+    fn both_forms_of_the_settings_are_understood() {
+        assert_eq!(parse("0: se,pu,ni\n"), Some(GpioBank::REQUIRED));
+        assert_eq!(parse("Board 3, bank 0: DS, pd, in"), bank("ds", "pd", "in"));
+        // The tool of SDK 5.11.5 shows them like this. What they were set to does not count.
+        let long = "Board 0 is a imaWorx CXP-12 Quad\nBank 0 \"Front GPIO\":\n\
+                    \tOutputs are not-inverted; set to inverted\n\
+                    \tInputs have pull-ups; set to pull-ups\n\
+                    \tInputs are single-ended; set to differential\n";
+        assert_eq!(parse(long), Some(GpioBank::REQUIRED));
+        let long = "Bank 0:\nInputs are differential\nInputs have pull-downs\nOutputs are inverted";
+        assert_eq!(parse(long), bank("ds", "pd", "in"));
+    }
+
+    #[test]
+    fn only_bank_0_counts() {
+        let banks = "Bank 1: ds,pd,in\nBank 0: se,pu,ni\nBank 2:\nInputs are differential\n";
+        assert_eq!(parse(banks), Some(GpioBank::REQUIRED));
+        let long = "\nInputs are single-ended\nInputs have pull-ups\nOutputs are not-inverted";
+        for other in [
+            "1: ",
+            "Bank1: ",
+            "Bank 1: ",
+            "Bank 10: ",
+            "Bank: ",
+            "Banks 0: ",
+        ] {
+            assert_eq!(parse(&format!("{other}se,pu,ni")), None, "{other}");
+            assert_eq!(parse(&format!("{other}{long}")), None, "{other}");
+            // Neither does another bank go on with what came before it.
+            let after = format!("Bank 0:\nInputs are single-ended\n{other}{long}");
+            assert_eq!(parse(&after), None, "{other}");
+        }
+    }
+
+    /// Only a reading shows how the outputs work, and it names the bank.
+    #[test]
+    fn a_text_that_names_no_bank_is_no_reading() {
+        for text in [
+            "Usage example: se,pu,ni",
+            "Example: gpioTool -b 0 -s 0:se,pu,ni",
+            "Set GPIO bank 0 of board 0 to : se,pu,ni",
+            "se,pu,ni",
+            "Board 0: se,pu,ni",
+            "Board 0\nInputs are single-ended\nInputs have pull-ups\nOutputs are not-inverted",
+            "Bank 0: Example se,pu,ni",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+        let usage = script("echo 'Usage example: se,pu,ni'; exit 2", Path::new(""));
+        assert!(read_with(usage, QUICK).is_err());
+    }
+
+    #[test]
+    fn incomplete_or_contradicting_settings_are_none() {
+        for output in [
+            "",
+            "No banks found",
+            "0: se,pu",
+            "0: se,pu,n",
+            "Inputs are single-ended\nInputs have pull-ups\nOutputs are not-inv",
+            "0: se,pu,ni\n0: se,pu,in",
+            "0: se,pu,ni\nInputs have pull-downs",
+        ] {
+            assert_eq!(parse(output), None, "{output}");
+        }
+    }
+
+    #[test]
+    fn a_tool_that_crashes_after_its_work_is_believed() {
+        let crash = script("echo '0: se,pu,ni'; kill -ABRT $$", Path::new(""));
+        assert_eq!(read_with(crash, QUICK), Ok(GpioBank::REQUIRED));
+    }
+
+    const CRASH: &str = "echo 'pure virtual method called' >&2; kill -KILL $$; sleep 60";
+
+    const ALWAYS: usize = 99;
+
+    /// Runs a tool that crashes at its first `crashes` attempts and then runs `after`.
+    /// Returns the result and how often it ran.
+    fn crashing(crashes: usize, after: &str, limits: Limits) -> (Result<GpioBank, String>, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let notes = directory.path().join("runs");
+        let text = format!(
+            "echo run >>\"$1\"; [ $(wc -l <\"$1\") -gt {crashes} ] || {{ {CRASH}; }}; {after}"
+        );
+        let result = read_with(script(&text, &notes), limits);
+        let runs = fs::read_to_string(&notes).unwrap().lines().count();
+        (result, runs)
+    }
+
+    #[test]
+    fn a_tool_that_crashes_before_its_work_is_tried_again() {
+        for crashes in [1, 2, 5] {
+            let result = crashing(crashes, "echo '0: se,pu,ni'", QUICK);
+            assert_eq!(result, (Ok(GpioBank::REQUIRED), crashes + 1));
+        }
+    }
+
+    #[test]
+    fn a_tool_that_always_crashes_is_given_up_with_its_last_words() {
+        let (result, runs) = crashing(ALWAYS, "", QUICK);
+        let error = result.unwrap_err();
+        assert_eq!(runs, 6);
+        assert!(
+            error.starts_with("it crashed and showed no settings of bank 0, signal: 9"),
+            "{error}"
+        );
+        let end = ", 6 times, its last words were \"pure virtual method called\"";
+        assert!(error.ends_with(end), "{error}");
+    }
+
+    #[test]
+    fn all_attempts_together_have_one_limit() {
+        let limits = Limits {
+            all: Duration::from_millis(1500),
+            pause_after_crash: Duration::from_millis(600),
+            ..QUICK
+        };
+        let begin = Instant::now();
+        let (result, runs) = crashing(ALWAYS, "", limits);
+        assert!(result.is_err() && runs < 4, "{runs}");
+        assert!(begin.elapsed() < Duration::from_secs(10));
+        // The last attempt gets what is left.
+        let begin = Instant::now();
+        let (result, _) = crashing(1, "exec sleep 1000", limits);
+        assert!(result.unwrap_err().contains("then it did not end within"));
+        assert!(begin.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_wrong_setting_is_never_tried_again() {
+        for crashes in [0, 2] {
+            let shown = crashing(crashes, "echo '0: ds,pu,ni'", QUICK);
+            assert_eq!(shown, (Ok(bank("ds", "pu", "ni").unwrap()), crashes + 1));
+            let after = format!("echo '0: se,pu,in'; {CRASH}");
+            let shown = crashing(crashes, &after, QUICK);
+            assert_eq!(shown, (Ok(bank("se", "pu", "in").unwrap()), crashes + 1));
+        }
+    }
+
+    #[test]
+    fn other_failures_are_repeated_once_also_between_crashes() {
+        let (result, runs) = crashing(2, "exit 3", QUICK);
+        let error = result.unwrap_err();
+        assert_eq!(runs, 4);
+        assert!(
+            error.contains(", twice, then it showed no settings"),
+            "{error}"
+        );
+        assert!(error.ends_with("exit status: 3, twice"), "{error}");
+    }
+
+    #[test]
+    fn a_crash_in_the_middle_of_the_output_is_a_crash() {
+        let (result, runs) = crashing(0, &format!("echo 'Bank 0'; {CRASH}"), QUICK);
+        assert!(result.is_err());
+        assert_eq!(runs, 6);
+    }
+
+    #[test]
+    fn the_last_words_are_one_short_line() {
+        let many: String = (1..=9).map(|line| format!("line {line}\n\n")).collect();
+        let lines = "line 5; line 6; line 7; line 8; line 9";
+        assert_eq!(last_lines(&many), lines);
+        assert_eq!(last_lines("\u{1b}[31mbad\r\n\tend"), "[31mbad; end");
+        let flood = script("yes long | head -c 100000 >&2; exit 3", Path::new(""));
+        let error = read_with(flood, QUICK).unwrap_err();
+        assert!(error.len() < 200, "{error}");
+    }
+
+    /// Neither the recorder nor the camera process after the recorder's end may give up a
+    /// board while the tool still has attempts. Without the tool a board with two cameras
+    /// opens in about 2 s.
+    #[test]
+    fn the_attempts_fit_the_time_for_opening_the_board() {
+        let crashes =
+            MOST_ATTEMPTS as u32 * (Duration::from_millis(1100) + LIMITS.pause_after_crash);
+        let hanging = MOST_OTHER_FAILURES as u32 * LIMITS.run + LIMITS.pause;
+        let longest = <Driver<InstalledBoard> as CameraDriver>::LONGEST_OPENING;
+        for attempts in [crashes, hanging] {
+            assert!(attempts < LIMITS.all, "{attempts:?}");
+            assert!(
+                2 * Duration::from_secs(2) + attempts < longest,
+                "{attempts:?}"
+            );
+        }
+        let recorder = cam_recorder_camera_supervisor::Limits::default().open;
+        assert!(longest + ENDING_LIMIT < recorder);
+    }
+
+    #[test]
+    fn an_unusable_run_is_repeated_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let notes = directory.path().join("runs");
+        let second = script(
+            "echo run >>\"$1\"; [ $(wc -l <\"$1\") = 2 ] && echo '0: ds,pu,ni'; exit 3",
+            &notes,
+        );
+        assert_eq!(
+            read_with(second, QUICK),
+            Ok(bank("ds", "pu", "ni").unwrap())
+        );
+
+        fs::remove_file(&notes).unwrap();
+        let never = script("echo run >>\"$1\"; exit 3", &notes);
+        let error = read_with(never, QUICK).unwrap_err();
+        assert!(error.contains("exit status: 3, twice"), "{error}");
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "run\nrun\n");
+    }
+
+    #[test]
+    fn a_tool_that_hangs_is_killed() {
+        let directory = tempfile::tempdir().unwrap();
+        let notes = directory.path().join("processes");
+        let hanging = script(
+            "echo '0: se,pu,ni'; echo $$ >>\"$1\"; exec sleep 1000",
+            &notes,
+        );
+        let limits = Limits {
+            run: Duration::from_millis(300),
+            ..QUICK
+        };
+        let error = read_with(hanging, limits).unwrap_err();
+        assert!(error.contains("did not end within 300ms, twice"), "{error}");
+        for process in fs::read_to_string(&notes).unwrap_or_default().lines() {
+            assert!(!fs::exists(format!("/proc/{process}")).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_newest_installed_tool_comes_first_with_its_libraries() {
+        let vendor = tempfile::tempdir().unwrap();
+        for version in ["5.9.3", "5.11.5.100", "5.11.5.20", "4"] {
+            let sdk = format!("FramegrabberSDK{version}");
+            fs::create_dir(vendor.path().join(sdk)).unwrap();
+        }
+        fs::create_dir(vendor.path().join("pylon")).unwrap();
+        let tools = installed(vendor.path());
+        let expected = ["5.11.5.100", "5.11.5.20", "5.9.3", "4"].map(|version| {
+            vendor
+                .path()
+                .join(format!("FramegrabberSDK{version}/{TOOL}"))
+        });
+        assert_eq!(tools, expected);
+
+        // The scripts of the SDKs can be in the path.
+        let own = Path::new("/synthetic/sdk");
+        let path = vendor.path().join("FramegrabberSDK5.11.5.100/bin");
+        let all = candidates(Some(own.as_os_str()), vendor.path(), path.as_os_str());
+        assert_eq!(all[0], own.join(TOOL));
+        assert_eq!(all[1..5], tools);
+        assert_eq!(all[5..], [path.join("gpioTool")]);
+
+        let libraries = library_path(&tools[0]).unwrap();
+        let sdk = vendor.path().join("FramegrabberSDK5.11.5.100");
+        let libraries: Vec<_> = env::split_paths(&libraries).take(2).collect();
+        assert_eq!(libraries, [sdk.join("lib64"), sdk.join("bin/impl")]);
+        assert_eq!(library_path(Path::new("/usr/bin/gpioTool")), None);
+        assert_eq!(library_path(Path::new("gpioTool")), None);
+    }
+}

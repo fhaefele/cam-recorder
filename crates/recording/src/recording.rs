@@ -143,6 +143,11 @@ impl Recording {
         Self::open_resolved(path, &resolved)
     }
 
+    /// Like [`open`](Self::open), but fails if the path is a link.
+    pub fn open_no_link(path: &Path) -> Result<Self, OpenError> {
+        Self::open_resolved(path, path)
+    }
+
     /// `resolved` is where the links in `path` lead to. A link that somebody
     /// changes in the meantime cannot combine the content of one file with the
     /// name of another one, because nobody follows it again, and a new link in the
