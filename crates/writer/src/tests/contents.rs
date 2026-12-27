@@ -379,6 +379,14 @@ fn unknown_facts_about_a_lost_frame_are_not_stored_as_known() {
     ordered[3] = ordered[2] + 1;
     let times: Vec<i64> = column("timestamp_ns").read_raw().unwrap();
     assert_eq!(times, ordered);
+
+    let path = "/Video/Camera_1/accounting/acquisition_latency_ns";
+    let latencies: Vec<i64> = file.dataset(path).unwrap().read_raw().unwrap();
+    assert_eq!(latencies[3], -1);
+    assert_eq!(
+        latencies.iter().filter(|&&latency| latency >= 70).count(),
+        4
+    );
 }
 
 #[test]
@@ -458,6 +466,25 @@ fn a_long_reason_for_the_end_of_a_capture_is_shortened_only_in_the_file() {
     assert!(event.failure_cause.starts_with(beginning));
     let loss = format!("capture incomplete: {}", event.failure_cause);
     assert!(contents.losses.as_ref().unwrap().contains(&loss));
+}
+
+/// Readers take an empty reason for the sign of a capture that did not end early.
+#[test]
+fn a_capture_that_ended_for_no_known_reason_is_stored() {
+    for reason in ["", " \n"] {
+        let mut rig = Rig::new(Setup::small());
+        let (reservation, handoff) = rig.record_stopped(1, reason);
+        let publication = rig.store_handoff(reservation, handoff, Arc::new(Production));
+        let (event, recording) = incomplete(publication);
+        assert_eq!(event.failure_cause, "unknown reason");
+        assert_eq!(recording.findings().errors().next(), None);
+        let contents = recording.contents();
+        let stored = contents.recording.text("failure_cause");
+        assert_eq!(stored, Some("unknown reason"));
+        let loss = "capture incomplete: unknown reason".to_owned();
+        assert!(contents.losses.as_ref().unwrap().contains(&loss));
+        assert_images(&recording, ONE, &[0, 1, 2], PixelFormat::Mono8);
+    }
 }
 
 #[test]
