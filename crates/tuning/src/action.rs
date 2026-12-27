@@ -71,10 +71,10 @@ pub enum CameraTask {
     Resume,
     /// Start images with an empty history and forget all requests for recordings.
     ///
-    /// Call [`ready`](crate::Tuning::ready) when the history is full and no key is half
-    /// read, or [`restart_failed`](crate::Tuning::restart_failed). If the operator
-    /// unlocks the settings before that, the images go on, and a failure still has to be
-    /// reported.
+    /// Call [`ready`](crate::Tuning::ready) when the history is full and Front GPI0 has
+    /// its first sample, if it is used. Or call
+    /// [`restart_failed`](crate::Tuning::restart_failed). If the operator unlocks the
+    /// settings before that, the images go on, and a failure still has to be reported.
     Restart,
 }
 

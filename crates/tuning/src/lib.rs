@@ -67,7 +67,15 @@
 //! **Images and recordings**
 //!
 //! - Ask [`Tuning::may_record`] for every request, with the time at which it was detected
-//!   and not at which it is handled.
+//!   and not at which it is handled. Both times come from the monotonic clock of the host.
+//! - So nothing has to wait for a key that is half read when [`Tuning::ready`] is called.
+//!   A request of the keyboard has the time of the first byte, which is not later than the
+//!   call, and is refused. The same holds for a level of Front GPI0 that has not lasted for
+//!   the debounce time. But the input needs its first sample before, because a change
+//!   before that cannot be noticed.
+//! - Take the time for [`Tuning::ready`] when it is called. A key counts from the moment
+//!   at which the recorder reads it. If the thread of the keyboard gets no processor time,
+//!   a key that was pressed just before that moment can count as a later one.
 //! - Describe a recording with [`Tuning::current`] as it is when the recording is accepted.
 //! - [`CameraTask::Restart`] empties the history and forgets every request from before.
 //! - If the operator unlocks the settings while the history is filled, the images go on.
