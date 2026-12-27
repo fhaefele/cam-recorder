@@ -1,6 +1,6 @@
 use crate::{
     clip::Clip,
-    identity::{ContentKey, FileIdentity},
+    identity::{AlignmentKey, ContentKey, FileIdentity},
 };
 use cam_recorder_recording::FileState;
 use std::{
@@ -16,8 +16,9 @@ const MAX_FAILURES: usize = 512;
 
 const MOVED: &str = "the file of this recording was deleted, moved or renamed";
 const REPLACED: &str = "another file has replaced this recording. It is listed as a new one";
+const REALIGNED: &str = "the images of this recording belong together differently since the log of its session changed. It is listed as a new one";
 
-/// Stands for one content of one file and is never used again.
+/// Stands for one content of one file with one alignment and is never used again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RecordingId(pub u64);
 
@@ -86,6 +87,8 @@ struct Entry {
     id: RecordingId,
     /// What the ID stands for since the file could be opened for the first time.
     content: Option<ContentKey>,
+    /// The only one that the ID had so far. It can come later, with the log.
+    alignment: Option<AlignmentKey>,
     file: Found,
     /// Stays listed if the file disappears.
     is_explicit: bool,
@@ -217,6 +220,7 @@ impl Entries {
                 }
                 // Somebody wrote to the file and hid it.
                 (entry.id, self.last_id) = (next_id, next_id.0);
+                entry.alignment = None;
                 Err(REPLACED.into())
             }
             // It stays pending and is tried again.
@@ -231,6 +235,27 @@ impl Entries {
             (None, Ok(_)) => Err(REPLACED.into()),
             (None, Err(problem)) => Err(problem),
         }
+    }
+
+    /// Fails if somebody can know other positions of the images by this ID. Then
+    /// the recording gets a new one.
+    pub(super) fn align(
+        &mut self,
+        id: RecordingId,
+        alignment: Option<AlignmentKey>,
+    ) -> Result<(), String> {
+        let entry = self.all.iter_mut().find(|entry| entry.id == id);
+        let (Some(entry), Some(alignment)) = (entry, alignment) else {
+            return Ok(());
+        };
+        let known = entry.alignment.replace(alignment);
+        if known.is_none_or(|known| known == alignment) {
+            return Ok(());
+        }
+        self.last_id += 1;
+        entry.id = RecordingId(self.last_id);
+        self.close(id);
+        Err(REALIGNED.into())
     }
 
     /// Compares an entry with the file at its path. An ID that somebody can know
@@ -261,6 +286,7 @@ impl Entries {
         Entry {
             id: RecordingId(self.last_id),
             content: None,
+            alignment: None,
             file,
             is_explicit,
             state: EntryState::Pending,
@@ -294,13 +320,16 @@ impl Entries {
     }
 
     /// Does nothing if the recording was closed and forgotten since it was opened.
-    /// If it is open already, that copy stays, because it can have been renewed.
+    /// If it is open already, that copy stays, because it can have been renewed,
+    /// unless only the other one is aligned.
     pub(super) fn keep_open(&mut self, id: RecordingId, clip: &Arc<Clip>) {
         if self.entry(id).is_none() {
             return;
         }
         let open = self.open.iter().position(|(open, _)| *open == id);
         let kept = open.map(|index| self.open.remove(index));
+        let kept =
+            kept.filter(|(_, open)| open.usual_order().is_some() || clip.usual_order().is_none());
         self.open
             .push(kept.unwrap_or_else(|| (id, Arc::clone(clip))));
         while self.open.len() > MAX_OPEN {

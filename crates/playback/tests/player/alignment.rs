@@ -1,5 +1,5 @@
 use crate::{
-    browser::Browser,
+    browser::{Browser, Picture},
     synthetic::{Camera, PERIOD_NS, Recording},
 };
 use serde_json::json;
@@ -208,6 +208,52 @@ fn a_readout_time_that_contradicts_the_rate_of_its_camera_is_no_evidence() {
     assert!(error.contains("longer than the period"), "{error}");
 }
 
+/// The rates fit the exposure as well, so they prove no readout time.
+#[test]
+fn equal_cameras_are_compared_even_if_a_wrong_readout_time_fits_the_rate() {
+    let camera = |slot, exposure_us, late_ns| {
+        let mut camera = Camera::new(slot, 0..2);
+        (camera.exposure_us, camera.readout_us) = (exposure_us, 300.0);
+        for frame in &mut camera.frames {
+            frame.late_ns = late_ns;
+        }
+        camera
+    };
+    let mut recording = Recording::new(vec![camera(1, 30.0, 150_000), camera(2, 4717.0, 0)]);
+    recording.pre = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let log = recording.log(&path);
+    let readout = |time: &str| format!("\"sensor_readout_time_us\":{time}");
+    let last = log.rfind(&readout("300.0")).unwrap();
+    let wrong = log[last..].replacen(&readout("300.0"), &readout("4980.0"), 1);
+    let log_path = directory.path().join("runtime.jsonl");
+    fs::write(&log_path, log[..last].to_owned() + &wrong).unwrap();
+    let described = Browser::of_files(&[&path]).recording();
+    assert!(described["alignment"].is_null(), "{described}");
+    fs::write(&log_path, log).unwrap();
+    let described = Browser::of_files(&[&path]).recording();
+    assert_eq!(described["alignment"], "timestamps");
+}
+
+/// The rate is rounded, so the period of a camera at its limit can seem shorter
+/// than its readout.
+#[test]
+fn a_readout_time_can_be_as_long_as_the_period() {
+    let aligned = |readout_us: f64| {
+        let mut recording = Recording::simple(0);
+        for camera in &mut recording.cameras {
+            camera.readout_us = readout_us;
+        }
+        let (_directory, browser) = written(&recording);
+        browser.recording()["alignment"] == "timestamps"
+    };
+    assert!(aligned(5000.0));
+    assert!(aligned(5000.9));
+    assert!(!aligned(5001.1));
+}
+
 /// Its images cannot be paired, so nobody knows whether its trigger was the
 /// earliest one.
 #[test]
@@ -386,6 +432,26 @@ fn a_frame_number_without_a_reason_is_no_evidence() {
 }
 
 /// One changed bit makes camera 2 seem almost a whole period late.
+/// It says that a frame is missing before the second one, not before the last.
+#[test]
+fn an_earlier_loss_cannot_explain_a_later_jump() {
+    let mut recording = Recording::new(vec![Camera::new(1, 1..11), Camera::new(2, 0..10)]);
+    let frames = &mut recording.cameras[1].frames;
+    (frames[0].is_lost, frames[0].has_no_id) = (true, true);
+    (frames[8].late_ns, frames[9].late_ns) = (5_050_000, 5_000_000);
+    frames[9].id_error = 1;
+    let (_directory, browser) = written(&recording);
+    let id = browser.recording()["recording_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shown = browser.frame(&id, 9, "timestamps");
+    let wrong = recording.cameras[1].samples(0, 9);
+    let is_shown = |picture: Picture| picture.samples == wrong;
+    let problem = shown.map(|shown| shown.picture(1).is_ok_and(is_shown));
+    assert_ne!(problem, Ok(true));
+}
+
 #[test]
 fn an_exposure_time_that_something_else_contradicts_is_no_evidence() {
     let mut recording = Recording::simple(0);

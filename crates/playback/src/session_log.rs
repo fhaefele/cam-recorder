@@ -90,14 +90,17 @@ impl Configured {
         is_current.then_some((self.hardware.get(id)?.get("camera")?, false))
     }
 
-    /// Whether a camera of the same model with the same region and format needs
-    /// another time to read out its sensor.
+    /// Whether a camera of the same model with the same format and image size needs
+    /// another time to read out its sensor. Where the region lies does not matter,
+    /// because the time depends on the number of its lines.
     fn has_other_readout(&self, camera: &Value) -> bool {
         let mut others = self.hardware.values().map(|other| &other["camera"]);
         others.any(|other| {
-            let is_same = |key: &&str| other[*key] == camera[*key];
-            ["model", "roi", "pixel_format"].iter().all(is_same)
-                && !is_same(&"sensor_readout_time_us")
+            let is_same = |name| other.pointer(name) == camera.pointer(name);
+            ["/model", "/pixel_format", "/roi/2", "/roi/3"]
+                .into_iter()
+                .all(is_same)
+                && !is_same("/sensor_readout_time_us")
         })
     }
 
@@ -140,7 +143,7 @@ pub(crate) fn readout_times_us(path: &Path, contents: &Contents) -> Result<Vec<f
             if !is_confirmed(hardware, time)? && configured.has_other_readout(hardware) {
                 return Err("the sensor readout time differs from that of an equal camera".into());
             }
-            if period_us.is_some_and(|period| time > period) {
+            if period_us.is_some_and(|period| time > period + ROUNDING_US) {
                 return Err("the sensor readout time is longer than the period".into());
             }
             match configured.contradiction(id, settings) {
@@ -240,7 +243,7 @@ fn readout_time_us(hardware: &Value, settings: &Attributes) -> Result<f64, Strin
 
 /// Compares the readout time with the maximum rate of the camera, which depends
 /// either on it or on the exposure, whatever takes longer. Fails if neither
-/// explains the rate. Says whether it was the readout time.
+/// explains the rate. Says whether only the readout time does.
 fn is_confirmed(hardware: &Value, readout_us: f64) -> Result<bool, String> {
     let maximum_hz = hardware["maximum_acquisition_rate_hz"].as_f64();
     let maximum_hz = maximum_hz.filter(|rate| rate.is_finite() && *rate > 0.0);
@@ -248,11 +251,11 @@ fn is_confirmed(hardware: &Value, readout_us: f64) -> Result<bool, String> {
         / maximum_hz.ok_or(
             "the session log has no maximum rate that the sensor readout time can be compared with",
         )?;
-    if (shortest_us - readout_us).abs() <= ROUNDING_US {
-        return Ok(true);
-    }
     let exposure_us = hardware["exposure_us"].as_f64();
     let is_exposure = exposure_us.is_some_and(|time| PAUSE_US.contains(&(shortest_us - time)));
+    if (shortest_us - readout_us).abs() <= ROUNDING_US {
+        return Ok(!is_exposure);
+    }
     if is_exposure && readout_us < shortest_us {
         return Ok(false);
     }
@@ -366,6 +369,25 @@ mod tests {
             changed[key] = value;
             assert!(readout_time_us(&changed, settings).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn cameras_are_equal_wherever_their_regions_lie() {
+        let camera = |roi: [i64; 4], readout_us: f64| {
+            json!({"camera": {"model": "x", "pixel_format": "Mono8", "roi": roi,
+                              "sensor_readout_time_us": readout_us}})
+        };
+        let is_other = |roi, readout_us| {
+            let cameras = json!({"a": camera([0, 0, 7, 5], 50.0), "b": camera(roi, readout_us)});
+            let configured = Configured {
+                hardware: cameras.as_object().unwrap().clone(),
+                ..Configured::default()
+            };
+            configured.has_other_readout(&cameras["b"]["camera"])
+        };
+        assert!(is_other([16, 8, 7, 5], 40.0));
+        assert!(!is_other([16, 8, 7, 5], 50.0));
+        assert!(!is_other([0, 0, 7, 4], 40.0));
     }
 
     /// Settings can be changed while the cameras run. A request keeps those that it

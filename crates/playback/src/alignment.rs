@@ -114,7 +114,7 @@ pub struct CameraFrames {
 }
 
 /// What a camera has at a position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cell {
     Image(u64),
     /// The camera has no image of this pulse.
@@ -124,7 +124,7 @@ pub enum Cell {
 }
 
 /// The images of all cameras by pulse.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Alignment {
     first: Option<i64>,
     cameras: Vec<Vec<Cell>>,

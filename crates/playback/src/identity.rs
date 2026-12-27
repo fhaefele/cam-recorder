@@ -1,6 +1,6 @@
 //! What stays the same if a file or a recording gets another name.
 
-use crate::transfer_times::Observed;
+use crate::{alignment::Alignment, transfer_times::Observed};
 use cam_recorder_recording::Recording;
 use std::{
     fmt::{self, Write},
@@ -22,8 +22,7 @@ impl FileIdentity {
 
 /// Tells recordings apart by everything that they say about themselves, such as
 /// the request, its time and the numbers and transfer times of all frames, and by
-/// what contradicts these. Two with the same key have the same alignment. Samples
-/// do not count.
+/// what contradicts these. Samples do not count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContentKey(u64);
 
@@ -38,6 +37,19 @@ impl ContentKey {
         // The sink takes everything.
         let _ = write!(hashed, "{contents:?}");
         Self(hashed.0.finish())
+    }
+}
+
+/// Tells the alignments of a recording apart, which also depend on the log of its
+/// session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AlignmentKey(u64);
+
+impl AlignmentKey {
+    pub(crate) fn of(alignment: &Alignment) -> Self {
+        let mut hasher = DefaultHasher::new();
+        alignment.hash(&mut hasher);
+        Self(hasher.finish())
     }
 }
 

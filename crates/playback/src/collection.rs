@@ -121,7 +121,9 @@ impl Collection {
         };
         let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
         let clip = Arc::new(clip.with_new_log(&path));
-        lock(&self.entries).renew(id, &clip);
+        let mut entries = lock(&self.entries);
+        entries.align(id, clip.alignment())?;
+        entries.renew(id, &clip);
         Ok(clip)
     }
 
@@ -157,6 +159,7 @@ impl Collection {
         let mut entries = lock(&self.entries);
         entries.settle(id, found, file)?;
         let clip = clip?;
+        entries.align(id, clip.alignment())?;
         entries.keep_if_room(id, &clip);
         Ok(clip)
     }

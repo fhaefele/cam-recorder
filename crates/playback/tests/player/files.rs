@@ -3,6 +3,7 @@ use crate::{
     synthetic::{Camera, Recording},
 };
 use cam_recorder_playback::{Collection, Directory, Sources};
+#[cfg(unix)]
 use cam_recorder_web::Method;
 use std::{
     collections::HashMap,
@@ -331,6 +332,100 @@ fn a_request_from_before_the_log_does_not_take_the_alignment_back() {
     assert!(collection.clip(id).unwrap().usual_order().is_some());
 }
 
+/// It was closed when the log arrived, and an older request opened it again.
+#[test]
+fn an_aligned_copy_replaces_an_open_one_without_an_alignment() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = ["a.h5", "b.h5", "c.h5"].map(|name| directory.path().join(name));
+    for (shade, path) in (1..).zip(&paths) {
+        Recording::simple(shade).write(path);
+    }
+    let collection = Collection::open(Sources {
+        files: paths.to_vec(),
+        ..Sources::default()
+    });
+    let collection = collection.unwrap();
+    let ids: Vec<_> = collection
+        .overview()
+        .recordings
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    collection.select(ids[1]).unwrap();
+    let old = collection.clip(ids[2]).unwrap();
+    let log = Recording::simple(3).log(&paths[2]);
+    fs::write(directory.path().join("runtime.jsonl"), log).unwrap();
+    let new = collection.clip_with_log(ids[2]).unwrap();
+    assert!(new.usual_order().is_some());
+    collection.keep_open(ids[2], &old);
+    collection.keep_open(ids[2], &new);
+    assert!(collection.clip(ids[2]).unwrap().usual_order().is_some());
+}
+
+/// Somebody can still have the positions of the earlier log.
+#[test]
+fn a_recording_that_another_log_aligns_differently_is_another_one() {
+    let mut other = Camera::new(3, 0..10);
+    (other.height, other.readout_us, other.exposure_us) = (3, 2000.0, 1000.0);
+    for frame in &mut other.frames {
+        frame.late_ns = 200_000;
+    }
+    let cameras = vec![Camera::new(1, 1..11), Camera::new(2, 1..11), other];
+    let recording = Recording::new(cameras);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("session").join("a.h5");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    recording.write_with_log(&path);
+    let paths = ["b.h5", "c.h5"].map(|name| directory.path().join(name));
+    for path in &paths {
+        Recording::simple(1).write(path);
+    }
+    let browser = Browser::of_files(&[&path, &paths[0], &paths[1]]);
+    let id = |name| browser.ids(name).remove(0);
+    let old = id("a.h5");
+    let samples = |id: &str| {
+        let shown = browser.frame(id, 1, "timestamps")?;
+        shown.picture(0).map(|picture| picture.samples)
+    };
+    let before = samples(&old).unwrap();
+    let close = || {
+        for name in ["b.h5", "c.h5"] {
+            browser.select(&id(name)).unwrap();
+        }
+    };
+    let log_path = path.with_file_name("runtime.jsonl");
+    let log = fs::read_to_string(&log_path).unwrap();
+    let time = log.rfind("\"sensor_readout_time_us\":2000.0").unwrap();
+    let changed = log[..time].to_owned() + &log[time..].replacen("2000.0", "1999.0", 1);
+
+    // Without a log nothing is shown, and the same one gives the same positions.
+    for log in ["", &log] {
+        fs::write(&log_path, log).unwrap();
+        close();
+        assert_eq!(samples(&old).is_ok(), !log.is_empty());
+    }
+    assert_eq!(samples(&old), Ok(before.clone()));
+
+    for goes_through_nothing in [false, true] {
+        let known = id("a.h5");
+        let before = samples(&known).unwrap();
+        if goes_through_nothing {
+            fs::write(&log_path, "").unwrap();
+            close();
+            assert!(samples(&known).is_err());
+            fs::write(&log_path, &log).unwrap();
+            assert!(browser.select(&known).is_err());
+        } else {
+            fs::write(&log_path, &changed).unwrap();
+            close();
+        }
+        assert!(samples(&known).is_err());
+        let new = id("a.h5");
+        assert_ne!(new, known);
+        assert!(samples(&new).is_ok_and(|now| now != before));
+    }
+}
+
 /// Another tab plays a file that nobody can open again.
 #[cfg(unix)]
 #[test]
@@ -352,6 +447,20 @@ fn a_request_without_images_closes_no_other_recording() {
     let fields = [("recording_id", ids[2].as_str())];
     let described = browser.json(Method::Get, "/api/recording", &fields);
     assert_eq!(described.unwrap()["recording_id"], *ids[2]);
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
+
+    // Its images would, but nobody draws them.
+    let list = browser.list();
+    let ask = |id: &str| {
+        let collection = list["collection_id"].as_str().unwrap();
+        let place = [("position", "1"), ("alignment", "recorded")];
+        let fields = [[("collection_id", collection), ("recording_id", id)], place].concat();
+        browser.send(Method::Get, "/api/frame", &fields)
+    };
+    let others = [0; 4].map(|_| ask(&ids[0]));
+    assert!(others.iter().all(|response| response.status() == 200));
+    assert_eq!(ask(&ids[2]).status(), 503);
+    drop(others);
     assert_eq!(shade(&browser, &ids[1]), Ok(2));
 
     // Its images need the place.

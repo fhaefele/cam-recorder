@@ -2,7 +2,7 @@
 
 use crate::{
     alignment::{Alignment, Cell, align},
-    identity::ContentKey,
+    identity::{AlignmentKey, ContentKey},
     render::{self, Size},
     session_log,
     transfer_times::{self, Observed},
@@ -244,6 +244,14 @@ impl Clip {
 
     pub(crate) fn content(&self) -> ContentKey {
         self.content
+    }
+
+    /// Nothing if the images could not be aligned.
+    pub(crate) fn alignment(&self) -> Option<AlignmentKey> {
+        match self.positions(Order::Timestamps) {
+            Ok(Positions::Timestamps(alignment)) => Some(AlignmentKey::of(alignment)),
+            _ => None,
+        }
     }
 
     pub(crate) fn file(&self) -> FileState {
