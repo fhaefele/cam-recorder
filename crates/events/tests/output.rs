@@ -7,13 +7,19 @@ use cam_recorder_events::{
     ShutdownRequested, StatusStream, StopReason, Stopped, Style, Validity, deliver_failure,
     deliver_report, usage_error_event,
 };
-use common::{RUN, Recorder, SESSION, event, events, log_with};
-use serde_json::{Value, json};
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use common::pipe;
+use common::{RUN, Recorder, SESSION, event, events, log_with, read_stream};
+use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+use std::io::Read;
+#[cfg(unix)]
 use std::{
     fs::File,
-    io::{self, Read, Seek, Write},
+    time::{Duration, Instant},
+};
+use std::{
+    io::{self, Write},
     num::NonZeroU64,
     slice,
 };
@@ -124,25 +130,16 @@ fn a_label_cannot_control_the_terminal() {
     assert_eq!(deliver(&failure), "Cannot open /data/a\\nb\\u{9b}2J\n");
 }
 
-/// Shows a session on regular files and returns stdout and stderr.
+/// Shows a session and returns stdout and stderr.
 fn show(
     status: impl FnOnce(StatusStream, StatusStream) -> RecordStatus,
     session: impl FnOnce(&mut RecordStatus),
 ) -> (String, String) {
-    let files = [(); 2].map(|()| tempfile::tempfile().unwrap());
-    let [output, errors] = files
-        .each_ref()
-        .map(|file| StatusStream::new(file.try_clone().unwrap()));
-    let mut status = status(output, errors);
+    let [(output, to_output), (errors, to_errors)] = [read_stream(), read_stream()];
+    let mut status = status(to_output, to_errors);
     session(&mut status);
     status.close();
-    let [output, errors] = files.map(|mut file: File| {
-        let mut text = String::new();
-        file.rewind().unwrap();
-        file.read_to_string(&mut text).unwrap();
-        text
-    });
-    (output, errors)
+    (output.join().unwrap(), errors.join().unwrap())
 }
 
 fn clip(number: usize) -> String {
@@ -1202,15 +1199,6 @@ fn stop_with(output: StatusStream) -> Duration {
     started.elapsed()
 }
 
-/// The size of an atomic write, and so of a line, differs between systems. The
-/// recorder runs on Linux.
-#[cfg(unix)]
-fn pipe() -> (io::PipeReader, StatusStream) {
-    let (reader, writer) = io::pipe().unwrap();
-    let writer = File::from(std::os::fd::OwnedFd::from(writer));
-    (reader, StatusStream::new(writer))
-}
-
 #[cfg(unix)]
 #[test]
 fn a_closed_or_full_stdout_does_not_reach_the_recording() {
@@ -1252,6 +1240,8 @@ fn a_stalled_client_gets_an_unbroken_beginning_and_delays_the_end_by_a_quarter_s
     });
 }
 
+/// The size of an atomic write, and so of a line, differs between systems. The
+/// recorder runs on Linux.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_pipe_gets_every_event_in_one_atomic_write() {
@@ -1503,11 +1493,26 @@ fn a_line_of_any_length_neither_delays_the_recording_nor_hides_the_failure() {
     assert!(errors.ends_with("(39999000 more bytes)\nRecording failed: no cameras\n"));
 
     let failure = Failure::new(Outcome::RecordingFailed, "Recording failed", long);
-    let (output, errors) = show(RecordStatus::json, |status| {
+    // A pipe would limit the length of an event.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let to_file = StatusStream::new(file.reopen().unwrap());
+    let to_file = |_, errors| RecordStatus::json(to_file, errors);
+    let (_, errors) = show(to_file, |status| {
         status.failed(&failure);
     });
-    assert!(errors.starts_with("Recording failed: \\u{1b}"));
-    assert!(errors.ends_with("(39990000 more bytes)\n"));
+    // If the disk is slow, another line says so, and the file grows later.
+    let told = errors.lines().next().unwrap();
+    assert!(told.starts_with("Recording failed: \\u{1b}"));
+    assert!(told.ends_with("(39990000 more bytes)"));
+    let started = std::time::Instant::now();
+    let output = loop {
+        let output = std::fs::read_to_string(file.path()).unwrap_or_default();
+        if output.ends_with('\n') {
+            break output;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
     let message = &json_lines(&output)[0]["message"];
     assert!(message.as_str().unwrap().ends_with("(39990000 more bytes)"));
 }
@@ -1559,18 +1564,14 @@ fn stderr_names_the_recordings_that_are_not_valid() {
 #[test]
 fn stderr_says_that_output_was_lost() {
     let account = |output: StatusStream| {
-        let mut errors = tempfile::tempfile().unwrap();
-        let status = RecordStatus::json;
-        let mut status = status(output, StatusStream::new(errors.try_clone().unwrap()));
+        let (errors, to_errors) = read_stream();
+        let mut status = RecordStatus::json(output, to_errors);
         // Not more events than can wait.
         show_all(&mut status, &session_with(&["valid"; 10]));
         let paths: Vec<_> = (1..=10).map(clip).collect();
         assert_eq!(status.finished(Some(RUN), &paths), Outcome::Ok);
         status.close();
-        let mut text = String::new();
-        errors.rewind().unwrap();
-        errors.read_to_string(&mut text).unwrap();
-        text
+        errors.join().unwrap()
     };
     in_time(move || {
         let (reader, output) = pipe();
@@ -1603,10 +1604,7 @@ fn stderr_says_that_output_was_lost() {
 
         // Nobody expects these.
         assert_eq!(account(StatusStream::disabled()), "");
-        assert_eq!(
-            account(StatusStream::new(tempfile::tempfile().unwrap())),
-            ""
-        );
+        assert_eq!(account(read_stream().1), "");
     });
 }
 
@@ -1615,16 +1613,12 @@ fn stderr_says_that_output_was_lost() {
 #[test]
 fn the_last_event_says_that_stderr_was_lost() {
     let last = |errors: StatusStream, result: &str| {
-        let output = tempfile::tempfile().unwrap();
-        let mut read = output.try_clone().unwrap();
-        let mut status = RecordStatus::json(StatusStream::new(output), errors);
+        let (text, output) = read_stream();
+        let mut status = RecordStatus::json(output, errors);
         show_all(&mut status, &session_with(&[result]));
         status.finished(Some(RUN), &[clip(1)]);
         status.close();
-        let mut text = String::new();
-        read.rewind().unwrap();
-        read.read_to_string(&mut text).unwrap();
-        let last = json_lines(&text).pop().unwrap();
+        let last = json_lines(&text.join().unwrap()).pop().unwrap();
         assert_eq!(last["event"], "finished");
         last["stderr_incomplete"].clone()
     };
@@ -1658,25 +1652,20 @@ fn the_last_event_says_that_stderr_was_lost() {
         assert_eq!(error["stderr_incomplete"], true);
 
         // Only lines of the camera library are missing.
-        let output = tempfile::tempfile().unwrap();
-        let mut read = output.try_clone().unwrap();
-        let mut status = RecordStatus::json(StatusStream::new(output), StatusStream::new(full()));
+        let (text, output) = read_stream();
+        let mut status = RecordStatus::json(output, StatusStream::new(full()));
         status.camera_output("board 0 opened\n");
         show_all(&mut status, &session_with(&["valid"]));
         status.finished(Some(RUN), &[clip(1)]);
         status.close();
-        let mut text = String::new();
-        read.rewind().unwrap();
-        read.read_to_string(&mut text).unwrap();
-        let finished = json_lines(&text).pop().unwrap();
+        let finished = json_lines(&text.join().unwrap()).pop().unwrap();
         assert_eq!(finished["event"], "finished");
         assert_eq!(finished["stderr_incomplete"], Value::Null);
 
         // Nothing is missing if there was nothing to say, or nobody to hear it.
         assert_eq!(last(StatusStream::new(full()), "valid"), Value::Null);
         assert_eq!(last(StatusStream::disabled(), "invalid"), Value::Null);
-        let file = StatusStream::new(tempfile::tempfile().unwrap());
-        assert_eq!(last(file, "invalid"), Value::Null);
+        assert_eq!(last(read_stream().1, "invalid"), Value::Null);
     });
 }
 
