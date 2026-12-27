@@ -1,10 +1,11 @@
 use cam_recorder_camera_protocol::{
-    BoardConnection, BoardFacts, CameraLimits, CameraState, CurrentSettings, FoundCamera,
-    Inventory, PciLink, SettingRange, SettingRanges, TriggerRouting,
+    BOARD_MODELS, BoardConnection, BoardFacts, CAMERA_MODEL, CameraLimits, CameraState,
+    CurrentSettings, FoundCamera, Inventory, PciLink, SettingRange, SettingRanges, TriggerRouting,
 };
+use cam_recorder_config::Hardware;
 use cam_recorder_model::PixelFormat;
 
-use crate::readout_us;
+use crate::{TOLERANCE, readout_us};
 
 const WIDTH: u64 = 2448;
 const HEIGHT: u64 = 2048;
@@ -19,8 +20,8 @@ pub fn inventory() -> Inventory {
     Inventory {
         board: BoardFacts {
             serial: "synthetic-board".to_owned(),
-            model: "simulated".to_owned(),
-            applet: "simulated".to_owned(),
+            model: BOARD_MODELS[0].to_owned(),
+            applet: Hardware::APPLET.to_owned(),
             sdk_version: "0.0".to_owned(),
         },
         connection: Some(BoardConnection {
@@ -39,12 +40,13 @@ fn camera(connector: u8) -> FoundCamera {
             lowest,
             highest,
             step,
+            tolerance: TOLERANCE,
         })
     };
     let (width, height) = (WIDTH as f64, HEIGHT as f64);
     FoundCamera {
         serial: format!("synthetic-{connector}"),
-        model: "simulated".to_owned(),
+        model: CAMERA_MODEL.to_owned(),
         connector,
         channel: connector - 1,
         link: Ok("simulated".to_owned()),

@@ -159,6 +159,9 @@ impl<G: FrameGrabber> Reader<'_, G> {
             lowest: number(limits.min),
             highest: number(limits.max),
             step: limits.increment.map(number),
+            tolerance: parameter
+                .tolerance()
+                .map_or(0.0, |allowed| allowed.absolute),
         })
     }
 }

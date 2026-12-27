@@ -285,6 +285,7 @@ fn inventory() -> Inventory {
             lowest: number,
             highest: number + 1.0,
             step,
+            tolerance: number / 8.0,
         })
     };
     let state = CameraState {
@@ -429,7 +430,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (11, 8_985_004_576_502_068_391, 14_812_247_098_572_024_017),
+        (12, 9_347_043_034_965_025_914, 3_263_291_890_417_493_615),
         "{structure}"
     );
 }

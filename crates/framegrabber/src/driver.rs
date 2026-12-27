@@ -13,7 +13,7 @@ use basler_framegrabber::{
 use cam_recorder_camera_process::{CameraDriver, OpenFailure, SHORT_RUN_LIMIT};
 use cam_recorder_camera_protocol::{
     CAMERA_MODEL, CameraError, CameraFacts, CameraLimits, Discovery, OpenRequest, Opened,
-    ReleaseReport, RequestedCamera, check_camera_model, driver_buffers,
+    ReleaseReport, RequestedCamera, board_serial, check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Hardware, TimingLimit};
 use cam_recorder_images::ImageShape;
@@ -227,9 +227,9 @@ impl<I: Installation> Driver<I> {
         };
         let layout = request.slot_layout(&opened.applied);
         let layout = layout.ok_or_else(|| CameraError::failed("the images are too large"))?;
-        let images = layout.shapes().map(|(_, shape)| shape);
+        let images: Vec<_> = layout.shapes().map(|(_, shape)| shape).collect();
         connection
-            .check(images, request.hardware.frame_rate_hz)
+            .check(&images, request.hardware.frame_rate_hz)
             .map_err(CameraError::failed)?;
         opened.warnings.extend(connection.warning());
         Ok(())
@@ -294,13 +294,6 @@ impl Channels {
     }
 }
 
-/// The library compares it without case, and reports it without a prefix.
-fn board_serial(configured: &str) -> String {
-    let last = configured.split_whitespace().next_back();
-    let serial = last.unwrap_or_default().to_lowercase();
-    serial.strip_prefix("sn_").unwrap_or(&serial).to_owned()
-}
-
 /// All requested cameras in the order of their names.
 fn connected<'a>(
     grabber: &impl FrameGrabber,
@@ -333,17 +326,6 @@ fn inspect(
 ) -> Result<CameraFacts, CameraError> {
     let limits = limits(grabber, channel, applied.settings.exposure_time_us);
     let limits = limits.map_err(|error| channels.error(error))?;
-    for (value, setting) in [
-        (limits.sensor_hz, RESULTING_ACQUISITION_FRAME_RATE.name()),
-        (limits.link_hz, RESULTING_TRANSFER_FRAME_RATE.name()),
-        (limits.readout_us, SENSOR_READOUT_TIME.name()),
-    ] {
-        if !value.is_finite() || value <= 0.0 {
-            return Err(CameraError::failed(format_args!(
-                "{name} reports the unusable {setting} {value}"
-            )));
-        }
-    }
     limits
         .check(name, frame_rate_hz)
         .map_err(CameraError::failed)?;

@@ -579,6 +579,10 @@ fn a_search_reads_all_cameras_and_changes_none() {
     ] {
         assert_eq!(shown(range), (lowest, lowest + 5.0, None));
     }
+    let allowed = |range: &Fact<SettingRange>| range.as_ref().unwrap().tolerance;
+    let expected = p::BLACK_LEVEL.tolerance().unwrap().absolute;
+    assert_eq!(allowed(&ranges.black_level), expected);
+    assert_eq!(allowed(&ranges.offset_x), 0.0);
     let expected = TriggerRouting {
         area_trigger_mode: Ok("Generator".to_owned()),
         link_trigger_source: Ok("0".to_owned()),
