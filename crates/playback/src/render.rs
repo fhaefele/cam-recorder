@@ -24,12 +24,12 @@ const ADJUSTED_BYTES_PER_PIXEL: u64 = 19;
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
 /// The images of all cameras at one position as PNG files, or why one cannot be
-/// read. Each camera has its own thread.
+/// read. `reductions` has one for each camera. Each camera has its own thread.
 pub(crate) fn images(
     clip: &Clip,
     cells: &[Cell],
     settings: &Settings,
-    reduction: Reduction,
+    reductions: &[Reduction],
 ) -> Vec<Result<Option<Vec<u8>>, String>> {
     let render = |(camera, cell): (usize, &Cell)| {
         let Cell::Image(image) = *cell else {
@@ -39,6 +39,7 @@ pub(crate) fn images(
         let samples = clip.read_image(camera, image).map_err(|problem| {
             format!("stored image {image}, counted from 0, cannot be read: {problem}")
         })?;
+        let reduction = reductions[camera];
         let camera = &clip.cameras()[camera];
         let image = Image {
             width: camera.width as usize,
