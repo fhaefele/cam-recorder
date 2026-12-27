@@ -93,6 +93,7 @@ mod tests {
             method: Method::Get,
             path: path.into(),
             query: Default::default(),
+            body: Vec::new(),
         }
     }
 
