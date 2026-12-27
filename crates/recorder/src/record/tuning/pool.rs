@@ -248,7 +248,7 @@ mod tests {
     use cam_recorder_camera_protocol::{BoardFacts, CameraFacts};
     use cam_recorder_config::{CameraReadback, DeclaredSession, Readback};
     use cam_recorder_images::CameraPool;
-    use cam_recorder_model::CameraName::Camera1;
+    use cam_recorder_model::CameraName::{Camera1, Camera2};
     use std::{os::unix::net::UnixStream, path::Path};
 
     struct Machine {
@@ -279,6 +279,8 @@ pixel_format = "Mono8"
 exposure_time_us = 1000
 [camera1]
 hardware_id = "left"
+[camera2]
+hardware_id = "right"
 [recording]
 directory = "recordings"
 pre_trigger_frames = 1
@@ -316,11 +318,23 @@ enabled = true
             },
             board_hz: None,
             generator: Camera1,
-            cameras: [(Camera1, camera)].into(),
+            cameras: [
+                (
+                    Camera2,
+                    CameraFacts {
+                        serial: "right".into(),
+                        connector: 2,
+                        channel: 1,
+                        ..camera.clone()
+                    },
+                ),
+                (Camera1, camera),
+            ]
+            .into(),
             applied: Readback {
                 frame_rate_hz: 200.0,
                 pulse_width_us: 12.0,
-                cameras: [("left".into(), values)].into(),
+                cameras: [("left".into(), values.clone()), ("right".into(), values)].into(),
             },
             warnings: vec![],
         };
@@ -339,7 +353,7 @@ enabled = true
         let mut job = fixture();
         let old = job.old.as_ref().unwrap().id();
         let (budget, _) = job.budget().unwrap();
-        assert_eq!(budget.acquisition_buffer_bytes, 30 * 80 * 60);
+        assert_eq!(budget.acquisition_buffer_bytes, 2 * 30 * 80 * 60);
         assert!(budget.preview_worker_bytes > 0);
         let mut machine = Machine {
             disk: budget.disk_total_bytes as u64,
@@ -347,7 +361,7 @@ enabled = true
         };
         let file = budget.recording_file_bytes as u64;
         let stop = AtomicBool::new(false);
-        let refused = |job: &mut Job, machine, file| {
+        let refused = |job: &mut Job, machine: &Machine, file| {
             let Err(Failure::Refused(reason)) = job.replace(&stop, machine, Some(file)) else {
                 panic!("expected an ordinary resource refusal");
             };
