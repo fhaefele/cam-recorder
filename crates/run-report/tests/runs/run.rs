@@ -65,7 +65,9 @@ front_gpio_enabled = false
         12 + revision
     );
     let declared = DeclaredSession::parse(text.as_bytes()).unwrap();
-    let session = declared.with_directory(Path::new("/data")).unwrap();
+    // Absolute on the system that runs the tests.
+    let directory = if cfg!(windows) { r"C:\data" } else { "/data" };
+    let session = declared.with_directory(Path::new(directory)).unwrap();
     Settings {
         toml: session.effective_toml().to_owned(),
         json: session.canonical_json().to_owned(),
