@@ -1029,6 +1029,25 @@ fn a_session_that_lacks_a_proof_is_no_success() {
     );
 }
 
+#[test]
+fn a_notice_in_a_cancelled_recovery_needs_its_own_stop() {
+    for (name, facts) in [
+        ("lifecycle", json!({"state": "hardware-ready"})),
+        ("trigger-eligibility", json!({"eligible": true})),
+    ] {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        recorder.fail();
+        recorder.restart();
+        recorder.emit(name, facts);
+        recorder.emit("recovery-cancelled", json!({}));
+        let events = recorder.end_closed().events;
+        assert_eq!(judge_log(&events), None, "{name}");
+        let events: Vec<_> = events.iter().filter_map(read).collect();
+        assert_eq!(judge(&events), None, "{name}, live");
+    }
+}
+
 /// Another thread can tell the operator later what the cameras did.
 #[test]
 fn a_late_notice_that_cameras_were_used_is_no_harm() {

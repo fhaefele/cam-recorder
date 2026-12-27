@@ -45,7 +45,7 @@ use std::{
 /// | `recovery-cancelled` | a recovery that has started | a reason of the operator | recovery `Cancelled`, which no fault changes |
 /// | `recovery-cancelled` | recovery `Fault` | a reason of the operator | the fault stays |
 /// | `recovery-cancelled` | | another reason | the session has failed, whatever follows |
-/// | `shutdown-complete` | cameras `Unopened` or `Stopped`, an `acquisition-stopped` if any event says that a camera was used, recovery none or `Cancelled` | output low and Frame Triggers stopped, or not opened if no event says that a camera was; no outstanding segments; the counts of the events | the last line |
+/// | `shutdown-complete` | cameras `Unopened` or `Stopped`, an `acquisition-stopped` if a notice says that a camera was used in this acquisition, recovery none or `Cancelled` | output low and Frame Triggers stopped, or not opened if no event says that a camera was; no outstanding segments; the counts of the events | the last line |
 ///
 /// The events of an accepted recording have their own table, see [`Recording`].
 /// A fault makes every recording of its acquisition doubtful that is accepted
@@ -79,8 +79,8 @@ pub(super) struct Run {
     cameras: Cameras,
     /// An event of the session speaks for open cameras.
     has_used_cameras: bool,
-    /// There was an `acquisition-stopped`.
-    has_stopped_cameras: bool,
+    /// A lifecycle or eligibility notice says this acquisition used cameras.
+    has_camera_notice: bool,
     recovery: Recovery,
     /// The operator can cancel a recovery only after it has started.
     is_recovering: bool,
@@ -185,7 +185,7 @@ impl Run {
             revisions: BTreeSet::from([0]),
             cameras: Cameras::Unopened,
             has_used_cameras: false,
-            has_stopped_cameras: false,
+            has_camera_notice: false,
             recovery: Recovery::None,
             is_recovering: false,
             is_restarting: false,
@@ -287,6 +287,7 @@ impl Run {
                 let next = self.acquisition.checked_add(1);
                 self.acquisition = restart.next_acquisition_index;
                 self.cameras = Cameras::Unopened;
+                self.has_camera_notice = false;
                 self.is_restarting = true;
                 self.is_faulty = false;
                 let is_due = self.recovery == Recovery::Closed;
@@ -367,7 +368,7 @@ impl Run {
             }
             EventBody::ShutdownComplete(shutdown) => self.end(shutdown),
             EventBody::TriggerEligibility(trigger) => {
-                self.has_used_cameras |= trigger.eligible;
+                self.has_camera_notice |= trigger.eligible;
                 Ok(())
             }
             EventBody::ResourcePreflight(_)
@@ -459,16 +460,16 @@ impl Run {
     fn pass(&mut self, lifecycle: &Lifecycle) -> Result<(), Conflict> {
         match lifecycle.state {
             LifecycleState::FrameTriggersStopped => {
-                self.has_used_cameras = true;
+                self.has_camera_notice = true;
             }
             LifecycleState::FrameTriggerStopFailed => {
-                self.has_used_cameras = true;
+                self.has_camera_notice = true;
                 self.troubles.shut_down_with(RUNNING.into());
             }
             LifecycleState::HardwareReady
             | LifecycleState::Armed
             | LifecycleState::CapturingPost
-            | LifecycleState::WriterBusy => self.has_used_cameras = true,
+            | LifecycleState::WriterBusy => self.has_camera_notice = true,
             // The cameras can still be closed.
             LifecycleState::Arming | LifecycleState::TuningDraining | LifecycleState::Other(_) => {}
         }
@@ -543,7 +544,6 @@ impl Run {
 
     fn stop_cameras(&mut self, stopped: &AcquisitionStopped) -> Result<(), Conflict> {
         self.has_used_cameras = true;
-        self.has_stopped_cameras = true;
         self.cameras = Cameras::Stopped;
         // Repeats the faults, or tells one that has no event of its own.
         let judged = match stopped.integrity_faults.first() {
@@ -560,11 +560,12 @@ impl Run {
     }
 
     fn end(&mut self, shutdown: &ShutdownComplete) -> Result<(), Conflict> {
-        if let Some(reason) = not_shut_down(&shutdown.stopped, self.has_used_cameras) {
+        let used = self.has_used_cameras || self.has_camera_notice;
+        if let Some(reason) = not_shut_down(&shutdown.stopped, used) {
             self.troubles.shut_down_with(reason);
         }
-        let has_ended = matches!(self.cameras, Cameras::Unopened | Cameras::Stopped)
-            && self.has_stopped_cameras == self.has_used_cameras;
+        let has_ended = self.cameras == Cameras::Stopped
+            || self.cameras == Cameras::Unopened && !self.has_camera_notice;
         // A session that reports trouble can have ended anywhere.
         fits(has_ended || self.troubles.first().is_some())?;
         self.confirm(&shutdown.summary)?;
