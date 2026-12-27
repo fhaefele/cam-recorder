@@ -1195,6 +1195,53 @@ fn the_next_gate_waits_for_a_report_and_a_live_input_and_rejects_an_old_key() {
 }
 
 #[test]
+fn recovery_waits_for_each_counter_even_when_they_take_turns() {
+    // The replacement starts near 370 ms. Its first report after history
+    // covers only one camera, and the next covers the other.
+    let done = play(&Story {
+        requests_ms: vec![650, 1050],
+        stop_ms: 1500,
+        troubles: vec![Trouble::Lose {
+            camera: 1,
+            pulse: 70,
+        }],
+        replacements: vec![vec![Trouble::Alternating { ms: 100 }]],
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(rejections(&done), [RejectionReason::NotArmed]);
+    assert_eq!(done.count("recovery-complete"), 1);
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+}
+
+#[test]
+fn a_counter_that_never_covers_the_new_history_forces_another_recovery() {
+    let done = play(&Story {
+        requests_ms: vec![1000, 1700],
+        stop_ms: 2100,
+        troubles: vec![Trouble::Lose {
+            camera: 1,
+            pulse: 70,
+        }],
+        replacements: vec![
+            vec![Trouble::Unreadable {
+                camera: 1,
+                ms: 100,
+                until_ms: 3000,
+            }],
+            vec![],
+        ],
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(rejections(&done), [RejectionReason::NotArmed]);
+    assert_eq!(done.count("recovery-started"), 2);
+    assert_eq!(done.count("recovery-complete"), 1);
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    assert_eq!(done.accepted[0].acquisition, 3);
+}
+
+#[test]
 fn an_unresponsive_writer_ends_recovery_despite_continuous_camera_messages() {
     let done = play(&Story {
         capacity: 1,

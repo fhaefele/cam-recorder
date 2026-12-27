@@ -267,7 +267,8 @@ impl Core {
     }
 
     /// Only when the camera queue is empty. Later groups keep refreshing the
-    /// history, but the counters need cover only its first full boundary.
+    /// history, but each counter only has to pass its first full boundary.
+    /// They can do so in different reports. Each has its own timeout.
     pub(super) fn reopen(&mut self) {
         let Some(at) = self.capture.history_at else {
             return;
@@ -277,7 +278,6 @@ impl Core {
             || !self.pulse.is_idle()
             || self.capture.last_pulses <= Some(at)
             || self.capture.counters.counted_until() <= Some(at)
-            || self.capture.counters.unread(&self.cameras).is_some()
         {
             return;
         }
