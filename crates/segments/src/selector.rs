@@ -597,9 +597,9 @@ impl<H> Selector<H> {
     /// them, they contradict the frames, and no segment that is not published yet is valid.
     ///
     /// Two equal readings are not enough. Pass counts only if whoever read them says that no
-    /// frame is on its way and that every frame is in them. Otherwise, and always after a
-    /// failed frame without a number, pass [`NoFinalCounts::Failed`]. Wrong counts that happen
-    /// to agree would prove a wrong segment.
+    /// frame is on its way and that every frame is in them. Otherwise pass
+    /// [`NoFinalCounts::Failed`]. Wrong counts that happen to agree would prove a wrong
+    /// segment.
     ///
     /// Counts of another acquisition or of other cameras change nothing, and the
     /// acquisition has not ended.

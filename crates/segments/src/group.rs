@@ -60,7 +60,8 @@ pub struct FailedFrame {
     /// and the next one is expected to have the number after the missing one.
     ///
     /// The driver may have had no frame at all. Then later ones do not fit their groups any
-    /// more, so end the acquisition with this group, and do not use the counts of its
+    /// more, so end the acquisition with this group. From here on nothing proves a segment
+    /// that is not proven yet, also not the counts of the
     /// [end](crate::Selector::end_acquisition).
     pub frame_id: Option<u64>,
     /// Like [`Frame::timestamp_ns`].

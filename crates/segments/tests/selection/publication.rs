@@ -369,6 +369,45 @@ fn a_frame_after_one_without_a_number_can_show_a_contradiction() {
     assert!(matches!(refusal, Err(NotCleared::Changed { .. })));
 }
 
+/// The driver reports a failed image where there was none. It makes up for a pulse that the
+/// camera has skipped, although every frame belongs to the pulse after its own.
+#[test]
+fn a_failed_image_without_a_number_proves_nothing() {
+    // Without readings the counts of the end agree. With them, the failed image comes so soon
+    // that no pulse seems to be skipped before it.
+    for (reads, delay) in [(false, 0), (true, -90)] {
+        let mut rig = Rig::unsettled(1, window(1, 1), 1, true, 50.0);
+        rig.skipped[0] = 1;
+        rig.reads = reads;
+        rig.settle();
+        rig.groups(1);
+        rig.trigger();
+        rig.groups(1);
+        assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+        rig.delays[0].push_back(delay);
+        let mut group = rig.next();
+        fail(&mut group, 0, DamageKind::FailedBuffer).frame_id = None;
+        let _ = rig.observe_group(group);
+        rig.skipped[0] = 0;
+        assert!(!rig.end());
+        let outcome = rig.publish().1;
+        assert!(!outcome.is_valid(), "{reads}");
+    }
+}
+
+/// The next image then has the first time that counts. It must not look like one that came
+/// before its pulse.
+#[test]
+fn a_time_that_went_back_after_a_failed_image_without_a_number_is_no_contradiction() {
+    let mut rig = Rig::unsettled(2, window(1, 1), 1, true, 50.0);
+    let mut group = rig.next();
+    fail(&mut group, 1, DamageKind::FailedBuffer).frame_id = None;
+    assert_eq!(rig.observe_group(group).faults.len(), 1);
+    let mut group = rig.next();
+    good(&mut group, 1).timestamp_ns = Some(DeviceNanos(1));
+    assert_eq!(rig.observe_group(group).faults, []);
+}
+
 /// Nobody knows which cameras its frames are from. So they neither prove the segment
 /// before it nor contradict the counts of the end.
 #[test]

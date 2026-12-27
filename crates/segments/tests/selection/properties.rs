@@ -191,6 +191,8 @@ struct Incidents {
     has_time: [bool; 4],
     /// Cameras with a frame that had a number.
     has_number: [bool; 4],
+    /// A failed frame had none.
+    is_unnumbered: bool,
     /// A camera did not answer a pulse, but numbers its frames as if it had.
     /// The first group with such a frame.
     skipped: Option<u64>,
@@ -497,6 +499,7 @@ impl Session {
                 None => (None, None, None),
             };
             incidents.has_number[camera] |= number.is_some();
+            incidents.is_unnumbered |= slot.is_some() && number.is_none();
             incidents.has_time[camera] |= time.is_some();
             if let Some(HostNanos(time)) = received {
                 incidents.received[camera] = time;
@@ -950,6 +953,8 @@ impl Session {
             SegmentOutcome::Valid => {
                 self.published.valid += 1;
                 assert!(is_spotless);
+                // The counts of the end alone prove nothing then.
+                assert!(incidents.was_read || !incidents.is_unnumbered);
                 let pre = expected.window.pre_trigger_frames() as usize;
                 for (camera, boundary) in segment
                     .cameras()

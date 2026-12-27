@@ -149,13 +149,17 @@ impl Pairing {
             Some(InvalidGroup::CameraCount { .. }) => &[],
             Some(InvalidGroup::ReceiveTime { .. }) | None => group.frames.as_slice(),
         };
-        let deliveries = frames.iter().zip(last_frames).map(|(frame, last)| {
+        let last = last_frames.iter().zip(&self.last_times);
+        let deliveries = frames.iter().zip(last).map(|(frame, (last, last_time))| {
             let frame = Facts::of(frame.as_ref()?);
+            // The run cannot see that a time went back behind one that it did not get.
+            let is_new = |time: &DeviceNanos| last_time.is_none_or(|last| *time > last);
             Some(Delivery {
                 // An unknown number belongs to a lost image, which is reported anyway. Its
-                // frame counts nevertheless.
+                // frame counts nevertheless. But there may have been none, so its time proves
+                // nothing, and without a time the counts of the end do not either.
                 number: frame.frame_id.or(last.next_id()).unwrap_or_default(),
-                timestamp_ns: frame.timestamp_ns,
+                timestamp_ns: frame.frame_id.and(frame.timestamp_ns).filter(is_new),
             })
         });
         let mut deliveries: Vec<_> = deliveries.collect();
