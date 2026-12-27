@@ -37,7 +37,7 @@ use std::{
 };
 use structure::{GroupBlocks, Link, Object, Origin, Reader};
 
-pub(crate) use chunks::{Chunk, Index, MAX_CHUNKS};
+pub(crate) use chunks::{Chunk, Index, Listed, MAX_CHUNKS};
 
 /// Members of all groups together. The recorder writes about 40 per camera.
 const MAX_MEMBERS: usize = 4096;
@@ -358,6 +358,7 @@ pub(crate) struct Container {
     /// The blocks of the root group and the header of the file.
     root_blocks: Vec<Range<u64>>,
     group_blocks: Option<GroupBlocks>,
+    chunk_node_children: Option<u64>,
     nodes: BTreeMap<String, Node>,
     /// Without the chunks and their indexes.
     extents: Extents,
@@ -377,6 +378,7 @@ impl Container {
             root: root.links,
             root_blocks: reader.blocks,
             group_blocks: reader.group_blocks,
+            chunk_node_children: reader.chunk_node_children,
             file: reader.file,
             nodes: BTreeMap::new(),
             extents: Extents::default(),
@@ -492,29 +494,10 @@ impl Container {
     /// Nobody knows which of two datasets has the wrong address, so none of them
     /// has values.
     fn refuse_shared(&mut self, extents: &mut Extents) -> Result<()> {
-        for (one, other) in extents.shared() {
-            for (used, other) in [(one, other), (other, one)] {
-                let problem = match (used, other) {
-                    (Use::Structure, Use::Structure) => {
-                        return Err("two HDF5 objects share a part of the file".into());
-                    }
-                    (Use::Structure, Use::Values(_)) => continue,
-                    (Use::Values(_), Use::Structure) => "lies in the structure of the file".into(),
-                    (Use::Values(_), Use::Values(address)) => {
-                        let mut names = self.nodes.iter();
-                        let name = names.find(|(_, node)| node.address == address);
-                        let name = name.map(|(name, _)| name.as_str()).unwrap_or_default();
-                        format!("shares a part of the file with {name}")
-                    }
-                };
-                for node in self.nodes.values_mut() {
-                    if let Content::Dataset(dataset) = &mut node.content
-                        && used == Use::Values(node.address)
-                    {
-                        dataset.storage = Storage::Whole(Place::Wrong(problem.clone()));
-                    }
-                }
-            }
+        let partners = extents.partners()?;
+        if !partners.is_empty() {
+            let problems = sharing_problems(&partners, self.nodes.iter());
+            refuse(self.nodes.values_mut(), &problems);
         }
         Ok(())
     }
@@ -564,8 +547,13 @@ impl Container {
     /// Whether two groups have the same column under a name. HDF5 can link an
     /// object from several groups.
     pub(crate) fn is_same_data(&self, group: &str, other: &str, name: &str) -> bool {
-        let address = |group| Some(self.nodes.get(&format!("{group}/{name}"))?.address);
+        let address = |group| self.address(&format!("{group}/{name}"));
         address(group) == address(other)
+    }
+
+    /// Where an object starts, which all of its names have in common.
+    pub(crate) fn address(&self, path: &str) -> Option<u64> {
+        Some(self.nodes.get(path)?.address)
     }
 
     pub(crate) fn contains(&self, path: &str) -> bool {
@@ -613,15 +601,50 @@ impl Container {
     }
 
     /// Finds every chunk of a dataset. See [`Index::list`].
-    pub(crate) fn chunks(&self, dataset: &Dataset, left: &mut u64) -> Result<Vec<Option<Chunk>>> {
+    pub(crate) fn chunks(&self, dataset: &Dataset, left: &mut u64) -> Result<Listed> {
         let Storage::Chunked { shape, index, .. } = &dataset.storage else {
             return Err("the values are not stored in chunks".into());
         };
-        index.list(&self.file, &dataset.shape, shape, left)
+        let children = self.chunk_node_children;
+        index.list(&self.file, children, &dataset.shape, shape, left)
     }
 
     pub(crate) fn read_chunk(&self, chunk: Chunk) -> Result<Vec<u8>> {
         Ok(self.file.read(chunk.address, chunk.bytes.get().into())?)
+    }
+}
+
+/// Describes what datasets share, by their addresses. A damaged file can have
+/// millions of overlaps and thousands of names for one dataset, so this and
+/// [`refuse`] look at each name once.
+fn sharing_problems<'a>(
+    partners: &BTreeMap<u64, Use>,
+    nodes: impl Iterator<Item = (&'a String, &'a Node)>,
+) -> BTreeMap<u64, String> {
+    let mut names = BTreeMap::new();
+    for (name, node) in nodes {
+        names.entry(node.address).or_insert(name.as_str());
+    }
+    let describe = |partner: &Use| match partner {
+        Use::Structure => "lies in the structure of the file".into(),
+        Use::Values(address) => {
+            let name = names.get(address).copied().unwrap_or_default();
+            format!("shares a part of the file with {name}")
+        }
+    };
+    partners
+        .iter()
+        .map(|(&address, partner)| (address, describe(partner)))
+        .collect()
+}
+
+fn refuse<'a>(nodes: impl Iterator<Item = &'a mut Node>, problems: &BTreeMap<u64, String>) {
+    for node in nodes {
+        if let Content::Dataset(dataset) = &mut node.content
+            && let Some(problem) = problems.get(&node.address)
+        {
+            dataset.storage = Storage::Whole(Place::Wrong(problem.clone()));
+        }
     }
 }
 
@@ -630,8 +653,106 @@ mod tests {
     use super::*;
     use rust_hdf5::{
         FilterPipeline, H5Dataset, H5File,
-        format::{LibverBound, checksum::checksum_metadata},
+        format::{LibverBound, checksum::checksum_metadata, messages::datatype::BitPad},
     };
+
+    /// Work for every overlap and every name would take minutes for a small file.
+    #[test]
+    fn many_overlaps_and_names_need_one_look_at_each_name() {
+        let node = |address| Node {
+            address,
+            attributes: Ok(Vec::new()),
+            content: Content::Dataset(Dataset {
+                element: Element::Unsigned { bytes: 1 },
+                shape: vec![9_000],
+                storage: Storage::Whole(Place::At(0..9_000)),
+            }),
+        };
+        let names = (0..100).map(|name| (format!("/a{name:02}"), node(7)));
+        let mut nodes: BTreeMap<_, _> = names.collect();
+        nodes.insert("/b".into(), node(8));
+        nodes.insert("/c".into(), node(9));
+        let mut extents = Extents::default();
+        extents.add(0..9_000, Use::Values(7));
+        extents.add(1..2, Use::Values(8));
+        for block in 1..3_000 {
+            extents.add(3 * block..3 * block + 2, Use::Structure);
+        }
+        extents.add(9_000..9_001, Use::Values(9));
+
+        let partners = extents.partners().unwrap();
+        assert_eq!(partners.len(), 2);
+        let mut visits = 0;
+        let problems = sharing_problems(&partners, nodes.iter().inspect(|_| visits += 1));
+        assert_eq!(visits, nodes.len());
+        visits = 0;
+        refuse(nodes.values_mut().inspect(|_| visits += 1), &problems);
+        assert_eq!(visits, nodes.len());
+
+        let place = |name: &str| match &nodes[name].content {
+            Content::Dataset(Dataset {
+                storage: Storage::Whole(place),
+                ..
+            }) => place.clone(),
+            _ => panic!("{name}"),
+        };
+        let of_a = Place::Wrong("shares a part of the file with /b".into());
+        assert_eq!([place("/a00"), place("/a99")], [of_a.clone(), of_a]);
+        let of_b = "shares a part of the file with /a00";
+        assert_eq!(place("/b"), Place::Wrong(of_b.into()));
+        assert_eq!(place("/c"), Place::At(0..9_000));
+    }
+
+    #[test]
+    fn two_parts_of_the_structure_do_not_overlap() {
+        let mut extents = Extents::default();
+        extents.add(0..8, Use::Structure);
+        extents.add(8..16, Use::Structure);
+        assert_eq!(extents.partners().unwrap(), BTreeMap::new());
+        extents.add(15..17, Use::Structure);
+        let problem = extents.partners().unwrap_err();
+        assert_eq!(problem.0, "two HDF5 objects share a part of the file");
+    }
+
+    #[test]
+    fn only_a_number_of_several_bytes_has_an_order() {
+        let number = |size: u32, byte_order| {
+            Element::of(&DatatypeMessage::FixedPoint {
+                size,
+                byte_order,
+                signed: false,
+                bit_offset: 0,
+                bit_precision: 8 * size as u16,
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
+            })
+        };
+        let byte = Element::Unsigned { bytes: 1 };
+        assert_eq!(number(1, ByteOrder::BigEndian), byte);
+        assert_eq!(number(1, ByteOrder::LittleEndian), byte);
+        let two_bytes = Element::Unsigned { bytes: 2 };
+        assert_eq!(number(2, ByteOrder::LittleEndian), two_bytes);
+        let turned = number(2, ByteOrder::BigEndian);
+        assert!(matches!(turned, Element::Unsupported(_)), "{turned:?}");
+    }
+
+    /// The recorder fills text with zeros. Another padding would be read as a
+    /// part of the text.
+    #[test]
+    fn text_is_filled_with_zeros() {
+        let text = |padding| {
+            Element::of(&DatatypeMessage::FixedString {
+                size: 9,
+                padding,
+                charset: 1,
+            })
+        };
+        assert_eq!(text(1), Element::Text { bytes: 9 });
+        for padding in [0, 2] {
+            let other = text(padding);
+            assert!(matches!(other, Element::Unsupported(_)), "{other:?}");
+        }
+    }
 
     const VERSIONS: [LibverBound; 6] = [
         LibverBound::Earliest,
@@ -749,7 +870,7 @@ mod tests {
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
                 let mut left = 2 * u64::from(rows);
-                let chunks = container.chunks(dataset, &mut left).unwrap();
+                let Listed { chunks, index } = container.chunks(dataset, &mut left).unwrap();
                 assert_eq!((chunks.len(), left), (2 * usize::from(rows), 0));
                 for (row, pair) in chunks.as_chunks::<2>().0.iter().enumerate() {
                     // Four bytes of checksum follow the values.
@@ -757,6 +878,11 @@ mod tests {
                     assert_eq!(read(pair[0])[..3], [row as u8, 1, 2]);
                     assert_eq!(read(pair[1])[..2], [3, 4]);
                 }
+                assert!(!index.is_empty());
+                let chunks = chunks.iter().copied().flatten().map(Chunk::range);
+                let mut used: Vec<_> = chunks.chain(index).chain(container.parts()).collect();
+                used.sort_by_key(|part| part.start);
+                assert!(used.windows(2).all(|pair| pair[0].end <= pair[1].start));
                 let too_many = container.chunks(dataset, &mut (2 * u64::from(rows) - 1));
                 let problem = "the images have too many chunks";
                 assert_eq!(too_many.unwrap_err().0, problem);
@@ -787,9 +913,9 @@ mod tests {
                 };
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
-                let chunks = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
-                assert_eq!(chunks.len() as u64, rows);
-                for (row, chunk) in (0..rows).zip(chunks) {
+                let listed = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
+                assert_eq!(listed.chunks.len() as u64, rows);
+                for (row, chunk) in (0..rows).zip(listed.chunks) {
                     let first = chunk.map(|chunk| container.read_chunk(chunk).unwrap()[0]);
                     let expected = (!missing.contains(&row)).then_some(row as u8);
                     assert_eq!(first, expected, "{version:?} {rows} {row}");
@@ -810,7 +936,7 @@ mod tests {
             let dataset = container.dataset("/values").unwrap();
             let chunks = container.chunks(dataset, &mut { MAX_CHUNKS });
             if [LibverBound::Earliest, LibverBound::V18].contains(&version) {
-                assert_eq!(chunks.unwrap().len(), 2);
+                assert_eq!(chunks.unwrap().chunks.len(), 2);
             } else {
                 let problem = "a maxshape larger than the images is not supported \
                                in this HDF5 version";

@@ -1,4 +1,5 @@
 use crate::edit::{CAMERA_1, CAMERA_3, CONFIGURATION, Copy, Edit, Images, RECORDING, TRIGGER};
+use cam_recorder_model::Orientation;
 use cam_recorder_recording::{Impact, Playback, StoredJson};
 use rust_hdf5::{H5Group, types::HBool};
 
@@ -257,6 +258,35 @@ fn damage_beside_the_images_is_an_error_but_leaves_them_playable() {
     assert!(matches!(recording.playback(), Playback::Ready(_)));
 }
 
+/// The digest stays as it was. The recorder stores the orientation twice.
+#[test]
+fn a_damaged_orientation_does_not_turn_the_images() {
+    // The applied configuration is the first one in the file.
+    let with_180_degrees_in = |configuration: usize| {
+        Copy::of("valid.h5").patch(|bytes| {
+            let stored = bytes.windows(3).enumerate();
+            let mut stored = stored.filter(|(_, part)| part == b"270");
+            let (at, _) = stored.nth(configuration).unwrap();
+            bytes[at..][..3].copy_from_slice(b"180");
+        })
+    };
+    let orientation = |copy: &Copy| copy.open().contents().cameras[1].orientation;
+
+    let damaged = with_180_degrees_in(0);
+    let problem = "Camera_3: the Camera Orientation is uncertain, because the applied \
+                   configuration is damaged and the requested one differs";
+    assert!(damaged.problems().iter().any(|p| p == problem));
+    assert_eq!(orientation(&damaged), None);
+    assert!(matches!(damaged.open().playback(), Playback::Refused(_)));
+
+    let only_requested = with_180_degrees_in(1);
+    assert_eq!(orientation(&only_requested), Some(Orientation::Deg270));
+    assert!(matches!(
+        only_requested.open().playback(),
+        Playback::Ready(_)
+    ));
+}
+
 #[test]
 fn unexplained_losses_leave_the_positions_unknown() {
     let copy = Copy::of("dropped-frame.h5").edit(|root| {
@@ -456,6 +486,87 @@ fn counters_that_contradict_the_losses_leave_the_positions_unknown() {
     assert_eq!(
         copy.open().playback(),
         &Playback::PositionsUnknown(problem.into())
+    );
+    assert_eq!(copy.open().findings().errors().next(), None);
+}
+
+/// The frame after the lost one has the number before it. Images, observations,
+/// evidence and descriptions agree about that.
+#[test]
+fn a_loss_has_its_position_between_the_frames_around_it() {
+    let copy = Copy::of("dropped-frame.h5");
+    let sound = copy.open();
+    assert_eq!(
+        sound.contents().cameras[1].frame_ids,
+        Some(vec![2000, 2001, 2002, 2004])
+    );
+    assert!(matches!(sound.playback(), Playback::Ready(_)));
+    let copy = copy.patch(|bytes| {
+        for text in ["frame_id=2003", "\"frame_id\": 2003"] {
+            let part = |part: &[u8]| part == text.as_bytes();
+            let at = bytes.windows(text.len()).position(part).unwrap();
+            bytes[at + text.len() - 1] = b'4';
+        }
+        let numbers = |ids: &[u64]| ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        for (old, new) in [
+            // Those of the images.
+            ([2001, 2002, 2004], [2001, 2002, 2003]),
+            ([2002, 2003, 2004], [2002, 2004, 2003]),
+        ] {
+            let [old, new]: [Vec<u8>; 2] = [numbers(&old), numbers(&new)];
+            let at = bytes.windows(24).position(|part| part == old).unwrap();
+            bytes[at..][..24].copy_from_slice(&new);
+        }
+    });
+    let problem = "the frames did not arrive in the order of their frame identifiers";
+    let recording = copy.open();
+    assert_eq!(
+        recording.playback(),
+        &Playback::PositionsUnknown(problem.into())
+    );
+    let errors: Vec<_> = recording.findings().errors().map(|e| &e.problem).collect();
+    assert_eq!(
+        errors,
+        ["a jump in the frame numbers has no evidence of a loss"]
+    );
+}
+
+/// After a loss, both have a column of their own.
+#[test]
+fn observations_have_the_frame_id_source_of_their_images() {
+    let errors_with = |source: &str| {
+        let copy = Copy::of("dropped-frame.h5").edit(|root| {
+            let observations = root.at(CAMERA_3).at("observations");
+            observations.frame_ids(&[2000, 2001, 2002, 2003, 2004], source);
+        });
+        let recording = copy.open();
+        let errors = recording.findings().errors().map(ToString::to_string);
+        errors.collect::<Vec<_>>()
+    };
+    assert_eq!(errors_with("sdk-dma-number"), [""; 0]);
+    let place = "/Video/Camera_3/observations/frame_id";
+    let problem = format!("{place}: source contradicts that of the images");
+    assert_eq!(errors_with("sdk-dma-numbes"), [problem]);
+}
+
+#[test]
+fn no_counter_is_negative_even_after_a_loss() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let accounting = root.at(CAMERA_3).at("accounting");
+        accounting.number("accepted_frames", -4);
+        accounting.number("generated_camera_triggers", -1);
+        accounting.boolean("framegrabber_buffer_count", true);
+    });
+    let recording = copy.open();
+    let errors: Vec<_> = recording.findings().errors().map(|e| &e.problem).collect();
+    let problem = |name| format!("accounting/{name} must be a nonnegative integer");
+    assert_eq!(
+        errors,
+        [
+            &problem("generated_camera_triggers"),
+            &problem("accepted_frames"),
+            &problem("framegrabber_buffer_count"),
+        ]
     );
 }
 
@@ -1041,6 +1152,12 @@ fn no_command_of_the_acknowledgement_ends_before_it_starts() {
         let problem = format!("acknowledgement_{level}_completed_ns is before its start");
         assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
     }
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let trigger = root.at(TRIGGER);
+        trigger.number("acknowledgement_high_completed_ns", 7_015_000_103);
+        trigger.number("acknowledgement_high_started_ns", 7_015_000_103);
+    });
+    assert_eq!(copy.problems(), [""; 0], "both at the same time");
     // Python writes this if the pulse still lasts when the file is written.
     let copy = Copy::of("valid.h5").edit(|root| {
         root.at(TRIGGER)
@@ -1099,4 +1216,8 @@ fn statistics_are_no_negative_numbers() {
     });
     let problem = "configuration: configuration_revision must be a nonnegative integer";
     assert_eq!(copy.problems(), [problem]);
+    let copy = Copy::of("valid.h5").edit(|root| {
+        root.at(CONFIGURATION).number("configuration_revision", 0);
+    });
+    assert_eq!(copy.problems(), [""; 0]);
 }

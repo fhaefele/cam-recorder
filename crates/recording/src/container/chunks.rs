@@ -2,7 +2,7 @@
 
 use super::{
     Allocated, Result, product,
-    structure::{SIZES, TreeKind, TreeNode, u32_at},
+    structure::{SIZES, TreeKind, TreeNode, USUAL_CHILDREN, u32_at},
 };
 use rust_hdf5::format::{
     UNDEF_ADDR,
@@ -12,14 +12,12 @@ use rust_hdf5::format::{
     },
     messages::data_layout::{ChunkIndexType, DataLayoutMessage},
 };
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, ops::Range};
 
 /// Chunks of all datasets of a file together. 100,000 images of four cameras
 /// with 2048 lines have 3.2 million. A list of them needs 64 MiB, whether they
 /// were written or not.
 pub(crate) const MAX_CHUNKS: u64 = 4 << 20;
-/// Children of a node as the HDF5 libraries write it.
-const USUAL_CHILDREN: u64 = 64;
 /// Larger pages would be read before their size is known to be right.
 const MAX_PAGE_BITS: u8 = 16;
 
@@ -44,9 +42,18 @@ impl Chunk {
         Ok(Self { address, bytes })
     }
 
-    pub(crate) fn range(self) -> std::ops::Range<u64> {
+    pub(crate) fn range(self) -> Range<u64> {
         self.address..self.address + u64::from(self.bytes.get())
     }
+}
+
+/// The chunks of a dataset in the order of their places, and their index.
+#[derive(Debug, Default)]
+pub(crate) struct Listed {
+    /// `None` was never written.
+    pub(crate) chunks: Vec<Option<Chunk>>,
+    /// Where the blocks of the index are.
+    pub(crate) index: Vec<Range<u64>>,
 }
 
 /// How a file remembers its chunks.
@@ -112,33 +119,36 @@ impl Index {
     /// Files of the Python recorder have no checksum over their index. Without
     /// this, one wrong bit in it shows an image in the place of another one.
     ///
-    /// `left` is how many places may still be listed. It goes down even if the
-    /// list turns out to be damaged at its end.
+    /// `node_children` is the space for children that every node of a tree has,
+    /// if the file says it. `left` is how many places may still be listed. It goes
+    /// down even if the list turns out to be damaged at its end.
     pub(super) fn list(
         &self,
         file: &Allocated,
+        node_children: Option<u64>,
         shape: &[u64],
         chunk: &[u64],
         left: &mut u64,
-    ) -> Result<Vec<Option<Chunk>>> {
+    ) -> Result<Listed> {
         let grid = Grid { shape, chunk };
         let total = grid.places().filter(|total| total <= left);
         let total = total.ok_or("the images have too many chunks")?;
         *left -= total;
-        let mut chunks = match *self {
-            _ if total == 0 => Vec::new(),
-            Self::Nowhere => Vec::new(),
-            Self::Tree(address) => walk_tree(file, address, &grid)?,
+        let mut listed = match *self {
+            _ if total == 0 => Listed::default(),
+            Self::Nowhere => Listed::default(),
+            Self::Tree(address) => walk_tree(file, address, node_children, &grid, total)?,
             Self::Array(address) => read_array(file, address, total)?,
-            Self::Only { address, bytes } if total == 1 => {
-                vec![Some(Chunk::new(file, address, bytes, 0)?)]
-            }
+            Self::Only { address, bytes } if total == 1 => Listed {
+                chunks: vec![Some(Chunk::new(file, address, bytes, 0)?)],
+                index: Vec::new(),
+            },
             Self::Only { .. } => return Err(DAMAGED.into()),
             Self::Unsupported => return Err("an unusual index of chunks".into()),
         };
         // Whoever fills a place knows that it exists, so this only adds some.
-        chunks.resize(total as usize, None);
-        Ok(chunks)
+        listed.chunks.resize(total as usize, None);
+        Ok(listed)
     }
 }
 
@@ -171,12 +181,21 @@ impl Grid<'_> {
     }
 }
 
-fn walk_tree(file: &Allocated, root: u64, grid: &Grid) -> Result<Vec<Option<Chunk>>> {
+fn walk_tree(
+    file: &Allocated,
+    root: u64,
+    node_children: Option<u64>,
+    grid: &Grid,
+    total: u64,
+) -> Result<Listed> {
     // A key has the stored size, the skipped filters, and an offset for every
     // dimension and one inside the element.
     let key_bytes = 8 * (grid.shape.len() as u64 + 2);
-    let usual_bytes = 24 + USUAL_CHILDREN * (key_bytes + 8) + key_bytes;
+    let bytes_for = |children| 24 + children * (key_bytes + 8) + key_bytes;
+    let usual_bytes = bytes_for(USUAL_CHILDREN);
+    let reserved_bytes = node_children.map_or(0, bytes_for);
     let mut chunks = Vec::new();
+    let mut index = Vec::new();
     let mut pending = vec![(root, None)];
     while let Some((address, level)) = pending.pop() {
         let rest = file.end().saturating_sub(address);
@@ -186,6 +205,12 @@ fn walk_tree(file: &Allocated, root: u64, grid: &Grid) -> Result<Vec<Option<Chun
             block = file.read(address, bytes)?;
         } else {
             block.truncate(bytes as usize);
+        }
+        // The rest of a node belongs to it as well, and is often zero.
+        index.push(address..address + bytes.max(reserved_bytes.min(rest)));
+        // Every node with others below it has at least two.
+        if index.len() as u64 > 2 * total {
+            return Err(DAMAGED.into());
         }
         let node = TreeNode::decode(block, TreeKind::Chunks, level)?;
         // So every node leads to a chunk, and the number of nodes is limited.
@@ -212,12 +237,14 @@ fn walk_tree(file: &Allocated, root: u64, grid: &Grid) -> Result<Vec<Option<Chun
             chunks.push(Some(chunk));
         }
     }
-    Ok(chunks)
+    Ok(Listed { chunks, index })
 }
 
-fn read_array(file: &Allocated, address: u64, total: u64) -> Result<Vec<Option<Chunk>>> {
+fn read_array(file: &Allocated, address: u64, total: u64) -> Result<Listed> {
     const FILTERED: u8 = 1;
-    let header = file.read(address, FixedArrayHeader::disk_size(&SIZES) as u64)?;
+    let header_bytes = FixedArrayHeader::disk_size(&SIZES) as u64;
+    let of_header = file.part(address, header_bytes)?;
+    let header = file.read(address, header_bytes)?;
     let header = FixedArrayHeader::decode(&header, &SIZES)?;
     // An element is an address, a length and four bytes for skipped filters.
     let length_bytes = usize::from(header.element_size).checked_sub(12);
@@ -235,17 +262,19 @@ fn read_array(file: &Allocated, address: u64, total: u64) -> Result<Vec<Option<C
     }
     let mut chunks = Vec::new();
     if header.data_blk_addr == UNDEF_ADDR {
-        return Ok(chunks);
+        let index = vec![of_header];
+        return Ok(Listed { chunks, index });
     }
     let element_bytes = u64::from(header.element_size);
     let block = header.data_blk_addr;
     if !header.is_paged() {
         let count = header.num_elmts;
         let bytes = file.read(block, 18 + count * element_bytes)?;
+        let index = vec![of_header, block..block + bytes.len() as u64];
         let block =
             FixedArrayDataBlock::decode_filtered(&bytes, &SIZES, count as usize, length_bytes)?;
         add_all(file, block.filtered_elements, &mut chunks)?;
-        return Ok(chunks);
+        return Ok(Listed { chunks, index });
     }
     let pages = header.npages();
     let prefix = file.read(block, 18 + pages.div_ceil(8))?;
@@ -266,7 +295,8 @@ fn read_array(file: &Allocated, address: u64, total: u64) -> Result<Vec<Option<C
         let elements = decode_filtered_page(&elements, &SIZES, count as usize, length_bytes)?;
         add_all(file, elements, &mut chunks)?;
     }
-    Ok(chunks)
+    let index = vec![of_header, block..page_address];
+    Ok(Listed { chunks, index })
 }
 
 fn add_all(
