@@ -240,7 +240,7 @@ fn model(jitter: impl Strategy<Value = f64>) -> impl Strategy<Value = Model> {
         .prop_flat_map(|(rate_hz, trouble, jitter, cameras, frames, slow_ppm)| {
             // The limits are different for a few frames.
             let is_short = (frames as f64) < 2.0 + 0.03 * rate_hz;
-            let recovery = if is_short { 0.051 } else { 0.0101 };
+            let recovery = if is_short { 0.05001 } else { 0.01001 };
             let camera = (
                 0..4_usize,
                 answers(3 * frames + 20, rate_hz, jitter, trouble, recovery),

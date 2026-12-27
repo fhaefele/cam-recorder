@@ -12,11 +12,11 @@ use std::{
 /// Answers with images that exist at the same time, from reading the samples
 /// until the browser has taken the files.
 const MAX_ANSWERS: usize = 4;
-/// Their memory together. The largest recording needs almost all of it for one
-/// answer.
+/// Their memory together, as far as it is known beforehand. The largest recording
+/// needs almost all of it for one answer. The allocator keeps some for the next
+/// answers, so up to 1.1 GB were measured with many requests at a time.
 const MAX_BYTES: u64 = 900_000_000;
-/// The most that was measured, for noise with 12 bits. It includes what the
-/// allocator keeps.
+/// The most that was measured for one answer, with noise of 12 bits.
 const BYTES_PER_PIXEL: u64 = 12;
 const ADJUSTED_BYTES_PER_PIXEL: u64 = 19;
 /// How long a request waits for its turn.

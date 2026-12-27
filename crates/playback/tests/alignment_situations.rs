@@ -228,6 +228,35 @@ fn a_late_image_before_images_without_a_time_is_uncertain() {
     assert_eq!(shown(&alignment, 1), expected);
 }
 
+/// Frames without a time and then a skipped pulse, but the next image is late
+/// again. The images before cannot be told from those of the next pulse.
+#[test]
+fn a_gap_before_a_late_image_proves_no_level() {
+    let on_time = times(100.0, (0..24).map(f64::from));
+    let late = [9.4, 10.0, 10.6, 12.0, 13.0, 15.07, 15.67, 16.28];
+    let pulses = (0..8).map(f64::from).chain(late);
+    let pulses = pulses.chain((17..24).map(f64::from));
+    let mut recorded = cameras([&on_time, &times(100.0, pulses)]);
+    recorded[1].frames.drain(11..13);
+    let alignment = align(100.0, &recorded).unwrap();
+    let expected = format!("{} ? ? ? ? ? ? ? ? ? {}", images(0, 8), images(16, 23));
+    assert_eq!(shown(&alignment, 1), expected);
+}
+
+/// The whole recording is one delay that ends as slowly as allowed.
+#[test]
+fn a_short_recording_with_a_slow_recovery_is_not_shown_one_pulse_off() {
+    for clock in [1.0, 1.000_19] {
+        let on_time = times(700.0, (0..6).map(|pulse| f64::from(pulse) * clock));
+        let late = (0..5).map(|frame| f64::from(frame) * (clock - 0.0501) + 1.02);
+        let recorded = cameras([&on_time, &times(700.0, late)]);
+        if let Ok(alignment) = align(700.0, &recorded) {
+            let shown = shown(&alignment, 1);
+            assert!(!shown.contains(|c: char| c.is_ascii_digit()), "{shown}");
+        }
+    }
+}
+
 #[test]
 fn the_trigger_is_known_only_from_images_that_are() {
     let first = |times_ms: [&[f64]; 2], trigger: u64| {
