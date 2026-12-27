@@ -2,7 +2,8 @@
 
 use rustix::{process, time};
 use std::{
-    io,
+    fs, io,
+    path::{Component, Path},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -33,6 +34,93 @@ pub(crate) fn check_file_descriptors(writers: u64) -> Result<(), String> {
     for entry in std::fs::read_dir("/proc/self/fd").map_err(unknown)? {
         entry.map_err(unknown)?;
         spare = spare.checked_sub(1).ok_or_else(shortage)?;
+    }
+    Ok(())
+}
+
+/// At this point the writer threads exist, but each writer still has to spawn
+/// compression and verification helpers. They run in separate stages. The
+/// recorder assigns at most eight helpers total, or one per writer if more.
+/// Reserve another 32 tasks for capture (four readers and three copy helpers),
+/// the keyboard, replacement and cleanup processes, their guards and supervision.
+pub(crate) fn check_tasks(writers: u64) -> Result<(), String> {
+    let preview = cam_recorder_web::Server::MAX_THREADS as u64 + 1; // Image thread.
+    let needed = writers.max(8).saturating_add(preview + 32);
+    let measure = || -> io::Result<()> {
+        if let Some(limit) = process::getrlimit(process::Resource::Nproc).current {
+            // NPROC counts threads for the real user. The denominator in loadavg
+            // counts all users, a conservative upper bound even with hidden PIDs.
+            let load = fs::read_to_string("/proc/loadavg")?;
+            let (_, tasks) = load
+                .split_whitespace()
+                .nth(3)
+                .and_then(|field| field.split_once('/'))
+                .ok_or(io::ErrorKind::InvalidData)?;
+            require_tasks(needed, limit, number(tasks)?, "process limit")?;
+        }
+        let groups = fs::read_to_string("/proc/thread-self/cgroup")?;
+        check_groups(&groups, Path::new("/sys/fs/cgroup"), needed)
+    };
+    measure()
+        .map_err(|error| format!("cannot ensure enough tasks for preview and recording: {error}"))
+}
+
+fn number(text: &str) -> io::Result<u64> {
+    text.trim()
+        .parse()
+        .map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn require_tasks(needed: u64, limit: u64, used: u64, resource: &str) -> io::Result<()> {
+    if limit.saturating_sub(used) < needed {
+        return Err(io::Error::other(format!(
+            "need {needed} free tasks under the {resource} of {limit}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_groups(groups: &str, root: &Path, needed: u64) -> io::Result<()> {
+    for line in groups.lines() {
+        let mut fields = line.splitn(3, ':');
+        let id = fields.next();
+        let controllers = fields.next().ok_or(io::ErrorKind::InvalidData)?;
+        let base = if id == Some("0") && controllers.is_empty() {
+            root.to_owned()
+        } else if controllers
+            .split(',')
+            .any(|controller| controller == "pids")
+        {
+            root.join("pids")
+        } else {
+            continue;
+        };
+        let path = fields
+            .next()
+            .and_then(|path| path.strip_prefix('/'))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let path = Path::new(path);
+        if !path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // A service may have no limit but be in a slice with little room left.
+        for group in path.ancestors() {
+            let directory = base.join(group);
+            let limit = match fs::read_to_string(directory.join("pids.max")) {
+                Ok(limit) if limit.trim() == "max" => continue,
+                Ok(limit) => number(&limit)?,
+                // The controller can be disabled for part of the hierarchy.
+                Err(error) if error.kind() == io::ErrorKind::NotFound && directory.is_dir() => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let used = number(&fs::read_to_string(directory.join("pids.current"))?)?;
+            require_tasks(needed, limit, used, "cgroup task limit")?;
+        }
     }
     Ok(())
 }
@@ -155,6 +243,29 @@ impl Drop for Counted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_process_and_parent_cgroup_limits_leave_room_for_recording() {
+        assert!(require_tasks(80, 100, 20, "process limit").is_ok());
+        assert!(require_tasks(80, 100, 21, "process limit").is_err());
+        let root = tempfile::tempdir().unwrap();
+        for (directory, groups) in [
+            ("slice", "0::/slice/session"),
+            ("pids/slice", "2:pids:/slice/session"),
+        ] {
+            let slice = root.path().join(directory);
+            let session = slice.join("session");
+            fs::create_dir_all(&session).unwrap();
+            fs::write(session.join("pids.max"), "max\n").unwrap();
+            fs::write(slice.join("pids.max"), "100\n").unwrap();
+            fs::write(slice.join("pids.current"), "21\n").unwrap();
+            let error = check_groups(groups, root.path(), 80).unwrap_err();
+            assert!(error.to_string().contains("cgroup task limit"));
+            check_groups(groups, root.path(), 79).unwrap();
+            fs::write(slice.join("pids.current"), "unknown").unwrap();
+            assert!(check_groups(groups, root.path(), 79).is_err());
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

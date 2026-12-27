@@ -78,6 +78,16 @@ fn memory_for_recording_alone_is_enough() {
 }
 
 #[test]
+fn low_task_capacity_costs_only_the_preview() {
+    // Simulate a full cgroup without changing the limits of any real process.
+    let mut rig = configured("port = 0");
+    rig.trigger();
+    fs::write(rig.session.directory.path().join("waiting"), "50\n").unwrap();
+    let child = rig.with_stall(start("", &rig.session), "low task limit");
+    warning(&rig, child, "cgroup task limit");
+}
+
+#[test]
 fn a_low_open_file_limit_costs_only_the_preview() {
     // At 68 the limit itself would suffice, but the recorder already has files open.
     for limit in ["--nofile=32", "--nofile=68"] {
