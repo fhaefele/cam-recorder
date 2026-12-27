@@ -1036,15 +1036,21 @@ fn roi_context() -> Run {
 #[test]
 fn roi_context_has_its_own_timing_but_no_recording_revision() {
     let mut run = roi_context();
-    let preview = timing(&json!({"configured_rate_hz": 25.0, "observed_rate_hz": 25.0}));
+    // The stop counts 900 observed frames per camera.
+    let preview = timing(
+        &json!({"configured_rate_hz": 25.0, "observed_rate_hz": 25.0,
+        "segment_rate_hz": 25.0, "longest_interval_ns": 40_100_000, "observed_frames": 900}),
+    );
     run.event("camera-timing", json!({"cameras": preview}));
     run.restart_for_tuning();
     let stop = run.events.len() - 2;
     run.events[stop]["camera_timing"] = preview;
     run.announce_startup();
     run.tuning_hardware();
-    run.event("camera-timing", json!({"cameras": timing(&json!({}))}));
-    run.stop();
+    let restored = timing(&json!({"observed_frames": 900}));
+    run.event("camera-timing", json!({"cameras": restored}));
+    run.stop_acquisition()["camera_timing"] = restored;
+    run.shut_down();
 
     let report = run.report();
     assert_eq!(report.outcome(), Outcome::Complete, "{}", report.text());
@@ -1065,7 +1071,7 @@ fn roi_context_has_its_own_timing_but_no_recording_revision() {
             .iter_mut()
             .find(|line| line["event"] == name && line["acquisition_index"] == acquisition)
             .unwrap();
-        line[field] = timing(&json!({"configured_rate_hz": wrong}));
+        line[field]["SYN-A"]["configured_rate_hz"] = json!(wrong);
         assert_contradicts(&run.report(), Doubtful, &(name, acquisition));
     }
 }
