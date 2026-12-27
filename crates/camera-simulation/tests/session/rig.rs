@@ -568,6 +568,7 @@ enum Attempt {
     Unannounced,
     StaleOpening,
     StaleTerminal,
+    ProcessDeath { contradiction: bool },
 }
 
 #[test]
@@ -593,8 +594,17 @@ fn an_earlier_release_cannot_retire_a_live_replacement() {
     replacement(Attempt::StaleTerminal);
 }
 
+#[test]
+fn a_contradiction_after_lost_delivery_prevents_reuse_even_after_cleanup() {
+    for contradiction in [false, true] {
+        replacement(Attempt::ProcessDeath { contradiction });
+    }
+}
+
 fn replacement(attempt: Attempt) {
-    let setup = Setup {
+    use cam_recorder_camera_simulation::{Fault, Step};
+    use cam_recorder_camera_supervisor::Failure;
+    let mut setup = Setup {
         auto_recovery: true,
         incidents: vec![Incident::LostImage {
             camera: CameraName::Camera2,
@@ -602,6 +612,14 @@ fn replacement(attempt: Attempt) {
         }],
         ..Setup::default()
     };
+    if matches!(attempt, Attempt::ProcessDeath { .. }) {
+        setup.incidents.clear();
+        let take = Step::TakeImage {
+            camera: CameraName::Camera1,
+            pulse: 50,
+        };
+        setup.faults.push(PlannedFault::new(take, Fault::Crash));
+    }
     let root = tempfile::tempdir().unwrap();
     let takes = fs::canonicalize(root.path()).unwrap().join("takes");
     let mut supervisor = setup.supervisor(root.path());
@@ -646,6 +664,21 @@ fn replacement(attempt: Attempt) {
     session.enable_recovery();
     let (sender, inputs) = mpsc::channel();
     let mut ended = session.capture(process, &inputs);
+    if let Attempt::ProcessDeath { contradiction } = attempt {
+        let cleanup = supervisor.settle().unwrap();
+        assert!(cleanup.outputs_are_safe());
+        if contradiction {
+            // Model a violation seen only while draining the last messages.
+            ended.process.failure = Some(Failure::WrongMessage("contradictory close".into()));
+        }
+        let retired = session.retire(&mut ended, Some(cleanup));
+        if contradiction {
+            assert!(retired.is_err_and(|problem| problem.message.contains("protocol")));
+        } else {
+            assert!(retired.unwrap().is_some());
+        }
+        return;
+    }
     let _pool = session
         .retire(&mut ended, supervisor.settle())
         .unwrap()
@@ -718,7 +751,9 @@ fn replacement(attempt: Attempt) {
             assert_ne!(actual.applied, opened.applied);
             assert!(matches!(refused, PlanError::OtherSettings));
         }
-        Attempt::StaleOpening | Attempt::StaleTerminal => unreachable!(),
+        Attempt::StaleOpening | Attempt::StaleTerminal | Attempt::ProcessDeath { .. } => {
+            unreachable!()
+        }
         Attempt::Cancelled | Attempt::Unannounced => {
             assert_eq!(actual, opened);
             assert!(matches!(refused, PlanError::NotRecovering));
