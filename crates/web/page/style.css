@@ -1,3 +1,4 @@
+/* What the Player and the live page have in common. */
 :root {
   color-scheme: light dark;
   --page: light-dark(#eef2f8, #111821);
@@ -10,7 +11,6 @@
   --soft: light-dark(#e8eef9, #26374f);
   --dark: light-dark(#15191e, #090e14);
   --problem: light-dark(#a52a1f, #ff9d90);
-  --trigger: light-dark(#c2571b, #f0975c);
   --rail: 80px;
   --gap: 10px;
 }
@@ -103,9 +103,6 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--accent); }
 .panel dd + dt { margin-top: 8px; }
 .panel ul { display: grid; gap: 6px; padding-left: 16px; }
 .panel ul:empty, .panel p:empty { display: none; }
-.panel :is(ul, #alignment-text) { color: var(--muted); font-size: 12px; }
-#validity { color: var(--problem); }
-
 #status-bar {
   grid-area: status;
   display: flex; justify-content: space-between; align-items: center; gap: 16px;
@@ -115,19 +112,8 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--accent); }
 }
 #status { min-width: 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
 #status[data-problem] { color: var(--problem); overflow-wrap: anywhere; white-space: normal; }
-#alignment { flex: none; font-size: 12px; }
 
 main { grid-area: main; position: relative; min-width: 0; overflow: auto; padding: var(--gap); }
-#notice {
-  position: absolute; inset: 0;
-  display: grid; place-content: center; justify-items: center; gap: 12px;
-  padding: 24px;
-  overflow: auto;
-  background: var(--page);
-  text-align: center;
-}
-#notice p { max-width: 62ch; overflow-wrap: anywhere; }
-#notice button { padding: 8px 14px; }
 
 #stage { display: grid; gap: var(--gap); height: 100%; }
 #stage[data-layout="grid"] { grid-auto-rows: minmax(220px, 1fr); }
@@ -186,39 +172,6 @@ main { grid-area: main; position: relative; min-width: 0; overflow: auto; paddin
   .gap { padding: 3px 8px; font-size: 11px; }
 }
 
-footer {
-  grid-area: footer;
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px;
-  min-width: 0;
-  padding: 12px;
-  border-top: 1px solid var(--line);
-  background: var(--surface);
-}
-footer button { width: 36px; height: 36px; flex: none; }
-.transport, .collection, .timeline { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.transport label { display: flex; align-items: center; gap: 6px; margin-left: 6px; color: var(--muted); font-size: 11px; }
-#fps { width: 72px; height: 34px; padding: 0 8px; color: var(--text); font-size: 13px; }
-#fps:invalid { border-color: var(--problem); }
-#play { width: 42px; border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
-#play[aria-label="Play"] .when-playing, #play[aria-label="Pause"] .when-paused { display: none; }
-#recordings { width: 210px; height: 36px; min-width: 0; padding: 0 8px; text-overflow: ellipsis; }
-.timeline { flex: 1 1 260px; gap: 12px; }
-.track { position: relative; display: flex; flex: 1; }
-#timeline { width: 100%; height: 24px; margin: 0; }
-#trigger {
-  position: absolute; top: 0;
-  /* The middle of the handle, which is 16 pixels wide, cannot reach the ends. */
-  left: calc(8px + (100% - 16px) * var(--place));
-  width: 3px; height: 24px; margin-left: -1.5px;
-  border-radius: 1px;
-  background: var(--trigger);
-}
-#counter { min-width: 72px; text-align: right; }
-footer p { flex-basis: 100%; overflow-wrap: anywhere; font-size: 12px; }
-footer p:empty { display: none; }
-#collection-error { color: var(--problem); }
-#watch-status { color: var(--muted); }
-
 @media (min-width: 1100px) {
   #stage[data-layout="grid"][data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
@@ -239,7 +192,4 @@ footer p:empty { display: none; }
   #stage[data-layout][data-count] { height: auto; grid-template: none; grid-auto-rows: 320px; grid-template-columns: minmax(0, 1fr); }
   #stage[data-layout="large"] .card[data-selected] { grid-column: 1; grid-row: 1; height: 420px; }
   #stage[data-layout="large"][data-count] { grid-template-rows: 420px; grid-auto-rows: 220px; }
-  .collection { flex: 1 1 100%; }
-  #recordings { flex: 1; width: auto; }
-  .timeline { flex-basis: 100%; }
 }

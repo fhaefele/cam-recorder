@@ -1,9 +1,11 @@
-use crate::request::Piece;
 use serde::Serialize;
 use std::{
     any::Any,
+    borrow::Borrow,
     io::{self, ErrorKind, Write},
     net::TcpStream,
+    ops::Deref,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -25,6 +27,44 @@ const HEADERS: &str = "Cache-Control: no-store\r\n\
      Cross-Origin-Resource-Policy: same-origin\r\n\
      Referrer-Policy: no-referrer\r\n\
      Connection: close\r\n";
+
+/// A part of an answer. Several answers can share one.
+#[derive(Clone)]
+pub enum Piece {
+    Static(&'static [u8]),
+    Owned(Vec<u8>),
+    Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
+}
+
+impl Deref for Piece {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Static(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => (**bytes).as_ref(),
+        }
+    }
+}
+
+impl Borrow<[u8]> for Piece {
+    fn borrow(&self) -> &[u8] {
+        self
+    }
+}
+
+impl From<&'static [u8]> for Piece {
+    fn from(bytes: &'static [u8]) -> Self {
+        Self::Static(bytes)
+    }
+}
+
+impl From<Vec<u8>> for Piece {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(bytes)
+    }
+}
 
 /// An answer to one request.
 pub struct Response {
@@ -77,7 +117,7 @@ impl Response {
         self.body.concat()
     }
 
-    pub(crate) fn send(&self, stream: &mut TcpStream) -> io::Result<()> {
+    pub(crate) fn send(&self, mut stream: &TcpStream) -> io::Result<()> {
         let length: u64 = self.body.iter().map(|piece| piece.len() as u64).sum();
         let head = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {length}\r\n{HEADERS}\r\n",

@@ -1,0 +1,131 @@
+// How the images of the selected camera are shown. The settings hold for all
+// pages, so the recorder keeps them.
+
+const DEFAULTS = {
+  hdrEnabled: false, hdrLevel: 5,
+  claheEnabled: false, clipLimit: 3, tileGridSize: 8,
+  clipping: false, edges: false,
+};
+const HISTOGRAM_COLOUR = '#9ccdf5';
+
+export class DisplayPanel {
+  /** `send(camera, settings)` returns the version of the state that has them. */
+  constructor({form, camera, histogram, problem, progress, autoHdr, reset}, send) {
+    Object.assign(this, {form, cameraName: camera, histogram, problem, progress, send});
+    this.camera = null;
+    /** By camera, as the recorder has them. */
+    this.known = {};
+    this.version = 0;
+    /** By camera, what the recorder does not have yet. */
+    this.wanted = new Map();
+    this.isSending = false;
+    /** The state that has the last change, and the one that the images are of. */
+    this.accepted = this.shown = 0;
+    this.counts = null;
+    form.addEventListener('submit', event => event.preventDefault());
+    form.addEventListener('input', event => {
+      const {switch: name} = event.target.dataset;
+      if (name) form.elements[name].checked = true;
+      this.change(this.read());
+    });
+    autoHdr.addEventListener('click', () => this.setAutoHdr());
+    reset.addEventListener('click', () => this.change({...DEFAULTS}));
+  }
+
+  select(camera) {
+    if (this.camera === camera) return;
+    this.camera = camera;
+    this.cameraName.textContent = camera;
+    this.showHistogram(null);
+    this.write();
+  }
+
+  /** Takes over what this or another page has set. */
+  update(display, version) {
+    if (version < this.version) return;
+    this.version = version;
+    if (JSON.stringify(display) !== JSON.stringify(this.known)) this.accepted = version;
+    this.known = display;
+    this.write();
+  }
+
+  change(settings) {
+    this.wanted.set(this.camera, settings);
+    this.write();
+    this.sendAll();
+  }
+
+  /** One request at a time, so that the last change wins. */
+  async sendAll() {
+    if (this.isSending) return;
+    this.isSending = true;
+    this.problem.textContent = '';
+    while (this.wanted.size) {
+      const [camera, settings] = this.wanted.entries().next().value;
+      try {
+        const version = await this.send(camera, settings);
+        this.accepted = version;
+        this.version = Math.max(this.version, version);
+        this.known = {...this.known, [camera]: settings};
+      } catch (error) {
+        this.problem.textContent = `The change was not accepted: ${error.message}`;
+      }
+      if (this.wanted.get(camera) === settings) this.wanted.delete(camera);
+    }
+    this.isSending = false;
+    this.write();
+  }
+
+  /** Images with the settings of this version of the state are on the screen. */
+  drawn(version) {
+    this.shown = version;
+    this.showProgress();
+  }
+
+  /** Until then the images do not look as the settings say. */
+  showProgress() {
+    this.progress.textContent = this.wanted.size || this.accepted > this.shown ? 'Applying to the images…' : '';
+  }
+
+  read() {
+    const {elements} = this.form;
+    return Object.fromEntries(Object.entries(DEFAULTS).map(([name, value]) =>
+      [name, typeof value === 'boolean' ? elements[name].checked : Number(elements[name].value)]));
+  }
+
+  write() {
+    const {elements} = this.form;
+    const settings = {...DEFAULTS, ...(this.wanted.get(this.camera) ?? this.known[this.camera])};
+    for (const [name, value] of Object.entries(settings)) {
+      if (typeof value === 'boolean') elements[name].checked = value;
+      else elements[name].value = value;
+    }
+    elements.shownLevel.value = settings.hdrLevel;
+    elements.shownLimit.value = settings.clipLimit;
+    this.showProgress();
+  }
+
+  showHistogram(counts) {
+    this.counts = counts;
+    const {width, height} = this.histogram;
+    const context = this.histogram.getContext('2d');
+    context.clearRect(0, 0, width, height);
+    if (!counts) return;
+    const most = Math.max(...counts);
+    context.fillStyle = HISTOGRAM_COLOUR;
+    counts.forEach((count, value) => {
+      // The root keeps rare values visible.
+      const bar = Math.sqrt(count / most) * height;
+      context.fillRect(value, height - bar, 1, bar);
+    });
+  }
+
+  /** More for a darker image. An image with one value only says nothing. */
+  setAutoHdr() {
+    if (!this.counts || this.counts.filter(Boolean).length < 2) return;
+    const enough = this.counts.reduce((sum, count) => sum + count) * 0.9;
+    let sum = 0;
+    const bright = this.counts.findIndex(count => (sum += count) >= enough);
+    this.change({...this.read(), hdrEnabled: true, hdrLevel: bright < 16 ? 6 : bright < 64 ? 5 : 3});
+  }
+}

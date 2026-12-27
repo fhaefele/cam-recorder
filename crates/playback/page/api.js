@@ -1,5 +1,7 @@
 // Requests to the viewer.
 
+import {byName, decodeAll, unpack} from '/shared/packet.js';
+
 const LONGEST_WAIT_MS = 10_000;
 /** Why a camera can have no image. */
 const GAPS = ['missing', 'uncertain', 'unreadable'];
@@ -33,43 +35,26 @@ export async function getFrame(fields, {cameras, reductions, triggerRelative}, w
     throw Error('the trigger has moved since the recording was opened. Reload this page');
   }
   const answered = inOrder(header.cameras, cameras);
-  const decoding = Promise.allSettled(answered.map(({state, image}, index) => (
-    state === 'image' ? decode(parts[image], cameras[index], reductions[index]) : null)));
-  try {
-    const decoded = await unlessAborted(decoding, signal);
-    const failed = decoded.find(({status}) => status === 'rejected');
-    if (failed) throw failed.reason;
-    return {
-      position: header.position,
-      reductions,
-      cameras: answered.map(({state}, index) => ({state, bitmap: decoded[index].value})),
-      problem: answered.filter(({error}) => error).map(({name, error}) => `${name}: ${error}`).join('; '),
-    };
-  } catch (error) {
-    // A decoder that is stuck keeps its memory, but nobody has to wait for it.
-    decoding.then(decoded => decoded.forEach(({value}) => value?.close()));
-    throw explained(error, signal);
-  }
+  const images = answered.map(({state, image}, index) => {
+    const [{width, height}, reduction] = [cameras[index], reductions[index]];
+    return state !== 'image' ? null
+      : {part: parts[image], width: Math.ceil(width / reduction), height: Math.ceil(height / reduction)};
+  });
+  const bitmaps = await decodeAll(images, signal).catch(error => { throw explained(error, signal); });
+  return {
+    position: header.position,
+    reductions,
+    cameras: answered.map(({state}, index) => ({state, bitmap: bitmaps[index]})),
+    problem: answered.filter(({error}) => error).map(({name, error}) => `${name}: ${error}`).join('; '),
+  };
 }
 
 /** What the answer says about each of the cameras, whatever its order is. */
 function inOrder(answered, cameras) {
-  const byName = new Map(answered.map(camera => [camera.name, camera]));
-  const isComplete = byName.size === answered.length && byName.size === cameras.length
-    && cameras.every(({name}) => ['image', ...GAPS].includes(byName.get(name)?.state));
+  const found = byName(answered, cameras);
+  const isComplete = cameras.every(({name}) => ['image', ...GAPS].includes(found.get(name)?.state));
   if (!isComplete) throw Error('the answer is about other cameras');
-  const images = answered.filter(({state}) => state === 'image').map(({image}) => image);
-  if (new Set(images).size !== images.length) throw Error('two cameras have the same image');
-  return cameras.map(({name}) => byName.get(name));
-}
-
-async function decode(part, {width, height}, reduction) {
-  if (!part) throw Error('an image is missing in the answer');
-  // As they are in the file, without a colour profile.
-  const bitmap = await createImageBitmap(new Blob([part], {type: 'image/png'}), {colorSpaceConversion: 'none'});
-  if (bitmap.width === Math.ceil(width / reduction) && bitmap.height === Math.ceil(height / reduction)) return bitmap;
-  bitmap.close();
-  throw Error('an image does not have the size of its camera');
+  return cameras.map(({name}) => found.get(name));
 }
 
 /** Gives back the memory of images that are drawn or not wanted any more. */
@@ -77,31 +62,10 @@ export function release(frame) {
   for (const {bitmap} of frame.cameras) bitmap?.close();
 }
 
-/** Four bytes with the length of the header, the header, and the files. */
-function unpack(buffer) {
-  const start = 4 + new DataView(buffer).getUint32(0);
-  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 4, start - 4)));
-  let next = start;
-  const parts = header.parts.map(length => {
-    const part = new Uint8Array(buffer, next, length);
-    next += length;
-    return part;
-  });
-  return {header, parts};
-}
-
 /** Ends also if everything together takes too long. */
 function limited(signal) {
   const timeout = AbortSignal.timeout(LONGEST_WAIT_MS);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
-
-function unlessAborted(promise, signal) {
-  return new Promise((resolve, reject) => {
-    signal.addEventListener('abort', () => reject(signal.reason), {once: true});
-    if (signal.aborted) reject(signal.reason);
-    promise.then(resolve, reject);
-  });
 }
 
 /** Asks again for a while if the viewer is busy, for example with another tab. */

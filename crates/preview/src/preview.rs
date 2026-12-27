@@ -1,0 +1,138 @@
+use crate::{
+    board::{Board, End},
+    handover::{self, Feed},
+    image_thread::ImageThread,
+    limits,
+    routes::Routes,
+    status::{self, Outcome, Reporter},
+};
+use cam_recorder_config::Settings;
+use cam_recorder_events::{PreviewFailure, PreviewReady};
+use cam_recorder_web::{RunningServer, Server};
+use std::{path::Path, sync::Arc, thread, time::Duration};
+
+/// How long the pages have to fetch the outcome of the session.
+const TIME_TO_TELL: Duration = Duration::from_millis(350);
+const SERVER_GRACE: Duration = Duration::from_millis(100);
+/// More than a picture with every display setting takes on a busy computer.
+const TIME_FOR_LAST_PICTURE: Duration = Duration::from_millis(500);
+
+/// A running preview.
+pub struct Preview {
+    board: Arc<Board>,
+    server: Option<RunningServer>,
+    ready: PreviewReady,
+}
+
+/// The parts of a new preview.
+pub struct Started {
+    pub preview: Preview,
+    /// For the thread that receives the images.
+    pub feed: Feed,
+    /// For whoever knows the state of the session.
+    pub reporter: Reporter,
+}
+
+impl Preview {
+    /// Starts the preview with the applied settings of a session. An error is no
+    /// reason not to record.
+    pub fn start(settings: &Settings, run_directory: &Path) -> Result<Started, PreviewFailure> {
+        // Threads inherit the priority of the one that starts them.
+        let start = || {
+            limits::lower_priority()
+                .map_err(|error| format!("cannot lower the priority: {error}"))?;
+            Self::start_threads(settings, run_directory)
+        };
+        let result = thread::scope(|scope| {
+            let thread = thread::Builder::new().name("preview start".into());
+            match thread.spawn_scoped(scope, start) {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|_| Err("internal error".into())),
+                Err(error) => Err(format!("cannot start a thread: {error}")),
+            }
+        });
+        result.map_err(|problem| PreviewFailure {
+            message: format!("preview unavailable: {problem}"),
+        })
+    }
+
+    fn start_threads(settings: &Settings, run_directory: &Path) -> Result<Started, String> {
+        let port = settings.preview.port;
+        let server =
+            Server::bind(port).map_err(|error| format!("cannot listen on port {port}: {error}"))?;
+        let port = server.port();
+        let ready = PreviewReady {
+            url: server.url(),
+            run_directory: run_directory.to_string_lossy().into_owned(),
+            ssh_forwarding: Some(format!("ssh -N -L {port}:127.0.0.1:{port} <camera-host>")),
+        };
+
+        let (reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let period = Duration::from_secs(1) / u32::from(settings.preview.frame_rate_hz.max(1));
+        let (feed, handover) = handover::channel(period);
+
+        let images = ImageThread::new(settings, Arc::clone(&board), handover);
+        let routes = Routes::new(settings, run_directory, &images);
+        board.image_thread_runs(true);
+        thread::Builder::new()
+            .name("preview images".into())
+            .spawn(move || {
+                images.run();
+                images.board.image_thread_runs(false);
+            })
+            .map_err(|error| format!("cannot start a thread: {error}"))?;
+        let mut preview = Self {
+            board,
+            server: None,
+            ready,
+        };
+        // If this fails, the drop of the preview ends the image thread.
+        let server = server
+            .start(move |request| routes.answer(request))
+            .map_err(|error| format!("cannot start a thread: {error}"))?;
+        preview.server = Some(server);
+        Ok(Started {
+            preview,
+            feed,
+            reporter,
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.ready.url
+    }
+
+    /// The event for a preview that has started.
+    pub fn ready(&self) -> &PreviewReady {
+        &self.ready
+    }
+
+    /// Shows the outcome of the session on all pages and ends the preview, within
+    /// two seconds whatever the browsers do.
+    ///
+    /// Without an outcome the pages say that it is unknown. `false` means that a
+    /// thread of the preview did not end in time. It does no harm, but may still
+    /// hold one group of images.
+    pub fn stop(mut self, outcome: Option<Outcome>) -> bool {
+        self.end(outcome)
+    }
+
+    fn end(&mut self, outcome: Option<Outcome>) -> bool {
+        self.board.end(End::Session(outcome));
+        let is_server_gone = self.server.take().is_none_or(|server| {
+            self.board.wait_until_told(TIME_TO_TELL);
+            server.stop(SERVER_GRACE)
+        });
+        self.board.wait_for_image_thread(TIME_FOR_LAST_PICTURE) && is_server_gone
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        if self.server.is_some() || !self.board.is_stopping() {
+            self.end(None);
+        }
+    }
+}

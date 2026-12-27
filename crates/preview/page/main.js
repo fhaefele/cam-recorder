@@ -1,0 +1,150 @@
+// The live page: the newest images of all cameras and the state of the recorder.
+
+import {Connection, LOST_MS} from './connection.js';
+import {DisplayPanel} from './display.js';
+import {LiveStage} from './stage.js';
+import {WarningsPanel} from './warnings.js';
+import {setUpView} from '/shared/view.js';
+
+/** The recorder answers at least twice per second. */
+const LATE_MS = 1000;
+
+const $ = id => document.getElementById(id);
+
+/** What the recorder said last, or `null`. */
+let state = null;
+
+const stage = new LiveStage($('stage'));
+const warnings = new WarningsPanel({
+  list: $('warning-list'), none: $('no-warnings'), omitted: $('omitted-warnings'), badge: $('warning-count'),
+});
+const display = new DisplayPanel({
+  form: $('display-settings'), camera: $('adjusted-camera'), histogram: $('histogram'),
+  problem: $('display-problem'), progress: $('display-progress'), autoHdr: $('auto-hdr'), reset: $('reset-display'),
+}, sendDisplay);
+const connection = new Connection({
+  wish() {
+    const crop = stage.part();
+    return {
+      ...(crop && {crop}),
+      ...(!$('adjustments').hidden && stage.selected && {histogram: stage.selected}),
+    };
+  },
+  changed(newState) {
+    if (state === null) stage.open(newState.cameras);
+    state = newState;
+    display.update(state.display, state.version);
+    warnings.update(state.status?.warnings ?? [], state.status?.omitted_warnings ?? 0);
+    showState();
+  },
+  draw(images, displayVersion) {
+    if (!stage.draw(images)) return;
+    display.drawn(displayVersion);
+    const histogram = images.find(({name}) => name === stage.selected)?.histogram;
+    if (histogram) display.showHistogram(histogram);
+  },
+});
+
+async function sendDisplay(camera, settings) {
+  const fields = new URLSearchParams({session: connection.session, camera, settings: JSON.stringify(settings)});
+  const options = {method: 'POST', signal: AbortSignal.timeout(5000)};
+  let response;
+  let answer;
+  try {
+    response = await fetch(`/api/display?${fields}`, options);
+    answer = await response.json();
+  } catch {
+    throw Error('the recorder does not answer');
+  }
+  if (!response.ok) throw Error(answer.error);
+  if (!Number.isSafeInteger(answer.version)) throw Error('the answer is incomplete');
+  return answer.version;
+}
+
+// ---- The state ----
+
+/** What the page knows about its connection to the recorder. */
+function connectionState() {
+  if (state?.is_over) return 'over';
+  if (connection.heard === null) return connection.problem ? 'lost' : 'connecting';
+  const silence = performance.now() - connection.heard;
+  return silence > LOST_MS ? 'lost' : silence > LATE_MS ? 'late' : 'connected';
+}
+
+function showState() {
+  const link = connectionState();
+  if (stage.selected) display.select(stage.selected);
+  $('connection').dataset.state = link;
+  const reason = link === 'over' ? 'the session is over'
+    : link === 'lost' ? 'disconnected'
+    : state?.failure ? 'the preview has stopped' : null;
+  stage.showAges(state?.target_rate_hz, reason, connection.imageProblem);
+
+  const {items, isProblem} = headline(link);
+  $('status').toggleAttribute('data-problem', isProblem);
+  const text = items.map(({text}) => text).join(' · ');
+  // Screen readers read only what changes.
+  if ($('status').title === text) return;
+  $('status').title = text;
+  $('status').replaceChildren(...items.map(({text, isStrong}) => {
+    const item = document.createElement('span');
+    const holder = isStrong ? item.appendChild(document.createElement('strong')) : item;
+    holder.textContent = text;
+    return item;
+  }));
+}
+
+/** What the header says, and whether something is wrong. */
+function headline(link) {
+  const strong = text => ({text, isStrong: true});
+  const plain = text => ({text});
+  if (link === 'connecting') return {items: [plain('Connecting…')], isProblem: false};
+  const log = state ? `${state.run_directory}/runtime.jsonl` : 'runtime.jsonl in the run directory';
+  if (link === 'over') {
+    const {outcome} = state;
+    if (outcome === null) {
+      return {items: [strong('Session ended · Recording outcome unknown'), plain(`Check the recorder terminal or ${log}`)], isProblem: true};
+    }
+    const items = [strong(outcome.title), outcome.cause && plain(outcome.cause), plain(counts(outcome)), plain(state.run_directory)];
+    return {items: items.filter(Boolean), isProblem: outcome.is_failure};
+  }
+  if (link === 'lost' && connection.problem) {
+    return {items: [strong(connection.problem)], isProblem: true};
+  }
+  if (link === 'lost') {
+    return {
+      items: [strong('Preview disconnected · Recording outcome unknown'), plain(`Reconnecting… Check the recorder terminal or ${log}`)],
+      isProblem: true,
+    };
+  }
+  const {status, failure} = state;
+  const items = [plain('Mode: Record')];
+  if (failure) items.unshift(strong(`${failure}. The recorder goes on without it`));
+  if (status) {
+    items.push(
+      strong(`State: ${status.state.replaceAll(/[-_]/g, ' ')}`),
+      plain(`Publishing: ${status.publishing}`),
+      plain(`Capacity: ${status.in_flight}/${status.capacity} in flight`),
+    );
+    if (status.last_decline) items.push(plain(`Last decline: ${status.last_decline}`));
+  }
+  return {items, isProblem: Boolean(failure)};
+}
+
+function counts({accepted, saved_valid, saved_invalid, incomplete, publication_failures, rejected}) {
+  const failures = `${publication_failures} publication ${publication_failures === 1 ? 'failure' : 'failures'}`;
+  return `${accepted} accepted · ${saved_valid} saved valid · ${saved_invalid} saved invalid · `
+    + `${incomplete} incomplete · ${failures} · ${rejected} rejected`;
+}
+
+// ---- Start ----
+
+const showPanel = setUpView(stage, {adjustments: $('display'), warnings: $('show-warnings')});
+addEventListener('keydown', event => {
+  if (event.key === 'Escape') showPanel(null);
+});
+stage.element.addEventListener('click', showState);
+document.addEventListener('visibilitychange', showState);
+setInterval(showState, 200);
+connection.run();
+$('startup').remove();

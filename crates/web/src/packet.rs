@@ -7,7 +7,7 @@
 //! | as given | JSON header. `parts` holds the length of every image |
 //! | rest | The images, one after the other |
 
-use crate::request::Piece;
+use crate::response::Piece;
 use serde::Serialize;
 use std::fmt;
 
@@ -29,14 +29,18 @@ impl fmt::Display for PacketTooLarge {
 impl std::error::Error for PacketTooLarge {}
 
 /// Builds a packet. `header` must be a JSON object without `parts`.
-pub fn packet(header: &impl Serialize, parts: Vec<Vec<u8>>) -> Result<Vec<Piece>, PacketTooLarge> {
+pub fn packet<P: Into<Piece>>(
+    header: &impl Serialize,
+    parts: Vec<P>,
+) -> Result<Vec<Piece>, PacketTooLarge> {
     #[derive(Serialize)]
     struct Header<'a, T> {
         #[serde(flatten)]
         content: &'a T,
         parts: Vec<usize>,
     }
-    let lengths: Vec<_> = parts.iter().map(Vec::len).collect();
+    let parts: Vec<Piece> = parts.into_iter().map(P::into).collect();
+    let lengths: Vec<_> = parts.iter().map(|part| part.len()).collect();
     if lengths.len() > MAX_PARTS || lengths.iter().sum::<usize>() > MAX_PARTS_BYTES {
         return Err(PacketTooLarge);
     }
@@ -50,7 +54,7 @@ pub fn packet(header: &impl Serialize, parts: Vec<Vec<u8>>) -> Result<Vec<Piece>
     }
     let length = (header.len() as u32).to_be_bytes();
     let mut pieces: Vec<Piece> = vec![length.to_vec().into(), header.into()];
-    pieces.extend(parts.into_iter().map(Piece::from));
+    pieces.extend(parts);
     Ok(pieces)
 }
 
@@ -73,8 +77,8 @@ mod tests {
         let half = MAX_PARTS_BYTES / 2;
         assert!(packet(&empty, vec![large(half), large(half)]).is_ok());
         assert!(packet(&empty, vec![large(half), large(half + 1)]).is_err());
-        assert!(packet(&empty, vec![Vec::new(); MAX_PARTS + 1]).is_err());
+        assert!(packet(&empty, vec![large(0); MAX_PARTS + 1]).is_err());
         let long = json!({"text": "x".repeat(MAX_HEADER_BYTES)});
-        assert!(packet(&long, Vec::new()).is_err());
+        assert!(packet(&long, vec![large(0)]).is_err());
     }
 }

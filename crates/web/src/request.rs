@@ -1,6 +1,5 @@
 use crate::access;
 use std::{
-    borrow::Cow,
     io::{self, ErrorKind, Read},
     net::TcpStream,
     time::{Duration, Instant},
@@ -92,7 +91,7 @@ pub(crate) enum Refusal {
 const MALFORMED: Refusal = Refusal::Status(400, "malformed request");
 const TOO_LONG: Refusal = Refusal::Status(431, "request is too long");
 
-pub(crate) fn read(stream: &mut TcpStream) -> Result<Request, Refusal> {
+pub(crate) fn read(mut stream: &TcpStream) -> Result<Request, Refusal> {
     let end = Instant::now() + READ_TIME;
     let mut head = Vec::new();
     loop {
@@ -179,7 +178,7 @@ fn parse(head: &[u8]) -> Result<Option<Request>, Refusal> {
 }
 
 /// Closing a connection with unread data can discard the answer on its way.
-pub(crate) fn discard_rest(stream: &mut TcpStream) -> io::Result<()> {
+pub(crate) fn discard_rest(mut stream: &TcpStream) -> io::Result<()> {
     stream.shutdown(std::net::Shutdown::Write)?;
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut block = [0; 4096];
@@ -190,8 +189,6 @@ pub(crate) fn discard_rest(stream: &mut TcpStream) -> io::Result<()> {
     }
     Ok(())
 }
-
-pub(crate) type Piece = Cow<'static, [u8]>;
 
 #[cfg(test)]
 mod tests {
