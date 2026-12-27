@@ -23,10 +23,10 @@ use cam_recorder_requests::{Input, StopSignals};
 use crate::{
     core::{
         Admission, CameraOrder, Closed, Core, Disposition, Effect, Outcome, Problem,
-        RestartPurpose, faults::lost_delivery,
+        RestartPurpose, TuningStart, faults::lost_delivery,
     },
     files::{Files, FilesAnswer, FilesOrder, PendingSnapshot},
-    plan::{Plan, PlanError},
+    plan::{Plan, PlanError, Revision},
     writers::{WriterAnswer, Writers, message},
 };
 
@@ -672,6 +672,70 @@ impl<S: EventSink> Session<S> {
                 None
             },
         )
+    }
+
+    /// The new baseline is usable, including after a recovery in tuning.
+    pub fn images_started(&self) -> bool {
+        self.core.images_started()
+    }
+
+    /// The proposal could not be used. Retire the opening before this call,
+    /// even if the cameras opened successfully but snapshot creation failed.
+    pub fn restore_after_refusal(&mut self, message: String) -> Result<(), PlanError> {
+        if self.launch.is_some() {
+            return Err(PlanError::NotRecovering);
+        }
+        self.core.restore_after_refusal(message, now())?;
+        self.perform(None);
+        Ok(())
+    }
+
+    /// After handing the pool to the announced process, prepare its first
+    /// start. Supply the new revision and configuration event for Apply, or
+    /// neither for Restore. Both need the four startup events. Only a usable
+    /// baseline and [`Admission::started`] make them visible.
+    pub fn replace_for_tuning(
+        &mut self,
+        process: &CameraProcess<'_>,
+        opened: &Opened,
+        route: &AcknowledgementRoute,
+        revision: Option<Revision>,
+        events: Vec<EventBody>,
+    ) -> Result<(), PlanError> {
+        if !self.core.opening || self.launch.as_ref() != Some(process.launch()) {
+            self.reject_process("This replacement process was not announced");
+            return Err(PlanError::NotRecovering);
+        }
+        if self.disposition() == Disposition::Stopping {
+            return Err(PlanError::NotRecovering);
+        }
+        let result = check_opened(process, opened).and_then(|actual| {
+            let pool = process.pool().ok_or(PlanError::OtherSettings)?;
+            if revision.is_some() && (self.directory_busy() || Some(pool.id()) == self.pool) {
+                return Err(PlanError::OtherSettings);
+            }
+            self.core.stage_for_tuning(
+                TuningStart {
+                    process: process.id(),
+                    opened: actual,
+                    request: process.open_request().ok_or(PlanError::OtherSettings)?,
+                    pool,
+                    route,
+                    revision,
+                    events,
+                },
+                now(),
+            )?;
+            self.pool = Some(pool.id());
+            Ok(())
+        });
+        if let Err(error) = &result {
+            self.fail(Problem {
+                kind: ErrorType::Hardware,
+                message: error.to_string(),
+            });
+        }
+        result
     }
 
     /// Check the newly opened group against the original before handing over the
