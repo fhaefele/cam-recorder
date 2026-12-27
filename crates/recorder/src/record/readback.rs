@@ -96,7 +96,7 @@ fn suggested_rate(
 
 /// The camera name comes from the channel assignment. Its serial comes
 /// from the connected camera, never from the session or an earlier search.
-fn trial(
+pub(super) fn trial(
     applied: &Readback,
     cameras: &BTreeMap<CameraName, CameraFacts>,
     board_hz: Option<f64>,

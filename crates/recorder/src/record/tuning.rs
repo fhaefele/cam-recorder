@@ -1,0 +1,317 @@
+//! The session owner alone runs the settings state machine. HTTP only
+//! exchanges messages and reads published snapshots.
+mod file;
+
+use super::{
+    log::Log,
+    preflight::{ActivePool, Preflight},
+};
+use crate::Controls;
+use cam_recorder_camera_supervisor::CameraProcess;
+use cam_recorder_config::{LoadedSession, RequestedSession};
+use cam_recorder_events::{EventBody, HostNanos, Notice, RejectionReason, TuningOperationFailed};
+use cam_recorder_preview::Services;
+use cam_recorder_session::{Admission, Disposition, Ended, RestartPurpose, Session};
+use cam_recorder_tuning::{
+    Action, CameraActionId, CameraTask, LastingActionId, Limits, NotStarted, Phase, RecoveryId,
+    RunId, Trial, Tuning,
+};
+use cam_recorder_tuning_web::{Owner, Service, connect};
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::Instant,
+};
+
+type Recording<'a, 'b> = Session<&'a mut Log<'b>>;
+
+// These two handles never leave the owner thread. Admission is called
+// inside Session, between control turns. Never wait for a lock, even on
+// accidental reentry.
+#[derive(Clone)]
+struct Gate(Arc<Mutex<State>>);
+
+struct State {
+    tuning: Tuning,
+    restart: Option<CameraActionId>,
+}
+
+impl Gate {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0
+            .try_lock()
+            .expect("only the session owner can access tuning")
+    }
+}
+
+impl Admission for Gate {
+    fn ready(&mut self, now: HostNanos) -> bool {
+        let mut state = self.state();
+        state
+            .restart
+            .take()
+            .is_some_and(|id| state.tuning.ready(id, now))
+    }
+
+    fn may_record(&self, detected: HostNanos) -> Result<u32, RejectionReason> {
+        self.state().tuning.may_record(detected)
+    }
+}
+
+struct Change {
+    id: CameraActionId,
+    operation: String,
+    requested: Box<RequestedSession>,
+}
+
+struct Active {
+    gate: Gate,
+    owner: Owner,
+    drain: Option<LastingActionId>,
+    recovery: Option<RecoveryId>,
+    resume: Option<CameraActionId>,
+    lock: Option<String>,
+    check: Preflight,
+    pool: ActivePool,
+    checking: Option<Change>,
+}
+
+#[derive(Default)]
+pub(super) struct Controller(Option<Active>);
+
+impl Controller {
+    pub fn connect(
+        session: &mut Recording<'_, '_>,
+        run: RunId,
+        loaded: &LoadedSession,
+        trial: &Trial,
+        limits: Limits,
+        pool: ActivePool,
+        events: &mut Vec<EventBody>,
+    ) -> (Self, Services) {
+        let start = || -> Result<_, String> {
+            let (tuning, restart) = Tuning::new(run, loaded.session.clone(), trial, limits)
+                .map_err(|e| e.to_string())?;
+            let (routes, owner) = connect(&tuning, loaded.clone()).map_err(|e| e.to_string())?;
+            let check = Preflight::new().map_err(|e| e.to_string())?;
+            let gate = Gate(Arc::new(Mutex::new(State {
+                tuning,
+                restart: Some(restart.id),
+            })));
+            session
+                .set_admission(gate.clone())
+                .map_err(|e| e.to_string())?;
+            Ok((
+                Active {
+                    gate,
+                    owner,
+                    check,
+                    pool,
+                    drain: None,
+                    recovery: None,
+                    resume: None,
+                    lock: None,
+                    checking: None,
+                },
+                Services::default().settings(move |request| routes.answer(request)),
+            ))
+        };
+        match start() {
+            Ok((active, services)) => (Self(Some(active)), services),
+            Err(error) => {
+                events.push(EventBody::Notice(Notice {
+                    message: format!("Camera tuning is unavailable: {error}"),
+                }));
+                (Self::default(), Services::default())
+            }
+        }
+    }
+
+    pub fn capture(
+        &mut self,
+        session: &mut Recording<'_, '_>,
+        process: CameraProcess<'_>,
+        controls: &Controls<'_>,
+    ) -> Ended {
+        match &mut self.0 {
+            Some(active) => session.capture_with_control(
+                process,
+                &controls.inputs,
+                controls.signals,
+                |session| active.turn(session),
+            ),
+            None => session.capture_with_signals(process, &controls.inputs, controls.signals),
+        }
+    }
+
+    pub fn service(&mut self, session: &mut Recording<'_, '_>) {
+        if let Some(active) = &mut self.0 {
+            active.turn(session);
+        }
+    }
+
+    pub fn lost(&mut self, reason: &str) {
+        let Some(active) = &mut self.0 else { return };
+        active.check.cancel();
+        active.checking = None;
+        active.lock = None;
+        active.resume = None;
+        let mut state = active.gate.state();
+        if let Some(id) = state.restart.take() {
+            let _ = state.tuning.restart_failed(id, reason.into());
+        }
+        active.recovery = state.tuning.cameras_lost(reason);
+    }
+
+    pub fn recovered(&mut self, trial: &Trial) -> bool {
+        let Some(active) = &mut self.0 else {
+            return true;
+        };
+        let mut state = active.gate.state();
+        let Some(action) = active
+            .recovery
+            .take()
+            .and_then(|id| state.tuning.recovered(id, trial))
+        else {
+            return false;
+        };
+        match action.task {
+            CameraTask::Restart => state.restart = Some(action.id),
+            CameraTask::Resume => active.resume = Some(action.id),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn stop(&mut self, session: &mut Recording<'_, '_>) {
+        if let Some(active) = &mut self.0 {
+            active.check.cancel();
+            active.gate.state().tuning.stop();
+            let mut state = active.gate.state();
+            if let Some(Service::File(event)) =
+                active.owner.service(&mut state.tuning, Instant::now())
+            {
+                let current = state.tuning.current().number;
+                drop(state);
+                for body in file::events(event, current) {
+                    session.announce(body);
+                }
+            }
+            if active.owner.file_pending() {
+                session.announce(EventBody::Notice(Notice {
+                    message: "A settings file operation has not returned. Check the file before the next run.".into(),
+                }));
+            }
+        }
+    }
+}
+
+impl Active {
+    fn turn(&mut self, session: &mut Recording<'_, '_>) {
+        if session.tuning_drained()
+            && let Some(id) = self.drain.take()
+        {
+            assert!(self.gate.state().tuning.drained(id));
+        }
+        if session.disposition() == Disposition::Recording
+            && let Some(id) = self.resume.take()
+        {
+            self.gate.state().tuning.resumed(id, Ok(()));
+        }
+        if let Some(answer) = self.check.poll()
+            && let Some(change) = self.checking.take()
+        {
+            self.checked(session, change, answer);
+        }
+        let service = self
+            .owner
+            .service(&mut self.gate.state().tuning, Instant::now());
+        match service {
+            Some(Service::File(event)) => {
+                let current = self.gate.state().tuning.current().number;
+                for body in file::events(event, current) {
+                    session.announce(body);
+                }
+            }
+            Some(Service::Action(Action::Lasting(order))) => {
+                self.lock = None;
+                self.drain = Some(order.id);
+                session.begin_tuning();
+            }
+            Some(Service::Action(Action::Cameras(action))) => {
+                let status = self.gate.state().tuning.status();
+                let operation = status.operation.expect("camera command").id;
+                match action.task {
+                    CameraTask::Restart => {
+                        self.gate.state().restart = Some(action.id);
+                        self.lock = Some(operation);
+                    }
+                    CameraTask::Configure(requested) => {
+                        let change = Change {
+                            id: action.id,
+                            operation,
+                            requested,
+                        };
+                        let result = if status.phase == Phase::Applying && session.tuning_drained()
+                        {
+                            let state = self.gate.state();
+                            self.check.start(
+                                &state.tuning.current().applied,
+                                &change.requested,
+                                state.tuning.limits(),
+                                self.pool,
+                            )
+                        } else {
+                            Err(
+                                "Wait for the current acquisition before changing camera settings."
+                                    .into(),
+                            )
+                        };
+                        match result {
+                            Ok(()) => self.checking = Some(change),
+                            Err(reason) => self.refuse(session, change, reason),
+                        }
+                    }
+                    _ => unreachable!("only a configuration or a restart can begin at a browser"),
+                }
+            }
+            None => {}
+        }
+        // A directory operation may outlive its ticket or time limit.
+        // Another Unlock can cancel this pending Lock while it is blocked.
+        if let Some(operation) = &self.lock
+            && session.tuning_drained()
+            && !session.directory_busy()
+            && session.retire_for_tuning(RestartPurpose::Lock, operation.clone())
+        {
+            self.lock = None;
+        }
+    }
+
+    fn refuse(&self, session: &mut Recording<'_, '_>, change: Change, reason: String) {
+        let mut state = self.gate.state();
+        let action = state.tuning.status().operation.expect("configuration").name;
+        let next = state
+            .tuning
+            .configured(change.id, Err(NotStarted(reason.clone())));
+        assert!(next.is_none());
+        drop(state);
+        session.announce(EventBody::TuningOperationFailed(TuningOperationFailed {
+            operation: change.operation,
+            action: action.into(),
+            message: reason,
+            diagnostic: None,
+        }));
+    }
+
+    fn checked(
+        &mut self,
+        session: &mut Recording<'_, '_>,
+        change: Change,
+        result: Result<cam_recorder_budget::Budget, String>,
+    ) {
+        let reason = result
+            .err()
+            .unwrap_or_else(|| "Camera replacement is unavailable.".to_owned());
+        self.refuse(session, change, reason);
+    }
+}

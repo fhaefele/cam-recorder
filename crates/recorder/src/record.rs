@@ -8,6 +8,7 @@ mod preflight;
 mod readback;
 mod recovery;
 mod startup;
+mod tuning;
 
 pub(crate) use connected::record as connected;
 

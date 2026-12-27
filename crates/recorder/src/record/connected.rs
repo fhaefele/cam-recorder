@@ -3,9 +3,11 @@
 use super::{
     budget::RecoveryBudget,
     log::Log,
+    preflight::ActivePool,
     readback,
     recovery::Recovery,
     startup::{self, Space},
+    tuning::Controller,
 };
 use crate::{
     ConnectedCameras, Controls, FinishedSession, RecordError, RecordProblem,
@@ -339,6 +341,7 @@ fn capture(
         binding,
         facts,
         settings,
+        pool,
     } = match ready {
         Ok(ready) => ready,
         Err(error) => {
@@ -350,12 +353,26 @@ fn capture(
     };
     // Give the recording workers first claim on the available threads.
     let directory = run.path().to_owned();
+    let run_id = plan.run_id;
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
     session.enable_recovery();
+    let (mut tuning, services) = if settings.preview.enabled && preview_warning.is_none() {
+        Controller::connect(
+            &mut session,
+            run_id,
+            &loaded,
+            &verified.trial,
+            verified.limits,
+            pool,
+            &mut events,
+        )
+    } else {
+        Default::default()
+    };
     session
         .sink_mut()
         .live
-        .start(settings, &directory, preview_warning, &mut events);
+        .start(settings, &directory, preview_warning, &mut events, services);
     for event in events {
         session.announce(event);
     }
@@ -373,13 +390,15 @@ fn capture(
             None
         }
     };
-    let ended = session.capture_with_signals(process, &controls.inputs, controls.signals);
+    let ended = tuning.capture(&mut session, process, controls);
     let mut recovery = Recovery {
         budget,
+        tuning,
         loaded,
         facts,
     };
     recovery.run(&mut session, supervisor, controls, outputs, ended);
+    recovery.tuning.stop(&mut session);
     let mut wait = Saving::default();
     let mut report = session.finish_retired_until(|log, count| wait.give_up(log, count, controls));
     // Keyboard also restores the terminal on unwind, with the same time limit.
@@ -449,6 +468,7 @@ struct Ready {
     binding: Option<KeyboardBinding>,
     facts: startup::Facts,
     settings: cam_recorder_config::Settings,
+    pool: ActivePool,
 }
 
 fn prepare(
@@ -473,6 +493,7 @@ fn prepare(
     for warning in &opened.warnings {
         log.notice(warning);
     }
+    let active_pool = ActivePool::from(&pool);
     process.hand_over(pool).map_err(hardware)?;
     let startup::Saved {
         run,
@@ -483,6 +504,7 @@ fn prepare(
         startup::save(run, loaded, opened, applied)
     })?;
     Ok(Ready {
+        pool: active_pool,
         run,
         plan,
         events,

@@ -75,6 +75,7 @@ impl Live {
         directory: &Path,
         warning: Option<String>,
         events: &mut Vec<EventBody>,
+        services: cam_recorder_preview::Services,
     ) {
         if !settings.preview.enabled {
             return;
@@ -83,7 +84,7 @@ impl Live {
             return events.push(EventBody::PreviewFailure(PreviewFailure { message }));
         }
         let directory = directory.to_owned();
-        let start = move || Preview::start(&settings, &directory);
+        let start = move || Preview::start_with(&settings, &directory, services);
         let started = match bounded("start preview", start) {
             Ok(started) => started,
             Err(failure) => return events.push(EventBody::PreviewFailure(failure)),
@@ -423,7 +424,13 @@ mod tests {
         settings.preview.enabled = true;
         let mut events = Vec::new();
         let directory = tempfile::tempdir().unwrap();
-        live.start(settings, directory.path(), None, &mut events);
+        live.start(
+            settings,
+            directory.path(),
+            None,
+            &mut events,
+            Default::default(),
+        );
         let [EventBody::PreviewReady(ready)] = events.as_slice() else {
             panic!("preview unavailable: {events:?}")
         };

@@ -1,6 +1,9 @@
 //! Replace an acquisition without replacing the session, its writers or its image pool.
 
-use super::{budget::RecoveryBudget, connected::unsafe_outputs, log::Log, startup};
+use super::{
+    budget::RecoveryBudget, connected::unsafe_outputs, log::Log, readback, startup,
+    tuning::Controller,
+};
 use crate::{Controls, hardware::problem};
 use cam_recorder_camera_protocol::{CameraError, OpenRequest, Opened};
 use cam_recorder_camera_supervisor::{CameraProcess, Event, Outputs, Supervisor};
@@ -19,6 +22,7 @@ const EXHAUSTED: &str = "The cameras could not be reopened within the recovery l
 
 pub(super) struct Recovery {
     pub budget: RecoveryBudget,
+    pub tuning: Controller,
     pub loaded: LoadedSession,
     pub facts: startup::Facts,
 }
@@ -38,14 +42,19 @@ fn fail(session: &mut Recording<'_, '_>, kind: ErrorType, message: impl ToString
 
 /// A signal can be ahead of its message, or behind a batch of key presses.
 /// Never begin another operation while its message is on the way.
-fn continuing(session: &mut Recording<'_, '_>, controls: &Controls<'_>) -> bool {
+fn continuing(
+    session: &mut Recording<'_, '_>,
+    controls: &Controls<'_>,
+    tuning: &mut Controller,
+) -> bool {
     let began = Instant::now();
     loop {
         if session.service(&controls.inputs) != Disposition::Recovering {
             return false;
         }
         if !controls.signals.is_stopping() {
-            return true;
+            tuning.service(session);
+            return session.disposition() == Disposition::Recovering;
         }
         if began.elapsed() >= Duration::from_secs(1) {
             fail(
@@ -114,8 +123,15 @@ impl Recovery {
                 Opening::Retry(reason) => Some(reason),
                 _ => None,
             };
+            if session.disposition() == Disposition::Recovering {
+                self.tuning.lost(
+                    retry
+                        .as_deref()
+                        .unwrap_or("The camera acquisition was interrupted."),
+                );
+            }
             let returned = match retired {
-                Ok(images) if continuing(session, controls) => images,
+                Ok(images) if continuing(session, controls, &mut self.tuning) => images,
                 _ => {
                     // There will be no retry event to carry the open error.
                     if let Some(message) = retry {
@@ -132,14 +148,16 @@ impl Recovery {
                 );
                 break;
             };
-            let Some(fault) = schedule.wait(&self.budget, session, controls, retry) else {
+            let Some(fault) =
+                schedule.wait(&self.budget, session, controls, &mut self.tuning, retry)
+            else {
                 break;
             };
             if let Err(error) = supervisor.recheck() {
                 fail(session, ErrorType::Hardware, error);
                 break;
             }
-            if !continuing(session, controls) {
+            if !continuing(session, controls, &mut self.tuning) {
                 break;
             }
             let mut process = match supervisor.start() {
@@ -151,7 +169,7 @@ impl Recovery {
             };
             let request = OpenRequest::from(self.loaded.session.settings());
             *outputs = Outputs::Unknown;
-            if !continuing(session, controls) {
+            if !continuing(session, controls, &mut self.tuning) {
                 opening = Opening::Cancelled;
                 ended = session.close_before_open(process);
                 continue;
@@ -173,7 +191,7 @@ impl Recovery {
                 };
                 continue;
             }
-            let opened = match wait_for_open(session, controls, &mut process) {
+            let opened = match wait_for_open(session, controls, &mut self.tuning, &mut process) {
                 Err(reason) => {
                     opening = reason;
                     ended = Ended {
@@ -201,12 +219,12 @@ impl Recovery {
                 };
                 continue;
             }
-            ended = session.capture_with_signals(process, &controls.inputs, controls.signals);
+            ended = self.tuning.capture(session, process, controls);
         }
     }
 
     fn prepare(
-        &self,
+        &mut self,
         session: &mut Recording<'_, '_>,
         controls: &Controls<'_>,
         process: &mut CameraProcess<'_>,
@@ -215,7 +233,7 @@ impl Recovery {
     ) -> Opening {
         // Drain writer answers before taking the capacity snapshot. No other
         // service turn may release a slot before this startup is logged.
-        if !continuing(session, controls) {
+        if !continuing(session, controls, &mut self.tuning) {
             return Opening::Cancelled;
         }
         let verified = startup::read_back(&self.loaded, &opened, &images).and_then(|applied| {
@@ -229,6 +247,15 @@ impl Recovery {
                 return Opening::Failed;
             }
         };
+        let trial = readback::trial(&opened.applied, &opened.cameras, opened.board_hz);
+        if !self.tuning.recovered(&trial) {
+            fail(
+                session,
+                ErrorType::Hardware,
+                "The cameras did not confirm the current settings after recovery.",
+            );
+            return Opening::Failed;
+        }
         if session.restart(&opened, process, &route).is_err() {
             return Opening::Failed;
         }
@@ -238,7 +265,7 @@ impl Recovery {
         for message in opened.warnings {
             session.announce(EventBody::Notice(Notice { message }));
         }
-        if !continuing(session, controls) {
+        if !continuing(session, controls, &mut self.tuning) {
             return Opening::Cancelled;
         }
         if let Err(error) = process.hand_over(images) {
@@ -261,6 +288,7 @@ impl Schedule {
         budget: &RecoveryBudget,
         session: &mut Recording<'_, '_>,
         controls: &Controls<'_>,
+        tuning: &mut Controller,
         retry: Option<String>,
     ) -> Option<u64> {
         let Some(fault) = session.recovery_since().map(|time| time.0) else {
@@ -295,7 +323,7 @@ impl Schedule {
         } else {
             session.announce(EventBody::Notice(Notice { message: progress }));
         }
-        while continuing(session, controls) {
+        while continuing(session, controls, tuning) {
             let left = next.saturating_sub(now());
             if left == 0 {
                 return Some(fault);
@@ -311,9 +339,10 @@ impl Schedule {
 fn wait_for_open(
     session: &mut Recording<'_, '_>,
     controls: &Controls<'_>,
+    tuning: &mut Controller,
     process: &mut CameraProcess<'_>,
 ) -> Result<Result<Opened, CameraError>, Opening> {
-    while continuing(session, controls) {
+    while continuing(session, controls, tuning) {
         match process.next(Instant::now() + TURN) {
             Ok(Some(Event::Opened(reply))) => return Ok(reply),
             Ok(_) => {}
