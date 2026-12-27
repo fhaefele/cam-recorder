@@ -85,7 +85,7 @@ export class LiveStage extends Stage {
     // Both a POST and a later Live answer can overtake a slow decoder.
     if (this.shared && !this.shared.matches(viewport)) return false;
     const cards = images.map(({name}) => this.cards.find(({camera}) => camera.name === name));
-    if (!cards.every((card, index) => card.isFor(images[index]))) return false;
+    if (!cards.every((card, index) => card.isFor(images[index], viewport))) return false;
     const ready = cards.map((card, index) => card.prepareImage(images[index]));
     for (const card of this.cards) {
       card.isMissing = !cards.includes(card);
@@ -320,8 +320,16 @@ class LiveCard extends Card {
   }
 
   /** Whether an image is what this view needs by now. */
-  isFor(image) {
-    return this.isNative ? image.step === 1 : !this.isPart(image);
+  isFor(image, viewport) {
+    if (!this.isNative) return !this.isPart(image);
+    if (image.step !== 1) return false;
+    // A shared crop belongs to the confirmed viewport even when this
+    // follower has a larger screen. A standalone page may have moved
+    // or zoomed out while the browser was decoding the previous crop.
+    if (viewport || !this.isPart(image)) return true;
+    const [left, top, columns, rows] = this.visiblePart(1);
+    const {x, y, width, height} = image.region;
+    return x <= left && y <= top && x + width >= left + columns && y + height >= top + rows;
   }
 
   isPart({region}) {
