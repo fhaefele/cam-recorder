@@ -1,0 +1,378 @@
+use std::{fs, path::PathBuf, thread};
+
+use cam_recorder_tuning::{CameraTask, Committed, NotStarted};
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
+use super::*;
+
+#[path = "../../tuning/tests/tuning/support.rs"]
+#[allow(dead_code, reason = "shared camera simulation")]
+pub(super) mod support;
+
+struct Recorder {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    routes: Routes,
+    owner: Owner,
+    tuning: Tuning,
+    action: Option<Action>,
+    now: Instant,
+}
+
+fn request(method: Method, path: &str, body: Vec<u8>) -> Request {
+    Request {
+        method,
+        path: path.into(),
+        query: Default::default(),
+        body,
+    }
+}
+
+impl Recorder {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.toml");
+        fs::write(&path, support::SESSION).unwrap();
+        let file = cam_recorder_config::load(&path).unwrap();
+        let tuning = support::Rig::unlocked().tuning;
+        let (routes, owner) = connect(&tuning, file).unwrap();
+        Self {
+            _directory: directory,
+            path,
+            routes,
+            owner,
+            tuning,
+            action: None,
+            now: Instant::now(),
+        }
+    }
+
+    fn status(&self, id: &str) -> Value {
+        let mut get = request(Method::Get, "/api/tuning", vec![]);
+        get.query = [("client", support::TAB), ("id", id)].into_iter().collect();
+        serde_json::from_slice(&self.routes.answer(&get).unwrap().body()).unwrap()
+    }
+
+    fn command(&self, id: &str, edit: Value) -> Value {
+        json!({"client":support::TAB,"id":id,"version":self.status("")["version"],
+        "lease":{"run":support::RUN.to_string(),"number":"1"},"request":edit})
+    }
+
+    fn queue(&self, body: &Value) -> Receiver<Receipt> {
+        let order = protocol::parse(body.to_string().as_bytes()).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.routes
+            .sender
+            .try_send(Message::Command(order, tx))
+            .unwrap();
+        rx
+    }
+
+    fn turn(&mut self) {
+        if let Some(action) = self.owner.service(&mut self.tuning, self.now) {
+            assert!(
+                self.action.replace(action).is_none(),
+                "repeated hardware action"
+            );
+        }
+    }
+
+    fn send(&mut self, body: &Value) -> Value {
+        let result = self.queue(body);
+        self.turn();
+        protocol::receipt(result.try_recv().unwrap())
+    }
+
+    fn accept(&mut self, id: &str, edit: Value) {
+        let reply = self.send(&self.command(id, edit));
+        assert_eq!(reply["accepted"], true, "{reply}");
+    }
+
+    fn answer(&mut self, request: Request) -> Response {
+        let routes = self.routes.clone();
+        let client = thread::spawn(move || routes.answer(&request).unwrap());
+        while !client.is_finished() {
+            self.turn();
+            thread::yield_now();
+        }
+        client.join().unwrap()
+    }
+
+    fn file(&mut self, id: &str, edit: &str) -> Value {
+        self.accept(id, json!(edit));
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.owner.file_pending() {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+            self.turn();
+        }
+        self.status(id)
+    }
+
+    fn configure(&mut self, refusal: Option<&str>) {
+        let Some(Action::Cameras(action)) = self.action.take() else {
+            panic!()
+        };
+        let CameraTask::Configure(values) = action.task else {
+            panic!()
+        };
+        let result = match refusal {
+            Some(reason) => Err(NotStarted(reason.into())),
+            None => Ok(support::trial(&values)),
+        };
+        if let Some(commit) = self.tuning.configured(action.id, result) {
+            assert!(matches!(commit.task, CameraTask::Commit(_)));
+            assert_eq!(self.tuning.committed(commit.id, Ok(7)), Committed::InEffect);
+        }
+        self.turn();
+    }
+}
+
+#[test]
+fn a_retry_after_takeover_finds_both_the_receipt_and_the_result() {
+    let mut r = Recorder::new();
+    let mut draft = r.status("")["draft"].take();
+    let exposure = 4000.4999999999995;
+    draft["cameras"]["camera1"]["exposure_time_us"] = json!(exposure);
+    r.accept("edit", json!({"stage":draft}));
+    assert_eq!(r.status("")["draft"], draft);
+    let apply = r.command("apply", json!("apply"));
+    drop(r.queue(&apply));
+    r.turn();
+    let first = r.send(&apply);
+    assert_eq!(first["accepted"], true);
+    assert_eq!(r.status("apply")["outcome"]["state"], "running");
+    let takeover =
+        json!({"client":"b","id":"claim","version":first["version"],"request":"take-over"});
+    let lease = r.send(&takeover)["lease"].take();
+    r.configure(None);
+    let status = r.status("apply");
+    assert_eq!(status["revision"], 7);
+    assert_eq!(
+        status["applied"]["cameras"]["camera1"]["exposure_time_us"],
+        4000.0
+    );
+    assert_eq!(status["rounded"][0]["field"], "camera1.exposure_time_us");
+    assert_eq!(
+        r.send(&r.command("lost", json!("discard")))["reason"],
+        "NotInControl"
+    );
+    let discard = json!({"client":"b","id":"edit","version":status["version"],"lease":lease,"request":"discard"});
+    assert_eq!(r.send(&discard)["accepted"], true);
+    assert_eq!(r.status("apply")["outcome"]["state"], "complete");
+    assert_eq!(r.send(&apply), first);
+    assert_eq!(
+        r.send(&r.command("apply", json!("lock")))["reason"],
+        "ReusedOperation"
+    );
+    assert!(r.action.is_none());
+}
+
+#[test]
+fn an_invalid_draft_or_conflict_never_reaches_a_camera() {
+    let mut r = Recorder::new();
+    let mut draft = r.status("")["draft"].take();
+    draft["cameras"]["camera1"]["gain_db"] = json!(25);
+    let body = r.command("bad", json!({"stage":draft})).to_string();
+    let reply = r.answer(request(Method::Post, "/api/tuning", body.into_bytes()));
+    let reply: Value = serde_json::from_slice(&reply.body()).unwrap();
+    assert_eq!(
+        r.status("")["limits"]["cameras"]["camera1"]["gain_db"]["highest"],
+        24.0
+    );
+    assert_eq!(reply["reason"], "InvalidSettings");
+    assert_eq!(
+        reply["fields"][0]["message"],
+        "camera1.gain_db must be from 0 to 24 (got 25)"
+    );
+    draft["cameras"]["camera1"]["gain_db"] = json!(3);
+    draft["frame_rate_hz"] = json!(500);
+    r.accept("edit", json!({"stage":draft}));
+    assert_eq!(
+        r.send(&r.command("early", json!("lock")))["reason"],
+        "UnappliedChanges"
+    );
+    assert_eq!(
+        r.send(&r.command("too-fast", json!("apply")))["reason"],
+        "InvalidSettings"
+    );
+    assert!(r.action.is_none());
+    assert!(r.status("")["conflict"]["suggestions"][0]["lower-rate"].is_number());
+    r.accept("fix", json!({"use-suggestion":"lower-rate"}));
+    r.accept("apply", json!("apply"));
+    r.configure(Some("no memory"));
+    assert_eq!(r.status("apply")["outcome"]["state"], "failed");
+    r.accept("retry", json!("apply"));
+    r.tuning.cameras_lost("cable").unwrap();
+    drop(r.action.take());
+    r.turn();
+    let status = r.status("retry");
+    assert_eq!(status["cameras"]["state"], "Recovering");
+    assert_eq!(status["outcome"]["state"], "failed");
+    assert_eq!(status["revision"], 0);
+}
+
+#[test]
+fn a_save_requires_reload_after_an_external_edit_and_preserves_comments() {
+    let mut r = Recorder::new();
+    let changed = support::SESSION.replace("100", "80") + "# lamp\n";
+    fs::write(&r.path, &changed).unwrap();
+    let status = r.file("first", "save");
+    assert_eq!(status["file"]["state"], "Unknown");
+    assert_eq!(fs::read_to_string(&r.path).unwrap(), changed);
+    let status = r.file("read", "reload");
+    assert_eq!(status["draft"]["frame_rate_hz"], 80.0);
+    assert_eq!(status["applied"]["frame_rate_hz"], 100.0);
+    let export = r.answer(request(
+        Method::Get,
+        "/api/tuning/tuned-session.toml",
+        vec![],
+    ));
+    assert_eq!(
+        export.body(),
+        r.tuning.current().applied.effective_toml().as_bytes()
+    );
+    r.accept("keep", json!("discard"));
+    assert_eq!(r.file("write", "save")["outcome"]["state"], "complete");
+    assert!(fs::read_to_string(&r.path).unwrap().contains("# lamp"));
+    assert_eq!(r.file("again", "save")["file"]["state"], "Known");
+}
+
+#[test]
+fn a_full_mailbox_and_a_suspended_reader_cannot_hold_up_the_owner() {
+    let mut r = Recorder::new();
+    let body = r.command("one", json!("discard"));
+    let replies: Vec<_> = (0..CAPACITY).map(|_| r.queue(&body)).collect();
+    let post = request(Method::Post, "/api/tuning", body.to_string().into_bytes());
+    assert_eq!(r.routes.answer(&post).unwrap().status(), 503);
+    let routes = r.routes.clone();
+    let held = routes.published.lock().unwrap();
+    r.turn();
+    let first = replies[0].try_recv().unwrap().unwrap();
+    assert_ne!(held.status.version, first.version);
+    assert!(replies[1].try_recv().is_err());
+    drop(held);
+    r.turn();
+    assert_eq!(replies[1].try_recv().unwrap(), Ok(first));
+    assert_eq!(r.status("one")["outcome"]["state"], "complete");
+}
+
+#[test]
+fn malformed_commands_do_not_enter_the_mailbox() {
+    let r = Recorder::new();
+    let valid = r.command("id", json!("apply")).to_string();
+    let draft = r
+        .command("id", json!({"stage":r.status("")["draft"]}))
+        .to_string();
+    for body in [
+        valid.replace("tab-a", &"å".repeat(33)),
+        valid.replace("tab-a", ""),
+        valid.replace("\"id\":", "\"id\":\"x\",\"id\":"),
+        valid.replace("\"1\"", "1"),
+        valid.replace("\"1\"", "\"18446744073709551616\""),
+        valid.replace("apply", "edit-region"),
+        valid.replace("apply", "unknown"),
+        draft.replace("camera1", "camera2"),
+        draft.replace("3000.0", "1e9999"),
+        draft.replace("gain_db", "hardware_id"),
+        "[".repeat(32000),
+        valid + "{}",
+    ] {
+        let post = request(Method::Post, "/api/tuning", body.into_bytes());
+        assert_eq!(r.routes.answer(&post).unwrap().status(), 400);
+    }
+    assert!(r.owner.inbox.try_recv().is_err());
+}
+
+#[test]
+fn the_run_and_every_digit_of_a_counter_count() {
+    let mut r = Recorder::new();
+    let mut body = r.command("one", json!("lock"));
+    body["lease"]["run"] = json!(support::OLD_RUN.to_string());
+    assert_eq!(r.send(&body)["reason"], "NotInControl");
+    body["version"]["run"] = body["lease"]["run"].clone();
+    assert_eq!(r.send(&body)["reason"], "OtherRun");
+    body["version"]["number"] = json!(u64::MAX.to_string());
+    let command = protocol::parse(body.to_string().as_bytes())
+        .unwrap()
+        .command;
+    let cam_recorder_tuning::Command::InControl { version, .. } = command else {
+        panic!()
+    };
+    let receipt = protocol::receipt(Ok(Accepted {
+        version,
+        lease: None,
+    }));
+    assert_eq!(receipt["version"], body["version"]);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    #[test]
+    fn three_tabs_keep_their_own_receipts(
+        steps in prop::collection::vec((0..3usize, 0..6u8, any::<bool>()), 1..60)
+    ) {
+        model(steps)?;
+    }
+}
+
+fn model(steps: Vec<(usize, u8, bool)>) -> Result<(), TestCaseError> {
+    let mut r = Recorder::new();
+    let mut version = 4u64;
+    let mut lease = 1u64;
+    let mut held = [1, 0, 0];
+    let mut controller = Some(0);
+    let mut history: Vec<(Value, Value)> = vec![];
+    let counter = |n: u64| json!({"run":support::RUN.to_string(),"number":n.to_string()});
+    for (i, (tab, kind, late)) in steps.into_iter().enumerate() {
+        if kind == 0 && !history.is_empty() {
+            let (body, receipt) = &history[i % history.len()];
+            prop_assert_eq!(r.send(body), receipt.clone());
+            continue;
+        }
+        let name = [support::TAB, "b", "c"][tab];
+        let edit = match kind {
+            1 => json!("take-over"),
+            2 => json!("claim"),
+            3 => json!("release"),
+            4 => json!({"copy": "camera1.gain_db"}),
+            5 => json!({"reset": "camera2.gain_db"}),
+            _ => json!("discard"),
+        };
+        let claim = matches!(kind, 1 | 2);
+        let mut body = json!({
+            "client": name, "id": i.to_string(), "request": edit,
+            "version": counter(version - u64::from(late))
+        });
+        if !claim {
+            body["lease"] = counter(held[tab]);
+        }
+        let allowed =
+            !late && (kind == 1 || controller == Some(tab) || kind == 2 && controller.is_none());
+        let receipt = if i % 2 == 0 {
+            drop(r.queue(&body));
+            r.turn();
+            r.send(&body)
+        } else {
+            r.send(&body)
+        };
+        prop_assert_eq!(&receipt["accepted"], allowed);
+        if allowed {
+            version += 1;
+            if claim {
+                lease += 1;
+                held[tab] = lease;
+                controller = Some(tab);
+                prop_assert_eq!(&receipt["lease"], &counter(lease));
+            } else if kind == 3 {
+                controller = None;
+            }
+            history.push((body, receipt.clone()));
+        }
+        prop_assert_eq!(&receipt["version"], &counter(version));
+        prop_assert_eq!(r.tuning.version().number, version);
+        prop_assert!(r.action.is_none());
+    }
+    Ok(())
+}

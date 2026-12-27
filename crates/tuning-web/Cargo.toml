@@ -1,0 +1,26 @@
+[package]
+name = "cam-recorder-tuning-web"
+description = "Browser commands and session file work for Camera Tuning"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-config.workspace = true
+cam-recorder-model.workspace = true
+cam-recorder-session-file.workspace = true
+cam-recorder-tuning.workspace = true
+cam-recorder-web.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+cam-recorder-events.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
