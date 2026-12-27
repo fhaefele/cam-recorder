@@ -323,6 +323,9 @@ fn an_error_at_a_start_is_an_answer_and_the_session_goes_on() {
     let mut supervisor = bench.supervisor(simulated(script), long_limits());
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 4, START).unwrap();
+    let asked = process.requested_cameras().cloned();
+    assert_eq!(process.open(request(1)), Err(RequestError::AskedBefore));
+    assert_eq!(process.requested_cameras(), asked.as_ref());
     for _ in 0..2 {
         let event = next(&mut process).unwrap();
         let Event::Started(Err(CameraError::Failed(text))) = event else {
