@@ -1,0 +1,221 @@
+//! Relative sharpness on a stationary target under steady lighting.
+//!
+//! On the preview worker, copy only the requested areas, give the image group
+//! back, then call [`Meter::measure`] once per new frame. No measurement holds
+//! an image slot or depends on what the browser shows.
+
+use crate::picture::Region;
+use cam_recorder_images::{Image, ImageShape};
+use cam_recorder_model::{CameraName, PixelFormat};
+use std::collections::BTreeMap;
+
+/// A rectangle in sensor pixels relative to the top left of the readout,
+/// before orientation or display adjustments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Area(Region);
+
+impl Area {
+    /// Each side must have 8 to 512 samples. Even the smallest area then has
+    /// several independent neighbourhoods in which to look for detail.
+    pub fn new(x: usize, y: usize, width: usize, height: usize) -> Option<Self> {
+        let region = Region {
+            x,
+            y,
+            width,
+            height,
+        };
+        ((8..=512).contains(&width)
+            && (8..=512).contains(&height)
+            && region.is_within(usize::MAX, usize::MAX))
+        .then_some(Self(region))
+    }
+}
+
+/// All native samples of one area, and space to copy one row next time.
+pub struct Frame {
+    area: Area,
+    shape: ImageShape,
+    samples: Vec<u16>,
+    row: Vec<u8>,
+}
+
+impl Frame {
+    /// Returns nothing if the area lies outside this image or the buffers
+    /// cannot be prepared. The image API copies whole rows, so also bound
+    /// the work and storage for a single source row to 64 KiB.
+    pub fn copy(image: &Image<'_>, area: Area) -> Option<Self> {
+        Self {
+            area,
+            shape: image.shape(),
+            samples: Vec::new(),
+            row: Vec::new(),
+        }
+        .reuse(image, area)
+    }
+
+    /// Like [`Self::copy`], reusing both buffers. Failure leaves no old frame
+    /// that could be mistaken for a new one.
+    pub fn reuse(mut self, image: &Image<'_>, area: Area) -> Option<Self> {
+        let shape = image.shape();
+        let region = area.0;
+        if !region.is_within(shape.width(), shape.height()) || shape.row_bytes() > 64 * 1024 {
+            return None;
+        }
+        self.samples.clear();
+        self.samples.try_reserve_exact(region.pixels()).ok()?;
+        self.row.clear();
+        self.row.try_reserve_exact(shape.row_bytes()).ok()?;
+        self.row.resize(shape.row_bytes(), 0);
+        let columns = region.x..region.x + region.width;
+        for y in region.y..region.y + region.height {
+            image.copy_rows(y..y + 1, &mut self.row);
+            if shape.format() == PixelFormat::Mono8 {
+                self.samples
+                    .extend(self.row[columns.clone()].iter().copied().map(u16::from));
+            } else {
+                let (words, _) = self.row.as_chunks::<2>();
+                self.samples.extend(
+                    words[columns.clone()]
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes),
+                );
+            }
+        }
+        self.row.fill(0);
+        self.area = area;
+        self.shape = shape;
+        Some(self)
+    }
+
+    fn score(&self) -> Result<f64, Quality> {
+        let full = self.shape.format().max_sample();
+        let pixels = self.samples.len();
+        // A bright speck cannot rescue a dark patch. Keep dim detail if at
+        // least one percent of the selection rises above the bottom 1/64.
+        let mut lit = 0;
+        let mut clipped = 0;
+        for &sample in &self.samples {
+            lit += usize::from(sample > full / 64);
+            clipped += usize::from(sample >= full);
+        }
+        if lit < pixels.div_ceil(100).max(2) {
+            return Err(Quality::Dark);
+        }
+        if clipped * 8 >= pixels {
+            return Err(Quality::Clipped);
+        }
+
+        // Every overlapping square of four pixels contributes. Horizontal
+        // and vertical differences of the two column and row sums reinforce
+        // edges. The difference between the two diagonal sums cancels such
+        // edges. For independent noise each of the three differences has the
+        // same expected squared magnitude, so subtract twice the diagonal
+        // energy from the other two. This estimates detail, not lens position.
+        let width = self.area.0.width;
+        let mut edges = 0_u64;
+        let mut diagonal = 0_u64;
+        let mut support = 0;
+        let threshold = (u64::from(full + 1) / 128).pow(2);
+        for rows in self.samples.windows(width * 2).step_by(width) {
+            let (top, bottom) = rows.split_at(width);
+            for (upper, lower) in top.windows(2).zip(bottom.windows(2)) {
+                let [a, b, c, d] = [upper[0], upper[1], lower[0], lower[1]].map(i64::from);
+                let x = a - b + c - d;
+                let y = a + b - c - d;
+                let cross = a - b - c + d;
+                let energy = (x * x + y * y) as u64;
+                edges += energy;
+                diagonal += (cross * cross) as u64;
+                support += usize::from(energy >= threshold);
+            }
+        }
+        let squares = (width - 1) * (self.area.0.height - 1);
+        // Ignore isolated defects, and require half as much energy again
+        // as the estimated noise could explain.
+        if support < squares.div_ceil(512).max(8) {
+            return Err(Quality::LowDetail);
+        }
+        if edges <= 3 * diagonal {
+            return Err(Quality::Noisy);
+        }
+        let detail = (edges - 2 * diagonal) as f64 / squares as f64;
+        Ok(detail.sqrt() / (2.0 * f64::from(full)))
+    }
+}
+
+/// Only a reliable frame contributes to the peak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    Reliable,
+    Dark,
+    Clipped,
+    LowDetail,
+    Noisy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reading {
+    /// Root mean square change per pixel as a fraction of the sensor range.
+    /// Meaningful only for comparisons on the same target.
+    pub score: Option<f64>,
+    /// Best score sustained for two successive reliable frames since reset.
+    pub peak: Option<f64>,
+    pub quality: Quality,
+}
+
+struct History {
+    area: Area,
+    shape: ImageShape,
+    previous: Option<f64>,
+    peak: Option<f64>,
+}
+
+/// Independent comparisons for the four camera positions.
+#[derive(Default)]
+pub struct Meter {
+    cameras: BTreeMap<CameraName, History>,
+}
+
+impl Meter {
+    /// Start again after changing the scene or lighting of one camera.
+    pub fn reset(&mut self, camera: CameraName) {
+        self.cameras.remove(&camera);
+    }
+
+    /// Call when acquisition restarts or verified camera settings change,
+    /// even if the image dimensions remain the same.
+    pub fn reset_all(&mut self) {
+        self.cameras.clear();
+    }
+
+    /// Moving or resizing the area, or changing the image dimensions or
+    /// bit depth, starts a new comparison on this camera alone.
+    pub fn measure(&mut self, camera: CameraName, frame: &Frame) -> Reading {
+        let fresh = || History {
+            area: frame.area,
+            shape: frame.shape,
+            previous: None,
+            peak: None,
+        };
+        let history = self.cameras.entry(camera).or_insert_with(fresh);
+        if history.area != frame.area || history.shape != frame.shape {
+            *history = fresh();
+        }
+        let result = frame.score();
+        let score = result.ok();
+        if let (Some(last), Some(current)) = (history.previous, score) {
+            let sustained = last.min(current);
+            history.peak = Some(history.peak.map_or(sustained, |best| best.max(sustained)));
+        }
+        history.previous = score;
+        Reading {
+            score,
+            peak: history.peak,
+            quality: result.err().unwrap_or(Quality::Reliable),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
