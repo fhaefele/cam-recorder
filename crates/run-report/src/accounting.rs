@@ -447,7 +447,7 @@ impl Judge<'_> {
         is_unfinished: bool,
         is_renamed: bool,
     ) -> (RequestState, Option<String>) {
-        use RecordingResult::{Failed, Incomplete, Invalid, Valid};
+        use RecordingResult::{Failed, Incomplete, Invalid, Unproven, Valid};
         let result = self.request.result;
         // An identity can be read from a file with other damage.
         let id = Excerpt::new(self.request.id().as_str());
@@ -514,13 +514,14 @@ impl Judge<'_> {
             );
             return (RequestState::Renamed, Some(reason));
         }
-        if let Some(missing) = self.missing_event() {
-            return (RequestState::Unconfirmed, Some(missing));
+        if self.request.frame_counts.is_none() && !matches!(result, None | Some(Failed)) {
+            let reason = "the log does not tell how many images were captured";
+            return (RequestState::Unconfirmed, Some(reason.into()));
         }
         let state = match result {
             Some(Valid) => return self.valid(),
-            Some(Invalid) if self.request.called_valid == Some(true) => {
-                // The contradiction is in another line.
+            Some(Unproven) => {
+                // What is missing or wrong is in another line.
                 let reason = "the log calls it valid, but does not prove it";
                 return match self.valid() {
                     (RequestState::Valid, _) => (RequestState::Unconfirmed, Some(reason.into())),
@@ -567,24 +568,6 @@ impl Judge<'_> {
             Some(doubt) => (RequestState::Doubtful, Some(doubt)),
             None => (RequestState::Valid, None),
         }
-    }
-
-    /// What the log should say about a recording with a result, but does not.
-    fn missing_event(&self) -> Option<String> {
-        let result = self.request.result?;
-        let is_stored = matches!(result, RecordingResult::Valid | RecordingResult::Invalid);
-        // It can still come if the log goes on.
-        let is_over = self.known.log_is_whole;
-        let missing = if result == RecordingResult::Failed {
-            return None;
-        } else if self.request.frame_counts.is_none() {
-            "how many images were captured"
-        } else if is_stored && is_over && !self.request.capacity_released {
-            "that its slot became free again"
-        } else {
-            return None;
-        };
-        Some(format!("the log does not tell {missing}"))
     }
 
     /// Where the file and the log do not say the same. A fact that is missing
@@ -695,12 +678,16 @@ impl Judge<'_> {
     }
 
     fn compare_result(&self, facts: &Facts, found: &mut Differences) {
+        use RecordingResult::{Incomplete, Invalid, Unproven, Valid};
         let result = self.request.result;
-        let is_incomplete = result == Some(RecordingResult::Incomplete);
-        let is_stored = matches!(
-            result,
-            Some(RecordingResult::Valid | RecordingResult::Invalid)
-        );
+        let is_incomplete = result == Some(Incomplete);
+        let valid = match result {
+            Some(Valid | Unproven) => Some(true),
+            // If the log contradicts itself, that is the better reason.
+            Some(Invalid) if self.request.conflict.is_some() => None,
+            Some(Invalid | Incomplete) => Some(false),
+            _ => None,
+        };
         let expected = if is_incomplete {
             CompletionState::Incomplete
         } else {
@@ -721,13 +708,8 @@ impl Judge<'_> {
             facts.capture_complete.as_ref(),
             Some(&!is_incomplete),
         );
-        if is_stored {
-            let valid = self.request.called_valid.as_ref();
-            found.compare("valid", facts.valid.as_ref(), valid);
-        } else if is_incomplete {
-            found.compare("valid", facts.valid.as_ref(), Some(&false));
-        }
-        if is_stored || is_incomplete {
+        if valid.is_some() {
+            found.compare("valid", facts.valid.as_ref(), valid.as_ref());
             let cause = facts.failure_cause.as_ref();
             found.compare("failure_cause", cause, self.request.cause.as_ref());
         }

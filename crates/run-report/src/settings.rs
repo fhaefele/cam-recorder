@@ -1,12 +1,13 @@
 //! The files with the settings that the session applied.
 
 use crate::{
-    directory::{FileState, open_listed},
+    directory::open_listed,
     history::History,
     logged_settings::{SettingsHash, SettingsRevision},
     problems::{Problems, Severity, shortened},
 };
 use cam_recorder_config::{DeclaredSession, MAX_DOCUMENT_BYTES};
+use cam_recorder_recording::FileState;
 use std::{
     io::{self, Read},
     path::Path,

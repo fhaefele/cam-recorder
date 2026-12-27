@@ -194,6 +194,7 @@ fn every_event_that_is_not_known_to_be_harmless_counts() {
             "integrity-counters",
             counters(Value::Null, json!({"SYN-A": ["overflow_count"]})),
         ),
+        ("lifecycle", json!({"state": "melting"})),
     ] {
         let report = with_events(&[(event, facts.clone())]);
         assert_eq!(report.outcome(), Outcome::Explained, "{event} {facts}");
@@ -215,7 +216,6 @@ fn every_event_that_is_not_known_to_be_harmless_counts() {
 
     // The session cannot go on like that.
     for (event, facts) in [
-        ("lifecycle", json!({"state": "melting"})),
         ("acknowledgement-startup", route(false, true)),
         (
             "recovery-history-ready",
@@ -1327,41 +1327,31 @@ fn a_skip_is_located_although_the_interval_is_a_little_short() {
     }
 }
 
-/// Every stored recording has all of these events.
+/// Every recording that was stored as valid has all of these events.
 #[test]
 fn a_missing_event_about_a_recording_raises_doubt() {
     let misplaced = "does not fit to what the lines before it tell";
-    for (event, state, missing, outcome) in [
-        (
-            "acknowledgement",
-            Contradictory,
-            misplaced,
-            Outcome::Unknown,
-        ),
-        (
-            "capture-complete",
-            Contradictory,
-            misplaced,
-            Outcome::Unknown,
-        ),
-        ("frame-loss", Contradictory, misplaced, Outcome::Unknown),
-        ("writer-start", Contradictory, misplaced, Outcome::Unknown),
-        (
-            "capacity-released",
-            Unconfirmed,
-            "that its slot became free again",
-            Outcome::Inconsistent,
-        ),
+    for event in [
+        "acknowledgement",
+        "capture-complete",
+        "frame-loss",
+        "writer-start",
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
         run.stop();
         run.events.retain(|one| one["event"] != event);
         let report = run.report();
-        assert_eq!(states(&report), [("one", state)], "{event}");
-        assert!(reason(&report, 0).ends_with(missing), "{event}");
-        assert_eq!(report.outcome(), outcome, "{event}");
+        assert_eq!(states(&report), [("one", Contradictory)], "{event}");
+        assert!(reason(&report, 0).ends_with(misplaced), "{event}");
+        assert_eq!(report.outcome(), Outcome::Unknown, "{event}");
     }
+    // This one proves nothing.
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.stop();
+    run.events.retain(|one| one["event"] != "capacity-released");
+    assert_eq!(run.report().outcome(), Outcome::Complete);
 }
 
 #[test]
@@ -1397,7 +1387,7 @@ fn the_captured_images_are_compared_with_the_stored_ones() {
 
 /// Nothing tells then whether the recording was made with those settings.
 #[test]
-fn a_recording_with_settings_that_the_log_does_not_mention_is_contradictory() {
+fn a_recording_with_settings_that_the_log_does_not_mention_is_doubtful() {
     for remove_file in [false, true] {
         let mut run = Run::start();
         run.tune();
@@ -1409,7 +1399,7 @@ fn a_recording_with_settings_that_the_log_does_not_mention_is_contradictory() {
             run.remove("effective-session-0001.toml");
         }
         let report = run.report();
-        assert_eq!(states(&report), [("one", Contradictory)]);
+        assert_eq!(states(&report), [("one", Doubtful)]);
         assert_eq!(report.outcome(), Outcome::Unknown);
     }
 }

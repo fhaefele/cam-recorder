@@ -4,3 +4,4 @@ mod images;
 mod reading;
 mod refused;
 mod report;
+mod storage;

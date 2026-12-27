@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output, Stdio},
 };
 
@@ -11,15 +11,13 @@ fn command(arguments: &[&str]) -> Command {
 }
 
 fn viewer(arguments: &[&str]) -> Output {
-    command(arguments)
-        .output()
-        .expect("start cam-recorder-viewer")
+    let output = command(arguments).output();
+    output.expect("start cam-recorder-viewer")
 }
 
 fn recording(name: &str) -> String {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
-    let path: PathBuf = data.join(name);
-    path.to_str().unwrap().to_owned()
+    data.join(name).to_str().unwrap().to_owned()
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -83,6 +81,24 @@ fn wrong_arguments_are_a_usage_error() {
     assert!(message.contains("<PATH>"));
 }
 
+/// A signal would end it without a message.
+#[cfg(unix)]
+#[test]
+fn a_limit_for_the_size_of_files_is_an_error_of_the_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let report = directory.path().join("report");
+    let output = Command::new("sh")
+        .args(["-c", "ulimit -f 0; exec \"$@\" > \"$REPORT\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_cam-recorder-viewer"))
+        .args(["inspect", "--json"])
+        .env("REPORT", &report)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{:?}", output.status);
+    assert!(text(&output.stderr).contains("Cannot write the output: "));
+    assert_eq!(std::fs::read(report).unwrap(), b"");
+}
+
 #[test]
 fn a_directory_cannot_have_an_embedded_session_file() {
     let directory = env!("CARGO_MANIFEST_DIR");
@@ -93,7 +109,7 @@ fn a_directory_cannot_have_an_embedded_session_file() {
     );
 }
 
-/// Remove this test when the viewer can play recordings.
+/// Remove the cases for playback when the viewer can play recordings.
 #[test]
 fn commands_without_their_work_fail_and_say_so() {
     for (arguments, reason) in [
@@ -136,10 +152,18 @@ fn the_help_of_inspect_says_what_the_exit_code_means() {
     for statement in [
         "The exit code is 1 if something cannot be read, is damaged or contradicts itself.",
         "It is 0 for a recording that lost frames, that is unfinished or that was not published.",
-        "Read `published`, `recording.capture_complete` and `recording.valid` in the JSON report of a file",
+        "Read `published`, `recording.capture_complete` and `recording.valid` in the JSON report",
+        "Read `outcome` and `requests` in its JSON report.",
     ] {
         assert!(help.contains(statement), "{statement}\n{help}");
     }
+}
+
+/// `--effective-toml` promises the stored text or nothing on stdout.
+#[test]
+fn a_session_file_and_a_report_exclude_each_other() {
+    let errors = refused(&["inspect", "a.h5", "--json", "--effective-toml"]);
+    assert!(errors.contains("'--json' cannot be used with"), "{errors}");
 }
 
 #[test]
@@ -160,6 +184,33 @@ fn inspect_reports_a_sound_file_with_success() {
     let output = viewer(&["inspect", &path]);
     assert!(output.status.success());
     assert!(text(&output.stdout).contains("capture complete=yes; valid=no"));
+}
+
+#[test]
+fn inspect_reports_a_session_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    let session = Path::new(env!("CARGO_MANIFEST_DIR")).join("../events/tests/session.jsonl");
+    let session = std::fs::read_to_string(session).unwrap();
+    // The recorder is still at work, or the recordings that it stored are gone.
+    let start = session.split_inclusive('\n').next().unwrap();
+    for (log, outcome, exit_code, code) in [
+        (start, "unknown", 0, "ok"),
+        (&*session, "inconsistent", 1, "inspection_failed"),
+    ] {
+        std::fs::write(directory.path().join("runtime.jsonl"), log).unwrap();
+        let output = viewer(&["inspect", path, "--json"]);
+        assert_eq!(output.status.code(), Some(exit_code), "{outcome}");
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["kind"], "session");
+        assert_eq!(report["outcome"], outcome);
+        assert_eq!(report["code"], code);
+        assert_eq!(report["exit_code"], exit_code);
+        let output = viewer(&["inspect", path]);
+        assert_eq!(output.status.code(), Some(exit_code));
+        assert!(text(&output.stdout).contains(&format!("Outcome: {outcome}")));
+    }
 }
 
 #[test]
@@ -259,23 +310,5 @@ fn output_that_cannot_be_written_is_a_failure() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(text(&output.stderr).contains("Cannot write the output"));
-}
-
-#[test]
-fn inspect_reports_a_session_directory() {
-    let directory = tempfile::tempdir().unwrap();
-    let log = Path::new(env!("CARGO_MANIFEST_DIR")).join("../events/tests/session.jsonl");
-    std::fs::copy(log, directory.path().join("runtime.jsonl")).unwrap();
-    let path = directory.path().to_str().unwrap();
-    let output = viewer(&["inspect", path, "--json"]);
-    // The recordings that the log names are not there.
-    assert_eq!(output.status.code(), Some(1));
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["kind"], "session");
-    assert_eq!(report["outcome"], "inconsistent");
-    assert_eq!(report["code"], "inspection_failed");
-    let output = viewer(&["inspect", path]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(text(&output.stdout).contains("inconsistent"));
+    assert!(text(&output.stderr).contains("Cannot write the output: "));
 }

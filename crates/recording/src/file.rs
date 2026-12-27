@@ -1,10 +1,11 @@
 //! Opening the file that was checked, and nothing else.
 
+use crate::file_state::{Change, FileState};
 use std::{
     fs::{File, Metadata},
     io,
     path::Path,
-    time::SystemTime,
+    sync::OnceLock,
 };
 
 /// A regular file that stays the same file until it is closed, whatever happens
@@ -12,44 +13,60 @@ use std::{
 pub(crate) struct PinnedFile {
     file: File,
     state: FileState,
-}
-
-/// What changes when somebody writes to an open file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileState {
-    bytes: u64,
-    modified: Option<SystemTime>,
-}
-
-impl FileState {
-    fn of(metadata: &Metadata) -> Self {
-        Self {
-            bytes: metadata.len(),
-            modified: metadata.modified().ok(),
-        }
-    }
+    /// The first change that was noticed. What was read before can be a mixture,
+    /// also if the file looks the same again later.
+    change: OnceLock<&'static str>,
 }
 
 impl PinnedFile {
+    /// Fails if the last part of the path is a link. Somebody made it after the
+    /// links were followed, and it can lead to a file with another name.
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        Self::of(open_regular(path)?)
+        // The first look keeps devices and pipes from being opened at all.
+        require_regular(&std::fs::metadata(path)?)?;
+        Self::open_checked(path)
     }
 
-    pub(crate) fn of(file: File) -> io::Result<Self> {
-        require_regular(&file.metadata()?)?;
-        let state = FileState::of(&file.metadata()?);
-        Ok(Self { file, state })
+    /// The second look is about the file that was really opened.
+    fn open_checked(path: &Path) -> io::Result<Self> {
+        let file = system::open(path)?;
+        let metadata = file.metadata()?;
+        require_regular(&metadata)?;
+        let state = FileState::of(&metadata);
+        Ok(Self {
+            file,
+            state,
+            change: OnceLock::new(),
+        })
     }
 
     /// The size when the file was opened.
     pub(crate) fn bytes(&self) -> u64 {
-        self.state.bytes
+        self.state.bytes()
     }
 
-    pub(crate) fn is_unchanged(&self) -> bool {
-        self.file
-            .metadata()
-            .is_ok_and(|metadata| FileState::of(&metadata) == self.state)
+    pub(crate) fn state(&self) -> FileState {
+        self.state
+    }
+
+    /// Fails from the first noticed change on, and says what to do.
+    pub(crate) fn require_unchanged(&self) -> Result<(), &'static str> {
+        if let Some(problem) = self.change.get() {
+            return Err(problem);
+        }
+        let change = match self.file.metadata() {
+            Ok(metadata) => self.state.change(&metadata),
+            Err(_) => Some(Change::Content),
+        };
+        let problem = match change {
+            None => return Ok(()),
+            Some(Change::Content) => "the recording changed after it was opened, open it again",
+            Some(Change::PerhapsOnlyName) => {
+                "the recording, its name or its permissions changed after it was opened, \
+                 open it again"
+            }
+        };
+        Err(self.change.get_or_init(|| problem))
     }
 
     /// Reads a part of the file. The caller has checked that the length is
@@ -68,29 +85,15 @@ impl PinnedFile {
     }
 }
 
-/// Opens a regular file for reading and nothing else. A pipe or a device is
-/// refused without waiting for it.
+/// Opens a regular file for reading and nothing else. A link in its place is not
+/// followed, and a pipe or a device is refused without waiting for it.
 pub fn open_regular(path: &Path) -> io::Result<File> {
-    // The first look keeps devices and pipes from being opened at all.
-    require_regular(&std::fs::metadata(path)?)?;
-    open_checked(path)
+    PinnedFile::open(path).map(|pinned| pinned.file)
 }
 
-/// Like [`open_regular`], but the last part of the path must not be a symbolic
-/// link. On systems other than Unix there is a moment in which one can take the
-/// place of the file.
-pub fn open_regular_no_link(path: &Path) -> io::Result<File> {
-    require_regular(&std::fs::symlink_metadata(path)?)?;
-    let file = system::open_no_link(path)?;
-    require_regular(&file.metadata()?)?;
-    Ok(file)
-}
-
-/// The second look is about the file that was really opened.
-fn open_checked(path: &Path) -> io::Result<File> {
-    let file = system::open(path)?;
-    require_regular(&file.metadata()?)?;
-    Ok(file)
+fn replaced_by_link() -> io::Error {
+    let problem = "the recording was replaced by a link while it was opened, open it again";
+    io::Error::new(io::ErrorKind::InvalidInput, problem)
 }
 
 fn require_regular(metadata: &Metadata) -> io::Result<()> {
@@ -106,22 +109,21 @@ fn require_regular(metadata: &Metadata) -> io::Result<()> {
 
 #[cfg(unix)]
 mod system {
-    use super::{File, Path, io};
-    use rustix::fs::{Mode, OFlags};
+    use super::{File, Path, io, replaced_by_link};
+    use rustix::{
+        fs::{Mode, OFlags},
+        io::Errno,
+    };
     use std::os::unix::fs::FileExt;
 
     /// A pipe that took the name after the first look does not block the open.
     pub(super) fn open(path: &Path) -> io::Result<File> {
-        open_with(path, OFlags::empty())
-    }
-
-    pub(super) fn open_no_link(path: &Path) -> io::Result<File> {
-        open_with(path, OFlags::NOFOLLOW)
-    }
-
-    fn open_with(path: &Path, more: OFlags) -> io::Result<File> {
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-        Ok(rustix::fs::open(path, flags | more, Mode::empty())?.into())
+        match rustix::fs::open(path, flags | OFlags::NOFOLLOW, Mode::empty()) {
+            Ok(file) => Ok(file.into()),
+            Err(Errno::LOOP) => Err(replaced_by_link()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(super) fn read_exact_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
@@ -131,7 +133,7 @@ mod system {
 
 #[cfg(windows)]
 mod system {
-    use super::{File, Path, io};
+    use super::{File, Path, io, replaced_by_link};
     use std::{
         os::windows::fs::FileExt,
         path::{Component, Prefix},
@@ -144,11 +146,11 @@ mod system {
                 "a recording must be a regular file",
             ));
         }
-        File::open(path)
-    }
-
-    pub(super) fn open_no_link(path: &Path) -> io::Result<File> {
-        open(path)
+        let file = File::open(path)?;
+        if std::fs::symlink_metadata(path)?.is_symlink() {
+            return Err(replaced_by_link());
+        }
+        Ok(file)
     }
 
     /// Names such as `NUL` and `\\.\pipe\x` lead to devices.
@@ -193,7 +195,7 @@ mod tests {
         let file = PinnedFile::open(&path).unwrap();
         // Windows does not let a name be taken from an open file.
         if std::fs::rename(&other, &path).is_ok() {
-            assert!(file.is_unchanged());
+            assert_eq!(file.require_unchanged(), Ok(()));
         }
         assert_eq!(file.bytes(), 7);
         assert_eq!(file.read(1, 3).unwrap(), b"hec");
@@ -212,37 +214,38 @@ mod tests {
     }
 
     #[test]
-    fn a_change_shows_in_the_size_or_the_time() {
+    fn a_change_shows_in_the_size_or_the_time_and_stays_known() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("a.h5");
         std::fs::write(&path, "checked").unwrap();
         let set_time = |seconds| {
-            let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
             let writer = File::options().write(true).open(&path).unwrap();
             writer.set_modified(time).unwrap();
         };
         set_time(1_000_000_000);
+        let problem = Err("the recording changed after it was opened, open it again");
         let file = PinnedFile::open(&path).unwrap();
-        assert!(file.is_unchanged());
+        assert_eq!(file.require_unchanged(), Ok(()));
         set_time(1_000_000_001);
-        assert!(!file.is_unchanged(), "same size, another time");
+        assert_eq!(file.require_unchanged(), problem, "another time");
+        set_time(1_000_000_000);
+        assert_eq!(file.require_unchanged(), problem, "it has changed before");
+        // The last look at a deleted file says nothing about other changes.
+        #[cfg(unix)]
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            file.require_unchanged(),
+            problem,
+            "it was changed and deleted"
+        );
+        std::fs::write(&path, "checked").unwrap();
+        set_time(1_000_000_000);
+
+        let file = PinnedFile::open(&path).unwrap();
         std::fs::write(&path, "checked again").unwrap();
         set_time(1_000_000_000);
-        assert!(!file.is_unchanged(), "same time, another size");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_link_is_only_followed_on_request() {
-        let directory = tempfile::tempdir().unwrap();
-        let (path, link) = (directory.path().join("a.h5"), directory.path().join("link"));
-        std::fs::write(&path, "checked").unwrap();
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(open_regular(&link).is_ok());
-        assert!(open_regular_no_link(&path).is_ok());
-        assert!(open_regular_no_link(&link).is_err());
-        // As if it had taken the name after the first look.
-        assert!(system::open_no_link(&link).is_err());
+        assert_eq!(file.require_unchanged(), problem, "another size");
     }
 
     /// As if a pipe had taken the name after the first look.
@@ -256,7 +259,7 @@ mod tests {
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for path in [&pipe, Path::new("/dev/zero")] {
-                let opened = open_checked(path);
+                let opened = PinnedFile::open_checked(path);
                 send.send(opened.err().map(|error| error.kind())).unwrap();
             }
         });

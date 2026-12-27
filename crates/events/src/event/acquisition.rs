@@ -201,10 +201,11 @@ pub struct SkippedFrameTriggers {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Fields")]
 pub struct IntegrityFault {
-    /// The segment that was being captured. The fault speaks against its
-    /// recording, so a fault during a capture must name it: after a recovery,
-    /// nothing else would say that the recording is not valid. A fault after
-    /// the capture must name none.
+    /// The segment that the fault spoils, if it is known. With or without it, the
+    /// fault also spoils every other one of its acquisition whose request or
+    /// `capture-complete` is written after it. A fault that is found later must
+    /// name the segment that it spoils, and one that spoils none must not name
+    /// one. See [the rules for a recorder](crate#what-a-recorder-has-to-write).
     #[serde(flatten)]
     pub segment: Option<SegmentRef>,
     #[serde(flatten)]

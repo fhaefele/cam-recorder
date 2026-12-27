@@ -188,11 +188,21 @@ impl<'a, C> Document<'a, C> {
             },
             published: recording.map(|recording| recording.is_published()),
             recording: Recording {
-                attributes: &contents.recording,
+                attributes: Stored {
+                    attributes: &contents.recording,
+                    own: &["trigger_frame_index"],
+                },
                 trigger_frame_index: contents.configuration.attributes.get("pre_trigger_frames"),
             },
             configuration: Configuration {
-                attributes: &contents.configuration.attributes,
+                attributes: Stored {
+                    attributes: &contents.configuration.attributes,
+                    own: &[
+                        "applied_configuration",
+                        "requested_configuration",
+                        "effective_toml_available",
+                    ],
+                },
                 applied_configuration: &contents.configuration.applied,
                 requested_configuration: &contents.configuration.requested,
                 effective_toml_available: contents.configuration.has_effective_toml,
@@ -204,7 +214,10 @@ impl<'a, C> Document<'a, C> {
                 .collect(),
             camera_list_complete: contents.camera_list_complete,
             trigger: contents.trigger.as_ref().map(|trigger| Trigger {
-                attributes: &trigger.attributes,
+                attributes: Stored {
+                    attributes: &trigger.attributes,
+                    own: &["boundary_camera_id", "boundary_frame_id"],
+                },
                 boundary_camera_id: trigger.boundary_cameras.as_deref(),
                 boundary_frame_id: trigger.boundary_frame_ids.as_deref(),
             }),
@@ -226,17 +239,33 @@ impl<'a, C> Document<'a, C> {
     }
 }
 
+/// Attributes as they are in the file, beside other fields of the same object. No
+/// recorder stores one with the name of such a field, and an object that has a
+/// name twice means different things to different programs.
+struct Stored<'a> {
+    attributes: &'a Attributes,
+    /// The names of the other fields.
+    own: &'static [&'static str],
+}
+
+impl Serialize for Stored<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let attributes = self.attributes.iter();
+        serializer.collect_map(attributes.filter(|(name, _)| !self.own.contains(name)))
+    }
+}
+
 #[derive(Serialize)]
 struct Recording<'a> {
     #[serde(flatten)]
-    attributes: &'a Attributes,
+    attributes: Stored<'a>,
     trigger_frame_index: Option<&'a Value>,
 }
 
 #[derive(Serialize)]
 struct Configuration<'a> {
     #[serde(flatten)]
-    attributes: &'a Attributes,
+    attributes: Stored<'a>,
     #[serde(skip_serializing_if = "StoredJson::is_missing")]
     applied_configuration: &'a StoredJson,
     #[serde(skip_serializing_if = "StoredJson::is_missing")]
@@ -248,7 +277,7 @@ struct Configuration<'a> {
 #[derive(Serialize)]
 struct Trigger<'a> {
     #[serde(flatten)]
-    attributes: &'a Attributes,
+    attributes: Stored<'a>,
     boundary_camera_id: Option<&'a [String]>,
     boundary_frame_id: Option<&'a [u64]>,
 }
@@ -297,10 +326,32 @@ impl<'a> Evidence<'a> {
     }
 }
 
+/// The fields of a [`CameraReport`].
+const CAMERA_NAMES: &[&str] = &[
+    "group",
+    "name",
+    "hardware_id",
+    "frame_count",
+    "image_shape",
+    "dtype",
+    "orientation",
+    "image_bytes",
+    "storage",
+    "frame_id_source",
+    "settings",
+    "timing",
+    "accounting",
+    "observations",
+    "expected_observations",
+    "pre_trigger_observations",
+    "post_trigger_observations",
+    "available_frames",
+];
+
 #[derive(Serialize)]
 struct CameraReport<'a> {
     #[serde(flatten)]
-    attributes: &'a Attributes,
+    attributes: Stored<'a>,
     group: &'a str,
     name: &'a str,
     hardware_id: Option<&'a str>,
@@ -332,7 +383,10 @@ impl<'a> CameraReport<'a> {
         let images = camera.stored_images.as_ref();
         let derived = camera.derived_counts(&contents.configuration);
         Self {
-            attributes: &camera.attributes,
+            attributes: Stored {
+                attributes: &camera.attributes,
+                own: CAMERA_NAMES,
+            },
             group: &camera.group,
             name: &camera.name,
             hardware_id: camera.hardware_id.as_deref(),
@@ -421,11 +475,7 @@ impl Serialize for StoredJson {
 
 impl Serialize for Attributes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        for (name, value) in self.iter() {
-            map.serialize_entry(name, &value)?;
-        }
-        map.end()
+        serializer.collect_map(self.iter())
     }
 }
 

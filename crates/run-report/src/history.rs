@@ -66,15 +66,12 @@ pub(crate) struct LoggedRequest {
     pub(crate) segment: SegmentRef,
     /// What all events together prove.
     pub(crate) result: Option<RecordingResult>,
-    /// What the line says that tells that it was stored.
-    pub(crate) called_valid: Option<bool>,
     /// Nothing if the line that accepts it is missing.
     pub(crate) acceptance: Option<Acceptance>,
     /// Why the recording was not stored, or not as valid.
     pub(crate) cause: Option<Excerpt>,
     /// The images that were captured, by serial number.
     pub(crate) frame_counts: Option<PerCamera<u64>>,
-    pub(crate) capacity_released: bool,
     /// When the acknowledgement output was switched on.
     acknowledged_ns: Option<[HostNanos; 2]>,
     pub(crate) doubt: Option<Doubt>,
@@ -273,7 +270,7 @@ impl History {
             EventBody::ShutdownComplete(shutdown) => self.shutdown = Some(shutdown.clone()),
             _ => {
                 if let Some(segment) = body.segment() {
-                    self.recording(line, segment, body, problems);
+                    self.recording(line, record, segment, body, problems);
                 }
             }
         }
@@ -297,9 +294,12 @@ impl History {
     }
 
     fn faults(&mut self, at: Position, record: &Record, body: &EventBody, problems: &mut Problems) {
-        if !self.faults.is_in_order(record, body) {
-            let what = "tells what happened to the images, but is older than such a line before it";
-            self.contradicts(at.line, &what, problems);
+        if matches!(
+            body,
+            EventBody::IntegrityFault(_) | EventBody::FrameLoss(FrameLoss::Observed(_))
+        ) {
+            let affected = self.faults.happened(at, record);
+            self.doubt(affected);
         }
         self.faults.lost_frame(record, body);
         if let EventBody::FrameLoss(FrameLoss::Observed(loss)) = body {
@@ -452,6 +452,7 @@ impl History {
     fn recording(
         &mut self,
         line: u64,
+        record: &Record,
         segment: &SegmentRef,
         body: &EventBody,
         problems: &mut Problems,
@@ -473,7 +474,6 @@ impl History {
         }
         match body {
             EventBody::WriterComplete(complete) => {
-                request.called_valid = Some(complete.validity == Validity::Valid);
                 request.cause = match &complete.validity {
                     Validity::Valid => None,
                     Validity::Invalid { cause } => Some(Excerpt::new(cause)),
@@ -488,7 +488,7 @@ impl History {
                 // The one that it was accepted in, so that there is only one.
                 let acquisition = request.segment.capture_acquisition_index;
                 let index = self.by_id[&segment.event_id];
-                if let Some(doubt) = self.faults.judged(index, acquisition) {
+                if let Some(doubt) = self.faults.judged(index, acquisition, record.monotonic_ns) {
                     self.requests[index].doubt.get_or_insert(doubt);
                 }
                 return;
@@ -499,10 +499,6 @@ impl History {
                     let what = "has another time of the acknowledgement than a line before it";
                     self.contradicts(line, &what, problems);
                 }
-                return;
-            }
-            EventBody::CapacityReleased(_) => {
-                request.capacity_released = true;
                 return;
             }
             _ => return,
@@ -528,11 +524,9 @@ impl History {
             line,
             segment: segment.clone(),
             result: None,
-            called_valid: None,
             acceptance: None,
             cause: None,
             frame_counts: None,
-            capacity_released: false,
             acknowledged_ns: None,
             doubt: None,
             conflict: None,

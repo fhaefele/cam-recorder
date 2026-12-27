@@ -28,6 +28,6 @@ pub(crate) fn only_lacks_line(conflict: Conflict, log_has_damage: bool) -> bool 
     log_has_damage
         && matches!(
             conflict,
-            Conflict::Place | Conflict::NeverAccepted | Conflict::Verdict
+            Conflict::Place | Conflict::NeverAccepted | Conflict::Settings | Conflict::Verdict
         )
 }

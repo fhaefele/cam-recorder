@@ -25,6 +25,9 @@ use std::fmt::Write;
 /// the reader would get none.
 const FAILURE_CHARS: usize = 10_000;
 
+/// The session log in the run directory.
+const LOG_NAME: &str = "runtime.jsonl";
+
 /// How many recordings are named at the end that are not valid.
 const NAMED_RECORDINGS: usize = 10;
 
@@ -162,7 +165,7 @@ impl RecordStatus {
 
     pub fn event(&mut self, event: &Event) {
         self.events += 1;
-        self.session.observe(self.events, Some(event.into()));
+        self.session.observe_event(self.events, event);
         match &mut self.form {
             Form::Text(renderer) => {
                 if let Some(text) = renderer.render(event) {
@@ -239,11 +242,20 @@ impl RecordStatus {
     ) -> Result<RecordingSummary, String> {
         let summary = match self.session.end() {
             SessionEnd::Stopped(summary) => summary,
-            SessionEnd::Unknown(UnknownEnd::NoShutdown) => {
-                return Err("the session ended without its totals".into());
-            }
             SessionEnd::Unknown(reason) => {
-                return Err(format!("the session contradicts itself: {reason}"));
+                // The log is gone if no directory was kept.
+                let log = run_directory.map(|directory| format!("{directory}/{LOG_NAME}"));
+                let event = self.session.problem_event();
+                let event = event.map(|name| format!("event {name}"));
+                let places: Vec<_> = event.into_iter().chain(log).collect();
+                let reason = match reason {
+                    UnknownEnd::NoShutdown => "the session ended without its totals".into(),
+                    reason => format!("the session contradicts itself: {reason}"),
+                };
+                return Err(match &*places {
+                    [] => reason,
+                    places => format!("{reason} ({})", places.join(", ")),
+                });
             }
         };
         let is_known = match run_directory {
@@ -264,7 +276,11 @@ impl RecordStatus {
             .filter(|(_, result)| {
                 matches!(
                     result,
-                    Some(RecordingResult::Valid | RecordingResult::Invalid)
+                    Some(
+                        RecordingResult::Valid
+                            | RecordingResult::Unproven
+                            | RecordingResult::Invalid
+                    )
                 )
             })
             .map(|(path, _)| path);
@@ -335,6 +351,7 @@ impl RecordStatus {
             .filter_map(|(path, result)| {
                 let problem = match result {
                     Some(RecordingResult::Valid) => return None,
+                    Some(RecordingResult::Unproven) => "not proven valid",
                     Some(RecordingResult::Invalid) => "invalid",
                     Some(RecordingResult::Incomplete) => "incomplete",
                     Some(RecordingResult::Failed) => "not stored",

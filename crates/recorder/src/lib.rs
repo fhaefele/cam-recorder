@@ -27,8 +27,7 @@ pub use inventory::{
     Board, Camera, Capabilities, FrameTriggerCapabilities, GpioRouting, Inventory, NumericRange,
 };
 
-use cam_recorder_cli::{SharedCommand, parse, update};
-use cam_recorder_requests::refuse_too_large_files;
+use cam_recorder_cli::{SharedCommand, parse, refuse_too_large_files, update};
 use clap::{Parser, Subcommand};
 use std::{ffi::OsString, process::ExitCode};
 
@@ -45,7 +44,8 @@ Examples:
   cam-recorder list
   cam-recorder check --config session.toml
   cam-recorder record --config session.toml
-  cam-recorder inspect recording.h5 --json";
+  cam-recorder inspect recording.h5 --json
+  cam-recorder inspect session-directory/";
 
 #[derive(Subcommand)]
 enum Command {
@@ -66,8 +66,8 @@ enum Command {
 /// seconds in any case, see
 /// [`StopSignals::keep_until_exit`](cam_recorder_requests::StopSignals::keep_until_exit).
 pub fn run(arguments: &[OsString], cameras: &mut impl Cameras) -> ExitCode {
-    // Every command writes something. If this fails, only that limit is worse.
-    let _ = refuse_too_large_files();
+    // Every command writes something.
+    refuse_too_large_files();
     match parse::<Program>(arguments) {
         Ok(Program { command }) => match command {
             Command::List(arguments) => list::run(&arguments, cameras),

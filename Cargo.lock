@@ -112,6 +112,7 @@ dependencies = [
  "cam-recorder-run-report",
  "clap",
  "clap_complete",
+ "libc",
 ]
 
 [[package]]
@@ -131,6 +132,7 @@ dependencies = [
 name = "cam-recorder-events"
 version = "1.0.0-dev"
 dependencies = [
+ "cam-recorder-model",
  "libc",
  "proptest",
  "rustix",

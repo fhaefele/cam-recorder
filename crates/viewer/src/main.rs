@@ -2,7 +2,7 @@
 
 mod play;
 
-use cam_recorder_cli::{SharedCommand, parse, update};
+use cam_recorder_cli::{SharedCommand, parse, refuse_too_large_files, update};
 use clap::{Parser, Subcommand};
 use std::{env, ffi::OsString, process::ExitCode};
 
@@ -29,6 +29,7 @@ Examples:
   cam-recorder-viewer recording.h5
   cam-recorder-viewer --directory recordings/ --watch
   cam-recorder-viewer inspect recording.h5
+  cam-recorder-viewer inspect session-directory/
 
 Write ./ before the name of a file that is also the name of a command, as in ./inspect.";
 
@@ -41,6 +42,8 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // Every command writes something.
+    refuse_too_large_files();
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let program = match parse::<Program>(&arguments) {
         Ok(program) => program,

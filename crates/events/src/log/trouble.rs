@@ -12,7 +12,8 @@ pub(crate) struct Trouble {
 pub(super) struct Troubles {
     /// The first error with which the session says it ended.
     error: Option<Trouble>,
-    /// Why the session stopped, if something could not be written.
+    /// Why the session stopped, if something could not be written or if nobody but
+    /// itself ended its recovery.
     stop: Option<Trouble>,
     /// A fault from which the session has not recovered yet.
     pub fault: Option<Trouble>,
@@ -45,6 +46,14 @@ impl Troubles {
         self.stop.get_or_insert_with(|| Trouble {
             outcome,
             reason: format!("the session stopped because {what} could not be written"),
+        });
+    }
+
+    /// No later recovery makes up for one that the session gave up.
+    pub fn give_up_with(&mut self, fault: &str) {
+        self.stop.get_or_insert_with(|| Trouble {
+            outcome: Outcome::AcquisitionFailed,
+            reason: format!("the session gave up its recovery from a fault: {fault}"),
         });
     }
 

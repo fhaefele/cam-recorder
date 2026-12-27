@@ -1,6 +1,6 @@
 use super::{
     RecordingResult,
-    reader::{Decoded, Entry},
+    reader::{Decoded, Entry, Record},
     run::Run,
     trouble::Trouble,
 };
@@ -15,16 +15,15 @@ pub enum SessionEnd {
     ///
     /// - `session-start` is the first line and `shutdown-complete` the last.
     ///   Every line between them is intact.
-    /// - Every event that this version knows was possible in the state that the
-    ///   lines before it led to, and says what a session has to say there. An
-    ///   event of another run, of another acquisition or with other settings
-    ///   does not. [`Decoded::Unknown`] events are only intact, because a later
-    ///   version can add some.
+    /// - No event contradicts another, comes before one that is its cause, or is
+    ///   of another run, of another acquisition or of other settings.
+    ///   [`Decoded::Unknown`] events are only intact, because a later version can
+    ///   add some.
     /// - A valid recording was accepted while the cameras ran, captured with all
     ///   cameras of the settings and all frames of the window that applied to
     ///   it, acknowledged, judged to be without loss and stored under the path
-    ///   that was reserved for it, in this order. If one of these events is
-    ///   missing or says something else, the recording is at most invalid.
+    ///   that was reserved for it. Its request is the first of these events and
+    ///   its result the last. The others come once each, in any order.
     /// - The session stopped its cameras before it ended, if an event says that it
     ///   used any.
     /// - A recording that has no known file at its path counts as a publication
@@ -32,6 +31,8 @@ pub enum SessionEnd {
     ///
     /// An event that is damaged and still plausible stays unnoticed if nothing
     /// follows from it, such as a time or a counter for the operator.
+    ///
+    /// See [what a recorder has to write](crate#what-a-recorder-has-to-write).
     ///
     /// The session can say itself that something went wrong, or fail to prove
     /// that its cameras stopped, see
@@ -67,8 +68,7 @@ pub enum UnknownEnd {
     Truncated,
     /// The log was not read to its end.
     NotRead,
-    /// More recordings were accepted than this program keeps in memory. No
-    /// recorder writes that many.
+    /// It has more recordings than [`ReadLimits`](super::ReadLimits) allows.
     TooManyRecordings,
 }
 
@@ -87,7 +87,7 @@ impl fmt::Display for UnknownEnd {
             Self::LinesAfterShutdown => "the log goes on after the end of the session",
             Self::Truncated => "the last line of the log is cut off",
             Self::NotRead => "the log was not read to its end",
-            Self::TooManyRecordings => "the log accepts more recordings than can be checked",
+            Self::TooManyRecordings => "the log has more recordings than can be compared",
         };
         f.write_str(reason)
     }
@@ -187,17 +187,6 @@ impl<'a> Facts<'a> {
     }
 }
 
-impl<'a> From<&'a Event> for Facts<'a> {
-    fn from(event: &'a Event) -> Self {
-        Self {
-            monotonic_ns: event.monotonic_ns,
-            acquisition_index: event.acquisition_index,
-            configuration_revision: event.written_revision(),
-            body: Some(&event.body),
-        }
-    }
-}
-
 /// Judges from the events of a session how it ended, for the reader of a log and
 /// for the command that shows the session.
 #[derive(Default)]
@@ -205,22 +194,27 @@ pub(crate) struct Session {
     run: Option<Box<Run>>,
     /// The first reason why the end is unknown.
     problem: Option<UnknownEnd>,
+    /// The event with which it came up, if this version knows it.
+    problem_event: Option<&'static str>,
     /// What the last line contradicts.
-    pub(super) conflict: Option<Conflict>,
+    conflict: Option<Conflict>,
 }
 
-/// The limit for what is remembered about all recordings of a session together.
-/// It is enough for more than 100,000 with paths of usual length.
-const MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
-
 impl Session {
+    /// Takes the next event as the log tells it. Some values mean something else there,
+    /// for example a time of 0, and the verdict must not depend on who reads them.
+    pub(crate) fn observe_event(&mut self, line: u64, event: &Event) {
+        let content = Record::written(event);
+        self.observe_entry(&Entry { line, content });
+    }
+
     pub(super) fn observe_entry(&mut self, entry: &Entry) {
         self.observe(entry.line, Facts::of(entry));
     }
 
     /// Takes the next event, or nothing for a damaged line. The session is also
     /// followed after a problem, as far as possible.
-    pub(crate) fn observe(&mut self, line: u64, facts: Option<Facts>) {
+    fn observe(&mut self, line: u64, facts: Option<Facts>) {
         let is_over = self.summary().is_some();
         let taken = match facts {
             Some(facts) => self.take(line, facts),
@@ -235,8 +229,9 @@ impl Session {
         } else {
             taken
         };
-        if let Err(problem) = judged {
-            self.problem.get_or_insert(problem);
+        if let (Err(problem), None) = (judged, self.problem) {
+            self.problem = Some(problem);
+            self.problem_event = facts.and_then(|facts| Some(facts.body?.name()));
         }
     }
 
@@ -253,9 +248,6 @@ impl Session {
                 return Err(UnknownEnd::NoStart);
             }
             (Some(_), Some(EventBody::SessionStart(_))) => return Err(UnknownEnd::SeveralStarts),
-            (Some(run), _) if run.held_bytes > MAX_HELD_BYTES => {
-                return Err(UnknownEnd::TooManyRecordings);
-            }
             (Some(run), _) => run.observe(facts),
         };
         judged.map_err(|conflict| UnknownEnd::Contradiction { line, conflict })
@@ -272,6 +264,20 @@ impl Session {
             (None, Some(summary)) => SessionEnd::Stopped(summary),
             (None, None) => SessionEnd::Unknown(UnknownEnd::NoShutdown),
         }
+    }
+
+    /// See [`LogReader::conflict`](super::LogReader::conflict).
+    pub(super) fn conflict(&self) -> Option<Conflict> {
+        self.conflict
+    }
+
+    pub(super) fn held_bytes(&self) -> usize {
+        self.run.as_ref().map_or(0, |run| run.held_bytes())
+    }
+
+    /// The event that contradicts the others.
+    pub(crate) fn problem_event(&self) -> Option<&'static str> {
+        self.problem_event
     }
 
     /// See [`LogReader::reported_trouble`](super::LogReader::reported_trouble).

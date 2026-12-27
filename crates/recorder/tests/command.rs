@@ -330,13 +330,34 @@ fn commands_without_their_work_fail_and_say_so() {
         assert_eq!(text(&output.stderr), reason);
     }
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
 
-    let output = recorder(&["inspect", "a.h5", "--json"]);
+/// The viewer tests the rest of the command, which is the same.
+#[test]
+fn inspect_needs_no_cameras() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
+    for (name, exit_code, code) in [
+        ("dropped-frame.h5", 0, "ok"),
+        ("make_fixtures.py", 1, "inspection_failed"),
+        ("missing.h5", 1, "inspection_failed"),
+    ] {
+        let path = data.join(name);
+        let output = recorder(&["inspect", path.to_str().unwrap(), "--json"]);
+        assert_eq!(output.status.code(), Some(exit_code), "{name}");
+        assert!(output.stderr.is_empty(), "{name}");
+        let report = json_of(&output.stdout);
+        assert_eq!(report["code"], code);
+        assert_eq!(report["exit_code"], exit_code);
+        assert_eq!(report["errors"] == serde_json::json!([]), exit_code == 0);
+    }
+    let output = recorder(&[
+        "inspect",
+        data.join("missing.h5").to_str().unwrap(),
+        "--effective-toml",
+    ]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stderr.is_empty());
-    let document = json_of(&output.stdout);
-    assert_eq!(document["code"], "inspection_failed");
-    assert_eq!(document["errors"].as_array().unwrap().len(), 1);
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).starts_with("cam-recorder: "));
 }
 
 #[test]

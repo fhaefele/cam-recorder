@@ -54,6 +54,9 @@ pub(crate) enum Doubt {
     HandedOver(Position),
     /// No line tells when a counter rose.
     Untold(Position),
+    /// A fault was written after the recording was judged, but has an earlier time.
+    /// Two threads can do that, so it need not be wrong.
+    Earlier(Position),
 }
 
 impl fmt::Display for Doubt {
@@ -77,6 +80,10 @@ impl fmt::Display for Doubt {
             Self::Untold(at) => write!(
                 f,
                 "{at} has a value of a transport counter that no line before it explains"
+            ),
+            Self::Earlier(at) => write!(
+                f,
+                "{at} tells of a fault, and its time is before the end of this recording"
             ),
         }
     }
@@ -110,8 +117,10 @@ struct Acquisition {
     located: BTreeMap<Camera, Located>,
     /// The cameras that a count named, whether or not the skips are located.
     counted: BTreeSet<Camera>,
-    /// The recordings that were judged before the first rise, in this order.
-    judged: Vec<usize>,
+    /// The recordings that were judged before the first rise, in this order. Each
+    /// with the latest time up to it, because two threads can write lines in
+    /// another order than their times.
+    judged: Vec<(usize, HostNanos)>,
     /// Where each of them is in `judged`.
     order: HashMap<usize, usize>,
     /// How many of them each counter of each camera covers with its last
@@ -119,8 +128,6 @@ struct Acquisition {
     /// recorder reads the counters and judges the recordings one after the other.
     covered: BTreeMap<(Camera, Counter), usize>,
     levels: Levels,
-    /// When the last line was written that this module judges by its place.
-    last: Option<HostNanos>,
     /// A line tells of a frame that did not arrive intact.
     has_loss: bool,
 }
@@ -211,13 +218,20 @@ impl Faults {
 
     /// Notes that a recording was judged. Its index comes back from
     /// [`observe`](Self::observe) if a later line raises doubt.
-    pub(crate) fn judged(&mut self, recording: usize, acquisition: NonZeroU64) -> Option<Doubt> {
+    pub(crate) fn judged(
+        &mut self,
+        recording: usize,
+        acquisition: NonZeroU64,
+        time: HostNanos,
+    ) -> Option<Doubt> {
         let acquisition = self.acquisition(acquisition)?;
         if acquisition.first.is_none()
             && let Entry::Vacant(place) = acquisition.order.entry(recording)
         {
             place.insert(acquisition.judged.len());
-            acquisition.judged.push(recording);
+            let before = acquisition.judged.last();
+            let latest = before.map_or(time, |(_, before)| time.max(*before));
+            acquisition.judged.push((recording, latest));
         }
         acquisition.first.map(Doubt::AfterRise)
     }
@@ -230,11 +244,22 @@ impl Faults {
             .filter_map(|(camera, counter)| Some((self.camera(camera)?, counter)))
             .collect();
         if let Some(acquisition) = self.acquisition(record.acquisition_index) {
-            let count = acquisition.judged.len();
-            acquisition
-                .covered
-                .extend(read.into_iter().map(|counter| (counter, count)));
+            let count = acquisition.judged_by(record.monotonic_ns);
+            for counter in read {
+                let covered = acquisition.covered.entry(counter).or_default();
+                *covered = count.max(*covered);
+            }
         }
+    }
+
+    /// Notes the time of a fault or a lost frame. Returns the recordings that were
+    /// judged later although their lines come first.
+    pub(crate) fn happened(&mut self, at: Position, record: &Record) -> Vec<(usize, Doubt)> {
+        let Some(acquisition) = self.acquisition(record.acquisition_index) else {
+            return Vec::new();
+        };
+        let from = acquisition.judged_by(record.monotonic_ns);
+        acquisition.take_judged(from, Doubt::Earlier(at))
     }
 
     /// Notes that the counters can begin again. The frame numbers of a fault need
@@ -259,24 +284,6 @@ impl Faults {
         };
         let acquisition = self.acquisition(acquisition);
         acquisition.map_or_else(Vec::new, |one| one.levels.take(camera, values))
-    }
-
-    /// Whether the line is newer than the ones before it that say what happened
-    /// to the images. Their order tells which recordings a fault concerns.
-    pub(crate) fn is_in_order(&mut self, record: &Record, body: &EventBody) -> bool {
-        let is_judged_by_place = !in_event(body).is_empty()
-            || matches!(
-                body,
-                EventBody::FrameLoss(_) | EventBody::IntegrityCounters(_)
-            );
-        if !is_judged_by_place {
-            return true;
-        }
-        let Some(acquisition) = self.acquisition(record.acquisition_index) else {
-            return true;
-        };
-        let before = acquisition.last.replace(record.monotonic_ns);
-        before.is_none_or(|before| before <= record.monotonic_ns)
     }
 
     /// Whether some line tells of the frames that an acquisition lost.
@@ -304,11 +311,7 @@ impl Faults {
             acquisition.covered.get(&counter).copied()
         };
         let from = counters.into_iter().map(covered).min().flatten();
-        let from = from.unwrap_or(0).min(acquisition.judged.len());
-        let affected = acquisition.judged.drain(from..);
-        affected
-            .map(|recording| (recording, Doubt::BeforeReading(at)))
-            .collect()
+        acquisition.take_judged(from.unwrap_or(0), Doubt::BeforeReading(at))
     }
 
     /// Notes that a counter was another one after a recording was handed over than
@@ -321,21 +324,19 @@ impl Faults {
         (camera, counter): (&str, &str),
         recording: Option<(usize, NonZeroU64)>,
     ) -> Vec<(usize, Doubt)> {
-        let affected = self.rose(at, record, camera, [counter]);
-        let mut indices: Vec<_> = affected.into_iter().map(|(index, _)| index).collect();
+        let mut affected = self.rose(at, record, camera, [counter]);
         // The cameras can have been started again since the recording ended.
         if let Some((recording, captured_in)) = recording
             && let Some(acquisition) = self.acquisition(captured_in)
         {
             acquisition.first.get_or_insert(at);
             if let Some(&from) = acquisition.order.get(&recording) {
-                let from = from.min(acquisition.judged.len());
-                indices.extend(acquisition.judged.drain(from..));
+                affected.extend(acquisition.take_judged(from, Doubt::HandedOver(at)));
             }
         }
-        let doubted = indices.into_iter();
-        doubted
-            .map(|index| (index, Doubt::HandedOver(at)))
+        let affected = affected.into_iter();
+        affected
+            .map(|(index, _)| (index, Doubt::HandedOver(at)))
             .collect()
     }
 
@@ -351,10 +352,7 @@ impl Faults {
             return Vec::new();
         };
         acquisition.first.get_or_insert(at);
-        let affected = acquisition.judged.drain(..);
-        affected
-            .map(|recording| (recording, Doubt::Untold(at)))
-            .collect()
+        acquisition.take_judged(0, Doubt::Untold(at))
     }
 
     /// Notes a frame that did not arrive intact.
@@ -531,6 +529,20 @@ impl Faults {
     }
 }
 
+impl Acquisition {
+    /// How many recordings were judged up to this time, before all others.
+    fn judged_by(&self, time: HostNanos) -> usize {
+        self.judged.partition_point(|(_, latest)| *latest <= time)
+    }
+
+    /// Those from this place on. They need no further doubt.
+    fn take_judged(&mut self, from: usize, doubt: Doubt) -> Vec<(usize, Doubt)> {
+        let from = from.min(self.judged.len());
+        let taken = self.judged.drain(from..);
+        taken.map(|(recording, _)| (recording, doubt)).collect()
+    }
+}
+
 /// Not known of a frame is not above.
 fn is_above<T: PartialOrd>(value: Option<T>, last: Option<T>) -> bool {
     value.zip(last).is_some_and(|(value, last)| value > last)
@@ -582,7 +594,7 @@ mod tests {
         let mut faults = Faults::default();
         let mut judge = |acquisition| {
             let acquisition = NonZeroU64::new(acquisition).unwrap();
-            faults.judged(0, acquisition);
+            faults.judged(0, acquisition, HostNanos(7));
             faults.doubt(NonZeroU64::MIN).is_some()
         };
         assert!(!(1..=4096).any(&mut judge));
@@ -594,8 +606,8 @@ mod tests {
     fn a_repeated_verdict_does_not_need_more_memory() {
         let mut faults = Faults::default();
         for _ in 0..10_000 {
-            assert_eq!(faults.judged(3, NonZeroU64::MIN), None);
+            assert_eq!(faults.judged(3, NonZeroU64::MIN, HostNanos(7)), None);
         }
-        assert_eq!(faults.acquisitions[&NonZeroU64::MIN].judged, [3]);
+        assert_eq!(faults.acquisitions[&NonZeroU64::MIN].judged.len(), 1);
     }
 }

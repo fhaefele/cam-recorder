@@ -1,12 +1,11 @@
 //! The names in a run directory and the way from a name to its file.
 
-use cam_recorder_recording::open_regular_no_link;
+use cam_recorder_recording::{FileState, open_regular};
 use std::{
     ffi::OsString,
-    fs::{self, File, FileType, Metadata},
+    fs::{self, File, FileType},
     io,
     path::Path,
-    time::SystemTime,
 };
 
 pub(crate) const LOG_NAME: &str = "runtime.jsonl";
@@ -33,17 +32,6 @@ pub(crate) enum EntryKind {
     /// What it is instead, in words.
     NoFile(&'static str),
     Unknown(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileState {
-    pub(crate) bytes: u64,
-    modified: Option<SystemTime>,
-    /// When anything about the file changed, in seconds and nanoseconds. Unlike
-    /// `modified` nobody can set it. Nothing if the system does not tell it.
-    changed: Option<(i64, i64)>,
-    /// The same for two names of one file, where the system tells it.
-    pub(crate) identity: Option<(u64, u64)>,
 }
 
 /// What a file is for, as far as its name tells.
@@ -92,15 +80,24 @@ impl Listing {
 /// Opens the file that was listed, or finds nothing if another one has its name.
 pub(crate) fn open_listed(path: &Path, listed: &FileState) -> io::Result<File> {
     let gone = || io::Error::new(io::ErrorKind::NotFound, "another file took its name");
-    let is_same = |state: &FileState| state.identity == listed.identity;
-    match open_regular_no_link(path) {
-        Ok(file) if is_same(&FileState::of(&file.metadata()?)) => Ok(file),
-        Ok(_) => Err(gone()),
-        Err(error) => match EntryKind::of(path) {
-            Ok(EntryKind::File(state)) if is_same(&state) => Err(error),
-            _ => Err(gone()),
-        },
+    match open_regular(path) {
+        Ok(file) if is_same(&FileState::of(&file.metadata()?), listed) => Ok(file),
+        Err(error) if state_of(path, listed).is_some() => Err(error),
+        _ => Err(gone()),
     }
+}
+
+/// The present state of the file that was listed, if it still has its name.
+pub(crate) fn state_of(path: &Path, listed: &FileState) -> Option<FileState> {
+    match EntryKind::of(path) {
+        Ok(EntryKind::File(state)) if is_same(&state, listed) => Some(state),
+        _ => None,
+    }
+}
+
+/// Whether both are of one file, which can have changed in between.
+pub(crate) fn is_same(state: &FileState, listed: &FileState) -> bool {
+    state.identity() == listed.identity()
 }
 
 impl EntryKind {
@@ -115,17 +112,6 @@ impl EntryKind {
     }
 }
 
-impl FileState {
-    pub(crate) fn of(metadata: &Metadata) -> Self {
-        Self {
-            bytes: metadata.len(),
-            modified: metadata.modified().ok(),
-            changed: changed(metadata),
-            identity: identity(metadata),
-        }
-    }
-}
-
 fn describe(kind: FileType) -> &'static str {
     if kind.is_dir() {
         "a directory"
@@ -134,28 +120,6 @@ fn describe(kind: FileType) -> &'static str {
     } else {
         "a special file"
     }
-}
-
-#[cfg(unix)]
-fn identity(metadata: &Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((metadata.dev(), metadata.ino()))
-}
-
-#[cfg(unix)]
-fn changed(metadata: &Metadata) -> Option<(i64, i64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((metadata.ctime(), metadata.ctime_nsec()))
-}
-
-#[cfg(not(unix))]
-fn changed(_: &Metadata) -> Option<(i64, i64)> {
-    None
-}
-
-#[cfg(not(unix))]
-fn identity(_: &Metadata) -> Option<(u64, u64)> {
-    None
 }
 
 impl Purpose {

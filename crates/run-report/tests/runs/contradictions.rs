@@ -33,9 +33,9 @@ fn event<'a>(run: &'a mut Run, name: &str) -> &'a mut Value {
 fn a_start_tells_the_same_as_its_own_settings() {
     for (key, value, state) in [
         ("frame_rate_hz", json!(200.0), Contradictory),
-        ("pre_trigger_frames", json!(3), Contradictory),
-        ("post_trigger_frames", json!(4), Contradictory),
-        ("camera_count", json!(3), Contradictory),
+        ("pre_trigger_frames", json!(3), Doubtful),
+        ("post_trigger_frames", json!(4), Doubtful),
+        ("camera_count", json!(3), Doubtful),
         ("filename_template", json!("other"), Doubtful),
         ("keyboard_binding", json!("F9"), Doubtful),
         ("keyboard_binding", Value::Null, Doubtful),
@@ -140,13 +140,10 @@ fn tuning_can_change_what_no_line_tells() {
     let locked = run.events.len() - 1;
     let tried = timing(&json!({"configured_rate_hz": 33.0}));
     run.event("camera-timing", json!({"cameras": tried}));
-    // Another thread already has the new revision.
+    // Another thread still has the settings before.
     run.reject("tuning");
-    let applied = run.events.len() - 4;
+    run.events.last_mut().unwrap()["configuration_revision"] = json!(0);
     run.events.swap(locked, locked + 1);
-    let early = run.events.pop().unwrap();
-    assert_eq!(run.events[applied]["event"], "configuration-applied");
-    run.events.insert(applied, early);
     run.record("two", End::Valid);
     run.about(
         "two",
@@ -466,22 +463,38 @@ fn a_repeated_fault_can_have_other_words() {
 }
 
 /// The place of a line tells which recordings a fault concerns.
+/// Two threads can write lines in another order than their times, so this is no
+/// contradiction. But only a later time tells that something came later.
 #[test]
-fn lines_in_another_order_than_their_times_raise_doubt() {
-    let mut run = Run::start();
-    run.record("one", End::Valid);
-    run.event("integrity-fault", correspondence(41));
-    run.stop();
-    assert_eq!(states(&run.report()), [("one", Valid)]);
+fn a_fault_or_a_reading_with_an_earlier_time_does_not_spare_a_recording() {
     let place = |run: &Run, name: &str| {
         let mut events = run.events.iter();
-        events.position(|event| event["event"] == name).unwrap()
+        events.rposition(|event| event["event"] == name).unwrap()
     };
-    // The recording was judged after the fault.
-    let (judged, fault) = (place(&run, "frame-loss"), place(&run, "integrity-fault"));
-    run.events[fault]["monotonic_ns"] =
-        json!(run.events[judged]["monotonic_ns"].as_u64().unwrap() - 1);
-    assert_contradicts(&run.report(), Doubtful, &"order");
+    for (fault, name) in [
+        (correspondence(41), "integrity-fault"),
+        (transport(1), "integrity-counters"),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.record("two", End::Valid);
+        read_counters(&mut run, Value::Null, &[]);
+        run.event("integrity-fault", fault);
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Valid), ("two", Valid)], "{name}");
+        // The second recording was judged after it.
+        let (judged, late) = (place(&run, "frame-loss"), place(&run, name));
+        let judged = run.events[judged]["monotonic_ns"].as_u64().unwrap();
+        run.events[late]["monotonic_ns"] = json!(judged);
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Valid), ("two", Valid)], "{name}");
+        run.events[late]["monotonic_ns"] = json!(judged - 1);
+        let report = run.report();
+        let expected = [("one", Valid), ("two", Doubtful)];
+        assert_eq!(states(&report), expected, "{name}");
+        assert_eq!(report.outcome(), Outcome::Doubtful, "{name}");
+    }
 }
 
 #[test]

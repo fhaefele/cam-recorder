@@ -1,7 +1,9 @@
 //! What `check` prints.
 
 use super::{Comparison, Output, required::not_compared};
-use cam_recorder_budget::{Available, Budget, EstimateTooLarge, MeasureError, Shortage, System};
+use cam_recorder_budget::{
+    Available, Budget, EstimateTooLarge, MeasureError, Shortage, System, unknown_buffer_counts,
+};
 use cam_recorder_config::{LoadedSession, Settings, TimingLimit};
 use cam_recorder_events::{
     Diagnostic, Failure, Outcome, Role, Style, error_text, json_document, one_line,
@@ -28,6 +30,8 @@ pub(super) struct Report<'a> {
 /// cannot be recorded. The rest of the report still helps.
 pub(super) struct Resources {
     budget: Result<Budget, EstimateTooLarge>,
+    /// Hardware IDs of the cameras whose number of buffers is unknown.
+    unknown_buffer_counts: Vec<String>,
     memory_bytes: Result<u64, MeasureError>,
     disk_bytes: Result<u64, MeasureError>,
     file_size_limit: Option<u64>,
@@ -117,6 +121,7 @@ impl Resources {
     ) -> Self {
         Self {
             budget: Budget::new(settings, buffer_counts),
+            unknown_buffer_counts: unknown_buffer_counts(settings, buffer_counts),
             memory_bytes: Available::measure_memory(system),
             disk_bytes: directory.and_then(|path| Available::measure_disk(system, &path)),
             file_size_limit,
@@ -126,12 +131,7 @@ impl Resources {
     /// Whether the memory for the buffers of every camera is known. If not, the
     /// peak is too low.
     fn is_complete(&self) -> bool {
-        self.unknown_buffer_counts().is_some_and(<[_]>::is_empty)
-    }
-
-    fn unknown_buffer_counts(&self) -> Option<&[String]> {
-        let budget = self.budget.as_ref().ok()?;
-        Some(&budget.unknown_buffer_counts)
+        self.budget.is_ok() && self.unknown_buffer_counts.is_empty()
     }
 
     /// What the machine has too little of, what is not known about it, and what
@@ -286,7 +286,7 @@ impl Report<'_> {
                 unknown.join(", ")
             ));
         }
-        let cameras = self.resources.unknown_buffer_counts().unwrap_or_default();
+        let cameras = &self.resources.unknown_buffer_counts;
         reasons.extend(
             cameras
                 .iter()
@@ -444,10 +444,7 @@ impl Report<'_> {
             format!(
                 "  Peak recording RAM: {}{} estimated / {} available",
                 // Without the buffers of every camera this is not all.
-                if resources
-                    .unknown_buffer_counts()
-                    .is_some_and(|unknown| !unknown.is_empty())
-                {
+                if resources.budget.is_ok() && !resources.is_complete() {
                     "more than "
                 } else {
                     ""
@@ -743,9 +740,19 @@ mod tests {
             memory: Some(5),
             disk: Some(6),
         };
-        let report = report(&session, &machine, false);
+        let mut report = report(&session, &machine, false);
         assert_eq!(report.outcome(), Outcome::HardwareUnavailable);
         assert!(report.reasons()[0].contains("more memory than any system can address"));
+        // It does not hide what else is unknown.
+        let counts = BTreeMap::from([("cam-left".into(), 0), ("cam-right".into(), 4)]);
+        let settings = session.session.settings();
+        report.resources = Resources::new(settings, &counts, &machine, Ok("/syn".into()), None);
+        let reasons = report.reasons();
+        let unknown = reasons
+            .iter()
+            .filter(|reason| reason.contains("buffer count"));
+        let expected = ["acquisition buffer count unavailable for cam-left"];
+        assert!(unknown.eq(expected), "{reasons:?}");
         let document: Value = serde_json::from_str(&report.json()).unwrap();
         let resources = &document["recording_resources"];
         assert_eq!(resources["peak_memory_bytes"], Value::Null);

@@ -2,7 +2,6 @@
 //!
 //! - [`Keyboard`] reads a terminal and sends one [`Input`] for each press.
 //! - [`StopSignals`] sends an [`Input`] for signals that would end the process.
-//! - [`refuse_too_large_files`] turns the signal for a file that is too large into an error.
 //! - [`Step`] is work that can block, while its caller still notices a stop.
 //! - [`FrontInput`] turns samples of Front GPI0 into requests. It is a plain value
 //!   without a thread, for whoever receives the samples.
@@ -50,7 +49,6 @@ mod time;
 
 pub use front_input::{FrontInput, InputSample};
 pub use keyboard::{Keyboard, KeyboardError};
-pub use signals::refuse_too_large_files;
 pub use step::Step;
 pub use stop::StopSignals;
 pub use time::MonotonicNanos;

@@ -2,12 +2,14 @@
 
 use crate::{
     Excerpt,
-    directory::{FileState, open_listed},
+    directory::{is_same, state_of},
     logged_settings::SettingsHash,
     problems::shortened,
 };
-use cam_recorder_recording::{Attributes, CompletionState, OpenProblem, Recording, Value};
-use std::{io, path::Path};
+use cam_recorder_recording::{
+    Attributes, CompletionState, FileState, OpenProblem, Recording, Value,
+};
+use std::path::Path;
 
 /// Whether a file with the name of a recording is one.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,15 +73,19 @@ pub struct StoredCamera {
 
 impl Condition {
     pub(crate) fn of(path: &Path, listed: &FileState) -> Self {
-        let file = match open_listed(path, listed) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Self::Vanished,
-            Err(error) => return Self::Unreadable(shortened(error.to_string())),
-        };
-        let error = match Recording::of_open_file(path, file) {
-            Ok(recording) => return Self::Read(Box::new(Facts::of(&recording))),
+        let error = match Recording::open_no_link(path) {
+            Ok(recording) if is_same(&recording.file_state(), listed) => {
+                return Self::Read(Box::new(Facts::of(&recording)));
+            }
+            Ok(_) => return Self::Vanished,
             Err(error) => error,
         };
+        match state_of(path, listed) {
+            None => return Self::Vanished,
+            // Nobody knows whether it is damaged.
+            Some(now) if now != *listed => return Self::Unreadable(shortened(error.to_string())),
+            Some(_) => {}
+        }
         match &error.problem {
             OpenProblem::File(_) => Self::Unreadable(shortened(error.to_string())),
             OpenProblem::Unreadable(_) => Self::Damaged(shortened(error.to_string())),

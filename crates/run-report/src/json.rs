@@ -219,6 +219,7 @@ impl<'a> Request<'a> {
             capture_acquisition_index: segment.capture_acquisition_index.get(),
             configuration_revision: segment.configuration_revision,
             logged_result: logged.result.map(|result| match result {
+                RecordingResult::Unproven => "unproven",
                 RecordingResult::Valid => "valid",
                 RecordingResult::Invalid => "invalid",
                 RecordingResult::Incomplete => "incomplete",
@@ -477,7 +478,7 @@ impl<'a> Runtime<'a> {
         Self {
             path: path_of(report, crate::directory::LOG_NAME),
             available: log.absence.is_none(),
-            size_bytes: log.state.as_ref().map(|state| state.bytes),
+            size_bytes: log.state.as_ref().map(|state| state.bytes()),
             unsupported_event_version: version.map(|version| version.as_deref().unwrap_or("none")),
             session_end_known: matches!(history.end, SessionEnd::Stopped(_)),
             session_end_unknown_reason: match history.end {

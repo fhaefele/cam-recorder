@@ -54,8 +54,8 @@ pub use tally::Tally;
 
 use accounting::{Accounts, Candidate, Knowledge, account};
 use cam_recorder_events::{Event, SessionEnd, UnknownEnd};
-use cam_recorder_recording::open_regular_no_link;
-use directory::{Entry, EntryKind, FileState, LOG_NAME, Listing, Purpose};
+use cam_recorder_recording::{FileState, open_regular};
+use directory::{Entry, EntryKind, LOG_NAME, Listing, Purpose};
 use history::History;
 use problems::{Problems, plural};
 use std::{
@@ -456,7 +456,7 @@ impl Log {
         };
         let opened = EntryKind::of(path).and_then(|kind| match kind {
             EntryKind::File(_) => {
-                let file = open_regular_no_link(path)?;
+                let file = open_regular(path)?;
                 Ok((FileState::of(&file.metadata()?), file))
             }
             EntryKind::NoFile(what) => Err(io::Error::other(format!("it is {what}"))),
@@ -529,14 +529,14 @@ fn inspect(
             EntryKind::NoFile(what) => Err(format!("it is {what}")),
             EntryKind::Unknown(problem) => Err(problem.clone()),
         };
-        let bytes = file.as_ref().ok().map(|state| state.bytes);
+        let bytes = file.as_ref().ok().map(|state| state.bytes());
         let purpose = match Purpose::of(&shown_name) {
             Purpose::Other if history.saved_settings.contains_key(&shown_name) => Purpose::Settings,
             purpose => purpose,
         };
         let role = match purpose {
             Purpose::Recording => {
-                let identity = file.as_ref().ok().and_then(|state| state.identity);
+                let identity = file.as_ref().ok().and_then(|state| state.identity());
                 let condition = match file {
                     Err(obstacle) => Condition::Unreadable(obstacle),
                     Ok(_) if held_bytes > limits.facts_bytes => Condition::NotInspected,

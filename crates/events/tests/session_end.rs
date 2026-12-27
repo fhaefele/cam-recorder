@@ -3,9 +3,10 @@
 mod common;
 
 use cam_recorder_events::{
-    Conflict, Decoded, LogReader, RecordingResult, RecordingSummary, SessionEnd, UnknownEnd,
+    Conflict, Decoded, LogReader, ReadLimits, RecordingResult, RecordingSummary, SessionEnd,
+    UnknownEnd,
 };
-use common::{RUN, Recorder, SESSION, text};
+use common::{Recorder, SESSION, text};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -256,11 +257,10 @@ fn a_stored_recording_cannot_get_another_verdict_or_result() {
         ("frame-loss/0", "saved_invalid", Conflict::Place),
         ("segment-incomplete/0", "incomplete", Conflict::Place),
         ("writer-failure/0", "publication_failures", Conflict::Place),
-        // It is stored, so nothing can still be on its way.
         (
             "segment-incomplete-queued/0",
             "saved_invalid",
-            Conflict::Place,
+            Conflict::Verdict,
         ),
         ("writer-start/0", "saved_invalid", Conflict::Place),
     ] {
@@ -269,69 +269,61 @@ fn a_stored_recording_cannot_get_another_verdict_or_result() {
     }
 }
 
-/// The last event of each session could be true at another time.
+/// The last event of each session needs one that is missing.
 #[test]
-fn an_event_that_comes_at_the_wrong_time_is_a_contradiction() {
+fn an_event_without_its_cause_is_a_contradiction() {
     let sessions: [fn(&mut Recorder); 10] = [
         |recorder| {
-            // Nobody reads the inputs before that.
-            recorder.emit("request", json!({"decision": "capturing_post"}));
-        },
-        |recorder| {
-            // No camera is opened for an operator who has given up.
-            recorder.emit("shutdown-requested", json!({"reason": "ctrl-c"}));
-            recorder.open();
-            recorder.events.truncate(6);
+            // No request without cameras.
+            recorder.accept();
+            recorder.events.pop();
         },
         |recorder| {
             recorder.open();
-            let facts = json!({"state": "frame-triggers-stopped", "request_gate": "open"});
-            recorder.emit("lifecycle", facts);
+            recorder.close(false);
+            recorder.accept();
+            recorder.events.pop();
         },
         |recorder| {
+            recorder.open();
+            recorder.emit("startup", recorder.last("startup"));
+        },
+        |recorder| {
+            // Something still works after the cameras have stopped.
             recorder.open();
             recorder.fail();
             recorder.emit("camera-timing", json!({}));
         },
         |recorder| {
             recorder.open();
-            recorder.accept();
-            recorder.emit("integrity-fault", json!({}));
-            // It has to say which recording it spoils.
-            let fault = recorder.events.last_mut().unwrap();
-            let fault = fault.as_object_mut().unwrap();
-            fault.remove("event_id");
-            fault.remove("capture_acquisition_index");
-        },
-        |recorder| {
-            recorder.open();
-            recorder.emit("frame-loss", json!({"phase": "observed"}));
-            recorder.emit("shutdown-requested", json!({"reason": "ctrl-c"}));
             recorder.emit("recovery-started", json!({}));
         },
         |recorder| {
             recorder.open();
-            recorder.emit("shutdown-requested", json!({"reason": "ctrl-c"}));
-            recorder.accept();
+            recorder.emit("recovery-cancelled", json!({}));
+        },
+        |recorder| {
+            recorder.open();
+            recorder.fail();
+            recorder.restart();
+            recorder.emit("recovery-complete", json!({}));
+        },
+        |recorder| {
+            recorder.open();
+            let recording = recorder.accept();
+            recorder.start_writing(recording, "incomplete");
+            recorder.finish(None);
+            // The acknowledgement can still be on.
             recorder.events.pop();
         },
         |recorder| {
             recorder.open();
             recorder.accept();
-            // The last frame did not come by then.
-            recorder.emit("lifecycle", json!({"state": "frame-triggers-stopped"}));
-            let events = recorder.events.len();
-            recorder.capture(true);
-            recorder.events.truncate(events + 1);
-        },
-        |recorder| {
-            recorder.open();
-            recorder.accept();
+            // It is not valid, but it is whole.
             recorder.capture(false);
-            // The cameras no longer work for it.
-            let path = recorder.events.last().unwrap()["event_id"].clone();
-            let facts = json!({"event_id": path, "capture_acquisition_index": 1});
-            recorder.emit("integrity-fault", facts);
+            recorder.events.pop();
+            recorder.finish(None);
+            recorder.events.pop();
         },
         |recorder| {
             recorder.open();
@@ -341,6 +333,8 @@ fn an_event_that_comes_at_the_wrong_time_is_a_contradiction() {
             recorder
                 .events
                 .retain(|event| event["event"] != "frame-loss");
+            recorder.finish(None);
+            recorder.events.pop();
         },
     ];
     for session in sessions {
@@ -350,6 +344,102 @@ fn an_event_that_comes_at_the_wrong_time_is_a_contradiction() {
         let last = events.last().unwrap();
         let expected = contradiction(events.len(), Conflict::Place);
         assert_eq!(end_of_events(&events), expected, "{last}");
+    }
+}
+
+/// The proof of its frames would mean that it is whole.
+#[test]
+fn an_unfinished_recording_has_no_summary() {
+    for valid in [true, false] {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        recorder.accept();
+        recorder.capture(valid);
+        recorder.finish(Some("incomplete"));
+        let place = recorder.place("segment-incomplete");
+        let expected = contradiction(place + 1, Conflict::Verdict);
+        assert_eq!(end_of_events(&recorder.stop().events), expected);
+    }
+}
+
+#[test]
+fn a_whole_capture_does_not_end_unfinished() {
+    for has_fault in [false, true] {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        let recording = recorder.accept();
+        recorder.deliver();
+        if has_fault {
+            recorder.emit_for(&recording, "integrity-fault", json!({}));
+        }
+        recorder.start_writing(recording, "incomplete");
+        recorder.finish(None);
+        let place = recorder.place("segment-incomplete");
+        let expected = contradiction(place + 1, Conflict::Place);
+        assert_eq!(end_of_events(&recorder.stop().events), expected);
+    }
+}
+
+#[test]
+fn nothing_is_queued_after_a_result() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    let recording = recorder.accept();
+    recorder.capture(false);
+    recorder.finish(None);
+    let place = recorder.events.len();
+    let path = recording.path.replace(".h5", ".incomplete.h5");
+    let facts = json!({"path": path});
+    recorder.emit_for(&recording, "segment-incomplete-queued", facts);
+    let expected = contradiction(place + 1, Conflict::Place);
+    assert_eq!(end_of_events(&recorder.stop().events), expected);
+}
+
+/// Only the operator changes them, and that has an event of its own.
+#[test]
+fn a_recovery_goes_on_with_the_same_settings() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    recorder.recover();
+    let place = recorder.place("startup");
+    let events = recorder.stop().events;
+    assert!(matches!(end_of_events(&events), SessionEnd::Stopped(_)));
+    let expected = contradiction(place + 1, Conflict::Settings);
+
+    let mut other_window = events.clone();
+    let startup = &mut other_window[place];
+    startup["pre_trigger_frames"] = json!(60);
+    startup["post_trigger_frames"] = json!(140);
+    let window = json!({"pre_trigger_frames": 60, "post_trigger_frames": 140});
+    startup["resolved_configuration"]["recording"] = window;
+    assert_eq!(end_of_events(&other_window), expected);
+
+    let mut other_camera = events;
+    let startup = &mut other_camera[place];
+    startup["resolved_configuration"]["camera2"]["hardware_id"] = json!("SYN-TOP");
+    assert_eq!(end_of_events(&other_camera), expected);
+}
+
+/// Its line can come before the `startup` that has the settings.
+#[test]
+fn the_hardware_has_the_cameras_of_the_settings() {
+    for is_early in [false, true] {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        if is_early {
+            recorder.move_before("hardware-configuration", "startup");
+        }
+        let place = recorder.place("hardware-configuration");
+        let noticed = if is_early {
+            recorder.place("startup")
+        } else {
+            place
+        };
+        let mut events = recorder.stop().events;
+        assert!(matches!(end_of_events(&events), SessionEnd::Stopped(_)));
+        events[place]["camera_ids"] = json!(["SYN-LEFT", "SYN-TOP"]);
+        let expected = contradiction(noticed + 1, Conflict::Settings);
+        assert_eq!(end_of_events(&events), expected, "{is_early}");
     }
 }
 
@@ -442,9 +532,9 @@ fn a_capture_with_losses_is_not_valid() {
     }
 }
 
-/// The recorder can store what is left after a failed attempt.
+/// Nobody can know which of the two is the truth.
 #[test]
-fn a_recording_can_get_a_result_after_a_failure() {
+fn a_recording_gets_only_one_result() {
     let mut events = example();
     let result = line_of("segment-incomplete/0");
     let mut failure = events[line_of("writer-failure/0")].clone();
@@ -457,8 +547,8 @@ fn a_recording_can_get_a_result_after_a_failure() {
         failure[key] = events[result][key].clone();
     }
     events.insert(result, failure);
-    let end = end_of_events(&events);
-    assert!(matches!(end, SessionEnd::Stopped(_)), "{end:?}");
+    let expected = contradiction(result + 2, Conflict::Place);
+    assert_eq!(end_of_events(&events), expected);
 }
 
 #[test]
@@ -663,60 +753,72 @@ proptest! {
     }
 }
 
-#[test]
-fn a_flood_of_recordings_is_refused_before_it_fills_the_memory() {
-    let mut recorder = Recorder::new();
-    recorder.open();
-    recorder.accept();
-    let request = recorder.events.last().unwrap().clone();
-    let mut log = recorder.log();
-    for number in 0..40 {
-        let mut request = request.clone();
-        let long = format!("{}{number}.h5", "x".repeat(900_000));
-        request["event_id"] = json!(format!("{RUN}/{long}"));
-        log += &format!("{request}\n");
-    }
-    // The first one is a contradiction, because the cameras still work for
-    // another recording.
-    let mut reader = LogReader::new(log.as_bytes());
-    assert!(reader.by_ref().all(|entry| entry.content.is_ok()));
-    assert_eq!(reader.recordings().len(), 39);
-}
-
 /// The end of the session only names the first line that is wrong.
 #[test]
 fn every_contradiction_and_every_recording_can_be_asked_for() {
     let mut recorder = Recorder::new();
     recorder.open();
-    for _ in 0..3 {
+    for _ in 0..4 {
         recorder.accept();
         recorder.capture(true);
         recorder.finish(None);
     }
     recorder.accept();
-    let stored = |event: &Value| event["event"] == "writer-complete";
     let lines: Vec<_> = (0..recorder.events.len())
-        .filter(|&line| stored(&recorder.events[line]))
+        .filter(|&line| recorder.events[line]["event"] == "writer-complete")
         .collect();
     recorder.events[lines[0]]["valid"] = json!(false);
     recorder.events[lines[0]]["failure_cause"] = json!("one frame");
     recorder.events[lines[2]]["path"] = json!("/elsewhere/clip.h5");
-    let log = recorder.log();
+    recorder.events.remove(lines[3] - 1);
 
+    let log = text(&recorder.events);
     let mut reader = LogReader::new(log.as_bytes());
     let mut conflicts = Vec::new();
     while let Some(entry) = reader.next() {
         conflicts.extend(reader.conflict().map(|conflict| (entry.line, conflict)));
     }
     let line = |index: usize| lines[index] as u64 + 1;
-    assert_eq!(
-        conflicts,
-        [
-            (line(0), Conflict::Verdict),
-            (line(2), Conflict::RecordingPath)
-        ]
-    );
+    let expected = [
+        (line(0), Conflict::Verdict),
+        (line(2), Conflict::RecordingPath),
+        (line(3) - 1, Conflict::Place),
+    ];
+    assert_eq!(conflicts, expected);
     let results: Vec<_> = reader.recordings().iter().map(|one| one.1).collect();
-    let (valid, invalid) = (RecordingResult::Valid, RecordingResult::Invalid);
-    assert_eq!(results, [Some(invalid), Some(valid), None, None]);
+    use RecordingResult::{Invalid, Unproven, Valid};
+    let expected = [Some(Invalid), Some(Valid), None, Some(Unproven), None];
+    assert_eq!(results, expected);
+}
+
+/// Everything else that is remembered of a session has a fixed size.
+#[test]
+fn a_flood_of_recordings_or_settings_is_refused_before_it_fills_the_memory() {
+    let mut recordings = Recorder::new();
+    recordings.open();
+    for _ in 0..500 {
+        recordings.accept();
+        recordings.capture(true);
+        recordings.finish(None);
+    }
+    let mut settings = Recorder::new();
+    settings.open();
+    for _ in 0..5000 {
+        settings.emit_settings([50, 150]);
+    }
+    for recorder in [recordings.stop(), settings.stop()] {
+        let log = text(&recorder.events);
+        assert!(matches!(end_of(&log), SessionEnd::Stopped(_)));
+        let limits = ReadLimits {
+            session_bytes: 50_000,
+            ..ReadLimits::default()
+        };
+        let mut reader = LogReader::with_limits(log.as_bytes(), limits);
+        // The lines can still be read.
+        assert_eq!(reader.by_ref().count(), recorder.events.len());
+        assert_eq!(reader.conflict(), None);
+        assert!(reader.recordings().len() < 400);
+        let end = SessionEnd::Unknown(UnknownEnd::TooManyRecordings);
+        assert_eq!(reader.session_end(), end);
+    }
 }

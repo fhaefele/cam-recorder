@@ -1,7 +1,7 @@
 //! `inspect`: what a recording or a session says about itself.
 
 use crate::{ColorArgument, arguments, console};
-use cam_recorder_events::{Failure, Outcome, Style};
+use cam_recorder_events::{Failure, Outcome};
 use cam_recorder_recording::{
     Recording,
     report::{Report, safe},
@@ -13,19 +13,25 @@ use std::{
     process::ExitCode,
 };
 
-/// Show what a recording or session says about itself, without cameras
+/// Show what a recording or a session says about itself and whether it contradicts itself, without cameras
 ///
-/// Reads settings, frame counts and evidence of losses, and finds every image
-/// in a file. Samples and checksums are not read.
+/// Of a recording, reads settings, frame counts and evidence of losses, and
+/// finds every image in the file. Samples and checksums are not read.
+///
+/// Of a session, compares its log with the recordings and settings in its
+/// directory, and says what became of every request.
 ///
 /// The exit code is 1 if something cannot be read, is damaged or contradicts
 /// itself. It is 0 for a recording that lost frames, that is unfinished or that
 /// was not published. Read `published`, `recording.capture_complete` and
-/// `recording.valid` in the JSON report of a file, or `outcome` in that of a
-/// session, to know that.
+/// `recording.valid` in the JSON report to know that.
+///
+/// For a session it is also 1 if a recording is missing or failed without a
+/// file, or if a fault can concern one that calls itself valid. It is 0 for a
+/// session that has no end yet. Read `outcome` and `requests` in its JSON report.
 #[derive(Debug, Args)]
 pub struct Arguments {
-    /// A recording file or the directory of one session
+    /// A recording file, or the directory of one session
     #[arg(value_name = "PATH", value_parser = arguments::path())]
     path: PathBuf,
     /// Print one JSON report
@@ -38,62 +44,6 @@ pub struct Arguments {
     color: ColorArgument,
 }
 
-/// A finished report about a recording or session.
-trait InspectionReport {
-    /// Whether something is unreadable, damaged or contradictory.
-    fn has_errors(&self) -> bool;
-    /// One JSON document that contains the fields of `outcome`.
-    fn json(&self, outcome: Outcome) -> String;
-    fn text(&self, style: Style) -> String;
-}
-
-/// Why there is no report. The path is a part of the text.
-type Problem = String;
-
-impl InspectionReport for Report {
-    fn has_errors(&self) -> bool {
-        self.has_errors()
-    }
-
-    fn json(&self, outcome: Outcome) -> String {
-        self.json(&outcome)
-    }
-
-    fn text(&self, _: Style) -> String {
-        self.text()
-    }
-}
-
-impl InspectionReport for RunReport {
-    fn has_errors(&self) -> bool {
-        self.has_errors()
-    }
-
-    fn json(&self, outcome: Outcome) -> String {
-        self.json(&outcome)
-    }
-
-    fn text(&self, _: Style) -> String {
-        self.text()
-    }
-}
-
-/// A path that leads nowhere has a report too, which says so.
-fn read_report(path: &Path) -> Box<dyn InspectionReport> {
-    if path.is_dir() {
-        Box::new(RunReport::new(path))
-    } else {
-        Box::new(Report::new(path))
-    }
-}
-
-fn read_effective_toml(path: &Path) -> Result<String, Problem> {
-    let recording = Recording::open(path).map_err(|error| error.to_string());
-    recording
-        .and_then(|recording| recording.effective_toml())
-        .map_err(|problem| safe(&format!("{}: {problem}", path.display())))
-}
-
 pub(crate) fn run(arguments: &Arguments, program: &str) -> ExitCode {
     let Arguments {
         path,
@@ -101,78 +51,51 @@ pub(crate) fn run(arguments: &Arguments, program: &str) -> ExitCode {
         effective_toml,
         color: ColorArgument { color },
     } = arguments;
-    let result = if *effective_toml {
-        effective_toml_of(path)
-    } else {
-        Ok(present(&*read_report(path), *json, console::style(*color)))
-    };
-    match result {
-        Ok((outcome, text)) => console::report(outcome, &text),
-        Err((outcome, problem)) => {
-            console::fail(&Failure::new(outcome, program, problem), *json, *color)
-        }
+    if *effective_toml {
+        return match effective_toml_of(path) {
+            Ok(text) => console::report(Outcome::Ok, &text),
+            Err((outcome, problem)) => {
+                console::fail(&Failure::new(outcome, program, problem), false, *color)
+            }
+        };
     }
-}
-
-fn effective_toml_of(path: &Path) -> Result<(Outcome, String), (Outcome, Problem)> {
     if path.is_dir() {
-        let problem = "--effective-toml requires one HDF5 file, not a directory";
-        return Err((Outcome::UsageError, problem.into()));
+        let report = RunReport::new(path);
+        let has_errors = report.has_errors();
+        show(*json, has_errors, |end| report.json(end), || report.text())
+    } else {
+        // A path that leads nowhere has a report too, which says so.
+        let report = Report::new(path);
+        let has_errors = report.has_errors();
+        show(*json, has_errors, |end| report.json(end), || report.text())
     }
-    read_effective_toml(path)
-        .map(|text| (Outcome::Ok, text))
-        .map_err(|problem| (Outcome::InspectionFailed, problem))
 }
 
-/// A report with errors is still printed, because it says what is wrong.
-fn present(report: &dyn InspectionReport, json: bool, style: Style) -> (Outcome, String) {
-    let outcome = if report.has_errors() {
+/// One with errors is still printed, because it says what is wrong.
+fn show(
+    json: bool,
+    has_errors: bool,
+    to_json: impl FnOnce(&Outcome) -> String,
+    to_text: impl FnOnce() -> String,
+) -> ExitCode {
+    let outcome = if has_errors {
         Outcome::InspectionFailed
     } else {
         Outcome::Ok
     };
-    let text = if json {
-        report.json(outcome)
-    } else {
-        report.text(style)
-    };
-    (outcome, text)
+    let text = if json { to_json(&outcome) } else { to_text() };
+    console::report(outcome, &text)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Color;
-    use cam_recorder_events::Role;
-
-    struct Fake {
-        errors: bool,
+fn effective_toml_of(path: &Path) -> Result<String, (Outcome, String)> {
+    if path.is_dir() {
+        let problem = "--effective-toml requires one HDF5 file, not a directory";
+        return Err((Outcome::UsageError, problem.into()));
     }
-
-    impl InspectionReport for Fake {
-        fn has_errors(&self) -> bool {
-            self.errors
-        }
-
-        fn json(&self, outcome: Outcome) -> String {
-            outcome.code().into()
-        }
-
-        fn text(&self, style: Style) -> String {
-            style.paint(Role::Section, "for people")
-        }
-    }
-
-    #[test]
-    fn a_report_with_errors_is_printed_and_fails() {
-        let [plain, colored] = [Color::Never, Color::Always].map(console::style);
-        let json = |errors| present(&Fake { errors }, true, colored);
-        assert_eq!(json(false), (Outcome::Ok, "ok".into()));
-        let failed = (Outcome::InspectionFailed, "inspection_failed".into());
-        assert_eq!(json(true), failed);
-        let text = present(&Fake { errors: true }, false, plain);
-        assert_eq!(text, (Outcome::InspectionFailed, "for people".into()));
-        let (_, text) = present(&Fake { errors: false }, false, colored);
-        assert!(text.starts_with('\u{1b}') && text.contains("for people"));
-    }
+    let failed = |problem: String| {
+        let problem = safe(&format!("{}: {problem}", path.display()));
+        (Outcome::InspectionFailed, problem)
+    };
+    let recording = Recording::open(path).map_err(|error| failed(error.to_string()))?;
+    recording.effective_toml().map_err(failed)
 }

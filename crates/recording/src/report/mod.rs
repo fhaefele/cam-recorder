@@ -17,9 +17,15 @@ pub struct Report {
 
 impl Report {
     pub fn new(path: &Path) -> Self {
+        // Links are followed only once, so that the report names the file that was
+        // read.
+        let resolved = path.canonicalize();
         Self {
-            path: full(path),
-            opened: Recording::open(path),
+            path: shown(path, resolved.as_deref().ok()),
+            opened: match resolved {
+                Ok(resolved) => Recording::open_resolved(path, &resolved),
+                Err(error) => Err(error.into()),
+            },
         }
     }
 
@@ -62,15 +68,13 @@ impl Report {
     }
 }
 
-/// Links are followed so that the report names the file that was read. The
-/// Windows form of such a path starts with `\\?\`, which few programs accept.
-fn full(path: &Path) -> PathBuf {
-    let full = if cfg!(windows) {
-        std::path::absolute(path)
-    } else {
-        path.canonicalize().or_else(|_| std::path::absolute(path))
-    };
-    full.unwrap_or_else(|_| path.to_owned())
+/// The Windows form of a path without links starts with `\\?\`, which few
+/// programs accept.
+fn shown(path: &Path, resolved: Option<&Path>) -> PathBuf {
+    match resolved {
+        Some(resolved) if !cfg!(windows) => resolved.to_owned(),
+        _ => std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),
+    }
 }
 
 fn count_values(entries: &[Object], name: &str) -> Counts {

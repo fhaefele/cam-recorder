@@ -712,6 +712,7 @@ fn long_lines_are_skipped_and_long_logs_are_cut() {
     let limits = ReadLimits {
         line_bytes: shutdown.len() as u64,
         total_bytes: 4000,
+        ..ReadLimits::default()
     };
     let read = |log: &str| {
         // A small buffer spreads a long line over many reads.
@@ -765,6 +766,7 @@ fn a_reader_takes_at_most_one_byte_more_than_allowed() {
         let limits = ReadLimits {
             line_bytes,
             total_bytes,
+            ..ReadLimits::default()
         };
         let content = LogReader::with_limits(&mut input, limits)
             .next()

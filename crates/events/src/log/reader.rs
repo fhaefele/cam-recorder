@@ -40,6 +40,8 @@ pub struct LogReader<R> {
     position: Position,
     version: LogVersion,
     session: Session,
+    /// The session has too many recordings and is not followed any more.
+    is_full: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -75,14 +77,16 @@ impl LogVersion {
     }
 }
 
-/// Bounds the memory for a line and the time for reading a log.
+/// Bounds the memory for reading a log, and its length if that is wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadLimits {
     /// Including the line end.
     pub line_bytes: u64,
-    /// The writer has no limit for a whole log, so there is none by default. The
-    /// memory does not depend on the length, only on the number of recordings.
+    /// No limit by default, because the recorder has none either.
     pub total_bytes: u64,
+    /// About how much is remembered of all recordings together. By default, it is
+    /// enough for more than 100,000.
+    pub session_bytes: usize,
 }
 
 impl Default for ReadLimits {
@@ -90,6 +94,7 @@ impl Default for ReadLimits {
         Self {
             line_bytes: MAX_LINE_BYTES as u64,
             total_bytes: u64::MAX,
+            session_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -189,6 +194,7 @@ impl<R: BufRead> LogReader<R> {
             position: Position::Reading,
             version: LogVersion::NoEvent,
             session: Session::default(),
+            is_full: false,
         }
     }
 
@@ -196,18 +202,20 @@ impl<R: BufRead> LogReader<R> {
         match self.position {
             Position::Reading | Position::Abandoned => SessionEnd::Unknown(UnknownEnd::NotRead),
             Position::Truncated => SessionEnd::Unknown(UnknownEnd::Truncated),
+            Position::End if self.is_full => SessionEnd::Unknown(UnknownEnd::TooManyRecordings),
             Position::End => self.session.end(),
         }
     }
 
     /// What the line that was read last says against the lines before it, also if
-    /// it is not the first such line.
+    /// it is not the first such line. [`session_end`](Self::session_end) only names
+    /// the first one.
     pub fn conflict(&self) -> Option<Conflict> {
-        self.session.conflict
+        self.session.conflict().filter(|_| !self.is_full)
     }
 
-    /// Every recording that the lines so far are about, by its path, and what
-    /// they prove about it. Nothing if they tell no result.
+    /// Every recording that the lines so far are about, by its reserved path, and
+    /// what they prove about it. Nothing if they tell no result.
     pub fn recordings(&self) -> Vec<(&str, Option<RecordingResult>)> {
         self.session.recordings()
     }
@@ -292,8 +300,6 @@ impl<R: BufRead> LogReader<R> {
     }
 
     fn parse(&mut self, line: &[u8]) -> Result<Record, LineProblem> {
-        let malformed =
-            |error: serde_json::Error| LineProblem::Malformed(one_line(&error.to_string()).into());
         let fields = json::object(line).map_err(malformed)?;
         if !matches!(fields.get("event"), Some(Value::String(_))) {
             return Err(LineProblem::Malformed("`event` is not a text".into()));
@@ -305,6 +311,10 @@ impl<R: BufRead> LogReader<R> {
         self.version = LogVersion::Supported;
         Record::new(fields).map_err(malformed)
     }
+}
+
+fn malformed(error: serde_json::Error) -> LineProblem {
+    LineProblem::Malformed(one_line(&error.to_string()).into())
 }
 
 impl Record {
@@ -323,6 +333,11 @@ impl Record {
             configuration_revision: self.configuration_revision,
             body,
         })
+    }
+
+    /// What a reader gets from the line of this event.
+    pub(super) fn written(event: &Event) -> Result<Self, LineProblem> {
+        Self::new(json::fields(&event.encoded())).map_err(malformed)
     }
 
     fn new(fields: Fields) -> Result<Self, serde_json::Error> {
@@ -394,7 +409,10 @@ impl<R: BufRead> Iterator for LogReader<R> {
             line: self.lines,
             content,
         };
-        self.session.observe_entry(&entry);
+        self.is_full |= self.session.held_bytes() > self.limits.session_bytes;
+        if !self.is_full {
+            self.session.observe_entry(&entry);
+        }
         Some(entry)
     }
 }
