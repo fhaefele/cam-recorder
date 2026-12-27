@@ -2,13 +2,13 @@
 
 use crate::{FinishedSession, RecordError, RecordProblem};
 use cam_recorder_camera_protocol::MonotonicNanos;
-use cam_recorder_config::Settings;
+use cam_recorder_config::{AppliedSession, Settings};
 use cam_recorder_events::{
     Capacity, Decision, EventBody, EventId, LifecycleState, PreviewFailure, RecordStatus,
     StopReason, Validity,
 };
 use cam_recorder_images::ImageLease;
-use cam_recorder_preview::{Ending, Generation, Outcome, Preview, Started, Status};
+use cam_recorder_preview::{Ending, Generation, Outcome, PreparedChange, Preview, Started, Status};
 use cam_recorder_requests::Step;
 use cam_recorder_session::Disposition;
 use std::{
@@ -31,6 +31,11 @@ enum Phase {
 pub(super) struct Live {
     started: Option<Started>,
     generation: Generation,
+    // A failed attempt can discard its own proposal but cannot undo a
+    // preceding commit that a slow browser has not picked up yet.
+    staged: Option<(String, PreparedChange)>,
+    committed: Option<PreparedChange>,
+    unlocked: bool,
     status: Status,
     publishing: HashSet<EventId>,
     changed: bool,
@@ -47,6 +52,9 @@ impl Live {
         Self {
             started: None,
             generation: Generation::INITIAL,
+            staged: None,
+            committed: None,
+            unlocked: false,
             status: Status {
                 state: "arming",
                 capacity: Capacity {
@@ -110,17 +118,57 @@ impl Live {
     // Leave the server for bounded shutdown after the last writer.
     fn guard(&mut self, work: impl FnOnce(&mut Self)) {
         if !self.failed && catch_unwind(AssertUnwindSafe(|| work(self))).is_err() {
-            self.failed = true;
-            if let Some(started) = &self.started {
-                started.reporter.fail();
-            }
-            self.failure = Some(failure("internal error updating the preview"));
+            self.fail("internal error updating the preview");
         }
+    }
+
+    fn fail(&mut self, message: &str) {
+        self.failed = true;
+        self.staged = None;
+        self.committed = None;
+        if let Some(started) = &mut self.started {
+            self.generation = started.preview.restart();
+            started.reporter.fail();
+        }
+        self.failure = Some(failure(message));
+    }
+
+    /// Stage only verified readback, before the candidate starts. Session
+    /// checks the snapshot and announces its hash after a proven baseline.
+    pub fn prepare_change(&mut self, applied: &AppliedSession) {
+        self.guard(|live| {
+            if let Some(started) = &live.started {
+                let change = started.preview.prepare_change(applied.settings());
+                live.staged = Some((applied.sha256().to_owned(), change));
+            }
+        });
+    }
+
+    fn install_change(&mut self) {
+        if let Some(change) = self.committed.take()
+            && let Some(started) = &mut self.started
+        {
+            match started.preview.try_replace(change) {
+                Ok(generation) => self.generation = generation,
+                Err(change) => self.committed = Some(change),
+            }
+        }
+    }
+
+    /// Try once, including after a preview failure. Only a true answer
+    /// permits the recorder to reclaim the old pool.
+    pub fn withdrawn(&mut self) -> bool {
+        self.withdrawing = self.started.as_mut().is_some_and(|started| {
+            !catch_unwind(AssertUnwindSafe(|| started.feed.withdraw())).unwrap_or(false)
+        });
+        !self.withdrawing
     }
 
     pub fn offer(&mut self, images: &ImageLease, finished: MonotonicNanos) {
         self.guard(|live| {
             if !live.withdrawing
+                && live.staged.is_none()
+                && live.committed.is_none()
                 && let Some(started) = &mut live.started
             {
                 // Sample Instant first so a pause between clock reads can only age the image.
@@ -141,15 +189,33 @@ impl Live {
     }
 
     fn apply(&mut self, event: &EventBody) {
+        if let EventBody::ConfigurationApplied(change) = event
+            && self.started.is_some()
+        {
+            let Some((_, prepared)) = self
+                .staged
+                .take()
+                .filter(|(hash, _)| *hash == change.configuration_sha256)
+            else {
+                self.fail("the applied settings differ from the prepared preview");
+                return;
+            };
+            self.committed = Some(prepared);
+            self.install_change();
+        }
         let status = &mut self.status;
         match event {
             EventBody::Startup(start) => status.capacity = start.capacity,
             EventBody::Lifecycle(change) => {
                 status.state = match change.state {
+                    LifecycleState::Arming | LifecycleState::Armed if self.unlocked => "tuning",
                     LifecycleState::Arming => "arming",
                     LifecycleState::Armed => "armed",
                     LifecycleState::CapturingPost => "recording",
-                    LifecycleState::TuningDraining => "draining for tuning",
+                    LifecycleState::TuningDraining => {
+                        self.unlocked = true;
+                        "draining for tuning"
+                    }
                     LifecycleState::WriterBusy => "writer busy",
                     LifecycleState::FrameTriggersStopped => "frame triggers stopped",
                     LifecycleState::FrameTriggerStopFailed => "frame trigger stop failed",
@@ -189,16 +255,36 @@ impl Live {
                 status.warn(&incomplete.failure_cause, event.name());
             }
             EventBody::ShutdownRequested(request) => {
+                self.staged = None;
                 self.phase = Phase::Stopping(request.reason.clone());
             }
             EventBody::AcquisitionStopped(_) => status.state = "acquisition stopped",
             // A fault stops this acquisition. The recording session can continue.
-            EventBody::RecoveryStarted(_) => self.phase = Phase::Recovering,
-            EventBody::TuningUnlocked(_) => status.state = "tuning",
+            EventBody::RecoveryStarted(_) => {
+                self.staged = None;
+                self.phase = Phase::Recovering;
+            }
+            EventBody::TuningUnlocked(_) | EventBody::ConfigurationApplied(_) => {
+                self.unlocked = true;
+                status.state = "tuning";
+            }
+            EventBody::TuningLocked(locked) => {
+                self.unlocked = false;
+                status.capacity = locked.capacity;
+                status.state = "arming";
+            }
+            EventBody::TuningOperationFailed(failed)
+                if matches!(failed.action.as_str(), "apply" | "restore") =>
+            {
+                self.staged = None;
+                status.state = "tuning";
+            }
             EventBody::RecoveryRestarting(_) | EventBody::TuningRestarting(_) => {
+                self.staged = None;
                 if matches!(event, EventBody::RecoveryRestarting(_)) {
                     self.phase = Phase::Recovering;
                 } else {
+                    self.unlocked = true;
                     status.state = "tuning";
                 }
                 // Once per new acquisition, even if opening it takes several tries.
@@ -209,12 +295,12 @@ impl Live {
             EventBody::RecoveryComplete(complete) => {
                 self.phase = Phase::Recording;
                 status.capacity.outstanding_segments = complete.outstanding_segments;
-                status.state = if complete.trigger_eligible {
-                    "armed"
-                } else if complete.trigger_gate_open {
-                    "writer busy"
-                } else {
+                status.state = if self.unlocked || !complete.trigger_gate_open {
                     "tuning"
+                } else if complete.trigger_eligible {
+                    "armed"
+                } else {
+                    "writer busy"
                 };
             }
             EventBody::RecoveryCancelled(cancelled) => {
@@ -244,6 +330,7 @@ impl Live {
             event,
             EventBody::ShutdownRequested(_)
                 | EventBody::TuningUnlocked(_)
+                | EventBody::ConfigurationApplied(_)
                 | EventBody::TuningRestarting(_)
                 | EventBody::Lifecycle(cam_recorder_events::Lifecycle {
                     state: LifecycleState::TuningDraining,
@@ -268,12 +355,9 @@ impl Live {
     /// The next turn can be a long time away. A lost camera process might not
     /// have supplied a shutdown event at all.
     pub fn retiring(&mut self, disposition: Disposition) {
+        self.staged = None;
+        self.withdrawn();
         self.guard(|live| {
-            // The same pool serves the next acquisition. A stalled worker
-            // may keep one slot, but neither close nor restart can wait for it.
-            if let Some(started) = &mut live.started {
-                live.withdrawing = !started.feed.withdraw();
-            }
             live.status.state = match disposition {
                 Disposition::Recovering => "recovering",
                 Disposition::Replacing(_) => "tuning",
@@ -288,14 +372,15 @@ impl Live {
     }
 
     pub fn update(&mut self) -> Option<PreviewFailure> {
+        if self.withdrawing {
+            self.withdrawn();
+        }
         self.guard(|live| {
+            live.install_change();
             if live.changed && live.last.is_none_or(|last| last.elapsed() >= INTERVAL) {
                 live.report();
             }
             if let Some(started) = &mut live.started {
-                if live.withdrawing {
-                    live.withdrawing = !started.feed.withdraw();
-                }
                 live.failure = started.feed.take_failure();
             }
         });
@@ -412,10 +497,7 @@ mod tests {
         WriterFailure, WriterStart,
     };
 
-    #[test]
-    fn panics_are_reported_once_and_leave_the_session_running() {
-        let error = bounded::<()>("start preview", || panic!("test")).unwrap_err();
-        assert!(error.message.contains("start preview"));
+    fn watching() -> (Live, page::Page) {
         let mut live = Live::new();
         let data = include_bytes!("../../../session-file/tests/data/session.toml");
         let session = cam_recorder_config::DeclaredSession::parse(data).unwrap();
@@ -440,7 +522,14 @@ mod tests {
             .trim_end_matches('/')
             .parse()
             .unwrap();
-        let mut page = page::Page::new(address.port(), "watch");
+        (live, page::Page::new(address.port(), "watch"))
+    }
+
+    #[test]
+    fn panics_are_reported_once_and_leave_the_session_running() {
+        let error = bounded::<()>("start preview", || panic!("test")).unwrap_err();
+        assert!(error.message.contains("start preview"));
+        let (mut live, mut page) = watching();
         live.status.state = "armed";
         live.changed = true;
         assert!(live.update().is_none());
@@ -454,6 +543,114 @@ mod tests {
         assert_eq!(page.state["failure"], "Preview stopped updating");
         assert!(page.state["status"].is_null());
         assert_eq!(page.state["is_over"], false);
+    }
+
+    fn event(name: &str) -> EventBody {
+        let events = include_bytes!("../../../events/tests/session.jsonl");
+        LogReader::new(&events[..])
+            .map(|entry| entry.content.unwrap().into_event().unwrap().body)
+            .find(|body| body.name() == name)
+            .unwrap()
+    }
+
+    fn candidate() -> AppliedSession {
+        use cam_recorder_config::{CameraReadback, DeclaredSession, Readback};
+        let data = include_str!("../../../session-file/tests/data/session.toml");
+        let text = data.replace("800, 600", "320, 240");
+        let session = DeclaredSession::parse(text.as_bytes())
+            .unwrap()
+            .with_directory(Path::new("/recordings"))
+            .unwrap();
+        let settings = session.settings();
+        let cameras = settings.cameras.values().map(|camera| {
+            (
+                camera.hardware_id.clone(),
+                CameraReadback {
+                    settings: camera.settings.clone(),
+                    pixel_format: settings.pixel_format,
+                },
+            )
+        });
+        session
+            .applied(&Readback {
+                frame_rate_hz: settings.hardware.frame_rate_hz,
+                pulse_width_us: settings.hardware.pulse_width_us,
+                cameras: cameras.collect(),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn only_a_confirmed_candidate_changes_the_camera_descriptions() {
+        let (mut live, mut page) = watching();
+        page.ask();
+        let initial = page.state["generation"].clone();
+        let proposed = candidate();
+        live.observe(&event("tuning-unlocked"));
+        live.prepare_change(&proposed);
+        page.ask();
+        assert_eq!(page.state["generation"], initial);
+        assert_eq!(page.state["cameras"][0]["width"], 800);
+
+        live.observe(&event("tuning-operation-failed"));
+        assert!(live.staged.is_none());
+        live.prepare_change(&proposed);
+        live.retiring(Disposition::Replacing(
+            cam_recorder_session::RestartPurpose::Restore,
+        ));
+        assert!(live.staged.is_none());
+        assert!(live.withdrawn());
+        page.ask();
+        assert_eq!(page.state["cameras"][0]["width"], 800);
+
+        live.prepare_change(&proposed);
+        let document: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(proposed.canonical_json()).unwrap();
+        live.observe(&EventBody::ConfigurationApplied(
+            cam_recorder_events::ConfigurationApplied {
+                configuration_sha256: proposed.sha256().into(),
+                resolved_configuration: document.clone(),
+                requested_configuration: document,
+                snapshot: "/recordings/effective-session-0001.toml".into(),
+            },
+        ));
+        let started = Instant::now();
+        while live.committed.is_some() {
+            assert!(started.elapsed() < LIMIT);
+            assert!(live.update().is_none());
+            std::thread::yield_now();
+        }
+        page.ask();
+        assert_ne!(page.state["generation"], initial);
+        assert_eq!(page.state["cameras"][0]["width"], 320);
+        assert_eq!(page.state["cameras"][0]["height"], 240);
+        assert_eq!(page.state["status"]["state"], "tuning");
+
+        // A later mismatched commit must not reuse the previous geometry.
+        live.prepare_change(&proposed);
+        live.observe(&event("configuration-applied"));
+        assert!(live.update().unwrap().message.contains("applied settings"));
+        assert!(live.failed);
+        assert!(live.withdrawn());
+    }
+
+    #[test]
+    fn recovery_cannot_arm_an_unlocked_session() {
+        use cam_recorder_events::{Lifecycle, RequestGate};
+        let mut live = Live::new();
+        live.apply(&event("tuning-unlocked"));
+        live.apply(&event("recovery-started"));
+        live.apply(&event("recovery-complete"));
+        assert_eq!(live.status.state, "tuning");
+        let armed = EventBody::Lifecycle(Lifecycle {
+            state: LifecycleState::Armed,
+            request_gate: Some(RequestGate::Open),
+        });
+        live.apply(&armed);
+        assert_eq!(live.status.state, "tuning");
+        live.apply(&event("tuning-locked"));
+        live.apply(&armed);
+        assert_eq!(live.status.state, "armed");
     }
 
     #[test]
