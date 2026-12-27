@@ -20,10 +20,15 @@ const BOARD: &str = "/dev/menable0";
 /// Names the camera program for a recorder that was not installed.
 const DEVELOPMENT_PROGRAM: &str = "CAM_RECORDER_CAMERA_PROGRAM";
 
-pub(crate) const UNKNOWN_OUTPUTS: &str = "nothing has checked the outputs of the frame grabber, so they may \
-                               still be on until a search succeeds";
 const UNSAFE_OUTPUTS: &str = "Switch off what they control, solve the problem and run `cam-recorder \
                               list` until it no longer reports this";
+
+pub(crate) fn unknown_outputs() -> String {
+    format!(
+        "nothing has checked the outputs of the frame grabber, so they may still be on. \
+         Let any recording or search in progress finish first. {UNSAFE_OUTPUTS}"
+    )
+}
 
 /// Cameras behind the camera program, which runs in processes of its own.
 #[derive(Debug, Default)]
@@ -64,7 +69,7 @@ impl ConnectedCameras {
             Err(reason) => {
                 return Searched {
                     found: Err(DiscoveryError::Failed(reason)),
-                    outputs: Some(UNKNOWN_OUTPUTS.into()),
+                    outputs: Some(unknown_outputs()),
                 };
             }
         };
@@ -76,7 +81,7 @@ impl ConnectedCameras {
                 camera_output.push_str(&end.output.text);
                 problem(end)
             }
-            None => (!search.board_was_opened).then(|| UNKNOWN_OUTPUTS.into()),
+            None => (!search.board_was_opened).then(unknown_outputs),
         };
         Searched {
             found: search

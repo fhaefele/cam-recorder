@@ -348,6 +348,10 @@ fn commands_without_a_camera_program_fail_and_say_how_to_get_it() {
         assert!(errors.starts_with(&reason), "{errors}");
         let is_unknown = errors.contains("nothing has checked the outputs");
         assert_eq!(is_unknown, arguments[0] != "record", "{errors}");
+        if is_unknown {
+            assert!(errors.contains("Switch off what they control"), "{errors}");
+            assert!(errors.contains("cam-recorder list"), "{errors}");
+        }
     }
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 }
