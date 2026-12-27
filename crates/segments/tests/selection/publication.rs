@@ -56,6 +56,28 @@ fn a_segment_that_is_released_is_still_judged_until_the_next_acquisition() {
     assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
 }
 
+#[test]
+fn a_late_fault_changes_only_the_affected_released_recordings() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    let mut ids = Vec::new();
+    for _ in 0..4096 {
+        let (slot, outcome) = written(&mut rig);
+        let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+        ids.push(clearance.handoff_id().clone());
+        rig.selector.release(clearance).unwrap();
+    }
+    let affected = rig.selector.received_groups() - 1;
+    rig.fault("last image", affected, AfterFault::Stop);
+    let last = ids.pop().unwrap();
+    assert!(matches!(
+        rig.selector.outcome_of(&last),
+        Some(SegmentOutcome::Invalid { .. })
+    ));
+    for id in ids {
+        assert_eq!(rig.selector.outcome_of(&id), Some(SegmentOutcome::Valid));
+    }
+}
+
 /// A log has to say that a window was complete before it says that something failed.
 #[test]
 fn a_complete_segment_stays_so_after_a_fault_that_comes_later() {
