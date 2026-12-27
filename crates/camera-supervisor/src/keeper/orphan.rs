@@ -1,0 +1,147 @@
+//! A stopped camera process cannot run its own alarm. Only a verified
+//! capture helper of the recorder can receive a signal, and only through
+//! the original pidfd after confirmed death of the recorder.
+
+use std::{
+    fs,
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::fs::MetadataExt,
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use cam_recorder_camera_protocol::Role;
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::retry_on_intr,
+    process::{Pid, Signal, getppid, getsid, pidfd_send_signal},
+};
+
+use super::{Limits, ready, wait_for_exit};
+
+pub(super) struct Camera {
+    pub fd: OwnedFd,
+    identity: Option<Identity>,
+}
+
+impl Camera {
+    pub fn registered(fd: OwnedFd, program: &Path, recorder: &OwnedFd) -> Self {
+        let identity = Identity::verify(&fd, program).filter(|_| !ready(recorder));
+        Self { fd, identity }
+    }
+
+    /// The recorder is dead and no existing cleanup is running. Give the
+    /// helper time to lower its outputs and exit via its two-second alarm.
+    /// A stopped helper needs to run again for that to happen.
+    pub fn finish(&self) {
+        let Some(identity) = &self.identity else {
+            return;
+        };
+        if !still_running(&self.fd, Limits::default().exit) {
+            return;
+        }
+        if identity.state(&self.fd) == Some('T') {
+            let _ = pidfd_send_signal(&self.fd, Signal::CONT);
+        }
+        // While opening, the alarm can grant additional time. Even a
+        // successful kill request is no evidence that the process exited.
+        let limits = Limits::default();
+        if still_running(&self.fd, limits.open + limits.exit) && identity.state(&self.fd).is_some()
+        {
+            let _ = pidfd_send_signal(&self.fd, Signal::KILL);
+        }
+    }
+
+    pub fn wait(&self) {
+        wait_for_exit(&self.fd);
+    }
+}
+
+fn still_running(fd: &OwnedFd, grace: Duration) -> bool {
+    let mut process = [PollFd::new(fd, PollFlags::IN)];
+    let Ok(timeout) = Timespec::try_from(grace) else {
+        return false;
+    };
+    matches!(retry_on_intr(|| poll(&mut process, Some(&timeout))), Ok(0))
+}
+
+struct Identity {
+    pid: Pid,
+    executable: (u64, u64),
+}
+
+impl Identity {
+    /// At registration the recorder must still be the parent of both
+    /// processes. An unreadable identity only permits waiting for exit.
+    fn verify(fd: &OwnedFd, program: &Path) -> Option<Self> {
+        let pid = target(fd)?;
+        let metadata = fs::metadata(program).ok()?;
+        let identity = Self {
+            pid,
+            executable: (metadata.dev(), metadata.ino()),
+        };
+        let status = fs::read_to_string(identity.directory().join("status")).ok()?;
+        let parent = number(&status, "PPid:")?;
+        if parent != getppid()? || getsid(Some(pid)).ok()? != pid {
+            return None;
+        }
+        identity.state(fd)?;
+        Some(identity)
+    }
+
+    /// The process must still be the same executable serving a camera
+    /// session. The signal never uses the number read from procfs.
+    fn state(&self, fd: &OwnedFd) -> Option<char> {
+        let dir = self.directory();
+        let executable = fs::metadata(dir.join("exe")).ok()?;
+        let command = fs::read(dir.join("cmdline")).ok()?;
+        let role = command.strip_suffix(&[0])?.rsplit(|b| *b == 0).next()?;
+        if (executable.dev(), executable.ino()) != self.executable
+            || role != Role::Serve.argument().as_bytes()
+            || target(fd)? != self.pid
+            || ready(fd)
+        {
+            return None;
+        }
+        let status = fs::read_to_string(dir.join("status")).ok()?;
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("State:"))?
+            .trim()
+            .chars()
+            .next()
+    }
+
+    fn directory(&self) -> PathBuf {
+        format!("/proc/{}", self.pid.as_raw_nonzero()).into()
+    }
+}
+
+fn target(fd: &OwnedFd) -> Option<Pid> {
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    number(&info, "Pid:")
+}
+
+fn number(text: &str, name: &str) -> Option<Pid> {
+    let id = text.lines().find_map(|line| line.strip_prefix(name))?;
+    let value = id.trim().parse::<i32>().ok()?;
+    if value > 0 {
+        Pid::from_raw(value)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::process::{PidfdFlags, getpid, pidfd_open};
+
+    #[test]
+    fn a_pidfd_for_an_unrelated_process_does_not_authorize_signalling() {
+        let fd = pidfd_open(getpid(), PidfdFlags::empty()).unwrap();
+        assert!(Identity::verify(&fd, Path::new("/proc/self/exe")).is_none());
+    }
+}

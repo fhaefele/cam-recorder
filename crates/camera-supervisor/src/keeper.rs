@@ -9,6 +9,8 @@
 //! Only the recorder can vouch for a release. EOF, even after a clean camera
 //! exit, is no such evidence.
 
+mod orphan;
+
 use std::{
     fs::{self, File},
     io::{self, IoSlice, IoSliceMut, Read, Write},
@@ -274,19 +276,19 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
     socket.write_all(&[DEVICE])?;
 
     let mut pending = None;
-    let mut watching: Option<OwnedFd> = None;
+    let mut watching: Option<orphan::Camera> = None;
     let mut settles = Instant::now();
     while connected(&socket, &parent) {
         let Ok(message) = receive(&socket) else { break };
         if let Some(previous) = &watching
-            && !ready(previous)
+            && !ready(&previous.fd)
         {
             // Nothing can replace a live process, including a release report.
             break;
         }
         match message {
             (WATCH, Some(process)) if pending.is_none() => {
-                pending = Some(process);
+                pending = Some(orphan::Camera::registered(process, &program.path, &parent));
                 if socket.write_all(&[WATCH]).is_err() {
                     break;
                 }
@@ -313,8 +315,9 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
             // The kernel closes descriptors before announcing process exit.
             // A broken socket alone never transfers cleanup responsibility.
             wait_for_exit(&parent);
+            process.finish();
         }
-        wait_for_exit(&process);
+        process.wait();
         settles = Instant::now() + BOARD_SETTLES;
         if orphan && check_access(&device, &path).is_ok() {
             // Never recurse into another keeper. No acquisition is possible

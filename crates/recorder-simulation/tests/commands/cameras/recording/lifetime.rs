@@ -139,3 +139,63 @@ fn orphan(step: Step, fault: Fault) {
         thread::sleep(Duration::from_millis(2));
     }
 }
+
+#[test]
+fn the_keeper_resumes_a_stopped_simulated_camera_after_recorder_death() {
+    use rustix::process::pidfd_send_signal;
+    use std::os::fd::AsRawFd;
+
+    // Even a failed assertion must leave the simulated camera able to exit.
+    struct Resume(OwnedFd);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            let _ = pidfd_send_signal(&self.0, Signal::CONT);
+        }
+    }
+
+    let rig = Rig::recording();
+    let mut recorder = Recorder::running(&rig);
+    let camera = Resume(watch(&recorder.0, CAMERAS).expect("camera process"));
+    let keeper = watch(&recorder.0, PROGRAM).expect("device keeper");
+    let device = File::open(&rig.device).unwrap();
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", camera.0.as_raw_fd())).unwrap();
+    let pid = info
+        .lines()
+        .find_map(|line| line.strip_prefix("Pid:"))
+        .unwrap()
+        .trim();
+    pidfd_send_signal(&camera.0, Signal::STOP).unwrap();
+    let begin = Instant::now();
+    loop {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        if status.lines().any(|line| line.starts_with("State:\tT")) {
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(1));
+    }
+    recorder.0.kill().unwrap();
+    recorder.0.wait().unwrap();
+    while !ended(&camera.0) {
+        assert!(locked(&device), "camera still exists");
+        assert!(
+            begin.elapsed() < Duration::from_secs(10),
+            "camera stayed stopped"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(begin.elapsed() > Duration::from_secs(2));
+    while !ended(&keeper) {
+        assert!(
+            begin.elapsed() < Duration::from_secs(15),
+            "keeper did not exit"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!locked(&device));
+    let board = rig.board();
+    assert!(
+        board.is_safe() && board.has_begun(Step::CleanUp),
+        "{board:?}"
+    );
+}
