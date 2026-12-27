@@ -59,10 +59,14 @@ pub(crate) struct SettingsRevision {
     pub(crate) pre_trigger_frames: Option<u64>,
     pub(crate) post_trigger_frames: Option<u64>,
     recording_capacity: Option<u64>,
-    /// Hashes of all settings, only to compare them within one program.
-    applied: Option<u64>,
-    requested: Option<u64>,
+    pub(crate) applied: Option<SettingsHash>,
+    pub(crate) requested: Option<SettingsHash>,
 }
+
+/// Stands for all settings together. It only serves to compare them within one
+/// program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SettingsHash(u64);
 
 /// Keeps the first value and tells whether another one is the same.
 fn agrees<T: PartialEq>(known: &mut Option<T>, told: Option<T>) -> bool {
@@ -76,10 +80,19 @@ fn agrees<T: PartialEq>(known: &mut Option<T>, told: Option<T>) -> bool {
     }
 }
 
-fn hash(settings: &Map<String, Value>) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    settings.hash(&mut hasher);
-    hasher.finish()
+impl SettingsHash {
+    pub(crate) fn of(settings: &Map<String, Value>) -> Self {
+        let mut hasher = DefaultHasher::new();
+        settings.hash(&mut hasher);
+        Self(hasher.finish())
+    }
+
+    /// Nothing if the text is no JSON object.
+    pub(crate) fn of_json(settings: &str) -> Option<Self> {
+        serde_json::from_str(settings)
+            .ok()
+            .map(|settings| Self::of(&settings))
+    }
 }
 
 impl SettingsRevision {
@@ -92,14 +105,14 @@ impl SettingsRevision {
             post_trigger_frames: Some(startup.post_trigger_frames),
             recording_capacity: Some(startup.capacity.recording_capacity.get()),
             applied: None,
-            requested: Some(hash(&startup.requested_configuration)),
+            requested: Some(SettingsHash::of(&startup.requested_configuration)),
         }
     }
 
     fn of_applied(applied: &ConfigurationApplied) -> Self {
         Self {
             sha256: Some(applied.configuration_sha256.clone()),
-            requested: Some(hash(&applied.requested_configuration)),
+            requested: Some(SettingsHash::of(&applied.requested_configuration)),
             ..Self::default()
         }
     }
@@ -112,7 +125,7 @@ impl SettingsRevision {
             pre_trigger_frames: count("pre_trigger_frames"),
             post_trigger_frames: count("post_trigger_frames"),
             recording_capacity: count("recording_capacity"),
-            applied: Some(hash(settings)),
+            applied: Some(SettingsHash::of(settings)),
             ..Self::default()
         }
     }
@@ -146,12 +159,6 @@ impl SettingsRevision {
         let texts = [&self.sha256, &self.requested_sha256];
         let texts = texts.into_iter().flatten().map(String::len);
         size_of::<(u64, Self)>() + texts.sum::<usize>()
-    }
-
-    /// Whether the log has other settings than these for the revision.
-    pub(crate) fn is_other_than(&self, settings: &Map<String, Value>) -> bool {
-        self.applied
-            .is_some_and(|applied| applied != hash(settings))
     }
 }
 
@@ -217,6 +224,7 @@ impl LoggedSettings {
                 self.is_the_pre_trigger_window(revision, complete.pre_trigger_frames)
             }
             EventBody::Request(request) => self.is_the_capacity(revision, &request.capacity),
+            EventBody::TuningLocked(capacity) => self.is_the_capacity(revision, capacity),
             EventBody::CapacityReleased(released) => {
                 self.is_the_capacity(revision, &released.capacity)
             }

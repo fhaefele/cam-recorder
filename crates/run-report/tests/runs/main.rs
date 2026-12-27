@@ -1,5 +1,6 @@
 //! Whole run directories with logs and recordings, undamaged and damaged.
 
+mod altered;
 mod contradictions;
 mod doubts;
 mod incidents;

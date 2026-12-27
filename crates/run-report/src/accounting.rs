@@ -664,6 +664,16 @@ impl Judge<'_> {
                 found.compare(what, stored.as_ref(), logged.as_ref());
             }
         }
+        for (what, stored, logged) in [
+            ("settings", facts.settings[0], settings.applied),
+            ("requested settings", facts.settings[1], settings.requested),
+        ] {
+            if logged.is_some() && stored != logged {
+                found.0.push(format!(
+                    "the {what} are other ones in the file than in the log"
+                ));
+            }
+        }
         if let Some(rate) = &settings.frame_rate_hz {
             let stored = facts.frame_rate_hz.as_ref();
             found.compare("frame_rate_hz", stored, Some(rate));

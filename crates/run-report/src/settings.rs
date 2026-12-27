@@ -3,11 +3,10 @@
 use crate::{
     directory::{FileState, open_listed},
     history::History,
-    logged_settings::SettingsRevision,
+    logged_settings::{SettingsHash, SettingsRevision},
     problems::{Problems, Severity, shortened},
 };
 use cam_recorder_config::{DeclaredSession, MAX_DOCUMENT_BYTES};
-use serde_json::{Map, Value};
 use std::{
     io::{self, Read},
     path::Path,
@@ -105,7 +104,7 @@ impl SettingsState {
 /// The settings in a file. They do not depend on how they are written.
 struct Saved {
     sha256: String,
-    settings: Map<String, Value>,
+    settings: Option<SettingsHash>,
 }
 
 impl Saved {
@@ -122,16 +121,15 @@ impl Saved {
         let session = declared
             .with_directory(&directory)
             .map_err(|error| error.to_string())?;
-        let settings = serde_json::from_str(session.canonical_json());
         Ok(Some(Self {
             sha256: session.sha256().to_owned(),
-            settings: settings.map_err(|error| error.to_string())?,
+            settings: SettingsHash::of_json(session.canonical_json()),
         }))
     }
 
     /// The log has the settings themselves and their hash.
     fn are(&self, logged: &SettingsRevision) -> bool {
-        logged.sha256.as_ref() == Some(&self.sha256) && !logged.is_other_than(&self.settings)
+        logged.sha256.as_ref() == Some(&self.sha256) && logged.applied == self.settings
     }
 }
 

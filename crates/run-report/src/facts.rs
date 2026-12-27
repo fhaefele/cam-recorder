@@ -3,6 +3,7 @@
 use crate::{
     Excerpt,
     directory::{FileState, open_listed},
+    logged_settings::SettingsHash,
     problems::shortened,
 };
 use cam_recorder_recording::{Attributes, CompletionState, OpenProblem, Recording, Value};
@@ -50,6 +51,8 @@ pub struct Facts {
     pub first_error: Option<String>,
     pub error_count: u64,
     pub warning_count: u64,
+    /// All settings that were applied, and those that were asked for.
+    pub(crate) settings: [Option<SettingsHash>; 2],
     pub(crate) output_filename: Option<Excerpt>,
     pub(crate) decision: Option<Excerpt>,
     pub(crate) request_source: Option<Excerpt>,
@@ -162,6 +165,11 @@ impl Facts {
             first_error: findings.errors().next().map(ToString::to_string),
             error_count: findings.errors().count() as u64 + findings.omitted_errors(),
             warning_count: findings.notes().count() as u64 + findings.omitted_notes(),
+            settings: [
+                &contents.configuration.applied,
+                &contents.configuration.requested,
+            ]
+            .map(|settings| settings.object().map(SettingsHash::of)),
             output_filename: match settings.get("output_filename") {
                 Some(Value::Text(name)) if !name.is_empty() => Some(Excerpt::new(name)),
                 _ => None,

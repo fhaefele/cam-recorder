@@ -65,9 +65,19 @@ fn the_log_has_the_settings_of_the_files() {
     let mut run = recorded();
     event(&mut run, "startup")["resolved_configuration"]["camera3"]["hardware_id"] = json!("SYN-X");
     assert_contradicts(&run.report(), Contradictory, &"hardware_id");
-    // Only the settings file has the same value.
-    let mut run = recorded();
-    event(&mut run, "startup")["resolved_configuration"]["camera"]["gain_db"] = json!(2.5);
+    for settings in ["resolved_configuration", "requested_configuration"] {
+        let mut run = recorded();
+        event(&mut run, "startup")[settings]["camera"]["gain_db"] = json!(2.5);
+        assert_contradicts(&run.report(), Contradictory, &settings);
+    }
+}
+
+/// The log and the recordings agree.
+#[test]
+fn a_changed_settings_file_raises_doubt() {
+    let run = recorded();
+    let text = settings(0).toml.replace("gain_db = 1.5", "gain_db = 2.5");
+    run.write("effective-session.toml", text.as_bytes());
     let report = run.report();
     assert_contradicts(&report, Doubtful, &"gain_db");
     assert_eq!(
