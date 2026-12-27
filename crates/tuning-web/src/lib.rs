@@ -1,6 +1,7 @@
 //! Settings routes for the shared web server. The session keeps sole ownership of
 //! [Tuning]. Call [Owner::service] once per turn, also while draining or recovering.
-//! Do its returned camera or drain action in the same turn. File work is internal.
+//! Handle [Service::Action] in the same turn and log [Service::File] before
+//! servicing another command. The worker alone accesses the session file.
 //!
 //! POST /api/tuning takes {client, id, version, lease?, request}. A receipt
 //! acknowledges acceptance only. After a lost answer retry the identical body.
@@ -23,9 +24,12 @@ use std::{
 
 use cam_recorder_config::LoadedSession;
 use cam_recorder_session_file::Export;
-use cam_recorder_tuning::{Accepted, Action, LastingTask, Operation, Refusal, Status, Tuning};
+use cam_recorder_tuning::{
+    Accepted, Action, LastingTask, Operation, OperationState, Refusal, Status, Tuning,
+};
 use cam_recorder_web::{Method, Piece, Request, Response};
 use files::Work;
+pub use files::{FileEvent, FileOutcome};
 
 const CAPACITY: usize = 8;
 const WAIT: Duration = Duration::from_millis(500);
@@ -56,6 +60,13 @@ pub struct Owner {
     latest: Arc<Snapshot>,
     published: Published,
     changed: bool,
+}
+
+#[derive(Debug, PartialEq)]
+#[must_use = "execute camera and drain actions and log file results"]
+pub enum Service {
+    Action(Action),
+    File(FileEvent),
 }
 
 /// Pass the file loaded at session start, even if it has since changed on disk.
@@ -137,28 +148,41 @@ impl Owner {
     /// During shutdown keep servicing outstanding file work until it ends or
     /// the session deadline expires. An overdue save can still replace the file.
     pub fn file_pending(&self) -> bool {
-        self.files.pending.is_some()
+        self.files.pending()
     }
 
-    /// At most one file result and one browser message. A disconnected browser
-    /// does not cancel work that the owner accepted.
-    pub fn service(&mut self, tuning: &mut Tuning, now: Instant) -> Option<Action> {
-        self.files.service(tuning, now);
+    /// One file notification or at most one browser message. A disconnected
+    /// browser does not cancel work that the owner accepted.
+    pub fn service(&mut self, tuning: &mut Tuning, now: Instant) -> Option<Service> {
+        let file = self.files.service(tuning, now);
         self.publish(tuning);
-        let Message(order, reply) = self.inbox.try_recv().ok()?;
-        let handled = tuning.command(&order.client, &order.id, order.command);
+        if let Some(mut file) = file {
+            // Reading the file can succeed even when Tuning cannot stage it.
+            if file.outcome == FileOutcome::Reloaded
+                && let Some(Operation {
+                    state: OperationState::Failed(reason),
+                    ..
+                }) = &self.latest.status.operation
+            {
+                file.outcome = FileOutcome::NotStaged(reason.clone());
+            }
+            return Some(Service::File(file));
+        }
+        let Message(message, reply) = self.inbox.try_recv().ok()?;
+        let handled = tuning.command(&message.client, &message.id, message.command);
         self.publish(tuning);
         let _ = reply.try_send(handled.reply);
         let action = handled.action?;
         let Action::Lasting(order) = action else {
-            return Some(action);
+            return Some(Service::Action(action));
         };
         let work = match order.task {
-            LastingTask::Drain => return Some(Action::Lasting(order)),
+            LastingTask::Drain => return Some(Service::Action(Action::Lasting(order))),
             LastingTask::Save(settings) => Work::Save(settings),
             LastingTask::Reload => Work::Reload,
         };
-        self.files.submit(order.id, work, now);
+        self.files
+            .submit(order.id, work, message.id, tuning.current().number, now);
         None
     }
 
