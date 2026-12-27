@@ -108,12 +108,30 @@ impl Core {
         let Some(selector) = &mut self.selector else {
             return;
         };
+        // The selector can settle a recording from earlier proof even when
+        // the final counts are missing. That is not clearance to tune.
+        let replacing = matches!(self.disposition, Disposition::Replacing(_));
+        let next = selector.received_groups();
+        if replacing && let Err(reason) = &counts {
+            let fault = acquisition_error(
+                format!("Cannot change capture because {reason}"),
+                ErrorType::Timeout,
+            );
+            found.push(Found::from_group(fault, next));
+        }
         let counts = counts.map_err(|error| NoFinalCounts::Failed { capture, error });
         match selector.end_acquisition(counts, self.now) {
             Ok(fault) => found.extend(fault.map(Found::applied)),
             // Without counts nothing can be refused.
             Err(error) => {
                 let error = error.to_string();
+                if replacing {
+                    let fault = acquisition_error(
+                        format!("The final counts were refused: {error}"),
+                        ErrorType::Acquisition,
+                    );
+                    found.push(Found::from_group(fault, next));
+                }
                 let counts = NoFinalCounts::Failed { capture, error };
                 let _ = selector.end_acquisition(Err(counts), self.now);
             }

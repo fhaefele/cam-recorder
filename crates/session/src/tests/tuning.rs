@@ -397,3 +397,39 @@ fn stop_during_lock_never_rearms_or_starts_a_second_replacement() {
         );
     }
 }
+
+#[test]
+fn missing_final_counts_require_recovery_without_refuting_a_verified_file() {
+    for command in [Apply, Lock] {
+        for trouble in [Trouble::ImageInTransit, Trouble::NoFinalPulseCount] {
+            let done = play(&Story {
+                tuning: vec![(650, Unlock), (690, command), (1130, ExpectUnlocked)],
+                requests_ms: vec![300, 1190],
+                stop_ms: 1360,
+                troubles: vec![trouble],
+                replacements: vec![vec![]],
+                ..Story::default()
+            });
+            assert_eq!(done.outcome.problem, None, "{}", done.log());
+            assert_eq!(done.count("tuning-restarting"), 0);
+            assert_eq!(done.outcome.summary.saved_valid, 1);
+            order(
+                &done,
+                &[
+                    "writer-complete",
+                    "tuning-unlocked",
+                    "recovery-started",
+                    "recovery-complete",
+                ],
+            );
+            assert_eq!(rejected(&done), [RejectionReason::Tuning]);
+            no_open_gate_after_unlock(&done);
+            assert_eq!(
+                done.report.outcome(),
+                Outcome::Explained,
+                "{}",
+                done.report.text()
+            );
+        }
+    }
+}
