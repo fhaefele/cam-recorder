@@ -802,7 +802,9 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     rig.without_recovery();
     rig.trigger();
     let child = rig.start();
-    wait_for(&rig.session, "request");
+    // The acquisition error is primary only once the acknowledgement is
+    // complete. A request alone can still be waiting for either edge.
+    wait_for_all(&rig.session, "acknowledgement", 2);
     let camera = lifetime::watch(&child, CAMERAS).expect("camera process");
     rustix::process::pidfd_send_signal(&camera, Signal::KILL).unwrap();
     let last = rig.finish(child, 1);
@@ -811,7 +813,33 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     assert!(rig.board().has_begun(Step::CleanUp));
     let log = rig.log();
     assert_eq!(one(&log, "failure")["error_type"], "acquisition");
+    assert!(log.iter().any(|e| e["event"] == "acknowledgement"
+        && e["phase"] == "completed"
+        && e["failure"].is_null()));
     assert_eq!(log.last().unwrap()["acknowledgement_output"], "low");
+}
+
+#[test]
+fn a_crash_before_acknowledgement_low_preserves_the_hardware_failure() {
+    let mut rig = Rig::recording();
+    rig.without_recovery();
+    rig.trigger();
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::LowerAcknowledgement, Fault::Crash));
+    let last = rig.finish(rig.start(), 3);
+    assert_eq!(last["code"], "hardware_unavailable");
+    assert_eq!(last["summary"]["accepted"], 1);
+    assert_eq!(last["summary"]["saved_valid"], 0);
+    assert!(rig.board().has_begun(Step::CleanUp));
+    let log = rig.log();
+    assert!(log.iter().any(|e| e["event"] == "acknowledgement"
+        && e["phase"] == "low-failed"
+        && e["failure"].is_string()));
+    // Cleanup can confirm safety without proving the original pulse.
+    let stopped = one(&log, "shutdown-complete");
+    assert_eq!(stopped["acknowledgement_output"], "low");
+    assert_eq!(stopped["frame_triggers_stopped"], true);
 }
 
 #[test]
