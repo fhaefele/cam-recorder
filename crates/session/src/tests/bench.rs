@@ -79,6 +79,9 @@ pub struct Story {
     pub stop_ms: u64,
     pub troubles: Vec<Trouble>,
     /// How long the recorder does other things before it looks at the messages again.
+    /// So long the session needs between the last message and its decisions.
+    pub late_us: u64,
+    pub boundary_timeout_ms: u64,
     pub pauses_us: Vec<u64>,
     pub disk: Vec<DiskTurn>,
     /// From then on the disk answers nothing until the session is over.
@@ -102,6 +105,8 @@ impl Default for Story {
             requests_ms: vec![],
             stop_ms: 1000,
             troubles: vec![],
+            late_us: 0,
+            boundary_timeout_ms: 1000,
             pauses_us: vec![700],
             disk: vec![DiskTurn::PROMPT],
             disk_hangs_ms: None,
@@ -119,13 +124,15 @@ impl Story {
              [camera]\npixel_format = \"Mono8\"\nexposure_time_us = 1500\ngain_db = 0\n\
              [recording]\ndirectory = \"{}\"\nfilename = \"take\"\n\
              pre_trigger_frames = {}\npost_trigger_frames = {}\nrecording_capacity = {}\n\
-             acknowledgement_pulse_ms = {}\nfront_gpio_enabled = {}\n",
+             acknowledgement_pulse_ms = {}\nfront_gpio_enabled = {}\n\
+             boundary_timeout_ms = {}\n",
             takes.display(),
             self.pre,
             self.post,
             self.capacity,
             self.acknowledgement_ms,
             self.front,
+            self.boundary_timeout_ms,
         );
         for (index, camera) in CameraName::ALL.into_iter().take(self.cameras).enumerate() {
             text += &format!("[{camera}]\nhardware_id = \"SYN-{index}\"\nroi = [16, 4, 16, 4]\n");
@@ -306,6 +313,7 @@ impl Bench {
                 self.core
                     .camera_failed("synthetic end", HostNanos(self.now));
             } else {
+                self.now += story.late_us * 1000;
                 self.core.caught_up(HostNanos(self.now));
             }
             self.perform(true);

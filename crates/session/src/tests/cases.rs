@@ -399,6 +399,27 @@ fn a_missing_answer_to_a_trigger_is_a_warning_if_the_image_came() {
     assert_eq!(notices.len(), 1);
 }
 
+/// Everything that a decision needs comes in time, but the session comes too late to it.
+#[test]
+fn a_request_is_not_accepted_after_its_time() {
+    let story = |late_us| Story {
+        requests_ms: vec![400],
+        boundary_timeout_ms: 1,
+        late_us,
+        disk: vec![DiskTurn {
+            before_ms: 0,
+            after_ms: 0,
+            ..DiskTurn::PROMPT
+        }],
+        ..Story::default()
+    };
+    assert_eq!(play(&story(0)).outcome.summary.saved_valid, 1);
+    let done = play(&story(500));
+    assert_eq!(rejections(&done), [RejectionReason::BoundaryUnavailable]);
+    assert_eq!(done.count("boundary-unavailable"), 1);
+    assert_eq!(done.outcome.summary.accepted(), 0);
+}
+
 /// Nobody else says that no more readings come. The camera process can hang in one.
 #[test]
 fn counters_that_are_not_read_any_more_end_the_session() {

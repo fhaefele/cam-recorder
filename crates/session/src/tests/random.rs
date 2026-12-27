@@ -115,6 +115,8 @@ fn story() -> impl Strategy<Value = Story> {
                     post: size.3,
                     acknowledgement_ms,
                     report_every_us: size.4,
+                    late_us: 0,
+                    boundary_timeout_ms: 1000,
                     front,
                     requests_ms: requests(&time.0, &troubles),
                     stop_ms: time.1,

@@ -277,6 +277,8 @@ impl Core {
     /// this, so that its boundary is the newest group.
     pub fn caught_up(&mut self, now: HostNanos) {
         self.advance(now);
+        // A request whose time is over must not be accepted although everything is there now.
+        self.expire_pending();
         self.decide_pending();
         self.watch_readings();
         self.settle();
