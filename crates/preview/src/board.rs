@@ -103,10 +103,22 @@ struct Client {
     /// When it got its last images, or came. That decides whose turn it is,
     /// however often it has asked since.
     last_images: Instant,
-    /// What it waits for.
+    /// The images that it waits for. They stay wanted between an answer without
+    /// images and its next request, or a page that needs a while to ask again
+    /// would get none while the state changes often.
     wanted: Option<Option<Crop>>,
     /// The version of the state that it got.
     version: u64,
+}
+
+impl Client {
+    fn is_present(&self) -> bool {
+        self.is_served || self.last_served.elapsed() < CLIENT_LEFT
+    }
+
+    fn wanted(&self) -> Option<Option<Crop>> {
+        self.wanted.filter(|_| self.is_present())
+    }
 }
 
 /// Why a page gets no images now.
@@ -157,7 +169,7 @@ impl Board {
     /// Waits until a page wants new images. `false` if the preview stops.
     pub(crate) fn wait_for_demand(&self) -> bool {
         let is_idle = |state: &mut State| {
-            !state.is_stopping && state.clients.iter().all(|client| client.wanted.is_none())
+            !state.is_stopping && state.clients.iter().all(|client| client.wanted().is_none())
         };
         let state = self.changed.wait_while(self.lock(), is_idle);
         !state.unwrap_or_else(PoisonError::into_inner).is_stopping
@@ -181,7 +193,7 @@ impl Board {
         let mut wanted: Vec<_> = state
             .clients
             .iter()
-            .filter_map(|client| Some((client.last_images, client.wanted??)))
+            .filter_map(|client| Some((client.last_images, client.wanted()??)))
             .collect();
         wanted.sort_by_key(|&(last_images, _)| last_images);
         let mut crops = Vec::new();
@@ -229,8 +241,7 @@ impl Board {
     /// A place for a page until its answer is sent.
     pub(crate) fn enter(self: &Arc<Self>, id: &str) -> Result<Visit, Refusal> {
         let mut state = self.lock();
-        let is_present = |c: &Client| c.is_served || c.last_served.elapsed() < CLIENT_LEFT;
-        state.clients.retain(is_present);
+        state.clients.retain(Client::is_present);
         let now = Instant::now();
         if let Some(client) = state.clients.iter_mut().find(|client| client.id == id) {
             if client.is_served {
@@ -258,8 +269,8 @@ impl Board {
     /// Pages that show the live images now.
     pub(crate) fn clients(&self) -> usize {
         let state = self.lock();
-        let is_present = |c: &&Client| c.is_served || c.last_served.elapsed() < CLIENT_LEFT;
-        state.clients.iter().filter(is_present).count()
+        let clients = state.clients.iter();
+        clients.filter(|client| client.is_present()).count()
     }
 
     /// Reads the state of the page, or what `read` makes of it.
@@ -302,10 +313,10 @@ impl Board {
     pub(crate) fn wait_until_told(&self, limit: Duration) {
         self.wait_while(limit, |state| {
             let version = state.page.version;
-            state.clients.iter().any(|client| {
-                let is_present = client.is_served || client.last_served.elapsed() < CLIENT_LEFT;
-                is_present && (client.is_served || client.version < version)
-            })
+            state
+                .clients
+                .iter()
+                .any(|client| client.is_present() && (client.is_served || client.version < version))
         });
     }
 
@@ -319,7 +330,9 @@ impl Board {
 
 impl State {
     fn refresh(&mut self) {
-        if let Some(status) = self.reports.read() {
+        if let Some(status) = self.reports.read()
+            && self.page.status.as_ref() != Some(&status)
+        {
             self.page.status = Some(status);
             self.page.version += 1;
         }
@@ -361,12 +374,19 @@ impl Visit {
             let frame = frame
                 .filter(|frame| is_new && frame.has(wish.crop))
                 .cloned();
+            // Also if the answer is only a new state.
+            let wanted = (frame.is_none() && state.page.end.is_none()).then_some(wish.crop);
+            if let Some(client) = state.client(&self.id)
+                && client.wanted != wanted
+            {
+                client.wanted = wanted;
+                self.board.changed.notify_all();
+            }
             let waited = start.elapsed();
             let is_answered = frame.is_some() || state.page.version != wish.version;
             if is_answered || waited >= limit {
                 let (number, version) = (state.number, state.page.version);
                 if let Some(client) = state.client(&self.id) {
-                    client.wanted = None;
                     client.version = version;
                     if frame.is_some() {
                         client.last_images = Instant::now();
@@ -374,14 +394,6 @@ impl Visit {
                 }
                 let frame = frame.map(|frame| (number, frame));
                 return Update { frame, waited };
-            }
-            let has_images = state.page.end.is_none();
-            if let Some(client) = state.client(&self.id)
-                && client.wanted.is_none()
-                && has_images
-            {
-                client.wanted = Some(wish.crop);
-                self.board.changed.notify_all();
             }
             let pause = STATUS_INTERVAL.min(limit - waited);
             let result = self.board.changed.wait_timeout(state, pause);
@@ -395,7 +407,6 @@ impl Drop for Visit {
         let mut state = self.board.lock();
         if let Some(client) = state.client(&self.id) {
             client.is_served = false;
-            client.wanted = None;
             client.last_served = Instant::now();
         }
         drop(state);
@@ -406,7 +417,90 @@ impl Drop for Visit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status;
+    use crate::status::{self, tests::status};
+    use std::thread;
+
+    fn frame(crops: Vec<(Crop, Sent)>) -> Frame {
+        Frame {
+            since: Instant::now(),
+            display_version: 1,
+            cameras: BTreeMap::new(),
+            crops,
+        }
+    }
+
+    #[test]
+    fn a_slow_page_gets_images_while_the_state_changes_all_the_time() {
+        let (mut reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let mut images = 0;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while board.wait_for_demand() {
+                    thread::sleep(Duration::from_millis(5));
+                    board.publish(frame(Vec::new()));
+                }
+            });
+            scope.spawn(|| {
+                for number in 0.. {
+                    reporter.report(status(number));
+                    thread::sleep(Duration::from_millis(10));
+                    if board.is_stopping() {
+                        break;
+                    }
+                }
+            });
+            let mut wish = Wish {
+                seen: 0,
+                version: 0,
+                crop: None,
+            };
+            for _ in 0..20 {
+                let visit = board.enter("page").unwrap();
+                if let Some((number, _)) = visit.wait(&wish, Duration::from_secs(5)).frame {
+                    wish.seen = number;
+                    images += 1;
+                }
+                wish.version = board.page(|page| page.version);
+                drop(visit);
+                thread::sleep(Duration::from_millis(60));
+            }
+            board.end(End::Session(None));
+        });
+        // Every other answer has images.
+        assert!(images >= 5, "{images} of 20");
+    }
+
+    #[test]
+    fn an_equal_state_is_no_news() {
+        let (mut reporter, reports) = status::channel();
+        let board = Board::new(reports);
+        let mut version_after = |publishing| {
+            reporter.report(status(publishing));
+            board.page(|page| page.version)
+        };
+        let first = version_after(1);
+        assert_eq!(version_after(1), first);
+        assert_eq!(version_after(2), first + 1);
+    }
+
+    #[test]
+    fn a_page_that_left_wants_no_images() {
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let visit = board.enter("page").unwrap();
+        let wish = Wish {
+            seen: 0,
+            version: 0,
+            crop: None,
+        };
+        assert!(visit.wait(&wish, Duration::ZERO).frame.is_none());
+        drop(visit);
+        let is_wanted = || board.lock().clients[0].wanted().is_some();
+        assert!(is_wanted());
+        thread::sleep(CLIENT_LEFT);
+        assert!(!is_wanted());
+    }
 
     #[test]
     fn the_page_without_images_for_the_longest_time_is_first() {
@@ -429,25 +523,18 @@ mod tests {
         let short = Duration::from_millis(1);
         let first = board.enter("first").unwrap();
         let second = board.enter("second").unwrap();
-        board.publish(Frame {
-            since: Instant::now(),
-            display_version: 1,
-            cameras: BTreeMap::new(),
-            crops: vec![(
-                crop(1),
-                Sent {
-                    region: crop(1).region,
-                    step: 1,
-                    histogram: [0; 256],
-                    file: Arc::new(crate::limits::Memory::new(9).count(Vec::new())),
-                },
-            )],
-        });
+        let sent = Sent {
+            region: crop(1).region,
+            step: 1,
+            histogram: [0; 256],
+            file: Arc::new(crate::limits::Memory::new(9).count(Vec::new())),
+        };
+        board.publish(frame(vec![(crop(1), sent)]));
         assert!(first.wait(&wish(0, 1), short).frame.is_some());
         // The second page gives up and asks again after the first one.
         assert!(second.wait(&wish(0, 2), short).frame.is_none());
         let limit = Duration::from_secs(5);
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             scope.spawn(|| first.wait(&wish(1, 1), limit));
             while board.wanted_crops().is_empty() {}
             scope.spawn(|| second.wait(&wish(1, 2), limit));

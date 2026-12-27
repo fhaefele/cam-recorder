@@ -16,7 +16,7 @@ const MAX_DETAILS_BYTES: usize = 4 << 10;
 const MAX_WARNINGS_BYTES: usize = 48 << 10;
 
 /// The state of the recorder, always as a whole.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     /// Such as `armed` or `capturing-post`. Hyphens and underscores are shown as
     /// spaces.
@@ -30,7 +30,7 @@ pub struct Status {
     pub warnings: Vec<Warning>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Warning {
     pub summary: String,
     /// What it is about, such as a camera or a file.
@@ -216,11 +216,11 @@ impl Reports {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{num::NonZeroU64, thread};
 
-    fn status(publishing: u64) -> Status {
+    pub(crate) fn status(publishing: u64) -> Status {
         Status {
             state: "armed",
             publishing,
