@@ -51,8 +51,6 @@ pub struct RecordStatus {
     session: Session,
     /// How many events there were, which is the line of the last one in the log.
     events: u64,
-    /// The error with which the session says it ended.
-    reported_failure: Option<String>,
 }
 
 enum Form {
@@ -148,17 +146,12 @@ impl RecordStatus {
             error_style,
             session: Session::default(),
             events: 0,
-            reported_failure: None,
         }
     }
 
     pub fn event(&mut self, event: &Event) {
         self.events += 1;
         self.session.observe(self.events, Some(event.into()));
-        if let EventBody::Failure(failure) = &event.body {
-            self.reported_failure
-                .get_or_insert_with(|| failure.message.clone());
-        }
         match &mut self.form {
             Form::Text(renderer) => {
                 if let Some(text) = renderer.render(event) {
@@ -180,9 +173,10 @@ impl RecordStatus {
     /// Reports a session that stopped without an error, and returns its outcome.
     ///
     /// The events have to prove that. It is a failure if they do not end with
-    /// `shutdown-complete`, if they contradict each other or its totals, if one
-    /// of them reports the error that ended the session, or if they do not agree
-    /// with these arguments:
+    /// `shutdown-complete`, if they contradict each other or its totals, if they
+    /// say themselves that the session went wrong, see
+    /// [`LogReader::reported_trouble`](crate::LogReader::reported_trouble), or if
+    /// they do not agree with these arguments:
     ///
     /// - `artifact_paths` are the valid and invalid recordings in the order of
     ///   their acceptance, with the same paths as in the events.
@@ -229,8 +223,8 @@ impl RecordStatus {
         run_directory: Option<&str>,
         artifact_paths: &[String],
     ) -> Result<RecordingSummary, String> {
-        if let Some(message) = &self.reported_failure {
-            return Err(format!("the session ended with an error: {message}"));
+        if let Some(trouble) = self.session.reported_trouble() {
+            return Err(trouble.into());
         }
         let summary = match self.session.end() {
             SessionEnd::Stopped(summary) => summary,

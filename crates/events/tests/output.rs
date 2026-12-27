@@ -1,9 +1,10 @@
 mod common;
 
 use cam_recorder_events::{
-    ColorChoice, Diagnostic, Event, EventBody, EventRenderer, Failure, Fault, FaultEvidence,
-    IntegrityFault, LogReader, Outcome, RecordStatus, RecordingSummary, SegmentRef, SessionEnd,
-    StatusStream, Style, Validity, deliver_failure, deliver_report, usage_error_event,
+    AcknowledgementOutput, CleanupFailure, CleanupStage, ColorChoice, Diagnostic, ErrorType, Event,
+    EventBody, EventRenderer, Failure, Fault, FaultEvidence, IntegrityFault, LogReader, Outcome,
+    RecordStatus, RecordingSummary, SegmentRef, SessionEnd, ShutdownRequested, StatusStream,
+    StopReason, Stopped, Style, Validity, deliver_failure, deliver_report, usage_error_event,
 };
 use common::{SESSION, event, events};
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, Write},
     num::NonZeroU64,
+    slice,
 };
 
 /// An output whose driver has a message that would clear the terminal.
@@ -239,7 +241,7 @@ fn json_lines(text: &str) -> Vec<Value> {
 fn a_client_gets_the_documented_events_and_one_final_verdict() {
     let paths = [clip(1), clip(2)];
     let mut session = events(SESSION);
-    session.retain(|event| event.body.name() != "failure");
+    session.retain(|event| !["failure", "recovery-failed"].contains(&event.body.name()));
     let (output, errors) = show(RecordStatus::json, |status| {
         show_all(status, &session);
         let outcome = status.finished(Some(RUN), &paths);
@@ -486,6 +488,119 @@ fn a_session_that_its_events_do_not_confirm_has_failed() {
         let paths = [first.clone(), second.clone()];
         assert_eq!(status.finished(run, &paths), Outcome::CaptureInvalid);
     });
+}
+
+/// The live session and the reader of its log find the same trouble.
+#[test]
+fn a_session_that_reports_trouble_itself_is_no_success() {
+    let session = session_with(&["valid"]);
+    let last = session.len() - 1;
+    // The outcome, and what stderr and the log say.
+    let judge = |events: &[Event], run, paths: &[String]| {
+        let log: String = events.iter().map(|event| event.to_json() + "\n").collect();
+        let mut reader = LogReader::new(log.as_bytes());
+        reader.by_ref().for_each(drop);
+        assert!(matches!(reader.session_end(), SessionEnd::Stopped(_)));
+        let mut outcome = Outcome::Interrupted;
+        let (_, errors) = show(RecordStatus::json, |status| {
+            show_all(status, events);
+            outcome = status.finished(run, paths);
+        });
+        let trouble = reader.reported_trouble();
+        assert_eq!(outcome == Outcome::Ok, trouble.is_none());
+        assert!(errors.contains(trouble.unwrap_or_default()), "{errors}");
+        trouble.map(str::to_owned)
+    };
+    let with = |added: &[EventBody]| {
+        let mut events = session.clone();
+        let added = added.iter().map(|body| Event {
+            body: body.clone(),
+            ..session[last].clone()
+        });
+        events.splice(last..last, added);
+        judge(&events, Some(RUN), &[clip(1)])
+    };
+    let is_told = |trouble: Option<String>, part: &str| {
+        let trouble = trouble.expect(part);
+        assert!(trouble.contains(part), "{trouble}");
+    };
+
+    let body = |name: &str| event(name).body;
+    let stop = |reason| EventBody::ShutdownRequested(ShutdownRequested { reason });
+    let cleanup = |stage| {
+        EventBody::CleanupFailure(CleanupFailure {
+            stage,
+            error_type: ErrorType::Io,
+            message: "it stays open".into(),
+        })
+    };
+    let fault = EventBody::IntegrityFault(Box::new(IntegrityFault {
+        segment: None,
+        fault: Fault {
+            reason: "no frame".into(),
+            evidence: FaultEvidence::InvalidObservation {},
+        },
+    }));
+    let cancelled = body("recovery-cancelled");
+    for (added, part) in [
+        (&[body("failure")][..], "with an error: HDF5 publication"),
+        (&[body("recovery-failed")], "with an error: acquisition"),
+        (&[cleanup(CleanupStage::HardwareClose)], "it stays open"),
+        (&[cleanup(CleanupStage::HardwareStartup)], "it stays open"),
+        (&[cleanup(CleanupStage::RuntimeLog)], "it stays open"),
+        (
+            slice::from_ref(&fault),
+            "did not recover from a fault: no frame",
+        ),
+        (&[stop(StopReason::IntegrityFault)], "did not recover"),
+        (&[body("recovery-started"), fault.clone()], "no frame"),
+        (&[stop(StopReason::WriterFailure)], "a recording could not"),
+        (&[stop(StopReason::LogFailure)], "its log could not"),
+        // The error that ended the session explains the most.
+        (&[fault.clone(), body("failure")], "with an error"),
+    ] {
+        is_told(with(added), part);
+    }
+    for added in [
+        &[cleanup(CleanupStage::TerminalRestore)][..],
+        &[fault.clone(), body("recovery-started")],
+        &[fault.clone(), cancelled.clone()],
+        &[cancelled, fault],
+        &[stop(StopReason::CtrlC)],
+        &[stop(StopReason::Other("tests are over".into()))],
+        &[body("preview-failure"), body("tuning-operation-failed")],
+    ] {
+        assert_eq!(with(added), None);
+    }
+
+    let ended = |results: &[&str], output, triggers, outstanding| {
+        let mut events = session_with(results);
+        let EventBody::ShutdownComplete(facts) = &mut events.last_mut().unwrap().body else {
+            unreachable!()
+        };
+        facts.stopped = Stopped {
+            acknowledgement_output: output,
+            frame_triggers_stopped: triggers,
+            outstanding_segments: outstanding,
+        };
+        let paths: Vec<_> = results.iter().map(|_| clip(1)).collect();
+        judge(&events, Some(RUN), &paths)
+    };
+    use AcknowledgementOutput::{Low, NotOpened, Unknown};
+    for results in [&["valid"][..], &[]] {
+        assert_eq!(ended(results, Low, Some(true), 0), None);
+        is_told(ended(results, Low, Some(false), 0), "without stopping");
+        is_told(ended(results, Low, None, 0), "does not know");
+        is_told(ended(results, Unknown, Some(true), 0), "state unknown");
+        is_told(ended(results, Unknown, None, 0), "does not know");
+        let other = AcknowledgementOutput::Other("high".into());
+        is_told(ended(results, other, Some(true), 0), "state high");
+        is_told(ended(results, Low, Some(true), 1), "1 outstanding");
+        is_told(ended(results, NotOpened, Some(false), 0), "without");
+    }
+    assert_eq!(ended(&[], NotOpened, None, 0), None);
+    is_told(ended(&["valid"], NotOpened, None, 0), "does not know");
+    is_told(ended(&["valid"], NotOpened, Some(true), 0), "not-opened");
 }
 
 /// The settings of an event about a recording are those of its acceptance, also

@@ -1,5 +1,6 @@
 mod reader;
 mod session;
+mod trouble;
 mod writer;
 
 pub use reader::{Decoded, Entry, LineProblem, LogReader, ReadLimits, Record};

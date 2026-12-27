@@ -1,4 +1,7 @@
-use super::reader::{Decoded, Entry};
+use super::{
+    reader::{Decoded, Entry},
+    trouble::Troubles,
+};
 use crate::{
     AcknowledgementPhase, ConfigurationApplied, Decision, Event, EventBody, EventId, FrameLoss,
     HostNanos, PreviewReady, RecordingSummary, SegmentRef, SessionStart, Startup, Validity,
@@ -50,7 +53,10 @@ pub enum SessionEnd {
     /// changed value that no other event repeats, such as a frame count or the
     /// text of a fault, stays unnoticed. So does an event that is missing or
     /// has another name if no other one depends on it. A `failure` is such an
-    /// event, so this outcome does not prove that a session had no error.
+    /// event, so nothing proves that a session had no error.
+    ///
+    /// The session can say itself that something went wrong, see
+    /// [`LogReader::reported_trouble`](super::LogReader::reported_trouble).
     Stopped(RecordingSummary),
     Unknown(UnknownEnd),
 }
@@ -215,6 +221,7 @@ pub(crate) struct Session {
     summary: Option<RecordingSummary>,
     /// The first reason why the end is unknown.
     problem: Option<UnknownEnd>,
+    troubles: Troubles,
 }
 
 impl Session {
@@ -225,6 +232,9 @@ impl Session {
     /// Takes the next event, or nothing for a damaged line. The recordings are
     /// also followed after a problem, as far as possible.
     pub(crate) fn observe(&mut self, line: u64, facts: Option<Facts>) {
+        if let Some(body) = facts.and_then(|facts| facts.body) {
+            self.troubles.observe(body);
+        }
         let is_over = self.summary.is_some();
         let taken = match facts {
             Some(facts) => self.take(line, facts),
@@ -269,6 +279,11 @@ impl Session {
             (None, Some(summary)) => SessionEnd::Stopped(summary),
             (None, None) => SessionEnd::Unknown(UnknownEnd::NoShutdown),
         }
+    }
+
+    /// See [`LogReader::reported_trouble`](super::LogReader::reported_trouble).
+    pub(crate) fn reported_trouble(&self) -> Option<&str> {
+        self.troubles.first()
     }
 
     /// Nothing if no `session-start` told it.
