@@ -71,7 +71,7 @@ use crate::{
     slots::Slots,
 };
 
-pub use alarm::ENDING_LIMIT;
+pub use alarm::{ENDING_LIMIT, answer};
 pub use cameras::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
 pub use link_errors::LinkErrorCounts;
 pub use outbox::READING_LIMIT;

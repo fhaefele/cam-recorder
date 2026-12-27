@@ -149,8 +149,22 @@ pub fn watch(
 /// Ends all threads at once. No exit handler runs, because the library of the
 /// vendor has crashed in its own.
 pub fn exit(reason: ExitReason) -> ! {
+    exit_with(reason.code())
+}
+
+fn exit_with(code: i32) -> ! {
     // SAFETY: This takes no pointer and does not return.
-    unsafe { libc::_exit(reason.code()) }
+    unsafe { libc::_exit(code) }
+}
+
+/// Prints the answer to a question that needs no cameras, and ends the program like
+/// everything here, without the exit handlers of the vendor's library.
+pub fn answer(text: &str) -> ! {
+    let mut output = io::stdout().lock();
+    let printed = output
+        .write_all(text.as_bytes())
+        .and_then(|()| output.flush());
+    exit_with(printed.is_err().into())
 }
 
 /// Lets no program that this process starts have its files. One of them is the locked device

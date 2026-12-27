@@ -14,14 +14,15 @@ mod fake;
 mod gpio_bank;
 mod grabber;
 #[cfg(test)]
+mod sdk_version;
+#[cfg(test)]
 mod tests;
 mod version;
 
 fn main() {
     // This neither needs the recorder nor touches the board.
     if std::env::args().skip(1).eq(["--version"]) {
-        print!("{}", version::text());
-        return;
+        cam_recorder_camera_process::answer(&version::text());
     }
     cam_recorder_camera_process::run(driver::Driver::new(grabber::InstalledBoard))
 }
