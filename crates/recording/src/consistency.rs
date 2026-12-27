@@ -609,7 +609,7 @@ pub(crate) fn applied_window(configuration: &Configuration) -> impl Iterator<Ite
 pub(crate) fn repeated(camera: &Camera, configuration: &Configuration) -> Vec<String> {
     let mut problems = Vec::new();
     if let (Some(settings), Some(applied)) = (&camera.settings, configuration.applied.object()) {
-        let of_camera = applied_camera(applied, camera).map(|(_, details)| details);
+        let of_camera = configured_camera(applied, camera).map(|(_, details)| details);
         for (name, _) in settings.iter() {
             // All cameras have the same pixel format.
             let section = if name == "pixel_format" {
@@ -659,12 +659,13 @@ fn differs(attributes: &Attributes, name: &str, applied: Option<&Value>) -> bool
         .is_some_and(|(stored, applied)| !stored.is(applied))
 }
 
-/// The name and the settings of a camera in the applied configuration.
-pub(crate) fn applied_camera<'a>(
-    applied: &'a Object,
+/// The name and the settings of a camera in the applied or requested
+/// configuration.
+pub(crate) fn configured_camera<'a>(
+    configuration: &'a Object,
     camera: &Camera,
 ) -> Option<(&'a String, &'a Value)> {
-    applied.iter().find(|(_, details)| {
+    configuration.iter().find(|(_, details)| {
         let configured = details.get("hardware_id").and_then(Value::as_str);
         configured.is_some() && configured == camera.hardware_id.as_deref()
     })

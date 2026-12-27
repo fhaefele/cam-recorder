@@ -1,4 +1,5 @@
 use crate::edit::{CAMERA_1, CAMERA_3, CONFIGURATION, Copy, Edit, Images, RECORDING, TRIGGER};
+use cam_recorder_model::Orientation;
 use cam_recorder_recording::{Impact, Playback, StoredJson};
 use rust_hdf5::{H5Group, types::HBool};
 
@@ -255,6 +256,35 @@ fn damage_beside_the_images_is_an_error_but_leaves_them_playable() {
         ]
     );
     assert!(matches!(recording.playback(), Playback::Ready(_)));
+}
+
+/// The digest stays as it was. The recorder stores the orientation twice.
+#[test]
+fn a_damaged_orientation_does_not_turn_the_images() {
+    // The applied configuration is the first one in the file.
+    let with_180_degrees_in = |configuration: usize| {
+        Copy::of("valid.h5").patch(|bytes| {
+            let stored = bytes.windows(3).enumerate();
+            let mut stored = stored.filter(|(_, part)| part == b"270");
+            let (at, _) = stored.nth(configuration).unwrap();
+            bytes[at..][..3].copy_from_slice(b"180");
+        })
+    };
+    let orientation = |copy: &Copy| copy.open().contents().cameras[1].orientation;
+
+    let damaged = with_180_degrees_in(0);
+    let problem = "Camera_3: the Camera Orientation is uncertain, because the applied \
+                   configuration is damaged and the requested one differs";
+    assert!(damaged.problems().iter().any(|p| p == problem));
+    assert_eq!(orientation(&damaged), None);
+    assert!(matches!(damaged.open().playback(), Playback::Refused(_)));
+
+    let only_requested = with_180_degrees_in(1);
+    assert_eq!(orientation(&only_requested), Some(Orientation::Deg270));
+    assert!(matches!(
+        only_requested.open().playback(),
+        Playback::Ready(_)
+    ));
 }
 
 #[test]

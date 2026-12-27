@@ -68,6 +68,8 @@ pub struct Configuration {
     pub attributes: Attributes,
     /// The settings that the cameras confirmed.
     pub applied: StoredJson,
+    /// They do not match their digest.
+    pub(crate) applied_is_damaged: bool,
     /// The settings that the operator asked for.
     pub requested: StoredJson,
     /// `None` if the whole configuration is missing.

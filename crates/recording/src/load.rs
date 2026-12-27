@@ -164,13 +164,13 @@ impl Loader<'_> {
             return Configuration::default();
         };
         let mut attributes = self.known_group(&group, &layout::CONFIGURATION);
-        let applied = self.stored_json(
+        let (applied, applied_is_damaged) = self.stored_json(
             &mut attributes,
             "resolved_configuration_json",
             "configuration_sha256",
             Impact::Images,
         );
-        let requested = self.stored_json(
+        let (requested, _) = self.stored_json(
             &mut attributes,
             "requested_configuration_json",
             "requested_configuration_sha256",
@@ -190,6 +190,7 @@ impl Loader<'_> {
         Configuration {
             attributes,
             applied,
+            applied_is_damaged,
             requested,
             has_effective_toml: Some(has_toml),
             session_file,
@@ -206,35 +207,38 @@ impl Loader<'_> {
         Ok(text)
     }
 
+    /// The second part says whether the text or its digest is damaged.
     fn stored_json(
         &mut self,
         attributes: &mut Attributes,
         name: &str,
         digest_name: &str,
         impact: Impact,
-    ) -> StoredJson {
+    ) -> (StoredJson, bool) {
         let place = format!("configuration/{name}");
         let text = match attributes.remove(name) {
             Some(Some(Value::Text(text))) => text,
             Some(_) => {
                 self.findings.add(impact, &place, "expected readable text");
-                return StoredJson::Unreadable;
+                return (StoredJson::Unreadable, false);
             }
             None => {
                 if attributes.contains(digest_name) {
                     let problem = format!("missing, but the file has {digest_name}");
                     self.findings.add(impact, &place, problem);
                 }
-                return StoredJson::Missing;
+                return (StoredJson::Missing, false);
             }
         };
+        let mut is_damaged = false;
         match attributes.get(digest_name) {
             None => {
                 let problem = format!("Cannot verify {name} without {digest_name}");
                 self.findings.add(Impact::Note, "", problem);
             }
             Some(digest) => {
-                if *digest != Value::Text(hexadecimal(&Sha256::digest(&text))) {
+                is_damaged = *digest != Value::Text(hexadecimal(&Sha256::digest(&text)));
+                if is_damaged {
                     let problem = format!("does not match {digest_name}");
                     self.findings.add(Impact::Evidence, &place, problem);
                 }
@@ -247,10 +251,11 @@ impl Loader<'_> {
                 Err("unsupported resolved configuration schema".into())
             }
         });
-        match self.note(impact, &place, object) {
+        let stored = match self.note(impact, &place, object) {
             Some(object) => StoredJson::Object(object),
             None => StoredJson::Unreadable,
-        }
+        };
+        (stored, is_damaged)
     }
 
     /// The readable entries and the number of the others.
@@ -452,7 +457,7 @@ impl Loader<'_> {
             hardware_id,
             frame_ids: columns.frame_ids,
         };
-        self.apply_configuration(&mut camera, &contents.configuration.applied);
+        self.apply_configuration(&mut camera, &contents.configuration);
         (camera, images)
     }
 
@@ -659,8 +664,8 @@ impl Loader<'_> {
         Some(times)
     }
 
-    fn apply_configuration(&mut self, camera: &mut Camera, applied: &StoredJson) {
-        let applied = match applied {
+    fn apply_configuration(&mut self, camera: &mut Camera, configuration: &Configuration) {
+        let applied = match &configuration.applied {
             StoredJson::Object(applied) => applied,
             StoredJson::Missing => {
                 camera.orientation = Some(Orientation::Deg0);
@@ -668,16 +673,25 @@ impl Loader<'_> {
             }
             StoredJson::Unreadable => return,
         };
-        let Some((name, details)) = consistency::applied_camera(applied, camera) else {
+        let Some((name, details)) = consistency::configured_camera(applied, camera) else {
             return;
         };
         camera.name.clone_from(name);
         camera.stored_orientation = details.get("orientation_degrees").cloned();
-        let degrees = camera.stored_orientation.as_ref().and_then(|d| d.as_i64());
-        camera.orientation = degrees.and_then(|degrees| degrees.try_into().ok());
+        camera.orientation = orientation(details);
         if camera.orientation.is_none() {
             let problem = "unsupported Camera Orientation";
             self.findings.add(Impact::Images, &camera.group, problem);
+        } else if configuration.applied_is_damaged {
+            // The damage can be in the orientation, unless it stands elsewhere too.
+            let requested = configuration.requested.object();
+            let requested = requested.and_then(|r| consistency::configured_camera(r, camera));
+            if requested.and_then(|(_, details)| orientation(details)) != camera.orientation {
+                camera.orientation = None;
+                let problem = "the Camera Orientation is uncertain, because the applied \
+                               configuration is damaged and the requested one differs";
+                self.findings.add(Impact::Images, &camera.group, problem);
+            }
         }
     }
 
@@ -777,6 +791,11 @@ impl Camera {
             self.stored_images.as_ref()?.count,
         ))
     }
+}
+
+fn orientation(settings: &serde_json::Value) -> Option<Orientation> {
+    let degrees = settings.get("orientation_degrees")?.as_i64()?;
+    degrees.try_into().ok()
 }
 
 fn omitted(attributes: &Attributes, rows: Option<u64>) -> Option<Omitted> {
