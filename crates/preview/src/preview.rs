@@ -86,7 +86,8 @@ impl Preview {
             ssh_forwarding: Some(format!("ssh -N -L {port}:127.0.0.1:{port} <camera-host>")),
         };
 
-        let (mut started, routes) = Self::start_live(settings, ready)?;
+        let (mut started, mut routes) = Self::start_live(settings, ready)?;
+        routes.player_id = services.player_id.clone();
         // If this fails, the drop of the preview ends the image thread.
         let server = server
             .start(move |request| services.answer(&routes, request))

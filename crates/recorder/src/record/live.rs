@@ -80,8 +80,11 @@ impl Live {
         let start = move || {
             let (services, publications) = if player_enabled {
                 let (player, feed) = Player::embedded();
-                let services =
-                    Services::default().player(player_page, move |request| player.answer(request));
+                let services = Services::default().player(
+                    player.collection_id().to_owned(),
+                    player_page,
+                    move |request| player.answer(request),
+                );
                 (services, Some(feed))
             } else {
                 (Services::default(), None)

@@ -9,6 +9,7 @@ type Handler = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
 #[derive(Default)]
 pub struct Services {
     player: Option<Handler>,
+    pub(crate) player_id: Option<String>,
     settings: Option<Handler>,
 }
 
@@ -16,9 +17,11 @@ impl Services {
     /// Mounts the Player page at /player and its files and API at their usual paths.
     pub fn player(
         mut self,
+        id: String,
         page: fn(&Request) -> Response,
         answer: impl Fn(&Request) -> Option<Response> + Send + Sync + 'static,
     ) -> Self {
+        self.player_id = Some(id);
         self.player = Some(Box::new(move |request| {
             if request.path == "/player" {
                 Some(page(request))
@@ -45,7 +48,7 @@ impl Services {
             .unwrap_or_else(|| {
                 let reason = match request.path.as_str() {
                     "/player" | "/api/collection" | "/api/selection" | "/api/recording"
-                    | "/api/frame"
+                    | "/api/publication" | "/api/frame"
                         if self.player.is_none() =>
                     {
                         "Player is unavailable for this run"
@@ -133,7 +136,9 @@ mod tests {
         .unwrap();
         let player = Player::new(collection);
         let together = Services::default()
-            .player(page, move |request| player.answer(request))
+            .player(player.collection_id().to_owned(), page, move |request| {
+                player.answer(request)
+            })
             .settings(|request| (request.path == "/api/tuning").then(|| Response::json(&"tuning")));
         let answer = |path| together.answer(&live, &get(path));
         assert!(text(answer("/")).contains(r#"href="/player" target="_blank" rel="noopener""#));

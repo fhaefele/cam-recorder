@@ -1,10 +1,12 @@
-use crate::{browser::Browser, synthetic::Recording};
+use crate::{browser::Browser, chromium::Chromium, synthetic::Recording};
 use cam_recorder_events::{
     Event, EventBody, Fault, FaultEvidence, IntegrityFault, LogReader, SegmentRef, Validity,
     WriterComplete,
 };
-use cam_recorder_playback::{Player, Publications};
-use cam_recorder_web::Method;
+use cam_recorder_playback::{Player, Publications, page};
+use cam_recorder_web::{Method, Response, Server};
+use serde_json::json;
+use std::sync::{Arc, RwLock};
 use std::{fs, path::Path, time::Duration};
 
 fn embedded() -> (Browser, Publications) {
@@ -271,4 +273,91 @@ fn the_session_can_invalidate_a_valid_file_before_or_after_publication() {
         assert_eq!(reopened["valid"], false);
         assert_eq!(reopened["invalidation"], verdict["invalidation"]);
     }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_first_selection_retries_a_long_pause_then_shows_a_late_fault() {
+    let (player, mut feed) = Player::embedded();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("first.h5");
+    let recording = Recording::simple(4);
+    recording.write(&path);
+    let server = Server::bind(0).unwrap();
+    let url = format!("{}player", server.url());
+    let running = server
+        .start(move |req| match req.path.as_str() {
+            "/player" => page(req),
+            "/api/state" => Response::json(&json!({
+                "player_id": player.collection_id(),
+                "status": {"state":"armed", "warnings":[]}
+            })),
+            _ => player
+                .answer(req)
+                .unwrap_or_else(|| Response::error(404, "not found")),
+        })
+        .unwrap();
+    let mut browser = Chromium::start();
+    browser.open(&url);
+    feed.pause(true);
+    published(&mut feed, &recording, &path);
+    browser
+        .wait_for("document.querySelector('#collection-error').textContent.includes('no answer')");
+    feed.pause(false);
+    browser.wait_for("document.title === 'first.h5 · Player'");
+    browser.wait_for("document.querySelector('#status').textContent.includes('Paused')");
+    let [_, request] = events(&recording, &path);
+    feed.observe(&invalidation(&request));
+    browser.wait_for(
+        "document.querySelector('#session-verdict').textContent.includes('synthetic mismatch')",
+    );
+    browser.wait_for("document.querySelector('#status').textContent.includes('Invalid recording')");
+    assert!(running.stop(Duration::from_secs(1)));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_empty_tab_never_adopts_another_run_when_status_stalls() {
+    let (player, _first) = Player::embedded();
+    let id = player.collection_id().to_owned();
+    let current = Arc::new(RwLock::new(player));
+    let reader = Arc::clone(&current);
+    let server = Server::bind(0).unwrap();
+    let url = format!("{}player", server.url());
+    let running = server
+        .start(move |req| {
+            let player = reader.read().unwrap();
+            match req.path.as_str() {
+                "/player" => page(req),
+                "/api/state" if player.collection_id() == id => Response::json(&json!({
+                    "player_id": id,
+                    "status": {"state":"armed", "warnings":[]}
+                })),
+                "/api/state" => Response::error(503, "busy"),
+                _ => player
+                    .answer(req)
+                    .unwrap_or_else(|| Response::error(404, "not found")),
+            }
+        })
+        .unwrap();
+    let mut browser = Chromium::start();
+    browser.open(&url);
+    let (next, mut second) = Player::embedded();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("another.h5");
+    let recording = Recording::simple(4);
+    recording.write(&path);
+    published(&mut second, &recording, &path);
+    *current.write().unwrap() = next;
+    browser.wait_for(
+        "document.querySelector('#watch-status').textContent.includes('Recorder restarted')",
+    );
+    browser
+        .wait_for("document.querySelector('#recorder-status').textContent.includes('unavailable')");
+    assert_eq!(
+        browser.run("document.querySelector('#recordings').value"),
+        ""
+    );
+    assert_eq!(browser.run("document.title.includes('another.h5')"), false);
+    assert!(running.stop(Duration::from_secs(1)));
 }

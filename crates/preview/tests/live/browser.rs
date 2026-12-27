@@ -419,12 +419,13 @@ fn opening_player_keeps_the_live_tab_and_its_view() {
         .unwrap(),
     );
     let (opened, ready) = std::sync::mpsc::sync_channel(1);
-    let services = Services::default().player(page, move |request| {
-        if request.path == "/api/recording" {
-            let _ = opened.try_send(());
-        }
-        player.answer(request)
-    });
+    let services =
+        Services::default().player(player.collection_id().to_owned(), page, move |request| {
+            if request.path == "/api/recording" {
+                let _ = opened.try_send(());
+            }
+            player.answer(request)
+        });
     let started = Preview::start_with(&settings, "/run".as_ref(), services)
         .ok()
         .unwrap();
