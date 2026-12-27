@@ -250,6 +250,38 @@ fn an_image_that_comes_during_a_late_call_for_another_camera_refuses_the_start()
     assert!(!bench.board().log.contains(&"pulses on".to_owned()));
 }
 
+/// The driver has said already that nothing waits for the first camera. Its image comes and is
+/// taken before the driver has answered for all cameras.
+#[test]
+fn an_image_that_is_taken_during_the_last_question_refuses_the_start() {
+    let ms = Duration::from_millis;
+    // Two readings of the counts come before, until 300 ms, and the last look asks twice. Only
+    // about the second camera does the thread that takes the images ask as well.
+    let step = Step::ReadWaitingImages { camera: Camera1 };
+    let slow = PlannedFault::new(step, Fault::Slow(ms(500))).after_effect();
+    let bench = Bench::new();
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![Incident::StrayImage {
+            camera: Camera1,
+            after: ms(600),
+        }],
+        faults: vec![slow.after(3).times(1)],
+        ..bench.script()
+    });
+    let start = StartCapture {
+        quiet: ms(300),
+        group_limit: ms(5000),
+        ..START
+    };
+    let _pool = recorder.capture(&request(2), 4, start);
+    assert_eq!(
+        start_error(&mut recorder),
+        "images or pulses arrive although the generator is stopped"
+    );
+    close(recorder);
+    assert!(!bench.board().log.contains(&"pulses on".to_owned()));
+}
+
 /// The board was opened, so what an earlier process left on is off.
 #[test]
 fn a_missing_camera_does_not_leave_the_outputs_on() {

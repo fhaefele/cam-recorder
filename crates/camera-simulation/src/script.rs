@@ -124,6 +124,10 @@ pub enum Step {
     ReadLostImages {
         camera: CameraName,
     },
+    /// Asking the driver how many images wait for the recorder.
+    ReadWaitingImages {
+        camera: CameraName,
+    },
     ReadPulseCount,
     StopTriggers,
     StopAcquisition,
@@ -277,6 +281,7 @@ wire_enum!(Step {
     18 => GroundTriggerOutput,
     19 => Discover,
     20 => MakeSafe,
+    21 => ReadWaitingImages { camera },
 });
 wire_struct!(PlannedFault {
     step,

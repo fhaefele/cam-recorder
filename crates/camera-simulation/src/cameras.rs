@@ -194,6 +194,7 @@ impl Hardware {
                 | Step::ReadFrontInput
                 | Step::ReadCounters
                 | Step::ReadLostImages { .. }
+                | Step::ReadWaitingImages { .. }
                 | Step::ReadLinkErrors { .. }
                 | Step::ReadPulseCount
         );
@@ -746,9 +747,11 @@ impl Cameras for SimulatedCameras {
     }
 
     fn waiting_images(&self, camera: CameraName) -> Result<u64, CameraError> {
-        let state = self.state();
-        let stream = state.streams.get(&camera);
-        Ok(stream.map_or(0, |stream| stream.waiting.len() as u64))
+        self.hardware.call(Step::ReadWaitingImages { camera }, || {
+            let state = self.state();
+            let stream = state.streams.get(&camera);
+            Ok(stream.map_or(0, |stream| stream.waiting.len() as u64))
+        })
     }
 
     fn lost_images(&self, camera: CameraName) -> Result<u64, CameraError> {

@@ -299,8 +299,7 @@ impl<C: Cameras> Capture<C> {
         loop {
             self.check()?;
             let images = self.context.read_images(false, || self.has_call_returned());
-            let is_taken = |camera: &Delivered| camera.reported + camera.in_hand > 0;
-            let mut has_come = images.taken.values().any(is_taken);
+            let mut has_come = false;
             // The late call can be for one camera while the image is from another. It can have
             // come after the driver was asked, so this asks once more.
             let names = self.context.names.iter();
@@ -308,6 +307,10 @@ impl<C: Cameras> Capture<C> {
             for waiting in images.waiting.into_values().chain(now) {
                 has_come |= waiting? > 0;
             }
+            // While the driver answers for one camera, an image of another can come and be taken.
+            // So the numbers from before the last question do not count.
+            let is_taken = |camera: &Delivered| camera.reported + camera.in_hand > 0;
+            has_come |= self.context.sent().images.values().any(is_taken);
             if has_come || images.has_all {
                 return Ok(has_come);
             }
