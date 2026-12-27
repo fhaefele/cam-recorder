@@ -228,6 +228,13 @@ fn texts_of(package: &Package) -> Result<Vec<String>, Box<dyn Error>> {
             texts.push(content);
         }
     }
+    // The bindings offer either licence but ship neither text.
+    if texts.is_empty()
+        && package.name == "hdf5-metno-sys"
+        && package.license.as_deref() == Some("MIT OR Apache-2.0")
+    {
+        texts.push(super::APACHE_LICENSE.to_owned());
+    }
     if texts.is_empty() {
         return Err(format!(
             "{} {} has no licence text in {}",
@@ -237,12 +244,40 @@ fn texts_of(package: &Package) -> Result<Vec<String>, Box<dyn Error>> {
         )
         .into());
     }
+    // HDF5 declares its C licence in license_file. These two crates only
+    // declare the licence of their Rust bindings.
+    let bundled = match package.name.as_str() {
+        "libz-sys" => "src/zlib/LICENSE",
+        "libdeflate-sys" => "libdeflate/COPYING",
+        _ => return Ok(texts),
+    };
+    let path = directory.join(bundled);
+    let content = String::from_utf8(read(&path)?)?;
+    if content.trim().is_empty() {
+        return Err(format!("{} has no licence text", path.display()).into());
+    }
+    texts.push(content);
     Ok(texts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_writer_includes_the_licences_of_its_c_libraries() {
+        let target = Some("x86_64-unknown-linux-musl");
+        let [(_, text), _] = collect(&["cam-recorder-writer"], target).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        for notice in [
+            "Portions of HDF5 were developed with support from",
+            "Jean-loup Gailly and Mark Adler",
+            "Copyright 2016 Eric Biggers",
+        ] {
+            assert!(text.contains(notice), "{notice}");
+        }
+    }
 
     /// A program with a dependency, which has one itself, and one for tests.
     fn metadata(directory: &Path) -> Metadata {
