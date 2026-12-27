@@ -262,14 +262,12 @@ fn interrupted_end(error: &mut RecordError, end: &End, aborted: bool) {
     {
         startup_hardware_failure(error, &failure.message);
     }
-    // Killing an unanswered open can explain EOF, never a protocol
-    // violation already queued before the stop.
-    let killed = aborted && end.exit == Exit::Signal(rustix::process::Signal::KILL.as_raw());
-    if let Some(failure) = &end.failure
-        && !(killed && matches!(failure, cam_recorder_camera_supervisor::Failure::Ended))
-    {
+    // The abort drain does not report EOF as a failure. Any failure
+    // recorded here preceded the deliberate kill.
+    if let Some(failure) = &end.failure {
         startup_hardware_failure(error, &failure.to_string());
     }
+    let killed = aborted && end.exit == Exit::Signal(rustix::process::Signal::KILL.as_raw());
     if !killed && end.exit != Exit::Reason(ExitReason::Finished) {
         startup_hardware_failure(error, &end.exit.to_string());
     }
@@ -302,7 +300,9 @@ fn interrupting_startup_keeps_a_queued_open_error_or_failed_close() {
     end.events.clear();
     end.failure = Some(cam_recorder_camera_supervisor::Failure::Ended);
     interrupted_end(&mut error, &end, true);
-    assert_eq!(error.problem, RecordProblem::Interrupted);
+    assert_eq!(error.problem, RecordProblem::Hardware);
+
+    let mut error = cancellation();
     end.failure = Some(cam_recorder_camera_supervisor::Failure::WrongMessage(
         "contradictory opening".into(),
     ));
