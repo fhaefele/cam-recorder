@@ -5,6 +5,7 @@
 
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -26,6 +27,15 @@ fn archive(output: &Path, commit: &str) -> PathBuf {
     let done = package(output, commit, &[Path::new(INSTALLER)]);
     assert!(done.status.success(), "{done:?}");
     PathBuf::from(String::from_utf8(done.stdout).unwrap().trim())
+}
+
+/// A copy of the installer with something at its end.
+fn with_addition(directory: &Path, addition: &str) -> PathBuf {
+    let program = directory.join(Path::new(INSTALLER).file_name().unwrap());
+    fs::copy(INSTALLER, &program).unwrap();
+    let mut file = fs::OpenOptions::new().append(true).open(&program).unwrap();
+    file.write_all(addition.as_bytes()).unwrap();
+    program
 }
 
 fn error(output: &Output) -> String {
@@ -69,6 +79,27 @@ fn nothing_of_the_vendor_gets_into_an_archive() {
     );
     refused("libfglib5.so", b"", "not a program of cam-recorder");
     assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+}
+
+#[test]
+fn no_path_of_the_build_computer_gets_into_an_archive() {
+    let directory = tempfile::tempdir().unwrap();
+    let private = directory.path().join("somebody");
+    let shown = private.display().to_string();
+    // Windows accepts both separators.
+    for path in [shown.clone(), shown.replace('\\', "/")] {
+        let program = with_addition(directory.path(), &format!("\0{path}/source.rs\0"));
+        let output = Command::new(PACKAGER)
+            .args(["--commit", &"a".repeat(40), "--output"])
+            .arg(directory.path())
+            .arg("--private")
+            .arg(&private)
+            .arg(program)
+            .output()
+            .unwrap();
+        let error = error(&output);
+        assert!(error.contains("contains the path"), "{error}");
+    }
 }
 
 #[test]
@@ -355,6 +386,21 @@ mod installed {
         fs::remove_file(home.join(".local/bin/cam-recorder-install")).unwrap();
         let (is_good, text) = status();
         assert!(!is_good && text.contains("is missing. Restore"), "{text}");
+        let active = home.join(".local/share/cam-recorder-install/current");
+        let license = active.join("LICENSE");
+        let intact = fs::read(&license).unwrap();
+        fs::write(&license, "changed").unwrap();
+        let (is_good, text) = status();
+        let next = "Restore it with `cam-recorder-install repair`";
+        assert!(!is_good && text.contains(next), "{text}");
+        fs::write(&license, intact).unwrap();
+        let manifest = active.join("manifest.json");
+        let intact = fs::read(&manifest).unwrap();
+        fs::write(&manifest, "{}").unwrap();
+        let (is_good, text) = status();
+        assert!(!is_good && text.contains(next), "{text}");
+        assert!(text.contains("commands: unknown, because"), "{text}");
+        fs::write(&manifest, intact).unwrap();
         let old =
             home.join(".local/share/cam-recorder-install/versions/0.9.0-aaaaaaaaaaaa-bbbbbbbbbbbb");
         fs::create_dir(old).unwrap();
@@ -369,6 +415,41 @@ mod installed {
             text.contains("other version: ") && text.contains("Delete it"),
             "{text}"
         );
+    }
+
+    /// The container in which archives are checked has only busybox.
+    #[test]
+    fn the_check_of_an_archive_finds_paths_of_the_build_computer() {
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/check-archive.sh"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let program = with_addition(directory.path(), "\0/home/somebody/source.rs\0");
+        let done = package(directory.path(), "a", &[&program]);
+        let archive = String::from_utf8(done.stdout).unwrap();
+        let busybox = directory.path().join("busybox");
+        fs::create_dir(&busybox).unwrap();
+        let mut searches = vec![PathBuf::from("/usr/bin:/bin")];
+        let installed = Command::new("busybox")
+            .args(["--install", "-s"])
+            .arg(&busybox)
+            .status();
+        if installed.is_ok_and(|status| status.success()) {
+            searches.push(busybox);
+        }
+        for search in searches {
+            let output = Command::new("sh")
+                .arg(script)
+                .args([archive.trim(); 2])
+                .env("PATH", &search)
+                .env("HOME", "/nowhere")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains("contain the path /home/"), "{error}");
+        }
     }
 
     /// Ctrl+C reaches only the installer, and nothing can react to a kill.
@@ -431,7 +512,7 @@ mod installed {
         let error = error(&refused);
         assert!(error.contains("belongs to another program"), "{error}");
         assert!(
-            error.ends_with("No program or command was changed\n"),
+            error.ends_with("No working program or command was changed\n"),
             "{error}"
         );
         assert_eq!(error.lines().count(), 1);

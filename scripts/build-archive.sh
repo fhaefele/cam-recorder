@@ -24,6 +24,7 @@ path_of() {
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 mkdir -p "$cargo_home" "${CARGO_TARGET_DIR:=target}"
 export CARGO_TARGET_DIR
+private=("$HOME" "$cargo_home" . "$CARGO_TARGET_DIR")
 # Programs contain the paths of their source, for messages about errors. Those of
 # this computer would tell the name of its user, and make every archive different.
 # The last one that fits counts.
@@ -39,18 +40,26 @@ if [[ $target == *-windows-* ]]; then
     # Otherwise it needs the Visual C++ runtime, which not every computer has.
     flags+=(-C target-feature=+crt-static)
 fi
+if [[ $target == *-apple-* ]]; then
+    # The linker writes the paths of all object files there, for a debugger that
+    # would need these files.
+    flags+=(-C strip=debuginfo)
+fi
 # Unlike RUSTFLAGS, this allows spaces in paths.
 CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f' && printf %s "${flags[*]}")
 export CARGO_ENCODED_RUSTFLAGS
 release=$CARGO_TARGET_DIR/$target/release
 
-packages=() files=()
+packages=() files=() options=()
 for program in "$@"; do
     packages+=(--package "$program")
     files+=("$release/$program$suffix")
 done
 cargo build --locked --release --target "$target" --bins \
     --package cam-recorder-install "${packages[@]}" >&2
+for path in "${private[@]}"; do
+    options+=(--private "$(path_of "$path")")
+done
 mkdir -p "$directory"
 "$release/cam-recorder-package$suffix" \
-    --commit "$(git rev-parse HEAD)" --output "$directory" "${files[@]}"
+    --commit "$(git rev-parse HEAD)" --output "$directory" "${options[@]}" "${files[@]}"

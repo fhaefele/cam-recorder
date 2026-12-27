@@ -11,8 +11,8 @@
 //! files that the manifest names.
 
 use std::{
-    fs::{self, File, TryLockError},
-    io::ErrorKind,
+    fs::{self, File},
+    io::{self, ErrorKind},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
@@ -21,6 +21,7 @@ use crate::{
     Error,
     disk::{CopyError, Disk, HeldLock, PLAIN},
     manifest::{FileRecord, MANIFEST, Manifest, is_lower_hex, is_program, version_name},
+    running,
 };
 
 pub(crate) const VERSIONS: &str = "versions";
@@ -39,6 +40,8 @@ pub(crate) enum Removal {
     InUse(Vec<u32>),
     /// Something in there is not from this installer.
     Left,
+    /// The same, and these processes and maybe others run it.
+    LeftInUse(Vec<u32>),
     /// With the reason.
     Failed(String),
 }
@@ -241,31 +244,21 @@ impl Versions<'_> {
             return Ok(Removal::Left);
         }
         let manifest_path = directory.join(MANIFEST);
+        // Held until the end, so that a program that starts now knows.
+        let lock = self.lock_for_removal(name);
+        let processes: Vec<_> = self
+            .running()?
+            .into_iter()
+            .filter(|running| running.version == name)
+            .map(|running| running.process)
+            .collect();
+        let is_used = matches!(lock, Ok(None)) || !processes.is_empty();
         match read_manifest(&directory) {
+            Ok(_) if is_used => return Ok(Removal::InUse(processes)),
+            Err(_) if is_used => return Ok(Removal::LeftInUse(processes)),
             Ok(manifest) => {
-                let failed = |source| Error::disk("lock", &manifest_path, source);
-                // Held until the end, so that a program that starts now knows.
-                let lock = File::options()
-                    .write(true)
-                    .open(&manifest_path)
-                    // Some network file systems need the right to write for this,
-                    // others do not.
-                    .or_else(|_| File::open(&manifest_path))
-                    .map(HeldLock)
-                    .map_err(failed)?;
-                let is_locked = match lock.0.try_lock() {
-                    Ok(()) => false,
-                    Err(TryLockError::WouldBlock) => true,
-                    Err(TryLockError::Error(error)) => return Err(failed(error)),
-                };
-                let processes: Vec<_> = self
-                    .running()?
-                    .into_iter()
-                    .filter(|running| running.version == name)
-                    .map(|running| running.process)
-                    .collect();
-                if is_locked || !processes.is_empty() {
-                    return Ok(Removal::InUse(processes));
+                if let Err(error) = lock {
+                    return Err(Error::disk("lock", &manifest_path, error));
                 }
                 for file in manifest.files.keys() {
                     let path = directory.join(file);
@@ -347,22 +340,36 @@ impl Versions<'_> {
         })
     }
 
-    /// The versions that a program uses which is not among the known ones.
+    /// The versions that a program holds which is not among the known ones. This
+    /// program does not count.
     pub fn hidden(&self, known: &[Running]) -> Result<Vec<String>, Error> {
-        let mut names = self.locked()?;
-        names.retain(|name| !known.iter().any(|running| running.version == *name));
+        let mut names = self.names()?;
+        names.retain(|name| {
+            !known.iter().any(|running| running.version == *name)
+                && !running::is_held_here(&self.path(name))
+                && self.is_held(name)
+        });
         Ok(names)
     }
 
-    /// The versions that a program has locked.
-    fn locked(&self) -> Result<Vec<String>, Error> {
-        let mut names = self.names()?;
-        names.retain(|name| {
-            let file = File::open(self.path(name).join(MANIFEST)).map(HeldLock);
-            // Shared locks do not exclude each other, so this one is not.
-            file.is_ok_and(|file| matches!(file.0.try_lock(), Err(TryLockError::WouldBlock)))
-        });
-        Ok(names)
+    /// Whether a program holds a version.
+    fn is_held(&self, name: &str) -> bool {
+        // Programs share the lock. An installer that deletes the version does not.
+        matches!(self.lock_for_removal(name), Ok(None))
+            && File::open(self.path(name).join(MANIFEST))
+                .is_ok_and(|manifest| HeldLock(manifest).0.try_lock_shared().is_ok())
+    }
+
+    /// Locks a version against programs that start. `None` if one holds it.
+    fn lock_for_removal(&self, name: &str) -> io::Result<Option<HeldLock>> {
+        let path = self.path(name).join(MANIFEST);
+        let manifest = File::options()
+            .write(true)
+            .open(&path)
+            // Some network file systems need the right to write for this, others
+            // do not.
+            .or_else(|_| File::open(&path))?;
+        running::lock_soon(manifest, File::try_lock)
     }
 }
 

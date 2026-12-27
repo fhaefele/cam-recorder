@@ -111,6 +111,7 @@ mod linux {
     use super::{CameraArguments, Maintenance, UpdateArguments};
     use crate::{
         BlockState, Cameras, Change, Error, Installation, Options, Owner, Status, Update, Version,
+        running,
     };
 
     /// What the operator reads, and whether everything is in order.
@@ -120,6 +121,9 @@ mod linux {
         /// `program` is what the operator has called, for example
         /// `cam-recorder self`.
         pub fn run(&self, program: &str) -> ExitCode {
+            // Asking for the state or for a preview needs none of its files, and
+            // other programs that hold the version are visible then.
+            running::release_version();
             finish(program, self.is_change(), self.report(program))
         }
 
@@ -212,7 +216,7 @@ mod linux {
             let unchanged = match error {
                 _ if !is_change => "",
                 Error::Incomplete { .. } => "",
-                _ => ". No program or command was changed",
+                _ => ". No working program or command was changed",
             };
             let _ = writeln!(io::stderr(), "{program}: error: {error}{unchanged}");
             (String::new(), false)
@@ -292,6 +296,7 @@ mod linux {
             problem,
         } = installation.status()?;
         let is_known = problem.is_none();
+        let is_damaged = active.is_some() && commands.is_empty() && is_known;
         let mut is_good = active.is_some();
         let mut text = active_line(active.as_ref().map(|version| &*version.name));
         let is_installed = active.is_some();
@@ -310,7 +315,10 @@ mod linux {
                 }
                 Err(error) => {
                     is_good = false;
-                    format!("error: {error}. Restore it with `{program} repair`")
+                    format!(
+                        "error: {error}. Restore it with `{program} repair`, or install the \
+                             release again"
+                    )
                 }
             };
             let _ = writeln!(text, "  {detail}");
@@ -333,6 +341,9 @@ mod linux {
                 channel.to_string()
             });
             let _ = writeln!(text, "channel: {channel}");
+        }
+        if is_damaged {
+            text.push_str("commands: unknown, because the manifest of the version is damaged\n");
         }
         for (path, owner) in commands {
             is_good &= owner == Owner::ThisInstallation;
@@ -388,15 +399,11 @@ mod linux {
             );
         }
         for version in others {
-            let end = if version.is_removable {
-                "The next installation removes it, unless a program still runs it"
-            } else {
-                "It was changed by somebody else. Delete it if you do not need it"
-            };
             let _ = writeln!(
                 text,
-                "other version: {}. {end}",
-                version.directory.display()
+                "other version: {}. {}",
+                version.directory.display(),
+                version.next_step()
             );
         }
         if is_installed && channel.is_some() {
