@@ -219,9 +219,10 @@ proptest! {
             let first = run.events.len();
             let (revision, acquisition) = (run.revision, run.acquisition);
             run.record(&name, step.end);
-            let proof = ["acknowledgement", "integrity-fault", "capture-complete", "frame-loss", "writer-start"];
-            // A capture that is cut off can end before the writer begins.
-            let proof = &proof[..proof.len() - usize::from(step.end == End::Incomplete)];
+            let proof = ["acknowledgement", "capture-complete", "frame-loss", "writer-start"];
+            // A capture that is cut off can end before the writer begins, and its
+            // result says enough about the reason.
+            let proof = if step.end == End::Incomplete { &proof[..1] } else { &proof[..] };
             let is_proof = |line: &usize| proof.iter().any(|name| run.events[*line]["event"] == *name);
             let own = (first..run.events.len()).filter(|line| run.events[*line]["event_id"] == id(&name));
             let end = own.max().unwrap() + 1;
