@@ -279,6 +279,7 @@ impl RunDirectory {
         } else {
             Err(MovedError {
                 path: self.path().to_owned(),
+                current: self.directory.location(),
             })
         }
     }
@@ -438,16 +439,21 @@ impl Error for RunFileError {}
 #[derive(Debug)]
 pub struct MovedError {
     pub path: PathBuf,
+    /// Where they are, if the system knows.
+    pub current: Option<PathBuf>,
 }
 
 impl fmt::Display for MovedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Run directory moved or replaced, or no longer accessible at {}. \
-             Check the output location before using any files.",
+            "Run directory moved or replaced, or no longer accessible at {}. ",
             self.path.display()
-        )
+        )?;
+        if let Some(current) = &self.current {
+            write!(f, "Its files are in {}. ", current.display())?;
+        }
+        f.write_str("Check the output location before using any files.")
     }
 }
 

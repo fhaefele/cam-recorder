@@ -307,6 +307,8 @@ fn a_moved_run_directory_keeps_its_files_together_and_is_reported() {
         "Run directory moved or replaced, or no longer accessible at {}.",
         run.path().display()
     )));
+    let place = format!("Its files are in {}.", moved.display());
+    assert!(error.to_string().contains(&place), "{error}");
 }
 
 /// Repeats the system calls of the HDF5 C library for a new file and for
