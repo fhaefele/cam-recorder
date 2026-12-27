@@ -132,8 +132,8 @@ pub(crate) struct Core {
 
     /// The faults of this acquisition, each once.
     faults: Vec<Fault>,
-    /// No request is accepted any more.
-    is_closed: bool,
+    /// A permanent stop, even if an acquisition is already ending.
+    stopping: bool,
     /// The first reason was a recording that could not be written.
     writer_failed: bool,
     problem: Option<Problem>,
@@ -182,7 +182,7 @@ impl Core {
             kept: Vec::new(),
             summary: RecordingSummary::default(),
             faults: Vec::new(),
-            is_closed: false,
+            stopping: false,
             writer_failed: false,
             problem: None,
             notices: Vec::new(),
@@ -434,15 +434,24 @@ impl Core {
     /// No further request is accepted. An open capture goes on. Only the first reason
     /// counts.
     fn stop(&mut self, reason: StopReason) {
-        if self.is_closed {
+        if self.is_stopping() {
             return;
         }
-        self.log(EventBody::ShutdownRequested(ShutdownRequested { reason }));
         self.close_gate();
+        self.log(EventBody::ShutdownRequested(ShutdownRequested { reason }));
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping
+    }
+
+    fn gate_closed(&self) -> bool {
+        self.is_stopping() || self.capture.is_lost()
     }
 
     fn close_gate(&mut self) {
-        self.is_closed = true;
+        self.stopping = true;
+        self.ready_since = None;
         if let Some(selector) = &mut self.selector {
             selector.stop();
         }
@@ -460,7 +469,7 @@ impl Core {
 
     /// Does everything that has become possible.
     fn settle(&mut self) {
-        if self.is_closed {
+        if self.gate_closed() {
             self.refuse_pending();
         }
         self.expire_pending();
@@ -476,6 +485,10 @@ impl Core {
     /// Notes since when requests count. The state that is shown does not tell this, because
     /// a full session is busy for the operator whether or not its history is full.
     fn watch_history(&mut self) {
+        if self.gate_closed() {
+            self.ready_since = None;
+            return;
+        }
         match self.selector.as_ref().map(Selector::state) {
             Some(State::Armed) if self.capture.watches_input() => {
                 self.ready_since.get_or_insert(self.now);
@@ -500,7 +513,7 @@ impl Core {
     }
 
     fn state(&self) -> Option<LifecycleState> {
-        if self.is_closed || !self.capture.is_wanted() {
+        if self.gate_closed() || !self.capture.is_wanted() {
             return None;
         }
         let Some(selector) = &self.selector else {
@@ -535,7 +548,7 @@ impl Core {
         let recording = &self.plan.revision.settings().recording;
         let has_input = recording.keyboard_enabled || recording.front_gpio_enabled;
         let selector = self.selector.as_ref();
-        let is_ready = !self.is_closed && self.capture.watches_input();
+        let is_ready = !self.gate_closed() && self.capture.watches_input();
         let eligible = is_ready && selector.is_some_and(Selector::is_eligible);
         if has_input && self.pending.is_none() && eligible != self.eligible {
             self.eligible = eligible;

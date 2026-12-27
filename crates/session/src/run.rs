@@ -144,12 +144,12 @@ impl<S: EventSink> Session<S> {
             self.core.camera_failed(&reason, now());
         }
         let mut end = process.finish();
+        if let Some(failure) = &end.failure {
+            self.core.camera_failed(&failure.to_string(), now());
+        }
         for event in end.events.drain(..) {
             self.core.camera(event, now());
             self.perform(None);
-        }
-        if let Some(failure) = &end.failure {
-            self.core.camera_failed(&failure.to_string(), now());
         }
         self.perform(None);
         Ended { process: end }
@@ -175,7 +175,11 @@ impl<S: EventSink> Session<S> {
             has_caught_up = matches!(next, Ok(None));
             match next {
                 Ok(Some(event)) => self.core.camera(event, now()),
-                Ok(None) => self.core.caught_up(now()),
+                Ok(None) => {
+                    self.take_inputs(inputs);
+                    self.take_answers();
+                    self.core.caught_up(now());
+                }
                 Err(failure) => self.core.camera_failed(&failure.to_string(), now()),
             }
             self.perform(Some(process));

@@ -269,7 +269,7 @@ impl Core {
         self.summary.publication_failures += 1;
         self.notices.push(failure.error.clone());
         self.log(EventBody::WriterFailure(failure));
-        self.writer_failed |= !self.is_closed;
+        self.writer_failed |= !self.is_stopping();
         self.stop(StopReason::WriterFailure);
     }
 
@@ -293,7 +293,8 @@ impl Core {
                     },
                 };
             }
-            let is_settled = self.capture.is_settled(recording.last_received);
+            let is_settled = self.closed.is_some()
+                || !self.capture.is_lost() && self.capture.is_settled(recording.last_received);
             if !is_settled || !matches!(recording.stage, Stage::Stored(..)) {
                 continue;
             }
@@ -414,7 +415,7 @@ impl Core {
         if self.handoffs.is_empty() {
             return;
         }
-        if self.is_closed {
+        if self.is_stopping() {
             let reason = if self.writer_failed {
                 DrainReason::WriterFailure
             } else {

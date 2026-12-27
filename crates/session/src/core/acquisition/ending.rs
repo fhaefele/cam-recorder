@@ -22,7 +22,7 @@ impl Core {
         self.capture.resources = Some(resources::read(&self.processes));
         match (self.capture.phase, result) {
             // Somebody has stopped the session in the meantime. Nothing was accepted.
-            (Phase::Restarting, Ok(end)) if self.is_closed => {
+            (Phase::Restarting, Ok(end)) if self.is_stopping() => {
                 self.capture.phase = Phase::Ended;
                 self.capture.queued = self.queued(&end.boundaries.later);
                 self.show_stop(&end.triggers_stopped);

@@ -343,6 +343,7 @@ impl Bench {
             if self.cameras.is_dead {
                 self.core
                     .camera_failed("synthetic end", HostNanos(self.now));
+                assert!(!self.core.is_deciding(), "lost process left a live ticket");
             } else if self.now >= caught_up + story.busy_ms * MS {
                 caught_up = self.now;
                 self.now += story.late_us * 1000;

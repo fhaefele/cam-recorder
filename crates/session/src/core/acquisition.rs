@@ -219,7 +219,7 @@ impl Capture {
 
 impl Core {
     pub(super) fn start_capture(&mut self) {
-        if self.is_closed {
+        if self.is_stopping() {
             self.capture.phase = Phase::Ended;
             return;
         }
@@ -239,7 +239,7 @@ impl Core {
     /// recording is open any more.
     pub(super) fn stop_pulses_if_done(&mut self) {
         let is_capturing = self.selector.as_ref().is_some_and(Selector::is_capturing);
-        if !self.is_closed || is_capturing {
+        if self.capture.is_lost() || !self.is_stopping() || is_capturing {
             return;
         }
         match self.capture.phase {
@@ -369,7 +369,7 @@ impl Core {
         )
         .map_err(|error| error.to_string())?;
         self.capture.pulses_before = pulses;
-        if self.is_closed {
+        if self.is_stopping() {
             selector.stop();
         }
         if self.capture.phase == Phase::Stopping {
@@ -529,7 +529,7 @@ impl Core {
             return;
         }
         let recording = &self.plan.revision.settings().recording;
-        if recording.front_gpio_enabled && !self.is_closed && is_overdue(watch.input) {
+        if recording.front_gpio_enabled && !self.is_stopping() && is_overdue(watch.input) {
             // The images are as good as before, so this concerns no recording.
             let limit = limit.as_secs_f64();
             let reason = format!("The front input could not be read for {limit} s.");

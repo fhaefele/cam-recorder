@@ -2,7 +2,7 @@
 
 use cam_recorder_events::{
     ErrorType, EventBody, Fault, FaultEvidence, FrameLoss, IntegrityFault, ObservedLoss,
-    SegmentRef, StopReason,
+    SegmentRef, ShutdownRequested, StopReason,
 };
 use cam_recorder_segments::AfterFault;
 
@@ -84,6 +84,8 @@ impl Core {
         if found.is_empty() {
             return;
         }
+        let first = !self.is_stopping();
+        self.close_gate();
         if let Some(selector) = &mut self.selector {
             for Found { fault, origin } in &found {
                 if let Origin::FromGroup(first_group) = *origin {
@@ -94,6 +96,8 @@ impl Core {
             }
         }
         let spoiled = self.newly_spoiled();
+        self.refuse_pending();
+        self.stop_pulses_if_done();
         self.log_unconcerned_captures();
         let mut names: Vec<Option<SegmentRef>> = spoiled.into_iter().map(Some).collect();
         for Found { mut fault, origin } in found {
@@ -121,7 +125,11 @@ impl Core {
                 self.faults.push(fault);
             }
         }
-        self.stop(StopReason::IntegrityFault);
+        if first {
+            self.log(EventBody::ShutdownRequested(ShutdownRequested {
+                reason: StopReason::IntegrityFault,
+            }));
+        }
     }
 
     /// The selector says nothing about the images that come after the first fault. They are

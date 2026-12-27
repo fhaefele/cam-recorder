@@ -815,3 +815,20 @@ fn an_image_that_is_lost_after_another_fault_is_told_as_well() {
         assert_eq!(done.outcome.summary.saved_valid, 1);
     }
 }
+
+#[test]
+fn process_loss_cancels_the_ticket_before_drain() {
+    for before_ms in [1, 100] {
+        let done = play(&Story {
+            requests_ms: vec![400],
+            troubles: vec![Trouble::NoBoundary, Trouble::Dies { ms: 420 }],
+            disk: vec![DiskTurn {
+                before_ms,
+                ..DiskTurn::PROMPT
+            }],
+            ..Story::default()
+        });
+        assert_eq!(rejections(&done), [RejectionReason::ShuttingDown]);
+        assert_eq!(done.count("acknowledgement"), 0);
+    }
+}
