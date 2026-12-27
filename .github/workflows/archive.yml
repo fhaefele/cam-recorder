@@ -4,6 +4,10 @@ name: Archives
 on:
   workflow_call:
     inputs:
+      linux-only:
+        description: Only the recorder archive is affected
+        type: boolean
+        default: false
       days:
         description: How long GitHub stores the archives, or 0 to only try them
         type: number
@@ -26,24 +30,16 @@ jobs:
             target: x86_64-unknown-linux-musl
             file: cam-recorder-linux-x86_64.tar.gz
             programs: cam-recorder cam-recorder-viewer cam-recorder-install
-          - os: macos-15
-            target: aarch64-apple-darwin
-            file: cam-recorder-viewer-macos-aarch64.tar.gz
-            programs: cam-recorder-viewer
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            file: cam-recorder-viewer-windows-x86_64.tar.gz
-            programs: cam-recorder-viewer
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    defaults:
+    defaults: &defaults
       run:
         shell: bash
-    env:
+    env: &archive-env
       TARGET: ${{ matrix.target }}
       FILE: ${{ matrix.file }}
       PROGRAMS: ${{ matrix.programs }}
-    steps:
+    steps: &steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -58,7 +54,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.days == 0
         with:
-          key: ${{ matrix.target }}
+          # Keep the original target and job key for both jobs.
+          shared-key: ${{ matrix.target }}-archive
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Beside the checkout, because the cache restores old files in target/.
       - name: Build the archive
         run: |
@@ -98,3 +96,24 @@ jobs:
           archive: false
           retention-days: ${{ inputs.days }}
           if-no-files-found: error
+
+  viewer:
+    if: ${{ !inputs.linux-only }}
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            file: cam-recorder-viewer-macos-aarch64.tar.gz
+            programs: cam-recorder-viewer
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            file: cam-recorder-viewer-windows-x86_64.tar.gz
+            programs: cam-recorder-viewer
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults: *defaults
+    env: *archive-env
+    steps: *steps

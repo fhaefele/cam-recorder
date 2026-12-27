@@ -29,6 +29,9 @@ pub(crate) fn load(
     used: MetadataUse,
 ) -> (Contents, Vec<Option<Images>>, Loader<'_>) {
     let mut loader = Loader::new(container, used);
+    if let Some(problem) = container.cut_off() {
+        loader.findings.add(Impact::Evidence, "", problem);
+    }
     let (contents, images) = loader.contents();
     (contents, images, loader)
 }
@@ -428,7 +431,7 @@ impl Loader<'_> {
         };
         let path = format!("{group}/frame_id");
         if self.container.dataset(&path).is_some() {
-            let attributes = self.attributes(&path, &[]);
+            let attributes = self.known_attributes(&path, &layout::FRAME_ID);
             columns.frame_id_source = attributes.text("source").map(str::to_owned);
             if columns.frame_id_source.is_none() {
                 let problem = "missing required attribute source";
@@ -501,9 +504,18 @@ impl Loader<'_> {
         };
         let images = Images::find(self.container, dataset, chunks_left);
         let images = self.note(Impact::Images, &path, images);
-        if let Some(problem) = images.as_ref().and_then(Images::missing) {
-            // The others can still be shown.
-            self.findings.add(Impact::Evidence, &path, problem);
+        if let Some(images) = &images {
+            if images.damaged_index {
+                self.findings
+                    .add(Impact::Evidence, &path, crate::container::DAMAGED_INDEX);
+            }
+            if let Some(problem) = images.hidden(self.container) {
+                self.findings.add(Impact::Evidence, &path, problem);
+            }
+            if let Some(problem) = images.missing(self.container) {
+                // The others can still be shown.
+                self.findings.add(Impact::Evidence, &path, problem);
+            }
         }
         let [count, height, width] = dataset.shape[..] else {
             return (None, None);
@@ -636,8 +648,7 @@ impl Loader<'_> {
                 self.note(Impact::Images, &group, result.map_err(Unreadable::from));
             }
             if contents.unreadable_evidence == 0 {
-                let evidence = contents.evidence.as_deref().unwrap_or_default();
-                let result = consistency::reported(rows, evidence, hardware_id);
+                let result = consistency::reported(rows, contents, hardware_id);
                 self.note(Impact::Frames, &group, result.map_err(Unreadable::from));
             }
             last_before_trigger = contents
@@ -661,10 +672,22 @@ impl Loader<'_> {
 
     /// Both columns of a camera have the numbers of the same counter.
     fn check_source(&mut self, frame_ids: &str, images: &ImageColumns) {
-        if self.container.dataset(frame_ids).is_none() {
+        let Some(column) = self.container.dataset(frame_ids) else {
             return;
+        };
+        let attributes = self.known_attributes(frame_ids, &layout::FRAME_ID);
+        // Both recorders put the source on the image column alone when
+        // a lost frame requires a longer column for observations.
+        if !attributes.contains("source")
+            && let Some(ids) = &images.frame_ids
+            && column.shape == [ids.len() as u64]
+        {
+            self.findings.add(
+                Impact::Frames,
+                frame_ids,
+                "missing required attribute source",
+            );
         }
-        let attributes = self.attributes(frame_ids, &[]);
         let (own, of_images) = (attributes.get("source"), &images.frame_id_source);
         if let (Some(own), Some(of_images)) = (own, of_images)
             && *own != Value::Text(of_images.clone())

@@ -87,8 +87,7 @@ fn help_can_be_asked_for_in_every_usual_way() {
         assert!(help.status.success());
         let shown = text(&help.stdout);
         if ["check", "list"].contains(&command) {
-            // Either would stop the recording of a program that does not know the lock.
-            assert!(shown.contains("Other programs are not noticed"), "{shown}");
+            assert!(shown.contains("any other program has"), "{shown}");
         }
         assert!(shown.contains(&format!("Usage: cam-recorder {command} ")));
         assert!(shown.contains(option), "{shown}");
@@ -348,6 +347,10 @@ fn commands_without_a_camera_program_fail_and_say_how_to_get_it() {
         assert!(errors.starts_with(&reason), "{errors}");
         let is_unknown = errors.contains("nothing has checked the outputs");
         assert_eq!(is_unknown, arguments[0] != "record", "{errors}");
+        if is_unknown {
+            assert!(errors.contains("Switch off what they control"), "{errors}");
+            assert!(errors.contains("cam-recorder list"), "{errors}");
+        }
     }
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 }

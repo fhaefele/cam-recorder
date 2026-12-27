@@ -8,7 +8,7 @@ use cam_recorder_recording::{Playback, Samples, report::Report};
 
 /// An entry of a chunk index has the stored size, the skipped filters, four
 /// offsets in the dataset and the address of the chunk.
-const ENTRY_BYTES: usize = 48;
+pub const ENTRY_BYTES: usize = 48;
 
 /// Where the entries of a camera start.
 fn index_entries(bytes: &[u8], lines: u64) -> Vec<usize> {
@@ -31,7 +31,6 @@ pub fn first_camera_entries(bytes: &[u8]) -> Vec<usize> {
 }
 
 /// Where a chunk of the first camera is, which has one for every image.
-#[cfg(unix)]
 pub fn first_camera_chunk(bytes: &[u8], image: usize) -> std::ops::Range<usize> {
     let entry = first_camera_entries(bytes)[image];
     let stored = u32::from_le_bytes(bytes[entry..][..4].try_into().unwrap()) as usize;
@@ -40,7 +39,7 @@ pub fn first_camera_chunk(bytes: &[u8], image: usize) -> std::ops::Range<usize> 
 }
 
 /// Its images have two chunks of 256 and 44 lines.
-fn second_camera_entries(bytes: &[u8]) -> Vec<usize> {
+pub fn second_camera_entries(bytes: &[u8]) -> Vec<usize> {
     index_entries(bytes, 256)
 }
 
@@ -138,7 +137,7 @@ fn no_flipped_bit_in_an_index_changes_an_image_unnoticed() {
 const NEVER_WRITTEN: &str = "counted from 0, or a part of it was never written";
 
 /// Takes the entry of one chunk out of the index.
-fn without_chunk(bytes: &mut [u8], entries: &[usize], removed: usize) {
+pub fn without_chunk(bytes: &mut [u8], entries: &[usize], removed: usize) {
     let (Some(&first), Some(&last)) = (entries.first(), entries.last()) else {
         panic!("no entries");
     };
@@ -293,6 +292,23 @@ fn chunks_of_all_cameras_are_counted() {
     }
 }
 
+#[test]
+fn two_indexes_cannot_share_even_the_unused_space_of_a_node() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let first = first_camera_entries(bytes)[0] - 24;
+        let second = second_camera_entries(bytes)[0] - 24;
+        let address = (second as u64).to_le_bytes();
+        let pointer = bytes.windows(8).position(|part| part == address).unwrap();
+        let moved = first + 512;
+        bytes.copy_within(second..second + 24 + 10 * ENTRY_BYTES + 40, moved);
+        bytes[pointer..][..8].copy_from_slice(&(moved as u64).to_le_bytes());
+    });
+    is_refused(
+        &copy,
+        "/Video: two indexes of images share a part of the file",
+    );
+}
+
 /// A chunk of zeros has the checksum zero, and an index has many zeros.
 #[test]
 fn an_index_does_not_become_an_image() {
@@ -319,7 +335,7 @@ fn an_index_does_not_become_an_image() {
     }
 }
 
-fn first_camera_samples() -> Vec<u8> {
+pub fn first_camera_samples() -> Vec<u8> {
     let samples = (0..5 * 5 * 7).map(|i| sample(0, i / 35, i % 35 / 7, i % 7, 8) as u8);
     samples.collect()
 }
@@ -455,4 +471,79 @@ fn an_image_needs_the_pixel_format_that_was_stored() {
         error.to_string(),
         "Camera_3: image shape/pixel format contradict camera settings"
     );
+}
+
+#[test]
+fn a_damaged_tree_only_costs_the_unreachable_images_of_an_unfinished_file() {
+    let copy = Copy::named("valid.h5", "take.incomplete.h5").patch(|bytes| {
+        let entries = second_camera_entries(bytes);
+        bytes[entries[4] + 40..][..8].fill(0xff);
+    });
+    let recording = copy.open();
+    assert!(!recording.is_published());
+    let report = Report::new(&copy.path);
+    assert!(report.has_errors());
+    let text = report.text();
+    assert!(text.contains("not published"));
+    assert!(text.contains("Camera_3/images: the index of the chunks is damaged"));
+    assert!(text.contains("stored image 2, counted from 0"));
+    for row in 0..5 {
+        assert_eq!(
+            recording.read_image(0, row).unwrap(),
+            first_camera(row as usize)
+        );
+        let other = recording.read_image(1, row);
+        if row == 2 {
+            assert!(other.unwrap_err().to_string().contains("index"));
+        } else {
+            assert_eq!(other.unwrap(), second_camera(row as usize));
+        }
+    }
+    let final_name = copy.path.with_file_name("take.h5");
+    std::fs::copy(&copy.path, &final_name).unwrap();
+    let recording = cam_recorder_recording::Recording::open(&final_name).unwrap();
+    assert!(matches!(recording.playback(), Playback::Refused(_)));
+    assert!(recording.read_image(0, 0).is_err());
+}
+
+#[test]
+fn competing_keys_leave_a_hole_without_moving_the_next_image() {
+    let copy = Copy::named("valid.h5", "take.incomplete.h5").patch(|bytes| {
+        let entries = first_camera_entries(bytes);
+        bytes[entries[2] + 8] = 3;
+    });
+    let recording = copy.open();
+    assert!(matches!(
+        recording.playback_including_unfinished(),
+        Playback::Ready(_)
+    ));
+    for row in 0..5 {
+        let image = recording.read_image(0, row);
+        if matches!(row, 2 | 3) {
+            assert!(image.is_err());
+        } else {
+            assert_eq!(image.unwrap(), first_camera(row as usize));
+        }
+        assert_eq!(
+            recording.read_image(1, row).unwrap(),
+            second_camera(row as usize)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_alias_cannot_enable_index_recovery_on_a_final_file() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let entries = second_camera_entries(bytes);
+        bytes[entries[4] + 40..][..8].fill(0xff);
+    });
+    let link = copy.path.with_file_name("take.incomplete.h5");
+    std::os::unix::fs::symlink(&copy.path, &link).unwrap();
+    let recording = cam_recorder_recording::Recording::open(&link).unwrap();
+    assert!(recording.read_image(0, 0).is_err());
+    assert!(matches!(
+        recording.playback_including_unfinished(),
+        Playback::Unpublished(_)
+    ));
 }

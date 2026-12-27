@@ -2,6 +2,7 @@
 
 use cam_recorder_config::{AppliedSession, RequestedSession, Session, TunedValues};
 use cam_recorder_events::{HostNanos, RejectionReason};
+use cam_recorder_model::CameraName;
 
 use crate::{
     action::{
@@ -29,7 +30,7 @@ enum State {
     },
     Draining(LastingActionId),
     Unlocked,
-    Applying(Step),
+    Changing(Change, Step),
     Locking {
         /// Whether an operator locked the settings, or the recorder does this on its own.
         after_tuning: bool,
@@ -37,7 +38,13 @@ enum State {
     },
 }
 
-/// The steps of an Apply, each with the action that ends it.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Apply,
+    Preview(CameraName),
+}
+
+/// Each step ends with the result of its camera action.
 #[derive(Clone, Debug)]
 enum Step {
     Trying {
@@ -46,6 +53,7 @@ enum Step {
         /// What the cameras go back to if nothing was changed.
         before: CameraState,
     },
+    StartingPreview(CameraActionId),
     Committing {
         action: CameraActionId,
         revision: Box<Revision>,
@@ -192,7 +200,8 @@ impl Tuning {
                 State::Locked { .. } => Phase::Locked,
                 State::Draining(_) => Phase::Draining,
                 State::Unlocked => Phase::Unlocked,
-                State::Applying(_) => Phase::Applying,
+                State::Changing(Change::Apply, _) => Phase::Applying,
+                State::Changing(Change::Preview(_), _) => Phase::ChangingPreview,
                 State::Locking { .. } => Phase::Locking,
             },
             cameras: self.cameras.clone(),
@@ -336,7 +345,7 @@ impl Tuning {
             self.controller = None;
             return Ok(None);
         }
-        let running = matches!(self.state, State::Draining(_) | State::Applying(_));
+        let running = matches!(self.state, State::Draining(_) | State::Changing(..));
         let needs_file = matches!(request, Request::Save | Request::Reload);
         let waits_for_file = self.file.is_some_and(|file| needs_file || !file.is_overdue);
         if running || waits_for_file {
@@ -386,6 +395,14 @@ impl Tuning {
                 None
             }
             Request::Apply => Some(Action::Cameras(self.apply()?)),
+            Request::EditRegion(camera) => Some(Action::Cameras(self.edit_region(*camera)?)),
+            Request::EndRegionEdit => {
+                let CameraState::Previewing(camera) = self.cameras else {
+                    return Err(no(RefusalReason::NoPreview));
+                };
+                self.cameras = CameraState::Changing;
+                self.restore(Change::Preview(camera)).map(Action::Cameras)
+            }
             Request::Lock => {
                 self.require_verified()?;
                 self.require_no_changes()?;
@@ -428,11 +445,8 @@ impl Tuning {
     }
 
     fn apply(&mut self) -> Result<CameraAction, No> {
-        let verified = self.cameras == CameraState::Verified;
-        if self.cameras == CameraState::Recovering {
-            return Err(no(RefusalReason::CamerasRecovering));
-        }
-        if verified && !self.has_unapplied_changes() {
+        self.require_configurable()?;
+        if self.cameras == CameraState::Verified && !self.has_unapplied_changes() {
             return Err(no(RefusalReason::NothingToApply));
         }
         let invalid = |fields| (RefusalReason::InvalidSettings, fields);
@@ -440,18 +454,50 @@ impl Tuning {
         check_exposure(self.draft.settings(), &self.limits)
             .map_err(|conflict| invalid(conflict.errors))?;
 
-        let candidate = Box::new(self.draft.clone());
         self.last_apply = Some(ApplyReport {
-            changes: changes(&self.current.applied, &candidate),
+            changes: changes(&self.current.applied, &self.draft),
             result: ApplyResult::Running,
         });
+        Ok(self.configure(Change::Apply, self.draft.clone()))
+    }
+
+    fn edit_region(&mut self, camera: CameraName) -> Result<CameraAction, No> {
+        self.require_configurable()?;
+        let applied = &self.current.applied;
+        let mut values = applied.tuned_values();
+        let selected = values
+            .cameras
+            .get_mut(&camera)
+            .ok_or_else(|| no(RefusalReason::UnknownCamera))?;
+        let ranges = self
+            .limits
+            .cameras
+            .get(&camera)
+            .ok_or_else(|| no(RefusalReason::UnknownSensorSize))?;
+        selected.readout_region = [0.0, 0.0, ranges.width.highest, ranges.height.highest];
+        // A whole sensor can take longer to read than the recording region.
+        let preview_hz = f64::from(applied.settings().preview.frame_rate_hz);
+        let range = self.limits.frame_rate_hz;
+        if preview_hz < values.frame_rate_hz {
+            values.frame_rate_hz = range.at_most(preview_hz, 0.01).unwrap_or(range.lowest);
+        }
+        let candidate = check_draft(applied, &values, &self.limits)
+            .map_err(|fields| (RefusalReason::InvalidSettings, fields))?;
+        Ok(self.configure(Change::Preview(camera), candidate))
+    }
+
+    fn configure(&mut self, change: Change, candidate: RequestedSession) -> CameraAction {
+        let candidate = Box::new(candidate);
         let action = self.with_cameras(CameraTask::Configure(candidate.clone()));
-        self.state = State::Applying(Step::Trying {
-            action: action.id,
-            candidate,
-            before: std::mem::replace(&mut self.cameras, CameraState::Changing),
-        });
-        Ok(action)
+        self.state = State::Changing(
+            change,
+            Step::Trying {
+                action: action.id,
+                candidate,
+                before: std::mem::replace(&mut self.cameras, CameraState::Changing),
+            },
+        );
+        action
     }
 
     /// All accepted recordings are finished. Returns whether this unlocked the settings.
@@ -474,9 +520,10 @@ impl Tuning {
         id: CameraActionId,
         trial: Result<Trial, NotStarted>,
     ) -> Option<CameraAction> {
-        let State::Applying(step) = &self.state else {
+        let State::Changing(change, step) = &self.state else {
             return None;
         };
+        let change = *change;
         let next = match step {
             Step::Trying {
                 action,
@@ -486,7 +533,10 @@ impl Tuning {
                 Err(NotStarted(reason)) => {
                     self.cameras = before.clone();
                     self.state = State::Unlocked;
-                    self.fail_apply(ApplyResult::NotStarted(reason));
+                    match change {
+                        Change::Apply => self.fail_apply(ApplyResult::NotStarted(reason)),
+                        Change::Preview(_) => self.finish_operation(OperationState::Failed(reason)),
+                    }
                     None
                 }
                 Ok(_) if self.stopping => {
@@ -494,17 +544,7 @@ impl Tuning {
                     None
                 }
                 Ok(trial) => {
-                    let candidate = RequestedSession::clone(candidate);
-                    self.images = None;
-                    match judge(&candidate, &trial, &self.limits) {
-                        Ok(applied) => Some(self.commit(candidate, applied)),
-                        Err(rejected) => {
-                            self.tried = (!rejected.conflict.errors.is_empty())
-                                .then(|| (candidate, rejected.conflict.clone()));
-                            self.fail_apply(ApplyResult::Rejected(rejected));
-                            self.restore()
-                        }
-                    }
+                    self.check_candidate(change, RequestedSession::clone(candidate), &trial)
                 }
             },
             Step::Restoring(action) if *action == id => {
@@ -519,10 +559,11 @@ impl Tuning {
                     }
                     Ok(()) => {
                         let action = self.with_cameras(CameraTask::Resume);
-                        self.state = State::Applying(Step::Resuming(action.id));
+                        self.state = State::Changing(change, Step::Resuming(action.id));
                         Some(action)
                     }
                     Err(reason) => {
+                        self.finish_operation(OperationState::Failed(reason.clone()));
                         self.cannot_verify(reason);
                         None
                     }
@@ -534,6 +575,65 @@ impl Tuning {
         next
     }
 
+    fn check_candidate(
+        &mut self,
+        change: Change,
+        candidate: RequestedSession,
+        trial: &Trial,
+    ) -> Option<CameraAction> {
+        self.images = None;
+        let result = judge(&candidate, trial, &self.limits);
+        match (change, result) {
+            (Change::Apply, Ok(applied)) => Some(self.commit(candidate, applied)),
+            (Change::Preview(camera), Ok(applied)) => {
+                let action = self.with_cameras(CameraTask::Preview {
+                    camera,
+                    settings: Box::new(applied),
+                });
+                self.state = State::Changing(change, Step::StartingPreview(action.id));
+                Some(action)
+            }
+            (Change::Apply, Err(rejected)) => {
+                self.tried = (!rejected.conflict.errors.is_empty())
+                    .then(|| (candidate, rejected.conflict.clone()));
+                self.fail_apply(ApplyResult::Rejected(rejected));
+                self.restore(change)
+            }
+            (Change::Preview(_), Err(rejected)) => {
+                self.finish_operation(OperationState::Failed(rejected.to_string()));
+                self.restore(change)
+            }
+        }
+    }
+
+    /// The end of [`CameraTask::Preview`]. If images failed, restore the current revision.
+    pub fn preview_started(
+        &mut self,
+        id: CameraActionId,
+        result: Result<(), String>,
+    ) -> Option<CameraAction> {
+        let State::Changing(Change::Preview(camera), Step::StartingPreview(action)) = self.state
+        else {
+            return None;
+        };
+        if action != id || self.stopping {
+            return None;
+        }
+        self.version += 1;
+        match result {
+            Ok(()) => {
+                self.cameras = CameraState::Previewing(camera);
+                self.state = State::Unlocked;
+                self.finish_operation(OperationState::Complete);
+                None
+            }
+            Err(reason) => {
+                self.finish_operation(OperationState::Failed(reason));
+                self.restore(Change::Preview(camera))
+            }
+        }
+    }
+
     fn commit(&mut self, requested: RequestedSession, applied: AppliedSession) -> CameraAction {
         let revision = Box::new(Revision {
             number: self.current.number.saturating_add(1),
@@ -541,17 +641,20 @@ impl Tuning {
             applied,
         });
         let action = self.with_cameras(CameraTask::Commit(revision.clone()));
-        self.state = State::Applying(Step::Committing {
-            action: action.id,
-            revision,
-        });
+        self.state = State::Changing(
+            Change::Apply,
+            Step::Committing {
+                action: action.id,
+                revision,
+            },
+        );
         action
     }
 
     /// The end of [`CameraTask::Commit`], with the number of the file that was stored. It is
     /// higher than requested if that one was taken.
     pub fn committed(&mut self, id: CameraActionId, stored: Result<u32, String>) -> Committed {
-        let State::Applying(step) = &self.state else {
+        let State::Changing(Change::Apply, step) = &self.state else {
             return Committed::Ignored;
         };
         let revision = match step {
@@ -582,7 +685,7 @@ impl Tuning {
             }
             Err(reason) => {
                 self.fail_apply(ApplyResult::NotCommitted(reason));
-                match self.restore() {
+                match self.restore(Change::Apply) {
                     Some(action) => Committed::TakeBack(action),
                     None => Committed::Ignored,
                 }
@@ -591,7 +694,7 @@ impl Tuning {
     }
 
     /// Gives the cameras the settings of the current revision again.
-    fn restore(&mut self) -> Option<CameraAction> {
+    fn restore(&mut self, change: Change) -> Option<CameraAction> {
         if self.stopping {
             self.cannot_verify(STOPPING.to_owned());
             return None;
@@ -599,14 +702,18 @@ impl Tuning {
         let action = self.with_cameras(CameraTask::Configure(Box::new(
             self.current.requested.clone(),
         )));
-        self.state = State::Applying(Step::Restoring(action.id));
+        self.state = State::Changing(change, Step::Restoring(action.id));
         Some(action)
     }
 
     /// The end of [`CameraTask::Resume`].
     pub fn resumed(&mut self, id: CameraActionId, result: Result<(), String>) {
-        if matches!(self.state, State::Applying(Step::Resuming(action)) if action == id) {
+        if matches!(self.state, State::Changing(_, Step::Resuming(action)) if action == id) {
             self.state = State::Unlocked;
+            self.finish_operation(match &result {
+                Ok(()) => OperationState::Complete,
+                Err(reason) => OperationState::Failed(reason.clone()),
+            });
         } else if self.images == Some(Images::Resume(id)) {
             self.images = None;
         } else {
@@ -664,7 +771,7 @@ impl Tuning {
         let cameras = CameraState::Unverified(reason);
         match &mut self.state {
             // The new settings can still be refused before anything is changed.
-            State::Applying(Step::Trying { before, .. }) => *before = cameras,
+            State::Changing(_, Step::Trying { before, .. }) => *before = cameras,
             state => {
                 if matches!(
                     state,
@@ -773,12 +880,14 @@ impl Tuning {
         match &self.state {
             State::Locked { .. } => self.state = is_locking(false),
             State::Locking { after_tuning, .. } => self.state = is_locking(*after_tuning),
-            State::Applying(step) => {
-                let failed_before = matches!(step, Step::Restoring(_) | Step::Resuming(_));
-                self.state = State::Unlocked;
-                if !failed_before {
-                    self.fail_apply(ApplyResult::CamerasLost(reason.to_owned()));
+            State::Changing(change, step) => {
+                match (change, step) {
+                    (Change::Apply, Step::Trying { .. } | Step::Committing { .. }) => {
+                        self.fail_apply(ApplyResult::CamerasLost(reason.to_owned()))
+                    }
+                    _ => self.finish_operation(OperationState::Failed(reason.to_owned())),
                 }
+                self.state = State::Unlocked;
             }
             State::Draining(_) | State::Unlocked => {}
         }
@@ -818,10 +927,12 @@ impl Tuning {
         self.version += 1;
         self.images = None;
         self.recovery = None;
-        if matches!(self.state, State::Draining(_) | State::Applying(_)) {
+        if matches!(self.state, State::Draining(_) | State::Changing(..)) {
             self.finish_operation(OperationState::Cancelled);
         }
-        if let State::Applying(Step::Trying { .. } | Step::Committing { .. }) = self.state {
+        if let State::Changing(Change::Apply, Step::Trying { .. } | Step::Committing { .. }) =
+            self.state
+        {
             self.end_apply(ApplyResult::Cancelled);
         }
     }
@@ -939,9 +1050,18 @@ impl Tuning {
         }
     }
 
+    fn require_configurable(&self) -> Result<(), No> {
+        // A new trial can bring unverified cameras back.
+        if matches!(self.cameras, CameraState::Unverified(_)) {
+            return Ok(());
+        }
+        self.require_verified()
+    }
+
     fn require_verified(&self) -> Result<(), No> {
         match self.cameras {
             CameraState::Verified => Ok(()),
+            CameraState::Previewing(_) => Err(no(RefusalReason::PreviewActive)),
             CameraState::Recovering => Err(no(RefusalReason::CamerasRecovering)),
             CameraState::Changing | CameraState::Unverified(_) => {
                 Err(no(RefusalReason::NotVerified))

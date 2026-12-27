@@ -7,7 +7,7 @@ use std::{
     fmt,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     thread,
@@ -16,7 +16,10 @@ use std::{
 
 use cam_recorder_camera_process::tool;
 use cam_recorder_camera_protocol::CameraError;
-use rustix::fs::{MemfdFlags, memfd_create};
+use rustix::{
+    fs::{MemfdFlags, memfd_create},
+    process::{Pid, Signal, kill_process_group},
+};
 
 const TOOL: &str = "bin/impl/gpioTool";
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -73,9 +76,9 @@ impl fmt::Display for GpioBank {
 
 /// Reads the settings within the time `longest` and changes nothing.
 pub fn read(board_index: u64, longest: Duration) -> Result<GpioBank, CameraError> {
-    let path = find().ok_or_else(|| {
-        CameraError::failed("cannot read the front GPIO settings: no gpioTool installation found")
-    })?;
+    let configured = env::var_os("BASLER_FG_SDK_DIR");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let path = find(configured.as_deref(), Path::new("/opt/Basler"), &path)?;
     let command = || {
         let mut command = tool(&path);
         command.args(["-b", &board_index.to_string(), "-g"]);
@@ -96,11 +99,42 @@ pub fn read(board_index: u64, longest: Duration) -> Result<GpioBank, CameraError
     })
 }
 
-fn find() -> Option<PathBuf> {
-    let configured = env::var_os("BASLER_FG_SDK_DIR");
-    let path = env::var_os("PATH").unwrap_or_default();
-    let candidates = candidates(configured.as_deref(), Path::new("/opt/Basler"), &path);
-    candidates.into_iter().find(|tool| tool.is_file())
+fn find(configured: Option<&OsStr>, vendor: &Path, path: &OsStr) -> Result<PathBuf, CameraError> {
+    let candidates = candidates(configured, vendor, path);
+    let path = candidates
+        .into_iter()
+        .find(|tool| tool.is_file())
+        .ok_or_else(|| {
+            CameraError::failed(
+                "cannot read the front GPIO settings: no gpioTool installation found",
+            )
+        })?;
+    // Only the immediate child gets the parent-death signal. Follow a link in
+    // PATH to the SDK's bin directory and bypass the script there.
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+    if is_elf(&resolved) {
+        return Ok(if path.ends_with(TOOL) { path } else { resolved });
+    }
+    if let Some(bin) = resolved.parent().filter(|dir| dir.ends_with("bin")) {
+        let implementation = bin.join("impl/gpioTool");
+        if is_elf(&implementation) {
+            return Ok(implementation);
+        }
+    }
+    Err(CameraError::failed(format_args!(
+        "cannot read the front GPIO settings: cannot find the gpioTool executable for {}. \
+         Set BASLER_FG_SDK_DIR to the SDK directory containing {TOOL}",
+        path.display()
+    )))
+}
+
+fn is_elf(path: &Path) -> bool {
+    let mut header = [0; 4];
+    path.is_file()
+        && File::open(path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_ok()
+        && &header == b"\x7fELF"
 }
 
 /// Where the tool can be, the best place first.
@@ -266,18 +300,20 @@ fn run(command: &mut Command, limit: Duration) -> io::Result<Run> {
     let mut errors = File::from(memfd_create("gpioTool errors", MemfdFlags::CLOEXEC)?);
     let deadline = Instant::now() + limit;
     let mut child = command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(errors.try_clone()?)
         .spawn()?;
     let end = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
-            ended => {
-                child.kill()?;
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+            None => {
+                // End any helpers too, without killing the camera process.
+                // The group id is ours until we reap its leader.
+                kill_process_group(Pid::from_child(&child), Signal::KILL)?;
                 child.wait()?;
-                ended?;
                 break None;
             }
         }
@@ -408,7 +444,10 @@ impl Once {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
     use cam_recorder_camera_process::{CameraDriver, ENDING_LIMIT};
 
@@ -675,6 +714,94 @@ mod tests {
         for process in fs::read_to_string(&notes).unwrap_or_default().lines() {
             assert!(!fs::exists(format!("/proc/{process}")).unwrap());
         }
+    }
+
+    #[test]
+    fn the_tool_behind_a_wrapper_ends_at_the_same_limit() {
+        let wrapper = script("sleep 6 & echo $!; wait", Path::new(""));
+        let result = run(&mut wrapper(), Duration::from_secs(1)).unwrap();
+        assert!(result.end.is_none());
+        assert_ended(result.output.trim().parse().unwrap());
+    }
+
+    fn assert_ended(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if stat.rsplit(") ").next().unwrap().starts_with(['Z', 'X']) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "process {pid} survived");
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn the_tool_ends_when_the_camera_group_is_killed() {
+        const SDK: &str = "FAKE_GPIO_SDK";
+        if let Some(sdk) = env::var_os(SDK) {
+            let sdk = Path::new(&sdk);
+            let path = find(None, sdk, sdk.join("path").as_os_str()).unwrap();
+            let mut command = tool(path);
+            command
+                .args(["-c", r#"echo $$ > "$1"; exec /bin/sleep 8"#, "sh"])
+                .arg(sdk.join("pid"));
+            run(&mut command, QUICK.run).unwrap();
+            panic!("the camera process should have been killed");
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let sdk = directory.path();
+        fs::create_dir_all(sdk.join("bin/impl")).unwrap();
+        fs::create_dir(sdk.join("path")).unwrap();
+        symlink("/bin/sh", sdk.join(TOOL)).unwrap();
+        let wrapper = sdk.join("bin/gpioTool");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\n\"$FAKE_GPIO_SDK/bin/impl/gpioTool\" \"$@\"\nexit $?\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(wrapper, sdk.join("path/gpioTool")).unwrap();
+
+        let mut camera = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gpio_bank::tests::the_tool_ends_when_the_camera_group_is_killed",
+            ])
+            .env(SDK, sdk)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + QUICK.run;
+        let pid = loop {
+            if let Ok(text) = fs::read_to_string(sdk.join("pid"))
+                && let Ok(pid) = text.trim().parse()
+            {
+                break Some(pid);
+            }
+            if camera.try_wait().unwrap().is_some() {
+                panic!("the camera process ended before the tool started");
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(POLL_INTERVAL);
+        };
+        kill_process_group(Pid::from_child(&camera), Signal::KILL).unwrap();
+        assert_eq!(camera.wait().unwrap().signal(), Some(Signal::KILL.as_raw()));
+        assert_ended(pid.expect("the tool did not start"));
+    }
+
+    #[test]
+    fn an_unresolved_gpio_wrapper_is_not_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        fs::write(path.join("gpioTool"), "#!/bin/sh\nexit 0\n").unwrap();
+        let error = find(None, path, path.as_os_str()).unwrap_err().to_string();
+        assert!(
+            error.contains("gpioTool") && error.contains("BASLER_FG_SDK_DIR"),
+            "{error}"
+        );
     }
 
     #[test]

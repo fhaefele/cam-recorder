@@ -31,8 +31,17 @@ pub struct Recording {
     findings: Findings,
     metadata: MetadataUse,
     images: Result<Vec<Images>, FrameError>,
-    is_unfinished: bool,
+    name: Name,
     playback: Playback,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Name {
+    Final,
+    Temporary,
+    // An alias or another name that already prevents publication. Only the
+    // actual temporary file may be read with a damaged index.
+    Unpublished,
 }
 
 /// Whether the images can be shown.
@@ -143,6 +152,15 @@ impl Recording {
         Self::open_resolved(path, &resolved)
     }
 
+    /// Like [`open`](Self::open), but refuses a damaged index of images also in an
+    /// unfinished recording. For the writer, whose file must still open after it got
+    /// its final name.
+    pub fn open_intact(path: &Path) -> Result<Self, OpenError> {
+        let resolved = path.canonicalize().map_err(OpenError::from)?;
+        let (file, name) = pin(path, &resolved)?;
+        Self::of_file(file, name, false)
+    }
+
     /// Like [`open`](Self::open), but fails if the path is a link.
     pub fn open_no_link(path: &Path) -> Result<Self, OpenError> {
         Self::open_resolved(path, path)
@@ -153,15 +171,14 @@ impl Recording {
     /// name of another one, because nobody follows it again, and a new link in the
     /// place of the file is refused.
     pub(crate) fn open_resolved(path: &Path, resolved: &Path) -> Result<Self, OpenError> {
-        let file = PinnedFile::open(resolved)?;
-        let is_unfinished = [path, resolved].into_iter().any(has_unfinished_name);
-        Self::of_file(Arc::new(file), is_unfinished)
+        let (file, name) = pin(path, resolved)?;
+        Self::of_file(file, name, name == Name::Temporary)
     }
 
     /// Fails if the file changes meanwhile, because the parts that were read can
     /// then belong to different recordings.
-    fn of_file(file: Arc<PinnedFile>, is_unfinished: bool) -> Result<Self, OpenError> {
-        let loaded = on_large_stack(|| read(&file));
+    fn of_file(file: Arc<PinnedFile>, name: Name, recover: bool) -> Result<Self, OpenError> {
+        let loaded = on_large_stack(|| read(&file, recover));
         // A change can also be the reason of an error.
         let unchanged = file.require_unchanged();
         let unchanged = unchanged.map_err(|change| OpenProblem::Unreadable(change.into()));
@@ -176,13 +193,15 @@ impl Recording {
             problem,
         })?;
         let is_complete = contents.completion_state() == Some(CompletionState::Complete);
-        if is_complete && is_unfinished {
+        if is_complete && name != Name::Final {
             let problem = "The recording is complete, but it was not published: \
                            its file still has the name of an unfinished one";
             findings.add(Impact::Note, "", problem);
         }
-        let playback = playback(is_unfinished, &contents, &findings);
-        if let Playback::PositionsUnknown(problem) = &playback {
+        let playback = playback(name, &contents, &findings);
+        if name == Name::Final
+            && let Playback::PositionsUnknown(problem) = &playback
+        {
             let problem = format!("Frame positions are unknown: {problem}");
             findings.add(Impact::Note, "", problem);
         }
@@ -193,7 +212,7 @@ impl Recording {
             images: readable(images, &findings),
             findings,
             metadata,
-            is_unfinished,
+            name,
             playback,
         })
     }
@@ -202,7 +221,7 @@ impl Recording {
     /// This says nothing about losses.
     pub fn is_published(&self) -> bool {
         let is_complete = self.contents.completion_state() == Some(CompletionState::Complete);
-        is_complete && !self.is_unfinished
+        is_complete && self.name == Name::Final
     }
 
     pub fn contents(&self) -> &Contents {
@@ -222,6 +241,15 @@ impl Recording {
     }
 
     pub fn playback(&self) -> &Playback {
+        if self.name != Name::Final {
+            return &Playback::Unpublished("unfinished publication (.incomplete file)");
+        }
+        &self.playback
+    }
+
+    /// For an explicitly opened temporary file, allow inspection of the
+    /// surviving images without treating the recording as published.
+    pub fn playback_including_unfinished(&self) -> &Playback {
         &self.playback
     }
 
@@ -303,7 +331,8 @@ impl Recording {
     /// Reads the open file as it is now, wherever it was moved to and even if it
     /// was deleted.
     pub fn open_again(&self) -> Result<Self, OpenError> {
-        Self::of_file(Arc::new(self.file.again()?), self.is_unfinished)
+        let recover = self.name == Name::Temporary;
+        Self::of_file(Arc::new(self.file.again()?), self.name, recover)
     }
 
     /// The exact session file with which the recording can be repeated. Fails if
@@ -335,12 +364,13 @@ fn has_unfinished_name(path: &Path) -> bool {
     stem.to_ascii_lowercase().contains(".incomplete")
 }
 
-fn playback(is_unfinished: bool, contents: &Contents, findings: &Findings) -> Playback {
-    if is_unfinished {
+fn playback(name: Name, contents: &Contents, findings: &Findings) -> Playback {
+    if name == Name::Unpublished {
         return Playback::Unpublished("unfinished publication (.incomplete file)");
     }
     match contents.completion_state() {
         Some(CompletionState::Complete) => {}
+        Some(CompletionState::Incomplete) if name == Name::Temporary => {}
         Some(_) => return Playback::Unpublished("recording publication is not complete"),
         None => {}
     }
@@ -371,9 +401,24 @@ fn on_large_stack<T: Send>(
     })
 }
 
-fn read(file: &Arc<PinnedFile>) -> Result<Loaded, OpenProblem> {
+fn pin(path: &Path, resolved: &Path) -> Result<(Arc<PinnedFile>, Name), OpenError> {
+    let file = PinnedFile::open(resolved)?;
+    let name = if resolved
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".incomplete.h5"))
+    {
+        Name::Temporary
+    } else if [path, resolved].into_iter().any(has_unfinished_name) {
+        Name::Unpublished
+    } else {
+        Name::Final
+    };
+    Ok((Arc::new(file), name))
+}
+
+fn read(file: &Arc<PinnedFile>, recover: bool) -> Result<Loaded, OpenProblem> {
     let mut used = MetadataUse::default();
-    let mut container = Container::open(file, &mut used)?;
+    let mut container = Container::open(file, &mut used, recover)?;
     if let Some(found) = other_layout(&mut container, &mut used)? {
         return Err(OpenProblem::UnsupportedLayout(found));
     }
@@ -451,14 +496,14 @@ mod tests {
         writer.set_modified(std::time::UNIX_EPOCH).unwrap();
         let bytes = file.bytes();
         let change = "the recording changed after it was opened, open it again";
-        let error = Recording::of_file(file, false).err().unwrap();
+        let error = Recording::of_file(file, Name::Final, false).err().unwrap();
         assert_eq!(error.to_string(), change);
         assert_eq!(error.file_bytes, Some(bytes));
 
         // What is wrong with the new content is not the reason.
         let file = Arc::new(PinnedFile::open(&path).unwrap());
         std::fs::write(&path, vec![0; bytes as usize + 1]).unwrap();
-        let error = Recording::of_file(file, false).err().unwrap();
+        let error = Recording::of_file(file, Name::Final, false).err().unwrap();
         assert_eq!(error.to_string(), change);
     }
 

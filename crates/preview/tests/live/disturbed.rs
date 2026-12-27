@@ -69,6 +69,28 @@ fn all_gaps_have(part: &str) -> String {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "?layout=large");
+    for mode in ["#fit", "#native"] {
+        browser.click(mode);
+        browser.run("window.answer = withHeader(header => header.cameras.shift()); 0");
+        browser.wait_for(&format!("{GAPS}[0].includes('missing from this group')"));
+        assert_eq!(browser.run(&format!("{GAPS}[1]")), "");
+        // The other camera keeps replacing its canvas during the gap.
+        browser.run("window.other = document.querySelectorAll('.card canvas')[1]; 0");
+        browser.wait_for("!window.other.isConnected");
+        assert_eq!(
+            browser.run("document.querySelectorAll('[data-stale]').length"),
+            1
+        );
+        browser.run("window.answer = null");
+        wait_for_images(&mut browser);
+    }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn an_answer_that_contradicts_the_request_is_not_shown() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "");
@@ -123,9 +145,10 @@ fn a_decoder_that_is_stuck_is_named_and_everything_else_goes_on() {
         .reporter
         .report(crate::recorder::status("disarmed"));
     browser.wait_for("document.querySelector('#status').textContent.includes('disarmed')");
-    // One group at most waits for the decoder at a time.
-    let waiting = browser.run("window.stuck.length").as_u64().unwrap();
-    assert!((2..=8).contains(&waiting), "{waiting}");
+    // Even after the timeout and more answers, only the first group waits.
+    browser.run("window.afterTimeout = window.asked");
+    browser.wait_for("window.asked >= window.afterTimeout + 5");
+    assert_eq!(browser.run("window.stuck.length"), 2);
 
     browser.run("for (const go of window.stuck) go(); window.stuck = null");
     wait_for_images(&mut browser);
@@ -276,6 +299,43 @@ fn an_enlarged_image_does_not_pass_for_native_pixels() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_late_display_reply_does_not_undo_another_pages_change() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "?panel=adjustments");
+    browser.run(
+        "window.answer = async (url, next) => {
+           if (url.startsWith('/api/live')) {
+             window.version = Number(new URL(url, location.href).searchParams.get('version'));
+           }
+           const answer = await next();
+           if (url.startsWith('/api/display')) await new Promise(done => window.release = done);
+           return answer;
+         }; 0",
+    );
+    browser.click("[name=edges]");
+    browser.wait_for("Boolean(window.release)");
+    let session = recorder.state()["session"].as_str().unwrap().to_owned();
+    let target =
+        format!("/api/display?session={session}&camera=camera1&settings={{%22clipping%22:true}}");
+    let version = post(recorder.port, &target).json()["version"]
+        .as_u64()
+        .unwrap();
+    // The next live request acknowledges the other page's change.
+    browser.wait_for(&format!("window.version >= {version}"));
+    browser.run("window.release(); 0");
+    browser.wait_for("document.querySelector('#display-progress').textContent === ''");
+    assert_eq!(
+        browser.run("document.querySelector('[name=edges]').checked"),
+        false
+    );
+    assert_eq!(
+        browser.run("document.querySelector('[name=clipping]').checked"),
+        true
+    );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn images_without_the_last_display_settings_are_named() {
     let dark = |_: u64, _: CameraName, _: usize, _: usize| 5;
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", dark);
@@ -337,4 +397,37 @@ fn images_without_the_last_display_settings_are_named() {
         browser.run("document.querySelector('[name=hdrEnabled]').checked"),
         true
     );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_last_images_are_not_live_even_when_they_arrive_with_the_outcome() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "");
+    let mut state = recorder.state();
+    state["is_over"] = true.into();
+    // Read the labels when the canvases change, before the next periodic update.
+    browser.run(&format!(
+        "window.answer = withHeader(header => header.state = {state});
+         new MutationObserver((changes, observer) => {{
+           if ({over}) {{
+             window.lastLabels = {GAPS};
+             observer.disconnect();
+           }}
+         }}).observe(document.querySelector('.card canvas').parentNode, {{childList: true}}); 0",
+        over = link("over")
+    ));
+    browser.wait_for("Boolean(window.lastLabels)");
+    let labels = browser.run("window.lastLabels");
+    let labels = labels.as_array().unwrap();
+    assert_eq!(labels.len(), SMALL.len());
+    for label in labels {
+        assert!(
+            label
+                .as_str()
+                .unwrap()
+                .starts_with("Not live · the session is over"),
+            "{label}"
+        );
+    }
 }

@@ -218,7 +218,7 @@ fn a_check_reports_everything_and_changes_nothing() {
     for line in [
         "Recording readiness  READY\n",
         "  Session: 2 cameras at 125.0 Hz  /  40 pre + 85 post frames\n",
-        "  Hardware checks: 48/48 passed\n",
+        "  Hardware checks: 49/49 passed\n",
         "  Timing checks: 3/3 passed\n",
         "/recordings)  record will create this directory\n",
         "  Disk per recording: 114.4 MiB estimated / ",
@@ -248,7 +248,7 @@ fn a_check_says_what_is_missing_and_prefers_the_hardware_as_the_outcome() {
     let output = run("camera-missing", &["check", "--config", &session.config]);
     let shown = text(&output.stdout);
     assert!(shown.starts_with("Recording readiness  NOT READY\n"));
-    assert!(shown.contains("  Hardware checks: 26/27 passed\n"));
+    assert!(shown.contains("  Hardware checks: 27/28 passed\n"));
     assert!(shown.contains(
         "\nHardware comparisons\n  FAIL  camera2.hardware_id  (expected cam-right, found none)\n"
     ));
@@ -268,8 +268,8 @@ fn a_check_says_what_is_missing_and_prefers_the_hardware_as_the_outcome() {
 
     let session = Session::with("session.toml/below-a-file", 1);
     for (scenario, code, name, compared, count) in [
-        ("", 1, "resources_unavailable", 48, 2),
-        ("camera-missing", 3, "hardware_unavailable", 27, 4),
+        ("", 1, "resources_unavailable", 49, 2),
+        ("camera-missing", 3, "hardware_unavailable", 28, 4),
     ] {
         let (exit_code, document) = check(&session, scenario);
         assert_eq!((exit_code, &document["code"]), (Some(code), &json!(name)));
@@ -437,7 +437,7 @@ fn a_check_on_a_read_only_disk_still_reports_everything() {
         return;
     };
     let session = Session::with(directory, 1);
-    for (scenario, code, compared, count) in [("camera-missing", 3, 27, 4), ("", 1, 48, 2)] {
+    for (scenario, code, compared, count) in [("camera-missing", 3, 28, 4), ("", 1, 49, 2)] {
         let (exit_code, document) = check(&session, scenario);
         assert_eq!(exit_code, Some(code));
         let reasons = &document["operations"]["record"]["reasons"];

@@ -13,9 +13,8 @@ use std::process::ExitCode;
 /// grabber, which stops its pulses, sets its outputs to ground and resets its
 /// trigger settings. An exposure below 121 us can be 121 us afterwards.
 ///
-/// This is refused while this recorder records or searches somewhere else. Other
-/// programs are not noticed: do not run it while the Python recorder or a tool of
-/// Basler uses the frame grabber, because their recording would stop.
+/// So this is refused while any other program has the frame grabber open, such as
+/// another recorder or a tool of Basler.
 ///
 /// The number of a camera is that of its CXP connector, as printed on the
 /// bracket of the frame grabber.

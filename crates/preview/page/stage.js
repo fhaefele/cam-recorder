@@ -8,8 +8,8 @@ const STALE_MS = 1000;
 const LEAST_SPAN_MS = 250;
 /** After that, the page says that the pixels for 1:1 are not there yet. */
 const LONGEST_CHANGE_MS = 500;
-/** The recorder makes no larger parts. */
-const MAX_PART = [3840, 2160];
+/** The recorder limits the area, whatever the shape of the screen. */
+const MAX_PART_PIXELS = 3840 * 2160;
 /** Parts start and end on such a line, so that a small movement changes nothing. */
 const PART_STEP = 16;
 
@@ -27,6 +27,10 @@ export class LiveStage extends Stage {
     const cards = images.map(({name}) => this.cards.find(({camera}) => camera.name === name));
     if (!cards.every((card, index) => card.isFor(images[index]))) return false;
     const ready = cards.map((card, index) => card.prepareImage(images[index]));
+    for (const card of this.cards) {
+      card.isMissing = !cards.includes(card);
+      if (card.isMissing) card.showAge(card.target, card.reason, null);
+    }
     for (const show of ready) show();
     return true;
   }
@@ -50,6 +54,8 @@ class LiveCard extends Card {
   constructor(camera, select) {
     super(camera, select);
     this.taken = null;
+    this.reason = null;
+    this.isMissing = false;
     /** Of the image on the screen, every so many pixels. */
     this.step = null;
     this.nativeSince = null;
@@ -79,7 +85,7 @@ class LiveCard extends Card {
     return () => {
       Object.assign(this, {taken, step});
       // First, because the line takes room from the view.
-      this.showAge(this.target, null, null);
+      this.showAge(this.target, this.reason, null);
       show();
       this.count();
     };
@@ -93,6 +99,9 @@ class LiveCard extends Card {
 
   showAge(target, reason, problem) {
     this.target = target;
+    // The last image can finish decoding after the session has ended.
+    this.reason = reason;
+    if (this.isMissing) reason ??= 'missing from this group';
     const now = performance.now();
     const age = this.taken === null ? null : now - this.taken;
     const isStale = age === null ? (reason ?? problem) !== null : age > STALE_MS || reason !== null;
@@ -112,8 +121,17 @@ class LiveCard extends Card {
   visiblePart() {
     const {scrollLeft, scrollTop, clientWidth, clientHeight} = this.view;
     const scale = window.devicePixelRatio;
-    const [left, width] = lines(scrollLeft * scale, clientWidth * scale, this.width, MAX_PART[0]);
-    const [top, height] = lines(scrollTop * scale, clientHeight * scale, this.height, MAX_PART[1]);
+    const part = step => {
+      const [left, width] = lines(scrollLeft * scale, clientWidth * scale, this.width, step);
+      const [top, height] = lines(scrollTop * scale, clientHeight * scale, this.height, step);
+      return [left, top, width, height];
+    };
+    let [left, top, width, height] = part(PART_STEP);
+    if (width * height > MAX_PART_PIXELS) {
+      // Give up the extra lines first, before cutting into the visible ones.
+      [left, top, width, height] = part(1);
+      height = Math.min(height, Math.floor(MAX_PART_PIXELS / width));
+    }
     // The way back from the upright image.
     const [right, bottom] = [this.width - left - width, this.height - top - height];
     return {
@@ -126,8 +144,8 @@ class LiveCard extends Card {
 }
 
 /** The start and the number of lines that cover what is visible. */
-function lines(start, count, all, most) {
-  const first = Math.max(0, Math.floor(start / PART_STEP) * PART_STEP);
-  const end = Math.min(all, Math.ceil((start + count) / PART_STEP) * PART_STEP);
-  return [first, Math.max(1, Math.min(end - first, most))];
+function lines(start, count, all, step) {
+  const first = Math.min(all - 1, Math.max(0, Math.floor(start / step) * step));
+  const end = Math.min(all, Math.ceil((start + count) / step) * step);
+  return [first, Math.max(1, end - first)];
 }

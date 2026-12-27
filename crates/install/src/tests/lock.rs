@@ -28,7 +28,8 @@ fn a_lock_that_several_create_at_once_is_the_same_for_all() {
     });
 }
 
-/// One process creates or removes the file while others look at it.
+/// One process creates or removes the file while others look at it. Whoever is too late
+/// every time may give up, but never says that the file belongs to somebody else.
 #[test]
 fn a_lock_that_comes_and_goes_is_nobody_elses() {
     const ROUNDS: usize = 20_000;
@@ -39,10 +40,15 @@ fn a_lock_that_comes_and_goes_is_nobody_elses() {
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
+                    let mut opened = 0;
                     for round in 0..ROUNDS {
-                        disk.open_lock(&path)
-                            .unwrap_or_else(|error| panic!("round {round}: {error}"));
+                        match disk.open_lock(&path) {
+                            Ok(_) => opened += 1,
+                            Err(Error::Busy(_)) => {}
+                            Err(error) => panic!("round {round}: {error}"),
+                        }
                     }
+                    assert!(opened > ROUNDS / 2, "only {opened} of {ROUNDS}");
                 })
             })
             .collect();
@@ -126,4 +132,27 @@ fn a_lock_that_another_installation_creates_first_is_used() {
     ));
     let own = disk.open_lock(&path).unwrap().metadata().unwrap();
     assert_eq!(own.ino(), path.metadata().unwrap().ino());
+}
+
+#[test]
+fn the_lock_is_reopened_if_another_process_replaced_it_before_locking() {
+    let scene = Scene::with_old();
+    let path = scene.root().join("lock");
+    let disk = Disk::default();
+    let old = disk.open_lock(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "").unwrap();
+    let mut first = Some(old);
+    let lock = scene
+        .installation()
+        .lock_with(|path| match first.take() {
+            Some(file) => Ok(file),
+            None => disk.open_lock(path),
+        })
+        .unwrap();
+    assert_eq!(
+        lock.0.metadata().unwrap().ino(),
+        path.metadata().unwrap().ino()
+    );
+    assert!(matches!(scene.installation().repair(), Err(Error::Busy(_))));
 }

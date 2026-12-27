@@ -74,6 +74,14 @@ impl<'a> Document<'a> {
         let mut array: Option<(Entry, usize)> = None;
         for event in &events {
             let span = event.span().start()..event.span().end();
+            // An unused default can itself be a table. Its comments, even
+            // those nested in arrays, belong to the value we would replace.
+            if event.kind() == EventKind::Comment
+                && let Some(table) = open.iter_mut().find(|table| table.path.len() == 2)
+            {
+                table.comments.push(span);
+                continue;
+            }
             if let Some((entry, depth)) = &mut array {
                 match event.kind() {
                     EventKind::ArrayOpen | EventKind::InlineTableOpen => {
@@ -190,6 +198,15 @@ impl<'a> Document<'a> {
             let edits: Vec<_> = edits.zip(numbers.iter().map(|n| (*n).to_owned())).collect();
             self.edits.extend(edits);
         } else {
+            // In braces there is no separate line on which to leave a note.
+            if !entry.comments.is_empty() {
+                let mut notes = String::new();
+                for comment in &entry.comments {
+                    notes += &self.text[comment.clone()];
+                    notes += self.newline();
+                }
+                self.edits.push((entry.key_start..entry.key_start, notes));
+            }
             self.edits.push((entry.value.clone(), spaced(value)));
         }
     }
@@ -232,6 +249,10 @@ impl<'a> Document<'a> {
     fn note(&self, entry: &Entry) -> Option<String> {
         let line_start = self.line_start(entry.key_start);
         let line_end = self.line_end(entry.value.end);
+        if entry.items.is_empty() && !entry.comments.is_empty() {
+            let old = &self.text[entry.key_start..line_end];
+            return Some(format!("# {}", old.replace('\n', "\n# ")));
+        }
         let behind = self.text[entry.value.end..line_end].trim();
         let comments: Vec<&str> = entry
             .comments

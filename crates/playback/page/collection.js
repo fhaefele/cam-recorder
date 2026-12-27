@@ -45,6 +45,7 @@ export class Collection {
   opened({collection_id, recording_id}) {
     this.id = collection_id;
     this.selected = recording_id;
+    this.opensFirst = false;
     this.error.textContent = '';
     this.arrange();
     this.refresh();
@@ -68,6 +69,7 @@ export class Collection {
       const answer = await getJson('/api/selection', {id, collection_id}, {method: 'POST'});
       const recording = about({collection_id, recording_id: id}, answer);
       this.selected = recording.recording_id;
+      this.opensFirst = false;
       this.error.textContent = '';
       this.open(recording);
     } catch (problem) {
@@ -90,10 +92,12 @@ export class Collection {
       const answer = await getJson('/api/collection', {}, {signal});
       if (signal.aborted) return;
       if (this.id !== null && this.id !== answer.collection_id) {
-        // Its numbers mean other recordings, so somebody has to choose.
+        // Its numbers mean other recordings. Only a tab still waiting for
+        // its first recording can open one without a choice.
         this.selected = null;
-        this.opensFirst = false;
-        this.error.textContent = 'The viewer was started again. Choose a recording from the list.';
+        this.refused.clear();
+        this.error.textContent = this.opensFirst ? ''
+          : 'The viewer was started again. Choose a recording from the list.';
       }
       this.id = answer.collection_id;
       this.show(answer);

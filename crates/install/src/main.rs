@@ -64,6 +64,9 @@ mod linux {
         /// was active stays active. Programs that are running keep their version
         /// until they end.
         Install(Box<Install>),
+        /// For install.sh before it chooses an archive.
+        #[command(hide = true)]
+        SavedChannel,
         #[command(flatten)]
         Maintenance(Maintenance),
     }
@@ -86,6 +89,9 @@ mod linux {
         /// The release is the newest one of the channel, which install.sh has loaded.
         #[arg(long, hide = true, requires = "release", conflicts_with = "version")]
         loaded: bool,
+        /// The commit of the workflow run that supplied the archive.
+        #[arg(long, hide = true, requires = "loaded")]
+        commit: Option<String>,
         #[command(flatten)]
         cameras: CameraArguments,
         /// Use this camera program instead of building one
@@ -119,6 +125,15 @@ mod linux {
                 let is_change = !arguments.change.dry_run;
                 finish(NAME, is_change, install(*arguments))
             }
+            Command::SavedChannel => {
+                let channel = Installation::of_this_user()
+                    .and_then(|installation| installation.saved_channel());
+                finish(
+                    NAME,
+                    false,
+                    channel.map(|channel| (format!("{channel}\n"), true)),
+                )
+            }
             Command::Maintenance(command) => command.run(NAME),
         }
     }
@@ -126,6 +141,9 @@ mod linux {
     fn install(arguments: Install) -> Report {
         if let (Some(release), Some(version)) = (&arguments.release, &arguments.version) {
             Installation::check_version(release, version)?;
+        }
+        if let (Some(release), Some(commit)) = (&arguments.release, &arguments.commit) {
+            Installation::check_commit(release, commit)?;
         }
         let installation = Installation::of_this_user()?;
         let is_first = installation.is_empty()?;

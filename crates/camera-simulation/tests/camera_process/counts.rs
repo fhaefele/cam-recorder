@@ -459,15 +459,27 @@ fn a_stop_waits_only_for_a_missing_image_and_not_for_long() {
 /// The cameras still run then, so nothing else may begin.
 #[test]
 fn an_acquisition_that_does_not_stop_can_be_stopped_again() {
+    let read = fail_second_reading(Camera1);
     let fail = Fault::Fail("still acquiring".to_owned());
     let mut recorder = Recorder::start(Script {
-        faults: vec![PlannedFault::new(Step::StopAcquisition, fail).times(1)],
+        faults: vec![
+            PlannedFault::new(Step::StopAcquisition, fail).times(1),
+            read,
+        ],
         ..Script::default()
     });
     let pool = recorder.default_capture(&request(2));
     recorder.group(&pool);
     let (_, first) = stop(&mut recorder, &pool);
     assert!(first.acquisition_stopped.is_err());
+    assert!(first.boundaries.is_none_on_its_way);
+    let errors = link_errors(&mut recorder);
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors
+            .values()
+            .all(|result| matches!(result, Err(CameraError::NotPossibleNow(_))))
+    );
     let refused = |text: &str| Err(CameraError::NotPossibleNow(text.to_owned()));
     recorder.send(ToCameras::Start(START));
     let running = refused("a capture is running already");
@@ -485,6 +497,8 @@ fn an_acquisition_that_does_not_stop_can_be_stopped_again() {
 
     let (_, second) = stop(&mut recorder, &pool);
     assert_eq!(second.acquisition_stopped, Ok(()));
+    // Only now may the second reading begin.
+    assert_second_reading(&mut recorder, Camera1);
     assert_eq!(
         (second.boundaries, second.lost),
         (first.boundaries, first.lost)
@@ -613,6 +627,20 @@ fn link_errors(
     }
 }
 
+/// The baseline consumes the first call. The second call leaves a trace
+/// even if its answer is discarded.
+fn fail_second_reading(camera: CameraName) -> PlannedFault {
+    let step = Step::ReadLinkErrors { camera };
+    PlannedFault::new(step, Fault::Fail("second reading".into()))
+        .after(1)
+        .times(1)
+}
+
+fn assert_second_reading(recorder: &mut Recorder, camera: CameraName) {
+    let errors = link_errors(recorder);
+    assert_eq!(errors[&camera], Err(CameraError::failed("second reading")));
+}
+
 /// The values themselves are higher for the camera without errors.
 #[test]
 fn the_errors_that_a_camera_counts_are_given_for_each_capture() {
@@ -720,7 +748,7 @@ fn the_counts_of_a_stop_do_not_wait_for_the_errors_of_the_connections() {
     // Before the first pulses and after the first stop.
     let slow_twice = PlannedFault::new(step, Fault::Slow(slow)).times(2);
     let mut recorder = Recorder::start(Script {
-        faults: vec![slow_twice],
+        faults: vec![slow_twice, fail_second_reading(Camera2)],
         ..Script::default()
     });
     let pool = recorder.default_capture(&request(2));
@@ -755,6 +783,9 @@ fn the_counts_of_a_stop_do_not_wait_for_the_errors_of_the_connections() {
     recorder.group(&pool);
     assert!(begin.elapsed() >= slow, "{:?}", begin.elapsed());
     stop(&mut recorder, &pool);
+    // The second call must have been the new baseline. A late call after
+    // the previous stop would have consumed the failure instead.
+    assert_second_reading(&mut recorder, Camera2);
     close(recorder);
 }
 
@@ -1456,8 +1487,12 @@ fn counts_with_a_failed_image_without_a_number_are_not_settled() {
     assert_eq!(numbers, [(camera, None)]);
     let begin = Instant::now();
     let (_, end) = stop(&mut recorder, &pool);
+    // The counts agree, but the failed call may not have been an image.
+    let elapsed = begin.elapsed();
+    assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
+    assert!(end.boundaries.is_none_on_its_way);
     // Waiting any longer would not make them any more certain.
-    assert!(begin.elapsed() < STOP.limit / 2, "{:?}", begin.elapsed());
+    assert!(elapsed < STOP.limit / 2, "{elapsed:?}");
     for counted in end.boundaries.later.cameras.values() {
         assert_eq!(counted.received, pulses(&end));
         assert_eq!(counted.queued, Ok(0));

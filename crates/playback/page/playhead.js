@@ -146,6 +146,8 @@ export class Playhead {
     this.signal = this.wishes.start();
     this.loading = 0;
     this.drawn = Promise.resolve();
+    // The cancelled request may have been the first at a larger size.
+    if (this.isCurrent && this.source.needsDetail()) this.shownLook = null;
     this.requested = this.isCurrent ? this.shown : null;
     this.newest = null;
   }

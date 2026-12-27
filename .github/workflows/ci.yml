@@ -18,27 +18,69 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  select:
+    name: Select checks and check formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      plan: ${{ steps.select.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: cargo fmt --all -- --check
+      - run: python3 -B scripts/test_ci.py
+      - id: select
+        run: python3 scripts/ci.py select
+        env:
+          BASE: ${{ github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
   workspace:
-    name: Workspace on Linux
+    needs: select
+    if: fromJSON(needs.select.outputs.plan).workspace[0] != null
+    name: Linux / ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.plan).workspace }}
+    env:
+      PACKAGES: ${{ matrix.args }}
+      CHECKS: ${{ matrix.checks }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Only main can fill a cache that other pull requests can use.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.group == 'workspace' }}
+      - if: matrix.checks != ''
+        run: |
+          read -ra checks <<< "$CHECKS"
+          cargo clippy --locked "${checks[@]}" --all-targets -- -D warnings
+      - run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo test --locked "${packages[@]}"
       # The pages in the Chrome that is installed on this image.
       - run: cargo test --locked -p cam-recorder-playback --test player -- --ignored
+        if: matrix.group == 'workspace' && fromJSON(needs.select.outputs.plan).playback
       - run: cargo test --locked -p cam-recorder-preview --test live -- --ignored
-      - run: cargo doc --locked --workspace --no-deps
+        if: matrix.group == 'workspace' && fromJSON(needs.select.outputs.plan).preview
+      - if: matrix.checks != ''
+        run: |
+          read -ra checks <<< "$CHECKS"
+          cargo doc --locked "${checks[@]}" --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 
   # Run alongside the workspace so building HDF5 for musl need not wait for GNU.
   writer:
+    needs: select
+    if: fromJSON(needs.select.outputs.plan).writer
     name: Writer on Linux with musl
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -62,6 +104,13 @@ jobs:
 
   # Recordings are reviewed on machines without cameras, drivers or the SDK.
   viewer:
+    needs: select
+    if: fromJSON(needs.select.outputs.plan).viewer != ''
+    env:
+      PACKAGES: ${{ fromJSON(needs.select.outputs.plan).viewer }}
+    defaults:
+      run:
+        shell: bash
     name: Viewer on ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -74,17 +123,26 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --locked -p cam-recorder-viewer -p cam-recorder-cli -p cam-recorder-recording -p cam-recorder-run-report -p cam-recorder-model -p cam-recorder-events -p cam-recorder-install -p cam-recorder-web -p cam-recorder-display -p cam-recorder-playback --all-targets -- -D warnings
-      - run: cargo test --locked -p cam-recorder-viewer -p cam-recorder-cli -p cam-recorder-recording -p cam-recorder-run-report -p cam-recorder-model -p cam-recorder-events -p cam-recorder-install -p cam-recorder-web -p cam-recorder-display -p cam-recorder-playback
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo clippy --locked "${packages[@]}" --all-targets -- -D warnings
+          cargo test --locked "${packages[@]}"
 
   # The archives of a release. They are only tried here and not kept.
   archive:
+    needs: select
+    if: fromJSON(needs.select.outputs.plan).archive != ''
     name: Archive
     uses: ./.github/workflows/archive.yml
     with:
       days: 0
+      linux-only: ${{ fromJSON(needs.select.outputs.plan).archive == 'linux' }}
 
   dependencies:
+    needs: select
+    if: fromJSON(needs.select.outputs.plan).dependencies
     name: Dependency licences and advisories
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -98,13 +156,16 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [workspace, writer, viewer, archive, dependencies]
+    needs: [select, workspace, writer, viewer, archive, dependencies]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - run: test "$RESULTS" = "success success success success success"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ci.py check
         env:
-          RESULTS: ${{ needs.workspace.result }} ${{ needs.writer.result }} ${{ needs.viewer.result }} ${{ needs.archive.result }} ${{ needs.dependencies.result }}
+          NEEDS: ${{ toJSON(needs) }}
 
   # What the installer finds on the channel main. It also looks whether this whole
   # run has passed. Built again instead of taken from above, so that nothing is

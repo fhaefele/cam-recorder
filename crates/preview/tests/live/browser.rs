@@ -148,6 +148,28 @@ fn at_one_to_one_every_visible_pixel_is_a_sample() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_tall_view_shows_the_last_row_at_one_to_one() {
+    // The last column of the stored image is the last row on screen.
+    let cameras = [(1, 2400, 320, 90), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", |_, _, x, _| {
+        if x == 2399 { 217 } else { 42 }
+    });
+    let mut browser = open(&recorder, "?layout=large");
+    browser.resize(1000, 2800);
+    wait_for_images(&mut browser);
+    browser.click("#native");
+    browser.wait_for(
+        "(() => {
+           const view = document.querySelector('.card[data-selected] .view');
+           const canvas = view.querySelector('canvas');
+           return view.clientHeight >= 2400 && canvas.height === 2400 &&
+             canvas.getContext('2d').getImageData(100, 2399, 1, 1).data[0] === 217;
+         })()",
+    );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn an_image_that_is_not_live_says_so() {
     let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
     let mut recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);

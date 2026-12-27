@@ -1,5 +1,7 @@
 //! Looking at the board and its cameras. No setting is written here.
 
+use std::time::{Duration, Instant};
+
 use basler_framegrabber::{
     Camera, Error, Parameter,
     parameter::{self as p, Number},
@@ -17,10 +19,24 @@ use crate::{
     grabber::{FrameGrabber, Readable},
 };
 
+// Leave time in the ten-second search for the other three cameras and the board.
+// An SDK call already in progress cannot be interrupted here.
+const PER_CAMERA: Duration = Duration::from_secs(2);
+
 pub fn inventory(grabber: &impl FrameGrabber, connection: Option<BoardConnection>) -> Inventory {
+    inventory_at(grabber, connection, Instant::now)
+}
+
+pub fn inventory_at(
+    grabber: &impl FrameGrabber,
+    connection: Option<BoardConnection>,
+    now: impl Fn() -> Instant,
+) -> Inventory {
     let mut cameras = grabber.cameras();
     cameras.sort_by_key(|camera| camera.port);
-    let cameras = cameras.into_iter().map(|camera| found(grabber, camera));
+    let cameras = cameras
+        .into_iter()
+        .map(|camera| found(grabber, camera, &now));
     Inventory {
         board: grabber.board(),
         connection,
@@ -28,17 +44,20 @@ pub fn inventory(grabber: &impl FrameGrabber, connection: Option<BoardConnection
     }
 }
 
-fn found(grabber: &impl FrameGrabber, camera: Camera) -> FoundCamera {
+fn found(grabber: &impl FrameGrabber, camera: Camera, now: &dyn Fn() -> Instant) -> FoundCamera {
     let reader = Reader {
         grabber,
         camera: &camera,
+        deadline: now() + PER_CAMERA,
+        now,
+        unanswered: false,
     };
     let (link, state) = (reader.read(p::LINK_CONFIGURATION_STATUS), reader.state());
     FoundCamera {
         connector: driver::connector(camera.port),
         channel: camera.dma as u8,
         link,
-        state,
+        state: Ok(state),
         serial: camera.serial,
         model: camera.model,
     }
@@ -48,17 +67,21 @@ fn found(grabber: &impl FrameGrabber, camera: Camera) -> FoundCamera {
 struct Reader<'a, G> {
     grabber: &'a G,
     camera: &'a Camera,
+    deadline: Instant,
+    now: &'a dyn Fn() -> Instant,
+    unanswered: bool,
 }
 
 impl<G: FrameGrabber> Reader<'_, G> {
-    fn state(&self) -> Fact<CameraState> {
-        // Every camera has a width. Without an answer to this, each of the many others could
-        // take until its time limit, and the search has only a short time for all cameras.
-        let width = self.pixels(p::WIDTH)?;
+    fn state(mut self) -> CameraState {
+        let offset_x = self.pixels(p::OFFSET_X);
+        let offset_y = self.pixels(p::OFFSET_Y);
+        let width = self.pixels(p::WIDTH);
+        self.unanswered = offset_x.is_err() && offset_y.is_err() && width.is_err();
         let settings = CurrentSettings {
-            offset_x: self.pixels(p::OFFSET_X),
-            offset_y: self.pixels(p::OFFSET_Y),
-            width: Ok(width),
+            offset_x,
+            offset_y,
+            width,
             height: self.pixels(p::HEIGHT),
             pixel_format: self.name(p::PIXEL_FORMAT),
             exposure_time_us: self.read(p::EXPOSURE_TIME),
@@ -68,13 +91,10 @@ impl<G: FrameGrabber> Reader<'_, G> {
             reverse_horizontal: self.read(p::REVERSE_X),
             reverse_vertical: self.read(p::REVERSE_Y),
         };
-        let limits = settings.exposure_time_us.clone().and_then(|exposure_us| {
-            driver::limits(self.grabber, self.camera.dma, exposure_us)
-                .map_err(|error| self.error(error))
-        });
+        let limits = driver::limits(&settings.exposure_time_us, |parameter| self.read(parameter));
         let sensor_width = self.read(p::SENSOR_WIDTH);
         let sensor_height = self.read(p::SENSOR_HEIGHT);
-        Ok(CameraState {
+        CameraState {
             settings,
             pixel_formats: self.pixel_formats(),
             limits,
@@ -96,10 +116,25 @@ impl<G: FrameGrabber> Reader<'_, G> {
                 trigger_state: self.name(p::TRIGGER_STATE),
                 pulse_width_us: self.read(p::PULSE_GENERATOR_WIDTH),
             },
-        })
+        }
+    }
+
+    fn before_read(&self) -> Fact<()> {
+        if (self.now)() >= self.deadline {
+            Err(CameraError::failed(
+                "not read because the camera answers too slowly",
+            ))
+        } else if self.unanswered {
+            Err(CameraError::failed(
+                "not read because the first three camera settings were unreadable",
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     fn pixel_formats(&self) -> Fact<Vec<PixelFormat>> {
+        self.before_read()?;
         let xml = self.grabber.camera_xml(self.camera.dma);
         let xml = xml.map_err(|error| self.error(error))?;
         described_formats(&xml).map_err(|error| {
@@ -115,6 +150,7 @@ impl<G: FrameGrabber> Reader<'_, G> {
     }
 
     fn read<T: Readable, A>(&self, parameter: Parameter<T, A>) -> Fact<T::Reading> {
+        self.before_read()?;
         let value = self.grabber.read(self.camera.dma, parameter);
         value.map_err(|error| self.error(error))
     }
@@ -153,6 +189,7 @@ impl<G: FrameGrabber> Reader<'_, G> {
         parameter: Parameter<T>,
         number: impl Fn(T) -> f64,
     ) -> Fact<SettingRange> {
+        self.before_read()?;
         let limits = self.grabber.limits(self.camera.dma, parameter);
         let limits = limits.map_err(|error| self.error(error))?;
         Ok(SettingRange {

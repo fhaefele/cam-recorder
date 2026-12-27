@@ -43,6 +43,7 @@ mod front_input;
 mod link_errors;
 mod outbox;
 mod outputs;
+mod report;
 mod session;
 mod signals;
 mod slots;
@@ -58,9 +59,7 @@ use std::{
     time::Duration,
 };
 
-use cam_recorder_camera_protocol::{
-    ExitReason, FromCameras, Hello, ReleaseReport, Role, encode, send_all,
-};
+use cam_recorder_camera_protocol::{ExitReason, FromCameras, Hello, ReleaseReport, Role, send_all};
 use rustix::process::{Pid, PidfdFlags, getppid, pidfd_open};
 
 use crate::{
@@ -228,9 +227,14 @@ fn report(socket: &UnixStream, work: impl FnOnce() -> (bool, FromCameras)) -> io
     } else {
         ExitReason::OutputsUnknown
     };
-    if let Ok(bytes) = encode(message) {
-        // The board is safe, even if the recorder is gone in the meantime.
-        let _ = send_all(socket, &bytes);
+    if let Err(error) = report::send(socket, message) {
+        let _ = writeln!(
+            io::stderr(),
+            "camera process: cannot send the report: {error}"
+        );
+        if outputs_are_safe {
+            exit(ExitReason::RecorderGone);
+        }
     }
     exit(reason)
 }

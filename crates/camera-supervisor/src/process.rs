@@ -848,7 +848,7 @@ impl<'a> CameraProcess<'a> {
         let mut pool = self.pool.take();
         if exit == Exit::StillRunning {
             pool = None;
-            self.supervisor.stuck = Some(child);
+            self.supervisor.stuck = Some(crate::child::Stuck::Running(child));
         } else {
             if let Some(pool) = &pool {
                 pool.reclaim_granted();
@@ -960,7 +960,7 @@ mod tests {
         let program = CameraProgram {
             path: "/bin/sh".into(),
             arguments: ["-c", "exec sleep 60"].map(Into::into).into(),
-            environment: Vec::new(),
+            ..CameraProgram::default()
         };
         // The supervisor locks it.
         let device = tempfile::NamedTempFile::new().unwrap();

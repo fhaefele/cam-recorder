@@ -1,10 +1,11 @@
 //! Finding and checking recordings beside the requests of the browser.
 
 use super::{
+    Sources,
     entries::{Entries, Found},
     lock,
 };
-use crate::{clip, listing::Directory};
+use crate::clip;
 use std::{
     sync::{Mutex, mpsc},
     time::{Duration, Instant},
@@ -16,30 +17,26 @@ const PAUSE: Duration = Duration::from_secs(1);
 const CHECKING: Duration = Duration::from_millis(500);
 
 /// Does some work for every message until nobody can send one.
-pub(super) fn run(
-    entries: &Mutex<Entries>,
-    watched: Option<&Directory>,
-    wake: &mpsc::Receiver<()>,
-) {
+pub(super) fn run(entries: &Mutex<Entries>, sources: &Sources, wake: &mpsc::Receiver<()>) {
+    let watched = sources.directory.as_ref().filter(|_| sources.watch);
     let mut last_search: Option<Instant> = None;
     while wake.recv().is_ok() {
         if let Some(directory) = watched
             && last_search.is_none_or(|last| last.elapsed() >= PAUSE)
         {
-            search(entries, directory);
+            let listing = directory.list();
+            // The command line names paths, even after their files have moved
+            // into the directory. Look beside those paths for the session logs.
+            let paths = sources.files.iter().chain(&listing.files);
+            let found = paths.map(Found::at).collect();
+            let mut entries = lock(entries);
+            entries.update(found, listing.problem.is_none());
+            entries.directory_problem = listing.problem;
             last_search = Some(Instant::now());
         }
         let end = Instant::now() + CHECKING;
         while Instant::now() < end && check_next(entries) {}
     }
-}
-
-fn search(entries: &Mutex<Entries>, directory: &Directory) {
-    let listing = directory.list();
-    let found = listing.files.iter().map(Found::at).collect();
-    let mut entries = lock(entries);
-    entries.update(found, listing.problem.is_none());
-    entries.directory_problem = listing.problem;
 }
 
 fn check_next(entries: &Mutex<Entries>) -> bool {
