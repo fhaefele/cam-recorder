@@ -6,9 +6,14 @@
 use std::{
     fs::{self, File},
     io,
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt},
+    },
     path::{Path, PathBuf},
-    process, thread,
+    process,
+    sync::{Arc, mpsc},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -24,18 +29,73 @@ const FREE_LOOKS: usize = 10;
 ///
 /// `None` if there are none, or if the driver does not tell.
 pub(crate) fn others(file: &File, device: &Path) -> Option<String> {
-    let count = driver_count(file)?;
-    // At least this supervisor would count.
-    read(&count).ok().filter(|&users| users > 0)?;
+    let free = exclusive(file).ok()?;
+    (!free).then(|| names(device))
+}
+
+/// Only the device which was locked at startup may be used for recovery.
+pub(crate) fn recheck(file: Arc<File>, device: PathBuf) -> io::Result<bool> {
+    within_limit(move || {
+        let free = exclusive(&file)?;
+        let locked = file.metadata()?;
+        let current = fs::metadata(device)?;
+        if (locked.dev(), locked.ino()) != (current.dev(), current.ino()) {
+            return Err(io::Error::other("the device file has changed"));
+        }
+        Ok(free)
+    })
+}
+
+/// The driver may block on any operation, even opening the file for a
+/// moment. A stalled worker keeps the lock and can never authorize a restart.
+fn within_limit(check: impl FnOnce() -> io::Result<bool> + Send + 'static) -> io::Result<bool> {
+    let deadline = Instant::now() + 2 * PATIENCE;
+    let (answer, result) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("check board users".into())
+        .spawn(move || {
+            let _ = answer.send(check());
+        })?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match result.recv_timeout(remaining) {
+        Ok(free) if Instant::now() < deadline => free,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("the check stopped unexpectedly"))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "no answer within one second",
+        )),
+    }
+}
+
+/// A regular file stands in for the device in the simulator. On a real
+/// board the driver must at least count this supervisor.
+fn exclusive(file: &File) -> io::Result<bool> {
+    let locked = file.metadata()?;
+    if locked.is_file() {
+        return Ok(true);
+    }
+    if !locked.file_type().is_char_device() {
+        return Err(io::Error::other("expected a frame grabber device"));
+    }
+    let count = driver_count(locked.rdev());
+    if read(&count)? == 0 {
+        return Err(io::Error::other(
+            "the driver does not count the locked device",
+        ));
+    }
+    // Measure the share of the locked device, even if its path is replaced
+    // while we are checking it. Duplication would not count as another open.
+    let locked_path = format!("/proc/self/fd/{}", file.as_raw_fd());
     let begin = Instant::now();
-    let is_free = is_free(
-        || look(|| read(&count), || File::open(device)),
+    Ok(is_free(
+        || look(|| read(&count), || File::open(&locked_path)),
         || {
             thread::sleep(PAUSE);
             begin.elapsed()
         },
-    );
-    (!is_free).then(|| names(device))
+    ))
 }
 
 /// `pause` returns the time since the beginning.
@@ -44,11 +104,11 @@ fn is_free(mut look: impl FnMut() -> Look, mut pause: impl FnMut() -> Duration) 
     let mut waited = Duration::ZERO;
     // Whoever opens the board during a look makes one opening seem to count more.
     let mut one = u64::MAX;
-    loop {
+    while waited <= 2 * PATIENCE {
         match look() {
             Look::Clear { users, added } => {
                 one = one.min(added);
-                if users <= one {
+                if users == one {
                     free += 1;
                 } else if waited > PATIENCE {
                     return false;
@@ -57,7 +117,6 @@ fn is_free(mut look: impl FnMut() -> Look, mut pause: impl FnMut() -> Duration) 
                 }
             }
             // The last other one may just have left.
-            Look::Unclear if waited > 2 * PATIENCE => return false,
             Look::Unclear => free = 0,
         }
         if free == FREE_LOOKS {
@@ -65,18 +124,14 @@ fn is_free(mut look: impl FnMut() -> Look, mut pause: impl FnMut() -> Duration) 
         }
         waited = pause();
     }
+    false
 }
 
 /// Where the kernel tells how often the driver of a device is in use.
-fn driver_count(file: &File) -> Option<PathBuf> {
-    let metadata = file.metadata().ok()?;
-    if !metadata.file_type().is_char_device() {
-        return None;
-    }
-    let number = metadata.rdev();
+fn driver_count(number: u64) -> PathBuf {
     let (major, minor) = (libc::major(number), libc::minor(number));
     let driver = format!("/sys/dev/char/{major}:{minor}/device/driver/module/refcnt");
-    Some(driver.into())
+    driver.into()
 }
 
 fn read(count: &Path) -> io::Result<u64> {
@@ -103,10 +158,12 @@ fn look<T>(count: impl Fn() -> io::Result<u64>, open: impl FnOnce() -> io::Resul
         Ok((before, with_it, count()?))
     };
     match counts() {
-        Ok((users, with_it, after)) if users == after && with_it > users => Look::Clear {
-            users,
-            added: with_it - users,
-        },
+        Ok((users, with_it, after)) if users > 0 && users == after && with_it > users => {
+            Look::Clear {
+                users,
+                added: with_it - users,
+            }
+        }
         _ => Look::Unclear,
     }
 }
@@ -163,7 +220,7 @@ mod tests {
     #[test]
     fn a_change_in_the_meantime_tells_nothing() {
         // Another one comes, which looks like a higher count for each, or the last leaves.
-        for counts in [[4, 8, 6], [2, 6, 4], [4, 4, 2], [4, 6, 2]] {
+        for counts in [[0, 2, 0], [4, 8, 6], [2, 6, 4], [4, 4, 2], [4, 6, 2]] {
             assert_eq!(look_at(counts), Look::Unclear, "{counts:?}");
         }
         let failed = || Err::<(), _>(io::Error::other("too many open files"));
@@ -240,6 +297,31 @@ mod tests {
         is_named(&format!("sleep (process {})", other.id()));
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    #[test]
+    fn a_stalled_recheck_cannot_authorize_recovery_later() {
+        let (resume, wait) = mpsc::channel();
+        let failed = within_limit(move || {
+            let _ = wait.recv();
+            Ok(true)
+        })
+        .unwrap_err();
+        assert_eq!(failed.kind(), io::ErrorKind::TimedOut);
+        let _ = resume.send(());
+    }
+
+    #[test]
+    fn occasional_clear_counts_cannot_keep_the_check_running() {
+        let alternating = [FREE, Look::Unclear].repeat(100);
+        assert_eq!(decide(&alternating, FREE), (false, 2 * PATIENCE + PAUSE));
+    }
+
+    #[test]
+    fn a_missing_driver_count_prevents_recovery() {
+        let path = Path::new("/dev/null");
+        let file = File::open(path).unwrap();
+        assert!(recheck(Arc::new(file), path.to_owned()).is_err());
     }
 
     #[test]

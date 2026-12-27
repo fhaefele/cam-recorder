@@ -64,7 +64,7 @@ impl CleanUp {
         let thread = thread::Builder::new().name("camera cleanup".to_owned());
         thread
             .spawn(move || {
-                let (mut end, stuck) = clean_up(&program, &limits, &device);
+                let (mut end, stuck) = run(&program, &limits, &device);
                 end.launch = launch;
                 (end, stuck)
             })
@@ -84,7 +84,7 @@ impl CleanUp {
     }
 }
 
-fn clean_up(
+pub(super) fn run(
     program: &CameraProgram,
     limits: &Limits,
     device: &Arc<File>,
