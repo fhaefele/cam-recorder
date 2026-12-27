@@ -59,6 +59,8 @@ pub struct State {
     /// The counters of each camera, of which `None` cannot be read. A camera that is not
     /// here does not answer.
     pub link_errors: BTreeMap<u32, Vec<(&'static str, Option<u64>)>>,
+    /// The board rounds the width of the pulses to steps of this length.
+    pub pulse_width_step_us: Option<f64>,
     /// The output for the pulses does not go to ground any more.
     pub trigger_output_stays: bool,
     pub closed: bool,
@@ -157,6 +159,7 @@ impl Fake {
             acquiring: BTreeMap::new(),
             counts: BTreeMap::new(),
             link_errors: BTreeMap::new(),
+            pulse_width_step_us: None,
             trigger_output_stays: false,
             closed: false,
         })));
@@ -359,7 +362,14 @@ impl FrameGrabber for Fake {
         if self.state().stays(name) && requested == ground() {
             return Err(not_grounded());
         }
-        let value = reading(value);
+        let mut value = reading(value);
+        let any: &mut dyn Any = &mut value;
+        if name == p::PULSE_GENERATOR_WIDTH.name()
+            && let Some(width) = any.downcast_mut::<f64>()
+            && let Some(step) = self.state().pulse_width_step_us
+        {
+            *width = (*width / step).round() * step;
+        }
         let actual = match trouble {
             Some(_) => other(&value),
             None => value,

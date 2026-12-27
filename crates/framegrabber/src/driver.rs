@@ -54,7 +54,12 @@ impl<I: Installation> CameraDriver for Driver<I> {
     const LONGEST_OPENING: Duration = BOARD_AND_CAMERAS.saturating_add(gpio_bank::LONGEST_READ);
 
     fn open(self, request: &OpenRequest) -> Result<(Self::Cameras, Opened), OpenFailure> {
-        check_pulse(&request.hardware).map_err(|error| OpenFailure {
+        let Hardware {
+            pulse_width_us,
+            frame_rate_hz,
+            ..
+        } = request.hardware;
+        check_pulse(pulse_width_us, frame_rate_hz).map_err(|error| OpenFailure {
             error,
             released: None,
         })?;
@@ -145,6 +150,8 @@ impl<I: Installation> Driver<I> {
         let all: Vec<_> = cameras.iter().map(|&(_, camera)| camera).collect();
         let applied = configuration::apply(grabber, hardware, format, &all, source);
         let applied = applied.map_err(library)?;
+        // The board rounds the width, which can make it as long as the period.
+        check_pulse(applied.pulse_width_us, applied.frame_rate_hz)?;
         // The generators of the other cameras run idle, and nobody asks about them.
         grabber
             .count_missed_events(triggering.channel)
@@ -234,18 +241,18 @@ fn check_reference(grabber: &impl FrameGrabber, channels: &Channels) -> Result<(
 }
 
 /// Two pulses without a pause between them would be one for the cameras.
-fn check_pulse(hardware: &Hardware) -> Result<(), CameraError> {
+fn check_pulse(pulse_width_us: f64, frame_rate_hz: f64) -> Result<(), CameraError> {
     let limit = TimingLimit {
         field: "hardware.pulse_width_us".to_owned(),
-        actual_us: hardware.pulse_width_us,
-        frame_period_us: 1e6 / hardware.frame_rate_hz,
+        actual_us: pulse_width_us,
+        frame_period_us: 1e6 / frame_rate_hz,
     };
     if limit.is_met() {
         return Ok(());
     }
     Err(CameraError::failed(format_args!(
-        "{} of {} must be shorter than the time between two frames, which is {:.1} us at {} Hz",
-        limit.field, limit.actual_us, limit.frame_period_us, hardware.frame_rate_hz
+        "{} of {} must be shorter than the time between two frames, which is {:.1} us at {frame_rate_hz} Hz",
+        limit.field, limit.actual_us, limit.frame_period_us
     )))
 }
 

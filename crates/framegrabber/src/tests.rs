@@ -359,6 +359,26 @@ fn a_pulse_that_fills_the_time_between_two_frames_is_refused_before_the_board_is
 }
 
 #[test]
+fn a_pulse_that_the_board_rounds_to_the_time_between_two_frames_is_refused() {
+    for (width, is_refused) in [(4999.9968, false), (4999.999, true)] {
+        let fake = Fake::new(&SERIALS);
+        fake.state().pulse_width_step_us = Some(0.0032);
+        let mut request = request();
+        request.hardware.frame_rate_hz = 200.0;
+        request.hardware.pulse_width_us = width;
+        let opening = Driver::new(fake.clone()).open(&request);
+        assert_eq!(opening.is_err(), is_refused, "{width}");
+        if is_refused {
+            let failure = error(opening);
+            let text = failure.error.to_string();
+            assert!(text.contains("5000.0 us at 200 Hz"), "{text}");
+            assert!(failure.released.unwrap().outputs_are_safe());
+            assert!(fake.is_given_back());
+        }
+    }
+}
+
+#[test]
 fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
     for (connection, expected) in [
         (
