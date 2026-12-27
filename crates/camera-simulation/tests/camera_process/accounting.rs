@@ -100,7 +100,7 @@ impl Seen {
             }
             FromCameras::Fault(fault) => assert!(self.fault.replace(fault).is_none()),
             FromCameras::Stopped(end) => self.end = Some(end.unwrap()),
-            FromCameras::Counters(_) | FromCameras::Pulses(_) => {}
+            FromCameras::Counters(_) | FromCameras::Pulses(_) | FromCameras::LinkErrors(_) => {}
             other => panic!("unexpected {other:?}"),
         }
     }

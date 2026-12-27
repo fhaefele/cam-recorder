@@ -9,13 +9,15 @@ use std::{
 };
 
 use cam_recorder_camera_process::{
-    CLEAN_UP_LIMIT, ENDING_LIMIT, HELLO_LIMIT, OPENING_LIMIT, READING_LIMIT,
+    CLEAN_UP_LIMIT, CameraDriver, ENDING_LIMIT, HELLO_LIMIT, READING_LIMIT,
 };
 use cam_recorder_camera_protocol::{
     ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, VERSION, encode,
     send_all,
 };
-use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
+use cam_recorder_camera_simulation::{
+    Fault, Incident, PlannedFault, Script, SimulatedDriver, Step,
+};
 use cam_recorder_model::CameraName::Camera2;
 use rustix::{
     io::ioctl_fionread,
@@ -29,6 +31,7 @@ use crate::{
 };
 
 const FOREVER: Duration = Duration::from_secs(1000);
+const OPENING_LIMIT: Duration = SimulatedDriver::LONGEST_OPENING;
 const TAKE_IMAGE: Step = Step::TakeImage {
     camera: Camera2,
     pulse: 3,
@@ -412,6 +415,7 @@ fn a_recorder_that_dies_during_the_opening_leaves_the_board_safe() {
             assert_eq!(recorder.reason(), Some(reason));
             assert!(begin.elapsed() < OPENING_LIMIT + ENDING_LIMIT + PATIENCE);
             let is_open = reason == ExitReason::RecorderGone;
+            assert!(is_open || begin.elapsed() >= OPENING_LIMIT);
             assert_eq!(bench.board().is_safe(), is_open);
             assert_eq!(bench.board().closed, is_open);
         },
@@ -593,22 +597,29 @@ fn a_program_that_does_not_know_the_request_still_says_its_version() {
 /// gets more time.
 #[test]
 fn a_close_that_hangs_with_an_output_on_ends_soon() {
-    let bench = Bench::new();
-    let refuse = Fault::Fail("stays high".to_owned());
-    let mut recorder = Recorder::start(Script {
-        faults: vec![
-            PlannedFault::new(Step::LowerAcknowledgement, refuse).times(u32::MAX),
-            PlannedFault::new(Step::Close, Fault::Hang),
-        ],
-        ..bench.script()
-    });
-    recorder.open(&request(2));
-    recorder.raise_acknowledgement(FOREVER);
-    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
-    let begin = Instant::now();
-    recorder.send(ToCameras::Close);
-    assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
-    assert!(begin.elapsed() < OPENING_LIMIT / 2, "{:?}", begin.elapsed());
+    at_once(
+        [Step::LowerAcknowledgement, Step::GroundTriggerOutput],
+        |step| {
+            let bench = Bench::new();
+            let refuse = Fault::Fail("stays high".to_owned());
+            let script = Script {
+                faults: vec![
+                    PlannedFault::new(step, refuse).times(u32::MAX),
+                    PlannedFault::new(Step::Close, Fault::Hang),
+                ],
+                ..bench.script()
+            };
+            let mut recorder = all_on(&bench, script);
+            let begin = Instant::now();
+            recorder.send(ToCameras::Close);
+            assert_eq!(
+                recorder.reason(),
+                Some(ExitReason::OutputsUnknown),
+                "{step:?}"
+            );
+            assert!(begin.elapsed() < OPENING_LIMIT / 2, "{:?}", begin.elapsed());
+        },
+    );
 }
 
 #[test]

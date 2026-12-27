@@ -33,6 +33,9 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 /// the note of it.
 const PULSES_WITHOUT_WRAP: f64 = 65_000.0;
 const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
+/// Why the pulses do not start if the cameras are too slow to tell that no image comes.
+pub const IMAGES_UNKNOWN: &str = "it is not known whether images still arrive before the pulses, \
+     because a call to the cameras did not return in time";
 /// How long a start waits at most for the first images.
 const FIRST_IMAGES_LIMIT: Duration = Duration::from_secs(1);
 /// How long the threads of a capture have at least to end. They notice it within
@@ -130,17 +133,31 @@ impl Delivered {
     }
 }
 
+/// All images of the capture at one moment.
+#[derive(Debug)]
+struct Images {
+    /// Before the first camera was asked. An image that came later can be missing here.
+    began: Instant,
+    /// In the driver.
+    waiting: BTreeMap<CameraName, Result<u64, CameraError>>,
+    taken: BTreeMap<CameraName, Delivered>,
+    /// See [`Sent::is_uncertain`].
+    is_uncertain: bool,
+    /// Whether every image that the driver had given away is in `taken`.
+    has_all: bool,
+}
+
 /// One reading of all counts.
 #[derive(Debug)]
 struct Counts {
-    /// Before the first camera was asked. An image that came later can be missing here.
+    /// See [`Images::began`].
     began: Instant,
     reading: BoundaryReading,
     /// Whether each camera has made as many images as pulses came.
     all_answered: bool,
     /// See [`Sent::is_uncertain`].
     is_uncertain: bool,
-    /// Whether every image that the driver had given away is in the reading.
+    /// See [`Images::has_all`].
     has_all: bool,
 }
 
@@ -270,6 +287,30 @@ impl<C: Cameras> Capture<C> {
 
     fn read_counts(&self) -> Counts {
         self.context.read_counts(false, || self.has_call_returned())
+    }
+
+    /// Whether an image has come. The boundaries read the pulses last, which can take long, and
+    /// do not have an image that comes meanwhile.
+    ///
+    /// A call that has not returned yet may have one. That proves nothing on a busy computer,
+    /// so this asks again until it is known, and fails only after `limit`.
+    pub fn has_image(&self, limit: Duration) -> Result<bool, CameraError> {
+        let give_up = Instant::now() + limit;
+        loop {
+            self.check()?;
+            let images = self.context.read_images(false, || self.has_call_returned());
+            let is_taken = |camera: &Delivered| camera.reported + camera.in_hand > 0;
+            let mut has_come = images.taken.values().any(is_taken);
+            for waiting in images.waiting.into_values() {
+                has_come |= waiting? > 0;
+            }
+            if has_come || images.has_all {
+                return Ok(has_come);
+            }
+            if self.context.ending() || Instant::now() >= give_up {
+                return Err(CameraError::failed(IMAGES_UNKNOWN));
+            }
+        }
     }
 
     /// Waits until the call that was looking for an image has returned, but not for long.
@@ -483,26 +524,41 @@ impl<C: Cameras> Context<C> {
     }
 
     /// After the last reading nothing of this capture is sent any more. `has_all` is asked
-    /// after the driver, see [`Counts::has_all`].
-    fn read_counts(&self, is_last: bool, has_all: impl FnOnce() -> bool) -> Counts {
+    /// after the driver, see [`Images::has_all`].
+    fn read_images(&self, is_last: bool, has_all: impl FnOnce() -> bool) -> Images {
         // Images only move from the driver to this process, so reading in this
         // order can count one twice but cannot leave one out.
         let began = Instant::now();
         let cameras = self.names.iter();
         let waiting = cameras.map(|&camera| (camera, self.cameras.waiting_images(camera)));
-        let waiting: Vec<_> = waiting.collect();
+        let waiting = waiting.collect();
         let has_all = has_all();
-        let (delivered, is_uncertain) = {
-            let mut sent = self.sent();
-            sent.is_final |= is_last;
-            (sent.images.clone(), sent.is_uncertain)
-        };
+        let mut sent = self.sent();
+        sent.is_final |= is_last;
+        Images {
+            began,
+            waiting,
+            taken: sent.images.clone(),
+            is_uncertain: sent.is_uncertain,
+            has_all,
+        }
+    }
+
+    /// See [`Self::read_images`].
+    fn read_counts(&self, is_last: bool, has_all: impl FnOnce() -> bool) -> Counts {
+        let Images {
+            began,
+            waiting,
+            taken,
+            is_uncertain,
+            has_all,
+        } = self.read_images(is_last, has_all);
         let pulse_count = self.cameras.pulse_count();
         // Before the first pulse no image is expected.
         let pulses = self.pulses_until(&pulse_count);
         let mut all_answered = !is_uncertain && !self.can_have_wrapped();
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
-            let delivered = delivered[&camera];
+            let delivered = taken[&camera];
             let queued = waiting.map(|waiting| waiting + delivered.in_hand);
             if let Some(pulses) = pulses {
                 let lost = self.cameras.lost_images(camera);

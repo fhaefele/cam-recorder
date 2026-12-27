@@ -1,0 +1,112 @@
+//! Errors of the library in the words of the recorder.
+
+use std::collections::BTreeMap;
+
+use basler_framegrabber::{
+    Error,
+    parameter::{FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1},
+};
+use cam_recorder_camera_protocol::{CameraError, FailedImage, ImageStatus};
+use cam_recorder_model::CameraName;
+
+/// These belong to the whole board, whichever channel an error names.
+const FRONT_CONNECTOR: [&str; 3] = [
+    FRONT_INPUTS.name(),
+    FRONT_OUTPUT_0.name(),
+    FRONT_OUTPUT_1.name(),
+];
+
+/// The cameras by DMA channel, which is all that an error of the library names.
+#[derive(Clone, Debug, Default)]
+pub struct Channels(pub BTreeMap<u32, CameraName>);
+
+impl Channels {
+    pub fn all(&self) -> impl Iterator<Item = u32> {
+        self.0.keys().copied()
+    }
+
+    pub fn of(&self, camera: CameraName) -> Option<u32> {
+        let mut channels = self.0.iter();
+        channels.find_map(|(&channel, &name)| (name == camera).then_some(channel))
+    }
+
+    pub fn error(&self, error: Error) -> CameraError {
+        let camera = |channel: u32, parameter: &str| {
+            let is_board = FRONT_CONNECTOR.contains(&parameter);
+            self.0.get(&channel).copied().filter(|_| !is_board)
+        };
+        let owner =
+            |channel, parameter| camera(channel, parameter).map_or("board", CameraName::as_str);
+        match error {
+            Error::Readback {
+                channel,
+                parameter,
+                requested,
+                actual,
+                ..
+            } => CameraError::SettingDiffers {
+                camera: camera(channel, parameter),
+                setting: parameter.to_owned(),
+                requested: requested.to_string(),
+                actual: actual.to_string(),
+            },
+            Error::Rejected {
+                channel,
+                parameter,
+                requested,
+                fault,
+            } => CameraError::failed(format_args!(
+                "could not set {} parameter {parameter} to {requested}: {fault}",
+                owner(channel, parameter)
+            )),
+            Error::Unreadable {
+                channel,
+                parameter,
+                fault,
+            } => CameraError::failed(format_args!(
+                "could not read {} parameter {parameter}: {fault}",
+                owner(channel, parameter)
+            )),
+            Error::MissingCameras { missing, .. } => CameraError::CamerasMissing { missing },
+            other => CameraError::failed(self.name_channels(other.to_string())),
+        }
+    }
+
+    /// The facts of an image that the library could not deliver.
+    pub fn failed_image(&self, error: Error) -> FailedImage {
+        let (number, status, error_code) = image_facts(&error);
+        FailedImage {
+            number,
+            status,
+            error_code,
+            error: self.error(error),
+        }
+    }
+
+    /// The other texts name a camera only by its channel.
+    fn name_channels(&self, mut text: String) -> String {
+        for (channel, camera) in &self.0 {
+            text = text.replace(
+                &format!("DMA channel {channel}"),
+                &format!("{camera} (DMA channel {channel})"),
+            );
+        }
+        text
+    }
+}
+
+fn image_facts(error: &Error) -> (Option<u64>, ImageStatus, Option<i32>) {
+    match error {
+        Error::TransferSize { number, .. } => (Some(*number), ImageStatus::Incomplete, None),
+        Error::MissingTimestamp { number, .. } => (Some(*number), ImageStatus::FailedBuffer, None),
+        Error::Discontinuity { actual, .. } => (Some(*actual), ImageStatus::FailedBuffer, None),
+        Error::Driver { fault, .. } | Error::BufferNotReturned { fault, .. } => {
+            (None, ImageStatus::FailedBuffer, Some(fault.code))
+        }
+        Error::BoardUnusable { cause }
+        | Error::Cleanup {
+            cause: Some(cause), ..
+        } => image_facts(cause),
+        _ => (None, ImageStatus::FailedBuffer, None),
+    }
+}

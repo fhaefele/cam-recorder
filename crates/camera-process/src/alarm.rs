@@ -23,11 +23,6 @@ use crate::{outbox::Outbox, outputs::Outputs, session::Work};
 /// giving the board back, which prevents the driver from freeing memory that the
 /// board still writes to.
 pub const ENDING_LIMIT: Duration = Duration::from_secs(2);
-/// How much longer it may take while the board is being opened.
-///
-/// Looking for cameras takes seconds and cannot be interrupted. Opening stops the
-/// pulses that an earlier process may have left, so it is worth waiting for.
-pub const OPENING_LIMIT: Duration = Duration::from_secs(10);
 
 /// How often the watch looks whether the recorder reads.
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -98,6 +93,10 @@ pub struct Sources {
 /// signal at the death of the parent, `PR_SET_PDEATHSIG`, is not used. It is sent
 /// when the thread ends that started this process, which need not be its end.
 ///
+/// While the board is being opened the process may live for `longest_opening` more. That
+/// cannot be interrupted, and it stops the pulses that an earlier process may have left,
+/// so it is worth waiting for.
+///
 /// This thread calls nothing that can block, so that the limit always holds.
 pub fn watch(
     sources: &Sources,
@@ -105,6 +104,7 @@ pub fn watch(
     out: &Outbox,
     outputs: &Outputs,
     work: &Sender<Work>,
+    longest_opening: Duration,
 ) -> ! {
     let interval = Timespec {
         tv_sec: 0,
@@ -135,7 +135,7 @@ pub fn watch(
     let mut opened = raised;
     while opened.elapsed() < ENDING_LIMIT {
         thread::sleep(CHECK_INTERVAL);
-        if outputs.is_opening() && raised.elapsed() < OPENING_LIMIT {
+        if outputs.is_opening() && raised.elapsed() < longest_opening {
             opened = Instant::now();
         }
     }

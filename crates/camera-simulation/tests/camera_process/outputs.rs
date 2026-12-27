@@ -84,15 +84,36 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
         camera,
         after: Duration::ZERO,
     };
-    for (incidents, expected) in [
-        (vec![stray(Camera2)], missing),
+    let later = |camera| Incident::StrayImage {
+        camera,
+        after: Duration::from_millis(100),
+    };
+    let step = Step::ReadLinkErrors { camera: Camera1 };
+    let slow = PlannedFault::new(step, Fault::Slow(Duration::from_millis(250)));
+    // The third one belongs to the first reading of all counts, and the fourth to the last.
+    let slow_count = PlannedFault::new(
+        Step::ReadPulseCount,
+        Fault::Slow(Duration::from_millis(250)),
+    );
+    let slow_count = slow_count.after(3).times(1);
+    for (incidents, faults, expected) in [
+        (vec![stray(Camera2)], vec![], missing),
         // Together they look like the first group.
-        (vec![stray(Camera1), stray(Camera2)], not_quiet),
-        (vec![Incident::ForeignPulses], not_quiet),
+        (vec![stray(Camera1), stray(Camera2)], vec![], not_quiet),
+        (vec![Incident::ForeignPulses], vec![], not_quiet),
+        // While the counters of the connections are read.
+        (vec![later(Camera1), later(Camera2)], vec![slow], not_quiet),
+        // While the pulses are counted for the last time.
+        (
+            vec![later(Camera1), later(Camera2)],
+            vec![slow_count],
+            not_quiet,
+        ),
     ] {
         let bench = Bench::new();
         let mut recorder = Recorder::start(Script {
             incidents,
+            faults,
             ..bench.script()
         });
         let pool = recorder.capture(&request(2), 4, start);
@@ -143,6 +164,59 @@ fn an_image_before_the_pulses_that_is_being_taken_is_an_error_of_the_start() {
     assert!(!bench.board().log.contains(&"pulses on".to_owned()));
 }
 
+/// On a busy computer the thread that takes the images can be held up. The call begins while the
+/// pulses are counted for the last time, and returns after that.
+#[test]
+fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
+    let ms = Duration::from_millis;
+    let camera = Camera1;
+    // The fourth reading is the last one before the pulses.
+    let slow_count = PlannedFault::new(Step::ReadPulseCount, Fault::Slow(ms(500)));
+    let slow_count = slow_count.after(3).times(1);
+    // Each of these calls takes 5 ms.
+    let wait = |calls_before, time| {
+        let step = Step::WaitImage { camera, taken: 0 };
+        let slow = PlannedFault::new(step, Fault::Slow(time));
+        slow.after(calls_before).times(1)
+    };
+    let take = Step::TakeImage { camera, pulse: 0 };
+    let take = PlannedFault::new(take, Fault::Slow(ms(700)));
+    let stray = Incident::StrayImage {
+        camera,
+        after: ms(350),
+    };
+    let arrives = "images or pulses arrive although the generator is stopped";
+    let unknown = "it is not known whether images still arrive before the pulses, because a call \
+                   to the cameras did not return in time";
+    for (incidents, late, expected) in [
+        (vec![], wait(60, ms(700)), None),
+        (vec![stray], take, Some(arrives)),
+        (vec![], wait(60, ms(2500)), Some(unknown)),
+        // Already the first readings do not become complete.
+        (vec![], wait(0, ms(2500)), Some(unknown)),
+    ] {
+        let bench = Bench::new();
+        let mut recorder = Recorder::start(Script {
+            incidents,
+            faults: vec![slow_count.clone(), late],
+            ..bench.script()
+        });
+        let _pool = recorder.default_capture(&request(2));
+        let error = loop {
+            match recorder.next() {
+                FromCameras::Started(started) => break started.err(),
+                FromCameras::Group(_) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let error = error.map(|error| error.to_string());
+        assert_eq!(error.as_deref(), expected);
+        let has_pulses = bench.board().log.contains(&"pulses on".to_owned());
+        assert_eq!(has_pulses, expected.is_none());
+        close(recorder);
+    }
+}
+
 /// The board was opened, so what an earlier process left on is off.
 #[test]
 fn a_missing_camera_does_not_leave_the_outputs_on() {
@@ -180,7 +254,7 @@ fn pulses_that_run_after_a_failed_start_are_stopped() {
     assert!(!board.pulses_running);
     // Everything is known again, so the session goes on.
     recorder.send(ToCameras::Start(START));
-    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    recorder.wait_until_started();
     close(recorder);
 }
 
@@ -199,7 +273,7 @@ fn a_capture_that_fails_while_the_pulses_start_is_an_error_of_the_start() {
     assert_eq!(start_error(&mut recorder), "no image");
     let board = bench.board();
     assert!(board.log.contains(&"pulses on".to_owned()));
-    assert!(board.is_safe());
+    assert!(!board.pulses_running);
     close(recorder);
 }
 
@@ -236,7 +310,7 @@ fn pulses_that_cannot_be_stopped_end_the_process_with_that_reason() {
     let bench = Bench::new();
     let mut recorder = with_faults(&bench, [stuck]);
     let _pool = recorder.default_capture(&request(2));
-    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    recorder.wait_until_started();
     recorder.send(ToCameras::Stop(STOP));
     let messages = recorder.until_end();
     let end = messages.into_iter().find_map(|message| match message {
@@ -319,7 +393,7 @@ fn an_acknowledgement_raised_without_a_readback_is_lowered_at_once() {
         lowered,
         FromCameras::AcknowledgementLowered(Ok(_))
     ));
-    assert!(bench.board().is_safe());
+    assert!(!bench.board().acknowledgement_high);
     close(recorder);
 }
 
@@ -357,8 +431,8 @@ fn every_pulse_is_lowered_once_and_by_its_own_end() {
     recorder.send(ToCameras::Close);
     let mut rest = recorder.until_end();
     rest.retain(|message| {
-        use FromCameras::{Closed, Counters, Pulses};
-        !matches!(message, Counters(_) | Pulses(_) | Closed(_))
+        use FromCameras::{Closed, Counters, LinkErrors, Pulses};
+        !matches!(message, Counters(_) | Pulses(_) | LinkErrors(_) | Closed(_))
     });
     note(rest);
     assert_eq!(acknowledgements, ["raised", "lowered"].repeat(3));
@@ -478,7 +552,7 @@ fn closing_lowers_the_acknowledgement_whatever_the_acquisition_does() {
         let bench = Bench::new();
         let mut recorder = with_faults(&bench, hang());
         let _pool = recorder.default_capture(&request(2));
-        while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+        recorder.wait_until_started();
         recorder.raise_acknowledgement(FOREVER);
         bench.wait_for_board("a high output", |board| board.acknowledgement_high);
         if stop_first {

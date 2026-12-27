@@ -11,17 +11,19 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, CaptureStart, Deliveries, ExitReason, FromCameras, MOST_IMAGE_BYTES,
-    MessageReader, OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture,
-    StopCapture, ToCameras,
+    CameraError, CaptureEnd, CaptureStart, Deliveries, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
+    LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading,
+    QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
+use cam_recorder_model::CameraName;
 
 use crate::{
     CameraDriver, Cameras, OpenFailure,
     acknowledgement::Command,
     alarm::Alarm,
-    capture::{Capture, LastCounts},
+    capture::{Capture, IMAGES_UNKNOWN, LastCounts},
+    link_errors::{self, AllCounts, LinkErrorCounts},
     outbox::Outbox,
     outputs::{NotOn, Output, Outputs},
     slots::Slots,
@@ -29,7 +31,8 @@ use crate::{
 
 /// How long the last messages may take to reach the system after an alarm.
 const FLUSH_LIMIT: Duration = Duration::from_secs(1);
-/// How long images may still arrive before the pulses of a capture start.
+/// How long images may still arrive before the pulses of a capture start, and how long it may
+/// take after that until it is known that none came.
 const BASELINE_LIMIT: Duration = Duration::from_secs(1);
 
 /// What the main thread does, in the order it was asked.
@@ -193,6 +196,10 @@ struct Open<C: Cameras> {
     shortest_quiet: Duration,
     shortest_group_limit: Duration,
     acquisition: Acquisition<C>,
+    /// Read before the pulses of the last capture.
+    link_errors: AllCounts,
+    /// The last reading of them, which can still be under way.
+    reading_link_errors: Option<JoinHandle<()>>,
 }
 
 /// What the cameras do, as far as a start and a stop are concerned.
@@ -228,7 +235,23 @@ impl<D: CameraDriver> Session<D> {
                 Work::StartDuringStop => FromCameras::Started(Err(not_now(
                     "the request to stop the capture before has no answer yet",
                 ))),
-                Work::Stop(request) => FromCameras::Stopped(self.stop(request)),
+                Work::Stop(request) => {
+                    let end = self.stop(request);
+                    // Counters can be read only while nothing crosses the connection.
+                    let is_silent = end.as_ref().ok().map(|end| {
+                        end.triggers_stopped.is_ok()
+                            && end.boundaries.is_none_on_its_way
+                            && end.acquisition_stopped.is_ok()
+                    });
+                    self.shared.out.send(FromCameras::Stopped(end));
+                    match (is_silent, &mut self.state) {
+                        (Some(is_silent), State::Open(open)) => {
+                            let errors = open.link_errors_since_start(&self.shared.out, is_silent);
+                            FromCameras::LinkErrors(errors)
+                        }
+                        _ => continue,
+                    }
+                }
                 Work::ReturnPool => FromCameras::PoolReturned {
                     handover: self.shared.slots.handover(),
                     result: self.return_pool(),
@@ -278,6 +301,8 @@ impl<D: CameraDriver> Session<D> {
                     shortest_quiet: opened.shortest_quiet(),
                     shortest_group_limit: opened.shortest_group_limit(),
                     acquisition: Acquisition::Stopped,
+                    link_errors: BTreeMap::new(),
+                    reading_link_errors: None,
                 });
                 Ok(opened)
             }
@@ -405,6 +430,7 @@ impl<D: CameraDriver> Session<D> {
             capture.expect_silence();
         }
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
+        let grounded = outputs.turn_off(Output::ExportedPulses).map(drop);
         let acquisition = open.abandon_capture();
         if let Some(thread) = self.acknowledgement.take() {
             let _ = thread.join();
@@ -425,11 +451,27 @@ impl<D: CameraDriver> Session<D> {
         };
         let released = cameras.close();
         Some(ReleaseReport {
-            triggers_stopped,
+            triggers_stopped: triggers_stopped.and(grounded),
             acknowledgement_low,
             released: acquisition.and(released),
         })
     }
+}
+
+/// Why the pulses cannot start after these readings, or after an image that came later.
+fn not_quiet(boundaries: &QuietBoundaries) -> CameraError {
+    if let Some(error) = boundaries.failure() {
+        return error.clone();
+    }
+    let QuietBoundaries { earlier, later, .. } = boundaries;
+    let has_come = |camera: &Deliveries| camera.received > 0 || camera.queued != Ok(0);
+    let is_arriving = later.cameras.values().any(has_come)
+        || earlier.as_ref().is_some_and(|earlier| earlier != later);
+    CameraError::failed(if boundaries.is_complete || is_arriving {
+        "images or pulses arrive although the generator is stopped"
+    } else {
+        IMAGES_UNKNOWN
+    })
 }
 
 impl<C: Cameras> Open<C> {
@@ -441,6 +483,11 @@ impl<C: Cameras> Open<C> {
         pool: Arc<CameraPool>,
         request: StartCapture,
     ) -> Result<(), CameraError> {
+        // It would send its commands while the pulses come.
+        if let Some(reading) = self.reading_link_errors.take() {
+            // A panic has raised the alarm already.
+            let _ = reading.join();
+        }
         self.cameras.start_acquisition()?;
         let capture = Capture::start(&self.cameras, shared, pool, self.frame_rate_hz, request);
         let capture = Box::new(capture.map_err(CameraError::failed)?);
@@ -448,16 +495,18 @@ impl<C: Cameras> Open<C> {
         let Acquisition::Captured(capture) = &self.acquisition else {
             unreachable!("it was assigned just now");
         };
+        // This can take long, so it comes before the proof that no image arrives.
+        let cameras = self.layout.iter().flat_map(SlotLayout::shapes);
+        self.link_errors = cameras
+            .map(|(camera, _)| (camera, self.cameras.link_errors(camera)))
+            .collect();
         let limit = BASELINE_LIMIT.max(2 * request.quiet);
         let boundaries = capture.boundaries(limit);
         // It must not go on without somebody who takes the images.
         capture.check()?;
         // The recorder would take an image from before the pulses for the first one.
-        let any_image = |camera: &Deliveries| camera.received != 0;
-        if !boundaries.settled() || boundaries.later.cameras.values().any(any_image) {
-            let arriving = "images or pulses arrive although the generator is stopped";
-            let error = boundaries.failure().cloned();
-            return Err(error.unwrap_or_else(|| CameraError::failed(arriving)));
+        if !boundaries.settled() || capture.has_image(BASELINE_LIMIT)? {
+            return Err(not_quiet(&boundaries));
         }
         let still_on = |error: CameraError, off: Result<_, CameraError>| match off {
             Ok(_) => error,
@@ -480,6 +529,33 @@ impl<C: Cameras> Open<C> {
                 })
             })
             .map_err(|error| still_on(error, shared.outputs.turn_off(Output::Pulses)))
+    }
+
+    /// Reads nothing unless the connection `is_silent`.
+    fn link_errors_since_start(
+        &mut self,
+        out: &Outbox,
+        is_silent: bool,
+    ) -> BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>> {
+        let names = self.link_errors.keys().copied().collect();
+        let mut later = if is_silent {
+            let give_up = Instant::now() + LINK_ERRORS_LIMIT;
+            // A crash of the reading must not take the counts of the stop with it.
+            out.flush(Some(LINK_ERRORS_LIMIT));
+            let limit = give_up.saturating_duration_since(Instant::now());
+            let (counts, reading) = link_errors::read(&self.cameras, names, limit);
+            self.reading_link_errors = reading;
+            counts
+        } else {
+            BTreeMap::new()
+        };
+        let errors = |(&camera, earlier): (&CameraName, &Result<LinkErrorCounts, CameraError>)| {
+            let later = later.remove(&camera).unwrap_or_else(|| {
+                Err(not_now("pulses or images may still have been on their way"))
+            });
+            (camera, link_errors::between(earlier.clone(), later))
+        };
+        self.link_errors.iter().map(errors).collect()
     }
 
     /// Ends a capture whose counts nobody needs, and the acquisition.
