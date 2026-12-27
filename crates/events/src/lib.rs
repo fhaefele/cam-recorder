@@ -24,59 +24,85 @@
 //! does not matter except for these rules. A session that breaks one of them
 //! contradicts itself or is not proven, although its recordings may be good.
 //!
+//! But not every broken rule is noticed. Two cases are dangerous:
+//!
+//! - **If a summary says valid although a frame was lost, and the fault is written
+//!   after `capture-complete` without naming the recording, a bad recording is
+//!   valid.** A fault after the last frame looks the same. So before the recorder
+//!   writes a summary, it has to read the counters once more after the last frame
+//!   and settle every fault that it knows by then: either the fault did not touch
+//!   the frames of the recording, or the summary is not valid.
+//! - If a fault is written before the `acquisition-stopped` of the acquisition
+//!   before, and that of its own does not repeat it, a session is a success that
+//!   did not recover from its last fault.
+//!
+//! Others are harmless, for example a `camera-timing` in the wrong acquisition. The
+//! test `session_orders.rs` lists them. It has an entry for each rule.
+//!
 //! The session:
 //!
-//! 1. `session-start` is the first event and `shutdown-complete` the last, after
-//!    all threads have written theirs. Its summary counts every request once.
+//! 1. `session-start` is the first event and `shutdown-complete` the last. The
+//!    summary of the session counts every request once.
 //! 2. Every event has the `acquisition_index` and the `configuration_revision`
 //!    that the lines before it lead to, not those of the moment at which
 //!    something happened. Only an event about a recording keeps the
 //!    `configuration_revision` and the `capture_acquisition_index` of its
-//!    request, and a rejected request can have older settings.
-//! 3. `startup` comes before the first request of an acquisition. After a recovery
-//!    it has the same cameras and the same window, unless `configuration-applied`
-//!    changed the window before.
-//! 4. `configuration-applied` comes while the cameras run, after the accepted
-//!    requests with the old settings and before those with the new ones.
-//! 5. If any camera was opened, `acquisition-stopped` comes before the end, and
-//!    after `front-gpio-startup`, `camera-timing` and `integrity-counters` of its
-//!    acquisition.
+//!    request, and a rejected request can have older settings. So a thread sets
+//!    both and queues the event in one step, under one lock, and in the same order
+//!    for the log and for [`RecordStatus`].
+//! 3. `startup` comes before the accepted requests of its acquisition. After a
+//!    recovery it has the same cameras and the same window as before.
+//! 4. `configuration-applied` comes after `startup`, and after a recovery also
+//!    after `recovery-complete`. It comes after the accepted requests with older
+//!    settings and before those with its own, and the revisions rise.
+//! 5. `acquisition-stopped` comes if any camera was opened. What needs the cameras
+//!    of an acquisition comes before it, and after the `recovery-restarting` that
+//!    begins the acquisition: `front-gpio-startup`, `startup`, `camera-timing`,
+//!    `integrity-counters`, `configuration-applied`, the accepted requests,
+//!    `recovery-history-ready`, `recovery-complete` and all faults. It repeats the
+//!    faults of its acquisition.
 //!
 //! A recording:
 //!
-//! 6. The accepted `request` is its first event. It comes before the Frame
-//!    Triggers stop. All recordings are in one directory that is always spelled
-//!    the same, each with an `.h5` name of its own.
+//! 6. The accepted `request` is its first event. All recordings are in one
+//!    directory that is always spelled the same, each with an `.h5` name of its
+//!    own.
 //! 7. `acknowledgement` command-issued and completed, `capture-complete`, the
 //!    segment summary and `writer-start` come once each, in any order, before
 //!    `writer-complete`. The verdict of `writer-complete` is that of the summary.
 //! 8. A capture that was cut off has neither `capture-complete` nor a summary. Its
 //!    result is `segment-incomplete`, with the path of the `.incomplete.h5` file.
-//! 9. `acknowledgement` completed comes for every request, also after low-failed
-//!    and if the capture was cut off, and before any result.
+//!    `segment-incomplete-queued` comes before it.
+//! 9. Both events of the `acknowledgement` come before any result, also after
+//!    low-failed and if the capture was cut off.
 //! 10. There is one result, and it is final. A writer that tries again reports
-//!     `writer-failure` only when it gives up. Only `capacity-released`,
-//!     `publication-continuity` and `publication-drained` can follow.
-//! 11. If a named fault or a low-failed `acknowledgement` speaks against a
-//!     recording, its summary is not valid, whichever of the two comes first.
+//!     `writer-failure` only when it gives up. After the result come only
+//!     `capacity-released`, `publication-continuity` and `publication-drained`,
+//!     and what speaks against a recording that is not valid.
+//! 11. The summary is not valid if anything speaks against the recording,
+//!     whichever of the two is written first: a fault that names it, a fault that
+//!     is written before its `capture-complete` or its request, or a low-failed
+//!     `acknowledgement`. So the summary is decided under the lock of rule 2.
 //!
-//! Faults:
+//! Faults. These are `integrity-fault`, `frame-loss` observed,
+//! `acquisition-stopped` if it has faults, and `shutdown-requested` if its reason
+//! is one:
 //!
-//! 12. A fault without a name, a `frame-loss` observed and an
-//!     `acquisition-stopped` with faults make the recording doubtful whose
-//!     `capture-complete` is still missing. So `capture-complete` comes before a
-//!     fault that happened after the last frame. A fault that spoiled a capture
-//!     and is found only after `capture-complete` names the recording.
-//! 13. Every fault comes before the `recovery-started` that is for it, and before
-//!     the `recovery-restarting` that ends its acquisition.
-//! 14. The steps of a recovery come in this order: `recovery-started`,
-//!     `acquisition-stopped`, `recovery-acquisition-stopped`,
-//!     `recovery-restarting`, `startup`, `recovery-history-ready` and
-//!     `recovery-complete`. The next acquisition writes nothing before
-//!     `recovery-restarting`. After a new fault, all steps come again.
-//! 15. `recovery-cancelled` comes only between `recovery-started` and
-//!     `recovery-complete`. If the operator stops the session after a fault and
-//!     before its recovery, the session has failed.
+//! 12. A fault spoils every recording of its acquisition whose request or
+//!     `capture-complete` comes after it, also if it names another one. So the
+//!     `capture-complete` of a good recording comes before the faults that
+//!     happened after its last frame. A fault that spoiled a capture and is found
+//!     only after its `capture-complete` names it.
+//! 13. The steps of a recovery come in this order: the first fault,
+//!     `recovery-started`, `recovery-acquisition-stopped`, `recovery-restarting`,
+//!     `startup`, `recovery-history-ready` and `recovery-complete`. The
+//!     `acquisition-stopped` comes before `recovery-acquisition-stopped`.
+//!     `recovery-retry` comes after the `front-gpio-startup` of the attempt that
+//!     it ends. After a new fault, all steps come again, after those that the
+//!     recovery before it still writes.
+//! 14. `recovery-cancelled` comes only after `recovery-started`, as the last step
+//!     of a recovery that is not complete. If the operator stops the session after
+//!     a fault and before its recovery, the session has failed.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod camera_output;

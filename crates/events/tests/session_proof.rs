@@ -807,6 +807,68 @@ fn a_fault_spoils_what_is_being_captured() {
     }
 }
 
+/// Of a recorder that does one thing or another right.
+type Session = fn([bool; 2]) -> Recorder;
+
+/// Broken rules that make something false a success, with the warning of the
+/// crate's documentation. Each is noticed if only one thing about it is right.
+const UNNOTICED: &[(&str, Session)] = &[
+    (
+        "If a summary says valid although a frame was lost, and the fault is written after \
+         `capture-complete` without naming the recording, a bad recording is valid.",
+        |[is_named, is_early]| {
+            let mut recorder = Recorder::new();
+            recorder.open();
+            let recording = recorder.accept();
+            recorder.capture(true);
+            if is_named {
+                recorder.emit_for(&recording, "integrity-fault", json!({}));
+            } else {
+                recorder.emit_unnamed_fault();
+            }
+            let next = ["frame-loss", "capture-complete"][usize::from(is_early)];
+            recorder.move_before("integrity-fault", next);
+            recorder.recover();
+            recorder.stop()
+        },
+    ),
+    (
+        "If a fault is written before the `acquisition-stopped` of the acquisition before, and \
+         that of its own does not repeat it, a session is a success that did not recover from \
+         its last fault.",
+        |[is_repeated, is_later]| {
+            let mut recorder = Recorder::new();
+            recorder.open();
+            recorder.fail();
+            recorder.emit_unnamed_fault();
+            if !is_later {
+                recorder.move_before("integrity-fault", "acquisition-stopped");
+            }
+            recorder.restart();
+            recorder.open();
+            recorder.close(is_repeated);
+            recorder.end_closed()
+        },
+    ),
+];
+
+#[test]
+fn the_documentation_warns_of_what_goes_unnoticed() {
+    let text = include_str!("../src/lib.rs")
+        .replace("//!", "")
+        .replace("**", "");
+    let text: Vec<_> = text.split_whitespace().collect();
+    let text = text.join(" ");
+    for (warning, session) in UNNOTICED {
+        assert!(text.contains(warning), "{warning}");
+        let judge = |right| judge_log(&session(right).events);
+        assert_eq!(judge([false, false]), Some(Outcome::Ok), "{warning}");
+        for right in [[true, false], [false, true], [true, true]] {
+            assert_eq!(judge(right), None, "{right:?}: {warning}");
+        }
+    }
+}
+
 /// An earlier recovery does not make it one that the operator could give up.
 #[test]
 fn a_fault_after_a_recovery_is_not_over() {
