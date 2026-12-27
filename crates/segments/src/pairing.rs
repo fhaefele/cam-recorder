@@ -1,6 +1,9 @@
 //! The only place that asks `cam-recorder-timing` about the pairing of frames.
 
-use crate::{AcquisitionStart, EndRefused, Frame, Group, NoFinalCounts, group::InvalidGroup};
+use crate::{
+    AcquisitionStart, EndRefused, Group, NoFinalCounts, Received,
+    group::{Facts, InvalidGroup, LastFrame},
+};
 use cam_recorder_events::{CorrespondenceFault, DeviceNanos, Fault, FaultEvidence, HostNanos};
 use cam_recorder_timing::{
     CaptureGroups, CaptureId, Contradiction, Delivery, FrameEvidence, GroupEvidence, OtherCapture,
@@ -120,11 +123,13 @@ impl Pairing {
     /// Judges the next group. The run counts every frame, also after its first
     /// fault. That fault is returned once.
     ///
-    /// `invalid` says why the group cannot follow the ones before it.
+    /// `invalid` says why the group cannot follow the ones before it, whose last frames
+    /// are `last_frames`.
     pub fn observe<H>(
         &mut self,
         group: &Group<H>,
         invalid: Option<&InvalidGroup>,
+        last_frames: &[LastFrame],
         camera_ids: &[String],
     ) -> Result<JudgedGroup, OtherCapture> {
         let had_fault = self.run().fault().is_some();
@@ -133,9 +138,12 @@ impl Pairing {
             Some(InvalidGroup::CameraCount { .. }) => &[],
             Some(InvalidGroup::ReceiveTime { .. }) | None => group.frames.as_slice(),
         };
-        let deliveries = frames.iter().map(|frame| {
-            frame.as_ref().map(|frame| Delivery {
-                number: frame.frame_id,
+        let deliveries = frames.iter().zip(last_frames).map(|(frame, last)| {
+            let frame = Facts::of(frame.as_ref()?);
+            Some(Delivery {
+                // An unknown number belongs to a lost image, which is reported anyway. Its
+                // frame counts nevertheless.
+                number: frame.frame_id.or(last.next_id()).unwrap_or_default(),
                 timestamp_ns: frame.timestamp_ns,
             })
         });
@@ -150,8 +158,13 @@ impl Pairing {
         // A frame that seems to have come too early could make a later reading prove a wrong
         // group. After the latest possible time no later reading proves anything.
         let last_received = last_received.unwrap_or(HostNanos(u64::MAX));
+        // The time of the next group is not before the unknown one.
+        let received = match group.has_receive_times() {
+            true => last_received,
+            false => HostNanos(u64::MAX),
+        };
         let run = self.run_mut();
-        let received = run.observe(group.capture, &deliveries, last_received)?;
+        let received = run.observe(group.capture, &deliveries, received)?;
         let (name, status, contradiction) = received.into_parts();
         self.last_received = last_received;
         let fault = status.err().filter(|_| !had_fault);
@@ -166,7 +179,7 @@ impl Pairing {
     /// A damaged frame may have no time, because it is lost anyway.
     fn untimed<H>(
         &mut self,
-        frames: &[Option<Frame<H>>],
+        frames: &[Option<Received<H>>],
         index: u64,
         camera_ids: &[String],
     ) -> Vec<Fault> {
@@ -179,10 +192,11 @@ impl Pairing {
         let frames = frames.iter().zip(&mut self.last_times);
         for (camera, (frame, last)) in frames.enumerate() {
             // Drivers report an unknown time as 0.
-            let time = frame.as_ref().and_then(|frame| frame.timestamp_ns);
+            let frame = frame.as_ref().map(Facts::of);
+            let time = frame.and_then(|frame| frame.timestamp_ns);
             let time = time.filter(|&DeviceNanos(ns)| ns > 0);
             let is_old = time.zip(*last).is_some_and(|(time, last)| time <= last);
-            if frame.as_ref().is_some_and(|frame| frame.image.is_ok()) {
+            if frame.is_some_and(|frame| frame.damage.is_none()) {
                 if time.is_none() {
                     without_time.push(camera);
                 } else if is_old {
@@ -195,10 +209,12 @@ impl Pairing {
                 interval.clamp(i64::MIN.into(), i64::MAX.into()) as i64
             });
             evidence.frames.push(FrameEvidence {
-                delivery: frame.as_ref().map(|frame| Delivery {
-                    number: frame.frame_id,
-                    timestamp_ns: time,
-                }),
+                delivery: frame
+                    .and_then(|frame| frame.frame_id)
+                    .map(|number| Delivery {
+                        number,
+                        timestamp_ns: time,
+                    }),
                 previous_number: None,
                 interval_ns,
                 lag_ns: None,

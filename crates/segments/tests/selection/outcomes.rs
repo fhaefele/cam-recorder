@@ -87,7 +87,7 @@ fn every_received_frame_is_counted() {
         rig.groups(1);
         let mut group = rig.next();
         group.frames[1] = None;
-        group.frames[0].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
+        fail(&mut group, 0, DamageKind::Corrupt);
         assert_eq!(rig.observe_group(group).faults.len(), 2);
         rig.groups(4);
         // The silent camera may have missed any number of pulses.
@@ -175,7 +175,7 @@ fn a_cut_segment_keeps_every_frame_before_the_cut() {
     rig.trigger();
     rig.groups(1);
     let mut group = rig.next();
-    group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
+    fail(&mut group, 1, DamageKind::Corrupt);
     assert_eq!(rig.observe_group(group).faults.len(), 1);
     let (segment, outcome) = rig.publish();
     assert!(matches!(outcome, SegmentOutcome::Incomplete { .. }));
@@ -290,8 +290,7 @@ fn a_lost_frame_does_not_end_the_window_if_its_time_is_unknown() {
         rig.groups(1);
         rig.trigger();
         let mut group = rig.next();
-        let frame = group.frames[1].as_mut().unwrap();
-        frame.image = Err(damage(DamageKind::Dropped));
+        let frame = fail(&mut group, 1, DamageKind::Dropped);
         if !timestamp_is_known {
             frame.timestamp_ns = None;
         }
@@ -309,6 +308,72 @@ fn a_lost_frame_does_not_end_the_window_if_its_time_is_unknown() {
     }
 }
 
+/// The driver may tell nothing about it but that it failed. That is still another problem
+/// than a camera that delivers nothing.
+#[test]
+fn a_failed_frame_may_have_neither_a_number_nor_a_time() {
+    let mut rig = Rig::without_recovery(2, 0, 4, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    let mut group = rig.next();
+    let failed = fail(&mut group, 1, DamageKind::FailedBuffer);
+    (failed.frame_id, failed.timestamp_ns, failed.received_ns) = (None, None, None);
+    let mut expected = observation(1, 102, 0, FrameStatus::FailedBuffer);
+    if let FaultEvidence::FailedObservation(failed) = &mut expected.evidence {
+        failed.frame_id = None;
+    }
+    assert_eq!(rig.observe_group(group).faults, [expected]);
+    assert!(rig.selector.is_capturing());
+    // The next number follows the missing one, so only a later gap is one.
+    rig.groups(1);
+    rig.lose(1, 1);
+    let gap = observation(1, 104, 106, FrameStatus::Accepted);
+    assert_eq!(rig.observe().faults, [gap]);
+    assert!(!rig.end());
+
+    let (segment, outcome) = rig.publish();
+    let prefix = "source=framegrabber_sdk; camera=cam-green; expected_position";
+    assert_eq!(
+        loss_texts(&outcome),
+        [
+            format!("kind=failed_buffer; {prefix}=1"),
+            format!(
+                "kind=dropped_frame; {prefix}=3; expected_frame_id=105; previous_frame_id=104; \
+                 next_frame_id=106; reported_by_transport=False"
+            ),
+            "Frame Trigger correspondence is not proven from position 1 on".into(),
+        ]
+    );
+    assert_eq!(segment.cameras()[1].accounting.incomplete, 1);
+    assert_eq!(segment.cameras()[1].accounting.missing_positions, [1]);
+}
+
+/// A lost frame after an image without a number is still found, in the faults and in the
+/// losses.
+#[test]
+fn a_gap_directly_after_a_frame_without_a_number_is_found() {
+    let mut rig = Rig::without_recovery(1, 0, 3, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    let mut group = rig.next();
+    fail(&mut group, 0, DamageKind::Corrupt).frame_id = None;
+    assert_eq!(rig.observe_group(group).faults.len(), 1);
+    rig.lose(0, 1);
+    let gap = observation(0, 102, 105, FrameStatus::Accepted);
+    assert_eq!(rig.observe().faults, [gap]);
+    let outcome = rig.publish().1;
+    let mut skipped = outcome.losses().filter_map(|loss| match loss {
+        Loss::Skipped {
+            position, frame_id, ..
+        } => Some((*position, *frame_id)),
+        _ => None,
+    });
+    assert_eq!(skipped.next(), Some((2, 104)));
+    assert_eq!(skipped.next(), None);
+}
+
 /// An undamaged frame without a time cannot be paired, so the window ends.
 #[test]
 fn an_image_without_a_time_ends_the_window() {
@@ -316,7 +381,7 @@ fn an_image_without_a_time_ends_the_window() {
     rig.groups(1);
     rig.trigger();
     let mut group = rig.next();
-    group.frames[1].as_mut().unwrap().timestamp_ns = None;
+    good(&mut group, 1).timestamp_ns = None;
     assert_eq!(rig.observe_group(group).faults.len(), 1);
     assert!(!rig.selector.is_capturing());
     assert!(matches!(rig.publish().1, SegmentOutcome::Incomplete { .. }));
@@ -334,12 +399,10 @@ fn an_image_without_a_usable_time_is_reported_next_to_other_faults() {
     let damaged = "failed frame observation";
     let gap = "delivery identifier is not consecutive";
     fn lose_red(_: &mut Rig, group: &mut Group<Image>) {
-        let frame = group.frames[0].as_mut().unwrap();
-        frame.image = Err(damage(DamageKind::Dropped));
-        frame.timestamp_ns = None;
+        fail(group, 0, DamageKind::Dropped).timestamp_ns = None;
     }
     fn turn_back(_: &mut Rig, group: &mut Group<Image>) {
-        let time = &mut group.frames[1].as_mut().unwrap().timestamp_ns;
+        let time = &mut good(group, 1).timestamp_ns;
         let periods = 3 * 20_000_000;
         *time = time.map(|DeviceNanos(ns)| DeviceNanos(ns - periods));
     }
@@ -348,7 +411,7 @@ fn an_image_without_a_usable_time_is_reported_next_to_other_faults() {
         // The same time as before.
         (
             |_, group| {
-                let time = &mut group.frames[1].as_mut().unwrap().timestamp_ns;
+                let time = &mut good(group, 1).timestamp_ns;
                 *time = time.map(|DeviceNanos(ns)| DeviceNanos(ns - 20_000_000));
             },
             &[went_back],
@@ -363,13 +426,13 @@ fn an_image_without_a_usable_time_is_reported_next_to_other_faults() {
         (
             |rig, group| {
                 lose_red(rig, group);
-                group.frames[1].as_mut().unwrap().timestamp_ns = Some(DeviceNanos(0));
+                good(group, 1).timestamp_ns = Some(DeviceNanos(0));
             },
             &[without_time, damaged],
         ),
         (
             |_, group| {
-                let frame = group.frames[1].as_mut().unwrap();
+                let frame = good(group, 1);
                 frame.frame_id += 1;
                 frame.timestamp_ns = None;
             },
@@ -377,7 +440,7 @@ fn an_image_without_a_usable_time_is_reported_next_to_other_faults() {
         ),
         (
             |rig, group| {
-                group.frames[1].as_mut().unwrap().frame_id += 1;
+                good(group, 1).frame_id += 1;
                 turn_back(rig, group);
             },
             &[went_back, gap],
@@ -385,9 +448,7 @@ fn an_image_without_a_usable_time_is_reported_next_to_other_faults() {
         // The clock is compared with the last known time.
         (
             |rig, group| {
-                let frame = group.frames[1].as_mut().unwrap();
-                frame.image = Err(damage(DamageKind::Dropped));
-                frame.timestamp_ns = None;
+                fail(group, 1, DamageKind::Dropped).timestamp_ns = None;
                 let next = rig.next();
                 let lost = std::mem::replace(group, next);
                 assert_eq!(rig.observe_group(lost).faults.len(), 1);
@@ -431,8 +492,8 @@ fn a_long_window_of_lost_frames_is_judged_quickly() {
     let start = Instant::now();
     for _ in 0..SegmentWindow::MAX_FRAMES {
         let mut group = rig.next();
-        for frame in group.frames.iter_mut().flatten() {
-            frame.image = Err(damage(DamageKind::Corrupt));
+        for camera in 0..2 {
+            fail(&mut group, camera, DamageKind::Corrupt);
         }
         assert_eq!(rig.observe_group(group).faults.len(), 2);
     }
@@ -527,14 +588,14 @@ fn losses_are_listed_with_their_position() {
         (DamageKind::Dropped, 104, FrameStatus::Dropped),
     ] {
         let mut group = rig.next();
-        group.frames[0].as_mut().unwrap().image = Err(damage(kind));
+        fail(&mut group, 0, kind);
         let faults = rig.observe_group(group).faults;
         assert_eq!(faults, [observation(0, id - 1, id, status)]);
     }
 
     // It also starts to count again.
     let mut group = rig.next();
-    group.frames[0].as_mut().unwrap().frame_id = 1;
+    good(&mut group, 0).frame_id = 1;
     assert!(rig.observe_group(group).window_complete);
 
     let (segment, outcome) = rig.publish();
@@ -596,14 +657,17 @@ fn a_damaged_frame_that_is_not_kept_is_listed_as_a_fault() {
     for skipped in [0, 1] {
         rig.skipped[1] = skipped;
         let mut group = rig.next();
-        group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
+        fail(&mut group, 1, DamageKind::Corrupt);
         assert_eq!(rig.observe_group(group).faults.len(), 1);
     }
     assert_eq!(rig.observe().faults.len(), 1);
     let (_, outcome) = rig.publish();
     let losses: Vec<_> = outcome.losses().collect();
     let [
-        Loss::Reported { frame_id: 102, .. },
+        Loss::Reported {
+            frame_id: Some(102),
+            ..
+        },
         Loss::Integrity(second),
         Loss::Integrity(_),
         Loss::CaptureEnded { .. },
@@ -625,11 +689,9 @@ fn a_loss_ends_the_segment_before_a_recovery() {
         rig.lose(1, u64::from(!damaged));
         let mut group = rig.next();
         if damaged {
-            group.frames[1].as_mut().unwrap().image = Err(Damage {
-                kind: DamageKind::FailedBuffer,
-                error_code: Some(-2070),
-                error_description: Some("no transfer".into()),
-            });
+            let failed = fail(&mut group, 1, DamageKind::FailedBuffer);
+            failed.damage.error_code = Some(-2070);
+            failed.damage.error_description = Some("no transfer".into());
         }
         let observed = rig.observe_group(group);
         assert!(observed.window_complete);

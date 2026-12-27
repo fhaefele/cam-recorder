@@ -105,6 +105,31 @@ pub fn damage(kind: DamageKind) -> Damage {
     }
 }
 
+/// The frame of a camera, whose image is good.
+pub fn good(group: &mut Group<Image>, camera: usize) -> &mut Frame<Image> {
+    good_frame(&mut group.frames[camera])
+}
+
+pub fn good_frame(slot: &mut Option<Received<Image>>) -> &mut Frame<Image> {
+    slot.as_mut().unwrap().as_mut().unwrap()
+}
+
+/// Damages the image of a camera. Everything else stays known.
+pub fn fail(group: &mut Group<Image>, camera: usize, kind: DamageKind) -> &mut FailedFrame {
+    damage_frame(&mut group.frames[camera], kind)
+}
+
+pub fn damage_frame(slot: &mut Option<Received<Image>>, kind: DamageKind) -> &mut FailedFrame {
+    let frame = slot.take().unwrap().unwrap();
+    let failed = FailedFrame {
+        frame_id: Some(frame.frame_id),
+        timestamp_ns: frame.timestamp_ns,
+        received_ns: Some(frame.received_ns),
+        damage: damage(kind),
+    };
+    slot.insert(Err(failed)).as_mut().unwrap_err()
+}
+
 /// A fault that the groups do not show. Different reasons are different faults.
 pub fn fault(reason: &str) -> Fault {
     Fault {
@@ -253,18 +278,22 @@ impl Rig {
             let delay = self.delays[camera].pop_front().unwrap_or(0) * period / 100;
             let pulse = index + self.skipped[camera];
             let transfer = FIRST_TRANSFER_NS + pulse as i64 * period + delay;
-            Some(Frame {
+            Some(Ok(Frame {
                 frame_id: SETTLED_ID + 1 + index + self.lost_ids[camera] - settling,
                 timestamp_ns: Some(DeviceNanos(transfer.try_into().unwrap())),
                 received_ns: HostNanos(0),
-                image: Ok(self.ledger.lend((self.acquisition, index, camera))),
-            })
+                image: self.ledger.lend((self.acquisition, index, camera)),
+            }))
         };
         let mut frames: Vec<_> = (0..self.cameras).map(frame).collect();
-        let times = frames.iter().flatten().filter_map(|f| f.timestamp_ns);
+        let times = frames
+            .iter()
+            .flatten()
+            .flatten()
+            .filter_map(|f| f.timestamp_ns);
         let last = times.max().unwrap().0 + FRAME_NS;
         let received = self.first_pulse.0 + last - FIRST_TRANSFER_NS as u64;
-        for (camera, frame) in (0..).zip(frames.iter_mut().flatten()) {
+        for (camera, frame) in (0..).zip(frames.iter_mut().flatten().flatten()) {
             frame.received_ns = HostNanos(received + camera);
         }
         self.clock = self.clock.max(received + self.cameras as u64);
@@ -538,10 +567,17 @@ pub fn answer(decision: &Decision) -> &str {
     }
 }
 
+pub fn frame_id(frame: &Received<Image>) -> u64 {
+    match frame {
+        Ok(frame) => frame.frame_id,
+        Err(failed) => failed.frame_id.unwrap(),
+    }
+}
+
 /// By camera. The first frame that can be recorded has number 1.
 pub fn frame_ids(segment: &Segment<Image>) -> Vec<Vec<u64>> {
     let ids = |camera: &CameraFrames<Image>| {
-        let ids = camera.frames.iter().map(|frame| frame.frame_id);
+        let ids = camera.frames.iter().map(frame_id);
         ids.map(|id| id - SETTLED_ID).collect()
     };
     segment.cameras().iter().map(ids).collect()

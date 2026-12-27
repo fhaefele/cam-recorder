@@ -1,4 +1,7 @@
-use crate::{Damage, Group};
+use crate::{
+    Damage, Group,
+    group::{Facts, LastFrame},
+};
 use cam_recorder_events::{
     ErrorType, Fault, FaultEvidence, FrameIdSource, FrameSource, FrameStatus, ObservationFault,
 };
@@ -31,31 +34,34 @@ pub(crate) struct FrameFault {
     pub group: u64,
     pub camera: usize,
     previous_id: Option<u64>,
-    frame_id: u64,
+    frame_id: Option<u64>,
     /// `None` if the image is good, but its identifier does not follow.
     damage: Option<Damage>,
 }
 
 impl FrameFault {
-    /// Every damaged frame and every gap in a group. `previous_ids` are those of
-    /// the last frames before it.
-    pub fn find<H>(group: &Group<H>, index: u64, previous_ids: &[Option<u64>]) -> Vec<Self> {
+    /// Every damaged frame and every gap in a group. `last_frames` are those before
+    /// it. A frame without a number is damaged, and no gap.
+    pub fn find<H>(group: &Group<H>, index: u64, last_frames: &[LastFrame]) -> Vec<Self> {
         let mut faults = Vec::new();
-        for (camera, (frame, &previous_id)) in group.frames.iter().zip(previous_ids).enumerate() {
-            let Some(frame) = frame else { continue };
+        for (camera, (frame, last)) in group.frames.iter().zip(last_frames).enumerate() {
+            let Some(frame) = frame.as_ref().map(Facts::of) else {
+                continue;
+            };
             let mut add = |damage| {
                 faults.push(Self {
                     group: index,
                     camera,
-                    previous_id,
+                    previous_id: last.frame_id,
                     frame_id: frame.frame_id,
                     damage,
                 });
             };
-            if let Err(damage) = &frame.image {
+            if let Some(damage) = frame.damage {
                 add(Some(damage.clone()));
             }
-            if previous_id.is_some_and(|id| id.checked_add(1) != Some(frame.frame_id)) {
+            let has_numbers = last.frame_id.and(frame.frame_id).is_some();
+            if has_numbers && last.next_id() != frame.frame_id {
                 add(None);
             }
         }
@@ -70,7 +76,7 @@ impl FrameFault {
         let observation = ObservationFault {
             camera_id: camera_ids[self.camera].clone(),
             previous_frame_id: self.previous_id,
-            frame_id: Some(self.frame_id),
+            frame_id: self.frame_id,
             source: FrameSource::FramegrabberSdk,
             frame_id_source: FrameIdSource::SdkDmaNumber,
             status: self

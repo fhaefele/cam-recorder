@@ -1,4 +1,4 @@
-use crate::{Boundary, CameraAccounting, Frame, Loss, Rejections, TriggerRequest};
+use crate::{Boundary, CameraAccounting, Loss, Received, Rejections, TriggerRequest};
 use cam_recorder_events::{HostNanos, SegmentRef};
 use cam_recorder_model::SegmentWindow;
 use std::{borrow::Cow, sync::Arc};
@@ -34,7 +34,7 @@ pub struct CameraFrames<H> {
     pub camera_id: String,
     /// By position in the window. An incomplete segment has only the first
     /// ones.
-    pub frames: Vec<Frame<H>>,
+    pub frames: Vec<Received<H>>,
     pub accounting: CameraAccounting,
 }
 

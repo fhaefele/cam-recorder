@@ -90,7 +90,7 @@ mod selector;
 pub use accounting::{CameraAccounting, Loss};
 pub use acquisition::{AcquisitionStart, NoFinalCounts};
 pub use fault::AfterFault;
-pub use group::{Boundary, Damage, DamageKind, Frame, Group};
+pub use group::{Boundary, Damage, DamageKind, FailedFrame, Frame, Group, Received};
 pub use publication::{Clearance, Handoff, NotCleared, Slot, StillHeld};
 pub use refusal::{EndRefused, NoAcknowledgementExpected, NotReady, NotRecording, RestartRefused};
 pub use rejection::{MAX_REJECTION_ROWS, MAX_REJECTION_TEXT_BYTES, Rejection, Rejections};

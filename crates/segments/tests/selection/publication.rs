@@ -216,7 +216,7 @@ fn a_group_that_comes_late_still_proves_a_segment() {
     rig.groups(1);
     assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
     let mut group = rig.next();
-    for frame in group.frames.iter_mut().flatten() {
+    for frame in group.frames.iter_mut().flatten().flatten() {
         frame.received_ns = later(frame.received_ns, 2 * rig.longest_wait());
     }
     rig.reads = false;
@@ -318,15 +318,15 @@ fn a_group_with_a_wrong_number_of_frames_is_no_evidence() {
     rig.groups(1);
     assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
     let mut group = rig.next();
-    let red = group.frames[0].as_ref().unwrap();
+    let red = good(&mut group, 0);
     let DeviceNanos(ended_ns) = red.timestamp_ns.unwrap();
-    let extra = Frame {
-        frame_id: group.frames[1].as_ref().unwrap().frame_id,
+    let extra = FailedFrame {
+        frame_id: Some(red.frame_id),
         timestamp_ns: Some(DeviceNanos(ended_ns + 10_000)),
-        received_ns: red.received_ns,
-        image: Err(damage(DamageKind::Corrupt)),
+        received_ns: Some(red.received_ns),
+        damage: damage(DamageKind::Corrupt),
     };
-    group.frames.insert(1, Some(extra));
+    group.frames.insert(1, Some(Err(extra)));
     let mut faults = rig.observe_group(group).faults.into_iter();
     assert!(faults.any(|fault| fault.reason == "expected frames of 2 cameras but got 3"));
     assert_eq!(rig.selector.boundary(), None);
@@ -528,7 +528,7 @@ fn the_newest_frame_of_a_group_is_compared_with_the_counter() {
         let count = rig.next_group;
         let mut group = rig.next();
         if is_late {
-            let frame = group.frames[1].as_mut().unwrap();
+            let frame = good(&mut group, 1);
             frame.received_ns = later(frame.received_ns, Duration::from_millis(20));
         }
         assert_eq!(rig.observe_group(group).faults, []);
@@ -542,7 +542,7 @@ fn the_newest_frame_of_a_group_is_compared_with_the_counter() {
 fn no_reading_proves_anything_after_a_receive_time_that_went_back() {
     let mut rig = unproven();
     let mut group = rig.next();
-    let frame = group.frames[1].as_mut().unwrap();
+    let frame = good(&mut group, 1);
     frame.received_ns.0 -= 30_000_000;
     assert_eq!(rig.observe_group(group).faults.len(), 1);
     rig.reads = true;
@@ -550,6 +550,27 @@ fn no_reading_proves_anything_after_a_receive_time_that_went_back() {
     assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
     assert!(!rig.end());
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
+/// Nobody knows whether the reading came before this frame. The next group is received later
+/// than both.
+#[test]
+fn a_failed_frame_without_a_receive_time_delays_the_proof_by_a_group() {
+    for has_receive_time in [true, false] {
+        let mut rig = unproven();
+        let mut group = rig.next();
+        let failed = fail(&mut group, 1, DamageKind::Corrupt);
+        failed.received_ns = failed.received_ns.filter(|_| has_receive_time);
+        rig.reads = true;
+        assert_eq!(rig.observe_group(group).faults.len(), 1);
+        assert_eq!(rig.read_pulses(rig.pulses()), None);
+        let mut proven_after = 0;
+        while rig.hand_over().is_err() {
+            assert_eq!(rig.observe().faults, []);
+            proven_after += 1;
+        }
+        assert_eq!(proven_after, if has_receive_time { 1 } else { 2 });
+    }
 }
 
 /// The program takes the reading before it stops the pulses and passes it on later.
