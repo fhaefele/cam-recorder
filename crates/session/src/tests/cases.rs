@@ -793,7 +793,7 @@ fn a_pulse_longer_than_the_shutdown_wait_is_cut_short_and_the_recording_is_inval
         stop_ms: 450,
         ..Story::default()
     };
-    let done = play(&story);
+    let done = play_with_inputs(&story, true);
     let stop = time_of(&done, "shutdown-requested");
     let waited = time_of(&done, "acquisition-stopped") - stop;
     let limit = crate::Limits::default().final_counts.as_nanos() as u64;

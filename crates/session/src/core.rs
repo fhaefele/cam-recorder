@@ -300,11 +300,15 @@ impl Core {
     ///
     /// Only then does a missing message mean that it was not sent. A request also waits for
     /// this, so that its boundary is the newest group.
-    pub fn caught_up(&mut self, now: HostNanos) {
+    pub fn caught_up(&mut self, now: HostNanos, can_commit: bool) {
         self.advance(now);
         // A request whose time is over must not be accepted although everything is there now.
         self.expire_pending();
-        self.decide_pending();
+        // The stop flag may precede the stop message. Keep servicing deadlines
+        // (including the last acknowledgement) even while acceptance is blocked.
+        if can_commit {
+            self.decide_pending();
+        }
         self.settle();
     }
 

@@ -411,7 +411,7 @@ impl Bench {
             }
             self.now += MS;
             self.disk_works(false);
-            self.core.caught_up(HostNanos(self.now));
+            self.core.caught_up(HostNanos(self.now), true);
             self.perform(false);
         }
         let had_late_work = !self.core.is_drained();
