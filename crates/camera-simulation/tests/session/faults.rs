@@ -4,8 +4,9 @@ use std::{process::Command, time::Duration};
 
 use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Step};
 use cam_recorder_camera_supervisor::Limits as CameraLimits;
-use cam_recorder_events::{EventBody, FaultEvidence};
+use cam_recorder_events::{AcknowledgementPhase, EventBody, FaultEvidence};
 use cam_recorder_model::CameraName::{Camera1, Camera2};
+use cam_recorder_recording::Recording;
 use cam_recorder_requests::StopCause;
 use cam_recorder_run_report::Outcome;
 use cam_recorder_session::Limits;
@@ -53,6 +54,124 @@ fn fails(setup: Setup) -> Done {
     assert!(done.outcome.problem.is_some(), "{}", done.log());
     assert_eq!(done.report.outcome(), Outcome::Explained);
     done
+}
+
+/// Keep the first call in the driver past the one second limit for the baseline.
+fn delayed_image_call() -> PlannedFault {
+    let step = Step::WaitImage {
+        camera: Camera1,
+        taken: 0,
+    };
+    PlannedFault::new(step, Fault::Slow(Duration::from_millis(1600)))
+}
+
+fn starts(done: &Done) -> usize {
+    done.board
+        .log
+        .iter()
+        .filter(|line| *line == "begin StartAcquisition")
+        .count()
+}
+
+#[test]
+fn an_unsettled_baseline_gets_one_fresh_acquisition_after_a_verified_stop() {
+    let done = Setup {
+        faults: vec![delayed_image_call().times(1)],
+        ..Setup::default()
+    }
+    .run(|operator| {
+        operator.record();
+        operator.stop(StopCause::CtrlC);
+    });
+    done.assert_sound();
+    assert_eq!(done.outcome.problem, None);
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    assert_eq!(starts(&done), 2);
+    let calls = done.board.log.iter().map(String::as_str);
+    let calls = calls
+        .filter(|line| {
+            matches!(
+                *line,
+                "begin StartAcquisition" | "begin StopAcquisition" | "pulses off" | "pulses on"
+            )
+        })
+        .skip_while(|line| *line != "begin StartAcquisition");
+    assert_eq!(
+        calls.take(5).collect::<Vec<_>>(),
+        [
+            "begin StartAcquisition",
+            "pulses off",
+            "begin StopAcquisition",
+            "begin StartAcquisition",
+            "pulses on",
+        ]
+    );
+}
+
+fn refused_start(setup: Setup) -> Done {
+    let done = setup.run(|operator| {
+        let event = operator.wait_until("armed or stopped", |body| match body {
+            EventBody::Lifecycle(event) => event.state.as_str() == "armed",
+            EventBody::AcquisitionStopped(_) => true,
+            _ => false,
+        });
+        if matches!(event.body, EventBody::Lifecycle(_)) {
+            operator.stop(StopCause::CtrlC);
+        }
+    });
+    done.assert_sound();
+    assert!(done.outcome.problem.is_some(), "{}", done.log());
+    assert!(!done.board.has_begun(Step::StartTriggers));
+    done
+}
+
+#[test]
+fn a_second_unsettled_baseline_ends_the_session_without_pulses() {
+    let done = refused_start(Setup {
+        faults: vec![delayed_image_call()],
+        ..Setup::default()
+    });
+    assert_eq!(starts(&done), 2);
+    assert!(
+        done.outcome
+            .problem
+            .unwrap()
+            .message
+            .contains("initial counts")
+    );
+}
+
+#[test]
+fn a_failed_stop_or_stale_image_forbids_another_acquisition() {
+    let refuse = |step| PlannedFault::new(step, Fault::Fail("refused".into()));
+    let stale = Incident::StrayImage {
+        camera: Camera1,
+        after: Duration::ZERO,
+    };
+    let taking = Step::TakeImage {
+        camera: Camera1,
+        pulse: 0,
+    };
+    let late = PlannedFault::new(taking, Fault::Slow(Duration::from_millis(1600)));
+    for (incidents, faults) in [
+        (
+            vec![],
+            vec![delayed_image_call(), refuse(Step::StopTriggers)],
+        ),
+        (
+            vec![],
+            vec![delayed_image_call(), refuse(Step::StopAcquisition)],
+        ),
+        (vec![stale], vec![late]),
+        (vec![], vec![refuse(Step::StartAcquisition)]),
+    ] {
+        let done = refused_start(Setup {
+            incidents,
+            faults,
+            ..Setup::default()
+        });
+        assert_eq!(starts(&done), 1, "{:?}", done.board.log);
+    }
 }
 
 /// Its images come without a gap, so only the comparison with the pulses finds it.
@@ -510,6 +629,59 @@ fn assert_sound_after(base: &Setup, fault: &Fault, steps: &[Step]) {
         if *fault == Fault::Hang {
             assert!(done.outcome.problem.is_some(), "{step:?}");
         }
+    }
+}
+
+#[test]
+fn a_failed_raise_keeps_its_times_before_the_successful_lowering() {
+    let delay = Duration::from_millis(2);
+    let raise = Step::RaiseAcknowledgement;
+    let done = Setup {
+        faults: vec![
+            PlannedFault::new(raise, Fault::Slow(delay)),
+            PlannedFault::new(raise, Fault::Fail("cannot raise".into())),
+        ],
+        ..Setup::default()
+    }
+    .run(|operator| {
+        operator.record();
+        operator.stop(StopCause::CtrlC);
+    });
+    done.assert_sound();
+    assert_eq!(done.outcome.summary.saved_invalid, 1);
+    let pulse = done
+        .events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::Acknowledgement(pulse) if pulse.phase == AcknowledgementPhase::Completed => {
+                Some(pulse)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(pulse.failure.as_deref(), Some("cannot raise"));
+    assert!(!pulse.repeated_failure);
+    let low_started = pulse.low_started_ns.unwrap();
+    let low_completed = pulse.low_completed_ns.unwrap();
+    assert!(pulse.high_started_ns.0 > 0);
+    let elapsed = pulse
+        .high_completed_ns
+        .0
+        .saturating_sub(pulse.high_started_ns.0);
+    assert!(Duration::from_nanos(elapsed) >= delay);
+    assert!(pulse.high_completed_ns <= low_started);
+    assert!(low_started <= low_completed);
+
+    let recording = Recording::open(done.outcome.recordings[0].as_ref()).unwrap();
+    assert_eq!(recording.contents().valid(), Some(false));
+    let trigger = &recording.contents().trigger.as_ref().unwrap().attributes;
+    for (name, time) in [
+        ("acknowledgement_high_started_ns", pulse.high_started_ns),
+        ("acknowledgement_high_completed_ns", pulse.high_completed_ns),
+        ("acknowledgement_low_started_ns", low_started),
+        ("acknowledgement_low_completed_ns", low_completed),
+    ] {
+        assert_eq!(trigger.integer(name), Some(i128::from(time.0)), "{name}");
     }
 }
 

@@ -227,6 +227,21 @@ fn a_failed_capture_is_logged_before_shutdown() {
     failed_capture(Fault::Fail("image unavailable".into()));
 }
 
+/// Nobody should look for a problem with closing the cameras.
+#[test]
+fn a_failed_start_is_not_called_a_failed_shutdown() {
+    let mut rig = Rig::recording();
+    let fault = Fault::Fail("synthetic".into());
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::StartTriggers, fault));
+    let last = rig.finish(rig.start(), 3);
+    assert_eq!(last["code"], "hardware_unavailable", "{last}");
+    let errors = rig.output("stderr");
+    let told = "Hardware initialization failed: The cameras cannot be started";
+    assert!(errors.contains(told), "{errors}");
+}
+
 impl Rig {
     fn with_stall(&self, command: Command, what: &str) -> Child {
         self.spawn(self.stalled_command(command, what))
@@ -350,6 +365,35 @@ fn ctrl_c_after_a_fault_keeps_the_accepted_recording() {
     fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
     let last = rig.finish(child, 1);
     assert_eq!(last["summary"]["saved_valid"], 1, "{last}");
+}
+
+#[test]
+fn ctrl_c_cannot_confirm_a_prompt_stuck_in_the_status_pipe() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let (_reader, stdout) = full_pipe();
+    let child = rig
+        .stalled_command(start("", &rig.session), "wait for release")
+        .stdout(stdout)
+        .stderr(File::create(rig.session.directory.path().join("stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    wait_for(&rig.session, "writer-start");
+    signal(&child, Signal::INT);
+    wait_for(&rig.session, "publication-monitor");
+    let child = rig.give_up(child);
+
+    // One monitor can precede processing the second press. Wait for another
+    // before allowing the writer to finish, with stdout still blocked.
+    let log = rig.session.run_directory().join("runtime.jsonl");
+    let monitors = fs::read_to_string(log)
+        .unwrap()
+        .matches("publication-monitor")
+        .count();
+    wait_for_all(&rig.session, "publication-monitor", monitors + 2);
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    assert!(end_of(child).success(), "{}", rig.output("stderr"));
+    check_images(one(&rig.log(), "writer-complete")["path"].as_str().unwrap());
 }
 
 #[test]
@@ -626,7 +670,38 @@ fn ctrl_c_during_search_open_start_and_history_stops_before_admission() {
         signal(&child, Signal::INT);
         let last = rig.finish(child, 130);
         assert_eq!(last["code"], "interrupted", "{step:?}");
+        if matches!(step, Step::Discover | Step::Open | Step::StartAcquisition) {
+            assert!(!rig.board().has_begun(Step::StartTriggers), "{step:?}");
+        }
         assert!(!rig.board().has_begun(Step::RaiseAcknowledgement));
+    }
+}
+
+#[test]
+fn replacing_the_log_or_settings_fails_the_run_and_preserves_the_recording() {
+    for name in ["runtime.jsonl", "effective-session.toml"] {
+        let mut rig = Rig::recording();
+        rig.trigger();
+        let child = rig.start();
+        wait_for(&rig.session, "writer-complete");
+        let run = rig.session.run_directory();
+        let original = run.join("rotated");
+        fs::rename(run.join(name), &original).unwrap();
+        fs::write(run.join(name), "another program").unwrap();
+        signal(&child, Signal::INT);
+        let last = rig.finish(child, 1);
+        assert_eq!(last["event"], "error");
+        assert_eq!(last["summary"]["saved_valid"], 1);
+        assert!(last["message"].as_str().unwrap().contains(name), "{last}");
+        assert!(rig.output("stderr").contains(name));
+        assert_eq!(fs::read(run.join(name)).unwrap(), b"another program");
+        if name == "runtime.jsonl" {
+            let rotated = lines(&fs::read(original).unwrap());
+            assert_eq!(rotated.last().unwrap()["event"], "shutdown-complete");
+        } else {
+            assert!(original.is_file());
+        }
+        check_images(run.join("clip-0001.h5").to_str().unwrap());
     }
 }
 
@@ -691,8 +766,8 @@ fn unsafe_outputs_are_reported_before_waiting_for_a_stalled_writer() {
         PlannedFault::new(Step::Close, Fault::Crash),
         PlannedFault::new(Step::CleanUp, Fault::Fail("cleanup failed".into())),
     ];
-    let (_reader, stdout) = full_pipe();
-    let child = rig
+    let (reader, stdout) = full_pipe();
+    let mut child = rig
         .stalled_command(start("", &rig.session), "publish")
         .stdout(stdout)
         .stderr(File::create(rig.session.directory.path().join("stderr")).unwrap())
@@ -703,7 +778,24 @@ fn unsafe_outputs_are_reported_before_waiting_for_a_stalled_writer() {
     wait_for(&rig.session, "publication-monitor");
     let before = rig.log();
     let early = rig.output("stderr");
-    assert_eq!(end_of(rig.give_up(child)).code(), Some(3));
+    signal(&child, Signal::INT);
+    rig.wait_for_message("Ctrl+C again", &mut child);
+    // The warning had to reach stderr even while stdout was blocked. Now
+    // let the confirmation prompt through before pressing Ctrl+C again.
+    let (shown, prompt) = std::sync::mpsc::channel();
+    let drain = thread::spawn(move || {
+        use io::BufRead;
+        for line in io::BufReader::new(reader).lines() {
+            if line.unwrap().contains("Ctrl+C again") {
+                shown.send(()).unwrap();
+            }
+        }
+    });
+    prompt.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    signal(&child, Signal::INT);
+    assert_eq!(end_of(child).code(), Some(3));
+    drain.join().unwrap();
     let errors = rig.output("stderr");
     assert!(errors.contains("clip-0001"));
     assert!(errors.contains(". Unfinished recording:"), "{errors}");
@@ -849,6 +941,16 @@ fn an_interrupted_open_logs_the_cleanup_even_when_it_failed() {
         signal(&child, Signal::INT);
         assert_eq!(end_of(child).code(), Some(130));
         let log = rig.log();
+        let failure = one(&log, "failure");
+        assert_eq!(failure["error_type"], "interrupted");
+        let report = rig.inspect();
+        assert_eq!(report["outcome"], "explained", "{report}");
+        let warnings = report["warnings"].to_string();
+        assert!(
+            warnings.contains("interrupted before startup completed"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("never opened"), "{warnings}");
         let end = one(&log, "shutdown-complete");
         if fail {
             assert_eq!(end["acknowledgement_output"], "unknown");
@@ -858,7 +960,7 @@ fn an_interrupted_open_logs_the_cleanup_even_when_it_failed() {
                     .to_string()
                     .contains("cleanup failed")
             );
-            assert_ne!(rig.inspect()["outcome"], "complete");
+            assert!(warnings.contains("cleanup failed"), "{warnings}");
         } else {
             assert_eq!(end["acknowledgement_output"], "low");
             assert_eq!(end["frame_triggers_stopped"], true);

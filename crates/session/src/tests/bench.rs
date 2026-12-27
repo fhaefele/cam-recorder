@@ -33,6 +33,7 @@ use crate::{
     Limits, Outcome, Plan, Revision,
     core::{Closed, Core, Effect},
     files::{FilesAnswer, FilesOrder, follow as follow_files},
+    run::Inputs,
     writers::{Followed, WriteJob, WriterAnswer, WriterOrder, follow, work, write},
 };
 
@@ -53,6 +54,8 @@ pub enum Fate {
     Fails,
     /// The thread has a mistake and panics once the file is written.
     Panics,
+    /// The final name is visible but the disk cannot confirm it.
+    SyncFails,
 }
 
 impl DiskTurn {
@@ -153,7 +156,7 @@ impl Story {
 enum DiskWork {
     Files(FilesOrder),
     Write(Box<WriteJob>, Fate),
-    Order(u64, WriterOrder),
+    Order(u64, WriterOrder, Fate),
 }
 
 enum DiskAnswer {
@@ -167,6 +170,8 @@ pub struct Accepted {
     pub path: String,
     /// The pulse of the newest image that the session had when it accepted this.
     pub boundary: u64,
+    /// Another complete group was still waiting for a copy at commit.
+    pub group_waiting: bool,
 }
 
 /// A session that is over.
@@ -242,6 +247,10 @@ pub fn settings(story: &Story, takes: &Path) -> (RequestedSession, Readback) {
 }
 
 pub fn play(story: &Story) -> Done {
+    play_with_inputs(story, false)
+}
+
+pub fn play_with_inputs(story: &Story, with_signals: bool) -> Done {
     let root = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(root.path()).unwrap();
     let takes = base.join("takes");
@@ -305,14 +314,18 @@ pub fn play(story: &Story) -> Done {
     for body in begin {
         bench.core.announce(body, HostNanos(START));
     }
-    bench.core.begin(HostNanos(START));
+    bench.core.caught_up(HostNanos(START), true);
     bench.perform(true);
-    bench.capture(story);
+    bench.capture(story, with_signals);
     bench.finish(directory, root)
 }
 
 impl Bench {
-    fn capture(&mut self, story: &Story) {
+    fn capture(&mut self, story: &Story, with_signals: bool) {
+        let (sender, queue) = mpsc::channel();
+        let stopping = Cell::new(false);
+        let stopped = || stopping.get();
+        let mut controls = Inputs::new(&queue, if with_signals { Some(&stopped) } else { None });
         let requests = story.requests_ms.iter().zip(story.keys_ms.iter().cycle());
         let requests = requests.map(|(&ms, key)| (ms + key, ms, None));
         let mut inputs: Vec<_> = requests.collect();
@@ -340,13 +353,13 @@ impl Bench {
                 self.disk_works(false);
                 self.perform(true);
             }
+            let idle = !self.cameras.is_dead && self.now >= caught_up + story.busy_ms * MS;
             if self.cameras.is_dead {
                 self.core
                     .camera_failed("synthetic end", HostNanos(self.now));
-            } else if self.now >= caught_up + story.busy_ms * MS {
+            } else if idle {
                 caught_up = self.now;
                 self.now += story.late_us * 1000;
-                self.core.caught_up(HostNanos(self.now));
             }
             self.perform(true);
             while let Some((_, ms, cause)) =
@@ -354,15 +367,19 @@ impl Bench {
             {
                 let detected = MonotonicNanos(START + ms * MS);
                 let input = match cause {
-                    Some(cause) => Input::Stop(StopRequest { cause, detected }),
+                    Some(cause) => {
+                        stopping.set(true);
+                        Input::Stop(StopRequest { cause, detected })
+                    }
                     None => Input::Request(RecordingRequest {
                         source: RequestSource::Keyboard,
                         detected,
                     }),
                 };
-                self.core.input(input, HostNanos(self.now));
-                self.perform(true);
+                sender.send(input).unwrap();
             }
+            controls.take(&mut self.core, idle, || HostNanos(self.now));
+            self.perform(true);
             if log_fails.take_if(|at| *at <= self.now).is_some() {
                 self.core.log_failed("synthetic", HostNanos(self.now));
             }
@@ -394,7 +411,7 @@ impl Bench {
             }
             self.now += MS;
             self.disk_works(false);
-            self.core.caught_up(HostNanos(self.now));
+            self.core.caught_up(HostNanos(self.now), true);
             self.perform(false);
         }
         let had_late_work = !self.core.is_drained();
@@ -448,7 +465,7 @@ impl Bench {
                 }
                 Effect::Writer(number, order) => {
                     self.next_turn += 1;
-                    let work = DiskWork::Order(number, order);
+                    let work = DiskWork::Order(number, order, turn.fate);
                     self.work.push_back((due, answered, work));
                 }
                 Effect::WriterDone(number) => {
@@ -492,6 +509,7 @@ impl Bench {
             self.accepted.push(Accepted {
                 path: segment.event_id.as_str().to_owned(),
                 boundary: self.cameras.groups[self.groups_taken - 1].0,
+                group_waiting: self.cameras.keeps_group_from(event.monotonic_ns.0),
             });
         }
         let _ = self.log.append(&event);
@@ -513,7 +531,7 @@ impl Bench {
             let answer = match work {
                 DiskWork::Files(order) => follow_files(&mut self.run, order).map(DiskAnswer::Files),
                 DiskWork::Write(job, fate) => Some(self.write(*job, fate)),
-                DiskWork::Order(number, order) => {
+                DiskWork::Order(number, order, fate) => {
                     let written = self.written.remove(&number).expect("nothing is written");
                     let answer = match follow(written, order) {
                         Ok(Followed::Stored(written)) => {
@@ -527,6 +545,19 @@ impl Bench {
                                 Publication::Complete(event) if event.validity == Validity::Valid
                             );
                             assert!(!(is_valid && self.was_accused), "published after a fault");
+                            let publication = match (publication, fate) {
+                                (Publication::Complete(event), Fate::SyncFails) => {
+                                    let failure = WriterFailure {
+                                        segment: event.segment,
+                                        error: "the directory could not be synced".into(),
+                                    };
+                                    Publication::Failed(
+                                        failure,
+                                        cam_recorder_output::Published::Yes,
+                                    )
+                                }
+                                (publication, _) => publication,
+                            };
                             WriterAnswer::Finished(publication)
                         }
                         Err(failure) => WriterAnswer::Failed(failure),
@@ -567,7 +598,7 @@ impl Bench {
         }
         let (number, segment) = (job.number, job.segment.identity.clone());
         let result = match fate {
-            Fate::Written => write(job),
+            Fate::Written | Fate::SyncFails => write(job),
             Fate::Fails => {
                 let error = "the synthetic disk is full".into();
                 Err(WriterFailure { segment, error })

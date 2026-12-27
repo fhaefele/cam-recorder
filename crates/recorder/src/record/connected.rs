@@ -21,6 +21,7 @@ use cam_recorder_requests::{Input, Keyboard, MonotonicNanos, Step, StopCause};
 use cam_recorder_session::{Outcome, Plan, Report, Session};
 use std::{
     io,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -143,11 +144,10 @@ pub(crate) fn record(
         let file = run.create_log().map_err(resources)?;
         Ok((run, file))
     })?;
-    let directory = run.path().display().to_string();
     let mut log = Log::start(file, status)?;
     log.emit(EventBody::SessionStart(SessionStart {
         configuration_path: loaded.path.display().to_string(),
-        run_directory: directory.clone(),
+        run_directory: run.path().display().to_string(),
     }));
     log.emit(space.event());
     let recovery = loaded.session.settings().recording.auto_recovery;
@@ -187,7 +187,13 @@ pub(crate) fn record(
             (None, Err(error))
         }
         Ok(report) => {
-            let finished = outcome(report.outcome, &mut log, &controls, directory, recovery);
+            let finished = outcome(
+                report.outcome,
+                &mut log,
+                &controls,
+                report.run.as_ref(),
+                recovery,
+            );
             (report.run, finished)
         }
     };
@@ -228,15 +234,18 @@ fn outcome(
     outcome: Outcome,
     log: &mut Log<'_>,
     controls: &Controls<'_>,
-    directory: String,
+    run: Option<&RunDirectory>,
     recovery: bool,
 ) -> Result<FinishedSession> {
     let Some(problem) = outcome.problem else {
         if !log.armed && controls.signals.is_stopping() {
             return Err(controls.interrupted());
         }
+        let run = run.ok_or_else(|| {
+            resources("the disk did not return the run directory for verification")
+        })?;
         return Ok(FinishedSession {
-            run_directory: Some(directory),
+            run_directory: Some(run.path().display().to_string()),
             recordings: outcome.recordings,
         });
     };
@@ -244,7 +253,8 @@ fn outcome(
     let kind = match problem.kind {
         ErrorType::Acquisition => RecordProblem::Acquisition,
         ErrorType::Publication => RecordProblem::Publication,
-        ErrorType::Hardware => RecordProblem::HardwareClose,
+        ErrorType::Hardware if log.armed => RecordProblem::HardwareFault,
+        ErrorType::Hardware => RecordProblem::Hardware,
         ErrorType::Configuration => RecordProblem::Configuration,
         ErrorType::Resources => RecordProblem::Resources,
         _ => RecordProblem::Other,
@@ -341,7 +351,7 @@ fn capture(
             None
         }
     };
-    let ended = session.capture(process, &controls.inputs);
+    let ended = session.capture_with_signals(process, &controls.inputs, controls.signals);
     *outputs = ended.process.outputs;
     let cleanup = supervisor.settle();
     // The operator may need to switch something off even while writers are stuck.
@@ -378,7 +388,7 @@ fn capture(
 #[derive(Default)]
 struct Saving {
     began: Option<MonotonicNanos>,
-    answered: Option<MonotonicNanos>,
+    answered: Arc<OnceLock<MonotonicNanos>>,
     previous: Option<MonotonicNanos>,
 }
 
@@ -397,12 +407,15 @@ impl Saving {
             if stop.cause != StopCause::CtrlC || stop.detected <= began {
                 continue;
             }
+            if self.previous.is_none() {
+                let answered = Arc::clone(&self.answered);
+                log.status.on_next_notice_written(move || {
+                    let _ = answered.set(MonotonicNanos::now());
+                });
+                log.notice(format!("Still saving {count} recording{plural}. Wait at least one second and press Ctrl+C again to give up."));
+            }
             if self.confirmed(stop.detected) {
                 return true;
-            }
-            if self.answered.is_none() {
-                log.notice(format!("Still saving {count} recording{plural}. Wait at least one second and press Ctrl+C again to give up."));
-                self.answered = Some(MonotonicNanos::now());
             }
         }
         false
@@ -410,7 +423,7 @@ impl Saving {
 
     fn confirmed(&mut self, detected: MonotonicNanos) -> bool {
         let previous = self.previous.replace(detected);
-        self.answered.is_some_and(|answer| detected > answer)
+        self.answered.get().is_some_and(|answer| detected > *answer)
             && previous.is_some_and(|last| detected.0.saturating_sub(last.0) >= 1_000_000_000)
     }
 }
@@ -473,7 +486,7 @@ fn confirmation_requires_an_answer_and_a_quiet_second_since_the_last_press() {
     let mut wait = Saving::default();
     let press = |ms: u64| MonotonicNanos(ms * 1_000_000u64);
     assert!(!wait.confirmed(press(0)));
-    wait.answered = Some(press(1500));
+    wait.answered.set(press(1500)).unwrap();
     assert!(!wait.confirmed(press(1400)));
     assert!(!wait.confirmed(press(1600)));
     assert!(!wait.confirmed(press(2599)));

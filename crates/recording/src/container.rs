@@ -373,7 +373,7 @@ impl Container {
     ) -> Result<Self> {
         let mut reader = Reader::new(Allocated::whole(file), used);
         let root = reader
-            .root()
+            .root(recover)
             .and_then(|address| reader.object(address, Origin::Anybody))
             .map_err(|error| Unreadable(format!("cannot read this as an HDF5 file: {error}")))?;
         let structure::Content::Group(root) = root.content else {
@@ -389,6 +389,14 @@ impl Container {
             nodes: BTreeMap::new(),
             extents: Extents::default(),
         })
+    }
+
+    pub(crate) fn cut_off(&self) -> Option<String> {
+        self.file.cut_off()
+    }
+
+    pub(crate) fn recovering(&self) -> bool {
+        self.recover
     }
 
     fn reader<'a>(&'a self, used: &'a mut MetadataUse) -> Reader<'a> {
@@ -622,8 +630,10 @@ impl Container {
         )
     }
 
-    pub(crate) fn read_chunk(&self, chunk: Chunk) -> Result<Vec<u8>> {
-        Ok(self.file.read(chunk.address, chunk.bytes.get().into())?)
+    pub(crate) fn read_chunk(&self, chunk: Chunk, bytes: &mut Vec<u8>) -> Result<()> {
+        self.file
+            .read_into(chunk.address, chunk.bytes.get().into(), bytes)
+            .map_err(Into::into)
     }
 }
 
@@ -888,9 +898,11 @@ mod tests {
                 assert_eq!((chunks.len(), left), (2 * usize::from(rows), 0));
                 for (row, pair) in chunks.as_chunks::<2>().0.iter().enumerate() {
                     // Four bytes of checksum follow the values.
-                    let read = |chunk| container.read_chunk(Option::unwrap(chunk)).unwrap();
-                    assert_eq!(read(pair[0])[..3], [row as u8, 1, 2]);
-                    assert_eq!(read(pair[1])[..2], [3, 4]);
+                    let mut bytes = Vec::new();
+                    container.read_chunk(pair[0].unwrap(), &mut bytes).unwrap();
+                    assert_eq!(bytes[..3], [row as u8, 1, 2]);
+                    container.read_chunk(pair[1].unwrap(), &mut bytes).unwrap();
+                    assert_eq!(bytes[..2], [3, 4]);
                 }
                 assert!(!index.is_empty());
                 let chunks = chunks.iter().copied().flatten().map(Chunk::range);
@@ -930,7 +942,11 @@ mod tests {
                 let listed = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
                 assert_eq!(listed.chunks.len() as u64, rows);
                 for (row, chunk) in (0..rows).zip(listed.chunks) {
-                    let first = chunk.map(|chunk| container.read_chunk(chunk).unwrap()[0]);
+                    let first = chunk.map(|chunk| {
+                        let mut bytes = Vec::new();
+                        container.read_chunk(chunk, &mut bytes).unwrap();
+                        bytes[0]
+                    });
                     let expected = (!missing.contains(&row)).then_some(row as u8);
                     assert_eq!(first, expected, "{version:?} {rows} {row}");
                 }

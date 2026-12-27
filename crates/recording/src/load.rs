@@ -29,6 +29,9 @@ pub(crate) fn load(
     used: MetadataUse,
 ) -> (Contents, Vec<Option<Images>>, Loader<'_>) {
     let mut loader = Loader::new(container, used);
+    if let Some(problem) = container.cut_off() {
+        loader.findings.add(Impact::Evidence, "", problem);
+    }
     let (contents, images) = loader.contents();
     (contents, images, loader)
 }
@@ -501,13 +504,18 @@ impl Loader<'_> {
         };
         let images = Images::find(self.container, dataset, chunks_left);
         let images = self.note(Impact::Images, &path, images);
-        if images.as_ref().is_some_and(|images| images.damaged_index) {
-            self.findings
-                .add(Impact::Evidence, &path, crate::container::DAMAGED_INDEX);
-        }
-        if let Some(problem) = images.as_ref().and_then(Images::missing) {
-            // The others can still be shown.
-            self.findings.add(Impact::Evidence, &path, problem);
+        if let Some(images) = &images {
+            if images.damaged_index {
+                self.findings
+                    .add(Impact::Evidence, &path, crate::container::DAMAGED_INDEX);
+            }
+            if let Some(problem) = images.hidden(self.container) {
+                self.findings.add(Impact::Evidence, &path, problem);
+            }
+            if let Some(problem) = images.missing(self.container) {
+                // The others can still be shown.
+                self.findings.add(Impact::Evidence, &path, problem);
+            }
         }
         let [count, height, width] = dataset.shape[..] else {
             return (None, None);

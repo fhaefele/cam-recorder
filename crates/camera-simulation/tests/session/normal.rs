@@ -168,19 +168,31 @@ fn the_front_input_makes_a_recording_for_each_edge() {
     assert_eq!(done.events.iter().filter(is_front).count(), 2);
 }
 
-/// Two equal cameras report the same, so only their names tell that the images of each one
-/// would be stored under the hardware ID of the other.
 /// Only the last reading of the counters proves this recording.
 #[test]
 fn slow_counters_at_the_stop_do_not_cost_a_recording() {
+    stop_with_slow_counters(false);
+}
+
+#[test]
+fn a_periodic_reading_during_the_stop_leaves_time_for_the_final_counters() {
+    stop_with_slow_counters(true);
+}
+
+fn stop_with_slow_counters(during_periodic_reading: bool) {
     let slow = Fault::Slow(Duration::from_millis(800));
     let done = Setup {
         // The first report has both cameras.
         faults: vec![PlannedFault::new(Step::ReadCounters, slow).after(2)],
         ..Setup::default()
     }
-    .run(|operator| {
+    .run(move |operator| {
         operator.wait_until_armed();
+        if during_periodic_reading {
+            // With two cameras the first periodic report takes 1.6 s. The next is
+            // already due when it arrives, so it starts just before this recording.
+            operator.wait_for("integrity-counters");
+        }
         operator.press();
         operator.wait_for("acknowledgement");
         operator.stop(StopCause::CtrlC);
@@ -188,6 +200,10 @@ fn slow_counters_at_the_stop_do_not_cost_a_recording() {
     done.assert_sound();
     assert_eq!(done.outcome.problem, None);
     assert_eq!(done.outcome.summary.saved_valid, 1);
+    if during_periodic_reading {
+        // The baseline, both periodic reports and the final one.
+        assert_eq!(done.count("integrity-counters"), 4);
+    }
 }
 
 #[test]
@@ -200,6 +216,8 @@ fn requests_without_end_cannot_hold_up_a_stop() {
     assert_eq!(done.outcome.problem, None);
 }
 
+/// Two equal cameras report the same, so only their names tell that the images of each one
+/// would be stored under the hardware ID of the other.
 #[test]
 fn cameras_that_were_exchanged_since_they_were_opened_are_refused() {
     let refusal = Setup {

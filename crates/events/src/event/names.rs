@@ -190,6 +190,7 @@ words! {
 words! {
     /// The kind of an error, independent of the names of Rust types.
     ErrorType {
+        Interrupted = "interrupted",
         Configuration = "configuration",
         Discovery = "discovery",
         Hardware = "hardware",

@@ -370,6 +370,31 @@ fn unused_run() -> (TempDir, RunDirectory, [u8; 32]) {
 }
 
 #[test]
+fn retained_files_must_match_both_the_original_handles_and_the_written_bytes() {
+    for (name, bytes) in [
+        ("runtime.jsonl", LOG),
+        ("effective-session.toml", TOML.as_bytes()),
+    ] {
+        for replace in [true, false] {
+            let (_guard, run, log) = unused_run();
+            let path = run.path().join(name);
+            let mut contents = bytes.to_owned();
+            if replace {
+                fs::rename(&path, run.path().join("original")).unwrap();
+            } else {
+                contents[0] = b'!';
+            }
+            fs::write(&path, &contents).unwrap();
+            assert!(matches!(
+                run.check_session_files(log),
+                Err(KeptReason::FileChanged(changed)) if changed == name
+            ));
+            assert_eq!(fs::read(path).unwrap(), contents);
+        }
+    }
+}
+
+#[test]
 fn an_unused_run_directory_is_removed_and_the_recording_directory_stays() {
     let (guard, run, log) = unused_run();
     assert!(matches!(run.remove_unused(Some(log)), Ok(Removal::Removed)));

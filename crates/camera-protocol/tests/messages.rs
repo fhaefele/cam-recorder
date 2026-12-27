@@ -9,8 +9,8 @@ use cam_recorder_camera_protocol::{
     FoundCamera, Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample, Inventory,
     LinkErrorRise, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened, PciLink,
     PulseReading, QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema,
-    SettingRange, SettingRanges, StartCapture, StopCapture, Switched, ToCameras, TriggerRouting,
-    VERSION, Wire, WrongHello, encode,
+    SettingRange, SettingRanges, StartCapture, StopCapture, SwitchError, Switched, ToCameras,
+    TriggerRouting, VERSION, Wire, WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
@@ -161,6 +161,7 @@ fn from_cameras() -> Vec<FromCameras> {
             missing: vec!["left".to_owned(), "right".to_owned()],
         })),
         FromCameras::PoolTaken { handover: 32 },
+        FromCameras::Started(Err(CameraError::UnsettledBaseline)),
         FromCameras::Started(Ok(CaptureStart {
             boundaries: boundaries(),
             has_first_images: true,
@@ -196,11 +197,22 @@ fn from_cameras() -> Vec<FromCameras> {
             result: Err(CameraError::NotPossibleNow("capturing".to_owned())),
         },
         FromCameras::AcknowledgementRaised(Ok(switched)),
-        FromCameras::AcknowledgementLowered(Err(CameraError::SettingDiffers {
-            camera: Some(CameraName::Camera3),
-            setting: "level".to_owned(),
-            requested: "low".to_owned(),
-            actual: "high".to_owned(),
+        FromCameras::AcknowledgementRaised(Err(SwitchError {
+            error: CameraError::NotPossibleNow("closing".to_owned()),
+            timing: None,
+        })),
+        FromCameras::AcknowledgementRaised(Err(SwitchError {
+            error: error(),
+            timing: Some(switched),
+        })),
+        FromCameras::AcknowledgementLowered(Err(SwitchError {
+            error: CameraError::SettingDiffers {
+                camera: Some(CameraName::Camera3),
+                setting: "level".to_owned(),
+                requested: "low".to_owned(),
+                actual: "high".to_owned(),
+            },
+            timing: Some(switched),
         })),
         FromCameras::Closed(Some(report())),
         FromCameras::Group(CompletedGroup {
@@ -347,7 +359,7 @@ fn inventory() -> Inventory {
         board: board(),
         connection: Some(BoardConnection {
             current: link(4),
-            highest: link(16),
+            highest: Some(link(16)),
         }),
         cameras: vec![
             camera(1, Ok(state)),
@@ -433,7 +445,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (13, 366_376_163_355_711_135, 2_268_814_707_306_382_526),
+        (14, 2_447_540_114_590_129_661, 6_149_844_340_255_996_121),
         "{structure}"
     );
 }

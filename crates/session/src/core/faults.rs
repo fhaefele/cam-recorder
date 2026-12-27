@@ -66,9 +66,14 @@ fn told(fault: &Fault) -> String {
     format!("Camera {camera}: {} ({facts})", fault.reason)
 }
 
-fn too_late(segment: &SegmentRef) -> String {
+fn too_late(segment: &SegmentRef, confirmed: bool) -> String {
+    let name = if confirmed {
+        "already has"
+    } else {
+        "may already have"
+    };
     format!(
-        "{} already has its final name, but a fault that was found later speaks against it. Do \
+        "{} {name} its final name, but a later fault invalidated the recording. Do \
          not use it as a valid recording.",
         segment.event_id.as_str()
     )
@@ -174,11 +179,12 @@ impl Core {
             return Vec::new();
         };
         let mut spoiled = Vec::new();
+        let mut reclassified = 0;
         for recording in &mut self.recordings {
             let outcome = recording.handoff.as_ref();
             let outcome = outcome.and_then(|id| selector.outcome_of(id));
             let mut is_final =
-                matches!(recording.stage, Stage::Published(_)) && recording.is_published();
+                matches!(recording.stage, Stage::Published(_)) && recording.may_have_final_name();
             let is_refuted = match &outcome {
                 Some(outcome) => !outcome.is_valid(),
                 None => selector.captured().any(|captured| {
@@ -199,10 +205,13 @@ impl Core {
                 }
             }
             if is_refuted && !recording.is_spoiled {
+                // A writer may have taken its permission without reporting a result yet.
+                reclassified += u64::from(recording.is_published());
                 recording.is_spoiled = true;
                 spoiled.push(recording.segment.clone());
                 if is_final {
-                    self.notices.push(too_late(&recording.segment));
+                    self.notices
+                        .push(too_late(&recording.segment, recording.is_published()));
                 }
             }
         }
@@ -210,11 +219,14 @@ impl Core {
             let outcome = selector.outcome_of(&kept.handoff);
             let is_refuted = outcome.is_some_and(|outcome| !outcome.is_valid());
             if is_refuted {
-                self.notices.push(too_late(&kept.segment));
+                reclassified += u64::from(kept.credited);
+                self.notices.push(too_late(&kept.segment, kept.credited));
                 spoiled.push(kept.segment.clone());
             }
             !is_refuted
         });
+        self.summary.saved_valid -= reclassified;
+        self.summary.saved_invalid += reclassified;
         spoiled
     }
 

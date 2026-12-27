@@ -14,7 +14,7 @@ use cam_recorder_events::{
 };
 use cam_recorder_images::{ImageLease, ImagePool};
 use cam_recorder_output::RunDirectory;
-use cam_recorder_requests::Input;
+use cam_recorder_requests::{Input, StopSignals};
 
 use crate::{
     core::{CameraOrder, Closed, Core, Effect, Outcome, Problem},
@@ -80,7 +80,6 @@ pub struct Session<S> {
     work: Receiver<Work>,
     limits: crate::Limits,
     has_log_failed: bool,
-    has_lost_inputs: bool,
 }
 
 /// What is left of the cameras once they are closed.
@@ -126,7 +125,6 @@ impl<S: EventSink> Session<S> {
             writers: writers.map_err(PlanError::Thread)?,
             work,
             has_log_failed: false,
-            has_lost_inputs: false,
         })
     }
 
@@ -147,8 +145,26 @@ impl<S: EventSink> Session<S> {
     /// cameras.
     ///
     /// This does not wait for the writers, so the hardware is safe before the disk is.
-    pub fn capture(&mut self, mut process: CameraProcess<'_>, inputs: &Receiver<Input>) -> Ended {
-        let run = AssertUnwindSafe(|| self.run(&mut process, inputs));
+    pub fn capture(&mut self, process: CameraProcess<'_>, inputs: &Receiver<Input>) -> Ended {
+        self.capture_using(process, Inputs::new(inputs, None))
+    }
+
+    /// Like [`capture`](Self::capture), with the signals that own this receiver. Their
+    /// stop flag also counts while a signal or a terminal stop is on its way to the queue.
+    pub fn capture_with_signals(
+        &mut self,
+        process: CameraProcess<'_>,
+        inputs: &Receiver<Input>,
+        signals: &StopSignals,
+    ) -> Ended {
+        self.capture_using(
+            process,
+            Inputs::new(inputs, Some(&|| signals.is_stopping())),
+        )
+    }
+
+    fn capture_using(&mut self, mut process: CameraProcess<'_>, mut inputs: Inputs<'_>) -> Ended {
+        let run = AssertUnwindSafe(|| self.run(&mut process, &mut inputs));
         if let Err(panic) = catch_unwind(run) {
             let reason = format!("internal error: {}", message(&*panic));
             self.core.camera_failed(&reason, now());
@@ -165,16 +181,12 @@ impl<S: EventSink> Session<S> {
         Ended { process: end }
     }
 
-    fn run(&mut self, process: &mut CameraProcess<'_>, inputs: &Receiver<Input>) {
+    fn run(&mut self, process: &mut CameraProcess<'_>, inputs: &mut Inputs<'_>) {
         // A stop that came during the start counts.
-        self.take_inputs(inputs);
-        self.core.begin(now());
+        let mut can_wait = inputs.take(&mut self.core, true, now);
         self.perform(Some(process));
-        // A request is only decided once everything was taken that had arrived, so the loop only
-        // waits then.
-        let mut has_caught_up = true;
         while !self.core.can_close_cameras() {
-            let turn = if !has_caught_up {
+            let turn = if !can_wait {
                 Duration::ZERO
             } else if self.core.is_deciding() {
                 SHORT_TURN
@@ -182,7 +194,7 @@ impl<S: EventSink> Session<S> {
                 TURN
             };
             let next = process.next(Instant::now() + turn);
-            has_caught_up = matches!(next, Ok(None));
+            let cameras_idle = matches!(next, Ok(None));
             match next {
                 Ok(Some(event)) => {
                     if let cam_recorder_camera_supervisor::Event::Group(group) = &event {
@@ -190,31 +202,13 @@ impl<S: EventSink> Session<S> {
                     }
                     self.core.camera(event, now());
                 }
-                Ok(None) => self.core.caught_up(now()),
+                Ok(None) => {}
                 Err(failure) => self.core.camera_failed(&failure.to_string(), now()),
             }
             self.perform(Some(process));
-            self.take_inputs(inputs);
+            can_wait = inputs.take(&mut self.core, cameras_idle, now) && cameras_idle;
             self.take_answers();
             self.perform(Some(process));
-        }
-    }
-
-    /// Takes only some at once, so that nobody can hold up everything else with requests.
-    fn take_inputs(&mut self, inputs: &Receiver<Input>) {
-        for _ in 0..INPUTS_PER_TURN {
-            match inputs.try_recv() {
-                Ok(input) => self.core.input(input, now()),
-                Err(TryRecvError::Empty) => return,
-                Err(error @ TryRecvError::Disconnected) => {
-                    // Nobody could stop the session any more.
-                    if !std::mem::replace(&mut self.has_lost_inputs, true) {
-                        let error = io::Error::new(io::ErrorKind::BrokenPipe, error);
-                        self.core.input(Input::Failed(error), now());
-                    }
-                    return;
-                }
-            }
         }
     }
 
@@ -254,6 +248,14 @@ impl<S: EventSink> Session<S> {
                 }
                 Effect::Cameras(order) => {
                     let result = match &mut process {
+                        // The request and pulse were queued together. A failed
+                        // log must prevent the rise but never a stop or a fall.
+                        Some(_)
+                            if self.has_log_failed
+                                && matches!(order, CameraOrder::RaiseAcknowledgement(_)) =>
+                        {
+                            Err("the session log cannot record the request".to_owned())
+                        }
                         Some(process) => send(process, order),
                         None => Err("the cameras are closed".to_owned()),
                     };
@@ -323,7 +325,7 @@ impl<S: EventSink> Session<S> {
                 }
                 Err(_) => {
                     // This also frees slots whose images were in use for a moment longer.
-                    self.core.caught_up(now());
+                    self.core.caught_up(now(), true);
                     self.core.show_writers(now());
                 }
             }
@@ -352,6 +354,58 @@ impl<S: EventSink> Session<S> {
             kind: ErrorType::Timeout,
             message: message.into(),
         });
+    }
+}
+
+/// A stop can be behind a burst of keys, or arrive while waiting for the cameras.
+pub(crate) struct Inputs<'a> {
+    queue: &'a Receiver<Input>,
+    stopping: Option<&'a dyn Fn() -> bool>,
+    disconnected: bool,
+}
+
+impl<'a> Inputs<'a> {
+    pub fn new(queue: &'a Receiver<Input>, stopping: Option<&'a dyn Fn() -> bool>) -> Self {
+        Self {
+            queue,
+            stopping,
+            disconnected: false,
+        }
+    }
+
+    /// Return whether the loop can wait. A full batch yields to cameras and files first.
+    pub fn take(
+        &mut self,
+        core: &mut Core,
+        cameras_idle: bool,
+        now: impl Fn() -> HostNanos,
+    ) -> bool {
+        for index in 0..INPUTS_PER_TURN {
+            let input = self.queue.try_recv();
+            // Decide immediately after checking both queues. Processing a batch of keys
+            // first could leave the camera inbox stale again.
+            if index == 0 && cameras_idle {
+                let clear = match &input {
+                    Err(TryRecvError::Empty) => self.stopping.is_none_or(|stop| !stop()),
+                    // A plain receiver cannot rule out a stop behind this key.
+                    Ok(Input::Request(_)) => self.stopping.is_some_and(|stop| !stop()),
+                    _ => false,
+                };
+                core.caught_up(now(), clear);
+            }
+            match input {
+                Ok(input) => core.input(input, now()),
+                Err(TryRecvError::Empty) => return index == 0,
+                Err(error @ TryRecvError::Disconnected) => {
+                    if !std::mem::replace(&mut self.disconnected, true) {
+                        let error = io::Error::new(io::ErrorKind::BrokenPipe, error);
+                        core.input(Input::Failed(error), now());
+                    }
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 

@@ -2,13 +2,13 @@
 
 use std::{mem, time::Duration};
 
-use cam_recorder_camera_protocol::{CameraError, Switched};
+use cam_recorder_camera_protocol::{CameraError, SwitchError, Switched};
 use cam_recorder_events::{
     Acknowledgement, AcknowledgementPhase, EventBody, HostNanos, SegmentRef,
 };
 use cam_recorder_segments::OutputSwitch;
 
-use super::{CameraOrder, Core, Effect};
+use super::{CameraOrder, Core, Effect, since};
 
 /// The acknowledgement of the newest recording, until the output is low again.
 #[derive(Debug)]
@@ -25,47 +25,55 @@ impl Pulse {
     }
 }
 
+/// Without a switch report the file records zero for both times.
+fn failed_switch(failure: String) -> OutputSwitch {
+    OutputSwitch {
+        started_ns: HostNanos(0),
+        completed_ns: HostNanos(0),
+        failure: Some(failure),
+    }
+}
+
 impl Core {
+    fn pulse_length(&self) -> Duration {
+        // The session file was checked against the camera protocol's range.
+        let recording = &self.plan.revision.settings().recording;
+        Duration::from_secs_f64(recording.acknowledgement_pulse_ms / 1000.0)
+    }
+
     /// The boundary of the recording is committed and its acceptance is logged.
     pub(super) fn acknowledge(&mut self, segment: SegmentRef) {
-        let recording = &self.plan.revision.settings().recording;
-        let length = recording.acknowledgement_pulse_ms / 1000.0;
-        let length = Duration::try_from_secs_f64(length).unwrap_or_default();
+        let length = self.pulse_length();
         self.pulse = Pulse::Raising(segment);
         let order = CameraOrder::RaiseAcknowledgement(length);
         self.effects.push_back(Effect::Cameras(order));
     }
 
-    pub(super) fn raised(&mut self, result: Result<Switched, CameraError>) {
+    pub(super) fn raised(&mut self, result: Result<Switched, SwitchError>) {
         let Pulse::Raising(segment) = &self.pulse else {
             return;
         };
         let segment = segment.clone();
-        // Then nobody has tried, and no answer about the end of the pulse comes.
-        let is_over = matches!(&result, Err(CameraError::NotPossibleNow(_)));
-        let high = self.switch(result);
+        let is_over = result.as_ref().is_err_and(SwitchError::was_refused);
+        let high = Self::switch(result);
         if let Some(selector) = &mut self.selector {
             // It waits for this, because the segment was the last that it accepted.
             let _ = selector.acknowledged_high(high.clone());
         }
         self.log_pulse(&segment, AcknowledgementPhase::CommandIssued, &high, None);
-        let failure = high.failure.clone();
+        let refused = is_over.then(|| high.clone());
         self.pulse = Pulse::High(segment, high);
-        if is_over {
-            self.lowered_with(OutputSwitch {
-                started_ns: self.now,
-                completed_ns: self.now,
-                failure,
-            });
+        if let Some(refused) = refused {
+            self.lowered_with(refused);
         }
     }
 
-    pub(super) fn lowered(&mut self, result: Result<Switched, CameraError>) {
-        let low = self.switch(result);
+    pub(super) fn lowered(&mut self, result: Result<Switched, SwitchError>) {
+        let low = Self::switch(result);
         self.lowered_with(low);
     }
 
-    fn lowered_with(&mut self, low: OutputSwitch) {
+    fn lowered_with(&mut self, mut low: OutputSwitch) {
         let (segment, high) = match mem::replace(&mut self.pulse, Pulse::Idle) {
             Pulse::High(segment, high) => (segment, high),
             // The process has to answer in order.
@@ -74,6 +82,16 @@ impl Core {
                 return;
             }
         };
+        self.waiting_for_pulse = None;
+        if high.failure.is_none() && low.failure.is_none() {
+            let length = self.pulse_length();
+            let held = since(high.completed_ns, low.started_ns);
+            if held < length {
+                low.failure = Some(format!(
+                    "the acknowledgement was lowered after {held:?}, before its {length:?} pulse ended"
+                ));
+            }
+        }
         if let Some(selector) = &mut self.selector {
             let _ = selector.acknowledged_low(low.clone());
         }
@@ -87,7 +105,10 @@ impl Core {
 
     /// The cameras are closed, and the answers that did not come never will.
     pub(super) fn end_pulse(&mut self) {
-        let error = || CameraError::failed("the camera process ended before it answered");
+        let error = || SwitchError {
+            error: CameraError::failed("the camera process ended before it answered"),
+            timing: None,
+        };
         if let Pulse::Raising(_) = self.pulse {
             self.raised(Err(error()));
         }
@@ -96,26 +117,48 @@ impl Core {
         }
     }
 
-    /// A stop need not wait for the length of the pulse.
+    /// Frame triggers stop independently of the last acknowledgement. Its timer runs in
+    /// the camera process, from the end of the raise. The supervisor bounds both switches.
+    pub(super) fn check_last_pulse(&mut self) {
+        let Some(stopping) = self.waiting_for_pulse else {
+            return;
+        };
+        // A later frame loss need not spoil an already complete recording.
+        let spoiled = self.recordings.last().is_some_and(|one| one.is_spoiled);
+        let failed = self.writer_failed || self.problem.is_some() && self.faults.is_empty();
+        if spoiled || failed {
+            self.shorten_pulse();
+        } else if let Pulse::High(_, high) = &self.pulse {
+            let waited = since(stopping.max(high.completed_ns), self.now);
+            if high.failure.is_some() || waited >= self.plan.limits.final_counts {
+                self.shorten_pulse();
+            }
+        }
+    }
+
     pub(super) fn shorten_pulse(&mut self) {
-        if !self.pulse.is_idle() {
+        if self.waiting_for_pulse.take().is_some() {
             let order = CameraOrder::LowerAcknowledgement;
             self.effects.push_back(Effect::Cameras(order));
         }
     }
 
-    fn switch(&self, result: Result<Switched, CameraError>) -> OutputSwitch {
-        match result {
-            Ok(Switched { started, completed }) => OutputSwitch {
-                started_ns: HostNanos(started.0),
-                completed_ns: HostNanos(completed.0),
-                failure: None,
-            },
-            Err(error) => OutputSwitch {
-                started_ns: self.now,
-                completed_ns: self.now,
-                failure: Some(error.to_string()),
-            },
+    fn switch(result: Result<Switched, SwitchError>) -> OutputSwitch {
+        let (timing, failure) = match result {
+            Ok(timing) => (timing, None),
+            Err(SwitchError {
+                error,
+                timing: Some(timing),
+            }) => (timing, Some(error.to_string())),
+            Err(SwitchError {
+                error,
+                timing: None,
+            }) => return failed_switch(error.to_string()),
+        };
+        OutputSwitch {
+            started_ns: HostNanos(timing.started.0),
+            completed_ns: HostNanos(timing.completed.0),
+            failure,
         }
     }
 
@@ -134,8 +177,8 @@ impl Core {
             failure: low_failure.or_else(|| high.failure.clone()),
             high_started_ns: high.started_ns,
             high_completed_ns: high.completed_ns,
-            low_started_ns: low.map(|low| low.started_ns),
-            low_completed_ns: low.map(|low| low.completed_ns),
+            low_started_ns: low.map(|low| low.started_ns).filter(|time| time.0 != 0),
+            low_completed_ns: low.map(|low| low.completed_ns).filter(|time| time.0 != 0),
         }));
     }
 }

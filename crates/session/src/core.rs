@@ -11,9 +11,9 @@ mod faults;
 mod publication;
 mod requests;
 
-use std::{collections::VecDeque, num::NonZeroU64};
+use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
 
-use cam_recorder_camera_protocol::{CameraError, StartCapture, StopCapture};
+use cam_recorder_camera_protocol::{CameraError, StartCapture, StopCapture, SwitchError};
 use cam_recorder_camera_supervisor::Event as CameraEvent;
 use cam_recorder_events::{
     AcknowledgementOutput, CameraTiming, Capacity, ErrorType, Event, EventBody, Fault, HostNanos,
@@ -39,6 +39,10 @@ use crate::{
     writers::{WriteJob, WriterAnswer, WriterOrder},
 };
 
+fn since(earlier: HostNanos, now: HostNanos) -> Duration {
+    Duration::from_nanos(now.0.saturating_sub(earlier.0))
+}
+
 /// Something that has to be done outside of the session. None of it may block.
 pub(crate) enum Effect {
     Log(Box<Event>),
@@ -55,7 +59,7 @@ pub(crate) enum Effect {
 pub(crate) enum CameraOrder {
     Start(StartCapture),
     Stop(StopCapture),
-    RaiseAcknowledgement(std::time::Duration),
+    RaiseAcknowledgement(Duration),
     /// For the request with this number.
     FindBoundary(u64),
     LowerAcknowledgement,
@@ -118,6 +122,8 @@ pub(crate) struct Core {
     /// The requests that were given to the files thread and to the camera process.
     asked: u64,
     pulse: Pulse,
+    /// When we stopped frame triggers and began waiting for the last acknowledgement.
+    waiting_for_pulse: Option<HostNanos>,
 
     /// Accepted recordings that still have a slot, oldest first.
     recordings: Vec<Recording>,
@@ -176,6 +182,7 @@ impl Core {
             pending: None,
             asked: 0,
             pulse: Pulse::Idle,
+            waiting_for_pulse: None,
             recordings: Vec::new(),
             handoffs: Vec::new(),
             stored: Vec::new(),
@@ -213,13 +220,6 @@ impl Core {
         self.log(body);
     }
 
-    /// Starts the pulses.
-    pub fn begin(&mut self, now: HostNanos) {
-        self.advance(now);
-        self.start_capture();
-        self.settle();
-    }
-
     pub fn camera(&mut self, event: CameraEvent, now: HostNanos) {
         self.advance(now);
         self.capture_event(event);
@@ -239,7 +239,10 @@ impl Core {
         self.advance(now);
         match order {
             CameraOrder::RaiseAcknowledgement(_) => {
-                self.raised(Err(CameraError::NotPossibleNow(reason)));
+                self.raised(Err(SwitchError {
+                    error: CameraError::NotPossibleNow(reason),
+                    timing: None,
+                }));
             }
             // The pulse ends by itself, and the request has a deadline.
             CameraOrder::LowerAcknowledgement | CameraOrder::FindBoundary(_) => {}
@@ -295,11 +298,16 @@ impl Core {
     ///
     /// Only then does a missing message mean that it was not sent. A request also waits for
     /// this, so that its boundary is the newest group.
-    pub fn caught_up(&mut self, now: HostNanos) {
+    pub fn caught_up(&mut self, now: HostNanos, can_commit: bool) {
         self.advance(now);
         // A request whose time is over must not be accepted although everything is there now.
         self.expire_pending();
-        self.decide_pending();
+        // The stop flag may precede the stop message. Keep servicing deadlines
+        // (including the last acknowledgement) even while acceptance is blocked.
+        if can_commit {
+            self.start_if_waiting();
+            self.decide_pending();
+        }
         self.settle();
     }
 
@@ -479,6 +487,7 @@ impl Core {
         }
         self.expire_pending();
         self.stop_pulses_if_done();
+        self.check_last_pulse();
         self.hand_over();
         self.permit();
         self.free_slots();
