@@ -3,7 +3,6 @@ use crate::{
     synthetic::{Camera, Recording},
 };
 use cam_recorder_playback::{Collection, Sources};
-use std::fs;
 
 fn browser(recording: &Recording) -> (tempfile::TempDir, Browser) {
     let directory = tempfile::tempdir().unwrap();
@@ -99,7 +98,9 @@ fn deep_samples_are_exact_and_settings_only_change_what_is_shown() {
             .unwrap_err()
             .contains("unknown field")
     );
-    assert!(picture(&[("reduction", "3")]).is_err());
+    for unknown in ["3", "", "1,1"] {
+        assert!(picture(&[("reduction", unknown)]).is_err(), "{unknown}");
+    }
 }
 
 /// Coloured marks have three bytes per pixel, and noise cannot be compressed.
@@ -180,17 +181,7 @@ fn a_damaged_image_is_withheld_with_a_reason_and_no_other() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("clip.h5");
     recording.write_with_log(&path);
-    let samples: Vec<_> = recording.cameras[1]
-        .samples(5, 4)
-        .iter()
-        .map(|&s| s as u8)
-        .collect();
-    let mut content = fs::read(&path).unwrap();
-    let place = content
-        .windows(samples.len())
-        .position(|bytes| bytes == samples);
-    content[place.unwrap()] ^= 1;
-    fs::write(&path, content).unwrap();
+    recording.damage(&path, 1, 4);
 
     let browser = Browser::of_files(&[&path]);
     let id = browser.recording()["recording_id"]
@@ -273,7 +264,7 @@ fn positions_outside_of_the_recording_and_unknown_requests_are_refused() {
         (Post, "/api/selection"),
     ] {
         let error = browser.json(method, path, &other).unwrap_err();
-        assert!(error.contains("reload"), "{path}: {error}");
+        assert!(error.contains("started again"), "{path}: {error}");
         let wrong = if method == Get { Post } else { Get };
         assert_eq!(browser.send(wrong, path, &[]).status(), 405);
     }

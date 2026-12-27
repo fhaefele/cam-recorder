@@ -89,7 +89,7 @@ impl Browser {
         let text = |value: &Value| value.as_str().unwrap().to_owned();
         let entries = list["entries"].as_array().unwrap().iter();
         entries
-            .map(|entry| (text(&entry["filename"]), text(&entry["state"])))
+            .map(|entry| (name_of(entry), text(&entry["state"])))
             .collect()
     }
 
@@ -97,7 +97,7 @@ impl Browser {
     pub fn ids(&self, name: &str) -> Vec<String> {
         let list = self.list();
         let entries = list["entries"].as_array().unwrap().iter();
-        let named = entries.filter(|entry| entry["filename"] == name);
+        let named = entries.filter(|entry| name_of(entry) == name);
         named
             .map(|entry| entry["id"].as_str().unwrap().into())
             .collect()
@@ -161,6 +161,12 @@ impl Shown {
             None => Err(state.into()),
         }
     }
+}
+
+/// The label can have more than the name of the file.
+fn name_of(entry: &Value) -> String {
+    let path = Path::new(entry["path"].as_str().unwrap());
+    path.file_name().unwrap().to_str().unwrap().into()
 }
 
 /// Samples as in the file. Those of 16 bits are left-aligned.

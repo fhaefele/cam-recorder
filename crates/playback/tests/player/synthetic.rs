@@ -29,6 +29,9 @@ pub struct Camera {
     pub first_id: u64,
     /// Samples that no compression makes smaller.
     pub is_noise: bool,
+    /// Observed, on receipt and in the segment. Not every file has them.
+    pub rates_hz: Option<[f64; 3]>,
+    pub drift_ppm: f64,
     /// More than one image is read and decoded as a whole.
     pub images_per_chunk: usize,
     pub frames: Vec<Frame>,
@@ -89,6 +92,8 @@ impl Camera {
             readout_us: 2000.0,
             first_id: u64::from(slot) * 1000,
             is_noise: false,
+            rates_hz: None,
+            drift_ppm: 0.0,
             images_per_chunk: 1,
             frames: pulses.into_iter().map(frame).collect(),
         }
@@ -151,6 +156,17 @@ impl Recording {
     pub fn write_with_log(&self, path: &Path) {
         self.write(path);
         fs::write(path.with_file_name("runtime.jsonl"), self.log(path)).unwrap();
+    }
+
+    /// Changes a sample of a stored image of 8 bits, but not its checksum.
+    pub fn damage(&self, path: &Path, camera: usize, frame: usize) {
+        let samples = self.cameras[camera].samples(self.shade, frame);
+        let samples: Vec<_> = samples.iter().map(|&sample| sample as u8).collect();
+        let mut content = fs::read(path).unwrap();
+        let mut places = content.windows(samples.len());
+        let place = places.position(|bytes| bytes == samples).unwrap();
+        content[place] ^= 1;
+        fs::write(path, content).unwrap();
     }
 
     pub fn log(&self, path: &Path) -> String {
@@ -367,8 +383,14 @@ impl Recording {
         }
         timing.number("longest_interval_ns", PERIOD_NS as i64);
         timing.number("interval_stddev_ns", 0.0_f64);
-        timing.number("drift_ppm", 0.0_f64);
-        timing.boolean("sustained_drift", false);
+        timing.number("drift_ppm", camera.drift_ppm);
+        timing.boolean("sustained_drift", camera.drift_ppm != 0.0);
+        for (name, rate_hz) in ["observed", "receive", "segment"]
+            .iter()
+            .zip(camera.rates_hz.into_iter().flatten())
+        {
+            timing.number(&format!("{name}_rate_hz"), rate_hz);
+        }
 
         let count = camera.frames.len();
         let accounting = group.create_group("accounting").unwrap();

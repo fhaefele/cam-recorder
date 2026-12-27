@@ -1,8 +1,9 @@
 //! Playing recordings in the browser.
 
+use crate::browser;
 use cam_recorder_cli::{ColorArgument, console, path};
 use cam_recorder_events::{Failure, Outcome};
-use cam_recorder_playback::{self as playback, Collection, Directory, Player};
+use cam_recorder_playback::{self as playback, Collection, Directory, Player, page};
 use cam_recorder_web::{Response, Server};
 use clap::{ArgGroup, Args};
 use std::{convert::Infallible, path::PathBuf, process::ExitCode};
@@ -94,9 +95,16 @@ fn serve(sources: &Sources, access: &Access) -> Result<Infallible, Failure> {
     let port = access.port;
     let server = Server::bind(port)
         .map_err(|error| failed(format!("cannot listen on port {port}: {error}")))?;
+    let url = server.url();
     // Whoever started this may have closed the output, but can still use it.
-    let _ = console::report(Outcome::Ok, &format!("{}\n", server.url()));
+    let _ = console::report(Outcome::Ok, &format!("{url}\n"));
+    if !access.no_browser {
+        browser::open(&url);
+    }
     server.serve(move |request| {
+        if request.path == "/" {
+            return page(request);
+        }
         let answer = player.answer(request);
         answer.unwrap_or_else(|| Response::error(404, "not found"))
     })
