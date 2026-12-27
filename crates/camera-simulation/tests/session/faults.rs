@@ -158,6 +158,11 @@ fn a_pulse_counter_that_cannot_be_read_ends_the_session() {
             faults: vec![hang],
             ..Setup::default()
         },
+        // Its messages come every millisecond, whatever the counter does.
+        Setup {
+            front: true,
+            ..with(vec![Incident::NoPulseCount])
+        },
     ];
     for setup in setups {
         let done = fails(Setup {

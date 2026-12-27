@@ -159,13 +159,20 @@ impl<S: EventSink> Session<S> {
         self.take_inputs(inputs);
         self.core.begin(now());
         self.perform(Some(process));
+        // The limits for messages that do not come have to be checked although others come all
+        // the time. So the loop only waits once it has taken everything that was there.
+        let mut has_caught_up = true;
         while !self.core.can_close_cameras() {
-            let turn = if self.core.is_deciding() {
+            let turn = if !has_caught_up {
+                Duration::ZERO
+            } else if self.core.is_deciding() {
                 SHORT_TURN
             } else {
                 TURN
             };
-            match process.next(Instant::now() + turn) {
+            let next = process.next(Instant::now() + turn);
+            has_caught_up = matches!(next, Ok(None));
+            match next {
                 Ok(Some(event)) => self.core.camera(event, now()),
                 Ok(None) => self.core.caught_up(now()),
                 Err(failure) => self.core.camera_failed(&failure.to_string(), now()),
