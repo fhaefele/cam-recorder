@@ -307,6 +307,27 @@ fn hardware_that_cannot_do_the_recording_is_refused() {
 }
 
 #[test]
+fn a_pulse_that_fills_the_time_between_two_frames_is_refused_before_the_board_is_opened() {
+    // The period at 210 Hz is 4761.9 us.
+    for (width, is_refused) in [(4761.0, false), (5000.0, true)] {
+        let fake = Fake::new(&SERIALS);
+        let mut request = request();
+        request.hardware.pulse_width_us = width;
+        let opening = Driver::new(fake.clone()).open(&request);
+        assert_eq!(opening.is_err(), is_refused, "{width}");
+        if is_refused {
+            let failure = error(opening);
+            assert_eq!(
+                failure.error.to_string(),
+                "hardware.pulse_width_us of 5000 must be shorter than the time between two \
+                 frames, which is 4761.9 us at 210 Hz"
+            );
+            assert!(failure.released.is_none() && fake.state().calls.is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
     for (connection, expected) in [
         (

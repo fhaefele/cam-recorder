@@ -16,7 +16,7 @@ use cam_recorder_camera_protocol::{
     CameraError, CameraFacts, CameraLimits, OpenRequest, Opened, ReleaseReport, RequestedCamera,
     driver_buffers,
 };
-use cam_recorder_config::{CameraReadback, Readback};
+use cam_recorder_config::{CameraReadback, Hardware, Readback, TimingLimit};
 use cam_recorder_images::ImageShape;
 use cam_recorder_model::CameraName;
 
@@ -55,6 +55,10 @@ impl<I: Installation> CameraDriver for Driver<I> {
     const LONGEST_OPENING: Duration = BOARD_AND_CAMERAS.saturating_add(gpio_bank::LONGEST_READ);
 
     fn open(self, request: &OpenRequest) -> Result<(Self::Cameras, Opened), OpenFailure> {
+        check_pulse(&request.hardware).map_err(|error| OpenFailure {
+            error,
+            released: None,
+        })?;
         let board = board_serial(&request.hardware.board_serial);
         let cameras = request.cameras.values();
         let serials: Vec<_> = cameras.map(|camera| camera.hardware_id.clone()).collect();
@@ -237,6 +241,22 @@ fn check_reference(grabber: &impl FrameGrabber, channels: &Channels) -> Result<(
         ));
     }
     Ok(())
+}
+
+/// Two pulses without a pause between them would be one for the cameras.
+fn check_pulse(hardware: &Hardware) -> Result<(), CameraError> {
+    let limit = TimingLimit {
+        field: "hardware.pulse_width_us".to_owned(),
+        actual_us: hardware.pulse_width_us,
+        frame_period_us: 1e6 / hardware.frame_rate_hz,
+    };
+    if limit.is_met() {
+        return Ok(());
+    }
+    Err(CameraError::failed(format_args!(
+        "{} of {} must be shorter than the time between two frames, which is {:.1} us at {} Hz",
+        limit.field, limit.actual_us, limit.frame_period_us, hardware.frame_rate_hz
+    )))
 }
 
 impl Channels {
