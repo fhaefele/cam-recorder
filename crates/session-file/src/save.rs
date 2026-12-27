@@ -65,7 +65,7 @@ pub enum SaveProblem {
     OtherFile(Option<PathBuf>),
     /// The path of the operator cannot be followed.
     Path(io::Error),
-    /// Another program changed the file since it was read, or its rights just now.
+    /// The content differs from what was read, or the rights just changed.
     Changed,
     /// The file must not be written, although its directory would allow to replace it.
     ReadOnly,
@@ -115,6 +115,7 @@ impl fmt::Display for SaveError {
         const FAULT: &str = "This is a fault of the recorder. Use Export";
         let state = match self.problem {
             SaveProblem::Uncertain(_) => "It is not known whether the file changed",
+            SaveProblem::Changed => "This save did not change the file",
             _ => "The recorder did not change the file",
         };
         let (what, next) = match &self.problem {
@@ -131,7 +132,7 @@ impl fmt::Display for SaveError {
                 "Correct that and save again, or use Export",
             ),
             SaveProblem::Changed => (
-                "another program changed the file or its rights".to_owned(),
+                "the file or its rights changed".to_owned(),
                 "Reload it, or undo that change and save again, or use Export",
             ),
             SaveProblem::ReadOnly => (

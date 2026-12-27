@@ -1029,6 +1029,19 @@ fn a_file_that_is_replaced_despite_an_error_is_saved() {
 }
 
 #[test]
+fn retrying_after_a_lost_reply_does_not_blame_another_program() {
+    let rig = Rig::new(SESSION);
+    let file = rig.file();
+    let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+    let _ = save(&file, &applied);
+    let written = rig.content();
+    let error = file.save(&applied, at()).unwrap_err();
+    assert!(matches!(error.problem, SaveProblem::Changed));
+    assert!(!error.to_string().contains("another program"), "{error}");
+    assert_eq!(rig.content(), written);
+}
+
+#[test]
 fn every_message_says_what_happened_and_what_to_do() {
     let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
     let wrong = || {
@@ -1066,7 +1079,7 @@ fn every_message_says_what_happened_and_what_to_do() {
         ),
         (
             SaveProblem::Changed,
-            "another program changed the file or its rights. The recorder did not change the \
+            "the file or its rights changed. This save did not change the \
              file. Reload it, or undo that change and save again, or use Export",
         ),
         (
