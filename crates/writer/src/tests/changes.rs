@@ -185,6 +185,25 @@ fn a_clearance_counts_only_for_its_recording() {
     complete(first_written.publish(&clearance).finish());
 }
 
+/// Every session counts its recordings from 1.
+#[test]
+fn a_clearance_counts_only_for_its_session() {
+    let [mut one, mut other] = [(), ()].map(|()| Rig::new(Setup::small()));
+    let (reservation, handoff) = one.record();
+    let (slot, written) = one.write(reservation, handoff);
+    let (reservation, handoff) = other.record();
+    let (_other_slot, other_written) = other.write(reservation, handoff);
+    // Only the other session knows that its recording is not valid.
+    other.fault("the board lost its clock", 0);
+    let cleared = one.selector.clear_for_publication(slot, written.outcome());
+    let clearance = cleared.unwrap();
+    assert_eq!(clearance.outcome(), other_written.outcome());
+    let error = failure(other_written.publish(&clearance).finish());
+    assert!(error.contains("was for something else"), "{error}");
+    assert_failed(&other, INCOMPLETE);
+    complete(written.publish(&clearance).finish());
+}
+
 #[test]
 fn a_clearance_counts_only_for_its_outcome() {
     let mut rig = Rig::new(Setup::small());

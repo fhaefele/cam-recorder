@@ -198,7 +198,7 @@ impl Written {
     ///
     /// The recording of a capture that ended early keeps its temporary name.
     pub fn publish(self, clearance: &Clearance) -> Published {
-        let is_meant = clearance.recording_number() == self.segment.recording_number
+        let is_meant = *clearance.handoff_id() == self.segment.handoff_id()
             && *clearance.outcome() == self.outcome;
         let _ = self.probe.reached(Step::Cleared);
         let file = match self.report {
