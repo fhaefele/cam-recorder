@@ -193,6 +193,11 @@ fn a_comment_of_a_value_that_moves_still_says_what_it_is_about() {
     let common = "# gain_db = \"6 dB\" was here # both lamps\ngamma = 1\n";
     let expected = with_tables([common, "gain_db = \"6 dB\"\n", "gain_db = 3.5\n"]);
     assert_eq!(after, expected);
+    // The note is none for the value below it, which moves without one.
+    let after_gamma = saved(&after, |values| {
+        values.cameras.get_mut(&Camera2).unwrap().gamma = 0.5;
+    });
+    assert!(after_gamma.contains("was here # both lamps\n[camera1]"));
 
     // Without a comment nothing stays, and an older note does not become another one.
     let after = with_gain(&after, Camera2, 6.0);
@@ -420,7 +425,13 @@ fn refused(change: impl Fn(&Rig)) -> SaveProblem {
             .filter(|name| name.ends_with(".tmp"))
             .collect();
         assert_eq!(left, [""; 0]);
-        let content = fs::read_to_string(&rig.path).unwrap_or_default();
+        // Reading a pipe would wait.
+        let is_file = fs::metadata(&rig.path).is_ok_and(|now| now.is_file());
+        let content = if is_file {
+            rig.content()
+        } else {
+            String::new()
+        };
         assert!(!content.contains("4.5"), "{content}");
         assert!(error.to_string().starts_with(rig.path.to_str().unwrap()));
         problems.push(error.problem);
@@ -455,6 +466,71 @@ fn a_file_that_changed_since_it_was_read_is_not_replaced() {
         fs::remove_file(&rig.path).unwrap();
         fs::create_dir(&rig.path).unwrap();
     });
+}
+
+#[test]
+fn a_pipe_in_place_of_the_file_does_not_hold_up_a_save() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let problem = refused(|rig| {
+            fs::remove_file(&rig.path).unwrap();
+            let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+            rustix::fs::mkfifoat(rustix::fs::CWD, &rig.path, mode).unwrap();
+        });
+        sender.send(problem).unwrap();
+    });
+    let problem = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(matches!(problem, SaveProblem::Changed), "{problem:?}");
+}
+
+#[test]
+fn a_file_that_would_not_give_the_applied_settings_is_not_written() {
+    let rig = Rig::new(SESSION);
+    let other = Rig::new(&SESSION.replace("cam-back", "cam-front"));
+    let applied = applied(other.file().session(), |values| gain(values, Camera2, 4.5));
+    let problem = rig.file().save(&applied, at()).unwrap_err().problem;
+    assert!(matches!(problem, SaveProblem::Differs), "{problem:?}");
+    assert_eq!(rig.content(), SESSION);
+    assert_eq!(names(&rig.root), ["session.toml"]);
+}
+
+#[test]
+fn a_new_file_that_cannot_be_read_again_is_named_as_the_reason() {
+    let rig = Rig::new(SESSION);
+    // This one was opened only for writing.
+    let mut file = fs::File::create(rig.root.join("new")).unwrap();
+    let problem = crate::save::read_again(&mut file).unwrap_err();
+    assert!(matches!(problem, SaveProblem::ReadAgain(_)), "{problem:?}");
+}
+
+#[test]
+fn a_link_to_the_recording_directory_can_lead_elsewhere_after_the_start() {
+    let rig = Rig::new(SESSION);
+    let link = rig.root.join("recordings");
+    for directory in ["first", "second"] {
+        fs::create_dir(rig.root.join(directory)).unwrap();
+    }
+    symlink("first", &link).unwrap();
+    let file = rig.file();
+    fs::remove_file(&link).unwrap();
+    symlink("second", &link).unwrap();
+
+    let saved = save(
+        &file,
+        &applied(file.session(), |values| gain(values, Camera2, 4.5)),
+    );
+    // The running session still records to the first one, and a new one will not.
+    assert!(rig.content().contains("gain_db = 4.5"));
+    assert!(rig.content().contains("directory = \"recordings\"\n"));
+    let reloaded = saved.file.reload().unwrap();
+    for file in [&saved.file, &reloaded] {
+        assert_eq!(file.session().directory(), rig.root.join("first"));
+    }
+    assert_eq!(rig.file().session().directory(), rig.root.join("second"));
+
+    fs::write(&rig.path, SESSION.replace("\"recordings\"", "\"second\"")).unwrap();
+    let error = saved.file.reload().unwrap_err();
+    assert!(error.to_string().contains("recording.directory"), "{error}");
 }
 
 #[test]
@@ -501,6 +577,22 @@ fn a_reload_refuses_what_a_running_session_cannot_change() {
     assert_eq!(fixed("cam-back", "cam-front"), ["camera4.hardware_id"]);
     assert_eq!(fixed("us = 12", "us = 13"), ["hardware.pulse_width_us"]);
     assert_eq!(fixed("[camera4]", "[camera3]").len(), 2);
+    for (line, key) in [
+        ("[preview]\nport = 9123\n[recording]", "preview.port"),
+        (
+            "[recording]\nrecording_capacity = 2",
+            "recording.recording_capacity",
+        ),
+        ("[recording]\nfilename = \"take\"", "recording.filename"),
+        (
+            "[recording]\nauto_recovery = false",
+            "recording.auto_recovery",
+        ),
+    ] {
+        assert_eq!(fixed("[recording]", line), [key]);
+    }
+    let workers = "[recording]\nrecording_capacity = 2\nwriter_workers = 2";
+    assert!(fixed("[recording]", workers).contains(&"recording.writer_workers".into()));
     assert!(matches!(
         reload(SESSION.replace("125 fps", "125 rpm")),
         Err(ReloadError::Load(_))
@@ -534,6 +626,88 @@ fn links_lead_to_the_new_content_and_a_second_name_keeps_the_old_one() {
 }
 
 #[test]
+fn a_reload_notices_that_the_link_leads_to_another_file() {
+    let rig = Rig::new(SESSION);
+    let link = rig.root.join("current.toml");
+    symlink("session.toml", &link).unwrap();
+    let file = SessionFile::read(&link).unwrap();
+    let saved = save(
+        &file,
+        &applied(file.session(), |values| gain(values, Camera2, 4.5)),
+    );
+    saved.file.reload().unwrap();
+
+    fs::remove_file(&link).unwrap();
+    symlink("other.toml", &link).unwrap();
+    // A link that leads nowhere is no reason to read the old file either.
+    let missing = saved.file.reload().unwrap_err();
+    assert!(matches!(missing, ReloadError::Load(_)), "{missing:?}");
+    for other in [SESSION, "no session"] {
+        fs::write(rig.root.join("other.toml"), other).unwrap();
+        for file in [&file, &saved.file] {
+            match file.reload() {
+                Err(ReloadError::OtherFile(path)) => assert_eq!(path, rig.root.join("other.toml")),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_that_needs_no_change_can_be_read_only() {
+    let rig = Rig::new(SESSION);
+    let file = rig.file();
+    fs::set_permissions(&rig.path, Permissions::from_mode(0o444)).unwrap();
+    save(&file, &applied(file.session(), |_| ()));
+    fs::write(rig.root.join("new"), SESSION.replace("cold", "warm")).unwrap();
+    fs::rename(rig.root.join("new"), &rig.path).unwrap();
+    let error = file.save(&applied(file.session(), |_| ()), at());
+    assert!(matches!(error.unwrap_err().problem, SaveProblem::Changed));
+}
+
+/// Saves while `change` happens just before the file is replaced.
+fn changed_late(prepare: impl Fn(&Rig), change: impl Fn(&Rig)) {
+    let rig = Rig::new(SESSION);
+    prepare(&rig);
+    let file = rig.file();
+    let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+    let result = file.save_then(&applied, at(), || change(&rig));
+    let problem = result.unwrap_err().problem;
+    assert!(matches!(problem, SaveProblem::Changed), "{problem:?}");
+    assert_eq!(rig.content(), SESSION);
+}
+
+#[test]
+fn rights_that_change_during_a_save_are_not_undone() {
+    changed_late(
+        |_| (),
+        |rig| fs::set_permissions(&rig.path, Permissions::from_mode(0o600)).unwrap(),
+    );
+}
+
+#[test]
+fn the_group_is_kept() {
+    let rig = Rig::new(SESSION);
+    let own = fs::metadata(&rig.path).unwrap().gid();
+    let groups = rustix::process::getgroups().unwrap();
+    // Without a second group, nobody but root can test this.
+    let Some(other) = groups
+        .iter()
+        .map(|group| group.as_raw())
+        .find(|id| *id != own)
+    else {
+        return;
+    };
+    std::os::unix::fs::chown(&rig.path, None, Some(other)).unwrap();
+    let file = rig.file();
+    save(
+        &file,
+        &applied(file.session(), |values| gain(values, Camera2, 4.5)),
+    );
+    assert_eq!(fs::metadata(&rig.path).unwrap().gid(), other);
+}
+
+#[test]
 fn rights_are_kept_and_respected() {
     for mode in [0o640, 0o664, 0o600] {
         let rig = Rig::new(SESSION);
@@ -551,11 +725,11 @@ fn rights_are_kept_and_respected() {
     assert!(matches!(read_only, SaveProblem::ReadOnly), "{read_only:?}");
 }
 
-/// An access list that lets the user 4321 read, as Linux stores it.
-fn access_list() -> Vec<u8> {
+/// An access list that gives the user 4321 these rights, as Linux stores it.
+fn access_list(rights: u16) -> Vec<u8> {
     let entries: [(u16, u16, u32); 5] = [
         (0x01, 6, u32::MAX),
-        (0x02, 4, 4321),
+        (0x02, rights, 4321),
         (0x04, 0, u32::MAX),
         (0x10, 4, u32::MAX),
         (0x20, 0, u32::MAX),
@@ -573,10 +747,10 @@ fn access_list() -> Vec<u8> {
 fn further_users_have_the_same_rights_as_before() {
     use rustix::fs::{XattrFlags, getxattr, setxattr};
     let access = "system.posix_acl_access";
-    let set = |path: &Path, name| setxattr(path, name, &access_list(), XattrFlags::empty());
+    let set = |path: &Path, name| setxattr(path, name, &access_list(4), XattrFlags::empty());
     let listed = |path: &Path| {
         let mut list = [0; 256];
-        getxattr(path, access, &mut list).is_ok_and(|length| list[..length] == access_list())
+        getxattr(path, access, &mut list).is_ok_and(|length| list[..length] == access_list(4))
     };
     let save_one = |rig: &Rig| {
         let file = rig.file();
@@ -600,6 +774,41 @@ fn further_users_have_the_same_rights_as_before() {
     save_one(&private);
     assert!(!listed(&private.path));
     assert_eq!(fs::metadata(&private.path).unwrap().mode() & 0o7777, 0o640);
+
+    // Another program takes the right away again. The mode stays the same.
+    changed_late(
+        |rig| set(&rig.path, access).unwrap(),
+        |rig| setxattr(&rig.path, access, &access_list(0), XattrFlags::empty()).unwrap(),
+    );
+}
+
+#[test]
+fn notes_in_attributes_are_kept() {
+    use rustix::fs::{XattrFlags, getxattr, setxattr};
+    let set = |rig: &Rig, value: &str| {
+        setxattr(
+            &rig.path,
+            "user.note",
+            value.as_bytes(),
+            XattrFlags::empty(),
+        )
+    };
+    let rig = Rig::new(SESSION);
+    if set(&rig, "left rig") == Err(rustix::io::Errno::NOTSUP) {
+        return;
+    }
+    let file = rig.file();
+    save(
+        &file,
+        &applied(file.session(), |values| gain(values, Camera2, 4.5)),
+    );
+    let mut note = [0; 64];
+    let length = getxattr(&rig.path, "user.note", &mut note).unwrap();
+    assert_eq!(&note[..length], b"left rig");
+    changed_late(
+        |rig| set(rig, "left rig").unwrap(),
+        |rig| set(rig, "right rig").unwrap(),
+    );
 }
 
 #[test]
