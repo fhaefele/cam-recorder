@@ -882,15 +882,19 @@ const fn ends(message: &FromCameras, operation: Operation) -> bool {
 /// Receives messages as soon as they arrive, so that their time is right.
 fn read(connection: &Connection, arrivals: &Sender) {
     let mut reader = MessageReader::new();
+    let mut has_closed = false;
     loop {
         let message = match reader.read(connection.socket()) {
             Ok(Some(message)) => Ok(message),
+            // Nothing at all may follow the last message.
+            Err(error @ ReadError::CutOff) if has_closed => Err(error.to_string()),
             // A process that dies can leave a part of a message, or messages that it
             // has not read, which is an error here.
             Ok(None) | Err(ReadError::Io(_) | ReadError::CutOff) => return,
             Err(error) => Err(error.to_string()),
         };
         let last = message.is_err();
+        has_closed |= matches!(message, Ok(FromCameras::Closed(_)));
         let arrival = Arrival {
             at: MonotonicNanos::now(),
             arrived: Instant::now(),

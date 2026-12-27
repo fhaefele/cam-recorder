@@ -85,10 +85,14 @@ fn is_started_as_a_camera_process() {
             send(FromCameras::Closed(Some(safe())));
             return;
         }
-        "closes once" => {
+        "closes once" | "closes and goes on" => {
             assert!(matches!(next(), ToCameras::Open(_)));
             send(FromCameras::Opened(Ok(opened())));
             send(FromCameras::Closed(Some(safe())));
+            if case == "closes and goes on" {
+                // The first byte of another message.
+                send_all(&socket, &[1]).unwrap();
+            }
             return;
         }
         frames => {
@@ -263,6 +267,7 @@ fn contradictory_last_messages_leave_the_outputs_unknown() {
     for (case, outputs) in [
         ("closes once", Outputs::Safe),
         ("closes twice", Outputs::Unknown),
+        ("closes and goes on", Outputs::Unknown),
         ("denies the board", Outputs::Unknown),
     ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());

@@ -618,12 +618,14 @@ fn a_cleanup_that_contradicts_itself_has_not_made_the_outputs_safe() {
     };
     let safe = report(Ok(()));
     let unsafe_one = report(Err(CameraError::Failed("still high".to_owned())));
+    let part = safe[..1].to_vec();
     let (finished, unknown) = (ExitReason::Finished, ExitReason::OutputsUnknown);
     for (messages, reason, is_safe) in [
         (vec![&safe], finished, true),
         (vec![&safe], unknown, false),
         (vec![&safe, &unsafe_one], finished, false),
         (vec![&safe, &safe], finished, false),
+        (vec![&safe, &part], finished, false),
     ] {
         fs::write(&file, hello).unwrap();
         let cleaned: Vec<u8> = messages.into_iter().flatten().copied().collect();

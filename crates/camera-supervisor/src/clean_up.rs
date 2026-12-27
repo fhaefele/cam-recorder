@@ -90,7 +90,7 @@ fn clean_up(program: &CameraProgram, limits: &Limits) -> (CleanUpEnd, Option<Chi
         };
         match reader.read(source) {
             Ok(message) => message.map(Ok),
-            Err(ReadError::Io(_) | ReadError::CutOff) => None,
+            Err(ReadError::Io(_)) => None,
             Err(error) => Some(Err(error)),
         }
     };
