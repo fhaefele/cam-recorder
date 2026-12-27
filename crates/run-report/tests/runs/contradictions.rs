@@ -819,6 +819,7 @@ fn a_gap_that_only_an_earlier_line_counts_needs_a_line_of_its_own_too() {
     run.record("one", End::Valid);
     let cameras = timing(&json!({"frame_id_gaps": 1}));
     run.event("camera-timing", json!({"cameras": cameras}));
+    assert_contradicts(&run.report(), Doubtful, &"gap before the log ends");
     run.stop();
     assert_contradicts(&run.report(), Doubtful, &"gap");
 }
