@@ -707,9 +707,9 @@ mod tests {
         let mut report = report(&session, &ample, true);
         report.output.problem = None;
         assert_eq!(report.outcome(), Outcome::Ok);
-        assert_eq!(report.comparisons.len(), 4 + 2 * 22);
+        assert_eq!(report.comparisons.len(), 5 + 2 * 22);
         let text = report.text(false, plain());
-        assert!(text.contains("  Hardware checks: 48/48 passed\n"), "{text}");
+        assert!(text.contains("  Hardware checks: 49/49 passed\n"), "{text}");
 
         let all = std::mem::take(&mut report.comparisons);
         assert_eq!(report.outcome(), Outcome::HardwareUnavailable);

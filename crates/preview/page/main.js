@@ -40,8 +40,8 @@ const connection = new Connection({
   draw(images, displayVersion) {
     if (!stage.draw(images)) return;
     display.drawn(displayVersion);
-    const histogram = images.find(({name}) => name === stage.selected)?.histogram;
-    if (histogram) display.showHistogram(histogram);
+    const selected = images.find(({name}) => name === stage.selected);
+    if (!selected || selected.histogram) display.showHistogram(selected?.histogram ?? null);
   },
 });
 

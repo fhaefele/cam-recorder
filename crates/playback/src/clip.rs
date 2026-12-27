@@ -1,6 +1,7 @@
 //! An open recording as it is shown.
 
 use crate::{
+    RecordingId,
     alignment::{Alignment, Cell, align},
     identity::{AlignmentKey, ContentKey},
     render::{self, Size},
@@ -102,6 +103,7 @@ pub struct ClipCamera {
 /// A recording whose images can be shown.
 #[derive(Clone)]
 pub struct Clip {
+    pub(crate) origin: (Arc<str>, RecordingId),
     recording: Arc<Recording>,
     content: ContentKey,
     /// The log of the session before it was read. It is not there if the
@@ -127,17 +129,13 @@ impl Checked {
 
     /// Refuses a recording if its images must not be shown.
     fn of(recording: Recording) -> Result<Self, String> {
-        match recording.playback() {
+        match recording.playback_including_unfinished() {
             Playback::Unpublished(problem) => Err((*problem).into()),
             Playback::Refused(problem) => Err(format!("the images are not certain: {problem}")),
             Playback::Ready(_) | Playback::PositionsUnknown(_) => {
                 let cameras = cameras(recording.contents())?;
                 render::check_memory(&sizes(&recording, &cameras))?;
-                let observed = transfer_times::observed(&recording);
-                // It would be a reason in place of the times.
-                if !recording.is_untouched() {
-                    return Err("the file changed while it was opened".into());
-                }
+                let observed = transfer_times::observed(&recording)?;
                 let content = ContentKey::of(&recording, &observed);
                 Ok(Self {
                     recording,
@@ -158,7 +156,11 @@ pub(crate) fn check(path: &Path) -> Result<Checked, String> {
 impl Clip {
     /// `path` is where the recording was found, because the log of its session
     /// lies beside it.
-    pub(crate) fn new(checked: Checked, path: &Path) -> Result<Self, String> {
+    pub(crate) fn new(
+        checked: Checked,
+        path: &Path,
+        origin: (Arc<str>, RecordingId),
+    ) -> Result<Self, String> {
         let Checked {
             recording,
             observed,
@@ -166,7 +168,7 @@ impl Clip {
         } = checked;
         let cameras = cameras(recording.contents())?;
         let sizes = sizes(&recording, &cameras);
-        let recorded = match recording.playback() {
+        let recorded = match recording.playback_including_unfinished() {
             Playback::Ready(timeline) => Ok(Arc::new(Positions::Recorded(timeline.clone()))),
             Playback::PositionsUnknown(problem) | Playback::Refused(problem) => {
                 Err(problem.clone())
@@ -176,6 +178,7 @@ impl Clip {
         let log = session_log::state(path);
         let timestamps = align_cameras(&recording, &observed, path);
         Ok(Self {
+            origin,
             recording: Arc::new(recording),
             content,
             log,
@@ -193,14 +196,14 @@ impl Clip {
     }
 
     /// The same recording aligned with the log that is beside `path` now.
-    pub(crate) fn with_new_log(&self, path: &Path) -> Self {
-        let observed = transfer_times::observed(&self.recording);
-        Self {
+    pub(crate) fn with_new_log(&self, path: &Path) -> Result<Self, String> {
+        let observed = transfer_times::observed(&self.recording)?;
+        Ok(Self {
             // From before it is read, so that a change during it is noticed.
             log: session_log::state(path),
             timestamps: align_cameras(&self.recording, &observed, path),
             ..self.clone()
-        }
+        })
     }
 
     pub fn cameras(&self) -> &[ClipCamera] {
@@ -218,8 +221,18 @@ impl Clip {
     /// What is damaged or contradicts itself in the file. This can concern single
     /// images, which are refused when they are read.
     pub fn problems(&self) -> Vec<String> {
+        let warning = self
+            .is_unfinished()
+            .then(|| "This recording is unfinished and has not been published.".to_owned());
         let errors = self.recording.findings().errors();
-        errors.map(ToString::to_string).collect()
+        warning
+            .into_iter()
+            .chain(errors.map(ToString::to_string))
+            .collect()
+    }
+
+    pub(crate) fn is_unfinished(&self) -> bool {
+        matches!(self.recording.playback(), Playback::Unpublished(_))
     }
 
     /// The positions in an order, or why it is not available.
@@ -266,7 +279,16 @@ impl Clip {
     /// The same recording after something happened to its file, or nothing if this
     /// may have been more than another name or the deletion.
     pub(crate) fn again(&self) -> Option<Self> {
-        let checked = Checked::of(self.recording.open_again().ok()?).ok()?;
+        self.recheck(self.recording.open_again().ok())
+    }
+
+    fn recheck(&self, first: Option<Recording>) -> Option<Self> {
+        // A chmod just after a rename can interrupt the first read. This
+        // handle may be the only way left to reach the recording.
+        let check = |recording| Checked::of(recording).ok();
+        let checked = first
+            .and_then(check)
+            .or_else(|| self.recording.open_again().ok().and_then(check))?;
         let is_same = checked.content == self.content
             && (checked.file() == self.file() || checked.file().seems_renamed_from(&self.file()));
         is_same.then(|| Self {
@@ -361,14 +383,38 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn open(path: &Path) -> Clip {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
+        fs::copy(data.join("valid.h5"), path).unwrap();
+        Clip::new(check(path).unwrap(), path, ("test".into(), RecordingId(1))).unwrap()
+    }
+
+    #[test]
+    fn a_permission_change_during_reopening_keeps_the_renamed_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.h5");
+        let clip = open(&path);
+        let moved = directory.path().join("b.h5");
+        fs::rename(&path, &moved).unwrap();
+        let interrupted = clip.recording.open_again().unwrap();
+        let mut permissions = fs::metadata(&moved).unwrap().permissions();
+        permissions.set_readonly(true);
+        let start = std::time::Instant::now();
+        while interrupted.is_untouched() {
+            assert!(start.elapsed().as_secs() < 5);
+            fs::set_permissions(&moved, permissions.clone()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let reopened = clip.recheck(Some(interrupted));
+        assert!(reopened.unwrap().read_image(0, 0).is_ok());
+    }
+
     /// The deletion is the last change of the file and hides the one before.
     #[test]
     fn an_image_is_refused_if_its_file_changes_just_before_it_is_read() {
-        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("a.h5");
-        fs::write(&path, fs::read(data.join("valid.h5")).unwrap()).unwrap();
-        let clip = Clip::new(check(&path).unwrap(), &path).unwrap();
+        let clip = open(&path);
         assert!(clip.read_image(0, 0).is_ok());
 
         std::thread::sleep(std::time::Duration::from_millis(30));

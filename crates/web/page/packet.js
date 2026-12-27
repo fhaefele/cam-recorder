@@ -32,12 +32,12 @@ export function byName(answered, cameras) {
 /**
  * Decodes images that are shown together, all or none. Each is `{part, width,
  * height}` with the size that it must have, or `null`. Ends at the latest with the
- * signal.
+ * signal, if given.
  */
 export async function decodeAll(images, signal) {
   const decoding = Promise.allSettled(images.map(image => image && decode(image)));
   try {
-    const decoded = await unlessAborted(decoding, signal);
+    const decoded = await (signal ? unlessAborted(decoding, signal) : decoding);
     const failed = decoded.find(({status}) => status === 'rejected');
     if (failed) throw failed.reason;
     return decoded.map(({value}) => value);

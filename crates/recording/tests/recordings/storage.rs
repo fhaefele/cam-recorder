@@ -1,7 +1,7 @@
 //! Where a file has its values.
 
 use crate::{
-    edit::{CAMERA_3, Copy, Edit},
+    edit::{CAMERA_3, Copy, Edit, TRIGGER},
     images::{first_camera_entries, is_refused},
 };
 use cam_recorder_recording::{Playback, report::Report};
@@ -154,6 +154,25 @@ fn an_image_does_not_lie_in_the_values_of_a_column() {
     });
     let problem = "/Video: an image shares a part of the file with something else";
     is_refused(&copy, problem);
+}
+
+#[test]
+fn a_disputed_frame_number_cannot_contradict_the_trigger_boundary() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        root.at(TRIGGER).column("boundary_frame_id", &[42_u64, 43]);
+        let camera = root.at(CAMERA_3);
+        camera.delete_link("frame_id").unwrap();
+        camera.link("frame_id", "/Video/Camera_1/frame_id").unwrap();
+    });
+    let recording = copy.open();
+    assert!(matches!(recording.playback(), Playback::Refused(_)));
+    let problems = copy.problems();
+    assert!(
+        !problems
+            .iter()
+            .any(|p| p.contains("last pre-trigger boundary")),
+        "{problems:?}"
+    );
 }
 
 /// Images and observations can have the same columns, but nothing else has two

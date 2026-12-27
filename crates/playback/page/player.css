@@ -1,7 +1,7 @@
 :root { --trigger: light-dark(#c2571b, #f0975c); }
 
 .panel :is(ul, #alignment-text) { color: var(--muted); font-size: 12px; }
-#validity { color: var(--problem); }
+#validity, #alignment-error { color: var(--problem); }
 
 #alignment { flex: none; font-size: 12px; }
 

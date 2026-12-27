@@ -334,6 +334,20 @@ fn a_long_exposure_can_be_avoided_with_a_lower_rate_or_a_shorter_one() {
 }
 
 #[test]
+fn rounding_to_a_step_must_not_suggest_the_rate_that_just_failed() {
+    let session = session();
+    let mut limits = limits();
+    limits.frame_rate_hz.step = Some(1.0);
+    let fast = speed(&session.settings().cameras[&Camera1].settings);
+    let speeds = by_camera([(Camera1, fast), (Camera2, fast), (Camera4, fast)]);
+    // The limit is within the rounding allowance of the 100 Hz step.
+    let board_hz = 100.0_f64.next_down();
+    let conflict = check_rate(session.settings(), &speeds, Some(board_hz), &limits).unwrap_err();
+    assert_eq!(conflict.highest_rate_hz, Some(board_hz));
+    assert!(conflict.suggestions.is_empty(), "{conflict:?}");
+}
+
+#[test]
 fn a_slow_connection_is_no_reason_for_a_shorter_exposure() {
     let session = session();
     let fast = CameraSpeed {

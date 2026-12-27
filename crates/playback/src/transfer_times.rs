@@ -38,13 +38,19 @@ impl Clock {
 /// The frames of each camera as the recorder saw them arrive.
 pub(crate) type Observed = Vec<Result<Vec<ObservedFrame>, String>>;
 
-pub(crate) fn observed(recording: &Recording) -> Observed {
+pub(crate) fn observed(recording: &Recording) -> Result<Observed, String> {
     let cameras = recording.contents().cameras.iter().enumerate();
     let observed = |(index, camera)| {
         let clock = Clock::of(camera).ok_or(NO_CLOCK)?;
         recording.observed_frames(index, clock.name())
     };
-    cameras.map(observed).collect()
+    let frames = cameras.map(observed).collect();
+    // A change can leave an error in place of the times. It must not be
+    // remembered as a property of the recording or of the session log.
+    if !recording.is_untouched() {
+        return Err("the file changed while it was opened".into());
+    }
+    Ok(frames)
 }
 
 /// The frames of all cameras with times that are equal for the same pulse.
