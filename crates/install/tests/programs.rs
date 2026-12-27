@@ -204,6 +204,9 @@ fn installing_is_refused_with_a_way_out() {
 #[cfg(target_os = "linux")]
 mod installed {
     use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        sync::{Arc, Mutex},
         thread,
         time::{Duration, Instant},
     };
@@ -234,13 +237,43 @@ mod installed {
     /// of GitHub.
     struct NewComputer {
         directory: tempfile::TempDir,
+        /// How any commit relates to any other one, for the installer.
+        order: Arc<Mutex<&'static str>>,
+        api: String,
+    }
+
+    /// Answers every question how two commits relate to each other.
+    fn compare(listener: &TcpListener, order: &Mutex<&'static str>) {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let question = lines.next().unwrap().unwrap();
+            while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+            assert!(question.contains("/compare/"), "{question}");
+            let answer = format!("{{\"status\": \"{}\"}}", order.lock().unwrap());
+            let length = answer.len();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n");
+            write!(stream, "{head}Connection: close\r\n\r\n{answer}").unwrap();
+        }
     }
 
     impl NewComputer {
         fn new() -> Self {
             let directory = tempfile::tempdir().unwrap();
             fs::create_dir(directory.path().join("home")).unwrap();
-            Self { directory }
+            let order = Arc::new(Mutex::new("ahead"));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            // It ends with the process of the tests.
+            thread::spawn({
+                let order = order.clone();
+                move || compare(&listener, &order)
+            });
+            Self {
+                directory,
+                order,
+                api,
+            }
         }
 
         fn path(&self, path: &str) -> PathBuf {
@@ -279,21 +312,31 @@ mod installed {
 
         /// Runs the script from its standard input, as after a download.
         fn run(&self, shell: &str, arguments: &[&str]) -> Output {
+            self.run_script(shell, fs::File::open(SCRIPT).unwrap(), arguments)
+        }
+
+        fn run_script(&self, shell: &str, script: fs::File, arguments: &[&str]) -> Output {
             let tools = format!("{}:/usr/bin:/bin", self.path("tools").display());
             Command::new(shell)
                 .args(["-s", "--", "--non-interactive"])
                 .args(arguments)
-                .stdin(fs::File::open(SCRIPT).unwrap())
+                .stdin(script)
                 .env_clear()
                 .env("HOME", self.path("home"))
                 .env("TMPDIR", self.directory.path().join("home"))
                 .env("PATH", tools)
+                .env("CAM_RECORDER_GITHUB_API", &self.api)
                 .env(
                     "CAM_RECORDER_GITHUB",
                     format!("file://{}", self.directory.path().display()),
                 )
                 .output()
                 .unwrap()
+        }
+
+        fn settings(&self) -> String {
+            let settings = ".local/share/cam-recorder-install/settings.json";
+            fs::read_to_string(self.path("home").join(settings)).unwrap()
         }
 
         fn names_in_home(&self) -> Vec<String> {
@@ -324,15 +367,82 @@ mod installed {
             ] {
                 let done = computer.run(shell, arguments);
                 assert!(text(&done).contains(&commit.repeat(12)), "{done:?}");
-                let settings = ".local/share/cam-recorder-install/settings.json";
-                let settings = computer.path("home").join(settings);
-                let settings = fs::read_to_string(settings).unwrap();
-                assert!(settings.contains(&format!("\"channel\": \"{channel}\"")));
+                let expected = format!("\"channel\": \"{channel}\"");
+                assert!(computer.settings().contains(&expected));
             }
             let mut left = computer.names_in_home();
             left.sort();
             assert_eq!(left, [".bashrc", ".local"]);
         }
+    }
+
+    /// Somebody who follows the main branch runs the documented command again.
+    #[test]
+    fn the_same_command_again_keeps_the_channel_and_a_newer_version() {
+        let computer = NewComputer::new();
+        computer.publish("latest/download", "a");
+        computer.publish("download/v0.9.0", "d");
+        computer.build("b");
+        let says = |arguments: &[&str], commit: &str, note: &str| {
+            let done = text(&computer.run("sh", arguments));
+            let active = done.lines().next().unwrap();
+            assert!(active.contains(&commit.repeat(12)), "{done}");
+            assert!(done.contains(note), "{done}");
+        };
+        let main = "\"channel\": \"main\"";
+        says(&["--channel", "main"], "b", "");
+        let before = computer.settings();
+        says(&[], "b", "is already installed");
+        assert!(before.contains(main) && computer.settings() == before);
+        // Newer or older than the installed one, as GitHub says.
+        computer.build("c");
+        *computer.order.lock().unwrap() = "behind";
+        says(&[], "b", "older than the installed version");
+        *computer.order.lock().unwrap() = "ahead";
+        says(&[], "c", "");
+        assert!(computer.settings().contains(main));
+
+        *computer.order.lock().unwrap() = "behind";
+        says(
+            &["--channel", "stable"],
+            "c",
+            "older than the installed version",
+        );
+        assert!(!computer.settings().contains(main));
+        says(&["--version", "0.9.0"], "d", "");
+        // Also if only the settings are left.
+        says(
+            &["--channel", "main"],
+            "d",
+            "older than the installed version",
+        );
+        let root = computer.path("home/.local/share/cam-recorder-install");
+        fs::remove_dir_all(root.join("versions")).unwrap();
+        fs::remove_file(root.join("current")).unwrap();
+        says(&[], "c", "");
+        assert!(computer.settings().contains(main));
+    }
+
+    /// As after a download that broke off.
+    #[test]
+    fn a_part_of_the_script_does_nothing() {
+        let computer = NewComputer::new();
+        let script = fs::read(SCRIPT).unwrap();
+        let part = computer.path("part");
+        let last = script.trim_ascii_end().len();
+        for end in last - 60..last {
+            fs::write(&part, &script[..end]).unwrap();
+            // Whoever gets that far says that this channel does not exist.
+            for arguments in [&["--channel", "beta"][..], &[]] {
+                let done = computer.run_script("sh", fs::File::open(&part).unwrap(), arguments);
+                let errors = String::from_utf8(done.stderr).unwrap();
+                assert!(!errors.contains("install.sh: error"), "{end}: {errors}");
+            }
+        }
+        fs::write(&part, &script[..last]).unwrap();
+        let done =
+            computer.run_script("sh", fs::File::open(&part).unwrap(), &["--channel", "beta"]);
+        assert!(error(&done).contains("beta does not exist"));
     }
 
     #[test]

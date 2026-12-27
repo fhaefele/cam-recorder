@@ -3,7 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/fhaefele/cam-recorder/main/install.sh | sh
 #
-# To choose something without being asked, add options at the end, for example
+# Without options, it follows the channel of the installed version, or stable. To
+# choose something without being asked, add options at the end, for example
 # `| sh -s -- --channel main`. All options of `cam-recorder-install install` work.
 #
 # This script only loads the archive and checks it. The installer inside decides
@@ -58,12 +59,22 @@ load_main() {
     checksum=${found##*sha256:}
 }
 
+# Prints the channel that the installed version follows, if there is one.
+saved_channel() {
+    case ${XDG_DATA_HOME-} in
+    /*) data=$XDG_DATA_HOME ;;
+    *) data=${HOME-}/.local/share ;;
+    esac
+    sed -n 's/^ *"channel": "\([a-z]*\)",\{0,1\}$/\1/p' \
+        "$data/cam-recorder-install/settings.json" 2>/dev/null || :
+}
+
 # In a function, so that nothing runs if only a part of this script arrives.
 main() {
     repository=fhaefele/cam-recorder
     # Tests and mirrors have another address.
     github=${CAM_RECORDER_GITHUB:-https://github.com}
-    channel=stable
+    channel=
     version=
     left=$#
     while [ "$left" -gt 0 ]; do
@@ -88,6 +99,13 @@ main() {
 
     [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] ||
         fail "this script is for Linux on x86-64. For macOS and Windows, load cam-recorder-viewer from $github/$repository/releases"
+    if [ -z "$channel" ]; then
+        # A version names a release.
+        [ -n "$version" ] || channel=$(saved_channel)
+        channel=${channel:-stable}
+    fi
+    # Without a version, the installer keeps an installed one that is newer.
+    [ -n "$version" ] || set -- --loaded "$@"
     file=cam-recorder-linux-x86_64.tar.gz
     need tar ""
     need sha256sum ""
@@ -111,4 +129,5 @@ main() {
     "$release/cam-recorder-install" install "$release" --channel "$channel" "$@" </dev/null
 }
 
-main "$@"
+# The braces stop a script whose last characters are missing.
+{ main "$@"; }
