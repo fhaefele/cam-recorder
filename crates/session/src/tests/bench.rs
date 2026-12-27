@@ -124,6 +124,8 @@ pub struct Story {
     pub stop_ms: u64,
     pub troubles: Vec<Trouble>,
     pub replacements: Vec<Vec<Trouble>>,
+    /// Pause before the first session turn with each replacement.
+    pub restart_pauses_ms: Vec<u64>,
     pub retries: usize,
     /// How long the recorder does other things before it looks at the messages again.
     /// So long the session needs between the last message and its decisions.
@@ -158,6 +160,7 @@ impl Default for Story {
             stop_ms: 1000,
             troubles: vec![],
             replacements: vec![],
+            restart_pauses_ms: vec![],
             retries: 0,
             late_us: 0,
             busy_ms: 0,
@@ -405,6 +408,7 @@ impl Bench {
     ) -> Self {
         let mut replacements = story.replacements.iter();
         let mut tuning = VecDeque::from(story.tuning.clone());
+        let mut restart_pauses = story.restart_pauses_ms.iter();
         let (sender, queue) = mpsc::channel();
         let stopping = Cell::new(false);
         let stopped = || stopping.get();
@@ -554,7 +558,8 @@ impl Bench {
                     }
                     self.core.announce(body, now);
                 }
-                controls.take(&mut self.core, true, || now);
+                self.now += restart_pauses.next().copied().unwrap_or(0) * MS;
+                controls.take(&mut self.core, true, || HostNanos(self.now));
                 self.perform(true);
             }
         }

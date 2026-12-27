@@ -307,6 +307,7 @@ impl Core {
             return;
         };
         if !self.filling()
+            || self.reservations_pending()
             || !self.capture.watches_input()
             || !self.pulse.is_idle()
             || history.awaits_pulses(self.capture.last_pulses)
@@ -514,6 +515,11 @@ impl Core {
         }
         if self.capture.phase == Phase::Starting {
             self.capture.phase = Phase::Running;
+            // Do not charge camera startup to the disk or restart the wait
+            // if another acquisition fails before we can rearm.
+            if self.disposition == Disposition::Recovering && self.reservations_pending() {
+                self.reservation_wait_since.get_or_insert(self.now);
+            }
         }
         self.confirm_lock_start();
         for event in mem::take(&mut self.capture.early) {

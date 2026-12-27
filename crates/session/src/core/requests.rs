@@ -10,7 +10,7 @@ use cam_recorder_output::SegmentReservation;
 use cam_recorder_requests::{RecordingRequest, RequestSource as Source};
 use cam_recorder_segments::{Admission, Commitment, Obstacle, Route, Ticket, TriggerRequest};
 
-use super::{CameraOrder, Core, Effect, publication::Recording};
+use super::{CameraOrder, Core, Disposition, Effect, publication::Recording, since};
 use crate::files::FilesOrder;
 
 /// The one request being decided. Its file name and the subsequent drain share a deadline.
@@ -101,7 +101,30 @@ impl Core {
         }
     }
 
+    /// Giving up the ticket does not cancel the order on the single directory worker.
+    pub(crate) fn reservations_pending(&self) -> bool {
+        self.answered != self.asked
+    }
+
+    pub(super) fn watch_reservations(&mut self) {
+        if self.disposition == Disposition::Recovering
+            && let Some(started) = self.reservation_wait_since
+            && since(started, self.now) >= self.plan.limits.files
+        {
+            self.fail(
+                ErrorType::Timeout,
+                "The run directory worker did not answer all recording filename requests during recovery.".into(),
+            );
+        }
+    }
+
     pub(super) fn reserved(&mut self, request: u64, name: Result<SegmentReservation, String>) {
+        // Check the deadline even if the answer is the first event after it.
+        self.watch_reservations();
+        self.answered += 1;
+        if !self.reservations_pending() {
+            self.reservation_wait_since = None;
+        }
         let Some(pending) = self.pending.as_mut().filter(|p| p.number == request) else {
             self.release_name(name.ok());
             return;

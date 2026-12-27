@@ -141,8 +141,11 @@ pub(crate) struct Core {
     /// Exists once the counts from before the first pulse are known.
     selector: Option<Selector<CapturedImage>>,
     pending: Option<Pending>,
-    /// The requests that were given to the files thread and to the camera process.
+    /// Filename requests issued and answered, including abandoned tickets.
     asked: u64,
+    answered: u64,
+    /// The first replacement that started with filename requests outstanding.
+    reservation_wait_since: Option<HostNanos>,
     pulse: Pulse,
     /// When we stopped frame triggers and began waiting for the last acknowledgement.
     waiting_for_pulse: Option<HostNanos>,
@@ -222,6 +225,8 @@ impl Core {
             selector: None,
             pending: None,
             asked: 0,
+            answered: 0,
+            reservation_wait_since: None,
             pulse: Pulse::Idle,
             waiting_for_pulse: None,
             recordings: Vec::new(),
@@ -414,6 +419,7 @@ impl Core {
         self.expire_pending();
         self.watch_writers();
         self.check_links();
+        self.watch_reservations();
         // The stop flag may precede the stop message. Keep servicing deadlines
         // (including the last acknowledgement) even while acceptance is blocked.
         if can_commit {
@@ -697,6 +703,7 @@ impl Core {
             self.refuse_pending();
         }
         self.expire_pending();
+        self.watch_reservations();
         if self.is_stopping() {
             self.stop_pulses();
         }
