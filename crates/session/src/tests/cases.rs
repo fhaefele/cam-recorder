@@ -1184,6 +1184,56 @@ fn continuity_begins_at_handoff_even_when_the_writer_is_slow() {
 }
 
 #[test]
+fn a_refused_open_must_still_identify_the_same_cameras() {
+    use cam_recorder_camera_protocol::CameraError;
+
+    let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
+    let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
+    let first = opened(&names, readback);
+    let refused = CameraError::failed("rate too high");
+    assert!(Cameras::check_identity(&first, Err(&refused.clone().into())).is_ok());
+
+    // Only the first camera's speed was measured before the refusal.
+    let mut partial = first.clone().refused(refused);
+    partial.readback.as_mut().unwrap().cameras.remove(&names[1]);
+    assert!(Cameras::check_identity(&first, Err(&partial)).is_ok());
+    for change in 0..5 {
+        let mut wrong = partial.clone();
+        let observed = wrong.readback.as_mut().unwrap();
+        let camera = observed.cameras.get_mut(&names[0]).unwrap();
+        match change {
+            0 => camera.serial = first.cameras[&names[1]].serial.clone(),
+            1 => camera.model.push('2'),
+            2 => camera.connector += 1,
+            3 => camera.channel += 1,
+            _ => {
+                // Even a camera without a speed report can be identified
+                // by the hardware ID on its applied settings.
+                let settings = &mut observed.applied.cameras;
+                let other = settings.remove(&first.cameras[&names[1]].serial).unwrap();
+                settings.insert("unexpected".into(), other);
+            }
+        }
+        assert!(
+            matches!(
+                Cameras::check_identity(&first, Err(&wrong)),
+                Err(PlanError::ChangedHardware)
+            ),
+            "{change}"
+        );
+    }
+    for error in [
+        CameraError::UnsettledBaseline,
+        CameraError::NotPossibleNow("already open".into()),
+    ] {
+        assert!(matches!(
+            Cameras::check_identity(&first, Err(&error.into())),
+            Err(PlanError::InvalidOpenReply)
+        ));
+    }
+}
+
+#[test]
 fn restart_requires_the_same_board_cameras_and_readback() {
     let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
     let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
@@ -1220,6 +1270,13 @@ fn restart_requires_the_same_board_cameras_and_readback() {
                     .gain_db += 0.0001
             }
         }
+        // Tuning checks identity before settings. Only the buffer count
+        // and gain in this table may change with the settings.
+        assert_eq!(
+            Cameras::check_identity(&first, Ok(&next)).is_ok(),
+            matches!(change, 5 | 10),
+            "{change}"
+        );
         assert!(
             Cameras::reopened(&revision, &first, &next).is_err(),
             "{change}"

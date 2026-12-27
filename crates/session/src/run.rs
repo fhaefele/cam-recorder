@@ -26,7 +26,7 @@ use crate::{
         RestartPurpose, TuningStart, faults::lost_delivery,
     },
     files::{Files, FilesAnswer, FilesOrder, PendingSnapshot},
-    plan::{Plan, PlanError, Revision},
+    plan::{Cameras, Plan, PlanError, Revision},
     writers::{WriterAnswer, Writers, message},
 };
 
@@ -694,6 +694,20 @@ impl<S: EventSink> Session<S> {
     /// The new baseline is usable, including after a recovery in tuning.
     pub fn images_started(&self) -> bool {
         self.core.images_started()
+    }
+
+    /// Check the announced process's own reply before tuning can propose a
+    /// restore. A refusal may still identify a different camera or channel.
+    pub fn check_tuning_identity(&self, process: &CameraProcess<'_>) -> Result<(), PlanError> {
+        if !self.core.opening || self.launch.as_ref() != Some(process.launch()) {
+            return Err(PlanError::NotRecovering);
+        }
+        let reply = match (process.opened(), process.refusal()) {
+            (Some(opened), None) => Ok(opened),
+            (None, Some(refusal)) => Err(refusal),
+            _ => return Err(PlanError::InvalidOpenReply),
+        };
+        Cameras::check_identity(&self.core.plan.opened, reply)
     }
 
     /// The proposal could not be used. Retire the opening before this call,

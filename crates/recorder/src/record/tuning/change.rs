@@ -263,6 +263,11 @@ impl Attempt<'_, '_, '_, '_> {
                 None => {}
             }
         };
+        // A failed settings check can request an immediate restore. Never
+        // ask the controller to do that on different hardware.
+        self.session
+            .check_tuning_identity(process)
+            .map_err(unsafe_end)?;
         let observed = match &reply {
             Ok(opened) => readback::trial(&opened.applied, &opened.cameras, opened.board_hz),
             Err(error) => {
