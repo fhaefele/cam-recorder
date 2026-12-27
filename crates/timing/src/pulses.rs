@@ -1,6 +1,9 @@
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
-use crate::{CaptureId, FrameRate, OtherCapture, PairingFault};
+use crate::{CaptureId, FrameRate, OtherCapture};
 
 /// The generator counts its pulses in 16 bits and starts again at 0. Measured:
 /// 30001 pulses after 37475 read 1940.
@@ -42,103 +45,60 @@ impl std::error::Error for PulseCountError {}
 #[derive(Debug)]
 struct PulseCounter {
     rate: FrameRate,
-    /// The last value that could be true.
-    last: Option<u64>,
-    /// Pulses since the baseline that `last` allows.
-    pulses: PulseTotals,
-    /// The first error. From there on the number of pulses is not known exactly.
+    /// The last value that can be true, and a time before it was read.
+    last: Option<(u64, Instant)>,
+    /// Pulses since the baseline. After an error there may have been more.
+    pulses: u64,
+    /// The first error.
     error: Option<PulseCountError>,
 }
 
-/// Numbers of pulses that readings of the counter allow.
-#[derive(Clone, Copy, Debug)]
-struct PulseTotals {
-    least: u64,
-    /// From each possible number to the next larger one, or 0 if there is only one.
-    step: u64,
-}
-
-impl PulseTotals {
-    /// The smallest possible number that is not below this one.
-    fn first_from(self, least: u64) -> Option<u64> {
-        let short = least.saturating_sub(self.least);
-        if short == 0 {
-            return Some(self.least);
-        }
-        let steps = short.checked_next_multiple_of(self.step)?;
-        self.least.checked_add(steps)
-    }
-}
-
 impl PulseCounter {
-    fn new(rate: FrameRate, baseline: u64) -> Self {
+    fn new(rate: FrameRate, baseline: u64, began: Instant) -> Self {
         let baseline = in_range(baseline);
         Self {
             rate,
-            last: baseline.ok(),
-            pulses: PulseTotals {
-                least: 0,
-                // Without a baseline no number can be excluded.
-                step: u64::from(baseline.is_err()),
-            },
+            last: baseline.ok().map(|value| (value, began)),
+            pulses: 0,
             error: baseline.err(),
         }
     }
 
     /// Returns the pulses since the baseline.
-    fn advance(&mut self, value: u64, elapsed: Duration) -> Result<u64, PulseCountError> {
-        if let Err(error) = self.count(value, elapsed) {
+    fn advance(
+        &mut self,
+        value: u64,
+        began: Instant,
+        ended: Instant,
+    ) -> Result<u64, PulseCountError> {
+        if let Err(error) = self.count(value, began, ended) {
             self.error.get_or_insert(error);
-            // The counter may have wrapped.
-            self.pulses.step = match self.pulses.step {
-                0 => PULSE_COUNT_MODULUS,
-                step => step,
-            };
         }
-        self.error.map_or(Ok(self.pulses.least), Err)
+        self.error.map_or(Ok(self.pulses), Err)
     }
 
-    /// A reading that cannot be true changes nothing.
-    fn count(&mut self, value: u64, elapsed: Duration) -> Result<(), PulseCountError> {
-        let pulses = self.since_last(in_range(value)?);
+    /// A value that cannot be true changes nothing, so the next one is compared with the
+    /// last one that can.
+    fn count(&mut self, value: u64, began: Instant, ended: Instant) -> Result<(), PulseCountError> {
+        let value = in_range(value)?;
+        let Some((last, last_began)) = self.last else {
+            self.last = Some((value, began));
+            return Ok(());
+        };
+        let elapsed = ended.saturating_duration_since(last_began);
+        let pulses = (value + PULSE_COUNT_MODULUS - last) % PULSE_COUNT_MODULUS;
         // Twice the applied rate leaves room for the time a read itself takes.
         let possible = (elapsed.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
         let possible = possible.saturating_add(2);
-        let may_have_wrapped = possible >= PULSE_COUNT_MODULUS;
-        let possible = if may_have_wrapped { u64::MAX } else { possible };
-        let possible = possible.min(u64::MAX - self.pulses.least);
         if pulses > possible {
             return Err(PulseCountError::TooManyPulses { pulses, possible });
         }
-        self.pulses.least += pulses;
-        self.last = Some(value);
-        if may_have_wrapped {
+        self.pulses += pulses;
+        self.last = Some((value, began));
+        if possible >= PULSE_COUNT_MODULUS {
             return Err(PulseCountError::AmbiguousGap { elapsed });
         }
         Ok(())
-    }
-
-    /// Pulses since the last value, without any wraps between them.
-    fn since_last(&self, value: u64) -> u64 {
-        self.last.map_or(0, |last| {
-            (value + PULSE_COUNT_MODULUS - last) % PULSE_COUNT_MODULUS
-        })
-    }
-
-    /// The possible numbers of pulses when the counter shows this value, after
-    /// [`advance`](Self::advance) was given the same. `None` if there is none.
-    ///
-    /// The value counts even if the counter cannot have reached it in the time, because
-    /// then the frames have to agree with it all the same.
-    fn totals(&self, value: u64) -> Option<PulseTotals> {
-        let PulseTotals { least, step } = self.pulses;
-        Some(match in_range(value) {
-            Ok(value) => PulseTotals {
-                least: least.checked_add(self.since_last(value))?,
-                step,
-            },
-            Err(_) => PulseTotals { least, step: 1 },
-        })
     }
 }
 
@@ -247,12 +207,12 @@ impl QuietBoundary {
     pub fn settled(earlier: &BoundaryReading, later: BoundaryReading) -> Result<Self, Unsettled> {
         let queued = |reading: &BoundaryReading| reading.cameras.iter().position(|c| c.queued > 0);
         let capture = later.capture;
-        let reason = if later.cameras.is_empty() {
-            UnsettledReason::NoCameras
-        } else if earlier.capture != capture {
+        let reason = if earlier.capture != capture {
             UnsettledReason::DifferentCaptures {
                 earlier: earlier.capture,
             }
+        } else if later.cameras.is_empty() {
+            UnsettledReason::NoCameras
         } else if let Some(camera) = queued(&later).or_else(|| queued(earlier)) {
             UnsettledReason::FramesQueued { camera }
         } else if *earlier != later {
@@ -308,14 +268,13 @@ pub enum AuditDecision {
     /// Every camera delivered exactly one frame per pulse, so all groups since
     /// the baseline are paired correctly.
     Agreed { pulses: u64 },
-    /// Some cameras delivered fewer or more frames. Unless the monitor already
-    /// found out why, nothing since the baseline can be trusted.
+    /// Some cameras delivered fewer or more frames.
     Mismatch {
         pulses: u64,
         cameras: Vec<FrameMismatch>,
     },
-    /// The number of pulses or frames is not known. The counts may still contradict the
-    /// timestamps.
+    /// The number of pulses or frames is not known. The counts may still show that frames
+    /// are missing.
     Inconclusive(Inconclusive),
 }
 
@@ -357,60 +316,80 @@ pub(crate) struct PulseAudit {
 
 #[derive(Debug)]
 struct End {
-    cameras: Vec<CameraDeliveries>,
-    /// `None` if no number of pulses is possible.
-    pulses: Option<PulseTotals>,
+    /// Frames since the baseline, `None` if a count went back.
+    received: Option<Vec<u64>>,
+    /// Pulses since the baseline, at least.
+    pulses: u64,
+    /// There were no more pulses than that.
+    is_exact: bool,
+}
+
+/// What the counts at the stop say about the frames of the whole run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountVerdict {
+    /// They fit together, or the counts are not known.
+    Possible,
+    /// Some camera delivered fewer frames than there were pulses. That does not tell when.
+    FramesMissing,
+    /// There were more frames than pulses, or fewer than the run has observed.
+    Impossible,
 }
 
 impl PulseAudit {
-    pub fn begin(rate: FrameRate, baseline: QuietBoundary) -> Self {
+    /// `began` is a time before the baseline was read.
+    pub fn begin(rate: FrameRate, baseline: QuietBoundary, began: Instant) -> Self {
         Self {
-            pulses: PulseCounter::new(rate, baseline.0.pulse_count),
+            pulses: PulseCounter::new(rate, baseline.0.pulse_count, began),
             baseline,
             end: None,
         }
     }
 
-    /// Follows the counter while pulses are generated. `elapsed` is the time
-    /// since the previous reading or the baseline. It must not be understated.
+    /// Follows the counter while pulses are generated. The value was read between
+    /// `began` and `ended`.
     ///
     /// After an error the audit can only end as inconclusive.
-    pub fn sample(&mut self, pulse_count: u64, elapsed: Duration) -> Result<u64, PulseCountError> {
-        self.pulses.advance(pulse_count, elapsed)
+    pub fn sample(
+        &mut self,
+        pulse_count: u64,
+        began: Instant,
+        ended: Instant,
+    ) -> Result<u64, PulseCountError> {
+        self.pulses.advance(pulse_count, began, ended)
     }
 
-    /// Decides at the stop. `elapsed` counts from the last sample to the end
-    /// boundary, which has as many cameras as the baseline.
+    /// Decides at the stop. `read` is a time after the end boundary was read, which has
+    /// as many cameras as the baseline.
     pub fn finish(
         &mut self,
         end: Result<QuietBoundary, Unsettled>,
-        elapsed: Duration,
+        read: Instant,
     ) -> AuditDecision {
         let QuietBoundary(end) = match end {
             Ok(end) => end,
             Err(reason) => return AuditDecision::Inconclusive(Inconclusive::Unsettled(reason)),
         };
-        let pulses = self.pulses.advance(end.pulse_count, elapsed);
+        let pulses = self.pulses.advance(end.pulse_count, read, read);
+        let cameras = self.baseline.0.cameras.iter().zip(&end.cameras);
         let end = self.end.insert(End {
-            cameras: end.cameras,
-            pulses: self.pulses.totals(end.pulse_count),
+            received: cameras
+                .map(|(start, end)| end.received.checked_sub(start.received))
+                .collect(),
+            pulses: self.pulses.pulses,
+            is_exact: pulses.is_ok(),
         });
         let pulses = match pulses {
             Ok(pulses) => pulses,
             Err(error) => return AuditDecision::Inconclusive(Inconclusive::PulseCount(error)),
         };
-        let cameras = self.baseline.0.cameras.iter().zip(&end.cameras);
-        let received: Option<Vec<u64>> = cameras
-            .map(|(start, end)| end.received.checked_sub(start.received))
-            .collect();
-        let Some(received) = received else {
+        let Some(received) = &end.received else {
             return AuditDecision::Inconclusive(Inconclusive::FramesNotComparable);
         };
         let mismatches: Vec<FrameMismatch> = received
-            .into_iter()
+            .iter()
             .enumerate()
-            .filter(|&(_, received)| received != pulses)
-            .map(|(camera, received)| FrameMismatch { camera, received })
+            .filter(|&(_, &received)| received != pulses)
+            .map(|(camera, &received)| FrameMismatch { camera, received })
             .collect();
         if mismatches.is_empty() && pulses == 0 {
             AuditDecision::Inconclusive(Inconclusive::NothingToAudit)
@@ -424,49 +403,25 @@ impl PulseAudit {
         }
     }
 
-    /// Whether no number of pulses explains the frames, see
-    /// [`PulseRun::has_contradiction`](crate::PulseRun::has_contradiction). `observed`
-    /// holds the frames that the run was given of each camera. If the confirmed groups
-    /// have lost their proof, `must_agree` says that no frame may be missing at all.
-    pub fn contradicts(
-        &self,
-        observed: &[u64],
-        fault: Option<&PairingFault>,
-        must_agree: bool,
-    ) -> bool {
-        let end = self.end.as_ref();
-        end.is_some_and(|end| {
-            let common = self.common_total(end, observed, fault, must_agree);
-            common.is_none()
-        })
-    }
-
-    /// The smallest number of pulses that the counter and the frames of every camera
-    /// allow. Numbers beyond 64 bits do not exist.
-    fn common_total(
-        &self,
-        end: &End,
-        observed: &[u64],
-        fault: Option<&PairingFault>,
-        must_agree: bool,
-    ) -> Option<u64> {
-        let explained = fault.map_or(&[][..], |fault| &fault.missing);
-        let (mut least, mut most) = (0, u64::MAX);
-        let cameras = self.baseline.0.cameras.iter().zip(&end.cameras);
-        for (camera, ((start, end), &observed)) in cameras.zip(observed).enumerate() {
-            // Every observed frame was taken from the driver between both readings. Frames
-            // that the driver lost are in neither number.
-            let received = end.received.checked_sub(start.received);
-            let received = received.filter(|&received| received >= observed)?;
-            let missing = explained.iter().find(|missing| missing.camera == camera);
-            let (at_least, at_most) =
-                missing.map_or((0, Some(0)), |missing| (missing.at_least, missing.at_most));
-            let at_most = if must_agree { Some(0) } else { at_most };
-            least = least.max(received.checked_add(at_least)?);
-            let allowed = at_most.and_then(|at_most| received.checked_add(at_most));
-            most = most.min(allowed.unwrap_or(u64::MAX));
+    /// Compares the counts at the stop with each other and with `observed`, the frames
+    /// that the run was given of each camera.
+    pub fn compare_frames(&self, observed: &[u64]) -> CountVerdict {
+        let Some(end) = &self.end else {
+            return CountVerdict::Possible;
+        };
+        let Some(received) = &end.received else {
+            return CountVerdict::Impossible;
+        };
+        // Every observed frame was taken from the driver between both readings.
+        let is_short = received.iter().zip(observed).any(|(end, seen)| end < seen);
+        let most = received.iter().copied().max().unwrap_or(0);
+        if is_short || end.is_exact && most > end.pulses {
+            CountVerdict::Impossible
+        } else if received.iter().any(|&frames| frames < most.max(end.pulses)) {
+            CountVerdict::FramesMissing
+        } else {
+            CountVerdict::Possible
         }
-        end.pulses?.first_from(least).filter(|&first| first <= most)
     }
 }
 
@@ -497,6 +452,40 @@ mod tests {
         QuietBoundary::settled(&reading, reading.clone()).unwrap()
     }
 
+    /// An audit whose counts are read some time after each other.
+    struct Timed {
+        audit: PulseAudit,
+        now: Instant,
+    }
+
+    fn begin(hz: f64, baseline: QuietBoundary) -> Timed {
+        let now = Instant::now();
+        let audit = PulseAudit::begin(rate(hz), baseline, now);
+        Timed { audit, now }
+    }
+
+    impl Timed {
+        fn sample(&mut self, pulse_count: u64, later: Duration) -> Result<u64, PulseCountError> {
+            self.now += later;
+            self.audit.sample(pulse_count, self.now, self.now)
+        }
+
+        fn finish(
+            &mut self,
+            end: Result<QuietBoundary, Unsettled>,
+            later: Duration,
+        ) -> AuditDecision {
+            self.now += later;
+            self.audit.finish(end, self.now)
+        }
+
+        /// What the counts say if the run was given 20 frames of each camera.
+        fn verdict(&mut self, end: (u64, &[u64]), later: Duration) -> CountVerdict {
+            let _ = self.finish(Ok(quiet(end.0, end.1)), later);
+            self.audit.compare_frames(&vec![20; end.1.len()])
+        }
+    }
+
     fn unsettled(reason: UnsettledReason) -> Result<QuietBoundary, Unsettled> {
         let capture = CaptureId(1);
         Err(Unsettled { capture, reason })
@@ -504,7 +493,7 @@ mod tests {
 
     #[test]
     fn a_missing_frame_names_the_camera() {
-        let mut audit = PulseAudit::begin(rate(200.0), quiet(30_749, &[17, 40, 0]));
+        let mut audit = begin(200.0, quiet(30_749, &[17, 40, 0]));
         for second in 1..=4 {
             assert_eq!(
                 audit.sample(30_749 + 200 * second, SECOND),
@@ -525,7 +514,7 @@ mod tests {
 
     #[test]
     fn pulses_are_counted_across_a_wrap() {
-        let mut audit = PulseAudit::begin(rate(700.0), quiet(37_475, &[0, 0]));
+        let mut audit = begin(700.0, quiet(37_475, &[0, 0]));
         assert_eq!(
             audit.finish(Ok(quiet(1940, &[30_001, 30_001])), Duration::from_secs(43)),
             AuditDecision::Agreed { pulses: 30_001 }
@@ -534,7 +523,7 @@ mod tests {
 
     #[test]
     fn a_long_run_is_counted_over_many_wraps() {
-        let mut audit = PulseAudit::begin(rate(200.0), quiet(65_000, &[5]));
+        let mut audit = begin(200.0, quiet(65_000, &[5]));
         for second in 1..=600 {
             let raw = (65_000 + 200 * second) % 65_536;
             assert_eq!(audit.sample(raw, SECOND), Ok(200 * second));
@@ -548,10 +537,10 @@ mod tests {
 
     #[test]
     fn a_gap_that_allows_a_second_wrap_is_refused_for_good() {
-        let begin = || PulseAudit::begin(rate(200.0), quiet(0, &[0]));
+        let audit = || begin(200.0, quiet(0, &[0]));
         // 163 s allow 65202 pulses at twice the rate, 164 s allow 65602.
-        assert_eq!(begin().sample(32_600, Duration::from_secs(163)), Ok(32_600));
-        let mut audit = begin();
+        assert_eq!(audit().sample(32_600, Duration::from_secs(163)), Ok(32_600));
+        let mut audit = audit();
         let gap = Duration::from_secs(164);
         let ambiguous = PulseCountError::AmbiguousGap { elapsed: gap };
         assert_eq!(audit.sample(32_800, gap), Err(ambiguous));
@@ -564,7 +553,7 @@ mod tests {
 
     #[test]
     fn impossible_counts_are_refused() {
-        let mut audit = PulseAudit::begin(rate(200.0), quiet(500, &[0]));
+        let mut audit = begin(200.0, quiet(500, &[0]));
         assert_eq!(
             audit.sample(499, SECOND),
             Err(PulseCountError::TooManyPulses {
@@ -572,7 +561,7 @@ mod tests {
                 possible: 402
             })
         );
-        let mut audit = PulseAudit::begin(rate(200.0), quiet(65_535, &[0]));
+        let mut audit = begin(200.0, quiet(65_535, &[0]));
         assert_eq!(
             audit.sample(65_536, SECOND),
             Err(PulseCountError::OutOfRange { value: 65_536 })
@@ -596,17 +585,37 @@ mod tests {
     }
 
     #[test]
+    fn readings_of_different_captures_are_reported_before_anything_else() {
+        let own = reading(9, &[]);
+        let mut foreign = reading(9, &[1]);
+        foreign.capture = CaptureId(2);
+        foreign.cameras[0].queued = 1;
+        for (earlier, later) in [(&own, &foreign), (&foreign, &own)] {
+            let earlier_capture = earlier.capture;
+            assert_eq!(
+                QuietBoundary::settled(earlier, later.clone()),
+                Err(Unsettled {
+                    capture: later.capture,
+                    reason: UnsettledReason::DifferentCaptures {
+                        earlier: earlier_capture
+                    },
+                })
+            );
+        }
+    }
+
+    #[test]
     fn a_stop_without_comparable_counts_is_inconclusive() {
-        let begin = || PulseAudit::begin(rate(200.0), quiet(100, &[50, 50]));
+        let audit = || begin(200.0, quiet(100, &[50, 50]));
         assert_eq!(
-            begin().finish(unsettled(UnsettledReason::CountsChanged), SECOND),
+            audit().finish(unsettled(UnsettledReason::CountsChanged), SECOND),
             AuditDecision::Inconclusive(Inconclusive::Unsettled(Unsettled {
                 capture: CaptureId(1),
                 reason: UnsettledReason::CountsChanged,
             }))
         );
         assert_eq!(
-            begin().finish(Ok(quiet(300, &[10, 250])), SECOND),
+            audit().finish(Ok(quiet(300, &[10, 250])), SECOND),
             AuditDecision::Inconclusive(Inconclusive::FramesNotComparable)
         );
     }
@@ -614,111 +623,109 @@ mod tests {
     #[test]
     fn pulses_generated_by_opening_the_driver_are_not_expected_as_frames() {
         // The previous run ended at 14120. Opening added two pulses.
-        let mut audit = PulseAudit::begin(rate(200.0), quiet(14_122, &[0, 0]));
+        let mut audit = begin(200.0, quiet(14_122, &[0, 0]));
         assert_eq!(
             audit.finish(Ok(quiet(15_953, &[1831, 1831])), Duration::from_secs(10)),
             AuditDecision::Agreed { pulses: 1831 }
         );
     }
 
-    /// Whether the counts of two cameras contradict each other without a fault.
-    fn contradict(audit: &mut PulseAudit, end: (u64, [u64; 2]), elapsed: Duration) -> bool {
-        let _ = audit.finish(Ok(quiet(end.0, &end.1)), elapsed);
-        audit.contradicts(&[20, 20], None, false)
-    }
-
     #[test]
-    fn a_gap_that_allows_a_wrap_keeps_the_pulses_that_were_counted_before() {
+    fn a_long_gap_keeps_the_pulses_that_were_counted() {
+        use CountVerdict::{FramesMissing, Possible};
         let gap = Duration::from_millis(326_780);
-        for (frames, expected) in [(20, true), (200, true), (65_556, false), (131_092, false)] {
-            let mut audit = PulseAudit::begin(rate(200.0), quiet(0, &[0, 0]));
+        for (frames, expected) in [
+            (20, FramesMissing),
+            (200, FramesMissing),
+            (65_556, Possible),
+            (131_092, Possible),
+        ] {
+            let mut audit = begin(200.0, quiet(0, &[0, 0]));
             assert_eq!(audit.sample(200, SECOND), Ok(200));
-            let contradicts = contradict(&mut audit, (20, [frames; 2]), gap);
-            assert_eq!(contradicts, expected, "{frames}");
+            assert_eq!(audit.verdict((20, &[frames; 2]), gap), expected, "{frames}");
         }
         // The gap may also end at a reading while pulses run. The one after it counts on.
-        for (frames, expected) in [(30, true), (65_566, false)] {
-            let mut audit = PulseAudit::begin(rate(200.0), quiet(0, &[0, 0]));
+        for (frames, expected) in [(30, FramesMissing), (65_566, Possible)] {
+            let mut audit = begin(200.0, quiet(0, &[0, 0]));
             assert_eq!(audit.sample(200, SECOND), Ok(200));
             assert!(audit.sample(20, gap).is_err());
-            let contradicts = contradict(&mut audit, (30, [frames; 2]), SECOND);
-            assert_eq!(contradicts, expected, "{frames}");
+            assert_eq!(audit.verdict((30, &[frames; 2]), SECOND), expected);
         }
     }
 
     #[test]
-    fn a_reading_that_cannot_be_true_adds_no_pulses() {
+    fn a_value_that_cannot_be_true_adds_neither_pulses_nor_time() {
+        use CountVerdict::{FramesMissing, Possible};
         for wrong in [70_000, 150] {
-            let mut audit = PulseAudit::begin(rate(200.0), quiet(0, &[0, 0]));
+            let mut audit = begin(200.0, quiet(0, &[0, 0]));
             assert_eq!(audit.sample(200, SECOND), Ok(200));
             assert!(audit.sample(wrong, SECOND).is_err());
-            assert!(!contradict(&mut audit, (600, [600, 600]), SECOND));
-            assert!(contradict(&mut audit, (600, [600, 599]), SECOND));
-            assert!(contradict(&mut audit, (600, [599, 599]), SECOND));
+            let mut verdict = |frames| audit.verdict((600, frames), Duration::ZERO);
+            assert_eq!(verdict(&[600, 600]), Possible);
+            assert_eq!(verdict(&[600, 599]), FramesMissing);
+            assert_eq!(verdict(&[599, 599]), FramesMissing);
         }
+    }
+
+    /// The value at 1 s is no value of the counter. So the next one follows 1.005 s after
+    /// the baseline and can be true, and the last one 326.775 s later must have wrapped.
+    #[test]
+    fn the_time_counts_from_the_last_value_that_can_be_true() {
+        let mut audit = begin(200.0, quiet(0, &[0]));
+        assert!(audit.sample(70_000, SECOND).is_err());
+        assert!(audit.sample(201, Duration::from_millis(5)).is_err());
+        let last = Duration::from_millis(326_775);
+        assert_eq!(
+            audit.verdict((20, &[20]), last),
+            CountVerdict::FramesMissing
+        );
     }
 
     #[test]
     fn counts_without_a_pulse_count_have_to_agree_with_each_other() {
+        use CountVerdict::{FramesMissing, Possible};
         // The value at the baseline or at the stop does not fit the counter.
         for (start, end) in [(70_000, 30), (0, 70_000)] {
-            let mut audit = PulseAudit::begin(rate(200.0), quiet(start, &[0, 0]));
-            assert!(!contradict(&mut audit, (end, [30, 30]), SECOND));
-            assert!(contradict(&mut audit, (end, [30, 29]), SECOND));
+            let verdict =
+                |frames| begin(200.0, quiet(start, &[0, 0])).verdict((end, frames), SECOND);
+            assert_eq!(verdict(&[30, 30]), Possible);
+            assert_eq!(verdict(&[30, 29]), FramesMissing);
         }
         // They cannot be fewer than the pulses that were counted.
-        let mut audit = PulseAudit::begin(rate(200.0), quiet(0, &[0, 0]));
+        let mut audit = begin(200.0, quiet(0, &[0, 0]));
         assert_eq!(audit.sample(200, SECOND), Ok(200));
-        assert!(contradict(&mut audit, (70_000, [199, 199]), SECOND));
-        assert!(!contradict(&mut audit, (70_000, [201, 201]), SECOND));
+        assert_eq!(audit.verdict((70_000, &[199, 199]), SECOND), FramesMissing);
+        assert_eq!(audit.verdict((70_000, &[201, 201]), SECOND), Possible);
     }
 
     #[test]
-    fn a_frame_count_that_went_back_is_a_contradiction() {
-        for (start, end) in [([5, 0], [4, 30]), ([0, 5], [30, 4]), ([0, 0], [30, 19])] {
-            let mut audit = PulseAudit::begin(rate(200.0), quiet(0, &start));
-            assert!(contradict(&mut audit, (30, end), SECOND));
+    fn frames_that_cannot_exist_or_were_seen_and_not_counted_are_impossible() {
+        for (start, end) in [
+            // A count went back.
+            ([5, 0], [4, 30]),
+            ([0, 5], [30, 4]),
+            // Fewer frames than the run was given.
+            ([0, 0], [30, 19]),
+            // More frames than pulses.
+            ([0, 0], [30, 31]),
+            ([0, 0], [u64::MAX; 2]),
+        ] {
+            let mut audit = begin(200.0, quiet(0, &start));
+            assert_eq!(audit.verdict((30, &end), SECOND), CountVerdict::Impossible);
         }
-    }
-
-    #[test]
-    fn numbers_beyond_the_range_agree_with_nothing() {
-        let mut fault = PairingFault {
-            cause: crate::PairingFaultCause::DeliveryNumber { cameras: vec![1] },
-            period_ns: 5_000_000,
-            groups: vec![],
-            missing: vec![crate::MissingFrames {
-                camera: 1,
-                at_least: 1,
-                at_most: Some(1),
-            }],
-            keeps_confirmed: true,
-        };
-        let mut audit = PulseAudit::begin(rate(200.0), quiet(0, &[0, 0]));
-        let _ = audit.finish(Ok(quiet(70_000, &[u64::MAX; 2])), SECOND);
-        assert!(!audit.contradicts(&[20, 20], None, false));
-        assert!(audit.contradicts(&[20, 20], Some(&fault), false));
-        // An upper end beyond the range is no limit.
-        fault.missing[0].at_least = 0;
-        assert!(!audit.contradicts(&[20, 20], Some(&fault), false));
-        // The largest number of pulses is no number of the counter.
-        let mut counter = PulseCounter::new(rate(200.0), 65_535);
-        counter.pulses.least = u64::MAX;
-        assert!(counter.advance(0, SECOND).is_err());
-        assert!(counter.totals(0).is_none());
     }
 
     #[test]
     fn an_audit_without_pulses_or_cameras_does_not_agree() {
-        let mut audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
+        let mut audit = begin(200.0, quiet(9, &[4]));
         assert_eq!(
             audit.finish(Ok(quiet(9, &[4])), SECOND),
             AuditDecision::Inconclusive(Inconclusive::NothingToAudit)
         );
         // Frames without a pulse are a contradiction, not an empty run.
-        let mut audit = PulseAudit::begin(rate(200.0), quiet(9, &[4]));
+        let mut audit = begin(200.0, quiet(9, &[4]));
         let _ = audit.finish(Ok(quiet(9, &[5])), SECOND);
-        assert!(audit.contradicts(&[0], None, false));
+        assert_eq!(audit.audit.compare_frames(&[0]), CountVerdict::Impossible);
         assert_eq!(
             QuietBoundary::settled(&reading(9, &[]), reading(9, &[])),
             unsettled(UnsettledReason::NoCameras)
@@ -729,7 +736,7 @@ mod tests {
     fn every_result_has_a_sentence_for_the_operator() {
         let names = ["left", "right"];
         let run = |end| {
-            PulseAudit::begin(rate(200.0), quiet(0, &[0, 0]))
+            begin(200.0, quiet(0, &[0, 0]))
                 .finish(end, SECOND)
                 .summary(&names)
         };

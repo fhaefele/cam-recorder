@@ -3,8 +3,9 @@
 //!
 //! A camera can skip a pulse while the numbers of its delivered frames stay
 //! consecutive, so equal numbers prove nothing. This crate judges the transfer
-//! timestamps while capturing ([`PairingMonitor`]) and compares generated
-//! pulses with delivered frames once the pulses are stopped ([`AuditDecision`]).
+//! timestamps while capturing ([`PairingMonitor`]) and compares generated pulses with
+//! delivered frames, while capturing and once more after the pulses are stopped
+//! ([`AuditDecision`]).
 //! [`PulseRun`] combines both for one start of the pulses and is the only place
 //! that decides whether the pairing of a recording may be called valid.
 //!
@@ -15,6 +16,7 @@
 mod applied;
 mod cadence;
 mod capture;
+mod comparison;
 mod pairing;
 mod pulses;
 mod run;
@@ -24,14 +26,16 @@ pub use applied::{CameraTiming, FrameRate, InvalidTiming, TransferOffsets, captu
 pub use cadence::{CadenceStatistics, CameraCadence};
 pub use capture::{CaptureGroups, CaptureId, OtherCapture, Refused};
 pub use pairing::{
-    Delivery, FrameEvidence, GroupEvidence, GroupStatus, LateFrame, MissingFrames, PairingFault,
+    Delivery, FrameEvidence, GroupEvidence, GroupStatus, LateFrame, PairingFault,
     PairingFaultCause, PairingMonitor,
 };
 pub use pulses::{
     AuditDecision, BoundaryReading, CameraDeliveries, FrameMismatch, Inconclusive, PulseCountError,
     QuietBoundary, Unsettled, UnsettledReason,
 };
-pub use run::{InvalidSegment, PulseRun, ReceivedGroup, SegmentProof, WrongBoundary};
+pub use run::{
+    InvalidSegment, PulseReading, PulseRun, ReceivedGroup, SegmentProof, StoppedRun, WrongBoundary,
+};
 pub use transport::{
     CounterIncrease, CounterReading, CounterSample, EventCount, PulseRole, TransportCounter,
     TransportFault, TransportMonitor, TransportReport, Unobservable, UnobservableReason,

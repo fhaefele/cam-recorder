@@ -1,18 +1,16 @@
 //! Several things fail at once: cameras skip pulses, the driver loses frames, clocks
 //! fail, cameras fall silent, and readings are missing or belong to another capture.
-//! Whatever a fault says about missing frames must be what really happened, and only
-//! evidence that cannot be true may contradict it.
+//! No group with frames of different pulses may be proven, and no later failure may take a
+//! proof back.
 
 use std::collections::BTreeSet;
 
-use cam_recorder_timing::{
-    Delivery, InvalidSegment, MissingFrames, PairingFault, PairingMonitor, SegmentProof,
-};
+use cam_recorder_timing::{AuditDecision, Delivery, InvalidSegment, PairingFault, SegmentProof};
 use proptest::{prelude::*, sample::Index};
 
 use crate::{
     properties::{limits, rig},
-    simulator::{Camera, Rig, Run},
+    simulator::{Camera, Reading, Rig, Run},
 };
 
 /// What is wrong with the timestamp of a frame.
@@ -46,8 +44,6 @@ struct Truth {
     /// Per camera, up to the pulse of its last frame.
     delivered: Vec<usize>,
     missing: Vec<usize>,
-    /// Deliveries that the last frame shows to be lost.
-    lost: Vec<usize>,
 }
 
 impl Trouble {
@@ -61,6 +57,7 @@ impl Trouble {
     }
 
     fn deliveries(&self) -> Vec<Vec<Option<Delivery>>> {
+        let timestamp_ns = self.rig.timestamps_ns();
         let frames: Vec<_> = (0..self.lost.len())
             .map(|camera| self.frames(camera))
             .collect();
@@ -70,7 +67,7 @@ impl Trouble {
                 let frames = frames.iter().enumerate();
                 let frames = frames.map(|(camera, frames)| {
                     let (pulse, number) = frames[group];
-                    let timestamp_ns = Some(self.rig.transfer_ns(&self.rig.cameras[camera], pulse));
+                    let timestamp_ns = Some(timestamp_ns(&self.rig.cameras[camera], pulse));
                     Some(Delivery {
                         number,
                         timestamp_ns,
@@ -100,9 +97,31 @@ impl Trouble {
         groups
     }
 
+    /// The readings of the pulse counter end with the pulses of the observed groups,
+    /// because the generator stops there.
     fn play(&self) -> (Run, Option<PairingFault>) {
-        let mut run = self.rig.begin();
-        for group in self.deliveries() {
+        self.play_with(|_, _| {})
+    }
+
+    /// Calls `before` with the number of every group before it is received.
+    fn play_with(&self, before: impl FnMut(&mut Run, usize)) -> (Run, Option<PairingFault>) {
+        let mut rig = self.rig.clone();
+        rig.host.readings = Some(vec![]);
+        let (run, _) = self.play_on(&rig, |_, _| {});
+        let pulses = self.truth(run.pairing().received_groups() as usize).pulses;
+        let before_pulses = rig.pulses_ns().take(pulses);
+        rig.host.readings = Some(before_pulses.map(|ns| Reading::at(ns - 1000)).collect());
+        self.play_on(&rig, before)
+    }
+
+    fn play_on(
+        &self,
+        rig: &Rig,
+        mut before: impl FnMut(&mut Run, usize),
+    ) -> (Run, Option<PairingFault>) {
+        let mut run = rig.begin();
+        for (index, group) in self.deliveries().into_iter().enumerate() {
+            before(&mut run, index);
             if let Err(fault) = run.observe(&group) {
                 return (run, Some(fault));
             }
@@ -115,66 +134,17 @@ impl Trouble {
             pulses: 0,
             delivered: vec![],
             missing: vec![],
-            lost: vec![],
         };
         for camera in 0..self.lost.len() {
             let silent = self.silent.filter(|&(silent, _)| silent == camera);
             let delivered = silent.map_or(observed, |(_, from)| from.min(observed));
             let frames = &self.frames(camera)[..delivered];
             let shown = frames.last().map_or(0, |&(pulse, _)| pulse + 1);
-            // Only a frame of the last group can show a loss, because it ends the run.
-            let lost = match frames {
-                [.., (_, before), (_, last)] if delivered == observed => last - before - 1,
-                _ => 0,
-            };
             truth.pulses = truth.pulses.max(shown);
             truth.delivered.push(delivered);
             truth.missing.push(shown - delivered);
-            truth.lost.push(lost as usize);
         }
         truth
-    }
-
-    /// Whether a frame of the camera around the fault was later by half a period than its
-    /// last one. Then its pause looks shorter than it was, and the fault may state one
-    /// frame too few.
-    fn hides_a_part(&self, fault: &PairingFault, camera: usize, observed: usize) -> bool {
-        let first = (fault.first_group() as usize).saturating_sub(1);
-        let frames = &self.frames(camera)[first..observed];
-        let deviations = &self.rig.cameras[camera].deviations;
-        let deviation = |&(pulse, _): &(usize, u64)| deviations[pulse];
-        let latest = frames.iter().map(deviation).max();
-        let fell = latest.zip(frames.last().map(deviation));
-        // Drift and rounding.
-        let least = 49 * self.rig.rate().period_ns() / 100;
-        fell.is_some_and(|(latest, last)| latest - last > least)
-    }
-
-    /// Whether the last frame of the camera came without a usable timestamp. Then the
-    /// fault excuses no more than the frames that are proven to be missing.
-    fn clock_failed(fault: &PairingFault, camera: usize) -> bool {
-        let last = &fault.groups.last().unwrap().frames[camera];
-        let has_time = |frame: Delivery| frame.timestamp_ns.is_some_and(|ns| ns > 0);
-        let went_on = last.interval_ns.is_none_or(|ns| ns > 0);
-        last.delivery
-            .is_some_and(|frame| !has_time(frame) || !went_on)
-    }
-
-    /// Frames that must be missing, because two usable timestamps in a row are further
-    /// apart than any delay and jitter explain.
-    fn proven_by_a_pause(&self, camera: usize, observed: usize) -> u64 {
-        let period = 1e9 / self.rig.rate_hz * (1.0 + 201e-6);
-        let delay = PairingMonitor::longest_delay(self.rig.rate()) as f64;
-        let deliveries = self.deliveries();
-        let times = deliveries[..observed]
-            .iter()
-            .map(|group| group[camera]?.timestamp_ns);
-        let times: Vec<_> = times.map(|ns| ns.unwrap_or(0)).collect();
-        let pauses = times
-            .windows(2)
-            .filter(|pair| pair[0] > 0 && pair[1] > pair[0]);
-        let proven = pauses.map(|pair| (pair[1] - pair[0]) as f64 / period - 1.5 - delay);
-        proven.fold(0.0, f64::max).ceil() as u64
     }
 
     fn is_torn(&self, group: usize) -> bool {
@@ -293,50 +263,11 @@ fn hidden_skip() -> impl Strategy<Value = Trouble> {
         })
 }
 
-fn range(fault: &PairingFault, camera: usize) -> MissingFrames {
-    let none = MissingFrames {
-        camera,
-        at_least: 0,
-        at_most: Some(0),
-    };
-    let mut stated = fault
-        .missing
-        .iter()
-        .filter(|missing| missing.camera == camera);
-    stated.next().copied().unwrap_or(none)
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(4000))]
 
     #[test]
-    fn a_fault_states_what_really_is_missing(trouble in trouble()) {
-        let (run, Some(fault)) = trouble.play() else { return Ok(()) };
-        let observed = run.pairing().received_groups() as usize;
-        let truth = trouble.truth(observed);
-        for (camera, &missing) in truth.missing.iter().enumerate() {
-            let range = range(&fault, camera);
-            prop_assert!(range.at_least >= truth.lost[camera] as u64, "{range:?}, {fault:?}");
-            let proven = trouble.proven_by_a_pause(camera, observed);
-            prop_assert!(range.at_least >= proven, "{range:?}, not {proven}, {fault:?}");
-            prop_assert!(range.at_least <= missing as u64, "{range:?}, not {missing}, {fault:?}");
-            let hidden = trouble.hides_a_part(&fault, camera, observed);
-            let most = range.at_most.is_none_or(|most| most + u64::from(hidden) >= missing as u64);
-            let clock_failed = Trouble::clock_failed(&fault, camera);
-            prop_assert!(most || clock_failed, "{range:?}, not {missing}, {fault:?}");
-            // Where the number can refute something, only silence excuses any number.
-            if fault.keeps_confirmed && !run.pairing().confirmed().is_empty() {
-                let last = &fault.groups.last().unwrap().frames[camera];
-                prop_assert_eq!(range.at_most.is_none(), last.delivery.is_none(), "{:?}", fault);
-                if clock_failed {
-                    prop_assert_eq!(range.at_most, Some(range.at_least), "{:?}", fault);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn only_counts_that_cannot_be_true_contradict(
+    fn the_stop_decides_only_what_was_open(
         trouble in trouble(),
         // Nobody followed the counter, so it may have wrapped.
         unwatched in any::<bool>(),
@@ -344,86 +275,95 @@ proptest! {
     ) {
         let (mut run, fault) = trouble.play();
         let truth = trouble.truth(run.pairing().received_groups() as usize);
-        let confirmed = run.pairing().confirmed();
-        let lost_proof = fault.as_ref().is_some_and(|fault| !fault.keeps_confirmed);
-        let any_missing = truth.missing.iter().any(|&missing| missing > 0);
-        let received = |missing: &[usize]| -> Vec<usize> {
-            missing.iter().map(|missing| truth.pulses - missing).collect()
+        let compared = run.compared_groups();
+        let is_missing = truth.missing.iter().any(|&missing| missing > 0);
+        let received: Vec<_> = truth.missing.iter().map(|missing| truth.pulses - missing).collect();
+        let decided = |run: &Run, group: u64| {
+            if group < compared {
+                SegmentProof::Proven
+            } else if fault.is_some() {
+                SegmentProof::Refuted
+            } else {
+                match run.audit() {
+                    None => SegmentProof::Open,
+                    Some(_) if is_missing => SegmentProof::Refuted,
+                    Some(AuditDecision::Agreed { .. }) => SegmentProof::Proven,
+                    Some(_) => SegmentProof::Open,
+                }
+            }
         };
-        // Nothing explains a missing frame without a fault.
-        let unexplained = any_missing
-            && (fault.is_none() || lost_proof && !confirmed.is_empty());
-        run.stop_counted(truth.pulses, &received(&truth.missing), unwatched);
-        let hidden = fault.as_ref().is_some_and(|fault| {
-            let observed = run.pairing().received_groups() as usize;
-            (0..truth.missing.len()).any(|camera| {
-                trouble.hides_a_part(fault, camera, observed) || Trouble::clock_failed(fault, camera)
-            })
-        });
-        prop_assert!(unexplained <= run.has_contradiction());
-        prop_assert!(run.has_contradiction() <= (unexplained || hidden), "{:?}", fault);
-        if !run.has_contradiction() && !lost_proof {
-            for group in confirmed {
-                prop_assert_eq!(run.judge(group..group + 1), Ok(SegmentProof::Proven));
+        for stop in [false, true] {
+            if stop {
+                run.stop_counted(truth.pulses, &received, unwatched);
+            }
+            prop_assert_eq!(run.has_contradiction(), stop && is_missing && fault.is_none());
+            for group in run.pairing().confirmed() {
+                let proof = run.judge(group..group + 1);
+                prop_assert_eq!(proof, Ok(decided(&run, group)));
+                prop_assert!(proof != Ok(SegmentProof::Proven) || !trouble.is_torn(group as usize));
             }
         }
 
-        // One camera claims to have delivered a frame that the driver has lost. If no
-        // camera sets a limit, a wrap that nobody saw would explain that too.
-        let cameras = truth.missing.len();
-        let camera = wrong.index(cameras);
-        let limited = fault.as_ref().is_some_and(|fault| {
-            (0..cameras).any(|camera| range(fault, camera).at_most.is_some())
-        });
-        if truth.lost[camera] > 0 && (limited || !unwatched) {
-            let mut claimed = truth.missing.clone();
-            claimed[camera] = truth.lost[camera] - 1;
+        // A count that cannot be true refutes everything.
+        let camera = wrong.index(received.len());
+        for count in [truth.delivered[camera].checked_sub(1), Some(truth.pulses + 1)] {
+            let Some(count) = count else { continue };
+            // After a gap there may have been more pulses.
+            if count > truth.pulses && unwatched {
+                continue;
+            }
+            let mut received = received.clone();
+            received[camera] = count;
             let (mut run, _) = trouble.play();
-            run.stop_counted(truth.pulses, &received(&claimed), unwatched);
-            prop_assert!(run.has_contradiction(), "{:?}", fault);
-        }
-        // Every camera misses a frame that no fault explains.
-        if fault.is_none() {
-            let (mut run, _) = trouble.play();
-            run.stop_counted(truth.pulses + 1, &received(&truth.missing), unwatched);
+            run.stop_counted(truth.pulses, &received, unwatched);
+            if count > truth.pulses && !matches!(run.audit(), Some(AuditDecision::Mismatch { .. })) {
+                // At the highest rates the counter may wrap during the last transfer.
+                continue;
+            }
             prop_assert!(run.has_contradiction());
+            for group in run.pairing().confirmed() {
+                prop_assert_eq!(run.judge(group..group + 1), Ok(SegmentProof::Refuted));
+            }
         }
     }
 
-    /// Without silence every later failure excuses its own frames only.
     #[test]
-    fn no_later_failure_excuses_a_skip_that_was_hidden(trouble in hidden_skip()) {
-        let (mut run, fault) = trouble.play();
-        let mut confirmed = run.pairing().confirmed();
-        let torn = confirmed.find(|&group| trouble.is_torn(group as usize));
+    fn no_later_failure_proves_a_skip_that_was_hidden(trouble in hidden_skip()) {
+        let (mut run, _) = trouble.play();
+        let torn = |group: &u64| trouble.is_torn(*group as usize);
+        let torn: Vec<_> = run.pairing().confirmed().filter(torn).collect();
+        for group in &torn {
+            prop_assert_ne!(run.judge(*group..group + 1), Ok(SegmentProof::Proven));
+        }
         trouble.stop_truthfully(&mut run);
-        if let Some(torn) = torn {
-            prop_assert!(run.has_contradiction(), "{fault:?}");
-            prop_assert_eq!(run.judge(torn..torn + 1), Ok(SegmentProof::Refuted));
+        for group in &torn {
+            prop_assert_eq!(run.judge(*group..group + 1), Ok(SegmentProof::Refuted));
         }
     }
 
     #[test]
     fn two_runs_cannot_exchange_any_evidence(one in trouble(), other in trouble()) {
-        let (mut mixed, (alone, _)) = (one.rig.begin(), one.play());
+        let (alone, fault) = one.play();
         let (mut other_run, _) = other.play();
         other.stop_truthfully(&mut other_run);
         let foreign = other.deliveries();
-        for (index, group) in one.deliveries().iter().enumerate() {
-            mixed.refuse_evidence_of(&other_run, foreign.get(index));
-            if mixed.observe(group).is_err() {
-                break;
-            }
-        }
+        let (mut mixed, mixed_fault) = one.play_with(|run, group| {
+            run.refuse_evidence_of(&other_run, foreign.get(group));
+        });
         mixed.refuse_evidence_of(&other_run, foreign.last());
-        prop_assert_eq!(mixed.audit(), None);
-        prop_assert_eq!(mixed.pairing().fault(), alone.pairing().fault());
+        prop_assert_eq!(mixed_fault, fault);
         let received = mixed.pairing().received_groups();
         prop_assert_eq!(received, alone.pairing().received_groups());
-        for group in 0..received {
-            let group = group..group + 1;
-            prop_assert_eq!(mixed.judge(group.clone()), alone.judge(group));
-        }
+        prop_assert_eq!(mixed.compared_groups(), alone.compared_groups());
+        let judged = |run: &Run| -> Vec<_> {
+            (0..received).map(|group| run.judge(group..group + 1)).collect()
+        };
+        prop_assert_eq!(judged(&mixed), judged(&alone));
+        mixed.stop_generator();
+        let before = judged(&mixed);
+        mixed.refuse_boundaries_of(&other_run);
+        prop_assert_eq!(mixed.audit(), None);
+        prop_assert_eq!(judged(&mixed), before);
         for group in 0..other_run.pairing().received_groups() {
             let segment = other_run.segment(group..group + 1);
             let judged = mixed.judge_segment(&segment);
