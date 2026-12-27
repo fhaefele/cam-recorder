@@ -97,6 +97,7 @@ pub(crate) fn channel(period: Duration) -> (Feed, Arc<Handover>) {
     let feed = Feed {
         handover: Arc::clone(&handover),
         exchange,
+        is_lent: false,
         pace: Pace::new(period),
         dropping: Pace::new(period),
         is_failure_told: false,
@@ -185,6 +186,8 @@ impl Drop for Borrowed<'_> {
 pub struct Feed {
     handover: Arc<Handover>,
     exchange: Arc<Mutex<Exchange>>,
+    /// A group was offered and did not certainly come back since.
+    is_lent: bool,
     pace: Pace,
     /// So that images count as dropped at the rate of the preview and not at
     /// that of the cameras.
@@ -203,6 +206,10 @@ impl Feed {
         }
         let wish = self.handover.wish.load(Ordering::Relaxed);
         if wish == NOTHING {
+            // The preview can have stopped without a look at the last offer.
+            if self.is_lent {
+                self.withdraw();
+            }
             return;
         }
         let now = Instant::now();
@@ -210,6 +217,7 @@ impl Feed {
             return;
         }
         if wish == WANTED && self.hand_over(images, now) {
+            self.is_lent = true;
             self.pace.advance(now);
         } else if self.dropping.is_due(now) {
             self.dropping.advance(now);
@@ -257,6 +265,7 @@ impl Feed {
         let is_free = !exchange.is_taken;
         drop(exchange);
         drop(images);
+        self.is_lent = !is_free;
         is_free
     }
 
@@ -336,6 +345,18 @@ mod tests {
         let (feed, _handover) = offered();
         drop(feed);
         assert_eq!(retained(), 0);
+    }
+
+    #[test]
+    fn an_offer_that_a_stopped_preview_ignored_comes_back() {
+        let cameras = cameras(2);
+        let (mut feed, handover) = channel(Duration::ZERO);
+        handover.wish.store(WANTED, Ordering::Relaxed);
+        feed.offer(&cameras.group(|_, _, _| 7).unwrap());
+        assert!(handover.take(|| true).is_none());
+        assert_eq!(cameras.pool.usage().retained, 1);
+        feed.offer(&cameras.group(|_, _, _| 8).unwrap());
+        assert_eq!(cameras.pool.usage().retained, 0);
     }
 
     /// How many of the images at these times are taken at 30 Hz.
