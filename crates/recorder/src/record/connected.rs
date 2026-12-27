@@ -18,7 +18,7 @@ use cam_recorder_events::{
 };
 use cam_recorder_images::PageResidence;
 use cam_recorder_output::RunDirectory;
-use cam_recorder_requests::{Input, Keyboard, Step, StopCause};
+use cam_recorder_requests::{Input, Keyboard, MonotonicNanos, Step, StopCause};
 use cam_recorder_session::{Outcome, Plan, Report, Session};
 use std::{
     io,
@@ -303,19 +303,56 @@ fn capture(
             message: error_text(&error),
         }));
     }
-    // The first stop closes admission in capture. A repeated service signal or a
-    // hangup must not discard a recording that can still be finished.
-    let report = session.finish_until(&ended, cleanup, || {
-        controls
-            .inputs
-            .try_iter()
-            .any(|input| matches!(input, Input::Stop(stop) if stop.cause == StopCause::CtrlC))
+    let mut wait = Saving::default();
+    let report = session.finish_until(&ended, cleanup, |log, count| {
+        wait.give_up(log, count, controls)
     });
     log.end(&ended.process);
     if let Some(end) = cleanup {
         log.status.camera_output(&end.output.text);
     }
     Ok(report)
+}
+
+/// Only a deliberate confirmation while saving can abandon an accepted recording.
+#[derive(Default)]
+struct Saving {
+    began: Option<MonotonicNanos>,
+    answered: Option<MonotonicNanos>,
+    previous: Option<MonotonicNanos>,
+}
+
+impl Saving {
+    fn give_up(&mut self, log: &mut Log<'_>, count: usize, controls: &Controls<'_>) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let plural = if count == 1 { "" } else { "s" };
+        let began = *self.began.get_or_insert_with(|| {
+            log.notice(format!("Saving {count} recording{plural}."));
+            MonotonicNanos::now()
+        });
+        for input in controls.inputs.try_iter() {
+            let Input::Stop(stop) = input else { continue };
+            if stop.cause != StopCause::CtrlC || stop.detected <= began {
+                continue;
+            }
+            if self.confirmed(stop.detected) {
+                return true;
+            }
+            if self.answered.is_none() {
+                log.notice(format!("Still saving {count} recording{plural}. Wait at least one second and press Ctrl+C again to give up."));
+                self.answered = Some(MonotonicNanos::now());
+            }
+        }
+        false
+    }
+
+    fn confirmed(&mut self, detected: MonotonicNanos) -> bool {
+        let previous = self.previous.replace(detected);
+        self.answered.is_some_and(|answer| detected > answer)
+            && previous.is_some_and(|last| detected.0.saturating_sub(last.0) >= 1_000_000_000)
+    }
 }
 
 struct Ready {
@@ -366,4 +403,16 @@ fn wait_for_cameras(process: &mut CameraProcess<'_>, controls: &Controls<'_>) ->
             return opened.map_err(hardware);
         }
     }
+}
+
+#[test]
+fn confirmation_requires_an_answer_and_a_quiet_second_since_the_last_press() {
+    let mut wait = Saving::default();
+    let press = |ms: u64| MonotonicNanos(ms * 1_000_000u64);
+    assert!(!wait.confirmed(press(0)));
+    wait.answered = Some(press(1500));
+    assert!(!wait.confirmed(press(1400)));
+    assert!(!wait.confirmed(press(1600)));
+    assert!(!wait.confirmed(press(2599)));
+    assert!(wait.confirmed(press(3599)));
 }

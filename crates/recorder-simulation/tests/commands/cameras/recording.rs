@@ -271,16 +271,88 @@ fn a_stalled_status_pipe_does_not_delay_images_or_the_stop() {
     assert_eq!(rig.inspect()["outcome"], "complete");
 }
 
+impl Rig {
+    fn wait_for_message(&self, message: &str, child: &mut Child) {
+        let start = Instant::now();
+        while !self.output("stdout").contains(message) {
+            if child.try_wait().unwrap().is_some() || start.elapsed() > Duration::from_secs(8) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("missing {message}: {}", self.output("stderr"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn give_up(&self, mut child: Child) -> Child {
+        signal(&child, Signal::INT);
+        self.wait_for_message("Ctrl+C again", &mut child);
+        thread::sleep(Duration::from_secs(1));
+        signal(&child, Signal::INT);
+        child
+    }
+}
+
 #[test]
-fn a_second_ctrl_c_ends_a_blocked_publication_and_names_the_recording() {
+fn a_double_press_during_close_and_one_press_during_saving_keep_the_recording() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    rig.script.faults.push(PlannedFault::new(
+        Step::Close,
+        Fault::Slow(Duration::from_millis(500)),
+    ));
+    let mut child = rig.with_stall(start("", &rig.session), "wait for release");
+    wait_for(&rig.session, "writer-start");
+    signal(&child, Signal::INT);
+    rig.wait_on_board(|b| b.has_begun(Step::Close));
+    signal(&child, Signal::INT);
+    rig.wait_for_message("Saving 1 recording", &mut child);
+    thread::sleep(Duration::from_secs(1));
+    signal(&child, Signal::INT);
+    rig.wait_for_message("Ctrl+C again", &mut child);
+    signal(&child, Signal::TERM);
+    signal(&child, Signal::HUP);
+    wait_for_all(&rig.session, "publication-monitor", 4);
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    let last = rig.finish(child, 0);
+    check_images(last["artifact_paths"][0].as_str().unwrap());
+}
+
+#[test]
+fn ctrl_c_after_a_fault_keeps_the_accepted_recording() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    rig.script.faults.push(PlannedFault::new(
+        Step::TakeImage {
+            camera: CameraName::ALL[0],
+            pulse: 200,
+        },
+        Fault::Fail("camera failed after the recording".into()),
+    ));
+    let mut child = rig.with_stall(start("", &rig.session), "wait for release");
+    wait_for(&rig.session, "publication-monitor");
+    signal(&child, Signal::INT);
+    rig.wait_for_message("Ctrl+C again", &mut child);
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    let last = rig.finish(child, 1);
+    assert_eq!(last["summary"]["saved_valid"], 1, "{last}");
+}
+
+#[test]
+fn confirmed_ctrl_c_ends_a_blocked_publication_and_names_the_recording() {
     let mut rig = Rig::recording();
     rig.trigger();
     let child = rig.stall(start("", &rig.session), "publish");
     signal(&child, Signal::INT);
     wait_for(&rig.session, "publication-monitor");
     assert!(rig.board().is_safe());
-    signal(&child, Signal::INT);
-    let last = rig.finish(child, 1);
+    let last = rig.finish(rig.give_up(child), 1);
+    assert!(
+        last["message"]
+            .as_str()
+            .unwrap()
+            .contains("operator ended the wait")
+    );
     assert_eq!(last["code"], "publication_failed");
     assert_eq!(last["summary"]["publication_failures"], 1);
     let name = "clip-0001.incomplete.h5";
@@ -588,8 +660,7 @@ fn unsafe_outputs_are_reported_before_waiting_for_a_stalled_writer() {
     signal(&child, Signal::INT);
     wait_for(&rig.session, "publication-monitor");
     let before = rig.log();
-    signal(&child, Signal::INT);
-    let last = rig.finish(child, 3);
+    let last = rig.finish(rig.give_up(child), 3);
     assert!(last["message"].as_str().unwrap().contains("clip-0001"));
     assert!(
         before

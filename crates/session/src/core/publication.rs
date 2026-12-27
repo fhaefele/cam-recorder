@@ -99,7 +99,7 @@ impl Recording {
         std::mem::replace(&mut self.stage, Stage::Changing)
     }
 
-    fn has_result(&self) -> bool {
+    pub(super) fn has_result(&self) -> bool {
         matches!(self.stage, Stage::Published(_) | Stage::Failed(_))
     }
 

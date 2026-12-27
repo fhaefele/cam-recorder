@@ -328,6 +328,10 @@ impl Core {
         self.recordings.is_empty() && self.pending.is_none()
     }
 
+    pub(crate) fn saving(&self) -> usize {
+        self.recordings.iter().filter(|r| !r.has_result()).count()
+    }
+
     /// Bytes of images that are not written yet.
     pub fn unwritten_bytes(&self) -> u64 {
         let settings = self.plan.revision.settings();
@@ -351,7 +355,7 @@ impl Core {
 
     /// The session is over. Recordings without a result have none, and nobody knows what
     /// will become of their files.
-    pub fn finish(&mut self, now: HostNanos) -> Outcome {
+    pub fn finish(&mut self, now: HostNanos, cancelled: bool) -> Outcome {
         self.advance(now);
         let mut unfinished = Vec::new();
         for recording in std::mem::take(&mut self.recordings) {
@@ -365,8 +369,13 @@ impl Core {
         self.summary.publication_failures += unfinished.len() as u64;
         if !unfinished.is_empty() {
             let files = unfinished.join(", ");
+            let cause = if cancelled {
+                "The operator ended the wait"
+            } else {
+                "The disk did not finish in time"
+            };
             let reason = format!(
-                "The disk did not finish in time. These recordings may be incomplete or have \
+                "{cause}. These recordings may be incomplete or have \
                  their final name: {files}"
             );
             self.fail(ErrorType::Publication, reason);

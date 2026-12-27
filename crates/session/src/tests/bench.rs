@@ -369,7 +369,7 @@ impl Bench {
             self.perform(false);
         }
         let had_late_work = !self.core.is_drained();
-        let outcome = self.core.finish(HostNanos(self.now));
+        let outcome = self.core.finish(HostNanos(self.now), false);
         self.perform(false);
         // The threads of the disk wake up when nobody listens any more.
         self.disk_works(true);

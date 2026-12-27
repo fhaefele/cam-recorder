@@ -30,9 +30,11 @@ use std::{
 /// Record segments with the cameras and settings of a session TOML
 ///
 /// The terminal says when a Recording Trigger can be accepted. Press Ctrl+C to
-/// finish the recordings that were accepted and stop. If a writer stalls after
-/// the cameras stop, press Ctrl+C again to end the wait. The command then fails
-/// and names the unfinished recordings.
+/// finish accepted recordings and stop. Once the cameras close, the recorder
+/// says how many recordings it is saving. Ctrl+C during that wait asks for
+/// confirmation. To give up, wait at least one second after the last press and
+/// press Ctrl+C again after the prompt. The command then fails and names the
+/// unfinished recordings. SIGTERM and a closed terminal never give them up.
 ///
 /// An acquisition fault ends the session even with auto_recovery enabled.
 ///
