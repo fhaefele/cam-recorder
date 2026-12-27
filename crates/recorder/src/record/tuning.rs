@@ -127,6 +127,7 @@ impl Controller {
             let (tuning, restart) = Tuning::new(run, loaded.session.clone(), trial, limits)
                 .map_err(|e| e.to_string())?;
             let (routes, owner) = connect(&tuning, loaded.clone()).map_err(|e| e.to_string())?;
+            let presentation = routes.clone();
             let check = Preflight::new().map_err(|e| e.to_string())?;
             let allocator = pool::Allocator::new().map_err(|e| e.to_string())?;
             let gate = Gate(Arc::new(Mutex::new(State {
@@ -153,7 +154,11 @@ impl Controller {
                     refused: None,
                     spare: None,
                 },
-                Services::default().settings(move |request| routes.answer(request)),
+                Services::default()
+                    .settings(move |request| routes.answer(request))
+                    .presentation(move |client, run, lease, epoch| {
+                        presentation.may_edit(client, run, lease, epoch)
+                    }),
             ))
         };
         match start() {
