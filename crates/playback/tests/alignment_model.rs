@@ -12,6 +12,8 @@ enum Answer {
     Frame(i64),
     /// Arrived with a time, but without a usable image.
     Failed(i64),
+    /// Counted by the camera, but nothing arrived.
+    Lost,
     Skipped,
 }
 
@@ -30,6 +32,8 @@ struct Recorded {
     cameras: Vec<CameraFrames>,
     /// The pulse of every frame.
     pulses: Vec<Vec<usize>>,
+    /// The pulse of the trigger frame of each camera.
+    triggers: Vec<usize>,
 }
 
 /// Short enough to read: the pulses of the recorded frames and how late they were,
@@ -44,7 +48,7 @@ impl fmt::Debug for Model {
                 match answers[pulse] {
                     Answer::Frame(late) => write!(f, " {pulse}{:+.3}", late as f64 / period_ns)?,
                     Answer::Failed(late) => write!(f, " {pulse}x{:+.3}", late as f64 / period_ns)?,
-                    Answer::Skipped => {}
+                    Answer::Lost | Answer::Skipped => {}
                 }
             }
         }
@@ -58,36 +62,36 @@ impl Model {
         let mut recorded = Recorded {
             cameras: Vec::new(),
             pulses: Vec::new(),
+            triggers: Vec::new(),
         };
         for (camera, (start, answers)) in self.cameras.iter().enumerate() {
-            let answered = answers.iter().enumerate().filter_map(|(pulse, answer)| {
+            let answers = answers.iter().enumerate();
+            let answered = answers.filter(|(_, answer)| !matches!(answer, Answer::Skipped));
+            let answered: Vec<_> = answered.skip(*start).take(self.frames).collect();
+            let mut previous_ns = 0;
+            let (mut frames, mut pulses, mut images) = (Vec::new(), Vec::new(), 0..);
+            for (number, &(pulse, answer)) in answered.iter().enumerate() {
                 let (late_ns, stored) = match *answer {
                     Answer::Frame(late_ns) => (late_ns, true),
                     Answer::Failed(late_ns) => (late_ns, false),
-                    Answer::Skipped => return None,
+                    Answer::Lost | Answer::Skipped => continue,
                 };
-                let time_ns = 5_000_000_000 + (pulse as f64 * period_ns).round() as i64 + late_ns;
-                Some((pulse, time_ns, stored))
-            });
-            let mut previous_ns = 0;
-            let (mut frames, mut pulses, mut images) = (Vec::new(), Vec::new(), 0..);
-            for (number, (pulse, time_ns, stored)) in answered.enumerate() {
                 // Frames cannot overtake each other.
+                let time_ns = 5_000_000_000 + (pulse as f64 * period_ns).round() as i64 + late_ns;
                 previous_ns = time_ns.max(previous_ns);
-                if (*start..start + self.frames).contains(&number) {
-                    frames.push(Frame {
-                        id: (1000 * camera + number) as u64,
-                        time_ns: previous_ns,
-                        image: stored.then(|| images.next().unwrap()),
-                    });
-                    pulses.push(pulse);
-                }
+                frames.push(Frame {
+                    id: (100_000 * camera + number) as u64,
+                    time_ns: previous_ns,
+                    image: stored.then(|| images.next().unwrap()),
+                });
+                pulses.push(pulse);
             }
             recorded.cameras.push(CameraFrames {
                 frames,
-                trigger_id: (1000 * camera + start + self.trigger) as u64,
+                trigger_id: Some((100_000 * camera + self.trigger) as u64),
             });
             recorded.pulses.push(pulses);
+            recorded.triggers.push(answered[self.trigger].0);
         }
         recorded
     }
@@ -104,65 +108,54 @@ struct Shown {
 /// said to have no image although there is one, and a wrong pulse of the trigger.
 fn judge(recorded: &Recorded, alignment: &Alignment) -> Shown {
     let mut shown = Shown::default();
+    // The pulse of every stored image, in their order.
+    let cameras = recorded.cameras.iter().zip(&recorded.pulses);
+    let stored: Vec<Vec<i64>> = cameras
+        .map(|(camera, pulses)| {
+            let frames = camera.frames.iter().zip(pulses);
+            let stored = frames.filter(|(frame, _)| frame.image.is_some());
+            stored.map(|(_, &pulse)| pulse as i64).collect()
+        })
+        .collect();
     // The alignment numbers the pulses relative to the trigger, so any certain
     // image gives the difference.
-    let pulse_of = |camera: usize, image: u64| {
-        let frames = recorded.cameras[camera].frames.iter();
-        let mut frames = frames.zip(&recorded.pulses[camera]);
-        *frames
-            .find(|(frame, _)| frame.image == Some(image))
-            .unwrap()
-            .1
-    };
     let cells = |camera| (0..alignment.len()).map(move |p| (p, alignment.cell(camera, p).unwrap()));
-    let offsets = |camera| {
+    let offsets = |camera: usize| {
+        let stored = &stored[camera];
         cells(camera).filter_map(move |(position, cell)| match cell {
-            Cell::Image(image) => Some(pulse_of(camera, image) as i64 - position as i64),
+            Cell::Image(image) => Some(stored[image as usize] - position as i64),
             _ => None,
         })
     };
-    let mut votes: Vec<i64> = (0..recorded.cameras.len()).flat_map(offsets).collect();
+    let mut votes: Vec<i64> = (0..stored.len()).flat_map(offsets).collect();
     votes.sort_unstable();
     let offset = votes[votes.len() / 2];
     if let Some(first) = alignment.first_trigger_relative() {
-        let triggers = (0..recorded.cameras.len()).map(|camera| {
-            let recorded_frames = &recorded.cameras[camera];
-            let is_trigger = |frame: &Frame| frame.id == recorded_frames.trigger_id;
-            let index = recorded_frames.frames.iter().position(is_trigger).unwrap();
-            let is_shown = offsets(camera).next().is_some();
-            (recorded.pulses[camera][index] as i64, is_shown)
-        });
-        // A camera without any known pulse has no say.
-        let earliest = triggers.clone().map(|(pulse, _)| pulse).min().unwrap();
-        let shown_ones = triggers.filter(|&(_, is_shown)| is_shown);
-        let earliest_shown = shown_ones.map(|(pulse, _)| pulse).min().unwrap();
+        let earliest = recorded.triggers.iter().min();
         let named = offset - first;
-        shown.wrong += usize::from(!(earliest..=earliest_shown).contains(&named));
+        shown.wrong += usize::from(earliest.is_none_or(|&earliest| earliest as i64 != named));
     }
-    for camera in 0..recorded.cameras.len() {
-        let frames = &recorded.cameras[camera].frames;
-        shown.images += frames.iter().filter(|frame| frame.image.is_some()).count();
+    for (camera, stored) in stored.iter().enumerate() {
+        shown.images += stored.len();
         shown.certain += offsets(camera).count();
         shown.wrong += offsets(camera).filter(|&found| found != offset).count();
-        for (position, cell) in cells(camera) {
-            let pulse = position as i64 + offset;
-            let mut stored = frames.iter().zip(&recorded.pulses[camera]);
-            let exists = stored.any(|(f, &p)| f.image.is_some() && p as i64 == pulse);
-            shown.wrong += usize::from(cell == Cell::Missing && exists);
-        }
+        let missing = cells(camera).filter(|&(_, cell)| cell == Cell::Missing);
+        let missing = missing.map(|(position, _)| position as i64 + offset);
+        shown.wrong += missing.filter(|p| stored.binary_search(p).is_ok()).count();
     }
     shown
 }
 
+/// The slowest end of a delay in periods per frame.
+const SLOWEST: f64 = 0.01;
+
 /// Deviations of the pulses of one camera. `jitter` is the largest spread in
-/// parts of the limit, and `recovery` the slowest end of a delay in periods per
-/// frame.
+/// parts of the limit.
 fn answers(
     pulses: usize,
     rate_hz: f64,
     jitter: f64,
     trouble: f64,
-    recovery: f64,
 ) -> impl Strategy<Value = Vec<Answer>> {
     let period_ns = 1e9 / rate_hz;
     let tolerance_ns = (period_ns / 6.0).min(500_000.0);
@@ -176,7 +169,7 @@ fn answers(
             (1.9..2.1_f64),
             (0.0..4.0_f64)
         ],
-        prop_oneof![Just(recovery), recovery..0.1, recovery..1.0],
+        prop_oneof![Just(SLOWEST), SLOWEST..0.1, SLOWEST..1.0],
         0..4_usize,
         0.0..1.0_f64,
     );
@@ -184,6 +177,8 @@ fn answers(
         let mut answers = Vec::new();
         // What is left of a delay, in periods, and how fast it ends.
         let mut delay: Option<(f64, f64)> = None;
+        // Whether a frame was seen on time since the last delay.
+        let mut is_over = true;
         let mut skip = 0;
         for (event, noise, size, recovery, skips, failure) in random {
             let on_time_ns = (noise - 0.5) * spread_ns;
@@ -204,12 +199,18 @@ fn answers(
             } else if event < trouble / 2.0 {
                 late_ns = on_time_ns.max(size * period_ns);
                 delay = Some((size, recovery));
-            } else if event < trouble {
+                is_over = false;
+            } else if event < trouble && is_over {
                 skip = skips;
                 answers.push(Answer::Skipped);
                 continue;
             }
             let late_ns = late_ns.round() as i64;
+            if failure > 1.0 - trouble / 4.0 {
+                answers.push(Answer::Lost);
+                continue;
+            }
+            is_over = delay.is_none();
             answers.push(if failure < trouble / 4.0 {
                 Answer::Failed(late_ns)
             } else {
@@ -220,24 +221,30 @@ fn answers(
     })
 }
 
+/// The largest possible errors of the clock are the most interesting ones.
+fn slow_ppm() -> impl Strategy<Value = f64> {
+    prop_oneof![Just(-200.0), Just(200.0), -200.0..200.0_f64]
+}
+
 fn model(jitter: impl Strategy<Value = f64>) -> impl Strategy<Value = Model> {
-    let rate = prop_oneof![Just(200.0), Just(60.0), Just(700.0), 10.0..1000.0_f64];
+    let rate = prop_oneof![
+        Just(200.0),
+        Just(60.0),
+        Just(700.0),
+        0.01..10.0,
+        10.0..1000.0_f64
+    ];
     let trouble = prop_oneof![Just(0.0), Just(0.02), Just(0.1), Just(0.3)];
-    (
-        rate,
-        trouble,
-        jitter,
-        2..5_usize,
-        1..60_usize,
-        -200.0..200.0_f64,
-    )
-        .prop_flat_map(|(rate_hz, trouble, jitter, cameras, frames, slow_ppm)| {
-            // The limits are different for a few frames.
-            let recovery = if frames < 12 { 0.051 } else { 0.0101 };
-            let camera = (
-                0..4_usize,
-                answers(3 * frames + 20, rate_hz, jitter, trouble, recovery),
-            );
+    (rate, trouble, jitter, 2..5_usize, 1..60_usize, slow_ppm()).prop_flat_map(
+        |(rate_hz, trouble, jitter, cameras, frames, slow_ppm)| {
+            // The camera can have skipped almost everything, but every one has its
+            // frames.
+            let answers = answers(3 * frames + 20, rate_hz, jitter, trouble);
+            let answers = answers.prop_map(move |mut answers| {
+                answers.extend(vec![Answer::Frame(0); frames + 4]);
+                answers
+            });
+            let camera = (0..4_usize, answers);
             let cameras = prop::collection::vec(camera, cameras);
             (cameras, 0..frames).prop_map(move |(cameras, trigger)| Model {
                 rate_hz,
@@ -246,7 +253,161 @@ fn model(jitter: impl Strategy<Value = f64>) -> impl Strategy<Value = Model> {
                 frames,
                 trigger,
             })
+        },
+    )
+}
+
+/// What happens to a camera in a long recording. Lengths are numbers of frames.
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    OnTime(usize),
+    /// Pulses, not frames.
+    Skip(usize),
+    Lost(usize),
+    /// So late that `left` periods are left after `frames`, or at the end of the
+    /// recording. The rest can happen while frames are lost.
+    Delay {
+        frames: Option<usize>,
+        left: f64,
+        recovery: f64,
+        is_end_lost: bool,
+    },
+}
+
+fn event() -> impl Strategy<Value = Event> {
+    let length = || prop_oneof![0..12_usize, 0..60_usize, 0..3000_usize];
+    let left = (1..4_u8, prop_oneof![-0.1..0.1_f64, -0.6..0.6_f64]);
+    let recovery = prop_oneof![Just(SLOWEST), Just(1.0), SLOWEST..0.02, SLOWEST..1.0];
+    prop_oneof![
+        length().prop_map(Event::OnTime),
+        (1..4_usize).prop_map(Event::Skip),
+        (1..12_usize).prop_map(Event::Lost),
+        (prop::option::of(length()), left, recovery, any::<bool>()).prop_map(
+            |(frames, (periods, more), recovery, is_end_lost)| Event::Delay {
+                frames,
+                left: f64::from(periods) + more,
+                recovery,
+                is_end_lost,
+            }
+        ),
+    ]
+}
+
+/// The answers of a camera that delivers this many frames. `spread` is the largest
+/// distance of two frames on time, in periods.
+fn long_answers(
+    events: &[Event],
+    frames: usize,
+    spread: f64,
+    seed: u64,
+    period_ns: f64,
+) -> Vec<Answer> {
+    let mut random = seed;
+    let mut on_time = || {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let late = (random >> 40) as f64 / f64::from(1 << 24) - 0.5;
+        // Many frames of every second camera have the largest distance.
+        let is_extreme = seed % 2 == 1 && late.abs() > 0.25;
+        spread
+            * if is_extreme {
+                late.signum() / 2.0
+            } else {
+                late
+            }
+    };
+    let answer = |late: f64| Answer::Frame((late * period_ns).round() as i64);
+    let mut answers = Vec::new();
+    let mut delivered = 0;
+    // Whether a frame was seen on time since the last delay.
+    let mut is_over = true;
+    for event in events {
+        let rest = frames - delivered;
+        match *event {
+            Event::OnTime(length) => {
+                let length = length.min(rest);
+                answers.extend((0..length).map(|_| answer(on_time())));
+                delivered += length;
+                is_over |= length > 0;
+            }
+            Event::Skip(pulses) if is_over => answers.extend(vec![Answer::Skipped; pulses]),
+            Event::Skip(_) => {}
+            Event::Lost(length) => {
+                let length = length.min(rest);
+                answers.extend(vec![Answer::Lost; length]);
+                delivered += length;
+            }
+            Event::Delay { .. } if !is_over => {}
+            Event::Delay {
+                frames,
+                left,
+                recovery,
+                is_end_lost,
+            } => {
+                let seen = frames.map_or(rest, |frames| frames.min(rest));
+                let late = |frame: usize| left + (seen as f64 - 1.0 - frame as f64) * recovery;
+                for frame in 0..rest {
+                    let on_time = on_time();
+                    if late(frame) <= on_time {
+                        break;
+                    }
+                    is_over = false;
+                    let is_lost = is_end_lost && frame >= seen;
+                    answers.push(if is_lost {
+                        Answer::Lost
+                    } else {
+                        answer(late(frame))
+                    });
+                    delivered += 1;
+                }
+            }
+        }
+    }
+    answers.extend((delivered..frames).map(|_| answer(on_time())));
+    answers
+}
+
+fn long_model() -> impl Strategy<Value = Model> {
+    let rate = prop_oneof![
+        Just(200.0),
+        Just(210.0),
+        Just(700.0),
+        2.0..1000.0_f64,
+        2.0..30.0_f64
+    ];
+    let frames = prop_oneof![2..200_usize, 40..5000_usize];
+    (rate, 2..5_usize, frames, slow_ppm()).prop_flat_map(|(rate_hz, cameras, frames, slow_ppm)| {
+        let period_ns = 1e9 / rate_hz;
+        let tolerance = (500_000.0 / period_ns).min(1.0 / 6.0);
+        let spread = prop_oneof![Just(0.0), Just(0.03), Just(0.999), 0.0..0.999_f64];
+        let spread = spread.prop_map(move |part| part * (0.5 - tolerance));
+        let events = prop::collection::vec(event(), 0..12);
+        let camera = (0..4_usize, events, spread, any::<u64>());
+        let cameras = prop::collection::vec(camera, cameras);
+        (cameras, 0..frames).prop_map(move |(cameras, trigger)| Model {
+            rate_hz,
+            slow_ppm,
+            cameras: cameras
+                .into_iter()
+                .map(|(start, events, spread, seed)| {
+                    let answers = long_answers(&events, start + frames, spread, seed, period_ns);
+                    (start, answers)
+                })
+                .collect(),
+            frames,
+            trigger,
         })
+    })
+}
+
+fn never_wrong(model: &Model) -> Result<(), TestCaseError> {
+    let recorded = model.record();
+    if let Ok(alignment) = align(model.rate_hz, &recorded.cameras) {
+        let shown = judge(&recorded, &alignment);
+        prop_assert_eq!(shown.wrong, 0, "{:?}", shown);
+    }
+    Ok(())
 }
 
 proptest! {
@@ -254,11 +415,12 @@ proptest! {
 
     #[test]
     fn no_wrong_image_is_ever_certain(model in model(0.0..1.0_f64)) {
-        let recorded = model.record();
-        if let Ok(alignment) = align(model.rate_hz, &recorded.cameras) {
-            let shown = judge(&recorded, &alignment);
-            prop_assert_eq!(shown.wrong, 0, "{:?} {:?}", alignment, recorded.pulses);
-        }
+        never_wrong(&model)?;
+    }
+
+    #[test]
+    fn no_wrong_image_is_certain_in_long_recordings(model in long_model()) {
+        never_wrong(&model)?;
     }
 
     /// Doubting everything would be safe as well.
@@ -266,13 +428,14 @@ proptest! {
     fn undisturbed_cameras_are_completely_certain(
         frames in 2..80_usize,
         starts in prop::collection::vec(0..3_usize, 2..5),
-        rate_hz in prop_oneof![Just(200.0), 20.0..700.0_f64],
-        slow_ppm in -200.0..200.0_f64,
+        rate_hz in prop_oneof![Just(200.0), Just(700.0), 0.01..1.0_f64, 1.0..700.0_f64],
+        slow_ppm in slow_ppm(),
         noise in prop::collection::vec(-1.0..1.0_f64, 4 * 90),
     ) {
-        // As measured. A larger part of the period can look like the end of a
-        // delay in recordings of a few frames.
-        let noise_ns = (1e9 / rate_hz / 50.0).min(70_000.0);
+        // As measured. In recordings of a few frames, half of the slowest end of a
+        // delay is less.
+        let largest_ns = (frames - 1) as f64 * 1e9 / rate_hz / 420.0;
+        let noise_ns = largest_ns.min(70_000.0);
         let cameras = starts.iter().enumerate().map(|(camera, &start)| {
             let late = noise[camera * 90..][..90].iter();
             let late_ns = late.map(|noise| (noise * noise_ns) as i64);
@@ -294,8 +457,8 @@ proptest! {
     #[test]
     fn images_around_skipped_pulses_are_certain(
         starts in prop::collection::vec(0..3_usize, 2..5),
-        rate_hz in prop_oneof![Just(200.0), Just(210.0), 20.0..700.0_f64],
-        slow_ppm in -200.0..200.0_f64,
+        rate_hz in prop_oneof![Just(200.0), Just(210.0), 0.01..1.0_f64, 1.0..700.0_f64],
+        slow_ppm in slow_ppm(),
         noise in prop::collection::vec(-1.0..1.0_f64, 4 * 200),
         skips in prop::collection::vec(2..40_usize, 4 * 100),
     ) {
@@ -309,9 +472,10 @@ proptest! {
                 .collect();
             let mut pulse = 0;
             for distance in &skips[camera * 100..][..100] {
-                pulse += distance;
+                // Enough frames are on time between the skipped pulses, too.
+                pulse += (0.03 * rate_hz) as usize + 2 + distance;
                 // Enough frames follow to tell the skipped pulse from a delay.
-                if pulse >= frames - 15 {
+                if pulse >= frames - 30 {
                     break;
                 }
                 answers[pulse] = Answer::Skipped;

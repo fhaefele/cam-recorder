@@ -2,8 +2,10 @@
 
 /** Over which time the shown rate is measured. */
 const RATE_SPAN_MS = 2000;
-/** A few images right after each other are no rate. */
-const LEAST_SPAN_MS = 250;
+/** Keys that move an image that is larger than its view. The arrows are taken. */
+const PAN_KEYS = {KeyA: [-1, 0], KeyD: [1, 0], KeyW: [0, -1], KeyS: [0, 1]};
+/** How much of the view one key press moves the image. */
+const PAN_STEP = 0.25;
 
 export class Stage {
   /**
@@ -18,15 +20,27 @@ export class Stage {
     this.selected = null;
     this.isLarge = false;
     this.isNative = false;
-    new ResizeObserver(changed).observe(element);
+    this.sizes = new ResizeObserver(changed);
+    this.watchScale();
   }
 
   open(cameras) {
     this.cards = cameras.map(camera => new this.CardType(camera, () => this.select(camera.name)));
     this.element.replaceChildren(...this.cards.map(card => card.element));
+    this.sizes.disconnect();
+    for (const card of this.cards) this.sizes.observe(card.view);
     this.element.style.setProperty('--others', Math.max(1, cameras.length - 1));
     this.element.dataset.count = cameras.length;
     this.select(cameras[0]?.name ?? null);
+  }
+
+  /** Zooming the page changes how many pixels of the screen an image has. */
+  watchScale() {
+    const scale = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    scale.addEventListener('change', () => {
+      this.arrange();
+      this.watchScale();
+    }, {once: true});
   }
 
   select(name) {
@@ -69,9 +83,9 @@ export class Card {
     this.offset = null;
     this.times = [];
 
-    this.canvas = create('canvas');
-    this.context = this.canvas.getContext('2d', {alpha: false});
-    this.canvas.hidden = true;
+    this.canvas = create('canvas', {hidden: true});
+    /** Takes the next image, and then the place of the other one. */
+    this.spare = create('canvas');
     this.view = create('div', {className: 'view', tabIndex: 0, role: 'button', ariaLabel: `Select ${camera.name}`});
     this.view.append(this.canvas);
     this.gap = create('p', {className: 'gap', hidden: true});
@@ -101,6 +115,14 @@ export class Card {
     });
     this.view.addEventListener('click', select);
     this.view.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const direction = PAN_KEYS[event.code];
+      if (direction && this.isNative) {
+        event.preventDefault();
+        const {clientWidth, clientHeight} = this.view;
+        this.view.scrollBy(direction[0] * clientWidth * PAN_STEP, direction[1] * clientHeight * PAN_STEP);
+        return;
+      }
       const isSelected = this.view.ariaPressed === 'true';
       // On the selected camera the space bar plays, as everywhere else.
       if (event.key !== 'Enter' && (event.key !== ' ' || isSelected)) return;
@@ -118,10 +140,10 @@ export class Card {
     const move = event => this.view.scrollTo(
       scrollLeft + start.clientX - event.clientX, scrollTop + start.clientY - event.clientY);
     const end = new AbortController();
-    this.canvas.setPointerCapture(start.pointerId);
-    this.canvas.addEventListener('pointermove', move, end);
+    this.view.setPointerCapture(start.pointerId);
+    this.view.addEventListener('pointermove', move, end);
     for (const name of ['pointerup', 'pointercancel']) {
-      this.canvas.addEventListener(name, () => end.abort(), end);
+      this.view.addEventListener(name, () => end.abort(), end);
     }
   }
 
@@ -161,13 +183,13 @@ export class Card {
   }
 
   /**
-   * Draws a stored image upright. It can be the part at `x` and `y` of an image
-   * with `width` and `height`. The rest is then dark.
+   * Draws a stored image upright and out of sight, where it can fail, and returns
+   * what puts the result on the screen. The image can be the part at `x` and `y`
+   * of one with `width` and `height`. The rest is then dark.
    */
-  paint(bitmap, {x = 0, y = 0, width = bitmap.width, height = bitmap.height} = {}) {
-    const returns = this.canvas.hidden;
-    this.canvas.hidden = false;
-    const {canvas, context} = this;
+  prepare(bitmap, {x = 0, y = 0, width = bitmap.width, height = bitmap.height} = {}) {
+    const canvas = this.spare;
+    const context = canvas.getContext('2d', {alpha: false});
     const turn = this.camera.turn_clockwise;
     const [shownWidth, shownHeight] = turn % 180 ? [height, width] : [width, height];
     if (canvas.width !== shownWidth || canvas.height !== shownHeight) {
@@ -185,16 +207,29 @@ export class Card {
       270: [0, -1, 1, 0, 0, shownHeight],
     }[turn]);
     context.drawImage(bitmap, x, y);
-    if (returns && this.isNative) this.place();
-    this.times.push(performance.now());
+    return () => this.show(canvas);
   }
 
-  /** How many images per second were drawn lately. */
+  show(canvas) {
+    const old = this.canvas;
+    canvas.hidden = false;
+    canvas.style.cssText = old.style.cssText;
+    old.replaceWith(canvas);
+    [this.canvas, this.spare] = [canvas, old];
+    if (old.hidden && this.isNative) this.place();
+  }
+
+  /** Another image is on the screen. */
+  count() {
+    if (!this.canvas.hidden) this.times.push(performance.now());
+  }
+
+  /** How many images per second were counted lately. */
   measuredRate() {
     const now = performance.now();
     this.times = this.times.filter(time => now - time <= RATE_SPAN_MS);
     const span = this.times.at(-1) - this.times[0];
-    return span >= LEAST_SPAN_MS ? (this.times.length - 1) * 1000 / span : 0;
+    return span > 0 ? (this.times.length - 1) * 1000 / span : 0;
   }
 }
 
@@ -204,11 +239,11 @@ function create(tag, properties = {}) {
 
 /** Values with their labels and units, one after the other. */
 export function valuesLine(values, entries) {
-  return entries.map(([label, name, unit = '', scale = 1]) => {
+  return entries.map(([label, name, unit = '', scale = null]) => {
     const value = values?.[name] ?? null;
     if (value === null) return `${label} unavailable`;
     if (Array.isArray(value)) return `${label} [${value.join(', ')}]`;
-    return `${label} ${scale === 1 ? value : Number((Number(value) * scale).toPrecision(4))}${unit}`;
+    return `${label} ${scale === null ? value : Number((Number(value) * scale).toPrecision(5))}${unit}`;
   }).join(' · ');
 }
 

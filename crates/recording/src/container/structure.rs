@@ -4,8 +4,8 @@
 //! headers of version 1, and no checksums over them. Newer files have link
 //! messages and headers of version 2.
 
-use super::{Result, Unreadable};
-use crate::{budget::MetadataUse, file::PinnedFile};
+use super::{Allocated, Result, Unreadable};
+use crate::budget::MetadataUse;
 use rust_hdf5::{
     DatatypeMessage, Filter,
     format::{
@@ -24,13 +24,15 @@ use rust_hdf5::{
         symbol_table::SymbolTableNode,
     },
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range};
 
 /// Every recorder writes addresses and lengths of eight bytes.
 pub(super) const SIZES: FormatContext = FormatContext {
     sizeof_addr: 8,
     sizeof_size: 8,
 };
+/// Children of a node in an index of chunks, unless the file has another number.
+pub(super) const USUAL_CHILDREN: u64 = 64;
 /// Enough for most headers, so that they take one read.
 const HEADER_PROBE_BYTES: u64 = 512;
 const MAX_NAME_BYTES: usize = 255;
@@ -38,8 +40,30 @@ const CUT: &str = "a block of the HDF5 structure is cut off";
 
 /// Reads blocks after it has charged them to the budget.
 pub(super) struct Reader<'a> {
-    pub(super) file: &'a PinnedFile,
+    pub(super) file: Allocated,
     pub(super) used: &'a mut MetadataUse,
+    pub(super) group_blocks: Option<GroupBlocks>,
+    /// How many children each node in the indexes of chunks has space for, if the
+    /// header of the file says it.
+    pub(super) chunk_node_children: Option<u64>,
+    /// Where the blocks of the objects are that were read, except for those that
+    /// the library asked for. They have checksums.
+    pub(super) blocks: Vec<Range<u64>>,
+}
+
+/// The sizes of the blocks in the indexes of groups, which the file declares
+/// for all groups together. What is not used of a block is zero.
+#[derive(Clone, Copy)]
+pub(super) struct GroupBlocks {
+    tree_node: u64,
+    leaf: u64,
+}
+
+/// Who wrote an object, and so what its header can contain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    Recorder,
+    Anybody,
 }
 
 /// A member of a group.
@@ -59,6 +83,17 @@ impl Link {
     }
 }
 
+/// Everything else in the header of an object depends on its kind. An attribute
+/// with another number would otherwise be gone without a trace.
+const IN_EVERY_HEADER: [u16; 6] = [
+    messages::MSG_NULL,
+    messages::MSG_ATTRIBUTE,
+    messages::MSG_ATTR_INFO,
+    messages::MSG_MOD_TIME,
+    messages::MSG_OBJ_HEADER_CONTINUATION,
+    messages::MSG_OBJ_REF_COUNT,
+];
+
 /// The names stay known if a value cannot be read.
 pub(super) type Attributes = Result<Vec<(String, Result<AttributeMessage>)>>;
 
@@ -67,8 +102,17 @@ pub(super) struct Object {
     pub(super) content: Content,
 }
 
+/// What the index of a group says.
+pub(super) struct Members {
+    pub(super) links: Vec<(String, Link)>,
+    /// Something follows the last entry in a block of the index, such as members
+    /// that a smaller number of entries hides. Old versions of HDF5 also leave
+    /// remains there.
+    pub(super) has_more: bool,
+}
+
 pub(super) enum Content {
-    Group(Vec<(String, Link)>),
+    Group(Members),
     Dataset(Box<DatasetParts>),
     Neither,
 }
@@ -105,16 +149,31 @@ impl BlockReader for Reader<'_> {
     }
 }
 
-impl Reader<'_> {
-    fn exactly(&mut self, address: u64, bytes: u64) -> Result<Vec<u8>> {
+impl<'a> Reader<'a> {
+    pub(super) fn new(file: Allocated, used: &'a mut MetadataUse) -> Self {
+        Self {
+            file,
+            used,
+            group_blocks: None,
+            chunk_node_children: None,
+            blocks: Vec::new(),
+        }
+    }
+
+    fn read(&mut self, address: u64, bytes: u64) -> Result<Vec<u8>> {
         self.used.reserve(bytes)?;
         Ok(self.file.read(address, bytes)?)
     }
 
+    fn exactly(&mut self, address: u64, bytes: u64) -> Result<Vec<u8>> {
+        self.blocks.push(self.file.part(address, bytes)?);
+        self.read(address, bytes)
+    }
+
     /// Reads less at the end of the file.
     fn up_to(&mut self, address: u64, bytes: u64) -> Result<Vec<u8>> {
-        let rest = self.file.bytes().saturating_sub(address);
-        self.exactly(address, bytes.min(rest))
+        let rest = self.file.end().saturating_sub(address);
+        self.read(address, bytes.min(rest))
     }
 
     /// Reads a block whose length shows at its start.
@@ -129,17 +188,27 @@ impl Reader<'_> {
         if length > block.len() as u64 {
             return self.exactly(address, length);
         }
+        self.blocks.push(self.file.part(address, length)?);
         block.truncate(length as usize);
         Ok(block)
     }
 
-    /// The address of the root group.
+    /// The address of the root group. Looks at the header of the file, which the
+    /// indexes of all groups depend on and which says where the file ends.
     pub(super) fn root(&mut self) -> Result<u64> {
         let block = self.up_to(0, 128)?;
-        let (sizes, base, end, root) = match detect_superblock_version(&block)? {
+        let (bytes, sizes, base, end, root) = match detect_superblock_version(&block)? {
             0 | 1 => {
                 let block = SuperblockV0V1::decode(&block)?;
+                let [node, leaf] = [block.btree_internal_k, block.sym_leaf_k].map(u64::from);
+                self.group_blocks = Some(GroupBlocks {
+                    tree_node: 24 + 2 * node * 16 + 8,
+                    leaf: 8 + 2 * leaf * 40,
+                });
+                let children = block.indexed_storage_k.map(|half| 2 * u64::from(half));
+                self.chunk_node_children = Some(children.unwrap_or(USUAL_CHILDREN));
                 (
+                    96,
                     [block.sizeof_offsets, block.sizeof_lengths],
                     block.base_address,
                     block.end_of_file_address,
@@ -148,7 +217,12 @@ impl Reader<'_> {
             }
             _ => {
                 let block = SuperblockV2V3::decode(&block)?;
+                // Otherwise the extension can have another number.
+                if block.superblock_extension_address == UNDEF_ADDR {
+                    self.chunk_node_children = Some(USUAL_CHILDREN);
+                }
                 (
+                    48,
                     [block.sizeof_offsets, block.sizeof_lengths],
                     block.base_address,
                     block.end_of_file_address,
@@ -159,31 +233,44 @@ impl Reader<'_> {
         if sizes != [8, 8] || base != 0 {
             return Err("an unusual form of HDF5".into());
         }
-        if end > self.file.bytes() {
-            return Err(Unreadable(format!(
-                "the file was cut off, it should have {end} bytes"
-            )));
-        }
+        self.file = self.file.clone().until(end)?;
+        self.blocks.push(self.file.part(0, bytes)?);
         Ok(root)
     }
 
-    pub(super) fn object(&mut self, address: u64) -> Result<Object> {
+    pub(super) fn object(&mut self, address: u64, origin: Origin) -> Result<Object> {
         let messages = self.header(address)?;
         Ok(Object {
             attributes: self.attributes(&messages),
-            content: self.content(&messages)?,
+            content: self.content(&messages, origin)?,
         })
     }
 
-    fn content(&mut self, messages: &[Message]) -> Result<Content> {
+    fn content(&mut self, messages: &[Message], origin: Origin) -> Result<Content> {
         let find = |kind| messages.iter().find(|message| message.kind == kind);
+        let only = |kinds: &[u16]| {
+            let is_known = |message: &Message| {
+                IN_EVERY_HEADER.contains(&message.kind) || kinds.contains(&message.kind)
+            };
+            if origin == Origin::Anybody || messages.iter().all(is_known) {
+                Ok(())
+            } else {
+                Err("an unusual entry in the header of an object")
+            }
+        };
         if let Some(table) = find(messages::MSG_SYMBOL_TABLE) {
+            only(&[messages::MSG_SYMBOL_TABLE])?;
             let body = table.body()?;
             return Ok(Content::Group(
                 self.symbol_table(u64_at(body, 0)?, u64_at(body, 8)?)?,
             ));
         }
         if let Some(info) = find(messages::MSG_LINK_INFO) {
+            only(&[
+                messages::MSG_LINK_INFO,
+                messages::MSG_LINK,
+                messages::MSG_GROUP_INFO,
+            ])?;
             let (info, _) = LinkInfoMessage::decode(info.body()?, &SIZES)?;
             let mut links = Vec::new();
             for message in messages {
@@ -194,7 +281,10 @@ impl Reader<'_> {
             for message in read_dense_links(&info, &SIZES, self)?.whole()? {
                 links.push(link(message)?);
             }
-            return Ok(Content::Group(links));
+            return Ok(Content::Group(Members {
+                links,
+                has_more: false,
+            }));
         }
         let (Some(space), Some(datatype), Some(layout)) = (
             find(messages::MSG_DATASPACE),
@@ -206,6 +296,14 @@ impl Reader<'_> {
         if find(messages::MSG_EXTERNAL_FILE_LIST).is_some() {
             return Err("external and virtual HDF5 datasets are not supported".into());
         }
+        only(&[
+            messages::MSG_DATASPACE,
+            messages::MSG_DATATYPE,
+            messages::MSG_FILL_VALUE_OLD,
+            messages::MSG_FILL_VALUE,
+            messages::MSG_DATA_LAYOUT,
+            messages::MSG_FILTER_PIPELINE,
+        ])?;
         let filters = match find(messages::MSG_FILTER_PIPELINE) {
             Some(filters) => FilterPipeline::decode(filters.body()?)?.0.filters,
             None => Vec::new(),
@@ -227,12 +325,20 @@ impl Reader<'_> {
                 messages::MSG_ATTRIBUTE => {
                     let body = message.body()?;
                     self.used.reserve_parsed(ENTRY_BYTES)?;
-                    let value = AttributeMessage::decode(body, &SIZES).map(|(value, _)| value);
-                    let name = match &value {
-                        Ok(value) => value.name.clone(),
+                    let decoded = AttributeMessage::decode(body, &SIZES);
+                    let name = match &decoded {
+                        Ok((value, _)) => value.name.clone(),
                         Err(_) => attribute_name(body)?,
                     };
-                    attributes.push((name, value.map_err(Unreadable::from)));
+                    let value = match decoded {
+                        // More than a gap can be the next attribute.
+                        Ok((_, used)) if body.len() >= used + 8 => {
+                            Err("unexplained bytes after the value".into())
+                        }
+                        Ok((value, _)) => Ok(value),
+                        Err(error) => Err(error.into()),
+                    };
+                    attributes.push((name, value));
                 }
                 messages::MSG_ATTR_INFO => {
                     let (info, _) = AttributeInfoMessage::decode(message.body()?, &SIZES)?;
@@ -283,23 +389,44 @@ impl Reader<'_> {
                 form.messages(&block, &mut messages)?;
             }
         }
-        if version == 1 && messages.len() > usize::from(u16_at(&start, 2)?) {
-            return Err("the header of an object has too many messages".into());
+        // A damaged size can hide the messages that follow.
+        if version == 1 && messages.len() != usize::from(u16_at(&start, 2)?) {
+            return Err("the header of an object has another number of messages".into());
         }
         Ok(messages)
     }
 
-    fn symbol_table(&mut self, tree: u64, heap: u64) -> Result<Vec<(String, Link)>> {
+    /// Reads the used part of a block in the index of a group. `size` is that of
+    /// the whole block, if it is known.
+    fn index_block(
+        &mut self,
+        address: u64,
+        size: Option<u64>,
+        used: impl Fn(&[u8]) -> Result<u64>,
+        has_more: &mut bool,
+    ) -> Result<Vec<u8>> {
+        let Some(size) = size else {
+            return self.block(address, 24, used);
+        };
+        let mut block = self.exactly(address, size)?;
+        let used = used(&block)? as usize;
+        let rest = block.get(used..).ok_or(CUT)?;
+        *has_more |= rest.iter().any(|&byte| byte != 0);
+        block.truncate(used);
+        Ok(block)
+    }
+
+    fn symbol_table(&mut self, tree: u64, heap: u64) -> Result<Members> {
         let heap = LocalHeapHeader::decode(&self.exactly(heap, 32)?, 8, 8)?;
         let names = self.exactly(heap.data_addr, heap.data_size)?;
         let mut links = Vec::new();
+        let mut has_more = false;
         let mut pending = vec![(tree, None)];
         while let Some((address, level)) = pending.pop() {
-            let node = TreeNode::decode(
-                self.block(address, 24, |start| TreeNode::bytes(start, 8))?,
-                TreeKind::Group,
-                level,
-            )?;
+            let size = self.group_blocks.map(|blocks| blocks.tree_node);
+            let used = |start: &[u8]| TreeNode::bytes(start, 8);
+            let block = self.index_block(address, size, used, &mut has_more)?;
+            let node = TreeNode::decode(block, TreeKind::Group, level)?;
             if let Some(below) = node.level.checked_sub(1) {
                 for index in (0..node.children).rev() {
                     pending.push((node.child(index)?, Some(below)));
@@ -308,22 +435,28 @@ impl Reader<'_> {
             }
             for index in 0..node.children {
                 let child = node.child(index)?;
-                let block =
-                    self.block(child, 8, |start| Ok(8 + 40 * u64::from(u16_at(start, 6)?)))?;
+                let size = self.group_blocks.map(|blocks| blocks.leaf);
+                let used = |start: &[u8]| Ok(8 + 40 * u64::from(u16_at(start, 6)?));
+                let block = self.index_block(child, size, used, &mut has_more)?;
                 for entry in SymbolTableNode::decode(&block, 8, 8, u16::MAX)?.entries {
                     let name = local_heap_get_bytes(&names, entry.name_offset)?;
                     let link = match entry.cache {
                         SymbolTableCache::SoftLink { .. } => Link::Elsewhere,
                         _ => Link::Object(entry.obj_header_addr),
                     };
-                    links.push((object_name(name)?, link));
+                    let name = object_name(name)?;
+                    // Nothing else shows damage to a name in these files.
+                    if links.last().is_some_and(|(before, _)| *before >= name) {
+                        return Err("the members of an HDF5 group are not in order".into());
+                    }
+                    links.push((name, link));
                     if links.len() > super::MAX_MEMBERS {
                         return Err("the HDF5 structure is too large for a recording".into());
                     }
                 }
             }
         }
-        Ok(links)
+        Ok(Members { links, has_more })
     }
 }
 

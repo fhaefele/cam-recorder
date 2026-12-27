@@ -18,6 +18,7 @@ pub(crate) fn file_of_page(request: &Request) -> Option<Response> {
     let (content_type, text) = match name {
         "api.js" => (SCRIPT, include_str!("../page/api.js")),
         "collection.js" => (SCRIPT, include_str!("../page/collection.js")),
+        "latest.js" => (SCRIPT, include_str!("../page/latest.js")),
         "main.js" => (SCRIPT, include_str!("../page/main.js")),
         "playhead.js" => (SCRIPT, include_str!("../page/playhead.js")),
         "player.css" => (STYLE, include_str!("../page/player.css")),

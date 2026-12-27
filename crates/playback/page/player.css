@@ -14,7 +14,7 @@
   text-align: center;
 }
 #notice p { max-width: 62ch; overflow-wrap: anywhere; }
-#show-recorded { padding: 8px 14px; }
+#notice button { padding: 8px 14px; }
 
 footer {
   grid-area: footer;

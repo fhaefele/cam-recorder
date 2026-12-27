@@ -1,110 +1,50 @@
 //! What the frames of one camera say about each other.
 
 use super::{Frame, Limits, grid::Reading};
+use std::ops::RangeInclusive;
 
-/// A delay ends by at least one part in this many of a period with every frame.
-const SLOWEST_RECOVERY: f64 = 100.0;
-/// Frames that differ by no more than this can have the same level. The usual
-/// jitter is 0.07 ms to each side.
-const LARGEST_WAVER_NS: f64 = 150_000.0;
+/// A delay becomes shorter by at least this part of a period with every frame.
+const SLOWEST_RECOVERY: f64 = 0.01;
+/// Frames on time usually differ by up to this much.
+const USUAL_WAVER_NS: f64 = 150_000.0;
+/// The most frames that prove the first one of them. They can then be 0.15 periods
+/// away from it.
+const LONGEST_PROOF: usize = 31;
+/// How far, in periods, a frame can seem to be from the pulse that the count of
+/// the frames gives. A skipped pulse makes it more.
+const NEAR: f64 = 0.2;
+/// How much earlier than expected, in periods, the image of a pulse can come: the
+/// 0.5, 0.15 and 0.05 of the first two steps.
+const EARLIEST: f64 = 0.7;
 
-/// Which frames are neither late nor undecided.
-pub(super) fn steady(frames: &[Frame], origin_ns: i64, limits: &Limits) -> Vec<bool> {
-    let first_id = frames.first().map_or(0, |frame| frame.id);
-    let levels: Vec<f64> = frames
-        .iter()
-        .map(|frame| {
-            let time = (frame.time_ns - origin_ns) as f64;
-            time - (frame.id - first_id) as f64 * limits.period_ns
-        })
-        .collect();
-    let drift = |from: usize, to: usize| limits.drift_ns((frames[to].id - frames[from].id) as f64);
-
-    let mut is_late = vec![false; frames.len()];
-    let mut lowest = f64::INFINITY;
-    for index in (0..frames.len()).rev() {
-        if index + 1 < frames.len() {
-            lowest += drift(index, index + 1);
-        }
-        lowest = lowest.min(levels[index]);
-        is_late[index] = levels[index] - lowest > limits.late_ns;
-    }
-
-    let lasting = Lasting::new(limits.period_ns);
-    // A recording of a few frames cannot show more, but half of them must agree.
-    let at_first = match levels.len() {
-        few if few < lasting.frames => few.div_ceil(2).max(2),
-        _ => lasting.frames,
-    };
-    let mut steady = vec![false; frames.len()];
-    // The lowest level since the last skipped pulse, and where it was seen last.
-    let mut base: Option<(f64, usize)> = None;
-    // The first frame since the level has risen.
-    let mut risen = 0;
-    for index in 0..frames.len() {
-        if is_late[index] {
-            continue;
-        }
-        if let Some((level, seen)) = base {
-            let expected = level + drift(seen, index);
-            if levels[index] - expected <= limits.late_ns {
-                base = Some((expected.min(levels[index]), index));
-                steady[index] = true;
-                risen = index + 1;
-                continue;
-            }
-        }
-        let needed = base.map_or(at_first, |_| lasting.frames);
-        if lasting.is_level(&levels[index..], needed) {
-            // What proves this level also proves it for the frames before.
-            for before in risen..=index {
-                let distance = (levels[before] - levels[index]).abs();
-                steady[before] = !is_late[before] && distance <= limits.late_ns;
-            }
-            base = Some((levels[index], index));
-            risen = index + 1;
-        }
-    }
-    steady
+/// Which frames are proven to be on time by those that follow (step 1).
+pub(super) fn on_time(frames: &[Frame], limits: &Limits) -> Vec<bool> {
+    // Half of the smallest change of a delay with a frame. The other half leaves
+    // room for the clock.
+    let change_ns = limits.period_ns * SLOWEST_RECOVERY / 2.0;
+    let usual = 1 + (USUAL_WAVER_NS / change_ns).ceil() as usize;
+    let needed = usual.min(frames.len()).max(2);
+    let starts = 0..frames.len();
+    let is_proven = |start| is_steady(&frames[start..], needed, change_ns, limits.period_ns);
+    starts.map(is_proven).collect()
 }
 
-/// Tells a level that stays from a delay, which would become shorter.
-struct Lasting {
-    period_ns: f64,
-    waver_ns: f64,
-    /// So many that the slowest recovery is clearly larger than the jitter.
-    frames: usize,
-}
-
-impl Lasting {
-    fn new(period_ns: f64) -> Self {
-        let waver_ns = LARGEST_WAVER_NS.min(period_ns / 20.0);
-        let recovery_ns = period_ns / SLOWEST_RECOVERY;
-        Self {
-            period_ns,
-            waver_ns,
-            frames: 1 + (2.0 * waver_ns / recovery_ns).ceil() as usize,
+/// Whether the first frame is on time because those after it stay closer to its
+/// level than a delay would. No frame may be missing: it could have been the one
+/// that was on time again.
+fn is_steady(frames: &[Frame], needed: usize, change_ns: f64, period_ns: f64) -> bool {
+    let mut waver_ns = 0.0_f64;
+    for (distance, frame) in frames.iter().take(LONGEST_PROOF).enumerate() {
+        if frame.id - frames[0].id != distance as u64 {
+            return false;
+        }
+        let time_ns = frame.time_ns.abs_diff(frames[0].time_ns) as f64;
+        waver_ns = waver_ns.max((time_ns - distance as f64 * period_ns).abs());
+        if distance + 1 >= needed && waver_ns <= distance as f64 * change_ns {
+            return true;
         }
     }
-
-    /// Whether so many frames have the first level before one is lower. Frames
-    /// that are late, or whose camera has skipped more pulses, do not disturb.
-    fn is_level(&self, levels: &[f64], needed: usize) -> bool {
-        let mut found = 0;
-        for level in levels.iter().take(8 * self.frames) {
-            let risen_ns = level - levels[0];
-            if risen_ns < -self.waver_ns {
-                return false;
-            }
-            let skipped = (risen_ns / self.period_ns).round();
-            let is_same = (risen_ns - skipped * self.period_ns).abs() <= self.waver_ns;
-            found += usize::from(is_same);
-            if found >= needed {
-                return true;
-            }
-        }
-        false
-    }
+    false
 }
 
 /// A frame whose pulse is known.
@@ -114,7 +54,6 @@ pub(super) struct Known {
     pub(super) slot: i64,
     /// Distance from the expected time of this pulse.
     pub(super) phase_ns: f64,
-    pub(super) is_anchor: bool,
 }
 
 /// Stands for the first pulse of the recording in a range.
@@ -126,8 +65,10 @@ const END: i64 = i64::MAX;
 pub(super) struct Slots {
     period_ns: f64,
     pub(super) known: Vec<Known>,
-    /// Ranges of pulses, both ends included, that can belong to other frames.
-    pub(super) uncertain: Vec<(i64, i64)>,
+    uncertain: Vec<(i64, i64)>,
+    /// The pulse after these ranges, if the last frame can belong to it as well. A
+    /// recording does not become longer by that.
+    beyond: Option<i64>,
 }
 
 impl Slots {
@@ -136,25 +77,24 @@ impl Slots {
             period_ns: limits.period_ns,
             known: Vec::with_capacity(frames.len()),
             uncertain: Vec::new(),
+            beyond: None,
         };
-        let mut previous: Option<usize> = None;
-        for (index, reading) in readings.iter().enumerate() {
-            if !reading.is_anchor {
-                continue;
+        let camera = Camera { frames, readings };
+        let anchors = camera.anchors();
+        let (Some(&first), Some(&last)) = (anchors.first(), anchors.last()) else {
+            if !frames.is_empty() {
+                // The frames can be early or late by any number of periods.
+                slots.doubt(BEGINNING, END);
             }
-            match previous {
-                Some(previous) => slots.between(frames, readings, previous, index),
-                None => slots.before(frames, readings, index),
-            }
-            slots.know(readings, index, reading.slot);
-            previous = Some(index);
+            return slots;
+        };
+        slots.before(&camera, first);
+        for pair in anchors.windows(2) {
+            slots.know(&camera, pair[0], pair[0]..=pair[0]);
+            slots.between(&camera, pair[0], pair[1]);
         }
-        match previous {
-            Some(last) => slots.behind(frames, readings, last),
-            None if frames.is_empty() => {}
-            // The frames can be early or late by any number of periods.
-            None => slots.doubt(BEGINNING, END),
-        }
+        slots.know(&camera, last, last..=last);
+        slots.behind(&camera, last);
         slots
     }
 
@@ -164,13 +104,16 @@ impl Slots {
         let next = self
             .known
             .partition_point(|known| frames[known.frame].id < id);
-        let apart = |known: &Known| frames[known.frame].id.abs_diff(id) as i64;
+        let apart = |known: &Known| {
+            let apart = frames[known.frame].id.abs_diff(id);
+            i64::try_from(apart).unwrap_or(i64::MAX)
+        };
         let before = next.checked_sub(1).map(|index| &self.known[index]);
         let after = self.known.get(next);
-        let latest = after.map(|known| known.slot - apart(known));
+        let latest = after.map(|known| known.slot.saturating_sub(apart(known)));
         // It is equal to the latest one if the frame itself is known.
         let is_known = after.is_some_and(|known| frames[known.frame].id == id);
-        let earliest = before.map(|known| known.slot + apart(known));
+        let earliest = before.map(|known| known.slot.saturating_add(apart(known)));
         (if is_known { latest } else { earliest }, latest)
     }
 
@@ -183,14 +126,24 @@ impl Slots {
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
     }
 
-    fn know(&mut self, readings: &[Reading], frame: usize, slot: i64) {
-        let periods = (readings[frame].slot - slot) as f64;
-        self.known.push(Known {
-            frame,
-            slot,
-            phase_ns: readings[frame].phase_ns + periods * self.period_ns,
-            is_anchor: readings[frame].is_anchor,
-        });
+    /// The pulses, both ends of a range included, that can belong to frames without
+    /// a known one.
+    pub(super) fn uncertain(&self) -> impl Iterator<Item = (i64, i64)> {
+        let beyond = self.beyond.map(|pulse| (pulse, pulse));
+        self.uncertain.iter().copied().chain(beyond)
+    }
+
+    /// These frames and the anchor answered pulses without a skipped one between
+    /// them.
+    fn know(&mut self, camera: &Camera, anchor: usize, frames: RangeInclusive<usize>) {
+        for frame in frames {
+            let slot = camera.counted(anchor, frame);
+            self.known.push(Known {
+                frame,
+                slot,
+                phase_ns: camera.phase_ns(frame, slot, self.period_ns),
+            });
+        }
     }
 
     fn doubt(&mut self, from: i64, to: i64) {
@@ -199,56 +152,129 @@ impl Slots {
         }
     }
 
-    /// The frames before the first anchor. The first one can take the place of an
-    /// anchor if it is steady and clearly closer to one pulse than to any other.
-    fn before(&mut self, frames: &[Frame], readings: &[Reading], anchor: usize) {
-        if anchor == 0 {
-            return;
+    /// The frames before the first anchor.
+    fn before(&mut self, camera: &Camera, anchor: usize) {
+        let start = camera.first_with(anchor, 0, self.period_ns);
+        if start > 0 {
+            let end = camera.counted(anchor, start) - 1;
+            let first = camera.readings[0].slot.min(camera.counted(anchor, 0));
+            self.doubt(first, end);
+            self.doubt(BEGINNING, end);
         }
-        let end = readings[anchor].slot;
-        let count = |frame: usize| (frames[anchor].id - frames[frame].id) as i64;
-        let first = readings[0];
-        let is_clear = first.is_steady && first.phase_ns.abs() <= self.period_ns / 4.0;
-        if is_clear && first.slot == end - count(0) {
-            for frame in 0..anchor {
-                self.know(readings, frame, end - count(frame));
-            }
-            return;
+        if start < anchor {
+            self.know(camera, anchor, start..=anchor - 1);
         }
-        self.doubt(first.slot.min(end - count(0)), end - 1);
-        self.doubt(BEGINNING, end - 1);
     }
 
     /// The frames between two neighbouring anchors.
-    fn between(&mut self, frames: &[Frame], readings: &[Reading], from: usize, to: usize) {
-        if from + 1 == to {
+    fn between(&mut self, camera: &Camera, from: usize, to: usize) {
+        let (first, last) = (camera.readings[from].slot, camera.readings[to].slot);
+        if camera.counted(from, to) == last {
+            if from + 1 < to {
+                self.know(camera, from, from + 1..=to - 1);
+            }
             return;
         }
-        let (first, last) = (readings[from].slot, readings[to].slot);
-        let count = |frame: usize| (frames[frame].id - frames[from].id) as i64;
-        if last - first == count(to) {
-            for frame in from + 1..to {
-                self.know(readings, frame, first + count(frame));
-            }
-        } else {
+        let end = camera.last_with(from, to - 1, self.period_ns);
+        let start = camera.first_with(to, from + 1, self.period_ns);
+        if end >= start {
+            // The skipped pulse would be nowhere.
             self.doubt(first + 1, last - 1);
+            return;
+        }
+        if from < end {
+            self.know(camera, from, from + 1..=end);
+        }
+        if end + 1 < start {
+            self.doubt(camera.counted(from, end) + 1, camera.counted(to, start) - 1);
+        }
+        if start < to {
+            self.know(camera, to, start..=to - 1);
         }
     }
 
-    /// The frames after the last anchor. Each belongs to a pulse that is at least
-    /// as far away as its count and not later than its time.
-    fn behind(&mut self, frames: &[Frame], readings: &[Reading], last: usize) {
-        let anchor = readings[last].slot;
-        let mut end = anchor;
-        for frame in last + 1..frames.len() {
-            let earliest = anchor + (frames[frame].id - frames[last].id) as i64;
-            let latest = readings[frame].slot;
-            if latest <= earliest {
-                self.know(readings, frame, earliest);
-            } else {
-                self.doubt(end + 1, latest);
-            }
-            end = end.max(earliest).max(latest);
+    /// The frames after the last anchor.
+    fn behind(&mut self, camera: &Camera, anchor: usize) {
+        let last = camera.frames.len() - 1;
+        let end = camera.last_with(anchor, last, self.period_ns);
+        if anchor < end {
+            self.know(camera, anchor, anchor + 1..=end);
         }
+        if end < last {
+            let nearest = camera.readings[last].slot;
+            let latest = nearest.max(camera.counted(anchor, last));
+            self.doubt(camera.counted(anchor, end) + 1, latest);
+            let possible = camera.latest(last, self.period_ns);
+            self.beyond = (possible > latest).then_some(possible);
+        }
+    }
+}
+
+/// The frames of one camera against the pulses.
+struct Camera<'a> {
+    frames: &'a [Frame],
+    readings: &'a [Reading],
+}
+
+impl Camera<'_> {
+    /// The frames whose pulse is their nearest one. A camera cannot answer a pulse
+    /// that it skipped before, so a frame that says so is not one of them.
+    fn anchors(&self) -> Vec<usize> {
+        let mut anchors = Vec::new();
+        let mut fewest = i64::MAX;
+        for frame in (0..self.frames.len()).rev() {
+            let skipped = self.readings[frame].slot - self.apart(0, frame);
+            if self.readings[frame].is_anchor && skipped <= fewest {
+                fewest = skipped;
+                anchors.push(frame);
+            }
+        }
+        anchors.reverse();
+        anchors
+    }
+
+    /// Negative if `to` comes first.
+    fn apart(&self, from: usize, to: usize) -> i64 {
+        // They are never more than `MAX_CELLS` apart.
+        self.frames[to].id.wrapping_sub(self.frames[from].id) as i64
+    }
+
+    /// The pulse of a frame if none was skipped between the anchor and it.
+    fn counted(&self, anchor: usize, frame: usize) -> i64 {
+        self.readings[anchor].slot + self.apart(anchor, frame)
+    }
+
+    /// Distance from the expected time of this pulse.
+    fn phase_ns(&self, frame: usize, slot: i64, period_ns: f64) -> f64 {
+        let reading = self.readings[frame];
+        reading.phase_ns + (reading.slot - slot) as f64 * period_ns
+    }
+
+    /// How much later than the counted pulse the frame came, in periods.
+    fn lateness(&self, anchor: usize, frame: usize, period_ns: f64) -> f64 {
+        self.phase_ns(frame, self.counted(anchor, frame), period_ns) / period_ns
+    }
+
+    /// The last pulse that can have caused a frame. It can be any earlier one.
+    fn latest(&self, frame: usize, period_ns: f64) -> i64 {
+        let Reading { slot, phase_ns, .. } = self.readings[frame];
+        slot + (phase_ns / period_ns + EARLIEST).floor() as i64
+    }
+
+    /// The last frame up to `end` before which the camera skipped no pulse after
+    /// the anchor (step 3).
+    fn last_with(&self, anchor: usize, end: usize, period_ns: f64) -> usize {
+        let mut later = (anchor + 1..=end).rev();
+        let last = later.find(|&frame| self.lateness(anchor, frame, period_ns) <= NEAR);
+        last.unwrap_or(anchor)
+    }
+
+    /// The first frame from `start` on after which the camera skipped no pulse
+    /// before the anchor (step 4).
+    fn first_with(&self, anchor: usize, start: usize, period_ns: f64) -> usize {
+        let earlier = (start..anchor).rev().take_while(|&frame| {
+            self.apart(frame, frame + 1) == 1 && self.lateness(anchor, frame, period_ns) >= -NEAR
+        });
+        earlier.last().unwrap_or(anchor)
     }
 }

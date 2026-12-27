@@ -22,11 +22,18 @@ pub struct Camera {
     pub bits: u8,
     pub orientation: u32,
     pub exposure_us: f64,
+    /// The setting beside the images, which can be damaged.
+    pub stored_exposure_us: Option<f64>,
     /// Only the log of the session has it.
     pub readout_us: f64,
     pub first_id: u64,
     /// Samples that no compression makes smaller.
     pub is_noise: bool,
+    /// Observed, on receipt and in the segment. Not every file has them.
+    pub rates_hz: Option<[f64; 3]>,
+    pub drift_ppm: f64,
+    /// More than one image is read and decoded as a whole.
+    pub images_per_chunk: usize,
     pub frames: Vec<Frame>,
 }
 
@@ -38,6 +45,14 @@ pub struct Frame {
     pub late_ns: u64,
     /// It arrived damaged and has no image.
     pub is_lost: bool,
+    /// Nobody knows the number of this lost frame.
+    pub has_no_id: bool,
+    /// Bits of the stored timestamp that are not those of the clock.
+    pub flipped_bits: u64,
+    /// How much later the observation says that it arrived than its image does.
+    pub host_error_ns: i64,
+    /// Added to its number wherever the file has it.
+    pub id_error: u64,
 }
 
 #[derive(Clone)]
@@ -60,6 +75,10 @@ impl Camera {
             pulse,
             late_ns: 0,
             is_lost: false,
+            has_no_id: false,
+            flipped_bits: 0,
+            host_error_ns: 0,
+            id_error: 0,
         };
         Self {
             slot,
@@ -69,9 +88,13 @@ impl Camera {
             bits: 8,
             orientation: 0,
             exposure_us: 1000.0,
+            stored_exposure_us: None,
             readout_us: 2000.0,
             first_id: u64::from(slot) * 1000,
             is_noise: false,
+            rates_hz: None,
+            drift_ppm: 0.0,
+            images_per_chunk: 1,
             frames: pulses.into_iter().map(frame).collect(),
         }
     }
@@ -95,6 +118,11 @@ impl Camera {
         places
             .map(|(row, column)| self.sample(shade, frame, row, column))
             .collect()
+    }
+
+    /// Between two images, as the cameras of the recorder report it.
+    fn shortest_period_us(&self) -> f64 {
+        self.readout_us.max(self.exposure_us + 263.0)
     }
 
     fn time_ns(&self, frame: &Frame) -> u64 {
@@ -149,6 +177,7 @@ impl Recording {
                 "pixel_format": format!("Mono{}", camera.bits),
                 "exposure_us": camera.exposure_us,
                 "sensor_readout_time_us": camera.readout_us,
+                "maximum_acquisition_rate_hz": 1e6 / camera.shortest_period_us(),
             }}))).collect::<serde_json::Map<_, _>>(),
         });
         let request = json!({
@@ -264,6 +293,7 @@ impl Recording {
                 "hardware_id": camera.id,
                 "orientation_degrees": camera.orientation,
                 "roi": [0, 0, camera.width, camera.height],
+                "exposure_time_us": camera.exposure_us,
             });
             (format!("camera{}", camera.slot), settings)
         });
@@ -276,20 +306,30 @@ impl Recording {
         Value::Object(session).to_string()
     }
 
+    fn loss_source(&self) -> &'static str {
+        match self.clock {
+            "gentl-buffer-acquisition" => "cxp_framegrabber",
+            _ => "framegrabber_sdk",
+        }
+    }
+
     fn losses(&self) -> Vec<(String, Value)> {
         let mut losses = Vec::new();
+        let source = self.loss_source();
         for camera in &self.cameras {
             let frames = camera.frames.iter().enumerate();
-            for (index, _) in frames.filter(|(_, frame)| frame.is_lost) {
-                let (id, frame_id) = (&camera.id, camera.first_id + index as u64);
+            for (index, frame) in frames.filter(|(_, frame)| frame.is_lost) {
+                let id = &camera.id;
+                let frame_id = (!frame.has_no_id).then(|| camera.first_id + index as u64);
                 let entry = json!({
-                    "kind": "dropped_frame", "source": "framegrabber_sdk", "camera_id": id,
+                    "kind": "dropped_frame", "source": source, "camera_id": id,
                     "expected_position": index, "frame_id": frame_id,
                     "reported_by_transport": true,
                 });
+                let known = frame_id.map_or(String::new(), |id| format!("frame_id={id}; "));
                 let text = format!(
-                    "kind=dropped_frame; source=framegrabber_sdk; camera={id}; \
-                     expected_position={index}; frame_id={frame_id}; reported_by_transport=True"
+                    "kind=dropped_frame; source={source}; camera={id}; \
+                     expected_position={index}; {known}reported_by_transport=True"
                 );
                 losses.push((text, entry));
             }
@@ -321,7 +361,8 @@ impl Recording {
             .unwrap();
         settings.text("pixel_format", &format!("Mono{}", camera.bits));
         settings.number("bit_depth", i64::from(camera.bits));
-        settings.number("exposure_time_us", camera.exposure_us);
+        let exposure_us = camera.stored_exposure_us.unwrap_or(camera.exposure_us);
+        settings.number("exposure_time_us", exposure_us);
         for name in ["gain_db", "black_level", "gamma"] {
             settings.number(name, 1.0_f64);
         }
@@ -342,12 +383,18 @@ impl Recording {
         }
         timing.number("longest_interval_ns", PERIOD_NS as i64);
         timing.number("interval_stddev_ns", 0.0_f64);
-        timing.number("drift_ppm", 0.0_f64);
-        timing.boolean("sustained_drift", false);
+        timing.number("drift_ppm", camera.drift_ppm);
+        timing.boolean("sustained_drift", camera.drift_ppm != 0.0);
+        for (name, rate_hz) in ["observed", "receive", "segment"]
+            .iter()
+            .zip(camera.rates_hz.into_iter().flatten())
+        {
+            timing.number(&format!("{name}_rate_hz"), rate_hz);
+        }
 
         let count = camera.frames.len();
         let accounting = group.create_group("accounting").unwrap();
-        accounting.text("source", "framegrabber_sdk");
+        accounting.text("source", self.loss_source());
         let lost = (count - stored.len()) as i64;
         for (name, value) in [
             ("accepted_frames", stored.len() as i64),
@@ -369,7 +416,10 @@ impl Recording {
             .map(|frame| camera.time_ns(frame))
             .collect();
         let received: Vec<_> = times.iter().map(|&time| time as i64).collect();
-        let ids: Vec<_> = (camera.first_id..).take(count).collect();
+        let ids: Vec<_> = (camera.first_id..)
+            .zip(&camera.frames)
+            .map(|(id, frame)| id + frame.id_error)
+            .collect();
         let id_source = match self.clock {
             "gentl-buffer-acquisition" => "gentl-delivery-counter",
             _ => "sdk-dma-number",
@@ -379,23 +429,34 @@ impl Recording {
             let id_type = text_type(id_source.len());
             column.set_attr_typed("source", id_type, bytes).unwrap();
         };
-        write_ids(&seen, &ids);
-        seen.column("timestamp_ns", &received);
+        let has_id: Vec<_> = camera.frames.iter().map(|frame| !frame.has_no_id).collect();
+        let seen_ids = ids.iter().zip(&has_id);
+        let seen_ids: Vec<_> = seen_ids
+            .map(|(&id, &has_id)| if has_id { id } else { 0 })
+            .collect();
+        write_ids(&seen, &seen_ids);
+        let observed = received.iter().zip(&camera.frames);
+        let observed: Vec<_> = observed
+            .map(|(time, frame)| time + frame.host_error_ns)
+            .collect();
+        seen.column("timestamp_ns", &observed);
         seen.column("received_timestamp_ns", &received);
-        seen.column("device_timestamp_ns", &times);
+        let stored_times = camera.frames.iter().zip(&times);
+        let stored_times: Vec<_> = stored_times
+            .map(|(frame, time)| time ^ frame.flipped_bits)
+            .collect();
+        seen.column("device_timestamp_ns", &stored_times);
         seen.column("raw_ticks", &times);
-        for name in [
-            "frame_id_available",
-            "device_timestamp_available",
-            "raw_ticks_available",
-        ] {
+        let has_id: Vec<_> = has_id.into_iter().map(HBool::from).collect();
+        seen.column("frame_id_available", &has_id);
+        for name in ["device_timestamp_available", "raw_ticks_available"] {
             seen.column(name, &vec![HBool::from(true); count]);
         }
         seen.column("tick_frequency_hz", &vec![1e9_f64; count]);
         let status = |frame: &Frame| if frame.is_lost { "dropped" } else { "accepted" };
         seen.dictionary("status", camera.frames.iter().map(status));
         for (name, value) in [
-            ("source", "framegrabber_sdk"),
+            ("source", self.loss_source()),
             ("clock_source", "host-monotonic"),
             ("device_clock_source", self.clock),
             ("device_clock_reason", ""),
@@ -418,10 +479,14 @@ impl Recording {
         convert: impl Fn(u16) -> T,
     ) {
         let (width, height) = (camera.width as u64, camera.height as u64);
+        let rows = match camera.images_per_chunk {
+            1 => height.min(256),
+            _ => height,
+        };
         let images = group
             .new_dataset::<T>()
             .shape([stored.len() as u64, height, width])
-            .chunk(&[1, height.min(256), width])
+            .chunk(&[camera.images_per_chunk as u64, rows, width])
             .filter_pipeline(checksums())
             .create("images")
             .unwrap();
@@ -452,22 +517,6 @@ fn text_type(bytes: usize) -> DatatypeMessage {
         size: bytes as u32,
         padding: 1,
         charset: 1,
-    }
-}
-
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct Text([u8; 256]);
-
-// SAFETY: the type is an array of bytes without padding, all bytes are valid, and
-// the datatype describes all of them.
-unsafe impl H5Type for Text {
-    fn hdf5_type() -> DatatypeMessage {
-        text_type(256)
-    }
-
-    fn element_size() -> usize {
-        256
     }
 }
 
@@ -504,12 +553,20 @@ impl Write for H5Group {
     }
 
     fn texts(&self, name: &str, values: &[&str]) {
-        let texts = values.iter().map(|value| {
-            let mut text = [0; 256];
-            text[..value.len()].copy_from_slice(value.as_bytes());
-            Text(text)
-        });
-        self.column(name, &texts.collect::<Vec<_>>());
+        let size = values
+            .iter()
+            .map(|value| value.len())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let mut bytes = Vec::new();
+        for (row, value) in values.iter().enumerate() {
+            bytes.extend(value.as_bytes());
+            bytes.resize((row + 1) * size, 0);
+        }
+        let column = self.new_dataset::<u8>().datatype(text_type(size));
+        let column = column.shape([values.len() as u64]).create(name).unwrap();
+        column.write_raw_bytes(&bytes).unwrap();
     }
 
     fn dictionary<'a>(&self, name: &str, values: impl Iterator<Item = &'a str>) {

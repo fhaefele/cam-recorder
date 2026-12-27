@@ -4,13 +4,14 @@ use crate::{
     edit::{CAMERA_1, CAMERA_3, Copy, Edit, Images},
     reading::{first_camera, sample, second_camera, timeline},
 };
-use cam_recorder_recording::{Playback, Samples};
+use cam_recorder_recording::{Playback, Samples, report::Report};
 
-/// Where the entries of the chunk index of a camera start. An entry has the
-/// stored size, the skipped filters, four offsets in the dataset and the
-/// address of the chunk.
+/// An entry of a chunk index has the stored size, the skipped filters, four
+/// offsets in the dataset and the address of the chunk.
+const ENTRY_BYTES: usize = 48;
+
+/// Where the entries of a camera start.
 fn index_entries(bytes: &[u8], lines: u64) -> Vec<usize> {
-    const ENTRY_BYTES: usize = 48;
     let is_index = |&node: &usize| {
         let second = node + 24 + ENTRY_BYTES;
         bytes[node..].starts_with(b"TREE\x01") && {
@@ -25,8 +26,17 @@ fn index_entries(bytes: &[u8], lines: u64) -> Vec<usize> {
     entries.collect()
 }
 
-fn first_camera_entries(bytes: &[u8]) -> Vec<usize> {
+pub fn first_camera_entries(bytes: &[u8]) -> Vec<usize> {
     index_entries(bytes, 0)
+}
+
+/// Where a chunk of the first camera is, which has one for every image.
+#[cfg(unix)]
+pub fn first_camera_chunk(bytes: &[u8], image: usize) -> std::ops::Range<usize> {
+    let entry = first_camera_entries(bytes)[image];
+    let stored = u32::from_le_bytes(bytes[entry..][..4].try_into().unwrap()) as usize;
+    let address = u64::from_le_bytes(bytes[entry + 40..][..8].try_into().unwrap()) as usize;
+    address..address + stored
 }
 
 /// Its images have two chunks of 256 and 44 lines.
@@ -34,7 +44,7 @@ fn second_camera_entries(bytes: &[u8]) -> Vec<usize> {
     index_entries(bytes, 256)
 }
 
-fn is_refused(copy: &Copy, problem: &str) {
+pub fn is_refused(copy: &Copy, problem: &str) {
     let recording = copy.open();
     let problems = copy.problems();
     assert!(problems.iter().any(|p| p == problem), "{problems:#?}");
@@ -74,6 +84,24 @@ fn a_flipped_bit_in_the_index_never_shows_another_image() {
     );
 }
 
+/// Its checksum is right, but it is not the image that was asked for.
+#[test]
+fn an_image_that_is_in_the_file_twice_is_never_returned() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let entries = first_camera_entries(bytes);
+        bytes.copy_within(entries[0] + 40..entries[0] + 48, entries[2] + 40);
+    });
+    let recording = copy.open();
+    assert!(matches!(recording.playback(), Playback::Refused(_)));
+    for camera in 0..2 {
+        for image in 0..5 {
+            let error = recording.read_image(camera, image).unwrap_err();
+            let problem = "/Video: two images share a part of the file";
+            assert_eq!(error.to_string(), problem);
+        }
+    }
+}
+
 /// Every single bit of two neighbours in both indexes. Either all images are
 /// right, or no image is shown.
 #[test]
@@ -91,10 +119,7 @@ fn no_flipped_bit_in_an_index_changes_an_image_unnoticed() {
         bytes[bit / 8] ^= 1 << (bit % 8);
         std::fs::write(&copy.path, bytes).unwrap();
         let recording = copy.open();
-        if !matches!(recording.playback(), Playback::Ready(_)) {
-            continue;
-        }
-        unchanged += 1;
+        unchanged += usize::from(matches!(recording.playback(), Playback::Ready(_)));
         for frame in 0..5 {
             for (camera, expected) in [first_camera(frame), second_camera(frame)]
                 .into_iter()
@@ -110,27 +135,98 @@ fn no_flipped_bit_in_an_index_changes_an_image_unnoticed() {
     assert!(unchanged > 0);
 }
 
-#[test]
-fn an_image_that_was_never_written_is_missing_and_not_black() {
-    let one_chunk = Copy::of("valid.h5").patch(|bytes| {
-        let last = *second_camera_entries(bytes).last().unwrap();
-        let node = last - 9 * 48 - 24;
-        bytes[node + 6] -= 1;
-    });
-    is_refused(
-        &one_chunk,
-        "/Video/Camera_3/images: image 4 or a part of it was never written",
-    );
+const NEVER_WRITTEN: &str = "counted from 0, or a part of it was never written";
 
-    let all = Copy::of("valid.h5").edit(|root| {
-        let layout = Images::new([5, 5, 7], [1, 5, 7], false);
+/// Takes the entry of one chunk out of the index.
+fn without_chunk(bytes: &mut [u8], entries: &[usize], removed: usize) {
+    let (Some(&first), Some(&last)) = (entries.first(), entries.last()) else {
+        panic!("no entries");
+    };
+    // A key without a chunk follows the last entry.
+    let end = last + 2 * ENTRY_BYTES - 8;
+    bytes.copy_within(entries[removed] + ENTRY_BYTES..end, entries[removed]);
+    bytes[first - 24 + 6] -= 1;
+}
+
+#[test]
+fn an_image_that_was_never_written_fails_alone() {
+    for name in ["valid.h5", "dropped-frame.h5"] {
+        for missing in 0..5 {
+            let copy = Copy::of(name).patch(|bytes| {
+                let entries = first_camera_entries(bytes);
+                without_chunk(bytes, &entries, missing);
+            });
+            let problem = format!("stored image {missing}, {NEVER_WRITTEN}");
+            assert_eq!(
+                copy.problems(),
+                [format!("/Video/Camera_1/images: {problem}")]
+            );
+            assert!(Report::new(&copy.path).has_errors());
+
+            let recording = copy.open();
+            for position in 0..5 {
+                let read = |camera| {
+                    let image = timeline(&recording).image(camera, position)?;
+                    Some(recording.read_image(camera, image))
+                };
+                let position = position as usize;
+                let first = read(0).unwrap();
+                if position == missing {
+                    assert_eq!(first.unwrap_err().to_string(), problem);
+                } else {
+                    assert_eq!(first.unwrap(), first_camera(position));
+                }
+                if let Some(second) = read(1) {
+                    assert_eq!(second.unwrap(), second_camera(position));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_image_that_was_partly_written_is_missing() {
+    for part in [6, 7] {
+        let copy = Copy::of("valid.h5").patch(|bytes| {
+            let entries = second_camera_entries(bytes);
+            without_chunk(bytes, &entries, part);
+        });
+        let problem = format!("stored image 3, {NEVER_WRITTEN}");
+        assert_eq!(
+            copy.problems(),
+            [format!("/Video/Camera_3/images: {problem}")]
+        );
+        let recording = copy.open();
+        for frame in 0..5 {
+            let image = recording.read_image(1, frame as u64);
+            if frame == 3 {
+                assert_eq!(image.unwrap_err().to_string(), problem);
+            } else {
+                assert_eq!(image.unwrap(), second_camera(frame));
+            }
+        }
+    }
+}
+
+/// Such images look black in other readers.
+#[test]
+fn images_of_which_nothing_was_written_all_fail() {
+    let never_written = Copy::of("valid.h5").edit(|root| {
+        let layout = Images::new([5, 5, 7], [1, 5, 7], 1);
         root.at(CAMERA_1).images(&layout);
     });
-    is_refused(
-        &all,
-        "/Video/Camera_1/images: image 0 or a part of it was never written",
+    assert_eq!(
+        never_written.problems(),
+        [
+            "/Video/Camera_1/images: stored images 0-4, counted from 0, or parts of them were never written"
+        ]
     );
-    assert!(all.open().read_image(0, 3).is_err());
+    let recording = never_written.open();
+    for frame in 0..5 {
+        assert!(recording.read_image(0, frame as u64).is_err());
+        let second = recording.read_image(1, frame as u64).unwrap();
+        assert_eq!(second, second_camera(frame));
+    }
 
     let without_chunks = Copy::of("valid.h5").edit(|root| {
         let camera = root.at(CAMERA_1);
@@ -144,6 +240,85 @@ fn an_image_that_was_never_written_is_missing_and_not_black() {
     );
 }
 
+#[test]
+fn a_missing_chunk_can_belong_to_several_images() {
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let layout = Images::new([5, 5, 7], [2, 5, 7], 1);
+        let images = root.at(CAMERA_1).images(&layout);
+        let second = &first_camera_samples()[2 * 35..4 * 35];
+        images.write_chunk_at(&[1, 0, 0], second).unwrap();
+    });
+    assert_eq!(
+        copy.problems(),
+        [
+            "/Video/Camera_1/images: stored images 0-1, 4, counted from 0, or parts of them were never written"
+        ]
+    );
+    let recording = copy.open();
+    for frame in 0..5 {
+        let image = recording.read_image(0, frame as u64);
+        let expected = [2, 3].contains(&frame).then(|| first_camera(frame));
+        assert_eq!(image.ok(), expected);
+    }
+}
+
+/// The limit is for all cameras together. A list that turns out to be damaged
+/// at its end took as long as a good one.
+#[test]
+fn chunks_of_all_cameras_are_counted() {
+    let with = |write_last: bool| {
+        Copy::of("valid.h5").edit(|root| {
+            let layout = Images::new([1024, 64, 64], [1, 1, 1], 1);
+            let images = root.at(CAMERA_1).images(&layout);
+            if write_last {
+                images.write_chunk_at(&[1023, 63, 63], &[1]).unwrap();
+            }
+        })
+    };
+    let never_written = with(false);
+    let damaged = with(true).patch(|bytes| {
+        // The skipped filters of the last chunk.
+        let offsets = [1023_u64, 63, 63, 0].map(u64::to_le_bytes).concat();
+        let entry = bytes.windows(32).position(|part| part == offsets);
+        bytes[entry.unwrap() - 4] = 1;
+    });
+    let of_first = [
+        "stored images 0-1023, counted from 0, or parts of them were never written",
+        "a chunk was stored without all of its filters",
+    ];
+    for (copy, of_first) in [never_written, damaged].into_iter().zip(of_first) {
+        is_refused(&copy, &format!("/Video/Camera_1/images: {of_first}"));
+        let of_second = "/Video/Camera_3/images: the images have too many chunks";
+        is_refused(&copy, of_second);
+    }
+}
+
+/// A chunk of zeros has the checksum zero, and an index has many zeros.
+#[test]
+fn an_index_does_not_become_an_image() {
+    let small_chunks = || {
+        Copy::of("valid.h5").edit(|root| {
+            let layout = Images::new([5, 5, 7], [1, 1, 7], 1);
+            let images = root.at(CAMERA_1).images(&layout);
+            images.write_raw_bytes(&first_camera_samples()).unwrap();
+        })
+    };
+    assert_eq!(small_chunks().problems(), [""; 0]);
+    // The offsets of the first chunk, and what is left of the block after the 25
+    // chunks.
+    for place in [4, 30 * ENTRY_BYTES] {
+        let copy = small_chunks().patch(|bytes| {
+            let entry = index_entries(bytes, 1)[0];
+            assert_eq!(bytes[entry + place..][..11], [0; 11]);
+            let address = (entry + place) as u64;
+            bytes[entry + 40..][..8].copy_from_slice(&address.to_le_bytes());
+        });
+        let problem = "/Video: an image shares a part of the file with an index of images";
+        is_refused(&copy, problem);
+        assert!(copy.open().read_image(0, 0).is_err());
+    }
+}
+
 fn first_camera_samples() -> Vec<u8> {
     let samples = (0..5 * 5 * 7).map(|i| sample(0, i / 35, i % 35 / 7, i % 7, 8) as u8);
     samples.collect()
@@ -154,7 +329,7 @@ fn first_camera_samples() -> Vec<u8> {
 #[test]
 fn images_without_checksums_are_refused() {
     let copy = Copy::of("valid.h5").edit(|root| {
-        let mut layout = Images::new([5, 5, 7], [1, 5, 7], false);
+        let mut layout = Images::new([5, 5, 7], [1, 5, 7], 1);
         layout.filters.pop();
         root.at(CAMERA_1)
             .images(&layout)
@@ -171,7 +346,7 @@ fn images_without_checksums_are_refused() {
 #[test]
 fn chunks_can_have_several_images_and_parts_of_lines() {
     let copy = Copy::of("valid.h5").edit(|root| {
-        let layout = Images::new([5, 5, 7], [2, 3, 4], false);
+        let layout = Images::new([5, 5, 7], [2, 3, 4], 1);
         root.at(CAMERA_1)
             .images(&layout)
             .write_raw_bytes(&first_camera_samples())
@@ -179,32 +354,60 @@ fn chunks_can_have_several_images_and_parts_of_lines() {
     });
     assert_eq!(copy.problems(), [""; 0]);
     let recording = copy.open();
+    assert_eq!(recording.chunk_bytes(0), Some(2 * 3 * 4));
+    assert_eq!(recording.chunk_bytes(2), None);
     for frame in 0..5 {
         let image = recording.read_image(0, frame as u64).unwrap();
         assert_eq!(image, first_camera(frame));
     }
 }
 
+/// No checksum covers the type of the samples, and these are so dark that both
+/// orders of their bytes give 12 bits.
 #[test]
-fn samples_with_the_high_byte_first_are_read_as_such() {
-    let copy = Copy::of("valid.h5").edit(|root| {
-        let samples = (0..5 * 300 * 4)
-            .map(|i| sample(1, i / 1200, i % 1200 / 4, i % 4, 12))
-            .flat_map(u16::to_be_bytes);
-        let layout = Images::new([5, 300, 4], [1, 256, 4], true);
-        root.at(CAMERA_3)
-            .images(&layout)
-            .write_raw_bytes(&samples.collect::<Vec<_>>())
+fn a_changed_byte_order_does_not_change_the_samples() {
+    let copy = Copy::of("bare.h5");
+    let dark = |value: u16| (value % 15) + 1;
+    let first = (0..6).map(|i| dark(sample(0, 0, i / 3, i % 3, 12)));
+    let first = Samples::Sixteen(first.collect());
+    assert_eq!(copy.open().read_image(0, 0).unwrap(), first);
+    let copy = copy.patch(|bytes| {
+        // An unsigned number of two bytes, all of them used.
+        let datatype = [0x10, 0, 0, 0, 2, 0, 0, 0, 0, 0, 16, 0];
+        let mut parts = bytes.windows(datatype.len());
+        let datatype = parts.position(|part| part == datatype).unwrap();
+        bytes[datatype + 1] ^= 1;
+    });
+    is_refused(
+        &copy,
+        "/Video/Camera_1/images: unsupported native grayscale pixel dtype",
+    );
+    assert!(copy.open().read_image(0, 0).is_err());
+}
+
+/// The Python recorder takes every chunk that fits into an image.
+#[test]
+fn a_chunk_can_be_a_single_sample() {
+    let samples: Vec<_> = (0..3 * 65 * 65).map(|i| (i % 251) as u8).collect();
+    let copy = Copy::of("bare.h5").edit(|root| {
+        let layout = Images::new([3, 65, 65], [1, 1, 1], 1);
+        let camera = root.at(CAMERA_1);
+        camera.images(&layout).write_raw_bytes(&samples).unwrap();
+        let settings = camera.at("settings");
+        settings.text("pixel_format", "Mono8");
+        settings.number("bit_depth", 8);
+        settings
+            .set_attr_array_numeric("roi", &[16_i64, 8, 65, 65])
+            .unwrap();
+        settings
+            .set_attr_array_numeric("image_shape", &[65_i64, 65])
             .unwrap();
     });
     assert_eq!(copy.problems(), [""; 0]);
     let recording = copy.open();
-    let images = recording.contents().cameras[1].stored_images.as_ref();
-    assert_eq!(images.unwrap().sample_type, ">u2");
-    for position in 0..5 {
-        let image = timeline(&recording).image(1, position).unwrap();
-        let samples = recording.read_image(1, image).unwrap();
-        assert_eq!(samples, second_camera(position as usize));
+    for (image, expected) in (0..).zip(samples.chunks(65 * 65)) {
+        let read = recording.read_image(0, image).unwrap();
+        assert_eq!(read, Samples::Eight(expected.to_vec()));
     }
 }
 
@@ -213,7 +416,7 @@ fn samples_with_the_high_byte_first_are_read_as_such() {
 fn samples_above_the_bit_depth_are_refused() {
     let with = |samples: Vec<u8>| {
         Copy::of("valid.h5").edit(|root| {
-            let layout = Images::new([5, 300, 4], [1, 256, 4], true);
+            let layout = Images::new([5, 300, 4], [1, 256, 4], 2);
             root.at(CAMERA_3)
                 .images(&layout)
                 .write_raw_bytes(&samples)
@@ -221,9 +424,9 @@ fn samples_above_the_bit_depth_are_refused() {
         })
     };
     let samples = (0..5 * 300 * 4).map(|i| sample(1, i / 1200, i % 1200 / 4, i % 4, 12));
-    let swapped = with(samples.flat_map(u16::to_le_bytes).collect());
+    let swapped = with(samples.flat_map(u16::to_be_bytes).collect());
     let mut one_sample = vec![0; 5 * 300 * 4 * 2];
-    one_sample[2 * 1200 * 2 + 1198 * 2] = 0x10;
+    one_sample[2 * 1200 * 2 + 1198 * 2 + 1] = 0x10;
     let one_sample = with(one_sample);
     for copy in [swapped, one_sample] {
         let error = copy.open().read_image(1, 2).unwrap_err();
@@ -234,7 +437,7 @@ fn samples_above_the_bit_depth_are_refused() {
     }
 
     let mut largest = vec![0; 5 * 300 * 4 * 2];
-    largest[..2].copy_from_slice(&4095_u16.to_be_bytes());
+    largest[..2].copy_from_slice(&4095_u16.to_le_bytes());
     let Samples::Sixteen(samples) = with(largest).open().read_image(1, 0).unwrap() else {
         panic!("one byte per sample");
     };
@@ -250,6 +453,6 @@ fn an_image_needs_the_pixel_format_that_was_stored() {
     let error = copy.open().read_image(1, 0).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "the pixel format does not match the stored samples"
+        "Camera_3: image shape/pixel format contradict camera settings"
     );
 }

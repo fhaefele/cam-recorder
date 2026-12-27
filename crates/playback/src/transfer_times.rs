@@ -7,6 +7,8 @@ use crate::{
 use cam_recorder_recording::{Camera, Contents, ObservedFrame, Recording};
 use std::path::Path;
 
+const NO_CLOCK: &str = "recording has no compatible frame grabber timestamp evidence";
+
 /// A clock that stamps the transfers of all cameras.
 #[derive(Clone, Copy, PartialEq)]
 enum Clock {
@@ -33,13 +35,33 @@ impl Clock {
     }
 }
 
+/// The frames of each camera as the recorder saw them arrive.
+pub(crate) type Observed = Vec<Result<Vec<ObservedFrame>, String>>;
+
+pub(crate) fn observed(recording: &Recording) -> Observed {
+    let cameras = recording.contents().cameras.iter().enumerate();
+    let observed = |(index, camera)| {
+        let clock = Clock::of(camera).ok_or(NO_CLOCK)?;
+        recording.observed_frames(index, clock.name())
+    };
+    cameras.map(observed).collect()
+}
+
 /// The frames of all cameras with times that are equal for the same pulse.
 ///
 /// A transfer ends when the sensor was exposed and read out. Cameras that
 /// received the same pulse therefore differ by the difference of these times.
 /// Without them the images could be paired one pulse off and look right, so they
-/// are never guessed.
-pub(crate) fn comparable(recording: &Recording, path: &Path) -> Result<Vec<CameraFrames>, String> {
+/// are never guessed. For the same reason, nothing is proven with a file that
+/// contradicts itself about its frames.
+pub(crate) fn comparable(
+    recording: &Recording,
+    observed: &Observed,
+    path: &Path,
+) -> Result<Vec<CameraFrames>, String> {
+    if let Some(finding) = recording.findings().against_frames() {
+        return Err(finding.to_string());
+    }
     let contents = recording.contents();
     let clock = common_clock(contents)?;
     let delays = delays_ns(contents, &session_log::readout_times_us(path, contents)?)?;
@@ -51,13 +73,13 @@ pub(crate) fn comparable(recording: &Recording, path: &Path) -> Result<Vec<Camer
         );
     }
     let mut cameras = Vec::new();
-    for (index, (camera, delay)) in contents.cameras.iter().zip(delays).enumerate() {
-        let observed = recording.observed_frames(index, clock.name());
+    for ((camera, observed), delay) in contents.cameras.iter().zip(observed).zip(delays) {
+        let observed = observed.as_deref().map_err(Clone::clone);
         let frames = observed.and_then(|observed| {
-            let frames = frames(&observed, delay)?;
-            let trigger_id = trigger_id(contents, camera)?;
-            check_window(contents, &frames, trigger_id)?;
-            Ok(CameraFrames { frames, trigger_id })
+            Ok(CameraFrames {
+                frames: frames(observed, delay)?,
+                trigger_id: trigger_id(contents, camera, observed)?,
+            })
         });
         cameras.push(frames.map_err(|problem| format!("{}: {problem}", camera.name))?);
     }
@@ -69,7 +91,7 @@ fn common_clock(contents: &Contents) -> Result<Clock, String> {
     let first = clocks.next().flatten();
     first
         .filter(|_| clocks.all(|clock| clock == first))
-        .ok_or_else(|| "recording has no compatible frame grabber timestamp evidence".into())
+        .ok_or_else(|| NO_CLOCK.into())
 }
 
 /// From the pulse to the end of the transfer, except for what is the same for
@@ -113,33 +135,48 @@ fn frames(observed: &[ObservedFrame], delay_ns: i64) -> Result<Vec<Frame>, Strin
     Ok(frames)
 }
 
-/// The boundary is the last frame before the trigger.
-fn trigger_id(contents: &Contents, camera: &Camera) -> Result<u64, String> {
-    let find = || {
-        let trigger = contents.trigger.as_ref()?;
-        let cameras = trigger.boundary_cameras.as_ref()?;
-        let index = cameras
-            .iter()
-            .position(|id| Some(id) == camera.hardware_id.as_ref())?;
-        trigger
-            .boundary_frame_ids
-            .as_ref()?
-            .get(index)?
-            .checked_add(1)
+/// The number of the first frame from the trigger on, or `None` if nothing proves
+/// it. Then the numbers of the positions could be wrong although the images belong
+/// together.
+///
+/// The recorder counts every frame that it waited for, also those that arrived
+/// without an image. The last of the frames that it was meant to have before the
+/// trigger is the boundary that it stored, whatever was lost before or after it.
+fn trigger_id(
+    contents: &Contents,
+    camera: &Camera,
+    observed: &[ObservedFrame],
+) -> Result<Option<u64>, String> {
+    let window = contents.configuration.window();
+    let window = window.ok_or("the recording window is unknown")?;
+    let Some(trigger_id) = after_boundary(contents, camera) else {
+        return Ok(None);
     };
-    find().ok_or_else(|| "the first frame after the request is unknown".into())
-}
-
-/// Without a loss, the recording starts exactly as many frames before the
-/// trigger as it was meant to. Otherwise the numbers of the positions could be
-/// wrong although the images belong together.
-fn check_window(contents: &Contents, frames: &[Frame], trigger_id: u64) -> Result<(), String> {
-    let before = frames
-        .first()
-        .and_then(|first| trigger_id.checked_sub(first.id));
-    let expected = contents.configuration.window().map(|window| window.pre);
-    if contents.valid() == Some(true) && before != expected {
+    let id = |place: u64| observed.get(usize::try_from(place).ok()?)?.frame_id;
+    let is_whole = observed.len() as u64 == window.frames();
+    let (is_proven, is_possible) = match window.pre.checked_sub(1).map(id) {
+        _ if !is_whole => (false, true),
+        Some(Some(last)) => {
+            let is_boundary = last.checked_add(1) == Some(trigger_id);
+            (is_boundary, is_boundary)
+        }
+        Some(None) => (false, true),
+        // Frames can be missing between the boundary and the first one.
+        None => id(0).map_or((false, true), |first| {
+            (first == trigger_id, first >= trigger_id)
+        }),
+    };
+    if !is_possible {
         return Err("the first frame after the request contradicts the recording window".into());
     }
-    Ok(())
+    Ok(is_proven.then_some(trigger_id))
+}
+
+/// The boundary is the last frame before the trigger.
+fn after_boundary(contents: &Contents, camera: &Camera) -> Option<u64> {
+    let trigger = contents.trigger.as_ref()?;
+    let mut cameras = trigger.boundary_cameras.as_ref()?.iter();
+    let index = cameras.position(|id| Some(id) == camera.hardware_id.as_ref())?;
+    let boundary = trigger.boundary_frame_ids.as_ref()?.get(index)?;
+    boundary.checked_add(1)
 }

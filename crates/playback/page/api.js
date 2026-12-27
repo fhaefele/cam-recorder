@@ -1,41 +1,60 @@
 // Requests to the viewer.
 
-import {decode, unpack} from '/shared/packet.js';
+import {byName, decodeAll, unpack} from '/shared/packet.js';
 
 const LONGEST_WAIT_MS = 10_000;
+/** Why a camera can have no image. */
+const GAPS = ['missing', 'uncertain', 'unreadable'];
 
 /** The answer as JSON. */
-export async function getJson(path, fields = {}, options = {}) {
-  const response = await request(path, fields, options);
+export async function getJson(path, fields = {}, {method, signal} = {}) {
+  const response = await request(path, fields, {method, signal: limited(signal)});
   return response.json();
 }
 
+/** What the viewer says about one recording. Fails if that is another one. */
+export function about({collection_id, recording_id}, answer) {
+  if (answer?.collection_id === collection_id && answer.recording_id === recording_id) return answer;
+  throw Error('the answer is about another recording');
+}
+
 /**
- * All images of one position, decoded. Fails unless the answer is about exactly
- * what was asked for.
+ * All images of one position, decoded, and which ones could not be read.
+ * `expected` says what has to come: the `cameras` with their names and sizes, the
+ * `reductions` of their images, and the place `triggerRelative` to the trigger.
+ * Fails unless all of the answer is about exactly what was asked for.
  */
-export async function getFrame(fields, signal) {
-  const response = await request('/api/frame', fields, {signal});
+export async function getFrame(fields, {cameras, reductions, triggerRelative}, wanted) {
+  const signal = limited(wanted);
+  const response = await request('/api/frame', {...fields, reduction: reductions.join()}, {signal});
   const {header, parts} = unpack(await response.arrayBuffer());
   for (const name of ['collection_id', 'recording_id', 'position', 'alignment']) {
     if (header[name] !== fields[name]) throw Error('the answer is about another image');
   }
-  const decoded = await Promise.allSettled(header.cameras.map(async ({state, image}) => {
-    if (state !== 'image') return null;
-    if (!parts[image]) throw Error('an image is missing in the answer');
-    return decode(parts[image]);
-  }));
-  const frame = {
-    position: header.position,
-    triggerRelative: header.trigger_relative,
-    cameras: header.cameras.map(({state}, index) => ({state, bitmap: decoded[index].value ?? null})),
-  };
-  const failed = decoded.find(({status}) => status === 'rejected');
-  if (failed || signal?.aborted) {
-    release(frame);
-    throw failed?.reason ?? signal.reason;
+  if (header.trigger_relative !== triggerRelative) {
+    throw Error('the trigger has moved since the recording was opened. Reload this page');
   }
-  return frame;
+  const answered = inOrder(header.cameras, cameras);
+  const images = answered.map(({state, image}, index) => {
+    const [{width, height}, reduction] = [cameras[index], reductions[index]];
+    return state !== 'image' ? null
+      : {part: parts[image], width: Math.ceil(width / reduction), height: Math.ceil(height / reduction)};
+  });
+  const bitmaps = await decodeAll(images, signal).catch(error => { throw explained(error, signal); });
+  return {
+    position: header.position,
+    reductions,
+    cameras: answered.map(({state}, index) => ({state, bitmap: bitmaps[index]})),
+    problem: answered.filter(({error}) => error).map(({name, error}) => `${name}: ${error}`).join('; '),
+  };
+}
+
+/** What the answer says about each of the cameras, whatever its order is. */
+function inOrder(answered, cameras) {
+  const found = byName(answered, cameras);
+  const isComplete = cameras.every(({name}) => ['image', ...GAPS].includes(found.get(name)?.state));
+  if (!isComplete) throw Error('the answer is about other cameras');
+  return cameras.map(({name}) => found.get(name));
 }
 
 /** Gives back the memory of images that are drawn or not wanted any more. */
@@ -43,20 +62,24 @@ export function release(frame) {
   for (const {bitmap} of frame.cameras) bitmap?.close();
 }
 
-/** Asks again for a while if the viewer is busy, for example with another tab. */
-async function request(path, fields, {method = 'GET', signal} = {}) {
+/** Ends also if everything together takes too long. */
+function limited(signal) {
   const timeout = AbortSignal.timeout(LONGEST_WAIT_MS);
-  const either = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+/** Asks again for a while if the viewer is busy, for example with another tab. */
+async function request(path, fields, {method = 'GET', signal}) {
   const url = `${path}?${new URLSearchParams(fields)}`;
   for (let pause = 40; ; pause = Math.min(2 * pause, 500)) {
     let response;
     try {
-      response = await fetch(url, {method, signal: either});
+      response = await fetch(url, {method, signal});
     } catch (error) {
       throw explained(error, signal);
     }
     if (response.ok) return whole(response, signal);
-    if (response.status !== 503 || either.aborted) {
+    if (response.status !== 503 || signal.aborted) {
       const {error} = await response.json().catch(() => ({}));
       throw Error(error ?? `the viewer answered with ${response.status}`);
     }
@@ -71,8 +94,8 @@ function whole(response, signal) {
 }
 
 function explained(error, signal) {
-  if (signal?.aborted) return signal.reason;
-  if (error.name === 'TimeoutError') return Error('no answer within 10 seconds');
+  if (signal.reason?.name === 'TimeoutError') return Error('no answer within 10 seconds');
+  if (signal.aborted) return signal.reason;
   if (error instanceof TypeError) return Error('the viewer does not answer, it may have been stopped');
   return error;
 }

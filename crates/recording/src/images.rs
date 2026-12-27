@@ -3,19 +3,25 @@
 //! This is deliberately not the code of an HDF5 library: the same code later
 //! proves that a recording was written correctly.
 
-use crate::container::{
-    ByteOrder, Chunk, Container, Dataset, Element, Filter, Storage, Unreadable, product,
+use crate::{
+    container::{Chunk, Container, Dataset, Element, Filter, Storage, Unreadable, product},
+    layout::MAX_IMAGE_BYTES,
 };
 use cam_recorder_model::PixelFormat;
 use flate2::bufread::ZlibDecoder;
-use std::{fmt, io::Read, sync::Arc};
+use std::{fmt, io::Read, ops::Range, sync::Arc};
 
-pub(crate) const MAX_FRAME_BYTES: u64 = 32 << 20;
 /// Work for one frame, which can be much more than the frame if it shares its
 /// chunks with others.
 const MAX_DECODED_BYTES: u64 = 64 << 20;
-const MAX_CHUNKS_PER_FRAME: u64 = 4096;
+/// Reading that many takes a second or two. Images of up to a million samples can
+/// have one in every chunk.
+const MAX_CHUNKS_PER_FRAME: u64 = 1 << 20;
+/// Of the compression.
+const MAX_LEVEL: u32 = 9;
 const CHECKSUM_BYTES: usize = 4;
+/// Of images one after the other that are missing.
+const MAX_NAMED_RUNS: usize = 16;
 
 /// The samples of one image, row by row from the top left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,31 +57,35 @@ impl From<&str> for FrameError {
 
 /// Images that can be read one at a time within fixed limits.
 ///
-/// This exists only if every chunk is in the file exactly once, with all of its
-/// filters. What is inside the chunks shows when an image is read.
+/// This exists only if every chunk that was written is in the file exactly once,
+/// with all of its filters. What is inside the chunks shows when an image is
+/// read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Images {
     pub(crate) rows: u64,
     pub(crate) height: u64,
     pub(crate) width: u64,
     pub(crate) sample_bytes: u8,
-    order: ByteOrder,
     /// Rows, height and width of a chunk.
     chunk: [u64; 3],
     filters: Vec<Filter>,
-    /// By image, then down, then across.
-    chunks: Arc<Vec<Chunk>>,
+    /// By image, then down, then across. `None` was never written.
+    chunks: Arc<Vec<Option<Chunk>>>,
+    /// Where the blocks of the index of the chunks are.
+    index: Arc<Vec<Range<u64>>>,
 }
 
 impl Images {
-    /// `limit` is the number of chunks that may be listed.
+    /// `chunks_left` is the number of chunks that may still be listed.
     pub(crate) fn find(
         container: &Container,
         dataset: &Dataset,
-        limit: u64,
+        chunks_left: &mut u64,
     ) -> Result<Self, Unreadable> {
         let mut images = Self::describe(dataset).map_err(Unreadable)?;
-        images.chunks = Arc::new(container.chunks(dataset, limit)?);
+        let listed = container.chunks(dataset, chunks_left)?;
+        images.chunks = Arc::new(listed.chunks);
+        images.index = Arc::new(listed.index);
         // Even data that does not get smaller only grows by a few bytes.
         let largest = images.chunk_bytes() + images.chunk_bytes() / 64 + 1024;
         if images.chunks().any(|chunk| {
@@ -87,8 +97,23 @@ impl Images {
         Ok(images)
     }
 
-    pub(crate) fn chunks(&self) -> impl ExactSizeIterator<Item = Chunk> {
-        self.chunks.iter().copied()
+    fn chunks(&self) -> impl Iterator<Item = Chunk> {
+        self.chunks.iter().copied().flatten()
+    }
+
+    /// Says which images cannot be read because they were never written.
+    pub(crate) fn missing(&self) -> Option<String> {
+        let [rows, ..] = self.chunk;
+        let layers = self.chunks.chunks(self.chunks_per_layer() as usize);
+        let layers = (0..).step_by(rows as usize).zip(layers);
+        let missing = layers.filter(|(_, chunks)| chunks.contains(&None));
+        name_missing(missing.map(|(start, _)| start..(start + rows).min(self.rows)))
+    }
+
+    /// A layer is as many images as a chunk is deep.
+    fn chunks_per_layer(&self) -> u64 {
+        let [_, height, width] = self.chunk;
+        self.height.div_ceil(height) * self.width.div_ceil(width)
     }
 
     /// The images as described in the file, before their chunks are known.
@@ -98,7 +123,6 @@ impl Images {
         };
         let Element::Unsigned {
             bytes: sample_bytes @ (1 | 2),
-            order,
         } = dataset.element
         else {
             return Err("unsupported native grayscale pixel dtype".into());
@@ -114,14 +138,14 @@ impl Images {
             height,
             width,
             sample_bytes,
-            order,
             chunk: shape[..]
                 .try_into()
                 .map_err(|_| "the image chunks do not have three dimensions")?,
             filters: filters.clone(),
             chunks: Arc::default(),
+            index: Arc::default(),
         };
-        if images.frame_bytes().is_none_or(|b| b > MAX_FRAME_BYTES) {
+        if images.frame_bytes().is_none_or(|b| b > MAX_IMAGE_BYTES) {
             return Err("an image is larger than 32 MiB".into());
         }
         images.check_chunks()?;
@@ -133,25 +157,32 @@ impl Images {
     }
 
     /// Uncompressed. The limits of [`Self::check_chunks`] keep this small.
-    fn chunk_bytes(&self) -> u64 {
+    pub(crate) fn chunk_bytes(&self) -> u64 {
         self.chunk.iter().product::<u64>() * u64::from(self.sample_bytes)
     }
 
     fn check_chunks(&self) -> Result<(), String> {
         let [rows, height, width] = self.chunk;
+        if height > self.height || width > self.width {
+            return Err("the image chunks are larger than an image".into());
+        }
         let chunks = product(&[self.height.div_ceil(height), self.width.div_ceil(width)]);
         let decoded = chunks
             .and_then(|chunks| product(&[chunks, rows, height, width, self.sample_bytes.into()]));
         if chunks.is_none_or(|chunks| chunks > MAX_CHUNKS_PER_FRAME)
             || decoded.is_none_or(|bytes| bytes > MAX_DECODED_BYTES)
         {
-            return Err("reading one image would take more than 64 MiB or 4096 chunks".into());
+            return Err("reading one image would take more than 64 MiB or 1048576 chunks".into());
         }
         for (index, filter) in self.filters.iter().enumerate() {
             match filter {
                 Filter::Shuffle { element_bytes }
                     if *element_bytes == u32::from(self.sample_bytes) => {}
-                Filter::Deflate { .. } | Filter::Fletcher32 => {}
+                Filter::Deflate { level } if level.is_none_or(|level| level <= MAX_LEVEL) => {}
+                Filter::Fletcher32 => {}
+                Filter::Deflate { .. } => {
+                    return Err("the images have an unknown compression level".into());
+                }
                 Filter::Shuffle { .. } => {
                     return Err("the images are shuffled with another sample size".into());
                 }
@@ -191,11 +222,12 @@ impl Images {
         let line_bytes = self.width as usize * sample_bytes;
         let plane_bytes = (height * width) as usize * sample_bytes;
         let (down, across) = (self.height.div_ceil(height), self.width.div_ceil(width));
-        let of_image = (row / rows * down * across) as usize;
+        let of_image = (row / rows * self.chunks_per_layer()) as usize;
         let mut chunks = self.chunks[of_image..].iter();
         let mut frame = vec![0; self.height as usize * line_bytes];
         for down in 0..down {
             for (across, &chunk) in (0..across).zip(&mut chunks) {
+                let chunk = chunk.ok_or_else(|| FrameError(never_written(row)))?;
                 let stored = container.read_chunk(chunk)?;
                 let chunk = undo_filters(stored, &self.filters, self.chunk_bytes() as usize)?;
                 let tile = Tile {
@@ -210,11 +242,8 @@ impl Images {
         if sample_bytes == 1 {
             return Ok(Samples::Eight(frame));
         }
-        let join = match self.order {
-            ByteOrder::Little => u16::from_le_bytes,
-            ByteOrder::Big => u16::from_be_bytes,
-        };
-        let samples: Vec<_> = frame.as_chunks().0.iter().map(|&pair| join(pair)).collect();
+        let pairs = frame.as_chunks().0.iter().copied();
+        let samples: Vec<_> = pairs.map(u16::from_le_bytes).collect();
         // Swapped bytes and other mistakes of a writer show here.
         if samples.iter().fold(0, |all, sample| all | sample) > format.max_sample() {
             return Err(FrameError(format!(
@@ -226,12 +255,82 @@ impl Images {
     }
 }
 
-/// No part of the file can belong to two places. Then a wrong address in an
-/// index shows even if a sound chunk lies there.
-pub(crate) fn are_separate<'a>(images: impl Iterator<Item = &'a Images>) -> bool {
-    let mut ranges: Vec<_> = images.flat_map(Images::chunks).map(Chunk::range).collect();
-    ranges.sort_unstable_by_key(|range| range.start);
-    ranges.windows(2).all(|pair| pair[0].end <= pair[1].start)
+/// The number is not a position, which counts lost frames too.
+fn never_written(row: u64) -> String {
+    format!("stored image {row}, counted from 0, or a part of it was never written")
+}
+
+/// Names images that are missing, which are in order.
+fn name_missing(images: impl Iterator<Item = Range<u64>>) -> Option<String> {
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    let mut and_others = "";
+    for next in images {
+        if let Some(run) = runs.last_mut()
+            && run.end == next.start
+        {
+            run.end = next.end;
+        } else if runs.len() < MAX_NAMED_RUNS {
+            runs.push(next);
+        } else {
+            and_others = " and others";
+            break;
+        }
+    }
+    if let [Range { start, end }] = runs[..]
+        && end - start == 1
+    {
+        return Some(never_written(start));
+    }
+    let names = runs.iter().map(|run| match run.end - 1 {
+        last if last == run.start => last.to_string(),
+        last => format!("{}-{last}", run.start),
+    });
+    let names = names.collect::<Vec<_>>().join(", ");
+    (!names.is_empty()).then(|| {
+        format!(
+            "stored images {names}{and_others}, counted from 0, or parts of them were never written"
+        )
+    })
+}
+
+/// No part of the file can belong to two places, and `others` are used by
+/// something else. Then a wrong address in an index shows even if a sound chunk
+/// lies there.
+pub(crate) fn check_separate<'a>(
+    images: impl Iterator<Item = &'a Images> + Clone,
+    others: impl Iterator<Item = Range<u64>>,
+) -> Result<(), Unreadable> {
+    let chunks = images.clone().flat_map(Images::chunks).map(Chunk::range);
+    let chunks = separate(chunks).ok_or("two images share a part of the file")?;
+    let indexes = images.flat_map(|images| images.index.iter().cloned());
+    let indexes = separate(indexes).ok_or("two indexes of images share a part of the file")?;
+    if indexes.iter().any(|index| has_part_of(&chunks, index)) {
+        return Err("an image shares a part of the file with an index of images".into());
+    }
+    for other in others {
+        if has_part_of(&chunks, &other) {
+            return Err("an image shares a part of the file with something else".into());
+        }
+        if has_part_of(&indexes, &other) {
+            return Err("an index of images shares a part of the file with something else".into());
+        }
+    }
+    Ok(())
+}
+
+/// The parts in their order, or `None` if two of them overlap.
+fn separate(parts: impl Iterator<Item = Range<u64>>) -> Option<Vec<Range<u64>>> {
+    let mut parts: Vec<_> = parts.collect();
+    parts.sort_unstable_by_key(|part| part.start);
+    let is_separate = parts.windows(2).all(|pair| pair[0].end <= pair[1].start);
+    is_separate.then_some(parts)
+}
+
+/// Whether one of the separate parts overlaps another one.
+fn has_part_of(parts: &[Range<u64>], other: &Range<u64>) -> bool {
+    let before = parts.partition_point(|part| part.end <= other.start);
+    let next = parts.get(before);
+    next.is_some_and(|part| part.start < other.end)
 }
 
 /// Where a chunk lies in the image. Distances along a line are in bytes.
@@ -440,10 +539,7 @@ mod tests {
 
     fn dataset(shape: [u64; 3], chunk: [u64; 3], filters: &[Filter]) -> Dataset {
         Dataset {
-            element: Element::Unsigned {
-                bytes: 2,
-                order: ByteOrder::Little,
-            },
+            element: Element::Unsigned { bytes: 2 },
             shape: shape.into(),
             storage: Storage::Chunked {
                 shape: chunk.into(),
@@ -454,6 +550,20 @@ mod tests {
     }
 
     #[test]
+    fn missing_images_are_named_once_and_not_without_end() {
+        let missing = |rows: &[u64]| name_missing(rows.iter().map(|&row| row..row + 1));
+        assert_eq!(missing(&[]), None);
+        let text = missing(&[0, 2, 3, 4, 6, 7]).unwrap();
+        let expected =
+            "stored images 0, 2-4, 6-7, counted from 0, or parts of them were never written";
+        assert_eq!(text, expected);
+        let every_second: Vec<_> = (0..100).map(|index| 2 * index).collect();
+        let text = missing(&every_second).unwrap();
+        let end = "28, 30 and others, counted from 0, or parts of them were never written";
+        assert!(text.ends_with(end), "{text}");
+    }
+
+    #[test]
     fn images_that_cost_too_much_or_cannot_be_decoded_are_refused_beforehand() {
         let refused = |shape, chunk, filters: &[Filter]| {
             Images::describe(&dataset(shape, chunk, filters)).is_err()
@@ -461,19 +571,23 @@ mod tests {
         assert!(!refused([3, 300, 4], [1, 256, 4], &ALL));
         assert!(!refused([u64::MAX, 4096, 4096], [1, 4096, 4096], &ALL));
         assert!(refused([3, 0, 4], [1, 1, 4], &ALL), "no pixels");
+        assert!(refused([3, 4, 4], [1, 5, 4], &ALL), "chunk height");
+        assert!(refused([3, 4, 4], [1, 4, 5], &ALL), "chunk width");
         assert!(refused([3, 4097, 4096], [1, 256, 4096], &ALL), "frame size");
         assert!(refused([3, u64::MAX, 4], [1, 256, 4], &ALL), "overflow");
         assert!(
             refused([3, 4096, 4096], [3, 4096, 4096], &ALL),
             "chunk rows"
         );
-        assert!(refused([3, 100, 100], [1, 1, 1], &ALL), "too many chunks");
+        assert!(!refused([3, 1024, 1024], [1, 1, 1], &ALL));
+        assert!(refused([3, 1024, 1025], [1, 1, 1], &ALL), "too many chunks");
         for filters in [
             vec![Filter::Lzf, Filter::Fletcher32],
             vec![Filter::Other(32001), Filter::Fletcher32],
             vec![Filter::Shuffle { element_bytes: 4 }, Filter::Fletcher32],
             vec![Filter::Shuffle { element_bytes: 0 }, Filter::Fletcher32],
             vec![Filter::Fletcher32, Filter::Fletcher32],
+            vec![Filter::Deflate { level: Some(10) }, Filter::Fletcher32],
             vec![],
             ALL[..2].to_vec(),
         ] {

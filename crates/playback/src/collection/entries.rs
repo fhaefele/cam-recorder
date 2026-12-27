@@ -1,7 +1,8 @@
 use crate::{
     clip::Clip,
-    file_state::{FileState, Identity},
+    identity::{AlignmentKey, ContentKey, FileIdentity},
 };
+use cam_recorder_recording::FileState;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -13,9 +14,11 @@ const MAX_OPEN: usize = 2;
 /// Further failures are only counted.
 const MAX_FAILURES: usize = 512;
 
+const MOVED: &str = "the file of this recording was deleted, moved or renamed";
 const REPLACED: &str = "another file has replaced this recording. It is listed as a new one";
+const REALIGNED: &str = "the images of this recording belong together differently since the log of its session changed. It is listed as a new one";
 
-/// Stands for one content of one file and is never used again.
+/// Stands for one content of one file with one alignment and is never used again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RecordingId(pub u64);
 
@@ -27,8 +30,8 @@ pub enum EntryState {
     /// content.
     Ready,
     Failed(String),
-    /// The file was deleted, changed or replaced. The entry is listed only as
-    /// long as the recording is open.
+    /// The file was deleted, moved away, changed or replaced. The entry is listed
+    /// only as long as the recording is open.
     Gone,
 }
 
@@ -36,7 +39,6 @@ pub enum EntryState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Overview {
     pub recordings: Vec<Listed>,
-    pub selected: Option<RecordingId>,
     pub omitted_failures: usize,
     pub directory_problem: Option<String>,
 }
@@ -53,7 +55,7 @@ pub struct Listed {
 pub(super) struct Found {
     path: PathBuf,
     /// Nothing if there is no file.
-    file: Option<(Identity, FileState)>,
+    file: Option<(FileIdentity, FileState)>,
 }
 
 impl Found {
@@ -62,13 +64,31 @@ impl Found {
         let metadata = path.metadata().ok();
         Self {
             path: path.into(),
-            file: metadata.map(|m| (Identity::of(path, &m), FileState::of(&m))),
+            file: metadata.map(|m| (FileIdentity::of(path, &m), FileState::of(&m))),
+        }
+    }
+
+    fn identity(&self) -> Option<&FileIdentity> {
+        self.file.as_ref().map(|(identity, _)| identity)
+    }
+
+    /// Whether this seems to be the same file, perhaps with another name.
+    fn seems_same_as(&self, before: &Self) -> bool {
+        match (&self.file, &before.file) {
+            (Some((identity, state)), Some((identity_before, before))) => {
+                identity == identity_before && (state == before || state.seems_renamed_from(before))
+            }
+            _ => false,
         }
     }
 }
 
 struct Entry {
     id: RecordingId,
+    /// What the ID stands for since the file could be opened for the first time.
+    content: Option<ContentKey>,
+    /// The only one that the ID had so far. It can come later, with the log.
+    alignment: Option<AlignmentKey>,
     file: Found,
     /// Stays listed if the file disappears.
     is_explicit: bool,
@@ -96,16 +116,10 @@ impl Entries {
         let mut identities = HashSet::new();
         for entry in present {
             paths.insert(entry.file.path.clone());
-            identities.extend(
-                entry
-                    .file
-                    .file
-                    .as_ref()
-                    .map(|(identity, _)| identity.clone()),
-            );
+            identities.extend(entry.file.identity().cloned());
         }
         for file in files {
-            let identity = file.file.as_ref().map(|(identity, _)| identity.clone());
+            let identity = file.identity().cloned();
             let is_new_file = identity.is_none_or(|identity| identities.insert(identity));
             if paths.insert(file.path.clone()) && is_new_file {
                 let entry = self.new_entry(file, is_explicit);
@@ -118,31 +132,54 @@ impl Entries {
     /// was not found does not exist.
     pub(super) fn update(&mut self, found: Vec<Found>, complete: bool) {
         let by_path: HashMap<_, _> = found.iter().map(|file| (&file.path, file)).collect();
-        for entry in std::mem::take(&mut self.all) {
+        let by_identity = found
+            .iter()
+            .filter_map(|file| Some((file.identity()?, file)));
+        let by_identity: HashMap<_, _> = by_identity.collect();
+        for mut entry in std::mem::take(&mut self.all) {
             let listed = by_path.get(&entry.file.path).copied();
+            let is_same =
+                |file: &&Found| entry.content.is_some() && file.seems_same_as(&entry.file);
+            let named = || by_identity.get(entry.file.identity()?).copied();
+            if let Some(same) = listed.filter(is_same).or_else(|| named().filter(is_same))
+                && (same.path != entry.file.path || entry.state == EntryState::Gone)
+            {
+                (entry.file, entry.state) = (same.clone(), EntryState::Ready);
+                self.all.push(entry);
+                continue;
+            }
             let file = match listed {
-                _ if entry.state == EntryState::Gone => None,
+                _ if entry.state == EntryState::Gone => {
+                    self.all.push(entry);
+                    continue;
+                }
                 // Somebody can have opened a newer file since the directory was
                 // read, so a difference is looked at again.
-                Some(listed) if listed.file == entry.file.file => None,
-                None if complete && !entry.is_explicit => {
+                Some(listed) if listed.file == entry.file.file => listed.clone(),
+                None if !entry.is_explicit && (complete || is_deleted(&entry.file.path)) => {
                     if self.is_open(entry.id) {
                         self.all.push(gone(entry));
                     }
                     continue;
                 }
-                _ => Some(Found::at(&entry.file.path)),
+                _ => Found::at(&entry.file.path),
             };
-            match file {
-                None => self.all.push(entry),
-                Some(file) => self.push_changed(entry, file),
-            }
+            self.push_changed(entry, file);
         }
         self.add(found.into_iter(), false);
     }
 
     pub(super) fn path(&self, id: RecordingId) -> Option<PathBuf> {
         Some(self.entry(id)?.file.path.clone())
+    }
+
+    /// Why there is no [`path`](Self::path).
+    pub(super) fn absence(&self, id: RecordingId) -> &'static str {
+        if (1..=self.last_id).contains(&id.0) {
+            "the file of this recording was deleted, moved or replaced"
+        } else {
+            "unknown recording selection"
+        }
     }
 
     pub(super) fn next_pending(&self) -> Option<(RecordingId, PathBuf)> {
@@ -158,9 +195,10 @@ impl Entries {
         &mut self,
         id: RecordingId,
         found: Found,
-        opened: Result<FileState, String>,
+        opened: Result<(FileState, ContentKey), String>,
     ) -> Result<(), String> {
         let before = found.file.as_ref().map(|(_, state)| *state);
+        let has_file = before.is_some();
         if let Some(index) = self.all.iter().position(|entry| entry.id == id)
             && self.all[index].state != EntryState::Gone
         {
@@ -170,15 +208,24 @@ impl Entries {
             }
             self.all.extend(others);
         }
+        let next_id = RecordingId(self.last_id + 1);
         let entry = self.all.iter_mut().find(|entry| entry.id == id);
         let entry = entry.filter(|entry| entry.state != EntryState::Gone);
         match (entry, opened) {
-            (Some(entry), Ok(state)) if Some(state) == before => {
+            (Some(entry), Ok((state, content))) if Some(state) == before => {
                 entry.state = EntryState::Ready;
-                Ok(())
+                let known = entry.content.replace(content);
+                if known.is_none_or(|known| known == content) {
+                    return Ok(());
+                }
+                // Somebody wrote to the file and hid it.
+                (entry.id, self.last_id) = (next_id, next_id.0);
+                entry.alignment = None;
+                Err(REPLACED.into())
             }
             // It stays pending and is tried again.
             (Some(_), Ok(_)) => Err("the file changed while it was opened".into()),
+            (Some(entry), Err(_)) if !has_file && entry.content.is_some() => Err(MOVED.into()),
             (Some(entry), Err(problem)) => {
                 if entry.state != EntryState::Ready {
                     entry.state = EntryState::Failed(problem.clone());
@@ -190,27 +237,56 @@ impl Entries {
         }
     }
 
+    /// Fails if somebody can know other positions of the images by this ID. Then
+    /// the recording gets a new one.
+    pub(super) fn align(
+        &mut self,
+        id: RecordingId,
+        alignment: Option<AlignmentKey>,
+    ) -> Result<(), String> {
+        let entry = self.all.iter_mut().find(|entry| entry.id == id);
+        let (Some(entry), Some(alignment)) = (entry, alignment) else {
+            return Ok(());
+        };
+        let known = entry.alignment.replace(alignment);
+        if known.is_none_or(|known| known == alignment) {
+            return Ok(());
+        }
+        self.last_id += 1;
+        entry.id = RecordingId(self.last_id);
+        self.close(id);
+        Err(REALIGNED.into())
+    }
+
     /// Compares an entry with the file at its path. An ID that somebody can know
     /// keeps its content, so other content gets a new one.
     fn push_changed(&mut self, mut entry: Entry, file: Found) {
-        if entry.file.file == file.file {
-            self.all.push(entry);
-        } else if entry.state == EntryState::Ready {
+        if entry.content.is_none() {
+            if entry.file.file != file.file {
+                (entry.file, entry.state) = (file, EntryState::Pending);
+            }
+        } else if file.file.is_none() {
+            // It can come back or be out of reach for a moment only.
+            entry.state = EntryState::Failed(MOVED.into());
+        } else if file.seems_same_as(&entry.file) {
+            // If the content is another one, opening it shows that.
+            (entry.file, entry.state) = (file, EntryState::Ready);
+        } else {
             let new = self.new_entry(file, entry.is_explicit);
             if self.is_open(entry.id) {
                 self.all.push(gone(entry));
             }
-            self.all.push(new);
-        } else {
-            (entry.file, entry.state) = (file, EntryState::Pending);
-            self.all.push(entry);
+            entry = new;
         }
+        self.all.push(entry);
     }
 
     fn new_entry(&mut self, file: Found, is_explicit: bool) -> Entry {
         self.last_id += 1;
         Entry {
             id: RecordingId(self.last_id),
+            content: None,
+            alignment: None,
             file,
             is_explicit,
             state: EntryState::Pending,
@@ -225,21 +301,37 @@ impl Entries {
         self.open.iter().any(|(open, _)| *open == id)
     }
 
-    /// The recording if it is open and nobody has written to it.
-    pub(super) fn open_clip(&mut self, id: RecordingId) -> Option<Arc<Clip>> {
-        let index = self.open.iter().position(|(open, _)| *open == id)?;
-        let (_, clip) = self.open.remove(index);
-        if clip.is_unchanged() {
-            self.open.push((id, Arc::clone(&clip)));
-            return Some(clip);
-        }
-        self.forget_closed();
-        None
+    /// The recording if it is open. Its file can have changed.
+    pub(super) fn open_clip(&self, id: RecordingId) -> Option<Arc<Clip>> {
+        let mut open = self.open.iter();
+        open.find(|(open, _)| *open == id)
+            .map(|(_, clip)| Arc::clone(clip))
     }
 
-    pub(super) fn keep_open(&mut self, id: RecordingId, clip: &Arc<Clip>) {
+    pub(super) fn close(&mut self, id: RecordingId) {
         self.open.retain(|(open, _)| *open != id);
-        self.open.push((id, Arc::clone(clip)));
+        self.forget_closed();
+    }
+
+    pub(super) fn keep_if_room(&mut self, id: RecordingId, clip: &Arc<Clip>) {
+        if self.open.len() < MAX_OPEN {
+            self.keep_open(id, clip);
+        }
+    }
+
+    /// Does nothing if the recording was closed and forgotten since it was opened.
+    /// If it is open already, that copy stays, because it can have been renewed,
+    /// unless only the other one is aligned.
+    pub(super) fn keep_open(&mut self, id: RecordingId, clip: &Arc<Clip>) {
+        if self.entry(id).is_none() {
+            return;
+        }
+        let open = self.open.iter().position(|(open, _)| *open == id);
+        let kept = open.map(|index| self.open.remove(index));
+        let kept =
+            kept.filter(|(_, open)| open.usual_order().is_some() || clip.usual_order().is_none());
+        self.open
+            .push(kept.unwrap_or_else(|| (id, Arc::clone(clip))));
         while self.open.len() > MAX_OPEN {
             let mut closable = self
                 .open
@@ -251,8 +343,7 @@ impl Entries {
         self.forget_closed();
     }
 
-    /// Replaces a recording by the same one with other positions if it is still
-    /// open.
+    /// Replaces a recording by the same one if it is still open.
     pub(super) fn renew(&mut self, id: RecordingId, clip: &Arc<Clip>) {
         if let Some((_, open)) = self.open.iter_mut().find(|(open, _)| *open == id) {
             *open = Arc::clone(clip);
@@ -263,7 +354,7 @@ impl Entries {
         let open: Vec<_> = self.open.iter().map(|(id, _)| *id).collect();
         self.all
             .retain(|entry| entry.state != EntryState::Gone || open.contains(&entry.id));
-        self.selected = self.selected.filter(|id| open.contains(id));
+        self.selected = self.selected.filter(|id| self.entry(*id).is_some());
     }
 
     pub(super) fn selected(&self) -> Option<RecordingId> {
@@ -294,16 +385,46 @@ impl Entries {
         });
         Overview {
             recordings: recordings.collect(),
-            selected: self.selected,
             omitted_failures: failures.saturating_sub(MAX_FAILURES),
             directory_problem: self.directory_problem.clone(),
         }
     }
 }
 
+/// A file that cannot be reached at the moment can still exist.
+fn is_deleted(path: &Path) -> bool {
+    path.try_exists().is_ok_and(|exists| !exists)
+}
+
 fn gone(entry: Entry) -> Entry {
     Entry {
         state: EntryState::Gone,
         ..entry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One directory below that cannot be read must not keep deleted files in the
+    /// list.
+    #[test]
+    fn deleted_files_disappear_even_if_not_everything_could_be_searched() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = ["deleted.h5", "named.h5", "unread.h5"].map(|name| directory.path().join(name));
+        for path in &paths {
+            std::fs::write(path, "").unwrap();
+        }
+        let [deleted, named, unread] = &paths;
+        let mut entries = Entries::default();
+        entries.add([Found::at(named)].into_iter(), true);
+        entries.add([deleted, unread].map(Found::at).into_iter(), false);
+        std::fs::remove_file(deleted).unwrap();
+        std::fs::remove_file(named).unwrap();
+        entries.update(Vec::new(), false);
+        let listed = entries.overview().recordings;
+        let listed: Vec<_> = listed.iter().map(|listed| &listed.path).collect();
+        assert_eq!(listed, [named, unread]);
     }
 }

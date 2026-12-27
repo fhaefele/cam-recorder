@@ -76,8 +76,13 @@ impl Chromium {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
+        self.resize_scaled(width, height, 1.0);
+    }
+
+    /// `scale` pixels of the screen for one of the page, as after zooming.
+    pub fn resize_scaled(&mut self, width: u32, height: u32, scale: f64) {
         let size = json!({
-            "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false,
+            "width": width, "height": height, "deviceScaleFactor": scale, "mobile": false,
         });
         self.call("Emulation.setDeviceMetricsOverride", size);
     }
@@ -168,6 +173,10 @@ impl Chromium {
             "Escape" => ("Escape", 27),
             "ArrowLeft" => ("ArrowLeft", 37),
             "ArrowRight" => ("ArrowRight", 39),
+            "a" => ("KeyA", 65),
+            "d" => ("KeyD", 68),
+            "s" => ("KeyS", 83),
+            "w" => ("KeyW", 87),
             _ => panic!("the number of {key} is not known here"),
         };
         for kind in ["keyDown", "keyUp"] {

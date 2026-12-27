@@ -43,7 +43,8 @@ pub struct Collection {
     id: String,
     watch: bool,
     entries: Arc<Mutex<Entries>>,
-    /// Held while a recording is opened, because that can take much memory.
+    /// Held while a recording is opened, because that can take much memory. A
+    /// recording that is open already does not wait for it.
     opening: Mutex<()>,
     wake: mpsc::SyncSender<()>,
 }
@@ -101,7 +102,8 @@ impl Collection {
         lock(&self.entries).selected()
     }
 
-    /// If this fails, the selection stays as it is.
+    /// If this fails, the selection stays as it is. Otherwise the recording stays
+    /// open until another one is selected.
     pub fn select(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
         let clip = self.clip_with_log(id)?;
         lock(&self.entries).select(id, &clip)?;
@@ -113,42 +115,59 @@ impl Collection {
     /// changes all the time, so this is not for every image.
     pub fn clip_with_log(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
         let clip = self.clip(id)?;
-        let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
         let path = lock(&self.entries).path(id);
-        let Some(aligned) = path.and_then(|path| clip.with_new_log(&path)) else {
+        let Some(path) = path.filter(|path| clip.has_new_log(path)) else {
             return Ok(clip);
         };
-        let clip = Arc::new(aligned);
-        lock(&self.entries).renew(id, &clip);
+        let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        let clip = Arc::new(clip.with_new_log(&path));
+        let mut entries = lock(&self.entries);
+        entries.align(id, clip.alignment())?;
+        entries.renew(id, &clip);
         Ok(clip)
     }
 
-    /// The recording with this ID, and never another one that has its name now.
+    /// The recording with this ID, and never another one that has its name now. It
+    /// stays open only if there is room for it, so that this closes no other one.
     pub fn clip(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
+        let open_clip = || lock(&self.entries).open_clip(id);
+        if let Some(clip) = open_clip().filter(|clip| clip.is_untouched()) {
+            return Ok(clip);
+        }
         let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
-        let path = {
-            let mut entries = lock(&self.entries);
-            if let Some(clip) = entries.open_clip(id) {
+        // Another request can have opened it in the meantime.
+        if let Some(clip) = open_clip() {
+            if clip.is_untouched() {
                 return Ok(clip);
             }
-            entries.path(id).ok_or("unknown recording selection")?
+            if let Some(same) = clip.again().map(Arc::new) {
+                lock(&self.entries).renew(id, &same);
+                return Ok(same);
+            }
+            lock(&self.entries).close(id);
+        }
+        let path = {
+            let entries = lock(&self.entries);
+            entries.path(id).ok_or_else(|| entries.absence(id))?
         };
         // From before the attempt, so that a change during it is noticed.
         let found = Found::at(&path);
         let opened = clip::check(&path).and_then(|checked| Clip::new(checked, &path));
         let clip = opened.map(Arc::new);
-        let file = clip.as_ref().map(|clip| clip.file()).map_err(String::clone);
+        let file = clip.as_ref().map(|clip| (clip.file(), clip.content()));
+        let file = file.map_err(String::clone);
         let mut entries = lock(&self.entries);
         entries.settle(id, found, file)?;
         let clip = clip?;
-        entries.keep_open(id, &clip);
+        entries.align(id, clip.alignment())?;
+        entries.keep_if_room(id, &clip);
         Ok(clip)
     }
 
-    /// The name under which the recording was found.
-    pub(crate) fn file_name(&self, id: RecordingId) -> Option<String> {
-        let path = lock(&self.entries).path(id)?;
-        Some(path.file_name()?.to_string_lossy().into_owned())
+    /// Keeps a recording open whose images are wanted, in place of the one that was
+    /// not used for the longest time.
+    pub fn keep_open(&self, id: RecordingId, clip: &Arc<Clip>) {
+        lock(&self.entries).keep_open(id, clip);
     }
 
     /// What tells this recording from all others in the list.
@@ -161,21 +180,22 @@ impl Collection {
     fn select_first(&self) -> Result<(), String> {
         let candidates = lock(&self.entries).overview().recordings;
         let mut problems = Vec::new();
-        let mut second_choice: Option<(usize, RecordingId)> = None;
+        let mut second_choice: Option<(usize, RecordingId, Arc<Clip>)> = None;
         for (index, Listed { id, path, .. }) in candidates.into_iter().enumerate() {
-            if second_choice.is_some_and(|(found, _)| index > found + MAX_FURTHER) {
+            let found = second_choice.as_ref().map(|(found, ..)| *found);
+            if found.is_some_and(|found| index > found + MAX_FURTHER) {
                 break;
             }
             match self.clip(id) {
                 Ok(clip) if clip.usual_order().is_some() => {
-                    return self.select(id).map(|_| ());
+                    return lock(&self.entries).select(id, &clip);
                 }
-                Ok(_) => second_choice = second_choice.or(Some((index, id))),
+                Ok(clip) => second_choice = second_choice.or(Some((index, id, clip))),
                 Err(problem) => problems.push(format!("{}: {problem}", path.display())),
             }
         }
-        if let Some((_, id)) = second_choice {
-            return self.select(id).map(|_| ());
+        if let Some((_, id, clip)) = second_choice {
+            return lock(&self.entries).select(id, &clip);
         }
         problems.extend(lock(&self.entries).directory_problem.clone());
         if problems.is_empty() {
@@ -198,4 +218,34 @@ fn lock(entries: &Mutex<Entries>) -> MutexGuard<'_, Entries> {
 fn new_id() -> String {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     format!("{:x}-{:x}", now.as_nanos(), std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, time::Duration};
+
+    /// Opening a large recording takes long enough to be seen.
+    #[test]
+    fn an_open_recording_is_played_while_another_one_is_opened() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
+        let collection = Collection::open(Sources {
+            files: vec![data.join("valid.h5")],
+            ..Sources::default()
+        });
+        let collection = collection.unwrap();
+        let id = collection.selected().unwrap();
+        let collection = &collection;
+        let opening = collection.opening.lock().unwrap();
+        thread::scope(|scope| {
+            let (send, played) = mpsc::channel();
+            scope.spawn(move || {
+                let clips = [collection.clip(id), collection.clip_with_log(id)];
+                let _ = send.send(clips.iter().all(Result::is_ok));
+            });
+            let played = played.recv_timeout(Duration::from_secs(5));
+            drop(opening);
+            assert_eq!(played, Ok(true));
+        });
+    }
 }

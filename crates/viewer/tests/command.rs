@@ -2,28 +2,35 @@ use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command, Output, Stdio},
 };
 
-fn command(args: &[&str]) -> Command {
+fn command(arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cam-recorder-viewer"));
-    command.args(args);
+    command.args(arguments);
     command
 }
 
-fn viewer(args: &[&str]) -> Output {
-    command(args).output().expect("start cam-recorder-viewer")
+fn viewer(arguments: &[&str]) -> Output {
+    let output = command(arguments).output();
+    output.expect("start cam-recorder-viewer")
 }
 
 fn recording(name: &str) -> String {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
-    let path: PathBuf = data.join(name);
-    path.to_str().unwrap().to_owned()
+    data.join(name).to_str().unwrap().to_owned()
 }
 
 fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
+}
+
+fn refused(arguments: &[&str]) -> String {
+    let output = viewer(arguments);
+    assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+    assert!(output.stdout.is_empty());
+    text(&output.stderr).into()
 }
 
 #[test]
@@ -40,8 +47,83 @@ fn version_names_the_command_and_release() {
 fn without_arguments_it_explains_itself() {
     let output = viewer(&[]);
     assert!(output.status.success());
-    assert!(text(&output.stdout).contains("inspect"));
     assert!(output.stderr.is_empty());
+    let help = text(&output.stdout);
+    for part in [
+        "--directory",
+        "--watch",
+        "--port",
+        "inspect",
+        "self",
+        "update",
+    ] {
+        assert!(help.contains(part), "{part}\n{help}");
+    }
+    assert_eq!(output.stdout, viewer(&["help"]).stdout);
+    // Everything about `inspect` is the same in both programs.
+    let help = viewer(&["inspect", "help"]);
+    assert!(text(&help.stdout).contains("Usage: cam-recorder-viewer inspect "));
+}
+
+#[test]
+fn wrong_arguments_are_a_usage_error() {
+    assert!(refused(&["--no-such-option"]).contains("--no-such-option"));
+    assert!(refused(&["--port", "99999", "a.h5"]).contains("0..=65535"));
+    assert!(refused(&["--port", "0x", "a.h5"]).contains("0x"));
+    assert!(refused(&["--watch", "a.h5"]).contains("--directory <DIR>"));
+    assert!(refused(&["--recursive", "a.h5"]).contains("--directory <DIR>"));
+    assert!(refused(&["--no-browser"]).contains("<FILE|--directory <DIR>>"));
+    let directory = env!("CARGO_MANIFEST_DIR");
+    assert!(refused(&[directory]).contains(&format!("use --directory {directory}")));
+    let output = viewer(&["inspect", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["code"], "usage_error");
+    let message = document["error"]["message"].as_str().unwrap();
+    assert!(message.contains("<PATH>"));
+}
+
+/// A signal would end it without a message.
+#[cfg(unix)]
+#[test]
+fn a_limit_for_the_size_of_files_is_an_error_of_the_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let report = directory.path().join("report");
+    let output = Command::new("sh")
+        .args(["-c", "ulimit -f 0; exec \"$@\" > \"$REPORT\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_cam-recorder-viewer"))
+        .args(["inspect", "--json"])
+        .env("REPORT", &report)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{:?}", output.status);
+    assert!(text(&output.stderr).contains("Cannot write the output: "));
+    assert_eq!(std::fs::read(report).unwrap(), b"");
+}
+
+#[test]
+fn a_directory_cannot_have_an_embedded_session_file() {
+    let directory = env!("CARGO_MANIFEST_DIR");
+    let errors = refused(&["inspect", "--effective-toml", directory]);
+    assert_eq!(
+        errors.trim_end(),
+        "cam-recorder-viewer: --effective-toml requires one HDF5 file, not a directory"
+    );
+}
+
+#[test]
+fn commands_without_their_work_fail_and_say_so() {
+    for arguments in [&["self", "update"][..], &["update"]] {
+        let output = viewer(arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert!(output.stdout.is_empty());
+        let errors = text(&output.stderr);
+        assert!(errors.starts_with("cam-recorder-viewer"), "{errors}");
+        assert!(
+            errors.contains("there is no release source yet"),
+            "{errors}"
+        );
+    }
 }
 
 /// Scripts depend on what the exit code does not say.
@@ -60,27 +142,11 @@ fn the_help_of_inspect_says_what_the_exit_code_means() {
     }
 }
 
+/// `--effective-toml` promises the stored text or nothing on stdout.
 #[test]
-fn unknown_options_are_a_usage_error() {
-    let output = viewer(&["--no-such-option"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert!(text(&output.stderr).contains("--no-such-option"));
-}
-
-#[test]
-fn usage_errors_are_also_json_for_programs() {
-    let output = viewer(&["inspect", "a.h5", "--json", "--effective-toml"]);
-    assert_eq!(output.status.code(), Some(2));
-    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(document["code"], "usage_error");
-    assert_eq!(document["exit_code"], 2);
-    assert!(
-        document["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("--json")
-    );
+fn a_session_file_and_a_report_exclude_each_other() {
+    let errors = refused(&["inspect", "a.h5", "--json", "--effective-toml"]);
+    assert!(errors.contains("'--json' cannot be used with"), "{errors}");
 }
 
 #[test]
@@ -200,7 +266,7 @@ fn output_that_cannot_be_written_is_a_failure() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(text(&output.stderr).contains("cannot write the output"));
+    assert!(text(&output.stderr).contains("Cannot write the output: "));
 }
 
 /// A viewer that serves until the test ends.
@@ -222,6 +288,13 @@ impl Serving {
         let port = line.strip_prefix("http://127.0.0.1:").unwrap();
         let port = port.trim_end().strip_suffix('/').unwrap().parse().unwrap();
         Self { process, port }
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, name: &str) {
+        let id = self.process.id().to_string();
+        let mut kill = Command::new("kill");
+        assert!(kill.args(["-s", name, &id]).status().unwrap().success());
     }
 
     fn request(&self, line: &str) -> String {
@@ -246,12 +319,9 @@ fn recordings_are_served_at_the_printed_address() {
     let serving = Serving::start(&[&recording("missing.h5"), &recording("valid.h5")]);
     let list = serving.request("GET /api/collection");
     assert!(list.starts_with("HTTP/1.1 200 "), "{list}");
-    assert!(list.contains("\"filename\":\"missing.h5\"") && list.contains("valid.h5"));
+    assert!(list.contains("\"label\":\"missing.h5\"") && list.contains("valid.h5"));
     let described = serving.request("GET /api/recording");
-    assert!(
-        described.contains("\"filename\":\"valid.h5\""),
-        "{described}"
-    );
+    assert!(described.contains("\"label\":\"valid.h5\""), "{described}");
     // There is no log beside it, so nothing is paired without being asked.
     assert!(described.contains("runtime.jsonl"), "{described}");
     assert!(serving.request("GET /other").starts_with("HTTP/1.1 404 "));
@@ -314,7 +384,16 @@ fn an_empty_directory_is_served_only_if_recordings_are_awaited() {
     let expected = "cam-recorder-viewer: no completed HDF5 recordings found\n";
     assert_eq!(text(&output.stderr), expected);
 
-    let serving = Serving::start(&["--directory", path, "--watch"]);
+    // The last one of a repeated option counts.
+    let serving = Serving::start(&[
+        "--port=7",
+        "--port=0",
+        "--directory=a",
+        "--directory",
+        path,
+        "--watch",
+        "--watch",
+    ]);
     assert!(
         serving
             .request("GET /api/recording")
@@ -332,36 +411,31 @@ fn a_port_in_use_is_named() {
     assert!(text(&output.stderr).contains(&format!("port {port}: ")));
 }
 
-#[test]
-fn impossible_ways_to_play_are_usage_errors() {
-    let (file, directory) = (recording("valid.h5"), recording(""));
-    for (args, expected) in [
-        (vec!["--watch", &file], "--directory"),
-        (vec!["--recursive", &file], "--directory"),
-        (vec!["--port", "99999", &file], "99999"),
-        (vec!["--port", "0x", &file], "0x"),
-        (vec!["--port", "0"], "--directory"),
-        (vec!["--no-browser"], "--directory"),
-        (vec![&directory], "use --directory"),
-    ] {
-        let output = viewer(&args);
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty());
-        assert!(text(&output.stderr).contains(expected), "{args:?}");
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn being_stopped_is_a_normal_end() {
     for signal in ["INT", "TERM"] {
         let mut serving = Serving::start(&[&recording("valid.h5")]);
-        let id = serving.process.id().to_string();
-        let kill = Command::new("kill")
-            .args(["-s", signal, &id])
-            .status()
-            .unwrap();
-        assert!(kill.success());
+        serving.signal(signal);
         assert_eq!(serving.process.wait().unwrap().code(), Some(0), "{signal}");
     }
+}
+
+/// As with `nohup`, which is how a viewer outlives its terminal.
+#[cfg(unix)]
+#[test]
+fn a_viewer_that_ignores_the_end_of_its_terminal_stays() {
+    let mut command = Command::new("sh");
+    command.args(["-c", r#"trap "" HUP && exec "$0" "$@""#]);
+    command.args([
+        env!("CARGO_BIN_EXE_cam-recorder-viewer"),
+        &recording("valid.h5"),
+    ]);
+    let mut serving = Serving::of_command(command.arg("--no-browser"));
+    serving.signal("HUP");
+    // The signal is handled on a thread of its own.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(serving.process.try_wait().unwrap(), None);
+    let list = serving.request("GET /api/collection");
+    assert!(list.starts_with("HTTP/1.1 200 "), "{list}");
 }

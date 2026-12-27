@@ -1,6 +1,7 @@
 // The list of recordings.
 
-import {getJson} from './api.js';
+import {about, getJson} from './api.js';
+import {Latest} from './latest.js';
 
 const POLL_MS = 1000;
 const isUsable = ({state}) => state === 'pending' || state === 'ready';
@@ -16,18 +17,37 @@ export class Collection {
     this.selected = null;
     this.entries = [];
     this.isOpening = false;
+    this.opensFirst = false;
+    /** They are not opened again without being asked for. */
+    this.refused = new Set();
     this.timer = null;
+    /** An older list can have the names of before. */
+    this.lists = new Latest();
     list.addEventListener('change', () => this.select(list.value));
     previous.addEventListener('click', () => this.select(this.neighbour(-1).id));
     next.addEventListener('click', () => this.select(this.neighbour(1).id));
-    document.addEventListener('visibilitychange', () => this.refresh());
   }
 
-  /** `opened` is the recording that is shown already, or `null`. */
-  async start(opened) {
-    this.selected = opened?.recording_id ?? null;
-    this.id = opened?.collection_id ?? null;
+  /**
+   * `recording` is the open one, or `null`. Then `opensFirst` says whether the
+   * first that is ready is opened, or somebody has to choose.
+   */
+  async start(recording, {opensFirst}) {
+    this.selected = recording?.recording_id ?? null;
+    this.id = recording?.collection_id ?? null;
+    this.opensFirst = opensFirst;
+    // Not before the open recording is known, or another one would be opened.
+    document.addEventListener('visibilitychange', () => this.refresh());
     await this.refresh();
+  }
+
+  /** A recording is on the screen that was not chosen from the list. */
+  opened({collection_id, recording_id}) {
+    this.id = collection_id;
+    this.selected = recording_id;
+    this.error.textContent = '';
+    this.arrange();
+    this.refresh();
   }
 
   /** The next one in a direction that is not known to be unusable. */
@@ -41,35 +61,48 @@ export class Collection {
   async select(id) {
     if (this.isOpening) return;
     this.isOpening = true;
+    this.lists.end();
     this.arrange();
     try {
-      const recording = await getJson('/api/selection', {id, collection_id: this.id}, {method: 'POST'});
+      const {id: collection_id} = this;
+      const answer = await getJson('/api/selection', {id, collection_id}, {method: 'POST'});
+      const recording = about({collection_id, recording_id: id}, answer);
       this.selected = recording.recording_id;
       this.error.textContent = '';
       this.open(recording);
     } catch (problem) {
+      this.refused.add(id);
       this.error.textContent = `Cannot open recording: ${problem.message}`;
     }
     this.isOpening = false;
     this.arrange();
+    // Often the file was replaced, and then the list has a new entry for it.
+    this.refresh();
   }
 
   /** Asks again as long as something can change and somebody is looking. */
   async refresh() {
     clearTimeout(this.timer);
-    if (document.hidden) return;
+    if (document.hidden || this.isOpening) return;
+    const signal = this.lists.start();
     let goesOn = true;
     try {
-      const fields = this.id === null ? {} : {collection_id: this.id};
-      const answer = await getJson('/api/collection', fields);
+      const answer = await getJson('/api/collection', {}, {signal});
+      if (signal.aborted) return;
+      if (this.id !== null && this.id !== answer.collection_id) {
+        // Its numbers mean other recordings, so somebody has to choose.
+        this.selected = null;
+        this.opensFirst = false;
+        this.error.textContent = 'The viewer was started again. Choose a recording from the list.';
+      }
       this.id = answer.collection_id;
       this.show(answer);
       goesOn = answer.watch || answer.entries.some(({state}) => state === 'pending');
     } catch (problem) {
+      if (signal.aborted) return;
       this.watch.textContent = `Cannot load recording collection: ${problem.message}`;
     }
-    clearTimeout(this.timer);
-    if (goesOn) this.timer = setTimeout(() => this.refresh(), POLL_MS);
+    if (goesOn && !signal.aborted) this.timer = setTimeout(() => this.refresh(), POLL_MS);
   }
 
   show({entries, watch, omitted_failures: omitted, directory_error: problem}) {
@@ -83,8 +116,8 @@ export class Collection {
     this.arrange();
     const open = entries.find(({id}) => id === this.selected);
     if (open) this.rename(open.label);
-    const first = entries.find(({state}) => state === 'ready');
-    if (this.selected === null && first) this.select(first.id);
+    const first = entries.find(({id, state}) => state === 'ready' && !this.refused.has(id));
+    if (this.opensFirst && this.selected === null && first) this.select(first.id);
   }
 
   arrange() {

@@ -3,7 +3,7 @@
   --warning: light-dark(#855309, #f0b974);
   --warning-back: light-dark(#fff0d5, #382a19);
 }
-body { grid-template-rows: 40px minmax(0, 1fr); }
+body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 
 #status-bar { justify-content: flex-start; gap: 10px; }
 #connection { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #8a97a8; }

@@ -12,14 +12,16 @@
 //! # Files that change
 //!
 //! An ID of a recording stands for one content of one file. An open recording
-//! keeps its file open, so it goes on after the file was deleted or another one
-//! took its name. After a file was replaced, the new one has a new ID. Images of
-//! a file that was written to after it was opened are refused.
+//! keeps its file open, so it goes on after the file was renamed or deleted, or
+//! another one took its name. The system reports a new name like a change of the
+//! content, so what the recording says about itself is compared then. After a file
+//! was replaced or written to, the new content has a new ID, and the old one shows
+//! nothing of it.
 
 pub mod alignment;
 mod clip;
 mod collection;
-mod file_state;
+mod identity;
 mod labels;
 mod listing;
 mod page;

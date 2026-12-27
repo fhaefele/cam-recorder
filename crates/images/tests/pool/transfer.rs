@@ -9,7 +9,7 @@ use std::{
 
 use cam_recorder_images::{
     AllocateError, BeginError, CameraImage, CameraPool, FreeError, ImageLease, ImagePool,
-    InvalidMessage, PageResidence, ReceiveError, SendError, Usage, WrongImageSize,
+    ImageWriter, InvalidMessage, PageResidence, ReceiveError, SendError, Usage, WrongImageSize,
 };
 use cam_recorder_model::{
     CameraName::{Camera1, Camera2, Camera3, Camera4},
@@ -45,10 +45,10 @@ fn unequal_images_of_every_format_arrive_unchanged() {
     camera_side.add_grant(pool.grant().unwrap()).unwrap();
 
     // The cameras are copied at the same time.
-    let mut slot = camera_side.begin().unwrap();
+    let slot = camera_side.begin().unwrap();
     thread::scope(|scope| {
         for image in slot.images() {
-            scope.spawn(|| {
+            scope.spawn(move || {
                 let source = delivered(42, image.camera(), image.shape());
                 image.fill(&source).unwrap();
             });
@@ -362,9 +362,8 @@ fn an_image_that_was_not_written_completely_is_not_offered() {
     );
     camera_side.add_grant(pool.grant().unwrap()).unwrap();
 
-    let mut slot = camera_side.begin().unwrap();
-    let mut images = slot.images();
-    let (first, third) = (images.next().unwrap(), images.next().unwrap());
+    let slot = camera_side.begin().unwrap();
+    let [first, third] = [Camera1, Camera3].map(|camera| slot.image(camera).unwrap());
     assert_eq!(
         first.fill(&[0; 125]),
         Err(WrongImageSize {
@@ -374,10 +373,43 @@ fn an_image_that_was_not_written_completely_is_not_offered() {
         })
     );
     third.fill(&[0; 90]).unwrap();
-    drop(images);
     let lease = pool.accept(slot.finish()).unwrap();
     assert_eq!(lease.cameras(), &BTreeSet::from([Camera3]));
     assert!(lease.image(Camera1).is_none());
+}
+
+/// No thread sees whether the others are ready, so a part that is left out must
+/// not go unnoticed.
+#[test]
+fn an_image_is_complete_with_the_last_of_its_parts() {
+    let shapes = [(Camera2, 1201, 2001, Mono8), (Camera4, 901, 700, Mono12)];
+    let pool = allocate(layout(&shapes), 1).unwrap();
+    let camera_side = connect(&pool);
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    let slot = camera_side.begin().unwrap();
+    let [large, small] = [Camera2, Camera4].map(|camera| slot.image(camera).unwrap());
+    assert!(slot.image(Camera1).is_none());
+    assert_eq!([large.shape().parts(), small.shape().parts()], [3, 2]);
+    let copy = |image: &ImageWriter<'_>, parts: &[usize]| {
+        let source = delivered(7, image.camera(), image.shape());
+        for &part in parts {
+            image.fill_part(part, &source).unwrap();
+        }
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| copy(&large, &[2, 0, 2]));
+        scope.spawn(|| copy(&small, &[1, 0]));
+    });
+    assert_eq!(
+        [&large, &small].map(ImageWriter::is_complete),
+        [false, true]
+    );
+    // There is no such part.
+    copy(&large, &[3]);
+    assert!(!large.is_complete());
+    copy(&large, &[1]);
+    assert!(large.is_complete());
+    assert_holds(&pool.accept(slot.finish()).unwrap(), 7);
 }
 
 #[test]

@@ -66,7 +66,7 @@ impl Cameras {
     /// Nothing if all slots are in use.
     pub fn group(&self, sample: impl Fn(CameraName, usize, usize) -> u16) -> Option<ImageLease> {
         self.side.add_grant(self.pool.grant()?).unwrap();
-        let mut slot = self.side.begin().unwrap();
+        let slot = self.side.begin().unwrap();
         for image in slot.images() {
             let (camera, shape) = (image.camera(), image.shape());
             let mut delivered = Vec::with_capacity(shape.bytes());

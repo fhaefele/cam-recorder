@@ -22,7 +22,7 @@
 html { height: 100%; }
 body {
   display: grid;
-  grid-template: "rail panel status" 40px "rail panel main" minmax(0, 1fr) "rail panel footer" auto
+  grid-template: "rail panel status" minmax(40px, auto) "rail panel main" minmax(0, 1fr) "rail panel footer" auto
     / var(--rail) auto minmax(0, 1fr);
   height: 100dvh;
   margin: 0;
@@ -107,11 +107,11 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--accent); }
   grid-area: status;
   display: flex; justify-content: space-between; align-items: center; gap: 16px;
   min-width: 0;
-  padding: 0 12px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--line);
 }
 #status { min-width: 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
-#status[data-problem] { color: var(--problem); }
+#status[data-problem] { color: var(--problem); overflow-wrap: anywhere; white-space: normal; }
 
 main { grid-area: main; position: relative; min-width: 0; overflow: auto; padding: var(--gap); }
 

@@ -1,6 +1,6 @@
 // The images and the state of the recorder, for as long as the page is open.
 
-import {decode, unpack} from '/shared/packet.js';
+import {decodeAll, unpack} from '/shared/packet.js';
 
 /** Longer than the recorder waits before it answers without new images. */
 const LONGEST_ANSWER_MS = 3000;
@@ -79,13 +79,15 @@ export class Connection {
     }
     if (header.number === null) return;
     this.seen = header.number;
-    const images = await Promise.all(header.cameras.map(async camera => ({
-      ...camera,
-      taken: made - camera.age_ms,
-      bitmap: await decode(parts[camera.part]),
-    })));
-    this.draw(images);
-    for (const {bitmap} of images) bitmap.close();
+    const files = header.cameras.map(({part, region, step}) => (
+      {part: parts[part], width: Math.ceil(region.width / step), height: Math.ceil(region.height / step)}));
+    const bitmaps = await decodeAll(files, AbortSignal.timeout(LONGEST_ANSWER_MS));
+    try {
+      this.draw(header.cameras.map((camera, index) => (
+        {...camera, taken: made - camera.age_ms, bitmap: bitmaps[index]})));
+    } finally {
+      for (const bitmap of bitmaps) bitmap.close();
+    }
   }
 }
 

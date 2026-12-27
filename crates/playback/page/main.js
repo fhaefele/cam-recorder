@@ -1,7 +1,8 @@
 // The Player: one recording at a time, shown in one order.
 
-import {getFrame, getJson, release} from './api.js';
+import {about, getFrame, getJson, release} from './api.js';
 import {Collection} from './collection.js';
+import {Latest} from './latest.js';
 import {Playhead} from './playhead.js';
 import {PlayerStage} from './stage.js';
 import {setUpView} from '/shared/view.js';
@@ -18,23 +19,25 @@ const DIFFERENT_PULSES = ' The same position can show different pulses.';
 
 /** What the viewer said about the open recording, or `null`. */
 let recording = null;
-/** Ends a change of the order that is not finished. */
+/** The order that comes next, until its images are on the screen, or `null`. */
 let change = null;
+const changes = new Latest();
+/** Attempts to open the recording of this tab again. */
+const attempts = new Latest();
 /** The reductions of the images that were asked for last. */
-let reductions = [];
-/** Counts how often the same images had to look different. */
-let looks = 0;
+let requested = [];
 
 const stage = new PlayerStage($('stage'), () => {
-  if (stage.reductions().some((needed, camera) => needed < reductions[camera])) refresh();
+  // Images that are on their way can have the details already. If they fail, only
+  // what is on the screen counts.
+  const given = playhead.isLoading || change !== null ? requested : stage.shownReductions;
+  if (given && stage.reductions().some((needed, camera) => needed < given[camera])) refresh();
 });
 const playhead = new Playhead({
-  draw: frame => stage.draw(frame, playhead.source.order),
+  draw: (frame, {order}) => stage.draw(frame, order),
   changed: showPosition,
-  failed: (position, problem) => {
-    $('timeline').value = playhead.shown ?? 0;
-    complain(`Cannot display position ${position + 1}: ${problem.message}`);
-  },
+  // Often the file was replaced, and then the list has a new entry for it.
+  failed: () => collection.refresh(),
 });
 const collection = new Collection({
   previous: $('previous-recording'),
@@ -47,7 +50,8 @@ const collection = new Collection({
 // ---- The recording ----
 
 function openRecording(opened) {
-  change?.abort();
+  attempts.end();
+  changes.end();
   change = null;
   recording = opened;
   playhead.close();
@@ -67,22 +71,28 @@ function showLabel(label) {
 
 /** Shows the same position with other adjustments or in another size. */
 function refresh() {
-  looks += 1;
-  // It would only disturb a change of the order, which looks after this itself.
-  if (change === null) playhead.refresh();
+  if (change === null) {
+    playhead.refresh();
+  } else {
+    change.isOldOutdated = true;
+    loadNext();
+  }
 }
 
 /** The positions of the recording in one order, for the playhead. */
 function source(order) {
-  const {collection_id, recording_id, [order]: positions} = recording;
+  const {collection_id, recording_id, cameras, [order]: positions} = recording;
+  const first = positions.first_trigger_relative;
   return {
     order,
     count: positions.position_count,
-    first: positions.first_trigger_relative,
+    first,
     load(position, signal) {
-      reductions = stage.reductions();
-      const [settings, reduction] = [JSON.stringify(adjustments()), reductions.join()];
-      return getFrame({collection_id, recording_id, position, alignment: order, reduction, settings}, signal);
+      const reductions = requested = stage.reductions();
+      const settings = JSON.stringify(adjustments());
+      const fields = {collection_id, recording_id, position, alignment: order, settings};
+      const triggerRelative = first === null ? null : first + position;
+      return getFrame(fields, {cameras, reductions, triggerRelative}, signal);
     },
   };
 }
@@ -91,34 +101,85 @@ function source(order) {
  * Goes to the same distance from the trigger, or to the same position if one of
  * the orders does not know the trigger. If that fails, nothing changes.
  */
-async function changeOrder(order) {
-  const old = playhead.source;
+function changeOrder(order) {
+  attempts.end();
+  const [old, next] = [playhead.source, source(order)];
   if (!old) {
-    playhead.open(source(order));
+    playhead.open(next);
     showRecording();
     return;
   }
   playhead.pause();
-  const next = source(order);
   const isTriggerKnown = old.first !== null && next.first !== null;
   const position = playhead.wanted + (isTriggerKnown ? old.first - next.first : 0);
-  const looksBefore = looks;
-  const {signal} = change = new AbortController();
+  change = {next, position: Math.max(0, Math.min(next.count - 1, position)), isOldOutdated: false};
   showRecording();
-  say('Changing playback alignment…');
+  loadNext();
+}
+
+/** Loads the first images of the next order, as they have to look by now. */
+async function loadNext() {
+  const {next, position} = change;
+  const signal = changes.start();
   let problem = null;
   try {
-    const frame = await next.load(Math.max(0, Math.min(next.count - 1, position)), signal);
-    if (!signal.aborted) playhead.open(next, frame);
-    release(frame);
+    const frame = await next.load(position, signal);
+    try {
+      if (!signal.aborted) playhead.open(next, frame);
+    } finally {
+      release(frame);
+    }
   } catch (error) {
     problem = error;
   }
   if (signal.aborted) return;
+  const {isOldOutdated} = change;
   change = null;
   showRecording();
-  if (looks !== looksBefore) playhead.refresh();
-  if (problem) complain(`Cannot change playback alignment: ${problem.message}`);
+  if (!problem) return;
+  if (isOldOutdated) playhead.refresh();
+  complain(`Cannot change playback alignment: ${problem.message}`);
+}
+
+/**
+ * Opens the recording of this tab once more. It can be back, or the log of its
+ * session can have been copied since.
+ */
+async function tryAgain() {
+  const {recording: bound} = history.state;
+  const signal = attempts.start();
+  const buttons = [$('try-again'), $('align-again')];
+  for (const button of buttons) button.disabled = true;
+  try {
+    const again = about(bound, await getJson('/api/recording', bound, {signal}));
+    if (signal.aborted) return;
+    if (playhead.source === null) {
+      openRecording(again);
+      collection.opened(again);
+    } else {
+      // The recorded positions stay as they are until there is something better.
+      recording = again;
+      showRecording();
+      if (again.timestamps.error) complain(`Timestamp alignment unavailable: ${again.timestamps.error}`);
+      else changeOrder('timestamps');
+    }
+  } catch (problem) {
+    if (signal.aborted) return;
+    if (recording === null) showMissing(problem);
+    else complain(`Cannot open recording: ${problem.message}`);
+    collection.refresh();
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
+}
+
+/** The recording of this tab cannot be opened, and no other one takes its place. */
+function showMissing(problem) {
+  $('notice').hidden = false;
+  $('notice-text').textContent = `Cannot open the recording of this tab: ${problem.message}. `
+    + 'Try again, or choose a recording from the list.';
+  $('show-recorded').hidden = $('notice-warning').hidden = true;
+  complain('Nothing is shown');
 }
 
 /** Everything about the recording but the position. */
@@ -143,6 +204,7 @@ function showRecording() {
   $('align').checked = order === 'timestamps';
   $('align').disabled = order === null || change !== null || Boolean(timestamps.error ?? recorded.error);
   $('align-label').title = timestamps.error ?? recorded.error ?? '';
+  $('align-again').hidden = !(isDiagnostic && timestamps.error);
   $('alignment-text').textContent = order === null ? $('notice-text').textContent
     : EXPLANATIONS[order] + (isDiagnostic ? DIFFERENT_PULSES : '');
   $('validity').textContent = {true: '', false: 'Recording marked invalid.'}[recording.valid]
@@ -172,18 +234,27 @@ function showList(list, texts) {
 }
 
 function showPosition() {
-  const {source, shown, isPlaying} = playhead;
+  const {source, shown, problem, failure, isPlaying} = playhead;
   $('play').ariaLabel = isPlaying ? 'Pause' : 'Play';
   // Nobody wants to hear thirty numbers per second.
   $('status').ariaLive = isPlaying ? 'off' : 'polite';
   $('counter').textContent = shown === null ? '' : `${shown + 1} / ${source.count}`;
   // Images on their way must not pull the handle back while somebody moves it.
-  $('timeline').value = isPlaying ? shown ?? 0 : playhead.wanted;
+  $('timeline').value = isPlaying || failure ? shown ?? 0 : playhead.wanted;
+  if (change !== null) {
+    say('Changing playback alignment…');
+    return;
+  }
+  if (failure) {
+    complain(`Cannot display position ${failure.position + 1}: ${failure.message}`);
+    return;
+  }
+  const progress = shown === null || playhead.isCurrent ? '' : ' · updating the images…';
   const validity = {true: '', false: ' · Invalid recording'}[recording.valid] ?? ' · Validity unknown';
-  say((source === null ? 'Nothing is shown'
+  (problem ? complain : say)((source === null ? 'Nothing is shown'
     : shown === null ? 'Opening recording…'
     : `${isPlaying ? 'Playing' : 'Paused'} · position ${shown + 1} · trigger-relative ${source.first === null ? 'unknown' : source.first + shown}`)
-    + validity);
+    + (problem && ` · ${problem}`) + progress + validity);
 }
 
 function say(text) {
@@ -219,6 +290,7 @@ $('fps').addEventListener('input', event => {
   const rate = event.target.valueAsNumber;
   if (event.target.validity.valid && rate) playhead.setRate(rate);
 });
+for (const name of ['try-again', 'align-again']) $(name).addEventListener('click', tryAgain);
 $('show-recorded').addEventListener('click', () => changeOrder('recorded'));
 $('align').addEventListener('change', event => changeOrder(event.target.checked ? 'timestamps' : 'recorded'));
 $('hdr-level').addEventListener('input', () => { $('hdr').checked = true; });
@@ -248,26 +320,19 @@ setInterval(() => stage.showRates(playhead.rate, playhead.isPlaying), 200);
 
 // ---- Start ----
 
-/** A reload stays with its recording, a new tab takes the one selected last. */
-async function firstRecording() {
-  const last = history.state?.recording;
-  if (last) {
-    try {
-      return await getJson('/api/recording', last);
-    } catch {
-      // The viewer was started again, or the file is gone.
-    }
-  }
-  return getJson('/api/recording');
-}
-
 for (const control of document.querySelectorAll('.transport button, #timeline, #align')) control.disabled = true;
 say('Waiting for completed recordings');
+// A reload stays with its recording, a new tab takes the one selected last.
+const bound = history.state?.recording;
+let isNoneSelected = false;
 try {
-  const first = await firstRecording();
+  const first = await getJson('/api/recording', bound);
+  if (bound) about(bound, first);
+  isNoneSelected = first === null;
   if (first) openRecording(first);
 } catch (problem) {
-  complain(`Cannot display recording: ${problem.message}`);
+  if (bound) showMissing(problem);
+  else complain(`Cannot display recording: ${problem.message}`);
 }
-await collection.start(recording);
+await collection.start(recording, {opensFirst: isNoneSelected});
 $('startup').remove();

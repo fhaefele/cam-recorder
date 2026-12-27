@@ -1,6 +1,7 @@
-use crate::edit::{Copy, Edit, RECORDING, fixture};
+use crate::edit::{CAMERA_1, CAMERA_3, Copy, Edit, RECORDING, fixture};
 use cam_recorder_model::{Orientation, PixelFormat};
 use cam_recorder_recording::{CompletionState, Contents, Playback, Recording, Samples, Timeline};
+use rust_hdf5::H5Group;
 
 /// The formula of `make_fixtures.py`.
 pub fn sample(camera: usize, frame: usize, row: usize, column: usize, bits: u32) -> u16 {
@@ -38,7 +39,9 @@ fn every_image_of_a_valid_recording_is_at_its_position() {
 /// The newest files have other headers, groups and indexes.
 #[test]
 fn files_in_the_latest_format_of_hdf5_read_the_same() {
-    assert_is_valid(&Recording::open(&fixture("valid-latest.h5")).unwrap());
+    for name in ["valid-latest.h5", "valid-ordered.h5"] {
+        assert_is_valid(&Recording::open(&fixture(name)).unwrap());
+    }
 }
 
 fn assert_is_valid(recording: &Recording) {
@@ -74,6 +77,40 @@ fn assert_is_valid(recording: &Recording) {
     assert_eq!(timeline.image(2, 0), None);
     assert!(recording.read_image(0, 5).is_err());
     assert!(recording.read_image(2, 0).is_err());
+}
+
+/// Without losses, a camera and its observations are links to the same columns.
+/// Long recordings of many cameras would reach the memory limit if these were
+/// read twice.
+#[test]
+fn columns_with_two_names_are_read_once() {
+    const ROWS: u64 = 10_000;
+    let bytes_read = |name: &str, is_linked: bool| {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let write = |group: &H5Group| {
+                if name == "frame_id" {
+                    group.column(name, &(0..ROWS).collect::<Vec<_>>());
+                } else {
+                    group.column(name, &(0..ROWS as i64).collect::<Vec<_>>());
+                }
+            };
+            let camera = root.at(CAMERA_1);
+            write(&camera.at("observations"));
+            if is_linked {
+                camera.delete_link(name).unwrap();
+                let target = format!("/{CAMERA_1}/observations/{name}");
+                camera.link(name, &target).unwrap();
+            } else {
+                write(&camera);
+            }
+        });
+        copy.open().metadata_use().bytes_read
+    };
+    for name in ["timestamp_ns", "frame_id"] {
+        let saved = bytes_read(name, false) - bytes_read(name, true);
+        // Some bytes differ because the second column has a header.
+        assert!(saved.abs_diff(8 * ROWS) < 2000, "{name}: {saved}");
+    }
 }
 
 #[test]
@@ -147,6 +184,22 @@ fn observed_frames_say_when_each_image_arrived_and_which_one_was_lost() {
 }
 
 #[test]
+fn device_timestamps_that_are_not_their_ticks_are_refused() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let observations = root.at(CAMERA_3).at("observations");
+        let ticks = (0..5).map(|row| 7_000_000_340 + row * 10_000_000 + u64::from(row == 3));
+        observations.column("raw_ticks", &ticks.collect::<Vec<_>>());
+    });
+    let recording = copy.open();
+    let error = recording
+        .observed_frames(1, "sdk-dma-transfer")
+        .unwrap_err();
+    assert!(error.contains("contradict their own ticks"), "{error}");
+    // They are not used then.
+    assert!(recording.observed_frames(1, "another-clock").is_ok());
+}
+
+#[test]
 fn a_recording_can_be_shared_between_threads() {
     let recording = Recording::open(&fixture("valid.h5")).unwrap();
     std::thread::scope(|scope| {
@@ -207,4 +260,73 @@ fn a_change_that_keeps_the_size_is_noticed() {
         .unwrap();
     file.set_modified(std::time::UNIX_EPOCH).unwrap();
     assert!(recording.read_image(0, 0).is_err());
+}
+
+/// The first and the third image have the same stored size.
+#[cfg(unix)]
+#[test]
+fn a_change_is_noticed_even_if_the_time_of_the_file_was_set_back() {
+    let copy = Copy::of("valid.h5");
+    let recording = copy.open();
+    let modified = std::fs::metadata(&copy.path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&copy.path).unwrap();
+    let [first, third] = [0, 2].map(|image| crate::images::first_camera_chunk(&bytes, image));
+    assert_eq!(first.len(), third.len());
+    bytes.copy_within(third, first.start);
+    std::fs::write(&copy.path, bytes).unwrap();
+    let file = std::fs::File::options().write(true).open(&copy.path);
+    file.unwrap().set_modified(modified).unwrap();
+
+    let changed = "the recording, its name or its permissions changed after it was opened, \
+                   open it again";
+    let error = recording.read_image(0, 0).unwrap_err();
+    assert_eq!(error.to_string(), changed);
+    assert_eq!(recording.effective_toml().unwrap_err(), changed);
+}
+
+/// Its checksum does not match any more, but that is not the reason.
+#[test]
+fn an_image_that_was_overwritten_is_called_changed() {
+    let copy = Copy::of("valid.h5");
+    let recording = copy.open();
+    let bytes = std::fs::metadata(&copy.path).unwrap().len();
+    std::fs::write(&copy.path, vec![0; bytes as usize + 1]).unwrap();
+    let error = recording.read_image(0, 0).unwrap_err();
+    let problem = "the recording changed after it was opened, open it again";
+    assert_eq!(error.to_string(), problem);
+}
+
+/// This happens to whoever opens a recording at the moment of its publication.
+#[cfg(unix)]
+#[test]
+fn a_new_name_counts_as_a_change_and_the_message_says_so() {
+    let copy = Copy::named("valid.h5", "clip.incomplete.h5");
+    let recording = copy.open();
+    std::fs::rename(&copy.path, copy.path.with_file_name("clip.h5")).unwrap();
+    let error = recording.read_image(0, 0).unwrap_err();
+    let problem = "the recording, its name or its permissions changed after it was opened, \
+                   open it again";
+    assert_eq!(error.to_string(), problem);
+}
+
+/// Only its content can prove that it is the same recording.
+#[cfg(unix)]
+#[test]
+fn an_open_recording_can_be_read_again_after_its_file_was_renamed_and_deleted() {
+    let copy = Copy::of("valid.h5");
+    let recording = copy.open();
+    assert!(recording.is_untouched());
+    let renamed = copy.path.with_file_name("renamed.h5");
+    std::fs::rename(&copy.path, &renamed).unwrap();
+    assert!(!recording.is_untouched());
+    let again = recording.open_again().unwrap();
+    assert!(again.is_untouched());
+    let [before, now] = [&recording, &again].map(Recording::file_state);
+    assert!(now.seems_renamed_from(&before) && !now.seems_renamed_from(&now));
+
+    std::fs::remove_file(&renamed).unwrap();
+    assert!(!again.is_untouched());
+    let again = again.open_again().unwrap();
+    assert_eq!(again.contents(), recording.contents());
+    assert_eq!(again.read_image(0, 1).unwrap(), first_camera(1));
 }

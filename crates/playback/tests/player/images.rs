@@ -2,6 +2,7 @@ use crate::{
     browser::{Browser, Picture},
     synthetic::{Camera, Recording},
 };
+use cam_recorder_playback::{Collection, Sources};
 
 fn browser(recording: &Recording) -> (tempfile::TempDir, Browser) {
     let directory = tempfile::tempdir().unwrap();
@@ -127,7 +128,55 @@ fn four_full_images_of_pure_noise_are_shown_with_every_adjustment() {
 }
 
 #[test]
-fn a_damaged_image_withholds_its_whole_position_and_no_other() {
+fn images_that_are_too_large_are_refused_with_their_size() {
+    let cameras = [1, 2].map(|slot| {
+        let mut camera = Camera::new(slot, 0..2);
+        (camera.width, camera.height) = (6000, 4000);
+        camera
+    });
+    let mut recording = Recording::new(cameras.into());
+    recording.pre = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let problem = Collection::open(Sources {
+        files: vec![path],
+        ..Sources::default()
+    });
+    let problem = problem.err().unwrap();
+    assert!(
+        problem.contains("has 48.0 megapixels together, and no more than 44.7 can"),
+        "{problem}"
+    );
+}
+
+/// The images themselves are not too large.
+#[test]
+fn a_recording_whose_chunks_need_too_much_memory_is_refused() {
+    let cameras = [1, 2].map(|slot| {
+        let mut camera = Camera::new(slot, 0..2);
+        (camera.width, camera.height) = (5500, 4000);
+        camera.images_per_chunk = 2;
+        camera
+    });
+    let mut recording = Recording::new(cameras.into());
+    recording.pre = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let problem = Collection::open(Sources {
+        files: vec![path],
+        ..Sources::default()
+    });
+    let problem = problem.err().unwrap();
+    assert!(
+        problem.contains("so many images share a chunk"),
+        "{problem}"
+    );
+}
+
+#[test]
+fn a_damaged_image_is_withheld_with_a_reason_and_no_other() {
     let recording = Recording::simple(5);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("clip.h5");
@@ -139,8 +188,17 @@ fn a_damaged_image_withholds_its_whole_position_and_no_other() {
         .as_str()
         .unwrap()
         .to_owned();
-    let error = browser.frame(&id, 4, "timestamps").err().unwrap();
-    assert!(error.contains("unreadable frame: camera2: "), "{error}");
+    let shown = browser.frame(&id, 4, "timestamps").unwrap();
+    assert_eq!(
+        shown.picture(0).unwrap().samples,
+        recording.cameras[0].samples(5, 4)
+    );
+    assert_eq!(shown.picture(1).unwrap_err(), "unreadable");
+    let error = shown.header["cameras"][1]["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("stored image 4, counted from 0, "),
+        "{error}"
+    );
     for position in [3, 5] {
         let shown = browser.frame(&id, position, "timestamps").unwrap();
         assert!(shown.picture(1).is_ok(), "{position}");
@@ -206,7 +264,7 @@ fn positions_outside_of_the_recording_and_unknown_requests_are_refused() {
         (Post, "/api/selection"),
     ] {
         let error = browser.json(method, path, &other).unwrap_err();
-        assert!(error.contains("reload"), "{path}: {error}");
+        assert!(error.contains("started again"), "{path}: {error}");
         let wrong = if method == Get { Post } else { Get };
         assert_eq!(browser.send(wrong, path, &[]).status(), 405);
     }

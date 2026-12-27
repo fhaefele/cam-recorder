@@ -3,21 +3,20 @@ use crate::{
     container::{Container, Element, Unreadable},
     contents::{CompletionState, Contents},
     file::PinnedFile,
+    file_state::FileState,
     findings::{Findings, Impact},
-    images::{FrameError, Samples},
+    images::{FrameError, Images, Samples},
     load::load,
     loader::{self, Loader},
     observed::{self, ObservedFrame},
     timeline::Timeline,
     value::Value,
 };
-use std::{fmt, fs::Metadata, io, path::Path, sync::Arc, thread};
-use toml::de::{DeTable, DeValue};
+use std::{fmt, io, path::Path, sync::Arc, thread};
 
 /// The layout version that this program reads and writes.
 pub const SCHEMA_VERSION: i128 = 4;
 const SOURCE: &str = "cam-recorder";
-const EFFECTIVE_TOML: &str = "/Video/recording/configuration/effective-session.toml";
 /// The library follows nested types by recursion. The main thread of Windows is
 /// too small for the deepest nesting that it accepts.
 const LOADING_STACK_BYTES: usize = 16 << 20;
@@ -31,14 +30,16 @@ pub struct Recording {
     contents: Contents,
     findings: Findings,
     metadata: MetadataUse,
-    is_published: bool,
+    images: Result<Vec<Images>, FrameError>,
+    is_unfinished: bool,
     playback: Playback,
 }
 
 /// Whether the images can be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Playback {
-    /// All images have a known position.
+    /// All images have a known position. Single ones can still be unreadable,
+    /// which [`Recording::read_image`] says for each.
     Ready(Timeline),
     /// The recorder did not publish the file, or not yet.
     Unpublished(&'static str),
@@ -59,7 +60,8 @@ pub struct OpenError {
 #[derive(Debug)]
 pub enum OpenProblem {
     File(io::Error),
-    /// Not HDF5, damaged, or with objects that no recording has.
+    /// Not HDF5, damaged, with objects that no recording has, or changed while it
+    /// was read.
     Unreadable(String),
     UnsupportedLayout(FoundLayout),
 }
@@ -85,6 +87,16 @@ impl fmt::Display for OpenError {
                 "unsupported recording layout: expected cam-recorder Video schema \
                  {SCHEMA_VERSION} ({found})"
             ),
+        }
+    }
+}
+
+impl From<io::Error> for OpenError {
+    /// For a file that could not be opened.
+    fn from(error: io::Error) -> Self {
+        Self {
+            file_bytes: None,
+            problem: OpenProblem::File(error),
         }
     }
 }
@@ -119,6 +131,7 @@ impl From<Unreadable> for OpenProblem {
 struct Loaded {
     container: Container,
     contents: Contents,
+    images: Vec<Option<Images>>,
     findings: Findings,
     metadata: MetadataUse,
 }
@@ -126,29 +139,38 @@ struct Loaded {
 impl Recording {
     /// Reads and checks everything but the images.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
-        let file = PinnedFile::open(path).map_err(|error| OpenError {
-            file_bytes: None,
-            problem: OpenProblem::File(error),
-        })?;
-        Self::of_file(path, Arc::new(file))
+        let resolved = path.canonicalize().map_err(OpenError::from)?;
+        Self::open_resolved(path, &resolved)
     }
 
-    fn of_file(path: &Path, file: Arc<PinnedFile>) -> Result<Self, OpenError> {
+    /// `resolved` is where the links in `path` lead to. A link that somebody
+    /// changes in the meantime cannot combine the content of one file with the
+    /// name of another one, because nobody follows it again, and a new link in the
+    /// place of the file is refused.
+    pub(crate) fn open_resolved(path: &Path, resolved: &Path) -> Result<Self, OpenError> {
+        let file = PinnedFile::open(resolved)?;
+        let is_unfinished = [path, resolved].into_iter().any(has_unfinished_name);
+        Self::of_file(Arc::new(file), is_unfinished)
+    }
+
+    /// Fails if the file changes meanwhile, because the parts that were read can
+    /// then belong to different recordings.
+    fn of_file(file: Arc<PinnedFile>, is_unfinished: bool) -> Result<Self, OpenError> {
+        let loaded = on_large_stack(|| read(&file));
+        // A change can also be the reason of an error.
+        let unchanged = file.require_unchanged();
+        let unchanged = unchanged.map_err(|change| OpenProblem::Unreadable(change.into()));
         let Loaded {
             container,
             contents,
+            images,
             mut findings,
             metadata,
-        } = on_large_stack(|| read(&file)).map_err(|problem| OpenError {
+        } = unchanged.and(loaded).map_err(|problem| OpenError {
             file_bytes: Some(file.bytes()),
             problem,
         })?;
-        if !file.is_unchanged() {
-            let problem = "artifact changed during inspection; evidence may be partial";
-            findings.add(Impact::Images, "", problem);
-        }
         let is_complete = contents.completion_state() == Some(CompletionState::Complete);
-        let is_unfinished = has_unfinished_name(path);
         if is_complete && is_unfinished {
             let problem = "The recording is complete, but it was not published: \
                            its file still has the name of an unfinished one";
@@ -163,9 +185,10 @@ impl Recording {
             file,
             container,
             contents,
+            images: readable(images, &findings),
             findings,
             metadata,
-            is_published: is_complete && !is_unfinished,
+            is_unfinished,
             playback,
         })
     }
@@ -173,7 +196,8 @@ impl Recording {
     /// Whether the recorder verified the file and then gave it its final name.
     /// This says nothing about losses.
     pub fn is_published(&self) -> bool {
-        self.is_published
+        let is_complete = self.contents.completion_state() == Some(CompletionState::Complete);
+        is_complete && !self.is_unfinished
     }
 
     pub fn contents(&self) -> &Contents {
@@ -201,20 +225,25 @@ impl Recording {
     /// of a position.
     ///
     /// This reads no other image, checks all checksums, and fails rather than
-    /// return samples that were never written.
+    /// return samples that were never written. It always fails if a finding has
+    /// [`Impact::Images`].
     pub fn read_image(&self, camera: usize, image: u64) -> Result<Samples, FrameError> {
-        let camera = self.contents.cameras.get(camera);
-        let camera = camera.ok_or(FrameError::from("there is no such camera"))?;
-        let images = camera.images.as_ref();
-        let images = images.ok_or(FrameError::from("the images of this camera are unreadable"))?;
+        let images = self.images.as_ref().map_err(Clone::clone)?;
+        let found = images.get(camera).zip(self.contents.cameras.get(camera));
+        let (images, camera) = found.ok_or(FrameError::from("there is no such camera"))?;
         let format = camera.pixel_format();
         let format = format.ok_or(FrameError::from("the pixel format is unknown"))?;
-        let samples = images.read(&self.container, image, format)?;
-        if self.file.is_unchanged() {
-            Ok(samples)
-        } else {
-            Err("the recording changed after it was opened".into())
-        }
+        let samples = images.read(&self.container, image, format);
+        // A change can also be the reason of an error.
+        self.file.require_unchanged()?;
+        samples
+    }
+
+    /// How large the parts of the file are, uncompressed, that have to be read as a
+    /// whole for an image of a camera. While one is decoded, it is in memory twice.
+    pub fn chunk_bytes(&self, camera: usize) -> Option<u64> {
+        let images = self.images.as_ref().ok()?.get(camera)?;
+        Some(images.chunk_bytes())
     }
 
     /// The frames that the recorder waited for from a camera, in the order of
@@ -237,63 +266,55 @@ impl Recording {
         if camera.stored_images.as_ref().map(|images| images.count) != Some(images) {
             return Err("the observations do not cover every stored image".into());
         }
-        if self.file.is_unchanged() {
-            Ok(frames)
-        } else {
-            Err("the recording changed after it was opened".into())
-        }
+        self.file.require_unchanged()?;
+        Ok(frames)
     }
 
-    /// What the system says about the file that is open, even if another one has
-    /// taken its name.
-    pub fn file_metadata(&self) -> io::Result<Metadata> {
-        self.file.metadata()
+    /// What the system said about the file before it was read.
+    pub fn file_state(&self) -> FileState {
+        self.file.state()
     }
 
-    /// The exact session file with which the recording can be repeated.
+    /// Whether nothing at all happened to the file since then. The other methods
+    /// accept that it was deleted, but that could hide an earlier change.
+    pub fn is_untouched(&self) -> bool {
+        let now = self.file.state_now();
+        now.is_ok_and(|now| now == self.file.state())
+    }
+
+    /// Reads the open file as it is now, wherever it was moved to and even if it
+    /// was deleted.
+    pub fn open_again(&self) -> Result<Self, OpenError> {
+        Self::of_file(Arc::new(self.file.again()?), self.is_unfinished)
+    }
+
+    /// The exact session file with which the recording can be repeated. Fails if
+    /// it does not have the applied settings, or if the recording changed since it
+    /// was opened.
     pub fn effective_toml(&self) -> Result<String, String> {
-        if !self.container.contains(EFFECTIVE_TOML) {
-            return Err("recording has no embedded effective-session.toml".into());
+        self.file.require_unchanged()?;
+        match &self.contents.configuration.session_file {
+            Some(Ok(text)) => Ok(text.clone()),
+            Some(Err(problem)) => Err(problem.to_string()),
+            None => Err("recording has no embedded effective-session.toml".into()),
         }
-        let text = Loader::new(&self.container, MetadataUse::default())
-            .text(EFFECTIVE_TOML)
-            .map_err(|error| format!("invalid embedded effective-session.toml: {error}"))?;
-        if text.is_empty() || text.contains('\0') {
-            return Err("invalid embedded effective-session.toml".into());
-        }
-        let table = DeTable::parse(&text).map_err(|error| {
-            // Without a copy of the line, which can be long.
-            let start = error.span().map_or(0, |span| span.start);
-            let line = 1 + text
-                .bytes()
-                .take(start)
-                .filter(|&byte| byte == b'\n')
-                .count();
-            let problem = error.message();
-            format!("invalid embedded effective-session.toml: line {line}: {problem}")
-        })?;
-        let version = table.get_ref().get("schema_version");
-        if version.and_then(|version| integer(version.get_ref())) != Some(2) {
-            return Err("unsupported effective-session.toml schema".into());
-        }
-        Ok(text)
     }
 }
 
-fn integer(value: &DeValue) -> Option<i64> {
-    let DeValue::Integer(integer) = value else {
-        return None;
-    };
-    i64::from_str_radix(integer.as_str(), integer.radix()).ok()
+/// The images of all cameras. They only exist if it is certain which image is
+/// which, so that nobody can read the wrong one.
+fn readable(images: Vec<Option<Images>>, findings: &Findings) -> Result<Vec<Images>, FrameError> {
+    if let Some(finding) = findings.against_images() {
+        return Err(FrameError(finding.to_string()));
+    }
+    let images: Option<_> = images.into_iter().collect();
+    images.ok_or("the images of a camera are unreadable".into())
 }
 
 /// The recorder writes under such a name and changes it at the very end.
 fn has_unfinished_name(path: &Path) -> bool {
-    let is_unfinished = |path: &Path| {
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        stem.to_ascii_lowercase().contains(".incomplete")
-    };
-    is_unfinished(path) || path.canonicalize().is_ok_and(|path| is_unfinished(&path))
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    stem.to_ascii_lowercase().contains(".incomplete")
 }
 
 fn playback(is_unfinished: bool, contents: &Contents, findings: &Findings) -> Playback {
@@ -339,11 +360,12 @@ fn read(file: &Arc<PinnedFile>) -> Result<Loaded, OpenProblem> {
         return Err(OpenProblem::UnsupportedLayout(found));
     }
     container.index(&mut used)?;
-    let (contents, loader) = load(&container, used);
+    let (contents, images, loader) = load(&container, used);
     let (findings, metadata) = (loader.findings, loader.used);
     Ok(Loaded {
         container,
         contents,
+        images,
         findings,
         metadata,
     })
@@ -401,7 +423,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_change_while_the_file_is_read_makes_the_images_uncertain() {
+    fn a_file_that_changes_while_it_is_read_is_not_opened() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/valid.h5");
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("a.h5");
@@ -409,8 +431,51 @@ mod tests {
         let file = Arc::new(PinnedFile::open(&path).unwrap());
         let writer = std::fs::File::options().write(true).open(&path).unwrap();
         writer.set_modified(std::time::UNIX_EPOCH).unwrap();
-        let recording = Recording::of_file(&path, file).unwrap();
-        let problem = "artifact changed during inspection; evidence may be partial";
-        assert_eq!(recording.playback(), &Playback::Refused(problem.into()),);
+        let bytes = file.bytes();
+        let change = "the recording changed after it was opened, open it again";
+        let error = Recording::of_file(file, false).err().unwrap();
+        assert_eq!(error.to_string(), change);
+        assert_eq!(error.file_bytes, Some(bytes));
+
+        // What is wrong with the new content is not the reason.
+        let file = Arc::new(PinnedFile::open(&path).unwrap());
+        std::fs::write(&path, vec![0; bytes as usize + 1]).unwrap();
+        let error = Recording::of_file(file, false).err().unwrap();
+        assert_eq!(error.to_string(), change);
+    }
+
+    /// As if somebody changed the link after it was followed.
+    #[cfg(unix)]
+    #[test]
+    fn the_name_is_that_of_the_file_with_the_content() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let directory = tempfile::tempdir().unwrap();
+        let [unfinished, finished, link] =
+            ["run.incomplete.h5", "other.h5", "current.h5"].map(|name| directory.path().join(name));
+        std::fs::copy(fixtures.join("dropped-frame.h5"), &unfinished).unwrap();
+        std::fs::copy(fixtures.join("valid.h5"), &finished).unwrap();
+        std::os::unix::fs::symlink(&finished, &link).unwrap();
+        let recording = Recording::open_resolved(&link, &unfinished).unwrap();
+        assert_eq!(recording.contents().valid(), Some(false));
+        assert_eq!(
+            Recording::open(&link).unwrap().contents().valid(),
+            Some(true)
+        );
+        assert!(!recording.is_published());
+        assert!(matches!(recording.playback(), Playback::Unpublished(_)));
+
+        let link = directory.path().join("link.incomplete.h5");
+        std::os::unix::fs::symlink(&finished, &link).unwrap();
+        assert!(!Recording::open(&link).unwrap().is_published());
+        assert!(Recording::open(&finished).unwrap().is_published());
+
+        let resolved = finished.canonicalize().unwrap();
+        std::fs::remove_file(&finished).unwrap();
+        std::os::unix::fs::symlink(&unfinished, &finished).unwrap();
+        let error = Recording::open_resolved(&finished, &resolved)
+            .err()
+            .unwrap();
+        let problem = "the recording was replaced by a link while it was opened, open it again";
+        assert_eq!(error.to_string(), problem);
     }
 }

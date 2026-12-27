@@ -1,6 +1,6 @@
 //! What is wrong with a recording.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 /// Damaged files can have a problem in every row.
 const MAX_FINDINGS: usize = 64;
@@ -11,8 +11,13 @@ const MAX_CHARACTERS: usize = 2048;
 pub enum Impact {
     /// Something could not be checked. Nothing contradicts the recording.
     Note,
-    /// The file is damaged or contradicts itself, but not about its images.
+    /// The file is damaged or contradicts itself, but every image that can be
+    /// read is the right one.
     Evidence,
+    /// The images are the right ones as well, but the file contradicts itself about
+    /// the numbers, the times or the settings of their frames. Nothing can be
+    /// proven with these.
+    Frames,
     /// It is not certain which images these are, so they must not be shown.
     Images,
 }
@@ -40,7 +45,8 @@ pub struct Findings {
     kept: Vec<Finding>,
     omitted_errors: u64,
     omitted_notes: u64,
-    against_images: Option<Finding>,
+    /// The first one of each kind, also if it was omitted.
+    first: BTreeMap<Impact, Finding>,
 }
 
 impl Findings {
@@ -67,7 +73,12 @@ impl Findings {
 
     /// The first finding with [`Impact::Images`], also if it was omitted.
     pub fn against_images(&self) -> Option<&Finding> {
-        self.against_images.as_ref()
+        self.first.get(&Impact::Images)
+    }
+
+    /// The first finding with [`Impact::Frames`], also if it was omitted.
+    pub fn against_frames(&self) -> Option<&Finding> {
+        self.first.get(&Impact::Frames)
     }
 
     pub(crate) fn add(&mut self, impact: Impact, place: &str, problem: impl fmt::Display) {
@@ -86,8 +97,8 @@ impl Findings {
             };
             *omitted += 1;
         }
-        let decides = impact == Impact::Images && self.against_images.is_none();
-        if !keep && !decides {
+        let is_first = !self.first.contains_key(&impact);
+        if !keep && !is_first {
             return;
         }
         let finding = Finding {
@@ -95,8 +106,8 @@ impl Findings {
             place: shortened(place.to_owned()),
             problem: shortened(problem.to_string()),
         };
-        if decides {
-            self.against_images = Some(finding.clone());
+        if is_first {
+            self.first.insert(impact, finding.clone());
         }
         if keep {
             self.kept.push(finding);
@@ -116,7 +127,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_flood_of_problems_keeps_the_first_ones_and_the_verdict_on_the_images() {
+    fn a_flood_of_problems_keeps_the_first_ones_and_the_verdicts() {
         let mut findings = Findings::default();
         findings.add(Impact::Note, "first", "cannot be checked");
         for row in 0..70 {
@@ -125,12 +136,14 @@ mod tests {
         assert!(findings.against_images().is_none());
         findings.add(Impact::Images, "camera", "é".repeat(3000));
         findings.add(Impact::Images, "camera", "later");
+        findings.add(Impact::Frames, "camera", "numbers");
 
         assert_eq!(findings.notes().count(), 1);
         assert_eq!(findings.errors().count(), 64);
         assert_eq!(findings.errors().last().unwrap().to_string(), "row: 63");
-        assert_eq!(findings.omitted_errors(), 8);
+        assert_eq!(findings.omitted_errors(), 9);
         let decisive = findings.against_images().unwrap();
         assert_eq!(decisive.problem, "é".repeat(2048));
+        assert_eq!(findings.against_frames().unwrap().problem, "numbers");
     }
 }

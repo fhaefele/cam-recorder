@@ -4,6 +4,8 @@ import {Card, Stage} from '/shared/stage.js';
 
 /** An older image is not live any more. */
 const STALE_MS = 1000;
+/** Before that no rate is shown. */
+const LEAST_SPAN_MS = 250;
 /** The recorder makes no larger parts. */
 const MAX_PART = [3840, 2160];
 /** Parts start and end on such a line, so that a small movement changes nothing. */
@@ -15,9 +17,9 @@ export class LiveStage extends Stage {
   }
 
   draw(images) {
-    for (const image of images) {
-      this.cards.find(({camera}) => camera.name === image.name)?.draw(image);
-    }
+    const cards = images.map(({name}) => this.cards.find(({camera}) => camera.name === name));
+    const ready = cards.map((card, index) => card.prepareImage(images[index]));
+    for (const show of ready) show();
   }
 
   /** `reason` says why no new images come, if that is known. */
@@ -39,14 +41,24 @@ class LiveCard extends Card {
     this.say('Waiting for images');
   }
 
-  draw({taken, bitmap, region, step}) {
+  /** Returns what puts the image on the screen. */
+  prepareImage({taken, bitmap, region}) {
     const {width, height} = this.camera;
     const isPart = region.width !== width || region.height !== height;
     // An image of a part is always there with all its pixels.
-    this.paint(bitmap, isPart ? {x: region.x, y: region.y, width, height} : {});
-    this.shows = isPart ? region : {step};
-    this.taken = taken;
-    this.showAge(this.target, null);
+    const show = this.prepare(bitmap, isPart ? {x: region.x, y: region.y, width, height} : {});
+    return () => {
+      show();
+      this.count();
+      this.taken = taken;
+      this.showAge(this.target, null);
+    };
+  }
+
+  /** A few images right after each other are no rate. */
+  measuredRate() {
+    const rate = super.measuredRate();
+    return this.times.at(-1) - this.times[0] >= LEAST_SPAN_MS ? rate : 0;
   }
 
   showAge(target, reason) {
