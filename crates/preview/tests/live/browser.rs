@@ -863,7 +863,25 @@ fn focus_box_tracks_stored_pixels_in_fit_and_native_views() {
     assert_eq!(region(), json!({"x":68,"y":10,"width":56,"height":54}));
     tab.press_with("ArrowRight", true);
     tab.wait_for(ready);
-    assert_eq!(region(), json!({"x":68,"y":9,"width":56,"height":55}));
+    let saved = json!({"x":68,"y":9,"width":56,"height":55});
+    assert_eq!(region(), saved);
+
+    // A zoom between pointer motion and release must not reinterpret a
+    // pending drag in the new coordinate system.
+    let center = tab.run(
+        "(() => {
+           const box = document.querySelector('.focus-box');
+           const rect = box.getBoundingClientRect();
+           box.addEventListener('pointermove', () => document.querySelector('#zoom-in').click(),
+             {once:true});
+           return [rect.x + rect.width / 2, rect.y + rect.height / 2];
+         })()",
+    );
+    let [x, y] = [0, 1].map(|i: usize| center[i].as_f64().unwrap());
+    tab.drag([x, y], [x + 4.0, y + 3.0]);
+    tab.wait_for("document.querySelector('#zoom-scale').textContent === '125%'");
+    tab.wait_for(ready);
+    assert_eq!(region(), saved);
 
     tab.click("#fit");
     tab.click(".card:nth-child(2) .view");
@@ -981,7 +999,7 @@ fn live_zoom_shares_rotated_pixels_and_tracks_a_new_controller() {
     assert_eq!(tab.run("canvas().getBoundingClientRect().width"), 400);
     tab.wait_for(
         "state().then(({viewport: v}) => {
-            const cover = n => Math.ceil(n * 2 / 1.25 / 16) * 16;
+            const cover = n => Math.ceil(n * 2 / 1.25);
             return v.scale === 1.25 && v.region.x === 0 && v.region.width === cover(view.clientHeight)
               && v.region.height === cover(view.clientWidth) && v.region.y === 640 - v.region.height;
          })",
@@ -998,6 +1016,22 @@ fn live_zoom_shares_rotated_pixels_and_tracks_a_new_controller() {
     );
     tab.wait_for("state().then(s => s.viewport.scale === 1 && s.viewport.mode === 'native')");
     assert_eq!(text(&mut tab, "#zoom-scale"), "100%");
+    // At 16×, padding the shared crop to a grid of 16 samples can
+    // move the follower's center by half a viewport.
+    tab.run("for (let i=0; i<14; ++i) byId('zoom-in').click(); view.scrollTo(65,49)");
+    tab.wait_for("state().then(s => s.viewport.scale === 16)");
+    assert_eq!(
+        tab.run(
+            "state().then(({viewport: {region: r}}) => {
+            const [x,y] = center().map(n => n * 2 / 16);
+            return Math.abs(640 - r.y - r.height/2 - x) <= 0.5
+              && Math.abs(r.x + r.width/2 - y) <= 0.5;
+        })"
+        ),
+        true
+    );
+    tab.click("#native");
+    tab.wait_for("state().then(s => s.viewport.scale === 1)");
     tab.click("#zoom-out");
     tab.wait_for("state().then(s => s.viewport.scale === 0.8)");
     tab.click("#native");

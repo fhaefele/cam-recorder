@@ -256,6 +256,11 @@ export class FocusPanel {
     const h = canvas.height * scale;
     const left = rect.left - frame.left + view.scrollLeft + (rect.width - w) / 2;
     const top = rect.top - frame.top + view.scrollTop + (rect.height - h) / 2;
+    // Never reinterpret motion that began at another magnification.
+    if (this.drag && (this.sx !== w / width || this.sy !== h / height)) {
+      this.region = this.drag.original;
+      this.stopDrag();
+    }
     const [x, y, columns, rows] = upright(camera, this.region);
     this.sx = w / width;
     this.sy = h / height;

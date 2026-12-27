@@ -234,7 +234,9 @@ export class SharedView {
   read() {
     const {selected: camera, isNative, selectedCard, scale} = this.stage;
     if (!isNative) return {camera, mode: 'fit', scale: 1};
-    const region = selectedCard.crop();
+    // Followers center on this rectangle. At high zoom even a few
+    // extra sensor pixels can put the subject outside their view.
+    const region = selectedCard.crop(1);
     return region && {camera, mode: 'native', scale, region};
   }
 
@@ -383,12 +385,10 @@ class LiveCard extends Card {
   }
 
   /** Give up the extra grid lines before refusing a crop that is too big. */
-  crop() {
-    for (const step of [PART_STEP, 1]) {
-      const region = this.visiblePart(step);
-      if (region[2] * region[3] <= MAX_PART_PIXELS) return region.join();
-    }
-    return null;
+  crop(step = PART_STEP) {
+    const region = this.visiblePart(step);
+    if (region[2] * region[3] <= MAX_PART_PIXELS) return region.join();
+    return step === 1 ? null : this.crop(1);
   }
 
   /** Visible part in stored pixels, rounded out to the request grid. */
