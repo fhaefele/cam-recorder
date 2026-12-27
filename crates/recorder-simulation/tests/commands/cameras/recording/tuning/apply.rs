@@ -57,6 +57,7 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
     let rig = candidate(2.0005);
     let (mut screen, _terminal, mut child, _) = rig.armed_keyboard(None);
     let original = fs::read(&rig.session.config).unwrap();
+    let player = live::empty_player(live::port(&rig));
     let tab = apply(&rig);
     rig.wait_for_event(&mut child, "configuration-applied", 1);
     let status = tab.completed("apply");
@@ -66,6 +67,7 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
     assert_eq!(status["has_unsaved_changes"], true);
     assert_eq!(status["has_unapplied_changes"], false);
     still_unlocked(&rig, &status);
+    assert_eq!(live::empty_player(tab.port), player);
     try_while_disabled(&rig, &mut screen, 1);
 
     tab.send("lock");
@@ -73,6 +75,7 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
     assert_eq!(locked["revision"], 1);
     press(&mut screen);
     wait_for(&rig.session, "capacity-released");
+    let listed = player.map(|id| live::select_first(tab.port, &id));
     signal(&child, Signal::INT);
     let last = rig.finish(child, 0);
     assert_eq!(last["summary"]["saved_valid"], 1);
@@ -135,6 +138,9 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
     assert_eq!(request["event_id"], requests[1]["event_id"]);
     assert_eq!(request["capture_acquisition_index"], 3);
     assert_eq!(request["configuration_revision"], 1);
+    if let Some(path) = listed {
+        assert_eq!(path, one(&log, "writer-complete")["path"]);
+    }
     let stored = &report["artifacts"][0]["configuration"];
     assert_eq!(stored, &report["runtime"]["configuration_revisions"][1]);
     assert_eq!(stored["configuration_revision"], 1);
