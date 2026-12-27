@@ -1576,6 +1576,62 @@ fn rounding_does_not_weaken_the_upper_limit() {
     );
 }
 
+/// The reading at 105 ms counts only when the one at 114 ms confirms it. Until then group 21
+/// has come, or also one more reading that confirms an unsharp one.
+#[test]
+fn a_reading_is_compared_with_all_groups_since_the_one_before_it() {
+    let sharp = [104_999_000, 114_000_000];
+    for (early, readings) in [
+        (20, sharp.to_vec()),
+        (19, [&[96 * MS], &sharp[..]].concat()),
+    ] {
+        let mut rig = Rig::at(200.0, vec![Camera::steady(24); 2]);
+        rig.early_ns = vec![0; 24];
+        rig.early_ns[early] = 1_000_000;
+        rig.host.readings = Some(readings.into_iter().map(Reading::at).collect());
+        let (run, _, _) = play(&rig);
+        assert!(
+            matches!(run.contradiction(), Some(Contradiction::FrameBeforePulse { group, .. })
+                if *group == early as u64),
+            "{early}"
+        );
+        assert_eq!(judge(early..early + 1, &run), SegmentProof::Refuted);
+    }
+}
+
+/// Group 30 comes too early, and nobody remembers it when the reading before it is confirmed.
+/// So that reading does not count, and the next two do again.
+#[test]
+fn a_reading_with_too_many_groups_after_it_proves_nothing() {
+    for groups_after in [1024, 1025] {
+        let mut rig = Rig::at(200.0, vec![Camera::steady(1100); 2]);
+        rig.early_ns = vec![0; 1100];
+        rig.early_ns[30] = 1_000_000;
+        rig = without_readings(rig);
+        let groups = rig.groups();
+        let last = 30 + groups_after;
+        let mut run = rig.begin();
+        for group in &groups[..30] {
+            run.observe(group).unwrap();
+        }
+        run.read(&Reading::at(30 * 5 * MS - 1000), 30);
+        for group in &groups[30..last] {
+            run.observe(group).unwrap();
+        }
+        let read = |run: &mut Run, pulse: usize| {
+            run.read(&Reading::at(pulse as i64 * 5 * MS - 1000), pulse);
+        };
+        read(&mut run, last);
+        assert_eq!(run.has_contradiction(), groups_after == 1024);
+        if groups_after > 1024 {
+            assert_eq!(run.compared_groups(), 0);
+            run.observe(&groups[last]).unwrap();
+            read(&mut run, last + 1);
+            assert_eq!(run.compared_groups(), last as u64 + 1);
+        }
+    }
+}
+
 /// The gap is too long whatever is read after it. Until then group 20 waits for the timestamps
 /// of the next one.
 #[test]

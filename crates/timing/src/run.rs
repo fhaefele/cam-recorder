@@ -261,7 +261,8 @@ impl RunEnd {
 /// group, or if its time is missing or cannot be true. If a frame ended before its own pulse
 /// could have caused it, or a reading does not count a pulse whose frames had ended long
 /// enough before, that is a [contradiction](Self::contradiction). A reading is compared with
-/// the groups that are passed on before and after it.
+/// all groups since the reading before it that was confirmed, and with the groups that are
+/// passed on after it.
 ///
 /// This needs the following, and nothing about delays or jitter:
 ///
@@ -336,7 +337,8 @@ impl RunEnd {
 ///
 /// A reading that fails, comes late or is left out makes nothing wrong. It only adds
 /// nothing. Without any, or if a camera has skipped a pulse that the timestamps did not
-/// show, segments stay [open](SegmentProof::Open) until the stop. The counter wraps, so
+/// show, segments stay [open](SegmentProof::Open) until the stop. A reading also adds nothing if
+/// more than 1024 groups come after it before the next one finds more pulses. The counter wraps, so
 /// two readings must not be further apart than 32766 periods. If they are, or if two in a row
 /// cannot be true, the [counter is lost](Self::is_counter_lost) and nothing more is proven.
 ///

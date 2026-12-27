@@ -5,6 +5,7 @@
 //! them, with whole rates so that all numbers are exact.
 
 use cam_recorder_events::HostNanos;
+use cam_recorder_timing::Delivery;
 use proptest::prelude::*;
 
 use crate::{
@@ -316,16 +317,81 @@ fn play(rig: &Rig) -> (Run, Option<usize>) {
         shown + 10 <= since - since.abs() / 8
     };
     let overlooked = (1..groups.len()).find(|&group| {
-        // Only the last group before a reading is compared with it, but all after it are.
-        let compared = run.taken().iter().filter(|taken| taken.groups <= group + 1);
-        let mut missing = compared.filter(|taken| taken.pulses <= group);
+        let mut missing = run.taken().iter().filter(|taken| taken.pulses <= group);
         missing.any(|taken| misses(&groups[group], taken))
     });
     (run, overlooked)
 }
 
+/// Whether a frame ended before its pulse by all that the readings say. Each reading counts
+/// once a later one finds more pulses, and for the groups since the one before it.
+fn ends_too_early(rig: &Rig) -> (bool, Run) {
+    let mut run = rig.begin();
+    // When the program had a group, the latest end of a transfer, and the earliest time by which
+    // a pulse was shown.
+    let mut groups: Vec<(HostNanos, i128, i128)> = Vec::new();
+    for group in rig.groups() {
+        let _ = run.observe(&group);
+        let ended = |frame: &Option<Delivery>| i128::from(frame.unwrap().timestamp_ns.unwrap().0);
+        let shown = group.iter().zip(&rig.cameras).map(|(frame, camera)| {
+            let frame_ns = ((camera.exposure_us + camera.readout_us) * 1000.0).round() as i128;
+            ended(frame) - frame_ns + 200_000
+        });
+        let last_end = group.iter().map(ended).max().unwrap();
+        groups.push((run.last_received(), last_end, shown.min().unwrap()));
+    }
+    run.pass_all_readings();
+    let taken = run
+        .taken()
+        .iter()
+        .filter(|taken| taken.pulses > 0 && taken.groups > 0);
+    let taken: Vec<_> = taken.collect();
+    let same_count: Vec<_> = taken.chunk_by(|a, b| a.pulses == b.pulses).collect();
+    let hz = i128::from(rig.rate_hz as i64);
+    let is_early = same_count.windows(2).enumerate().any(|(index, readings)| {
+        let number = readings[0][0].pulses as i128;
+        // The next pulse was not shown before this time.
+        let shown = readings[0].iter().map(|taken| {
+            let (received, last_end, _) = groups[taken.groups - 1];
+            let since = between(received, taken.began);
+            last_end + since - since.abs() / 8 - i128::from(COUNTER_SPREAD_NS)
+        });
+        let not_before = shown.max().unwrap();
+        let since = index
+            .checked_sub(1)
+            .map_or(1, |before| same_count[before][0].groups);
+        let compared = (since - 1).max(1)..readings[1][0].groups;
+        compared.into_iter().any(|group| {
+            let periods = group as i128 - number;
+            let slack = if periods < 0 { 4_999 } else { 5_001 };
+            groups[group].2 + 20 < not_before + periods * 1_000_000_000 * 5_000 / (hz * slack)
+        })
+    });
+    (is_early, run)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(4000))]
+
+    #[test]
+    fn a_frame_that_ended_too_early_is_found(
+        story in story(),
+        (at, early_ns) in (any::<prop::sample::Index>(), 0..3_000_000_u64),
+    ) {
+        let mut rig = story.rig;
+        rig.host.readings.as_mut().unwrap().retain(|reading| reading.told.is_none());
+        let at = at.index(rig.early_ns.len());
+        rig.early_ns[at] += early_ns;
+        let groups = rig.groups();
+        let is_late = |groups: &[Vec<Option<Delivery>>]| {
+            let mut cameras = groups[0].iter().zip(&groups[1]);
+            cameras.all(|(one, next)| one.unwrap().timestamp_ns < next.unwrap().timestamp_ns)
+        };
+        // Times that go back say nothing.
+        prop_assume!(groups.windows(2).all(is_late));
+        let (is_early, run) = ends_too_early(&rig);
+        prop_assert!(!is_early || run.has_contradiction());
+    }
 
     #[test]
     fn only_readings_that_can_be_true_together_prove_anything(story in story()) {
