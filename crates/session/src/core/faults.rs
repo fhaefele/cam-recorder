@@ -49,29 +49,28 @@ pub(crate) fn lost_delivery(failure: &Failure) -> bool {
     )
 }
 
-fn recover(enabled: bool, evidence: &FaultEvidence, origin: Origin) -> bool {
+fn recoverable(evidence: &FaultEvidence, origin: Origin) -> bool {
     use FaultEvidence::*;
-    enabled
-        && match evidence {
-            FailedObservation(_)
-            | DeliveryIdDiscontinuity(_)
-            | FrameTriggerCorrespondence(_)
-            | SkippedFrameTriggers(_)
-            | Transport(_) => true,
-            MissingGroupMember { expected, observed } => {
-                observed.len() < expected.len()
-                    && observed
-                        .iter()
-                        .enumerate()
-                        .all(|(i, id)| expected.contains(id) && !observed[..i].contains(id))
-            }
-            AcquisitionError { error_type } => match error_type {
-                ErrorType::Timeout | ErrorType::Hardware => true,
-                ErrorType::Acquisition => matches!(origin, Origin::Explained),
-                _ => false,
-            },
-            InvalidObservation {} | Other { .. } => false,
+    match evidence {
+        FailedObservation(_)
+        | DeliveryIdDiscontinuity(_)
+        | FrameTriggerCorrespondence(_)
+        | SkippedFrameTriggers(_)
+        | Transport(_) => true,
+        MissingGroupMember { expected, observed } => {
+            observed.len() < expected.len()
+                && observed
+                    .iter()
+                    .enumerate()
+                    .all(|(i, id)| expected.contains(id) && !observed[..i].contains(id))
         }
+        AcquisitionError { error_type } => match error_type {
+            ErrorType::Timeout | ErrorType::Hardware => true,
+            ErrorType::Acquisition => matches!(origin, Origin::Explained),
+            _ => false,
+        },
+        InvalidObservation {} | Other { .. } => false,
+    }
 }
 
 /// What happened, with the camera and the facts that the log has apart from the reason.
@@ -127,10 +126,10 @@ impl Core {
             return None;
         }
         let first = self.faults.is_empty();
-        let enabled = self.can_recover();
-        let after = if found
-            .iter()
-            .all(|one| recover(enabled, &one.fault.evidence, one.origin))
+        let after = if self.can_recover()
+            && found
+                .iter()
+                .all(|one| recoverable(&one.fault.evidence, one.origin))
         {
             self.disposition = Disposition::Recovering;
             self.ready_since = None;
@@ -319,7 +318,11 @@ impl Core {
 
     /// The operator sees the first fault, unless a later one tells what to do about it.
     fn explain(&mut self, fault: &Fault, origin: Origin) {
-        if self.disposition == Disposition::Recovering {
+        // The last counts can still invalidate a recording after cancellation.
+        // Another recoverable fault does not turn that stop into a failed session.
+        if self.disposition == Disposition::Recovering
+            || self.recovery_cancelled && recoverable(&fault.evidence, origin)
+        {
             if matches!(origin, Origin::Explained) {
                 self.notices.push(told(fault));
             }
@@ -409,16 +412,13 @@ mod tests {
             ),
         ];
         for (evidence, expected) in cases {
-            for enabled in [false, true] {
-                assert_eq!(
-                    recover(enabled, &evidence, Origin::Applied),
-                    enabled && expected,
-                    "{evidence:?}"
-                );
-            }
+            assert_eq!(
+                recoverable(&evidence, Origin::Applied),
+                expected,
+                "{evidence:?}"
+            );
         }
-        assert!(recover(
-            true,
+        assert!(recoverable(
             &error(ErrorType::Acquisition),
             Origin::Explained
         ));

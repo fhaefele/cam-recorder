@@ -1325,6 +1325,84 @@ fn stopping_while_collecting_history_cancels_recovery() {
     }
 }
 
+/// The damaged group arrives at 460 ms. The stop takes another 10 ms, and
+/// only the last counter report shows the loss since the reading at 400 ms.
+fn cancel_before_final_counts() -> Story {
+    Story {
+        troubles: vec![
+            Trouble::Corrupt {
+                camera: 0,
+                pulse: 90,
+            },
+            Trouble::BoardLoss { camera: 1, ms: 420 },
+        ],
+        replacements: vec![vec![]],
+        stop_ms: 464,
+        ..Story::default()
+    }
+}
+
+#[test]
+fn final_counts_still_judge_recordings_after_cancellation() {
+    for with_recording in [false, true] {
+        let mut story = cancel_before_final_counts();
+        if with_recording {
+            story.requests_ms.push(390);
+        }
+        let done = play(&story);
+        let mut events = done.events.iter().map(|event| event.body.name());
+        for expected in [
+            "recovery-started",
+            "recovery-cancelled",
+            "integrity-fault",
+            "acquisition-stopped",
+        ] {
+            assert!(
+                events.any(|name| name == expected),
+                "{expected}\n{}",
+                done.log()
+            );
+        }
+        assert_eq!(done.count("shutdown-requested"), 1);
+        assert_eq!(done.count("recovery-restarting"), 0);
+        assert_eq!(done.count("recovery-failed"), 0);
+        assert_eq!(done.outcome.problem, None, "{}", done.log());
+        assert_eq!(
+            done.outcome.summary.saved_invalid,
+            u64::from(with_recording)
+        );
+        assert_eq!(
+            done.report.count(RequestState::Invalid),
+            u64::from(with_recording)
+        );
+        let expected = if with_recording {
+            cam_recorder_events::Outcome::CaptureInvalid
+        } else {
+            cam_recorder_events::Outcome::Ok
+        };
+        assert_eq!(status(&done), expected, "{}", done.log());
+    }
+}
+
+#[test]
+fn cancellation_cannot_hide_unsafe_outputs_or_an_unrecoverable_fault() {
+    let mut story = cancel_before_final_counts();
+    story.accused_ms = Some(466);
+    let done = play(&story);
+    assert_eq!(done.count("recovery-cancelled"), 1);
+    let problem = done.outcome.problem.unwrap();
+    assert_eq!(problem.kind, cam_recorder_events::ErrorType::Acquisition);
+    assert_eq!(problem.message, "a synthetic fault");
+
+    let mut story = cancel_before_final_counts();
+    story.troubles.push(Trouble::Dies { ms: 454 });
+    let done = play(&story);
+    assert_eq!(done.count("recovery-cancelled"), 1);
+    let problem = done.outcome.problem.unwrap();
+    assert_eq!(problem.kind, cam_recorder_events::ErrorType::Hardware);
+    assert!(problem.message.contains("outputs"), "{problem:?}");
+}
+
 #[test]
 fn the_next_cameras_cannot_prove_a_window_after_process_loss() {
     let done = play(&Story {

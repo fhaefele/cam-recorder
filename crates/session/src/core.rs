@@ -155,6 +155,8 @@ pub(crate) struct Core {
     /// The caller can replace an acquisition and wants interrupted windows cut.
     pub managed: bool,
     recovery: Option<recovery::Recovery>,
+    /// The operator ended an episode while more camera evidence could still arrive.
+    recovery_cancelled: bool,
     /// The first reason was a recording that could not be written.
     writer_failed: bool,
     writer_progress: Option<HostNanos>,
@@ -211,6 +213,7 @@ impl Core {
             disposition: Disposition::Recording,
             managed: false,
             recovery: None,
+            recovery_cancelled: false,
             writer_failed: false,
             writer_progress: None,
             check_writers_at: now,

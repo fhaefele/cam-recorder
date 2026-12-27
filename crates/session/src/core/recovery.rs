@@ -107,6 +107,7 @@ impl Core {
                 | StopReason::TerminalClosed
         ) && let Some(recovery) = self.recovery.take()
         {
+            self.recovery_cancelled = true;
             self.log(EventBody::RecoveryCancelled(Box::new(RecoveryCancelled {
                 reason: reason.clone(),
                 episode: recovery.episode(self.now),
