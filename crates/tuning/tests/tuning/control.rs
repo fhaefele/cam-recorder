@@ -5,7 +5,7 @@ use cam_recorder_model::CameraName::*;
 use cam_recorder_tuning::{
     Action, ApplyResult, CameraAction, CameraField, CameraOutcome, CameraState, CameraTask,
     Command, Committed, Field, LastingTask, NotStarted, OperationState, Phase, RefusalReason,
-    Request, SuggestionKind, Trial, Tuning,
+    Request, SuggestionKind, Trial, Tuning, changes,
 };
 
 use crate::support::*;
@@ -824,8 +824,10 @@ fn the_noise_of_the_board_is_no_change() {
     let requested = session().with_tuned_values(&values).unwrap();
     let mut trial = trial(&requested);
     trial.trigger.as_mut().unwrap().frame_rate_hz = 59.939_999_999_999_976;
-    let (tuning, _) = Tuning::new(requested, &trial, limits()).unwrap();
+    let (tuning, _) = Tuning::new(requested.clone(), &trial, limits()).unwrap();
     let status = tuning.status();
+    // Such as after a reload, or in the list of rounded values.
+    assert!(changes(&requested, &tuning.current().applied).is_empty());
     assert!(!status.has_unsaved_changes && !status.has_unapplied_changes);
 }
 

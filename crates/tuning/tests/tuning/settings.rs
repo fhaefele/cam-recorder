@@ -73,6 +73,14 @@ fn every_field_that_the_cameras_cannot_have_is_named() {
 }
 
 #[test]
+fn a_fraction_of_a_pixel_is_named_once() {
+    let found = refused(|values| {
+        camera(values, Camera2).readout_region = [8.5, 32.0, 800.0, 600.0];
+    });
+    assert_eq!(found, [("camera2.roi".to_owned(), "rule")]);
+}
+
+#[test]
 fn values_in_effect_are_never_refused() {
     let mut limits = limits();
     let ranges = limits.cameras.get_mut(&Camera1).unwrap();
