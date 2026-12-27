@@ -355,6 +355,20 @@ fn a_request_without_images_closes_no_other_recording() {
     assert_eq!(described.unwrap()["recording_id"], *ids[2]);
     assert_eq!(shade(&browser, &ids[1]), Ok(2));
 
+    // Its images would, but nobody draws them.
+    let list = browser.list();
+    let ask = |id: &str| {
+        let collection = list["collection_id"].as_str().unwrap();
+        let place = [("position", "1"), ("alignment", "recorded")];
+        let fields = [[("collection_id", collection), ("recording_id", id)], place].concat();
+        browser.send(Method::Get, "/api/frame", &fields)
+    };
+    let others = [0; 4].map(|_| ask(&ids[0]));
+    assert!(others.iter().all(|response| response.status() == 200));
+    assert_eq!(ask(&ids[2]).status(), 503);
+    drop(others);
+    assert_eq!(shade(&browser, &ids[1]), Ok(2));
+
     // Its images need the place.
     assert_eq!(shade(&browser, &ids[2]), Ok(3));
     assert!(shade(&browser, &ids[1]).is_err());

@@ -155,12 +155,12 @@ impl Player {
             .map(|camera| positions.cell(camera, position))
             .collect();
         let cells = cells.ok_or("frame position outside recording")?;
-        // Nothing is wrong with the request, so it may close another recording.
-        self.collection.keep_open(id, &clip);
         let turn = self
             .turns
             .take(render::needed_bytes(clip.sizes(), &settings));
         let turn = turn.ok_or(Problem::Busy)?;
+        // The images can be drawn, so they may close another recording.
+        self.collection.keep_open(id, &clip);
         let mut images = render::images(&clip, &cells, &settings, reduction);
         if images.iter().any(|image| image.is_err()) && !clip.is_untouched() {
             // It fails with the reason if this was more than a new name.
