@@ -9,7 +9,7 @@ mod simulation;
 
 use cam_recorder_model::{CameraName, PixelFormat};
 use cam_recorder_preview::{Preview, Started};
-use recorder::{PATIENCE, Page, get};
+use recorder::{Answer, PATIENCE, Page, get};
 use simulation::{Cameras, settings};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -65,7 +65,8 @@ fn port_of(preview: &Preview) -> u16 {
 fn the_recorder_never_waits_and_memory_has_a_limit() {
     let cameras: Vec<_> = (1..=4).map(|number| (number, 2448, 2048, 0)).collect();
     // The largest pictures with the least memory.
-    let preview = "port = 0\nmax_width = 1920\nmax_height = 1080\nworker_memory_mib = 256";
+    let preview = "port = 0\nmax_width = 1920\nmax_height = 1080\nworker_memory_mib = 256\n\
+                   worker_cpu_percent = 100";
     let settings = settings(&cameras, PixelFormat::Mono12, 200, preview);
     let source = Cameras::new(&settings, 3);
     let groups = [source.group(noise).unwrap(), source.group(noise).unwrap()];
@@ -92,7 +93,7 @@ fn the_recorder_never_waits_and_memory_has_a_limit() {
         allocations += ALLOCATIONS.get() - allocations_before;
         waits += number("/proc/thread-self/status", "voluntary_ctxt_switches:") - waits_before;
         offers += 1;
-        if offers.is_multiple_of(50) {
+        if offers.is_multiple_of(20) {
             most_resident = most_resident.max(number("/proc/self/status", "VmRSS:"));
             let state = get(port, "/api/state").json();
             most_files = most_files.max(state["image_file_bytes"].as_u64().unwrap());
@@ -104,8 +105,9 @@ fn the_recorder_never_waits_and_memory_has_a_limit() {
     assert_eq!(allocations, 0, "allocations in {offers} offers");
     // Reading `/proc` can wait by itself, but not every time.
     assert!(waits <= offers / 100, "{waits} waits in {offers} offers");
+    // Each page holds a part of 5 MB and at least three pictures of 1.25 MB.
     assert!(
-        most_files > 40 << 20,
+        most_files > 4 * 8_750_000,
         "the pages were hardly a burden: {most_files} B"
     );
     assert!(most_files < 256 << 20, "{most_files} B");
@@ -119,15 +121,36 @@ fn the_recorder_never_waits_and_memory_has_a_limit() {
 }
 
 /// Pages that stop reading, each with another camera at full size and so with
-/// other files.
+/// other files. All at once, because the server gives up a page after a while.
 fn four_stalled_pages(port: u16) -> Vec<TcpStream> {
-    let pages = (0..4).map(|number| {
-        let mut page = Page::new(port, &format!("page{number}"));
-        page.wish = format!("&crop=camera{}:0,0,2448,2048", number + 1);
-        page.images();
+    let pages: Vec<_> = (1..=4)
+        .map(|number| thread::spawn(move || stalled_page(port, number)))
+        .collect();
+    let pages = pages.into_iter();
+    pages.map(|page| page.join().unwrap()).collect()
+}
+
+/// Asks until an answer with images has begun.
+fn stalled_page(port: u16, number: u8) -> TcpStream {
+    let mut page = Page::new(port, &format!("page{number}"));
+    page.wish = format!("&crop=camera{number}:0,0,2448,2048");
+    loop {
         let mut stream = page.send();
-        stream.read_exact(&mut [0; 1]).unwrap();
-        stream
-    });
-    pages.collect()
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            head.extend(byte);
+        }
+        let head = String::from_utf8(head).unwrap().to_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "));
+        if length.unwrap().parse::<usize>().unwrap() > 1 << 20 {
+            return stream;
+        }
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).unwrap();
+        page.take(&Answer { status: 200, body });
+    }
 }

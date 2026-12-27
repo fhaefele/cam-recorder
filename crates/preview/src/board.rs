@@ -98,8 +98,11 @@ struct Client {
     /// An answer to it is being made or sent.
     is_served: bool,
     last_served: Instant,
-    /// What it waits for. The time decides whose turn it is.
-    wanted: Option<(Instant, Option<Crop>)>,
+    /// When it got its last images, or came. That decides whose turn it is,
+    /// however often it has asked since.
+    last_images: Instant,
+    /// What it waits for.
+    wanted: Option<Option<Crop>>,
     /// The version of the state that it got.
     version: u64,
 }
@@ -176,10 +179,9 @@ impl Board {
         let mut wanted: Vec<_> = state
             .clients
             .iter()
-            .filter_map(|client| client.wanted)
-            .filter_map(|(since, crop)| Some((since, crop?)))
+            .filter_map(|client| Some((client.last_images, client.wanted??)))
             .collect();
-        wanted.sort_by_key(|&(since, _)| since);
+        wanted.sort_by_key(|&(last_images, _)| last_images);
         let mut crops = Vec::new();
         for (_, crop) in wanted {
             if !crops.contains(&crop) {
@@ -196,7 +198,7 @@ impl Board {
     pub(crate) fn publish(&self, frame: Frame) {
         let mut state = self.lock();
         for client in &mut state.clients {
-            if client.wanted.is_some_and(|(_, crop)| frame.has(crop)) {
+            if client.wanted.is_some_and(|crop| frame.has(crop)) {
                 client.wanted = None;
             }
         }
@@ -238,6 +240,7 @@ impl Board {
                 id: id.into(),
                 is_served: true,
                 last_served: now,
+                last_images: now,
                 wanted: None,
                 version: 0,
             });
@@ -361,6 +364,9 @@ impl Visit {
                 if let Some(client) = state.client(&self.id) {
                     client.wanted = None;
                     client.version = version;
+                    if frame.is_some() {
+                        client.last_images = Instant::now();
+                    }
                 }
                 let frame = frame.map(|frame| (number, frame));
                 return Update { frame, waited };
@@ -370,7 +376,7 @@ impl Visit {
                 && client.wanted.is_none()
                 && has_images
             {
-                client.wanted = Some((start, wish.crop));
+                client.wanted = Some(wish.crop);
                 self.board.changed.notify_all();
             }
             let pause = STATUS_INTERVAL.min(limit - waited);
@@ -390,5 +396,59 @@ impl Drop for Visit {
         }
         drop(state);
         self.board.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status;
+
+    #[test]
+    fn the_page_without_images_for_the_longest_time_is_first() {
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let crop = |x| Crop {
+            camera: CameraName::Camera1,
+            region: Region {
+                x,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        };
+        let wish = |seen, x| Wish {
+            seen,
+            version: 1,
+            crop: Some(crop(x)),
+        };
+        let short = Duration::from_millis(1);
+        let first = board.enter("first").unwrap();
+        let second = board.enter("second").unwrap();
+        board.publish(Frame {
+            since: Instant::now(),
+            cameras: BTreeMap::new(),
+            crops: vec![(
+                crop(1),
+                Sent {
+                    region: crop(1).region,
+                    step: 1,
+                    histogram: [0; 256],
+                    file: Arc::new(crate::limits::Memory::new(9).count(Vec::new())),
+                },
+            )],
+        });
+        assert!(first.wait(&wish(0, 1), short).frame.is_some());
+        // The second page gives up and asks again after the first one.
+        assert!(second.wait(&wish(0, 2), short).frame.is_none());
+        let limit = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            scope.spawn(|| first.wait(&wish(1, 1), limit));
+            while board.wanted_crops().is_empty() {}
+            scope.spawn(|| second.wait(&wish(1, 2), limit));
+            while board.wanted_crops().len() < 2 {}
+            assert_eq!(board.wanted_crops(), [crop(2), crop(1)]);
+            board.end(End::Failed(String::new()));
+        });
     }
 }
