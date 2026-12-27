@@ -213,7 +213,10 @@ impl Installation {
         let settings = self.settings()?;
         settings.shells.iter().try_for_each(Block::check)?;
         let mut notes = Vec::new();
-        if !self.installed(active.as_deref())?.is_empty() && !self.commands(&settings).is_used {
+        notes.extend(super::previous_commands(&settings));
+        if (self.saved()?.is_some() || !self.installed(active.as_deref())?.is_empty())
+            && !self.commands(&settings).is_used
+        {
             notes.push(self.no_commands_in(&settings));
         }
         let mut plan: Vec<_> = self

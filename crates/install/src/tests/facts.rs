@@ -663,21 +663,7 @@ fn a_repair_after_missing_facts() {
 fn commands_that_a_failed_installation_cannot_remove() {
     let scene = Scene::new();
     let command = scene.path("own/cam-recorder");
-    let gate: Gate = Arc::new({
-        let command = command.clone();
-        move |step, path: &Path| {
-            let is_switch = step == Step::Rename && path.ends_with("current");
-            if is_switch || step == Step::Remove && path == command {
-                return Err(io::ErrorKind::StorageFull.into());
-            }
-            Ok(())
-        }
-    });
-    let options = commands_in(scene.path("own"));
-    let error = Scene::with_gate(scene.home.path(), gate)
-        .install(&scene.release(NEW), &options)
-        .unwrap_err()
-        .to_string();
+    let error = fail_switch(&scene, &scene.path("own")).to_string();
     assert_eq!(names(&scene.path("own")), ["cam-recorder"]);
     let named = format!("{} could not be removed", command.display());
     assert!(error.contains(&named), "{error}");
@@ -743,4 +729,138 @@ fn a_program_that_changes_while_it_is_copied() {
             fs::write(&source, intact).unwrap();
         }
     }
+}
+
+#[test]
+fn a_failure_after_writing_lost_settings_leaves_them_missing() {
+    let scene = Scene::with_old();
+    let path = scene.root().join("settings.json");
+    fs::remove_file(&path).unwrap();
+    let gate = gate_when(
+        |step, path| step == Step::Rename && path.ends_with("current"),
+        {
+            let path = path.clone();
+            move || {
+                assert!(path.exists());
+                Err(io::ErrorKind::StorageFull.into())
+            }
+        },
+    );
+    let error = Scene::with_gate(scene.home.path(), gate)
+        .install(&scene.release(NEW), &commands_in(scene.path("bin")))
+        .unwrap_err();
+    assert!(matches!(error, Error::Disk { .. }), "{error}");
+    assert!(!path.exists());
+    scene.assert_runs(OLD);
+}
+
+/// Failure after the commands have been created, before the new version is active.
+fn fail_switch(scene: &Scene, directory: &Path) -> Error {
+    let command = directory.join("cam-recorder");
+    let gate: Gate = Arc::new(move |step, path| {
+        if step == Step::Rename && path.ends_with("current")
+            || step == Step::Remove && path == command
+        {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    });
+    Scene::with_gate(scene.home.path(), gate)
+        .install(&scene.release(NEW), &commands_in(directory.to_owned()))
+        .unwrap_err()
+}
+
+#[test]
+fn a_failed_move_does_not_forget_a_new_command() {
+    let scene = Scene::with_old();
+    fs::rename(scene.path("bin"), scene.path("away")).unwrap();
+    let own = scene.path("own");
+    let error = fail_switch(&scene, &own);
+    assert!(
+        error.to_string().contains("could not be removed"),
+        "{error}"
+    );
+    assert_eq!(names(&own), ["cam-recorder"]);
+    scene.installation().uninstall().unwrap();
+    assert!(names(&own).is_empty());
+}
+
+#[test]
+fn a_failed_first_installation_still_needs_the_disk_with_its_commands() {
+    let scene = Scene::new();
+    let own = scene.path("disk/own");
+    fail_switch(&scene, &own);
+    assert_eq!(names(&own), ["cam-recorder"]);
+    fs::rename(scene.path("disk"), scene.path("away")).unwrap();
+    let result = scene
+        .installation()
+        .install(&scene.release(NEW), &default());
+    assert!(
+        matches!(result, Err(Error::MissingCommandDirectory(_))),
+        "{result:?}"
+    );
+    assert!(!scene.path("disk").exists());
+    told(scene.installation().uninstall(), "had no command");
+}
+
+#[test]
+fn a_command_that_cannot_be_examined_is_reported() {
+    let scene = Scene::new();
+    let bin = scene.path("bin");
+    let gate = gate_when(
+        |step, path| step == Step::Rename && path.ends_with("current"),
+        {
+            let bin = bin.clone();
+            move || {
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o400))?;
+                Err(io::ErrorKind::StorageFull.into())
+            }
+        },
+    );
+    let result = Scene::with_gate(scene.home.path(), gate).install(&scene.release(NEW), &default());
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = result.unwrap_err().to_string();
+    for name in ["cam-recorder", "cam-recorder-viewer"] {
+        assert!(
+            error.contains(&format!("{name} could not be removed")),
+            "{error}"
+        );
+    }
+    scene.installation().uninstall().unwrap();
+    assert!(names(&bin).is_empty());
+}
+
+#[test]
+fn an_interrupted_move_still_names_the_old_command_directory() {
+    let scene = Scene::with_old();
+    let old = scene.path("bin");
+    fs::rename(&old, scene.path("away")).unwrap();
+    // From here no more writes are possible, as after a kill.
+    let stopped = Mutex::new(false);
+    let gate: Gate = Arc::new(move |step, path| {
+        let mut stopped = stopped.lock().unwrap();
+        *stopped |= step == Step::Rename && path.ends_with("current");
+        if *stopped {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    });
+    let own = scene.path("own");
+    Scene::with_gate(scene.home.path(), gate)
+        .install(&scene.release(NEW), &commands_in(own.clone()))
+        .unwrap_err();
+    assert_eq!(names(&own).len(), 2);
+    let installation = scene.installation();
+    for notes in [
+        installation.plan_uninstall().unwrap(),
+        installation.uninstall().unwrap().notes,
+    ] {
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains(old.to_str().unwrap())),
+            "{notes:?}"
+        );
+    }
+    assert!(names(&own).is_empty());
 }

@@ -294,18 +294,11 @@ impl Installation {
     /// The settings, if commands can be created in their directory.
     fn usable_settings(&self) -> Result<Settings, Error> {
         let settings = self.settings()?;
-        let is_usable = if self.commands(&settings).own().is_err() {
-            // Before the first installation, the usual error says more.
-            !exists(&self.root.join(SETTINGS))
-        } else {
-            let versions = self.versions();
-            // Another one than the usual one can be on a disk that is not mounted,
-            // and the usual one can be a link to such a disk. It is created before a
-            // version is complete.
-            settings.commands.is_dir()
-                || settings.commands == self.default_commands && !exists(&settings.commands)
-                || !exists(&versions.current_link()) && versions.complete()?.is_empty()
-        };
+        // A saved custom directory already existed, even if the first switch failed.
+        // Recreating it could write to the mount point of an absent disk.
+        let is_usable = self.commands(&settings).own().is_ok()
+            && (settings.commands.is_dir()
+                || settings.commands == self.default_commands && !exists(&settings.commands));
         if is_usable {
             Ok(settings)
         } else {
@@ -491,7 +484,7 @@ impl Installation {
         let versions = self.versions();
         let existing = versions.names()?;
         let path = self.root.join(SETTINGS);
-        let saved = self.saved()?;
+        let mut saved = self.saved()?;
         let was_installed = !self.installed(before)?.is_empty();
         let result = install(before);
         // After an incomplete change, a power failure could return to the version
@@ -501,11 +494,22 @@ impl Installation {
             let _ = versions.prune_except(|name| {
                 !is_unfinished_version(name) && existing.contains(&name.into())
             });
+            let left_commands =
+                matches!(&result, Err(Error::NotTakenBack { left, .. }) if !left.is_empty());
+            if left_commands
+                && let Some(saved) = &mut saved
+                && let Ok(Some(now)) = self.saved()
+            {
+                // Keep the address of the remaining links, but restore channel and cameras.
+                saved.commands = now.commands;
+                saved.previous_commands = now.previous_commands;
+            }
             let _ = match saved {
                 // A new version that a program holds stays, and needs them. So do
                 // new commands that could not be removed.
                 None if !was_installed
-                    && (!versions.complete().is_ok_and(|names| names.is_empty())
+                    && (left_commands
+                        || !versions.complete().is_ok_and(|names| names.is_empty())
                         || self.knows_commands()) =>
                 {
                     Ok(())
@@ -543,7 +547,37 @@ impl Installation {
             .and_then(|active| self.installed(active.as_deref()))
             .is_ok_and(|installed| !installed.is_empty());
         let expected = saved.unwrap_or(settings);
-        (is_installed && !self.commands(expected).is_used).then(|| self.no_commands_in(expected))
+        if (is_installed || saved.is_some()) && !self.commands(expected).is_used {
+            Some(self.no_commands_in(expected))
+        } else {
+            previous_commands(expected)
+        }
+    }
+
+    /// Remember the old directory until the operator can be told that its commands
+    /// are missing. Never use this path to delete anything.
+    fn save_commands(
+        &self,
+        saved: Option<&Settings>,
+        settings: &mut Settings,
+    ) -> Result<(), Error> {
+        if let Some(saved) = saved
+            && !self.commands(saved).is_used
+        {
+            settings.previous_commands = Some(saved.commands.clone());
+        }
+        if saved != Some(settings) {
+            settings.write(&self.disk, &self.root.join(SETTINGS))?;
+        }
+        Ok(())
+    }
+
+    fn reported_commands(&self, settings: &mut Settings, notes: &mut Vec<String>) {
+        if settings.previous_commands.take().is_some()
+            && let Err(error) = settings.write(&self.disk, &self.root.join(SETTINGS))
+        {
+            notes.push(error.to_string());
+        }
     }
 
     fn install_found(
@@ -585,14 +619,13 @@ impl Installation {
         notes.extend(self.other_directory(saved.as_ref(), &settings));
         let manifest = read_manifest(&self.versions().path(name))?;
         self.commands(&settings).check(manifest.commands())?;
-        if saved.as_ref() != Some(&settings) {
-            settings.write(&self.disk, &self.root.join(SETTINGS))?;
-        }
+        self.save_commands(saved.as_ref(), &mut settings)?;
         let created = self.switch(name, activate, &manifest, &settings)?;
         if activate {
             notes.push("this version is active again".to_owned());
         }
         notes.extend(created.iter().map(|path| is_back(path)));
+        self.reported_commands(&mut settings, &mut notes);
         notes.extend(new_channel(saved.as_ref(), &settings));
         let setups = self.shells_to_set_up(saved.as_ref(), &settings, options);
         notes.extend(self.set_up_shells(&setups, &mut settings));
@@ -682,9 +715,7 @@ impl Installation {
         // Both before a version is complete, so that one without them shows that they
         // were lost.
         self.disk.create_directories(&settings.commands)?;
-        if saved.as_ref() != Some(&settings) {
-            settings.write(&self.disk, &self.root.join(SETTINGS))?;
-        }
+        self.save_commands(saved.as_ref(), &mut settings)?;
         let name = versions.add(&staged)?;
         if let Some(program) = &camera_program {
             check_copy(program, &versions.path(&name), &manifest)?;
@@ -715,6 +746,7 @@ impl Installation {
             Ok(left) => notes.extend(left.iter().map(|(name, why)| self.still_there(name, why))),
             Err(error) => notes.push(format!("old versions were not removed: {error}")),
         }
+        self.reported_commands(&mut settings, &mut notes);
         notes.extend(new_channel(saved.as_ref(), &settings));
         let setups = self.shells_to_set_up(saved.as_ref(), &settings, options);
         notes.extend(self.set_up_shells(&setups, &mut settings));
@@ -998,11 +1030,13 @@ impl Installation {
         let settings = self.settings()?;
         settings.shells.iter().try_for_each(Block::check)?;
         versions.check_nothing_runs()?;
-        let was_installed = !self.installed(active.as_deref())?.is_empty();
+        let was_installed =
+            self.saved()?.is_some() || !self.installed(active.as_deref())?.is_empty();
         let commands = self.commands(&settings);
         let partly = |error: Error| error.after("only a part of the installation is removed");
         // Keep a working command for a second attempt if a startup file cannot be changed.
         let mut notes = Vec::new();
+        notes.extend(previous_commands(&settings));
         for block in &settings.shells {
             match block.remove(&self.disk) {
                 Ok(BlockState::Changed) => notes.push(changed_block(block)),
@@ -1270,6 +1304,13 @@ const NOT_ASKED: &str = "the files are intact, but whether the programs work was
 /// The version that a person means, who can also give the name of its tag.
 fn number(version: &str) -> &str {
     version.strip_prefix('v').unwrap_or(version)
+}
+
+fn previous_commands(settings: &Settings) -> Option<String> {
+    settings.previous_commands.as_ref().map(|directory| format!(
+        "an earlier installation could not find its commands in {}. Check for links to this installation wherever the commands were moved",
+        directory.display()
+    ))
 }
 
 /// Says that later updates come from another place than before.
