@@ -33,11 +33,9 @@ pub trait Cameras {
     ///
     /// The status never waits for its reader and reports no failure. It must get
     /// every event of the session log, because the events decide the outcome of
-    /// a session that did not fail. Only what they prove is a success. Every
-    /// recording needs its whole chain of events in its order, and once cameras
-    /// are open, `acquisition-stopped` has to come before the last event, which
-    /// is `shutdown-complete`. See [`SessionEnd`](cam_recorder_events::SessionEnd)
-    /// for the evidence and [`RecordStatus::finished`] for what else has to agree.
+    /// a session that did not fail. Only what they prove is a success. See
+    /// [what a recorder has to write](cam_recorder_events#what-a-recorder-has-to-write)
+    /// and [`RecordStatus::finished`] for what else has to agree.
     ///
     /// Only this can end the command from now on, so it must read
     /// [`Controls::inputs`] during every wait, from the first one on. If a

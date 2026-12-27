@@ -15,16 +15,15 @@ pub enum SessionEnd {
     ///
     /// - `session-start` is the first line and `shutdown-complete` the last.
     ///   Every line between them is intact.
-    /// - Every event that this version knows was possible in the state that the
-    ///   lines before it led to, and says what a session has to say there. An
-    ///   event of another run, of another acquisition or with other settings
-    ///   does not. [`Decoded::Unknown`] events are only intact, because a later
-    ///   version can add some.
+    /// - No event contradicts another, comes before one that is its cause, or is
+    ///   of another run, of another acquisition or of other settings.
+    ///   [`Decoded::Unknown`] events are only intact, because a later version can
+    ///   add some.
     /// - A valid recording was accepted while the cameras ran, captured with all
     ///   cameras of the settings and all frames of the window that applied to
     ///   it, acknowledged, judged to be without loss and stored under the path
-    ///   that was reserved for it, in this order. If one of these events is
-    ///   missing or says something else, the recording is at most invalid.
+    ///   that was reserved for it. Its request is the first of these events and
+    ///   its result the last. The others come once each, in any order.
     /// - The session stopped its cameras before it ended, if an event says that it
     ///   used any.
     /// - A recording that has no known file at its path counts as a publication
@@ -32,6 +31,8 @@ pub enum SessionEnd {
     ///
     /// An event that is damaged and still plausible stays unnoticed if nothing
     /// follows from it, such as a time or a counter for the operator.
+    ///
+    /// See [what a recorder has to write](crate#what-a-recorder-has-to-write).
     ///
     /// The session can say itself that something went wrong, or fail to prove
     /// that its cameras stopped, see
