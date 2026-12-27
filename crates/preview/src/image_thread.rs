@@ -2,13 +2,13 @@
 
 use crate::{
     board::{Board, Crop, End, Frame, Sent},
-    handover::{Borrowed, Handover},
+    handover::Handover,
     limits::{Memory, ProcessorShare},
     picture::{Excerpt, Picture, Region, step},
 };
 use cam_recorder_config::{Preview as Limits, Settings};
 use cam_recorder_display::Settings as Display;
-use cam_recorder_images::Image;
+use cam_recorder_images::{Image, ImageLease};
 use cam_recorder_model::{CameraName, PixelFormat};
 use std::{
     any::Any,
@@ -110,7 +110,7 @@ impl ImageThread {
             };
             let work = self.share.start();
             let since = group.since;
-            excerpts.copy(&group, &self.cameras, &self.board.wanted_crops())?;
+            excerpts.copy(group.images(), &self.cameras, &self.board.wanted_crops())?;
             drop(group);
             let (display_version, settings) = self.board.settings();
             match self.pictures(&excerpts, &settings) {
@@ -187,11 +187,10 @@ struct Excerpts {
 impl Excerpts {
     fn copy(
         &mut self,
-        group: &Borrowed,
+        images: &ImageLease,
         cameras: &BTreeMap<CameraName, Shown>,
         wanted: &[Crop],
     ) -> Result<(), String> {
-        let images = group.images();
         self.cameras
             .retain(|&camera, _| images.cameras().contains(&camera));
         for (&name, camera) in cameras {
@@ -206,15 +205,16 @@ impl Excerpts {
         self.crops.clear();
         let mut pixels = 0;
         for &crop in wanted {
+            let Some(image) = images.image(crop.camera) else {
+                continue;
+            };
             pixels += crop.region.pixels();
             if pixels > MAX_CROP_PIXELS {
                 break;
             }
-            if let Some(image) = images.image(crop.camera) {
-                let mut excerpt = Excerpt::default();
-                excerpt.copy(&image, crop.region, 1);
-                self.crops.push((crop, excerpt));
-            }
+            let mut excerpt = Excerpt::default();
+            excerpt.copy(&image, crop.region, 1);
+            self.crops.push((crop, excerpt));
         }
         Ok(())
     }
@@ -291,6 +291,27 @@ mod tests {
             "preview stopped: internal error: expected by a test"
         );
         assert_eq!(feed.take_failure(), None);
+    }
+
+    #[test]
+    fn an_absent_camera_costs_no_crop_pixels() {
+        let settings = settings(&[(2, 16, 8, 0), (3, 16, 8, 0)], PixelFormat::Mono8, 200, "");
+        let cameras = Cameras::new(&settings, 1);
+        let group = cameras.group(|_, _, _| 7).unwrap();
+        let wanted = [
+            Crop {
+                camera: CameraName::Camera1,
+                region: Region::whole(3840, 2160),
+            },
+            Crop {
+                camera: CameraName::Camera2,
+                region: Region::whole(16, 8),
+            },
+        ];
+        let mut excerpts = Excerpts::default();
+        excerpts.copy(&group, &BTreeMap::new(), &wanted).unwrap();
+        assert_eq!(excerpts.crops.len(), 1);
+        assert_eq!(excerpts.crops[0].0, wanted[1]);
     }
 
     #[test]

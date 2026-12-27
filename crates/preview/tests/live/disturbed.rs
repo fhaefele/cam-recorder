@@ -69,6 +69,28 @@ fn all_gaps_have(part: &str) -> String {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "?layout=large");
+    for mode in ["#fit", "#native"] {
+        browser.click(mode);
+        browser.run("window.answer = withHeader(header => header.cameras.shift()); 0");
+        browser.wait_for(&format!("{GAPS}[0].includes('missing from this group')"));
+        assert_eq!(browser.run(&format!("{GAPS}[1]")), "");
+        // The other camera keeps replacing its canvas during the gap.
+        browser.run("window.other = document.querySelectorAll('.card canvas')[1]; 0");
+        browser.wait_for("!window.other.isConnected");
+        assert_eq!(
+            browser.run("document.querySelectorAll('[data-stale]').length"),
+            1
+        );
+        browser.run("window.answer = null");
+        wait_for_images(&mut browser);
+    }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn an_answer_that_contradicts_the_request_is_not_shown() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "");

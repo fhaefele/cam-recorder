@@ -178,7 +178,6 @@ export class Connection {
     const answered = byName(cameras, this.cameras);
     for (const {name, width, height} of this.cameras) {
       const image = answered.get(name);
-      // Its last image gets old, and the page says so.
       if (!image) continue;
       if (!isTime(image.age_ms)) throw Error('the age of an image is unknown');
       const {x, y, width: columns, height: rows} = image.region;

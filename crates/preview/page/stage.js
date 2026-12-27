@@ -27,6 +27,10 @@ export class LiveStage extends Stage {
     const cards = images.map(({name}) => this.cards.find(({camera}) => camera.name === name));
     if (!cards.every((card, index) => card.isFor(images[index]))) return false;
     const ready = cards.map((card, index) => card.prepareImage(images[index]));
+    for (const card of this.cards) {
+      card.isMissing = !cards.includes(card);
+      if (card.isMissing) card.showAge(card.target, null, null);
+    }
     for (const show of ready) show();
     return true;
   }
@@ -50,6 +54,7 @@ class LiveCard extends Card {
   constructor(camera, select) {
     super(camera, select);
     this.taken = null;
+    this.isMissing = false;
     /** Of the image on the screen, every so many pixels. */
     this.step = null;
     this.nativeSince = null;
@@ -93,6 +98,7 @@ class LiveCard extends Card {
 
   showAge(target, reason, problem) {
     this.target = target;
+    if (this.isMissing) reason ??= 'missing from this group';
     const now = performance.now();
     const age = this.taken === null ? null : now - this.taken;
     const isStale = age === null ? (reason ?? problem) !== null : age > STALE_MS || reason !== null;

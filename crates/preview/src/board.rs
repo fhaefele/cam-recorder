@@ -100,13 +100,12 @@ struct Client {
     /// An answer to it is being made or sent.
     is_served: bool,
     last_served: Instant,
-    /// When it got its last images, or came. That decides whose turn it is,
-    /// however often it has asked since.
-    last_images: Instant,
-    /// The images that it waits for. They stay wanted between an answer without
-    /// images and its next request, or a page that needs a while to ask again
-    /// would get none while the state changes often.
-    wanted: Option<Option<Crop>>,
+    /// When pictures were last made for this page, or it arrived.
+    last_turn: Instant,
+    needs_images: bool,
+    /// Keep making this part even between requests until it goes into an
+    /// answer. Another page can replace the group before this one comes back.
+    crop: Option<Crop>,
     /// The version of the state that it got.
     version: u64,
 }
@@ -116,8 +115,8 @@ impl Client {
         self.is_served || self.last_served.elapsed() < CLIENT_LEFT
     }
 
-    fn wanted(&self) -> Option<Option<Crop>> {
-        self.wanted.filter(|_| self.is_present())
+    fn wants_images(&self) -> bool {
+        self.needs_images && self.is_present()
     }
 }
 
@@ -169,7 +168,7 @@ impl Board {
     /// Waits until a page wants new images. `false` if the preview stops.
     pub(crate) fn wait_for_demand(&self) -> bool {
         let is_idle = |state: &mut State| {
-            !state.is_stopping && state.clients.iter().all(|client| client.wanted().is_none())
+            !state.is_stopping && !state.clients.iter().any(Client::wants_images)
         };
         let state = self.changed.wait_while(self.lock(), is_idle);
         !state.unwrap_or_else(PoisonError::into_inner).is_stopping
@@ -193,9 +192,10 @@ impl Board {
         let mut wanted: Vec<_> = state
             .clients
             .iter()
-            .filter_map(|client| Some((client.last_images, client.wanted()??)))
+            .filter(|client| client.is_present())
+            .filter_map(|client| Some((client.last_turn, client.crop?)))
             .collect();
-        wanted.sort_by_key(|&(last_images, _)| last_images);
+        wanted.sort_by_key(|&(last_turn, _)| last_turn);
         let mut crops = Vec::new();
         for (_, crop) in wanted {
             if !crops.contains(&crop) {
@@ -213,13 +213,17 @@ impl Board {
 
     pub(crate) fn publish(&self, frame: Frame) {
         let mut state = self.lock();
+        let now = Instant::now();
         for client in &mut state.clients {
-            if client.wanted.is_some_and(|crop| frame.has(crop)) {
-                client.wanted = None;
+            if frame.has(client.crop) {
+                client.needs_images = false;
+                if client.crop.is_some() {
+                    client.last_turn = now;
+                }
             }
         }
         state.number += 1;
-        state.published = Instant::now();
+        state.published = now;
         let older = state.frame.replace(Arc::new(frame));
         drop(state);
         self.changed.notify_all();
@@ -255,8 +259,9 @@ impl Board {
                 id: id.into(),
                 is_served: true,
                 last_served: now,
-                last_images: now,
-                wanted: None,
+                last_turn: now,
+                needs_images: false,
+                crop: None,
                 version: 0,
             });
         }
@@ -345,7 +350,10 @@ impl State {
 
 impl Frame {
     fn has(&self, crop: Option<Crop>) -> bool {
-        crop.is_none_or(|crop| self.crop(crop).is_some())
+        // An absent camera cannot supply a crop. Send the rest of the group.
+        crop.is_none_or(|crop| {
+            !self.cameras.contains_key(&crop.camera) || self.crop(crop).is_some()
+        })
     }
 
     pub(crate) fn crop(&self, crop: Crop) -> Option<&Sent> {
@@ -375,12 +383,13 @@ impl Visit {
                 .filter(|frame| is_new && frame.has(wish.crop))
                 .cloned();
             // Also if the answer is only a new state.
-            let wanted = (frame.is_none() && state.page.end.is_none()).then_some(wish.crop);
-            if let Some(client) = state.client(&self.id)
-                && client.wanted != wanted
-            {
-                client.wanted = wanted;
-                self.board.changed.notify_all();
+            let needs_images = frame.is_none() && state.page.end.is_none();
+            if let Some(client) = state.client(&self.id) {
+                if needs_images && !client.needs_images {
+                    self.board.changed.notify_all();
+                }
+                client.needs_images = needs_images;
+                client.crop = wish.crop.filter(|_| needs_images);
             }
             let waited = start.elapsed();
             let is_answered = frame.is_some() || state.page.version != wish.version;
@@ -389,7 +398,7 @@ impl Visit {
                 if let Some(client) = state.client(&self.id) {
                     client.version = version;
                     if frame.is_some() {
-                        client.last_images = Instant::now();
+                        client.last_turn = Instant::now();
                     }
                 }
                 let frame = frame.map(|frame| (number, frame));
@@ -420,13 +429,81 @@ mod tests {
     use crate::status::{self, tests::status};
     use std::thread;
 
+    fn crop(x: usize) -> Crop {
+        Crop {
+            camera: CameraName::Camera1,
+            region: Region {
+                x,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        }
+    }
+
+    fn wish(seen: u64, x: usize) -> Wish {
+        Wish {
+            seen,
+            version: 1,
+            crop: Some(crop(x)),
+        }
+    }
+
+    fn sent() -> Sent {
+        Sent {
+            region: crop(1).region,
+            step: 1,
+            histogram: [0; 256],
+            file: Arc::new(crate::limits::Memory::new(9).count(Vec::new())),
+        }
+    }
+
     fn frame(crops: Vec<(Crop, Sent)>) -> Frame {
         Frame {
             since: Instant::now(),
             display_version: 1,
-            cameras: BTreeMap::new(),
+            cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
             crops,
         }
+    }
+
+    #[test]
+    fn a_missing_camera_does_not_hold_up_the_others_at_one_to_one() {
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let visit = board.enter("page").unwrap();
+        let mut partial = frame(Vec::new());
+        partial.cameras = BTreeMap::from([(CameraName::Camera2, sent())]);
+        board.publish(partial);
+        let (_, group) = visit.wait(&wish(0, 1), Duration::ZERO).frame.unwrap();
+        assert!(group.cameras.contains_key(&CameraName::Camera2));
+        // A present camera still needs its exact crop.
+        board.publish(frame(Vec::new()));
+        assert!(visit.wait(&wish(1, 1), Duration::ZERO).frame.is_none());
+    }
+
+    #[test]
+    fn a_slow_page_keeps_its_crop_until_it_gets_images() {
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let ask = |id, x| {
+            board
+                .enter(id)
+                .unwrap()
+                .wait(&wish(0, x), Duration::ZERO)
+                .frame
+        };
+        assert!(ask("slow", 1).is_none());
+        assert!(ask("fast", 2).is_none());
+        // Only one crop fits at a time. Both pages must get a turn.
+        board.publish(frame(vec![(crop(1), sent())]));
+        assert_eq!(board.wanted_crops(), [crop(2), crop(1)]);
+        board.publish(frame(vec![(crop(2), sent())]));
+        assert!(ask("fast", 2).is_some());
+        assert_eq!(board.wanted_crops(), [crop(1)]);
+        board.publish(frame(vec![(crop(1), sent())]));
+        assert_eq!(ask("slow", 1).unwrap().0, 3);
+        assert!(board.wanted_crops().is_empty());
     }
 
     #[test]
@@ -496,7 +573,7 @@ mod tests {
         };
         assert!(visit.wait(&wish, Duration::ZERO).frame.is_none());
         drop(visit);
-        let is_wanted = || board.lock().clients[0].wanted().is_some();
+        let is_wanted = || board.lock().clients[0].wants_images();
         assert!(is_wanted());
         thread::sleep(CLIENT_LEFT);
         assert!(!is_wanted());
@@ -506,30 +583,10 @@ mod tests {
     fn the_page_without_images_for_the_longest_time_is_first() {
         let (_reporter, reports) = status::channel();
         let board = Arc::new(Board::new(reports));
-        let crop = |x| Crop {
-            camera: CameraName::Camera1,
-            region: Region {
-                x,
-                y: 0,
-                width: 1,
-                height: 1,
-            },
-        };
-        let wish = |seen, x| Wish {
-            seen,
-            version: 1,
-            crop: Some(crop(x)),
-        };
         let short = Duration::from_millis(1);
         let first = board.enter("first").unwrap();
         let second = board.enter("second").unwrap();
-        let sent = Sent {
-            region: crop(1).region,
-            step: 1,
-            histogram: [0; 256],
-            file: Arc::new(crate::limits::Memory::new(9).count(Vec::new())),
-        };
-        board.publish(frame(vec![(crop(1), sent)]));
+        board.publish(frame(vec![(crop(1), sent())]));
         assert!(first.wait(&wish(0, 1), short).frame.is_some());
         // The second page gives up and asks again after the first one.
         assert!(second.wait(&wish(0, 2), short).frame.is_none());
