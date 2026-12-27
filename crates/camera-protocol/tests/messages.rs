@@ -66,7 +66,7 @@ fn to_cameras() -> Vec<ToCameras> {
         ToCameras::Start(StartCapture {
             group_limit: Duration::from_millis(43),
             quiet: Duration::from_millis(20),
-            pulse_reading_interval: Duration::from_millis(37),
+            pulse_reading_interval: Duration::from_micros(3090),
             watch_front_input: true,
         }),
         ToCameras::Stop(StopCapture {
@@ -177,16 +177,17 @@ fn from_cameras() -> Vec<FromCameras> {
                 (CameraName::Camera3, Frame::Failed(failed())),
             ]
             .into(),
-            pulse_count: Some(65_535),
             finished: MonotonicNanos(u64::MAX),
         }),
         FromCameras::Pulses(PulseReading {
-            before: MonotonicNanos(81),
-            count: Some(65_535),
+            began: MonotonicNanos(81),
+            ended: MonotonicNanos(82),
+            count: Ok(65_535),
         }),
         FromCameras::Pulses(PulseReading {
-            before: MonotonicNanos(82),
-            count: None,
+            began: MonotonicNanos(83),
+            ended: MonotonicNanos(84),
+            count: Err(error()),
         }),
         FromCameras::Counters(CounterReport {
             at: MonotonicNanos(11),
@@ -303,7 +304,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (6, 14_581_430_553_928_819_085, 3_473_819_280_108_087_756),
+        (7, 7_136_490_624_451_346_394, 18_069_321_705_033_370_239),
         "{structure}"
     );
 }

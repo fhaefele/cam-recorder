@@ -86,6 +86,8 @@ pub enum Incident {
     /// The driver delivers the image of this pulse with
     /// [`TRANSFER_ERROR`](crate::TRANSFER_ERROR).
     CorruptImage { camera: CameraName, pulse: u64 },
+    /// The counter of the pulses cannot be read while they come.
+    NoPulseCount,
 }
 
 /// A call of the recorder's side to the cameras.
@@ -220,6 +222,7 @@ wire_enum!(Incident {
     8 => LostAfterStop { camera },
     9 => ShortImage { camera, pulse },
     10 => CorruptImage { camera, pulse },
+    11 => NoPulseCount,
 });
 wire_enum!(Step {
     1 => Open,

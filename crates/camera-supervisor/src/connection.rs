@@ -91,3 +91,39 @@ fn send_at_once(socket: &UnixStream, message: &[u8]) -> io::Result<()> {
         Err(error) => Err(error.into()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, thread};
+
+    use cam_recorder_camera_protocol::{MessageReader, send_all};
+
+    use super::*;
+
+    /// A pool is handed over in several parts, which can take longer than the time
+    /// between two signs of life.
+    #[test]
+    fn a_sign_of_life_never_comes_between_the_parts_of_a_message() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let connection = Connection::new(ours);
+        let (end, ended) = mpsc::channel();
+        let length = Duration::from_secs(7);
+        let shown = &connection;
+        thread::scope(|scope| {
+            scope.spawn(move || shown.show_life(&ended));
+            let message = encode(ToCameras::PulseAcknowledgement { length }).unwrap();
+            let (first, second) = message.split_at(message.len() / 2);
+            let sent = connection.write(|socket| {
+                send_all(socket, first)?;
+                thread::sleep(2 * ALIVE_INTERVAL + ALIVE_INTERVAL / 2);
+                send_all(socket, second)
+            });
+            sent.unwrap();
+            let mut reader = MessageReader::new();
+            let mut next = || reader.read::<ToCameras>(&theirs).unwrap().unwrap();
+            assert_eq!(next(), ToCameras::PulseAcknowledgement { length });
+            assert_eq!(next(), ToCameras::Alive { read: 0 });
+            drop(end);
+        });
+    }
+}

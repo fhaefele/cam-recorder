@@ -4,7 +4,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
-        mpsc::{RecvTimeoutError, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -44,8 +44,8 @@ const ENDING_TIME: Duration = Duration::from_secs(1);
 pub struct Capture<C: Cameras> {
     context: Arc<Context<C>>,
     threads: Vec<JoinHandle<()>>,
-    /// Dropping them ends the threads that read counters at once.
-    readings: Vec<Sender<()>>,
+    /// Closing it ends the reading of the counters at once.
+    counters: Option<Sender<()>>,
 }
 
 #[derive(Debug)]
@@ -91,6 +91,8 @@ enum Phase {
     Failed(CameraError),
     /// The error is a message of its own.
     Started,
+    /// This message was sent.
+    Reported,
 }
 
 impl<C: Cameras> Capture<C> {
@@ -123,7 +125,7 @@ impl<C: Cameras> Capture<C> {
         let mut capture = Self {
             context,
             threads: Vec::new(),
-            readings: Vec::new(),
+            counters: None,
         };
         match capture.spawn_all(request) {
             Ok(()) => Ok(capture),
@@ -138,45 +140,22 @@ impl<C: Cameras> Capture<C> {
         self.spawn("capture", move |context| {
             context.deliver_groups(request.group_limit);
         })?;
-        self.spawn_reading("read counters", COUNTER_INTERVAL, Context::report_counters)?;
-        self.spawn_reading(
-            "read pulses",
-            request.pulse_reading_interval,
-            Context::report_pulses,
-        )?;
+        self.context.report_counters();
+        let (counters, closed) = channel();
+        self.counters = Some(counters);
+        self.spawn("read counters", move |context| {
+            context.watch_counters(&closed);
+        })?;
+        self.spawn("read pulses", move |context| {
+            context.watch_pulses(request.pulse_reading_interval);
+        })?;
         if request.watch_front_input {
             self.spawn("read front input", |context| {
-                let stopped = || context.ending();
+                let stopped = || context.ending() || context.has_failed();
                 front_input::watch(&*context.cameras, stopped, &context.shared.out);
             })?;
         }
         Ok(())
-    }
-
-    /// Calls `read` before anything else happens, then in this interval and once more
-    /// at the end.
-    fn spawn_reading(
-        &mut self,
-        name: &str,
-        interval: Duration,
-        read: fn(&Context<C>),
-    ) -> io::Result<()> {
-        let (end, ended) = channel::<()>();
-        self.readings.push(end);
-        read(&self.context);
-        let mut next = Instant::now();
-        self.spawn(name, move |context| {
-            loop {
-                // A reading that took too long is not made up for.
-                next = (next + interval).max(Instant::now());
-                let rest = next.saturating_duration_since(Instant::now());
-                let ended = ended.recv_timeout(rest) != Err(RecvTimeoutError::Timeout);
-                read(context);
-                if ended {
-                    return;
-                }
-            }
-        })
     }
 
     fn spawn(
@@ -252,11 +231,11 @@ impl<C: Cameras> Capture<C> {
 
     fn ask_to_end(&mut self) {
         self.context.ending.store(true, SeqCst);
-        self.readings.clear();
+        self.counters = None;
     }
 
-    /// Says whether pulses come now. While they do, silence of all cameras is a fault.
-    /// Call this after they have started and before they stop.
+    /// Says whether pulses come now. While they do, they are counted, and silence of all
+    /// cameras is a fault. Call this after they have started and before they stop.
     pub fn expect_images(&self, expected: bool) {
         *self.context.pulses_since() = expected.then(Instant::now);
     }
@@ -265,7 +244,7 @@ impl<C: Cameras> Capture<C> {
     pub fn check(&self) -> Result<(), CameraError> {
         match &*self.context.phase() {
             Phase::Failed(error) => Err(error.clone()),
-            Phase::Starting | Phase::Started => Ok(()),
+            Phase::Starting | Phase::Started | Phase::Reported => Ok(()),
         }
     }
 
@@ -339,6 +318,10 @@ impl<C: Cameras> Context<C> {
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn has_failed(&self) -> bool {
+        matches!(*self.phase(), Phase::Failed(_) | Phase::Reported)
+    }
+
     fn pulses_since(&self) -> MutexGuard<'_, Option<Instant>> {
         // It only ever changes as a whole.
         self.pulses_since
@@ -406,20 +389,21 @@ impl<C: Cameras> Context<C> {
     /// Returns false if the start reports it, which also stops the pulses.
     fn report(&self, fault: CaptureFault) -> bool {
         let mut phase = self.phase();
+        if matches!(*phase, Phase::Starting) {
+            *phase = Phase::Failed(fault.error().clone());
+            return false;
+        }
+        // The last counts have an image of the fault only if the fault is not sent, so
+        // no reading may come in between.
         let mut sent = self.sent();
         if !sent.is_final {
             for (camera, _) in fault.images() {
                 sent.images.entry(camera).or_default().in_hand = 0;
             }
+            self.shared.out.send(FromCameras::Fault(fault));
         }
-        drop(sent);
-        let has_started = !matches!(*phase, Phase::Starting);
-        if has_started {
-            self.send(FromCameras::Fault(fault));
-        } else {
-            *phase = Phase::Failed(fault.error().clone());
-        }
-        has_started
+        *phase = Phase::Reported;
+        true
     }
 
     /// Sends the next group. Returns false if the capture ended before that. After
@@ -441,7 +425,6 @@ impl<C: Cameras> Context<C> {
         if has_ended || images.is_empty() {
             return failures.into_result().map(|()| !has_ended);
         }
-        let pulse_count = self.cameras.pulse_count().ok();
         for (&camera, frame) in &frames {
             if let Frame::Delivered(facts) = frame
                 && let Err(error) = first.add(camera, facts)
@@ -478,7 +461,6 @@ impl<C: Cameras> Context<C> {
             failures.images.insert(camera, image.clone());
             frames.insert(camera, Frame::Failed(image));
         }
-        let slot = slot.finish();
         for (_, image) in images {
             if let Err(error) = image.release() {
                 failures.add(error);
@@ -491,13 +473,13 @@ impl<C: Cameras> Context<C> {
             .collect();
         let mut sent = self.sent();
         if sent.is_final {
-            // The images stay in hand, which is what the last counts say.
+            // The images stay in hand, which is what the last counts say. The slot
+            // was not finished, so the next capture can fill it.
             return failures.into_result().map(|()| false);
         }
         self.shared.out.send(FromCameras::Group(CompletedGroup {
-            slot,
+            slot: slot.finish(),
             frames,
-            pulse_count,
             finished: MonotonicNanos::now(),
         }));
         for (camera, images) in &mut sent.images {
@@ -589,11 +571,42 @@ impl<C: Cameras> Context<C> {
         Ok(false)
     }
 
-    fn report_pulses(&self) {
-        let before = MonotonicNanos::now();
-        let count = self.cameras.pulse_count().ok();
-        let reading = PulseReading { before, count };
-        self.send(FromCameras::Pulses(reading));
+    /// Has a thread of its own, so that no image waits for a reading and no reading for
+    /// an image.
+    fn watch_pulses(&self, interval: Duration) {
+        let mut last: Option<Instant> = None;
+        while !self.ending() && !self.has_failed() {
+            let rest = match last {
+                _ if self.pulses_since().is_none() => CHECK_INTERVAL,
+                Some(last) => interval.saturating_sub(last.elapsed()),
+                None => Duration::ZERO,
+            };
+            if !rest.is_zero() {
+                thread::sleep(rest.min(CHECK_INTERVAL));
+                continue;
+            }
+            last = Some(Instant::now());
+            let began = MonotonicNanos::now();
+            let count = self.cameras.pulse_count();
+            self.send(FromCameras::Pulses(PulseReading {
+                began,
+                ended: MonotonicNanos::now(),
+                count,
+            }));
+        }
+    }
+
+    fn watch_counters(&self, closed: &Receiver<()>) {
+        let mut next = Instant::now();
+        loop {
+            next += COUNTER_INTERVAL;
+            let rest = next.saturating_duration_since(Instant::now());
+            let ended = closed.recv_timeout(rest) != Err(RecvTimeoutError::Timeout);
+            self.report_counters();
+            if ended {
+                return;
+            }
+        }
     }
 
     fn report_counters(&self) {

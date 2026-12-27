@@ -15,14 +15,17 @@ use cam_recorder_camera_protocol::{
     ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, VERSION, encode,
     send_all,
 };
-use cam_recorder_camera_simulation::{Fault, PlannedFault, Script, Step};
+use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_model::CameraName::Camera2;
-use rustix::process::{Pid, Resource, Rlimit, Signal, prlimit};
+use rustix::{
+    io::ioctl_fionread,
+    process::{Pid, Resource, Rlimit, Signal, prlimit},
+};
 
 use crate::{
     numbers,
-    recorder::Recorder,
-    support::{Bench, PATIENCE, PROGRAM, START, request},
+    recorder::{Recorder, accept},
+    support::{Bench, PATIENCE, PROGRAM, START, eventually, request},
 };
 
 const FOREVER: Duration = Duration::from_secs(1000);
@@ -151,6 +154,86 @@ fn a_recorder_that_reads_too_slowly_ends_the_process() {
     }
     assert_eq!(recorder.reason(), Some(ExitReason::RecorderNotReading));
     assert!(bench.board().is_safe());
+}
+
+/// Thousands of samples would fill the memory of a recorder that is busy with the fault.
+#[test]
+fn the_front_input_is_not_read_after_a_fault() {
+    let mut recorder = Recorder::start(Script {
+        front_input_flutter: Some(Duration::from_micros(200)),
+        incidents: vec![Incident::CorruptImage {
+            camera: Camera2,
+            pulse: 15,
+        }],
+        ..Script::default()
+    });
+    let start = StartCapture {
+        watch_front_input: true,
+        ..START
+    };
+    let pool = recorder.capture(&request(2), 7, start);
+    let is_input = |message: &FromCameras| {
+        use FromCameras::{Input, InputPaused};
+        matches!(message, Input(_) | InputPaused { .. })
+    };
+    let (mut before, mut has_started) = (0, false);
+    loop {
+        match recorder.next() {
+            FromCameras::Fault(_) => break,
+            // Without new slots the bad image cannot come before the end of the start.
+            FromCameras::Group(group) => drop(accept(&pool, group)),
+            FromCameras::Started(result) => has_started = result.is_ok(),
+            message => before += u32::from(is_input(&message)),
+        }
+        if has_started {
+            recorder.grant(&pool);
+        }
+    }
+    assert!(before > 0);
+    thread::sleep(Duration::from_millis(300));
+    let after = recorder.until_now();
+    // The reading that was under way, and what had not been sent yet.
+    assert!(after.len() <= 3 && after.iter().all(is_input), "{after:?}");
+}
+
+/// The text about the wrong message can never be written, because nobody empties the
+/// pipe.
+#[test]
+fn a_wrong_message_ends_the_process_although_its_errors_cannot_be_written() {
+    at_once(
+        [
+            vec![ToCameras::Alive { read: 1 << 40 }],
+            // The first one never has an answer.
+            vec![ToCameras::Close, ToCameras::Close],
+        ],
+        |wrong| {
+            let bench = Bench::new();
+            let print = PlannedFault::new(Step::ReadFrontInput, Fault::Print(1 << 20));
+            let script = Script {
+                faults: vec![print],
+                ..bench.script()
+            };
+            let mut recorder = Recorder::start_with_errors(script, Stdio::piped());
+            let start = StartCapture {
+                watch_front_input: true,
+                ..START
+            };
+            let _pool = recorder.capture(&request(2), 6, start);
+            bench.wait_for_board("pulses", |board| board.pulses_running);
+            let errors = recorder.process.stderr.take().unwrap();
+            // Far less than what is printed.
+            eventually("a full pipe", || {
+                (ioctl_fionread(&errors).unwrap() > 50_000).then_some(())
+            });
+            let begin = Instant::now();
+            for message in wrong {
+                recorder.send(message);
+            }
+            assert_eq!(recorder.reason(), Some(ExitReason::Hung));
+            assert!(begin.elapsed() < ENDING_LIMIT + PATIENCE / 3);
+            assert!(!bench.board().pulses_running);
+        },
+    );
 }
 
 /// Starts a capture that sends more than the system takes for the recorder.

@@ -640,7 +640,6 @@ fn a_process_that_returns_its_slots_gets_no_other() {
     assert_eq!(pool.usage().free, 2);
 }
 
-/// The images that wait for a slot belong to the recording as well.
 /// Every message for a process that is busy can hold up the recorder, and a capture
 /// without new slots loses images.
 #[test]
@@ -662,11 +661,15 @@ fn a_start_that_cannot_go_well_is_refused_before_anything_is_sent() {
     process.stop_capture(STOP).unwrap();
     assert_eq!(process.start_capture(START), refused(Operation::ReturnPool));
     while !matches!(next(&mut process).unwrap(), Event::PoolReturned(Err(_))) {}
+    // Of the capture that ends now, a fault can still arrive.
+    assert_eq!(process.start_capture(START), refused(Operation::Stop));
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
     process.start_capture(START).unwrap();
     while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
     assert_eq!(process.finish().outputs, Outputs::Safe);
 }
 
+/// The images that wait for a slot belong to the recording as well.
 #[test]
 fn ending_during_a_stop_still_gets_all_groups() {
     let bench = Bench::new();
