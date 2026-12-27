@@ -30,6 +30,10 @@ impl Number {
         BigInt::parse_bytes(digits.as_bytes(), radix).map_or(Self::Unusable, Self::Integer)
     }
 
+    pub(crate) fn from_integer(value: i64) -> Self {
+        Self::Integer(BigInt::from(value))
+    }
+
     pub(crate) fn from_float_literal(text: &str) -> Self {
         Decimal::parse(text).map_or(Self::Unusable, Self::Decimal)
     }
