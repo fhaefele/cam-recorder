@@ -31,6 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cam_recorder_camera_protocol::Role;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::retry_on_intr,
@@ -50,6 +51,7 @@ use crate::{
 pub const ARGUMENT: &str = "--keep-camera-device";
 const BARRIER: u8 = b'B';
 const DEVICE: u8 = b'D';
+const CLEANER: u8 = b'C';
 const WATCH: u8 = b'W';
 const DISCOVER: u8 = b'F';
 const UNVERIFIED: u8 = b'X';
@@ -115,13 +117,7 @@ impl Keeper {
         Ok(keeper)
     }
 
-    pub fn watch(
-        &self,
-        child: Pid,
-        role: cam_recorder_camera_protocol::Role,
-        deadline: Instant,
-    ) -> io::Result<()> {
-        use cam_recorder_camera_protocol::Role;
+    pub fn watch(&self, child: Pid, role: Role, deadline: Instant) -> io::Result<()> {
         let message = match role {
             Role::Serve => WATCH,
             Role::Discover => DISCOVER,
@@ -131,11 +127,16 @@ impl Keeper {
         self.register(message, &pidfd_open(child, PidfdFlags::empty())?, deadline)
     }
 
-    fn register(&self, what: u8, file: &impl AsFd, deadline: Instant) -> io::Result<()> {
-        // After a timeout a late reply must never authorize the next process.
-        if self.failed.swap(true, Ordering::SeqCst) {
-            return Err(io::Error::other("lost contact with the device keeper"));
+    /// One-way notification only. Neither a full socket nor a broken one
+    /// can delay the cleanup greeting. The pipe still protects this helper.
+    pub fn cleaning(&self, child: Pid) {
+        self.retired.store(false, Ordering::SeqCst);
+        if let Ok(fd) = pidfd_open(child, PidfdFlags::empty()) {
+            let _ = self.send_file(CLEANER, &fd);
         }
+    }
+
+    fn send_file(&self, what: u8, file: &impl AsFd) -> io::Result<()> {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut attachments = SendAncillaryBuffer::new(&mut space);
         let descriptors = [file.as_fd()];
@@ -153,6 +154,15 @@ impl Keeper {
         if sent != 1 {
             return Err(io::ErrorKind::WriteZero.into());
         }
+        Ok(())
+    }
+
+    fn register(&self, what: u8, file: &impl AsFd, deadline: Instant) -> io::Result<()> {
+        // After a timeout a late reply must never authorize the next process.
+        if self.failed.swap(true, Ordering::SeqCst) {
+            return Err(io::Error::other("lost contact with the device keeper"));
+        }
+        self.send_file(what, file)?;
         let mut reply = [0];
         ReadUntil {
             socket: &self.socket,
@@ -305,9 +315,19 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
             break;
         }
         match message {
+            (CLEANER, Some(process)) => {
+                // A notification can come too late to verify the parent or
+                // the executable. Only the pipe is authoritative in that case.
+                if let Some(cleaner) =
+                    orphan::Camera::verified(process, &program.path, &parent, Role::CleanUp)
+                {
+                    watching = Some(cleaner);
+                }
+            }
             (role @ (WATCH | DISCOVER), Some(process)) if pending.is_none() => {
                 let camera = if role == WATCH {
-                    let Some(camera) = orphan::Camera::capture(process, &program.path, &parent)
+                    let Some(camera) =
+                        orphan::Camera::verified(process, &program.path, &parent, Role::Serve)
                     else {
                         let _ = socket.write_all(&[UNVERIFIED]);
                         break;
@@ -338,16 +358,13 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
         }
     }
     if let Some(process) = watching {
-        let orphan = needs_cleanup(&barrier);
+        let orphan = parent_died(&parent, &barrier);
         if orphan {
-            // The kernel closes descriptors before announcing process exit.
-            // A broken socket alone never transfers cleanup responsibility.
-            wait_for_exit(&parent);
             process.finish();
         }
         process.wait();
         settles = Instant::now() + BOARD_SETTLES;
-        if orphan && check_access(&device, &path).is_ok() {
+        if orphan && needs_cleanup(&barrier) && check_access(&device, &path).is_ok() {
             // Never recurse into another keeper. No acquisition is possible
             // in cleanup. A stuck cleanup still owns the locked device.
             let (end, stuck) = clean_up::run(&program, &Limits::default(), &device, &path, None);
@@ -361,6 +378,32 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
     }
     thread::sleep(settles.saturating_duration_since(Instant::now()));
     Ok(())
+}
+
+/// A stopped cleanup can keep the pipe open. Watch the recorder itself
+/// before waiting for EOF, so a verified helper can be resumed. A normal
+/// retirement marker stops this wait even while the recorder is still alive.
+fn parent_died(parent: &OwnedFd, barrier: &OwnedFd) -> bool {
+    loop {
+        let mut pair = [
+            PollFd::new(parent, PollFlags::IN),
+            PollFd::new(barrier, PollFlags::IN),
+        ];
+        if retry_on_intr(|| poll(&mut pair, None)).is_ok() {
+            if pair[1].revents().contains(PollFlags::IN) && !needs_cleanup(barrier) {
+                return false;
+            }
+            if pair[0].revents().intersects(PollFlags::IN | PollFlags::HUP) {
+                return true;
+            }
+            if pair[1].revents().contains(PollFlags::HUP) {
+                // The kernel can close files before it reports exit.
+                wait_for_exit(parent);
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// EOF requires closure of *every* writer, including a cleanup helper
@@ -457,7 +500,6 @@ mod tests {
         Supervisor,
         child::{Child, GreetError},
     };
-    use cam_recorder_camera_protocol::Role;
 
     #[test]
     fn the_keeper_refuses_a_socket_without_the_recorder_as_parent() {

@@ -282,6 +282,12 @@ impl Child {
         self.wait(limit)
     }
 
+    /// Only a live, unreaped child is ever reported to the keeper.
+    pub fn announce_cleanup(&self, keeper: &crate::Keeper) {
+        debug_assert_eq!(self.role, Role::CleanUp);
+        keeper.cleaning(self.id);
+    }
+
     /// Exchanges the versions.
     pub fn greet(
         &self,

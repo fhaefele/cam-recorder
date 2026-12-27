@@ -1,5 +1,5 @@
-//! A stopped camera process cannot run its own alarm. Only a verified
-//! capture helper of the recorder can receive a signal, and only through
+//! A stopped process cannot finish cleanup or run its own alarm. Only a
+//! verified capture or cleanup helper can receive a signal, and only through
 //! the original pidfd after confirmed death of the recorder.
 
 use std::{
@@ -27,8 +27,8 @@ pub(super) struct Camera {
 }
 
 impl Camera {
-    pub fn capture(fd: OwnedFd, program: &Path, recorder: &OwnedFd) -> Option<Self> {
-        let identity = Identity::verify(&fd, program).filter(|_| !ready(recorder))?;
+    pub fn verified(fd: OwnedFd, program: &Path, recorder: &OwnedFd, role: Role) -> Option<Self> {
+        let identity = Identity::verify(&fd, program, role).filter(|_| !ready(recorder))?;
         Some(Self {
             fd,
             identity: Some(identity),
@@ -40,8 +40,8 @@ impl Camera {
         Self { fd, identity: None }
     }
 
-    /// The recorder is dead and no existing cleanup is running. Give the
-    /// helper time to lower its outputs and exit via its two-second alarm.
+    /// The recorder is dead. Give the helper time to lower its outputs
+    /// during cleanup or in response to its two-second capture alarm.
     /// A stopped helper needs to run again for that to happen.
     pub fn finish(&self) {
         let Some(identity) = &self.identity else {
@@ -56,8 +56,12 @@ impl Camera {
         // While opening, the alarm can grant additional time. Even a
         // successful kill request is no evidence that the process exited.
         let limits = Limits::default();
-        if still_running(&self.fd, limits.open + limits.exit) && identity.state(&self.fd).is_some()
-        {
+        let allowance = match identity.role {
+            Role::Serve => limits.open + limits.exit,
+            Role::CleanUp => limits.clean_up + limits.kill,
+            Role::Discover => return,
+        };
+        if still_running(&self.fd, allowance) && identity.state(&self.fd).is_some() {
             let _ = pidfd_send_signal(&self.fd, Signal::KILL);
         }
     }
@@ -77,17 +81,22 @@ fn still_running(fd: &OwnedFd, grace: Duration) -> bool {
 
 struct Identity {
     pid: Pid,
+    role: Role,
     executable: (u64, u64),
 }
 
 impl Identity {
     /// At registration the recorder must still be the parent of both
     /// processes. An unreadable identity only permits waiting for exit.
-    fn verify(fd: &OwnedFd, program: &Path) -> Option<Self> {
+    fn verify(fd: &OwnedFd, program: &Path, role: Role) -> Option<Self> {
+        if role == Role::Discover {
+            return None;
+        }
         let pid = target(fd)?;
         let metadata = fs::metadata(program).ok()?;
         let identity = Self {
             pid,
+            role,
             executable: (metadata.dev(), metadata.ino()),
         };
         let status = fs::read_to_string(identity.directory().join("status")).ok()?;
@@ -99,15 +108,15 @@ impl Identity {
         Some(identity)
     }
 
-    /// The process must still be the same executable serving a camera
-    /// session. The signal never uses the number read from procfs.
+    /// The process must still be the same executable in the same role.
+    /// The signal never uses the number read from procfs.
     fn state(&self, fd: &OwnedFd) -> Option<char> {
         let dir = self.directory();
         let executable = fs::metadata(dir.join("exe")).ok()?;
         let command = fs::read(dir.join("cmdline")).ok()?;
         let role = command.strip_suffix(&[0])?.rsplit(|b| *b == 0).next()?;
         if (executable.dev(), executable.ino()) != self.executable
-            || role != Role::Serve.argument().as_bytes()
+            || role != self.role.argument().as_bytes()
             || target(fd)? != self.pid
             || ready(fd)
         {
@@ -150,6 +159,8 @@ mod tests {
     #[test]
     fn a_pidfd_for_an_unrelated_process_does_not_authorize_signalling() {
         let fd = pidfd_open(getpid(), PidfdFlags::empty()).unwrap();
-        assert!(Identity::verify(&fd, Path::new("/proc/self/exe")).is_none());
+        for role in [Role::Serve, Role::CleanUp] {
+            assert!(Identity::verify(&fd, Path::new("/proc/self/exe"), role).is_none());
+        }
     }
 }

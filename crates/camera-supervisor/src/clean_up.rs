@@ -108,6 +108,9 @@ pub(super) fn run(
                 return (CleanUpEnd::failed(error.to_string()), stuck);
             }
         };
+    if let Some(keeper) = keeper {
+        child.announce_cleanup(keeper);
+    }
     // Even the keeper itself must repeat this check after a slow exec.
     // The path can now point at another file, or another user may have
     // opened the board independently of our lock.
