@@ -1233,3 +1233,35 @@ fn stopping_while_collecting_history_cancels_recovery() {
         );
     }
 }
+
+#[test]
+fn the_next_cameras_cannot_prove_a_window_after_process_loss() {
+    let done = play(&Story {
+        requests_ms: vec![400, 950],
+        stop_ms: 1400,
+        troubles: vec![
+            Trouble::NoPulseReadings { ms: 0 },
+            Trouble::Dies { ms: 460 },
+        ],
+        replacements: vec![vec![]],
+        disk: vec![
+            DiskTurn::PROMPT,
+            DiskTurn {
+                before_ms: 600,
+                ..DiskTurn::PROMPT
+            },
+            DiskTurn::PROMPT,
+        ],
+        ..Story::default()
+    });
+    let text = done.report.text();
+    assert_eq!(done.outcome.problem, None, "{text}");
+    assert_eq!(done.report.outcome(), RunOutcome::Explained, "{text}");
+    assert_eq!(done.report.count(RequestState::Valid), 1, "{text}");
+    assert_eq!(done.report.count(RequestState::Invalid), 1, "{text}");
+    for accepted in &done.accepted {
+        let path = Path::new(&accepted.path);
+        let (valid, _) = super::bench::pulses(path, accepted.acquisition);
+        assert_eq!(valid, Some(accepted.acquisition == 2));
+    }
+}
