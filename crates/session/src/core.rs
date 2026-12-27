@@ -13,7 +13,7 @@ mod requests;
 
 use std::{collections::VecDeque, num::NonZeroU64};
 
-use cam_recorder_camera_protocol::{CameraError, StartCapture, StopCapture};
+use cam_recorder_camera_protocol::{CameraError, StartCapture, StopCapture, SwitchError};
 use cam_recorder_camera_supervisor::Event as CameraEvent;
 use cam_recorder_events::{
     AcknowledgementOutput, CameraTiming, Capacity, ErrorType, Event, EventBody, Fault, HostNanos,
@@ -234,7 +234,10 @@ impl Core {
         self.advance(now);
         match order {
             CameraOrder::RaiseAcknowledgement(_) => {
-                self.raised(Err(CameraError::NotPossibleNow(reason)));
+                self.raised(Err(SwitchError {
+                    error: CameraError::NotPossibleNow(reason),
+                    timing: None,
+                }));
             }
             // The pulse ends by itself, and the request has a deadline.
             CameraOrder::LowerAcknowledgement | CameraOrder::FindBoundary(_) => {}

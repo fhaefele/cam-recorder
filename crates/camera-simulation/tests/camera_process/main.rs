@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, io::Write, os::unix::process::ExitStatusExt, ti
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, Deliveries, ExitReason, Frame, FrameFacts, FromCameras, Hello,
-    InputSample, MonotonicNanos, Role, StartCapture, ToCameras, VERSION, encode,
+    InputSample, MonotonicNanos, Role, StartCapture, SwitchError, ToCameras, VERSION, encode,
 };
 use cam_recorder_camera_simulation::{
     DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, JITTER_NS, Pace, PlannedFault, Script,
@@ -388,8 +388,10 @@ fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
             handover: Some(2),
             result: Err(CameraError::NotPossibleNow(text)),
         }
-        | FromCameras::AcknowledgementRaised(Err(CameraError::NotPossibleNow(text)))
-        | FromCameras::AcknowledgementLowered(Err(CameraError::NotPossibleNow(text))) => text,
+        | FromCameras::AcknowledgementRaised(Err(SwitchError {
+            error: CameraError::NotPossibleNow(text),
+            timing: None,
+        })) => text,
         other => panic!("unexpected {other:?}"),
     };
     let pulse = |length| ToCameras::PulseAcknowledgement {
@@ -495,16 +497,18 @@ fn a_failed_acknowledgement_is_lowered_nevertheless() {
     recorder.open(&request(2));
     let length = Duration::from_secs(1000);
     recorder.send(ToCameras::PulseAcknowledgement { length });
-    let failed = CameraError::Failed("the output stays".to_owned());
+    let FromCameras::AcknowledgementRaised(Err(failure)) = recorder.next() else {
+        panic!("no failure");
+    };
     assert_eq!(
-        recorder.next(),
-        FromCameras::AcknowledgementRaised(Err(failed))
+        failure.error,
+        CameraError::Failed("the output stays".to_owned())
     );
-    let lowered = recorder.next();
-    assert!(matches!(
-        lowered,
-        FromCameras::AcknowledgementLowered(Ok(_))
-    ));
+    let high = failure.timing.unwrap();
+    let FromCameras::AcknowledgementLowered(Ok(low)) = recorder.next() else {
+        panic!("not lowered");
+    };
+    assert!(high.started <= high.completed && high.completed <= low.started);
 }
 
 /// The order of the messages proves it, so this does not depend on the time.

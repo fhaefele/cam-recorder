@@ -15,7 +15,7 @@ use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CaptureStart, CompletedGroup, CounterReport, ExitReason,
     Frame, FromCameras, InputSample, LinkErrorRise, MessageReader, MessageTooLong, MonotonicNanos,
     OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture, StopCapture,
-    Switched, ToCameras, encode, send_all,
+    SwitchError, Switched, ToCameras, encode, send_all,
 };
 use cam_recorder_images::{ImageLease, ImagePool, SendError};
 use cam_recorder_model::CameraName;
@@ -49,8 +49,8 @@ pub enum Event {
     /// All slots without a lease are free. After an error the process keeps the
     /// pool.
     PoolReturned(Result<ImagePool, CameraError>),
-    AcknowledgementRaised(Result<Switched, CameraError>),
-    AcknowledgementLowered(Result<Switched, CameraError>),
+    AcknowledgementRaised(Result<Switched, SwitchError>),
+    AcknowledgementLowered(Result<Switched, SwitchError>),
     Group(Group),
     /// The answer to [`CameraProcess::find_boundary`] with this number.
     BoundaryFound {
@@ -724,9 +724,10 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::AcknowledgementRaised(result) => {
                 self.answered(Operation::RaiseAcknowledgement, arrived)?;
-                self.has_used_board |= result.is_ok();
-                if let Err(CameraError::NotPossibleNow(_)) = result {
+                if result.as_ref().is_err_and(SwitchError::was_refused) {
                     self.expected.end(Operation::LowerAcknowledgement, arrived);
+                } else {
+                    self.has_used_board = true;
                 }
                 Event::AcknowledgementRaised(result)
             }

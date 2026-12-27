@@ -43,7 +43,8 @@ pub enum ToCameras {
     /// by [`FromCameras::AcknowledgementRaised`] and later exactly one
     /// [`FromCameras::AcknowledgementLowered`], also if raising failed. If nothing
     /// was tried, because the output is still high or no camera is open, the first
-    /// answer is [`CameraError::NotPossibleNow`] and the second one does not come.
+    /// answer has [`CameraError::NotPossibleNow`] without any [timing](SwitchError::timing)
+    /// and the second one does not come.
     PulseAcknowledgement { length: Duration },
     /// Ends the current pulse early. It has no answer of its own, and does nothing
     /// if the pulse has ended in the meantime.
@@ -82,8 +83,8 @@ pub enum FromCameras {
         handover: Option<u64>,
         result: Result<(), CameraError>,
     },
-    AcknowledgementRaised(Result<Switched, CameraError>),
-    AcknowledgementLowered(Result<Switched, CameraError>),
+    AcknowledgementRaised(Result<Switched, SwitchError>),
+    AcknowledgementLowered(Result<Switched, SwitchError>),
     /// The last message. A request that has no answer until then gets none any more. `None`
     /// if this process did not touch the pulses or the outputs, so that they are as before.
     Closed(Option<ReleaseReport>),
@@ -692,11 +693,26 @@ pub struct InputSample {
     pub high: bool,
 }
 
-/// An output has a new level, which was read back.
+/// The interval spent switching an output and checking its level, including retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Switched {
     pub started: MonotonicNanos,
     pub completed: MonotonicNanos,
+}
+
+/// An output could not be switched or its level could not be confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchError {
+    pub error: CameraError,
+    /// Absent for a refused pulse. Only an attempted raise is followed by a low reply.
+    pub timing: Option<Switched>,
+}
+
+impl SwitchError {
+    /// A refused pulse has no low reply. A failed driver call still needs one.
+    pub fn was_refused(&self) -> bool {
+        self.timing.is_none() && matches!(self.error, CameraError::NotPossibleNow(_))
+    }
 }
 
 /// The result of each step that makes the hardware safe.
@@ -934,6 +950,7 @@ wire_enum!(CounterReading {
 });
 wire_struct!(InputSample { at, high });
 wire_struct!(Switched { started, completed });
+wire_struct!(SwitchError { error, timing });
 wire_struct!(ReleaseReport {
     triggers_stopped,
     acknowledgement_low,

@@ -7,7 +7,8 @@ use std::{
 
 use cam_recorder_camera_process::{ENDING_LIMIT, SWITCH_OFF_LIMIT};
 use cam_recorder_camera_protocol::{
-    CameraError, ExitReason, FromCameras, ReleaseReport, StartCapture, StopCapture, ToCameras,
+    CameraError, ExitReason, FromCameras, ReleaseReport, StartCapture, StopCapture, SwitchError,
+    ToCameras,
 };
 use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_images::ImagePool;
@@ -405,7 +406,10 @@ fn a_failed_lowering_is_tried_again_before_the_next_pulse() {
         match recorder.next() {
             FromCameras::AcknowledgementLowered(Ok(_)) => {}
             FromCameras::AcknowledgementRaised(Ok(_)) => break,
-            FromCameras::AcknowledgementRaised(Err(CameraError::NotPossibleNow(_))) => {
+            FromCameras::AcknowledgementRaised(Err(SwitchError {
+                error: CameraError::NotPossibleNow(_),
+                timing: None,
+            })) => {
                 recorder.raise_acknowledgement(FOREVER);
             }
             other => panic!("unexpected {other:?}"),
@@ -431,8 +435,12 @@ fn an_acknowledgement_that_stays_high_ends_the_process_with_that_reason() {
         FromCameras::AcknowledgementRaised(Ok(_))
     ));
     let stuck = || CameraError::Failed("stuck".to_owned());
-    let lowered = recorder.next();
-    assert_eq!(lowered, FromCameras::AcknowledgementLowered(Err(stuck())));
+    let FromCameras::AcknowledgementLowered(Err(failure)) = recorder.next() else {
+        panic!("no lowering failure");
+    };
+    assert_eq!(failure.error, stuck());
+    let low = failure.timing.unwrap();
+    assert!(low.completed > low.started);
     recorder.raise_acknowledgement(Duration::from_millis(1));
     let messages = recorder.until_end();
     let raised = |message: &_| matches!(message, FromCameras::AcknowledgementRaised(Ok(_)));
@@ -449,10 +457,11 @@ fn an_acknowledgement_raised_without_a_readback_is_lowered_at_once() {
     recorder.open(&request(2));
     recorder.raise_acknowledgement(FOREVER);
     let error = CameraError::Failed("no readback".to_owned());
-    assert_eq!(
-        recorder.next(),
-        FromCameras::AcknowledgementRaised(Err(error))
-    );
+    let FromCameras::AcknowledgementRaised(Err(failure)) = recorder.next() else {
+        panic!("no raising failure");
+    };
+    assert_eq!(failure.error, error);
+    assert!(failure.timing.is_some());
     let lowered = recorder.next();
     assert!(matches!(
         lowered,
@@ -657,7 +666,10 @@ fn a_pulse_that_waits_is_not_raised_after_the_request_to_close() {
     let refused = |message: &_| {
         matches!(
             message,
-            FromCameras::AcknowledgementRaised(Err(CameraError::NotPossibleNow(_)))
+            FromCameras::AcknowledgementRaised(Err(SwitchError {
+                error: CameraError::NotPossibleNow(_),
+                timing: None
+            }))
         )
     };
     assert!(messages.iter().any(refused), "{messages:?}");

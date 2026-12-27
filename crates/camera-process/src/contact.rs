@@ -141,7 +141,7 @@ impl Contact {
 mod tests {
     use std::time::Duration;
 
-    use cam_recorder_camera_protocol::CameraError;
+    use cam_recorder_camera_protocol::{CameraError, SwitchError};
 
     use super::*;
 
@@ -216,7 +216,10 @@ mod tests {
         let mut contact = Contact::new(now);
         let pulse = ToCameras::PulseAcknowledgement { length: SECOND };
         let lower = ToCameras::LowerAcknowledgement;
-        let raised = FromCameras::AcknowledgementRaised(Err(CameraError::Failed("no".to_owned())));
+        let raised = FromCameras::AcknowledgementRaised(Err(SwitchError {
+            error: CameraError::NotPossibleNow("no".to_owned()),
+            timing: None,
+        }));
         assert_eq!(contact.received(&lower, now), Ok(false));
         for _ in 0..2 {
             assert_eq!(contact.received(&pulse, now), Ok(true));

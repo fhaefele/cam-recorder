@@ -13,7 +13,8 @@ use std::{
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureStart, Deliveries, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
     LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading,
-    QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
+    QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, SwitchError, Switched,
+    ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 use cam_recorder_model::CameraName;
@@ -34,6 +35,11 @@ const FLUSH_LIMIT: Duration = Duration::from_secs(1);
 /// How long images may still arrive before the pulses of a capture start, and how long it may
 /// take after that until it is known that none came.
 const BASELINE_LIMIT: Duration = Duration::from_secs(1);
+
+/// Only the acknowledgement replies include the times of the switch.
+fn untimed(result: Result<Switched, SwitchError>) -> Result<(), CameraError> {
+    result.map(drop).map_err(|failure| failure.error)
+}
 
 /// What the main thread does, in the order it was asked.
 #[derive(Debug)]
@@ -386,7 +392,7 @@ impl<D: CameraDriver> Session<D> {
             return Err(not_now("no capture is running"));
         };
         capture.expect_silence();
-        let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
+        let triggers_stopped = untimed(outputs.turn_off(Output::Pulses));
         let LastCounts {
             boundaries,
             lost,
@@ -434,13 +440,13 @@ impl<D: CameraDriver> Session<D> {
         if let Acquisition::Captured(capture) = &open.acquisition {
             capture.expect_silence();
         }
-        let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
-        let grounded = outputs.turn_off(Output::ExportedPulses).map(drop);
+        let triggers_stopped = untimed(outputs.turn_off(Output::Pulses));
+        let grounded = untimed(outputs.turn_off(Output::ExportedPulses));
         let acquisition = open.abandon_capture();
         if let Some(thread) = self.acknowledgement.take() {
             let _ = thread.join();
         }
-        let acknowledgement_low = outputs.turn_off(Output::Acknowledgement).map(drop);
+        let acknowledgement_low = untimed(outputs.turn_off(Output::Acknowledgement));
         outputs.disconnect();
         let mut shared = open.cameras;
         // Only a guard of the outputs or a thread that reads something for a capture can
@@ -522,7 +528,9 @@ impl<C: Cameras> Open<C> {
         match shared.outputs.turn_on(Output::Pulses) {
             Ok(_) => {}
             Err(NotOn::Refused(error)) => return Err(error),
-            Err(NotOn::Failed { error, off }) => return Err(still_on(error, *off)),
+            Err(NotOn::Failed { failure, off }) => {
+                return Err(still_on(failure.error, untimed(*off)));
+            }
         }
         capture.expect_images(&boundaries);
         capture
@@ -533,7 +541,7 @@ impl<C: Cameras> Open<C> {
                     has_first_images,
                 })
             })
-            .map_err(|error| still_on(error, shared.outputs.turn_off(Output::Pulses)))
+            .map_err(|error| still_on(error, untimed(shared.outputs.turn_off(Output::Pulses))))
     }
 
     /// Reads nothing unless the connection `is_silent`.

@@ -4,8 +4,9 @@ use std::{process::Command, time::Duration};
 
 use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Step};
 use cam_recorder_camera_supervisor::Limits as CameraLimits;
-use cam_recorder_events::{EventBody, FaultEvidence};
+use cam_recorder_events::{AcknowledgementPhase, EventBody, FaultEvidence};
 use cam_recorder_model::CameraName::{Camera1, Camera2};
+use cam_recorder_recording::Recording;
 use cam_recorder_requests::StopCause;
 use cam_recorder_run_report::Outcome;
 use cam_recorder_session::Limits;
@@ -510,6 +511,59 @@ fn assert_sound_after(base: &Setup, fault: &Fault, steps: &[Step]) {
         if *fault == Fault::Hang {
             assert!(done.outcome.problem.is_some(), "{step:?}");
         }
+    }
+}
+
+#[test]
+fn a_failed_raise_keeps_its_times_before_the_successful_lowering() {
+    let delay = Duration::from_millis(2);
+    let raise = Step::RaiseAcknowledgement;
+    let done = Setup {
+        faults: vec![
+            PlannedFault::new(raise, Fault::Slow(delay)),
+            PlannedFault::new(raise, Fault::Fail("cannot raise".into())),
+        ],
+        ..Setup::default()
+    }
+    .run(|operator| {
+        operator.record();
+        operator.stop(StopCause::CtrlC);
+    });
+    done.assert_sound();
+    assert_eq!(done.outcome.summary.saved_invalid, 1);
+    let pulse = done
+        .events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::Acknowledgement(pulse) if pulse.phase == AcknowledgementPhase::Completed => {
+                Some(pulse)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(pulse.failure.as_deref(), Some("cannot raise"));
+    assert!(!pulse.repeated_failure);
+    let low_started = pulse.low_started_ns.unwrap();
+    let low_completed = pulse.low_completed_ns.unwrap();
+    assert!(pulse.high_started_ns.0 > 0);
+    let elapsed = pulse
+        .high_completed_ns
+        .0
+        .saturating_sub(pulse.high_started_ns.0);
+    assert!(Duration::from_nanos(elapsed) >= delay);
+    assert!(pulse.high_completed_ns <= low_started);
+    assert!(low_started <= low_completed);
+
+    let recording = Recording::open(done.outcome.recordings[0].as_ref()).unwrap();
+    assert_eq!(recording.contents().valid(), Some(false));
+    let trigger = &recording.contents().trigger.as_ref().unwrap().attributes;
+    for (name, time) in [
+        ("acknowledgement_high_started_ns", pulse.high_started_ns),
+        ("acknowledgement_high_completed_ns", pulse.high_completed_ns),
+        ("acknowledgement_low_started_ns", low_started),
+        ("acknowledgement_low_completed_ns", low_completed),
+    ] {
+        assert_eq!(trigger.integer(name), Some(i128::from(time.0)), "{name}");
     }
 }
 
