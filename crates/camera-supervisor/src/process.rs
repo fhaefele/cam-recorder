@@ -247,6 +247,7 @@ pub struct CameraProcess<'a> {
     failure: Option<Failure>,
     /// The hardware ID of each camera in the request to open them.
     requested_cameras: Option<BTreeMap<CameraName, String>>,
+    opened: Option<Opened>,
     /// From the answer to a start until the answer to its stop.
     is_capturing: bool,
     /// The times of the capture that was started last.
@@ -307,6 +308,7 @@ impl<'a> CameraProcess<'a> {
             expected: Expectations::default(),
             failure: None,
             requested_cameras: None,
+            opened: None,
             is_capturing: false,
             running: CaptureTimes::default(),
             requested: None,
@@ -340,6 +342,11 @@ impl<'a> CameraProcess<'a> {
     /// accordingly, so nobody may give a camera another name later.
     pub fn requested_cameras(&self) -> Option<&BTreeMap<CameraName, String>> {
         self.requested_cameras.as_ref()
+    }
+
+    /// The successful open response from this process, once received.
+    pub fn opened(&self) -> Option<&Opened> {
+        self.opened.as_ref()
     }
 
     /// Lets the process fill the slots of the pool until it is requested back.
@@ -668,6 +675,7 @@ impl<'a> CameraProcess<'a> {
             FromCameras::Opened(result) => {
                 self.answered(Operation::Open, arrived)?;
                 self.has_used_board |= result.is_ok();
+                self.opened = result.as_ref().ok().cloned();
                 Event::Opened(result)
             }
             FromCameras::PoolTaken { handover } => {

@@ -559,3 +559,74 @@ pub fn assert_images(path: &Path) {
         }
     }
 }
+
+#[test]
+fn the_plan_and_each_restart_must_match_their_own_process() {
+    let setup = Setup {
+        auto_recovery: true,
+        incidents: vec![Incident::LostImage {
+            camera: CameraName::Camera2,
+            pulse: 50,
+        }],
+        ..Setup::default()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let takes = fs::canonicalize(root.path()).unwrap().join("takes");
+    let mut supervisor = setup.supervisor(root.path());
+    let mut process = supervisor.start().unwrap();
+    let declared = DeclaredSession::parse(setup.toml(&takes).as_bytes()).unwrap();
+    let requested = declared.with_directory(&takes).unwrap();
+    let mut request = OpenRequest::from(requested.settings());
+    let opened = open(&mut process, request.clone());
+    let applied = requested.applied(&opened.applied).unwrap();
+    let layout = request.slot_layout(&opened.applied).unwrap();
+    let pool = ImagePool::allocate(layout, 100.try_into().unwrap(), 1 << 32).unwrap();
+    process.hand_over(pool).unwrap();
+    let mut run = RunDirectory::create(&takes, SystemTime::now()).unwrap();
+    let log = SessionLog::start(run.create_log().unwrap()).unwrap();
+    let plan = Plan {
+        revision: Revision::new(0, requested, applied).unwrap(),
+        run_id: RunId::from_bytes([7; 16]),
+        opened: opened.clone(),
+        route: route(),
+        writer_threads: NonZeroUsize::MIN,
+        limits: setup.limits,
+    };
+    let other = RunDirectory::create(&root.path().join("other"), SystemTime::now()).unwrap();
+    let mut stale = plan.clone();
+    stale.opened.board.serial.push('0');
+    assert!(matches!(
+        Session::new(stale, other, &process, &log),
+        Err(PlanError::ChangedHardware)
+    ));
+
+    let mut session = Session::new(plan, run, &process, &log).unwrap();
+    session.enable_recovery();
+    let (_sender, inputs) = mpsc::channel();
+    let mut ended = session.capture(process, &inputs);
+    let _pool = session
+        .retire(&mut ended, supervisor.settle())
+        .unwrap()
+        .unwrap();
+    let mut replacement = supervisor.start().unwrap();
+    session.opening();
+    request
+        .cameras
+        .values_mut()
+        .next()
+        .unwrap()
+        .settings
+        .gain_db += 1.0;
+    let actual = open(&mut replacement, request);
+    assert_ne!(actual.applied, opened.applied);
+    assert!(matches!(
+        session.restart(&opened, &replacement, &route()),
+        Err(PlanError::OtherSettings)
+    ));
+    let mut ended = cam_recorder_session::Ended {
+        process: replacement.finish(),
+    };
+    session.retire(&mut ended, supervisor.settle()).unwrap();
+    assert!(session.finish_retired().outcome.problem.is_some());
+    assert!(log.close(PATIENCE).failure.is_none());
+}

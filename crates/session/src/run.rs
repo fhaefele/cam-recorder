@@ -101,6 +101,7 @@ impl<S: EventSink> Session<S> {
         sink: S,
     ) -> Result<Self, PlanError> {
         plan.revision.check_names(process.requested_cameras())?;
+        check_opened(process, &plan.opened)?;
         let pool_bytes = process.pool().map_or(0, ImagePool::bytes);
         let core = Core::new(plan, pool_bytes, process.id(), now())?;
         Self::with_core(core, run, process.pool().map(ImagePool::id), sink)
@@ -404,13 +405,15 @@ impl<S: EventSink> Session<S> {
         process: &CameraProcess<'_>,
         route: &AcknowledgementRoute,
     ) -> Result<(), PlanError> {
-        let result = self.core.restart(
-            opened,
-            process.id(),
-            process.requested_cameras(),
-            route,
-            now(),
-        );
+        let result = check_opened(process, opened).and_then(|actual| {
+            self.core.restart(
+                actual,
+                process.id(),
+                process.requested_cameras(),
+                route,
+                now(),
+            )
+        });
         if let Err(error) = &result {
             self.fail(Problem {
                 kind: ErrorType::Hardware,
@@ -520,6 +523,21 @@ impl<S: EventSink> Session<S> {
             message: message.into(),
         });
     }
+}
+
+/// Bind the plan and the caller's startup events to the same hardware readback.
+fn check_opened<'a>(
+    process: &'a CameraProcess<'_>,
+    supplied: &Opened,
+) -> Result<&'a Opened, PlanError> {
+    let actual = process.opened().ok_or(PlanError::OtherSettings)?;
+    if actual.applied != supplied.applied {
+        return Err(PlanError::OtherSettings);
+    }
+    if actual != supplied {
+        return Err(PlanError::ChangedHardware);
+    }
+    Ok(actual)
 }
 
 fn send(process: &mut CameraProcess<'_>, order: CameraOrder) -> Result<(), String> {
