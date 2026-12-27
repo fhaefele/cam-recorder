@@ -937,7 +937,11 @@ fn nothing_is_saved_or_reloaded_if_the_path_leads_elsewhere() {
             let error = result.unwrap_err();
             // The directory of the file is gone in the last case.
             let expected = now.map(|now| root.join(now));
-            match (&error.problem, file.reload().unwrap_err()) {
+            let reload = file.reload().unwrap_err();
+            let prefix = format!("{}: ", link.display());
+            assert!(error.to_string().starts_with(&prefix), "{error}");
+            assert!(reload.to_string().starts_with(&prefix), "{reload}");
+            match (&error.problem, reload) {
                 (SaveProblem::OtherFile(saved), ReloadError::OtherFile { now, opened }) => {
                     assert_eq!((saved, &now), (&expected, &expected));
                     assert_eq!((&error.path, &opened), (&link, &link));
@@ -993,14 +997,21 @@ fn a_directory_that_must_not_be_entered_is_a_problem_of_the_path() {
     fs::create_dir(&private).unwrap();
     let path = private.join("session.toml");
     fs::write(&path, SESSION).unwrap();
-    let file = SessionFile::read(&path).unwrap();
+    let link = rig.root.join("current.toml");
+    symlink("private/session.toml", &link).unwrap();
+    let file = SessionFile::read(&link).unwrap();
     let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
     fs::set_permissions(&private, Permissions::from_mode(0o000)).unwrap();
     let result = file.save(&applied, at());
+    let reload = file.reload();
     fs::set_permissions(&private, Permissions::from_mode(0o755)).unwrap();
     // Root can enter every directory.
     let Err(error) = result else { return };
     assert!(matches!(error.problem, SaveProblem::Path(_)), "{error:?}");
+    let reload = reload.unwrap_err();
+    let prefix = format!("{}: ", link.display());
+    assert!(error.to_string().starts_with(&prefix), "{error}");
+    assert!(reload.to_string().starts_with(&prefix), "{reload}");
     assert_eq!(fs::read_to_string(&path).unwrap(), SESSION);
 }
 
@@ -1180,6 +1191,14 @@ fn every_message_says_what_happened_and_what_to_do() {
     }
     let path = || PathBuf::from("/a/session.toml");
     for (error, expected) in [
+        (
+            ReloadError::Load(cam_recorder_config::LoadError {
+                path: path(),
+                problem: cam_recorder_config::LoadProblem::Read(denied()),
+            }),
+            "permission denied. No setting was changed. Correct that and reload again, or use \
+             Export to keep the settings",
+        ),
         (
             ReloadError::Load(cam_recorder_config::LoadError {
                 path: path(),
