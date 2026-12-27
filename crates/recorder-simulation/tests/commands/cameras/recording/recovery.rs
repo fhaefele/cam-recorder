@@ -24,7 +24,7 @@ impl Rig {
     }
 
     // Allow time for one real 12 s interval between attempts at a time.
-    fn wait_for_event(&self, child: &mut Child, name: &str, count: usize) {
+    pub(super) fn wait_for_event(&self, child: &mut Child, name: &str, count: usize) {
         let event = format!("\"event\":\"{name}\"");
         self.wait_for_log(child, &event, count, Duration::from_secs(30));
     }
