@@ -492,29 +492,10 @@ impl Container {
     /// Nobody knows which of two datasets has the wrong address, so none of them
     /// has values.
     fn refuse_shared(&mut self, extents: &mut Extents) -> Result<()> {
-        for (one, other) in extents.shared() {
-            for (used, other) in [(one, other), (other, one)] {
-                let problem = match (used, other) {
-                    (Use::Structure, Use::Structure) => {
-                        return Err("two HDF5 objects share a part of the file".into());
-                    }
-                    (Use::Structure, Use::Values(_)) => continue,
-                    (Use::Values(_), Use::Structure) => "lies in the structure of the file".into(),
-                    (Use::Values(_), Use::Values(address)) => {
-                        let mut names = self.nodes.iter();
-                        let name = names.find(|(_, node)| node.address == address);
-                        let name = name.map(|(name, _)| name.as_str()).unwrap_or_default();
-                        format!("shares a part of the file with {name}")
-                    }
-                };
-                for node in self.nodes.values_mut() {
-                    if let Content::Dataset(dataset) = &mut node.content
-                        && used == Use::Values(node.address)
-                    {
-                        dataset.storage = Storage::Whole(Place::Wrong(problem.clone()));
-                    }
-                }
-            }
+        let partners = extents.partners()?;
+        if !partners.is_empty() {
+            let problems = sharing_problems(&partners, self.nodes.iter());
+            refuse(self.nodes.values_mut(), &problems);
         }
         Ok(())
     }
@@ -625,6 +606,40 @@ impl Container {
     }
 }
 
+/// Describes what datasets share, by their addresses. A damaged file can have
+/// millions of overlaps and thousands of names for one dataset, so this and
+/// [`refuse`] look at each name once.
+fn sharing_problems<'a>(
+    partners: &BTreeMap<u64, Use>,
+    nodes: impl Iterator<Item = (&'a String, &'a Node)>,
+) -> BTreeMap<u64, String> {
+    let mut names = BTreeMap::new();
+    for (name, node) in nodes {
+        names.entry(node.address).or_insert(name.as_str());
+    }
+    let describe = |partner: &Use| match partner {
+        Use::Structure => "lies in the structure of the file".into(),
+        Use::Values(address) => {
+            let name = names.get(address).copied().unwrap_or_default();
+            format!("shares a part of the file with {name}")
+        }
+    };
+    partners
+        .iter()
+        .map(|(&address, partner)| (address, describe(partner)))
+        .collect()
+}
+
+fn refuse<'a>(nodes: impl Iterator<Item = &'a mut Node>, problems: &BTreeMap<u64, String>) {
+    for node in nodes {
+        if let Content::Dataset(dataset) = &mut node.content
+            && let Some(problem) = problems.get(&node.address)
+        {
+            dataset.storage = Storage::Whole(Place::Wrong(problem.clone()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +647,64 @@ mod tests {
         FilterPipeline, H5Dataset, H5File,
         format::{LibverBound, checksum::checksum_metadata},
     };
+
+    /// Work for every overlap and every name would take minutes for a small file.
+    #[test]
+    fn many_overlaps_and_names_need_one_look_at_each_name() {
+        let node = |address| Node {
+            address,
+            attributes: Ok(Vec::new()),
+            content: Content::Dataset(Dataset {
+                element: Element::Unsigned { bytes: 1 },
+                shape: vec![9_000],
+                storage: Storage::Whole(Place::At(0..9_000)),
+            }),
+        };
+        let names = (0..100).map(|name| (format!("/a{name:02}"), node(7)));
+        let mut nodes: BTreeMap<_, _> = names.collect();
+        nodes.insert("/b".into(), node(8));
+        nodes.insert("/c".into(), node(9));
+        let mut extents = Extents::default();
+        extents.add(0..9_000, Use::Values(7));
+        extents.add(1..2, Use::Values(8));
+        for block in 1..3_000 {
+            extents.add(3 * block..3 * block + 2, Use::Structure);
+        }
+        extents.add(9_000..9_001, Use::Values(9));
+
+        let partners = extents.partners().unwrap();
+        assert_eq!(partners.len(), 2);
+        let mut visits = 0;
+        let problems = sharing_problems(&partners, nodes.iter().inspect(|_| visits += 1));
+        assert_eq!(visits, nodes.len());
+        visits = 0;
+        refuse(nodes.values_mut().inspect(|_| visits += 1), &problems);
+        assert_eq!(visits, nodes.len());
+
+        let place = |name: &str| match &nodes[name].content {
+            Content::Dataset(Dataset {
+                storage: Storage::Whole(place),
+                ..
+            }) => place.clone(),
+            _ => panic!("{name}"),
+        };
+        let of_a = Place::Wrong("shares a part of the file with /b".into());
+        assert_eq!([place("/a00"), place("/a99")], [of_a.clone(), of_a]);
+        let of_b = "shares a part of the file with /a00";
+        assert_eq!(place("/b"), Place::Wrong(of_b.into()));
+        assert_eq!(place("/c"), Place::At(0..9_000));
+    }
+
+    #[test]
+    fn two_parts_of_the_structure_do_not_overlap() {
+        let mut extents = Extents::default();
+        extents.add(0..8, Use::Structure);
+        extents.add(8..16, Use::Structure);
+        assert_eq!(extents.partners().unwrap(), BTreeMap::new());
+        extents.add(15..17, Use::Structure);
+        let problem = extents.partners().unwrap_err();
+        assert_eq!(problem.0, "two HDF5 objects share a part of the file");
+    }
 
     const VERSIONS: [LibverBound; 6] = [
         LibverBound::Earliest,
