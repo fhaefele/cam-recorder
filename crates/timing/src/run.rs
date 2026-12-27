@@ -361,8 +361,8 @@ impl PulseRun {
     /// [settling groups](PairingMonitor::settling_groups): 10 s at 1 Hz, 200 ms at 50 Hz,
     /// 170 ms at 200 Hz and 49 ms at 700 Hz. The first half is for a delayed camera to
     /// catch up. In the second half at least eight readings at
-    /// [`reading_interval`](Self::reading_interval) are taken, and one of them comes less
-    /// than 0.15 periods before a pulse. If that is [sharp
+    /// [`reading_interval`](Self::reading_interval) are taken at up to 700 Hz, and one of
+    /// them comes less than 0.15 periods before a pulse. If that is [sharp
     /// enough](Self#when-a-segment-is-proven), the segment is proven by then. A proof can
     /// come later too, but nothing promises it.
     pub fn longest_wait(rate: FrameRate) -> Duration {
@@ -413,7 +413,8 @@ impl PulseRun {
     /// Without a fault, frames that are missing at the stop are a contradiction too, because
     /// the timestamps have not shown a skip. It concerns only segments that the [comparison
     /// while pulses run](Self#comparison-while-pulses-run) does not cover: no camera had
-    /// skipped a pulse until then. After a fault nobody expects the counts to agree.
+    /// skipped a pulse until then. After a fault nobody expects the counts to agree, however
+    /// many more frames are lost until the pulses stop.
     ///
     /// If the pulses are not known exactly, there were at least as many as the readings
     /// have counted, and at least as many as the camera with the most frames has received.
