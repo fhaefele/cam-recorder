@@ -33,7 +33,6 @@ pub(crate) struct Files {
 
 impl Files {
     pub fn start(loaded: LoadedSession) -> io::Result<Self> {
-        let opened = loaded.opened.clone();
         let mut file = SessionFile::from(loaded);
         // One place for Save or Reload, one for Export, even if a browser leaves.
         let (orders, work) = mpsc::sync_channel(2);
@@ -53,7 +52,7 @@ impl Files {
                             reason.truncate(reason.floor_char_boundary(4096));
                             FileProblem::Unknown(reason)
                         }),
-                        Work::Save(applied) => save(&file, &opened, &applied),
+                        Work::Save(applied) => save(&file, &applied),
                     };
                     let result = result.map(|(next, not_synced)| {
                         file = next;
@@ -117,7 +116,7 @@ impl Files {
     }
 }
 
-fn save(file: &SessionFile, opened: &std::path::Path, applied: &AppliedSession) -> Updated {
+fn save(file: &SessionFile, applied: &AppliedSession) -> Updated {
     let message = match catch_unwind(|| file.save(applied, SystemTime::now())) {
         Ok(Ok(saved)) => return Ok((saved.file, saved.not_synced.map(|e| e.to_string()))),
         Ok(Err(e)) if e.problem.is_file_as_known() => {
@@ -127,23 +126,11 @@ fn save(file: &SessionFile, opened: &std::path::Path, applied: &AppliedSession) 
         Ok(Err(e)) => return Err(FileProblem::Unknown(e.to_string())),
         Err(_) => "the save ended without an answer".into(),
     };
-    after_lost_answer(file, opened, applied, message)
+    after_lost_answer(file, applied, message)
 }
 
-fn after_lost_answer(
-    file: &SessionFile,
-    opened: &std::path::Path,
-    applied: &AppliedSession,
-    message: String,
-) -> Updated {
-    // A lost answer can follow a successful replacement. Never adopt an
-    // unrelated edit as the baseline for the next save.
-    // Reload would reject a pulse width rounded by the board as a fixed
-    // setting change. Read through the original link and check the whole file.
-    if let Ok(next) = SessionFile::read(opened)
-        && next.path() == file.path()
-        && next.has(applied)
-    {
+fn after_lost_answer(file: &SessionFile, applied: &AppliedSession, message: String) -> Updated {
+    if let Some(next) = file.confirm_save(applied) {
         return Ok((next, Some(message)));
     }
     Err(FileProblem::Unknown(message))
@@ -151,6 +138,8 @@ fn after_lost_answer(
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, os::unix::fs::symlink};
+
     use super::*;
     use crate::tests::support;
     use cam_recorder_tuning::{RefusalReason, Request};
@@ -188,16 +177,33 @@ mod tests {
     fn a_lost_answer_can_confirm_a_rounded_pulse_but_not_an_external_edit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.toml");
-        std::fs::write(&path, support::SESSION).unwrap();
+        let link = directory.path().join("recordings");
+        symlink("first", &link).unwrap();
+        fs::write(
+            &path,
+            support::SESSION.replace("/srv/recordings", "recordings"),
+        )
+        .unwrap();
         let file = SessionFile::read(&path).unwrap();
         let mut trial = support::trial(file.session());
         trial.trigger.as_mut().unwrap().pulse_width_us = 12.0016;
         let applied =
             cam_recorder_tuning::judge(file.session(), &trial, &support::limits()).unwrap();
-        let check = || after_lost_answer(&file, &path, &applied, "lost".into());
+        let check = || after_lost_answer(&file, &applied, "lost".into());
         assert!(check().is_err());
         let saved = file.save(&applied, SystemTime::now()).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink("second", &link).unwrap();
+        assert!(!SessionFile::read(&path).unwrap().has(&applied));
         assert!(file.reload().is_err());
         assert_eq!(check().unwrap(), (saved.file, Some("lost".into())));
+
+        // A redirected session file is still refused, even with identical settings.
+        fs::remove_file(&link).unwrap();
+        symlink("first", &link).unwrap();
+        fs::rename(&path, directory.path().join("other.toml")).unwrap();
+        symlink("other.toml", &path).unwrap();
+        assert!(SessionFile::read(&path).unwrap().has(&applied));
+        assert!(check().is_err());
     }
 }
