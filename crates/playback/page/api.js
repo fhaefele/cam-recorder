@@ -58,6 +58,8 @@ function inOrder(answered, cameras) {
   const isComplete = byName.size === answered.length && byName.size === cameras.length
     && cameras.every(({name}) => ['image', ...GAPS].includes(byName.get(name)?.state));
   if (!isComplete) throw Error('the answer is about other cameras');
+  const images = answered.filter(({state}) => state === 'image').map(({image}) => image);
+  if (new Set(images).size !== images.length) throw Error('two cameras have the same image');
   return cameras.map(({name}) => byName.get(name));
 }
 

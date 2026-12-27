@@ -1476,6 +1476,10 @@ fn an_answer_that_contradicts_the_description_is_not_shown() {
             "an image is missing",
         ),
         (
+            "header => { header.cameras[1].image = 0; }",
+            "the same image",
+        ),
+        (
             "header => { header.trigger_relative = null; }",
             "the trigger has moved",
         ),
