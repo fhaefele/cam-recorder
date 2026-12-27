@@ -1547,30 +1547,3 @@ fn a_fault_without_a_consequence_still_counts() {
     assert_eq!(shown.len(), 1);
     assert_eq!((shown[0].count, shown[0].last_line), (2, shown[0].line + 1));
 }
-
-#[test]
-fn faults_of_more_cameras_than_can_be_compared_raise_doubt() {
-    let late = |cameras: Vec<String>| {
-        let mut fault = correspondence(41);
-        let intervals: serde_json::Map<_, _> = cameras
-            .into_iter()
-            .map(|camera| (camera, json!(20_000_000)))
-            .collect();
-        fault["frame_intervals_ns"] = intervals.into();
-        fault
-    };
-    let many = |count| late((0..count).map(|camera| format!("SYN-{camera}")).collect());
-    for (fault, state) in [
-        // The fault names two more.
-        (many(62), Valid),
-        (many(63), Doubtful),
-        (late(vec!["S".repeat(512)]), Valid),
-        (late(vec!["S".repeat(513)]), Doubtful),
-    ] {
-        let mut run = Run::start();
-        run.record("one", End::Valid);
-        run.event("integrity-fault", fault);
-        run.stop();
-        assert_eq!(states(&run.report()), [("one", state)]);
-    }
-}

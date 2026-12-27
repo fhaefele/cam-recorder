@@ -72,6 +72,8 @@ pub(crate) struct LoggedRequest {
     /// The images that were captured, by serial number.
     pub(crate) frame_counts: Option<PerCamera<u64>>,
     pub(crate) steps: Steps,
+    /// When the acknowledgement output was switched on.
+    acknowledged_ns: Option<[HostNanos; 2]>,
     pub(crate) doubt: Option<Doubt>,
     pub(crate) conflict: Option<LoggedConflict>,
 }
@@ -258,6 +260,7 @@ impl History {
         self.faults(at, record, body, problems);
         let revision = record.configuration_revision;
         self.settings(line, revision, body, problems);
+        self.compare_names(line, record, problems);
         match body {
             EventBody::Request(request) => self.request(line, request),
             EventBody::AcquisitionStopped(_) => {
@@ -276,7 +279,7 @@ impl History {
             EventBody::ShutdownComplete(shutdown) => self.shutdown = Some(shutdown.clone()),
             _ => {
                 if let Some(segment) = body.segment() {
-                    self.recording(line, segment, body);
+                    self.recording(line, segment, body, problems);
                 }
             }
         }
@@ -459,7 +462,13 @@ impl History {
         self.held_bytes += held;
     }
 
-    fn recording(&mut self, line: u64, segment: &SegmentRef, body: &EventBody) {
+    fn recording(
+        &mut self,
+        line: u64,
+        segment: &SegmentRef,
+        body: &EventBody,
+        problems: &mut Problems,
+    ) {
         let has_damage = self.unreadable_lines > 0;
         let cameras = self.settings.camera_count();
         let Some(request) = self.about(line, segment) else {
@@ -505,6 +514,11 @@ impl History {
             }
             EventBody::Acknowledgement(event) => {
                 request.steps.acknowledged |= event.phase == AcknowledgementPhase::Completed;
+                let times = [event.high_started_ns, event.high_completed_ns];
+                if *request.acknowledged_ns.get_or_insert(times) != times {
+                    let what = "has another time of the acknowledgement than a line before it";
+                    self.contradicts(line, &what, problems);
+                }
                 return;
             }
             EventBody::WriterStart(_) => {
@@ -541,6 +555,7 @@ impl History {
             cause: None,
             frame_counts: None,
             steps: Steps::default(),
+            acknowledged_ns: None,
             doubt: None,
             conflict: None,
         };
@@ -582,6 +597,22 @@ impl History {
         if !agrees {
             let what =
                 "has other settings or cameras than an earlier line, or gives one of them twice";
+            self.contradicts(line, &what, problems);
+        }
+    }
+
+    /// Every line has the settings revision and the cameras of the session.
+    fn compare_names(&mut self, line: u64, record: &Record, problems: &mut Problems) {
+        let revision = record.configuration_revision;
+        if !self.settings.has_told(revision) && self.lines_left_out == 0 {
+            let what = format!("has the settings revision {revision}, which no line before it has");
+            self.contradicts(line, &what, problems);
+        }
+        if let Some(camera) = self.settings.stranger(&record.fields) {
+            let what = format!(
+                "names camera {}, which the settings do not have",
+                shortened(camera.to_owned())
+            );
             self.contradicts(line, &what, problems);
         }
     }

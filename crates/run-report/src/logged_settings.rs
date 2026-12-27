@@ -1,11 +1,30 @@
 //! The settings and cameras of a session as its log tells them.
 
-use cam_recorder_events::{CameraTimings, ConfigurationApplied, EventBody, Startup};
+use cam_recorder_events::{CameraTimings, Capacity, ConfigurationApplied, EventBody, Startup};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hash, Hasher},
 };
+
+/// The keys of the facts that a line has for each camera.
+const BY_CAMERA: [&str; 15] = [
+    "camera_timing",
+    "cameras",
+    "frame_counts",
+    "frame_id_sources",
+    "frame_ids",
+    "frame_ids_after",
+    "frame_ids_before",
+    "frame_intervals_ns",
+    "frame_timestamps_ns",
+    "observed_counts",
+    "ready_frame_counts",
+    "transport_counters",
+    "transport_counters_after",
+    "transport_counters_before",
+    "unavailable",
+];
 
 /// What a log says about the settings of its session and the cameras in them.
 ///
@@ -154,7 +173,8 @@ impl LoggedSettings {
             EventBody::Startup(startup) => {
                 let count = agrees(&mut self.camera_count, Some(startup.camera_count));
                 let told = SettingsRevision::of_startup(startup);
-                self.take(revision, told, &startup.resolved_configuration) && count
+                let settings = &startup.resolved_configuration;
+                self.take(revision, told, settings) && count && has_its_requests(startup)
             }
             EventBody::ConfigurationApplied(applied) => {
                 let told = SettingsRevision::of_applied(applied);
@@ -176,8 +196,25 @@ impl LoggedSettings {
             EventBody::RecoveryComplete(complete) => {
                 self.is_the_pre_trigger_window(revision, complete.pre_trigger_frames)
             }
+            EventBody::Request(request) => self.is_the_capacity(revision, &request.capacity),
+            EventBody::CapacityReleased(released) => {
+                self.is_the_capacity(revision, &released.capacity)
+            }
             _ => true,
         }
+    }
+
+    /// Whether the settings with this revision were told, if any were.
+    pub(crate) fn has_told(&self, revision: u64) -> bool {
+        self.revisions.is_empty() || self.revisions.contains_key(&revision)
+    }
+
+    /// The first camera of a line that is not one of the session.
+    pub(crate) fn stranger<'a>(&self, fields: &'a Map<String, Value>) -> Option<&'a str> {
+        let known = self.cameras.as_ref()?;
+        let mut names = Vec::new();
+        cameras_of(fields, &mut names);
+        names.into_iter().find(|name| !known.contains(*name))
     }
 
     /// About how much memory they need.
@@ -221,10 +258,59 @@ impl LoggedSettings {
         told.into_iter().all(|told| told == rate)
     }
 
+    fn is_the_capacity(&self, revision: u64, told: &Capacity) -> bool {
+        let known = self
+            .revision(revision)
+            .and_then(|one| one.recording_capacity);
+        known.is_none_or(|known| known == told.recording_capacity.get())
+    }
+
     fn is_the_pre_trigger_window(&self, revision: u64, frames: u64) -> bool {
         let known = self
             .revision(revision)
             .and_then(|one| one.pre_trigger_frames);
         known.is_none_or(|known| known == frames)
+    }
+}
+
+/// Whether a start tells the same about requests and files as its settings.
+fn has_its_requests(startup: &Startup) -> bool {
+    let recording = startup.resolved_configuration.get("recording");
+    let setting = |key| recording.and_then(|recording| recording.get(key));
+    let is_disabled = setting("keyboard_enabled") == Some(&Value::Bool(false));
+    let binding = setting("keyboard_binding").filter(|_| !is_disabled);
+    let same = |setting: Option<&Value>, told: Value| setting.is_none_or(|one| *one == told);
+    is_disabled == startup.keyboard_binding.is_none()
+        && same(binding, startup.keyboard_binding.clone().into())
+        && same(
+            setting("front_gpio_enabled"),
+            startup.front_gpio_enabled.into(),
+        )
+        && same(
+            setting("filename"),
+            startup.filename_template.clone().into(),
+        )
+}
+
+/// Adds the names of the cameras that a line is about.
+fn cameras_of<'a>(fields: &'a Map<String, Value>, names: &mut Vec<&'a str>) {
+    for (key, value) in fields {
+        match (&**key, value) {
+            ("resolved_configuration" | "requested_configuration", _) => {}
+            ("camera_id", Value::String(name)) => names.push(name),
+            ("expected" | "observed", Value::Array(all)) => {
+                names.extend(all.iter().filter_map(Value::as_str));
+            }
+            (key, Value::Object(cameras)) if BY_CAMERA.contains(&key) => {
+                names.extend(cameras.keys().map(String::as_str));
+            }
+            (_, Value::Object(inner)) => cameras_of(inner, names),
+            (_, Value::Array(all)) => {
+                for inner in all.iter().filter_map(Value::as_object) {
+                    cameras_of(inner, names);
+                }
+            }
+            _ => {}
+        }
     }
 }

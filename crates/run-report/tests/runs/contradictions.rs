@@ -36,7 +36,10 @@ fn a_start_tells_the_same_as_its_own_settings() {
         ("pre_trigger_frames", json!(3), Contradictory),
         ("post_trigger_frames", json!(4), Contradictory),
         ("camera_count", json!(3), Contradictory),
-        // No file has it.
+        ("filename_template", json!("other"), Doubtful),
+        ("keyboard_binding", json!("F9"), Doubtful),
+        ("keyboard_binding", Value::Null, Doubtful),
+        ("front_gpio_enabled", json!(true), Doubtful),
         ("recording_capacity", json!(7), Doubtful),
     ] {
         let mut run = recorded();
@@ -96,6 +99,47 @@ fn other_events_have_the_settings_of_their_revision() {
         } else {
             assert_contradicts(&report, Doubtful, &rate);
         }
+    }
+}
+
+/// Every line is about the cameras and the settings of the session.
+#[test]
+fn no_line_names_other_cameras_or_settings() {
+    let mut fault = correspondence(41);
+    fault["frame_ids"] = json!({"SYN-X": 4});
+    let mut transport = transport(1);
+    transport["camera_id"] = json!("SYN-X");
+    for (name, key, value) in [
+        (
+            "acquisition-stopped",
+            "observed_counts",
+            json!({"SYN-X": 9}),
+        ),
+        ("acquisition-stopped", "integrity_faults", json!([fault])),
+        (
+            "acquisition-stopped",
+            "integrity_faults",
+            json!([transport]),
+        ),
+        ("acquisition-stopped", "configuration_revision", json!(7)),
+        ("integrity-counters", "unavailable", json!({"SYN-X": []})),
+        ("request", "recording_capacity", json!(3)),
+        ("capacity-released", "recording_capacity", json!(1)),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.stop();
+        event(&mut run, name)[key] = value;
+        assert_contradicts(&run.report(), Doubtful, &(name, key));
+    }
+}
+
+#[test]
+fn both_lines_about_an_acknowledgement_have_its_times() {
+    for key in ["high_started_ns", "high_completed_ns"] {
+        let mut run = recorded();
+        event(&mut run, "acknowledgement")[key] = json!(77);
+        assert_contradicts(&run.report(), Doubtful, &key);
     }
 }
 

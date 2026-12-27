@@ -2,11 +2,15 @@
 //! synthetic recordings.
 
 use cam_recorder_config::DeclaredSession;
-use cam_recorder_run_report::{RequestState, RunReport};
+use cam_recorder_events::{
+    Decision, Event, EventBody, LogReader, Outcome as RecordOutcome, RecordStatus, SessionEnd,
+    StatusStream,
+};
+use cam_recorder_run_report::{Outcome, RequestState, RunReport};
 use rust_hdf5::{DatatypeMessage, H5File, H5Group, types::HBool};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -54,6 +58,9 @@ directory = "/data"
 pre_trigger_frames = 2
 post_trigger_frames = 3
 recording_capacity = 2
+filename = "clip"
+keyboard_binding = "Ctrl+R"
+front_gpio_enabled = false
 "#,
         12 + revision
     );
@@ -391,11 +398,49 @@ impl Run {
             .collect()
     }
 
-    /// Writes the log and reads the whole run.
+    /// Writes the log and reads the whole run. `record` and the report judge the
+    /// same events, so the report is never better than what `record` said.
     pub fn report(&self) -> RunReport {
-        self.write("runtime.jsonl", self.log().as_bytes());
-        RunReport::new(self.path())
+        let log = self.log();
+        self.write("runtime.jsonl", log.as_bytes());
+        let report = RunReport::new(self.path());
+        if let Some(recorded) = verdict_of_record(&log) {
+            let is_stopped = matches!(report.session_end(), SessionEnd::Stopped(_));
+            let is_complete = report.outcome() == Outcome::Complete;
+            assert!(is_stopped || recorded != RecordOutcome::Ok, "{log}");
+            assert!(!is_complete || recorded == RecordOutcome::Ok, "{log}");
+        }
+        report
     }
+}
+
+/// What `record` says at the end of a session with these events. Nothing if a
+/// line is no event, because then no session wrote it.
+fn verdict_of_record(log: &str) -> Option<RecordOutcome> {
+    let events: Option<Vec<Event>> = LogReader::new(log.as_bytes())
+        .map(|entry| entry.content.ok()?.into_event())
+        .collect();
+    let events = events?;
+    let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+    let mut run_directory = None;
+    let (mut accepted, mut stored) = (Vec::new(), BTreeSet::new());
+    for event in &events {
+        status.event(event);
+        match &event.body {
+            EventBody::SessionStart(start) => run_directory = Some(&*start.run_directory),
+            EventBody::Request(request) => {
+                if let Decision::Accepted { segment, .. } = &request.decision {
+                    accepted.push(segment.event_id.to_string());
+                }
+            }
+            EventBody::WriterComplete(complete) => {
+                stored.insert(complete.path.clone());
+            }
+            _ => {}
+        }
+    }
+    accepted.retain(|path| stored.contains(path));
+    Some(status.finished(run_directory, &accepted))
 }
 
 /// The facts of a fault without those of the event.

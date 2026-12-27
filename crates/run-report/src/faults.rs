@@ -522,6 +522,24 @@ pub(crate) fn late_cameras(
 mod tests {
     use super::*;
 
+    /// The settings of the session are missing if there are so many.
+    #[test]
+    fn more_cameras_than_can_be_compared_raise_doubt() {
+        let mut faults = Faults::default();
+        for number in 0..MAX_CAMERAS {
+            assert_eq!(faults.camera(&format!("SYN-{number}")), Some(number));
+        }
+        assert_eq!(faults.camera("SYN-1"), Some(1));
+        assert_eq!(faults.doubt(NonZeroU64::MIN), None);
+        assert_eq!(faults.camera("SYN-MORE"), None);
+        assert!(faults.doubt(NonZeroU64::MIN).is_some());
+
+        let mut faults = Faults::default();
+        assert_eq!(faults.camera(&"S".repeat(MAX_ID_BYTES)), Some(0));
+        assert_eq!(faults.camera(&"S".repeat(MAX_ID_BYTES + 1)), None);
+        assert!(faults.doubt(NonZeroU64::MIN).is_some());
+    }
+
     /// A damaged log can repeat a line without end.
     #[test]
     fn a_repeated_verdict_does_not_need_more_memory() {
