@@ -328,7 +328,9 @@ impl<S: EventSink> Session<S> {
     }
 
     /// After capture and Supervisor::settle. Returns the same pool, with all writer
-    /// leases intact, only when another opening is allowed.
+    /// leases intact, only when another opening is allowed. Also report the end of
+    /// an unsuccessful open before restart. In that case the caller still holds
+    /// the pool and gets None. Check disposition before retrying.
     pub fn retire(
         &mut self,
         ended: &mut Ended,
@@ -339,9 +341,26 @@ impl<S: EventSink> Session<S> {
             .pool
             .as_ref()
             .is_some_and(|pool| Some(pool.id()) == self.pool && pool.usage().granted == 0);
-        let problem = if !safe_release(end.exit, end.outputs, end.release.as_ref(), clean_up) {
+        let attempt = self.core.closed.is_some();
+        // The last verified shutdown still describes the board.
+        if end.outputs == Outputs::Untouched
+            && end.pool.is_none()
+            && end.exit == Exit::Reason(ExitReason::Finished)
+            && end.failure.is_none()
+            && end.release.is_none()
+            && self.core.closed.as_ref().is_some_and(Closed::is_safe)
+        {
+            return Ok(None);
+        }
+        let mut state = closed(ended, clean_up);
+        if end.outputs == Outputs::Untouched {
+            state.acknowledgement = AcknowledgementOutput::Unknown;
+        }
+        let problem = if attempt && (end.failure.is_some() || end.pool.is_some()) {
+            Some("Unexpected process failure or image pool during recovery open")
+        } else if !safe_release(end.exit, end.outputs, end.release.as_ref(), clean_up) {
             Some("Camera release or process exit did not establish a safe restart")
-        } else if self.disposition() == Disposition::Recovering && !reusable {
+        } else if !attempt && self.disposition() == Disposition::Recovering && !reusable {
             Some("The original image pool was not returned with all grants reclaimed")
         } else {
             None
@@ -353,7 +372,11 @@ impl<S: EventSink> Session<S> {
         if let Some(problem) = &problem {
             self.fail(problem.clone());
         }
-        self.core.cameras_closed(closed(ended, clean_up), now());
+        if !attempt {
+            self.core.cameras_closed(state, now());
+        } else {
+            self.core.closed = Some(state);
+        }
         self.perform(None);
         if let Some(problem) = problem {
             return Err(problem);

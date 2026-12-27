@@ -162,7 +162,7 @@ pub(crate) struct Core {
     /// while they are collected, whatever else the session does in that time.
     ready_since: Option<HostNanos>,
     eligible: bool,
-    closed: Option<Closed>,
+    pub(crate) closed: Option<Closed>,
     is_over: bool,
 }
 

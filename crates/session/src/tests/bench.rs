@@ -860,6 +860,12 @@ fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
     let pool = session.retire(&mut ended, None).unwrap().unwrap();
     assert_eq!(pool.id(), id);
     assert!(pool.usage().retained > 0);
+    session.opening();
+    ended.process.outputs = Outputs::Untouched;
+    ended.process.release = None;
+    assert!(session.retire(&mut ended, None).unwrap().is_none());
+    session.retry("camera missing".into());
+    assert_eq!(session.disposition(), Disposition::Recovering);
     let (sender, inputs) = mpsc::channel();
     sender
         .send(Input::Stop(StopRequest {
@@ -875,4 +881,25 @@ fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
     assert_eq!(report.outcome.unfinished.len(), 1);
     assert!(report.outcome.problem.unwrap().message.contains("operator"));
     assert!(bench.log.close(Duration::from_secs(20)).failure.is_none());
+    let log = fs::read_to_string(report.run.unwrap().path().join("runtime.jsonl")).unwrap();
+    let mut reader = cam_recorder_events::LogReader::new(log.as_bytes());
+    let events: Vec<_> = reader
+        .by_ref()
+        .map(|line| line.content.unwrap().into_event().unwrap().body)
+        .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|body| matches!(body, EventBody::AcquisitionStopped(_)))
+            .count(),
+        1
+    );
+    let Some(EventBody::ShutdownComplete(end)) = events.last() else {
+        unreachable!()
+    };
+    assert_eq!(
+        end.stopped.acknowledgement_output,
+        AcknowledgementOutput::Low
+    );
+    assert_eq!(reader.conflict(), None);
 }
