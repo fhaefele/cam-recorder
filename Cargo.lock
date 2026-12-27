@@ -148,6 +148,7 @@ dependencies = [
  "cam-recorder-model",
  "proptest",
  "rustix",
+ "tempfile",
 ]
 
 [[package]]

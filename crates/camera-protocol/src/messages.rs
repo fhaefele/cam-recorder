@@ -26,8 +26,9 @@ pub enum ToCameras {
     /// Slots that may be filled. Those that arrive while the process has no pool
     /// are discarded.
     Grants(Vec<Grant>),
-    /// Answered by [`FromCameras::Started`] when the pulses run. The first groups
-    /// can arrive before that.
+    /// Answered by [`FromCameras::Started`] when the pulses run and every camera has
+    /// delivered its first image, or some time for that has passed. The first groups can
+    /// arrive before that.
     Start(StartCapture),
     /// Stops the pulses, and later the acquisition. Answered by
     /// [`FromCameras::Stopped`], after all groups. The acknowledgement is not a part of
@@ -67,7 +68,7 @@ pub enum FromCameras {
     PoolTaken {
         handover: u64,
     },
-    Started(Result<QuietBoundaries, CameraError>),
+    Started(Result<CaptureStart, CameraError>),
     /// The error means that there was nothing to stop.
     Stopped(Result<CaptureEnd, CameraError>),
     /// The process has no access to the slots any more, unless this is an error.
@@ -100,8 +101,8 @@ pub enum FromCameras {
     InputFailed(CameraError),
     /// No further group arrives until the next start. The process stops the pulses
     /// right after this message, or ends if that takes too long. The end of the capture
-    /// still has all counts. A capture that fails before the pulses run is an error of the
-    /// start instead.
+    /// still has all counts. A capture that fails before [`Self::Started`] is an error of
+    /// the start instead.
     ///
     /// The front input and the pulses are not read any more either, and only their last
     /// readings can still follow. So the recorder may take as long as it needs until it
@@ -169,6 +170,8 @@ pub struct Opened {
     pub cameras: BTreeMap<CameraName, CameraFacts>,
     /// The camera whose channel generates the Frame Triggers for all.
     pub generator: CameraName,
+    /// What the operator should know, although the cameras work.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -244,6 +247,19 @@ pub struct StopCapture {
     /// is being taken. So the answer can take this limit, two quiet times and a second, and
     /// the time to switch the pulses off and to read the counts.
     pub limit: Duration,
+}
+
+/// The pulses run. This does not say that the cameras answer every one of them. A camera that
+/// is still busy with the image before ignores a pulse, and nothing reports that. It shows only
+/// if the [pulses](FromCameras::Pulses) are compared with the images over some time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureStart {
+    /// The counts from before the first pulse.
+    pub boundaries: QuietBoundaries,
+    /// Whether every camera has delivered its first image. If not, the time for that was over,
+    /// which is at most a second. The images can still come. If they do not, a
+    /// [`FromCameras::Fault`] follows.
+    pub has_first_images: bool,
 }
 
 /// Two readings with stopped pulses. If they are [settled](Self::settled), every
@@ -497,6 +513,10 @@ pub struct CounterReport {
 
 /// Counters of the board for one camera, as read. They start at any value and
 /// some wrap, so only differences mean something.
+///
+/// `pulses_out`, `missed_triggers` and `missing_response` belong to a generator. They
+/// are [`CounterReading::of_idle_generator`] for a camera that listens to the generator
+/// of another one, because the board compares its images with its own idle generator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraCounters {
     pub packet_buffer_overflows: CounterReading,
@@ -551,6 +571,16 @@ impl CounterReading {
             reason: one_line(reason, Self::LONGEST_REASON),
             raw,
         }
+    }
+
+    /// This reading, if it belongs to a generator that no camera listens to.
+    pub fn of_idle_generator(self) -> Self {
+        let raw = match self {
+            Self::Value(count) => Some(count),
+            Self::Overflowed => None,
+            Self::Unavailable { .. } => return self,
+        };
+        Self::unavailable("no camera listens to the generator of this channel", raw)
     }
 }
 
@@ -707,6 +737,7 @@ wire_struct!(Opened {
     applied,
     cameras,
     generator,
+    warnings,
 });
 wire_struct!(CameraFacts {
     model,
@@ -723,6 +754,10 @@ wire_struct!(StartCapture {
     watch_front_input,
 });
 wire_struct!(StopCapture { limit });
+wire_struct!(CaptureStart {
+    boundaries,
+    has_first_images,
+});
 wire_struct!(QuietBoundaries {
     earlier,
     later,
