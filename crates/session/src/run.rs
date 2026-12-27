@@ -15,7 +15,7 @@ use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, ErrorType, Event, EventBody, HostNanos,
     SessionLog,
 };
-use cam_recorder_images::{ImagePool, PoolId};
+use cam_recorder_images::{ImageLease, ImagePool, PoolId};
 use cam_recorder_output::RunDirectory;
 use cam_recorder_requests::{Input, StopSignals};
 
@@ -42,6 +42,18 @@ const INPUTS_PER_TURN: usize = 64;
 /// It must not wait for a disk or a terminal.
 pub trait EventSink {
     fn append(&mut self, event: &Event);
+
+    /// The delivered images of a validated group. At most one group may be borrowed.
+    /// `finished` is when the camera process completed the copy, before delivery.
+    fn offer(&mut self, _images: &ImageLease, _finished: MonotonicNanos) {}
+
+    /// Announce the end of capture before waiting for the camera process to exit.
+    fn retiring(&mut self, _disposition: Disposition) {}
+
+    /// Update the display even in the absence of events. Its failure is only a warning.
+    fn update(&mut self) -> Option<cam_recorder_events::PreviewFailure> {
+        None
+    }
 
     /// Why events are lost, if that is so. The session ends then.
     fn failure(&mut self) -> Option<String>;
@@ -208,7 +220,7 @@ impl<S: EventSink> Session<S> {
         self.perform(None);
     }
 
-    /// For forwarding camera process output between captures.
+    /// For starting optional services and forwarding camera output between captures.
     pub fn sink_mut(&mut self) -> &mut S {
         &mut self.sink
     }
@@ -264,6 +276,7 @@ impl<S: EventSink> Session<S> {
             let reason = format!("internal error: {}", message(&*panic));
             self.core.camera_failed(&reason, false, now());
         }
+        self.sink.retiring(self.core.disposition);
         let mut end = process.finish();
         if let Some(failure) = &end.failure
             && !self.core.camera_lost()
@@ -294,7 +307,12 @@ impl<S: EventSink> Session<S> {
             let next = process.next(Instant::now() + turn);
             let cameras_idle = matches!(next, Ok(None));
             match next {
-                Ok(Some(event)) => self.core.camera(event, now()),
+                Ok(Some(event)) => {
+                    if let cam_recorder_camera_supervisor::Event::Group(group) = &event {
+                        self.sink.offer(&group.images, group.finished);
+                    }
+                    self.core.camera(event, now());
+                }
                 Ok(None) => {}
                 Err(failure) => {
                     self.core
@@ -346,7 +364,15 @@ impl<S: EventSink> Session<S> {
     }
 
     /// Does what the session wants to have done, in this order.
-    fn perform(&mut self, mut process: Option<&mut CameraProcess<'_>>) {
+    fn perform(&mut self, process: Option<&mut CameraProcess<'_>>) {
+        if let Some(failure) = self.sink.update() {
+            self.core
+                .announce(EventBody::PreviewFailure(failure), now());
+        }
+        self.perform_effects(process);
+    }
+
+    fn perform_effects(&mut self, mut process: Option<&mut CameraProcess<'_>>) {
         while let Some(effect) = self.core.next_effect() {
             match effect {
                 Effect::Log(event) => {
@@ -573,7 +599,8 @@ impl<S: EventSink> Session<S> {
         let cancelled = self.wait_for_writers(stop_waiting);
         self.check_location();
         self.core.finish(now(), cancelled);
-        self.perform(None);
+        // No more events can be announced after shutdown-complete.
+        self.perform_effects(None);
         // Threads that still write have to see that nobody permits anything any more.
         drop(self.writers);
         let run = self.files.close(self.core.plan.limits.files);

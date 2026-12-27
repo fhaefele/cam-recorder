@@ -1,6 +1,8 @@
 //! The record command with a separate camera process and real recording files.
 
 mod lifetime;
+#[path = "live.rs"]
+mod live;
 mod recovery;
 
 use super::*;
@@ -571,14 +573,24 @@ fn signals_and_terminal_close_finish_the_last_recording_with_their_own_reason() 
         (Some(Signal::HUP), "sighup"),
         (None, "terminal-closed"),
     ] {
-        let rig = Rig::recording();
+        let rig = live::configured("port = 0");
         let (mut screen, terminal, child, before) = rig.armed_keyboard(None);
+        let mut page = live::watch(&rig);
         press(&mut screen);
         wait_for(&rig.session, "request");
         match stop {
             Some(stop) => signal(&child, stop),
             None => drop(screen),
         }
+        while page.state["is_over"] != true {
+            page.ask();
+        }
+        let title = match stop {
+            Some(Signal::INT) => "Stopped by operator",
+            None => "Terminal closed",
+            _ => "Session stopped",
+        };
+        assert_eq!(page.state["outcome"]["title"], title);
         let last = rig.finish(child, 0);
         if stop.is_some() {
             assert_eq!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
@@ -714,15 +726,26 @@ fn ctrl_c_during_search_open_start_and_history_stops_before_admission() {
 #[test]
 fn replacing_the_log_or_settings_fails_the_run_and_preserves_the_recording() {
     for name in ["runtime.jsonl", "effective-session.toml"] {
-        let mut rig = Rig::recording();
+        let mut rig = live::configured("port = 0");
         rig.trigger();
         let child = rig.start();
+        let mut page = live::watch(&rig);
         wait_for(&rig.session, "writer-complete");
         let run = rig.session.run_directory();
         let original = run.join("rotated");
         fs::rename(run.join(name), &original).unwrap();
         fs::write(run.join(name), "another program").unwrap();
         signal(&child, Signal::INT);
+        while page.state["is_over"] != true {
+            page.ask();
+        }
+        let outcome = &page.state["outcome"];
+        assert_eq!(outcome["is_failure"], true, "{outcome}");
+        assert_eq!(outcome["saved_valid"], 1);
+        assert!(
+            outcome["cause"].as_str().unwrap().contains(name),
+            "{outcome}"
+        );
         let last = rig.finish(child, 1);
         assert_eq!(last["event"], "error");
         assert_eq!(last["summary"]["saved_valid"], 1);
@@ -866,7 +889,7 @@ fn a_failed_final_cleanup_names_the_outputs_that_may_be_on() {
 
 #[test]
 fn text_reports_arming_the_saved_path_and_totals() {
-    let mut rig = Rig::recording();
+    let mut rig = live::configured("port = 0");
     rig.trigger();
     let mut command = Command::new(PROGRAM);
     command.args(["record", "--config", &rig.session.config, "--color=never"]);
@@ -876,6 +899,11 @@ fn text_reports_arming_the_saved_path_and_totals() {
     signal(&child, Signal::INT);
     assert!(end_of(child).success(), "{}", rig.output("stderr"));
     let shown = rig.output("stdout");
+    let log = rig.log();
+    let ready = one(&log, "preview-ready");
+    for field in ["url", "ssh_forwarding"] {
+        assert_eq!(shown.matches(ready[field].as_str().unwrap()).count(), 1);
+    }
     for expected in [
         "Recording session",
         "Ready for a Recording Trigger",

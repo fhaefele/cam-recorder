@@ -197,7 +197,9 @@ fn a_check_reports_everything_and_changes_nothing() {
     );
     // Two cameras with 800 x 600 samples of one byte and 125 frames.
     let resources = document["recording_resources"].as_object().unwrap();
-    assert_eq!(resources.len(), 13);
+    assert_eq!(resources.len(), 16);
+    assert_eq!(resources["preview_worker_bytes"], 512 << 20);
+    assert_eq!(resources["preview_worker_cpu_percent"], 100);
     assert_eq!(resources["completed_segment_bytes"], 120_000_000);
     assert_eq!(resources["acquisition_buffer_bytes"], 9_600_000);
     assert_eq!(resources["acquisition_buffer_bytes_complete"], true);

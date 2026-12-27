@@ -32,6 +32,12 @@ pub struct Server {
 }
 
 impl Server {
+    /// The listener thread and one worker per active request.
+    pub const MAX_THREADS: usize = MAX_CONNECTIONS + 1;
+
+    /// The listener, all active connections and one just accepted for refusal.
+    pub const MAX_OPEN_SOCKETS: usize = MAX_CONNECTIONS + 2;
+
     /// Port 0 lets the system choose.
     pub fn bind(port: u16) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;

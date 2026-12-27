@@ -180,6 +180,7 @@ pub(crate) struct Core {
     pauses: Pauses,
     input_pauses: InputPauses,
 
+    preview_failure_message: Option<String>,
     shown: Option<LifecycleState>,
     /// Since when the images before a request are complete and every input is watched. `None`
     /// while they are collected, whatever else the session does in that time.
@@ -236,6 +237,7 @@ impl Core {
             fault_needs_advice: false,
             pauses: Pauses::default(),
             input_pauses: InputPauses::default(),
+            preview_failure_message: None,
             shown: None,
             ready_since: None,
             eligible: false,
@@ -252,6 +254,9 @@ impl Core {
     /// Writes an event of somebody else into the log, for example about the start.
     pub fn announce(&mut self, body: EventBody, now: HostNanos) {
         self.advance(now);
+        if let EventBody::PreviewFailure(failure) = &body {
+            self.preview_failure_message = Some(failure.message.clone());
+        }
         self.log(body);
     }
 

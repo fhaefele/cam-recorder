@@ -192,6 +192,10 @@ pub(crate) fn record(
             (report.run, finished)
         }
     };
+    // Keep serving Live until the disk has confirmed the session files.
+    log.live
+        .retiring(cam_recorder_session::Disposition::Stopping);
+    let live = std::mem::replace(&mut log.live, super::live::Live::new());
     match log.close(run, outputs) {
         Ok(true) => {
             if let Ok(session) = &mut finished {
@@ -200,9 +204,13 @@ pub(crate) fn record(
         }
         Ok(false) => {}
         Err(error) => match &mut finished {
-            Ok(_) => return Err(error),
+            Ok(_) => finished = Err(error),
             Err(first) => first.reason.push_str(&format!("; {}", error.reason)),
         },
+    }
+    if let Some(failure) = live.stop(status, &finished) {
+        // The last log event must remain shutdown-complete.
+        status.warning(&failure.message);
     }
     finished
 }
@@ -231,9 +239,6 @@ fn outcome(
     controls: &Controls<'_>,
     run: Option<&RunDirectory>,
 ) -> Result<FinishedSession> {
-    for notice in outcome.notices {
-        log.notice(notice);
-    }
     let Some(problem) = outcome.problem else {
         if !log.armed && controls.signals.is_stopping() {
             return Err(controls.interrupted());
@@ -276,7 +281,7 @@ fn sentence(text: &mut String, next: &str) {
 fn capture(
     supervisor: &mut Supervisor,
     loaded: LoadedSession,
-    space: Space,
+    mut space: Space,
     run: RunDirectory,
     controls: &Controls<'_>,
     log: &mut Log<'_>,
@@ -289,6 +294,7 @@ fn capture(
     let budget = RecoveryBudget::new(MonotonicNanos::now().0);
     process.open(request).map_err(hardware)?;
     *outputs = Outputs::Unknown;
+    let preview_warning = space.preview_warning.take();
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
     let opened = match wait_for_cameras(&mut process, controls) {
@@ -318,9 +324,10 @@ fn capture(
     let Ready {
         run,
         plan,
-        events,
+        mut events,
         binding,
         facts,
+        settings,
     } = match ready {
         Ok(ready) => ready,
         Err(error) => {
@@ -330,8 +337,14 @@ fn capture(
             return Err(error);
         }
     };
+    // Give the recording workers first claim on the available threads.
+    let directory = run.path().to_owned();
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
     session.enable_recovery();
+    session
+        .sink_mut()
+        .live
+        .start(settings, &directory, preview_warning, &mut events);
     for event in events {
         session.announce(event);
     }
@@ -357,7 +370,7 @@ fn capture(
     };
     recovery.run(&mut session, supervisor, controls, outputs, ended);
     let mut wait = Saving::default();
-    let report = session.finish_retired_until(|log, count| wait.give_up(log, count, controls));
+    let mut report = session.finish_retired_until(|log, count| wait.give_up(log, count, controls));
     // Keyboard also restores the terminal on unwind, with the same time limit.
     if let Some(keyboard) = keyboard
         && let Err(error) = keyboard.close()
@@ -367,6 +380,9 @@ fn capture(
             error_type: ErrorType::Io,
             message: error_text(&error),
         }));
+    }
+    for notice in report.outcome.notices.drain(..) {
+        log.notice(notice);
     }
     Ok(report)
 }
@@ -421,6 +437,7 @@ struct Ready {
     events: Vec<EventBody>,
     binding: Option<KeyboardBinding>,
     facts: startup::Facts,
+    settings: cam_recorder_config::Settings,
 }
 
 fn prepare(
@@ -434,7 +451,8 @@ fn prepare(
 ) -> Result<Ready> {
     let pool = controls.wait(pool)?;
     let applied = startup::read_back(&loaded, &opened, &pool)?;
-    let recording = &applied.settings().recording;
+    let settings = applied.settings().clone();
+    let recording = &settings.recording;
     let binding = recording
         .keyboard_enabled
         .then(|| recording.keyboard_binding.clone());
@@ -459,6 +477,7 @@ fn prepare(
         events,
         binding,
         facts,
+        settings,
     })
 }
 

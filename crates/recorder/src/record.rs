@@ -2,6 +2,7 @@
 
 mod budget;
 mod connected;
+mod live;
 mod log;
 mod recovery;
 mod startup;

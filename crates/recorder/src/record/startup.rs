@@ -19,6 +19,7 @@ use std::{fs, io::Read, num::NonZeroUsize, thread};
 pub(super) struct Space {
     budget: Budget,
     available: Available,
+    pub preview_warning: Option<String>,
 }
 
 impl Space {
@@ -46,15 +47,23 @@ impl Space {
             return Err(hardware(reasons.join("; ")));
         }
         let directory = loaded.session.directory();
-        let budget = Budget::new(settings, &found.buffer_counts).map_err(resources)?;
+        let mut budget = Budget::new(settings, &found.buffer_counts).map_err(resources)?;
         if let Some(shortage) = file_size_limit().and_then(|limit| budget.file_size_shortage(limit))
         {
             return Err(resources(shortage));
         }
         let access = check_output(directory).map_err(resources)?;
         let available = Available::measure(&ThisMachine, &access.probed).map_err(resources)?;
+        let preview_warning = budget.fit_preview(
+            available.memory_bytes,
+            cam_recorder_preview::memory_headroom,
+        );
         budget.require(&available, directory).map_err(resources)?;
-        Ok(Self { budget, available })
+        Ok(Self {
+            budget,
+            available,
+            preview_warning,
+        })
     }
 
     pub fn allocate(self, loaded: &LoadedSession) -> Result<ImagePool> {
@@ -72,6 +81,8 @@ impl Space {
             overlap_bytes: budget.capture_working_bytes as u64,
             acquisition_buffer_bytes: budget.acquisition_buffer_bytes as u64,
             writer_overhead_bytes: budget.writer_overhead_bytes as u64,
+            preview_worker_bytes: Some(budget.preview_worker_bytes as u64),
+            preview_worker_cpu_percent: Some(budget.preview_worker_cpu_percent),
             safety_margin_bytes: budget.safety_margin_bytes as u64,
             peak_memory_bytes: budget.peak_memory_bytes as u64,
             disk_artifact_bytes: budget.disk_artifact_bytes as u64,

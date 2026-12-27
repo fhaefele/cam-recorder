@@ -1,6 +1,9 @@
 //! One order for the session log and the status, including failures during startup.
 
-use super::connected::{Result, resources};
+use super::{
+    connected::{Result, resources},
+    live::Live,
+};
 use crate::{RecordError, RecordProblem};
 use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos, ReleaseReport};
 use cam_recorder_camera_supervisor::{End, Exit, Outputs};
@@ -74,6 +77,7 @@ impl LogStorage for Hashed {
 
 pub(super) struct Log<'a> {
     pub status: &'a mut RecordStatus,
+    pub live: Live,
     log: SessionLog,
     saved: Receiver<[u8; 32]>,
     acquisition_index: NonZeroU64,
@@ -94,6 +98,7 @@ impl<'a> Log<'a> {
         let log = SessionLog::start(storage).map_err(resources)?;
         Ok(Self {
             status,
+            live: Live::new(),
             log,
             saved,
             acquisition_index: NonZeroU64::MIN,
@@ -120,6 +125,7 @@ impl<'a> Log<'a> {
     }
 
     fn write(&mut self, event: &Event) {
+        self.live.observe(&event.body);
         match &event.body {
             EventBody::Lifecycle(state) if state.state == LifecycleState::Armed => {
                 self.armed = true
@@ -263,6 +269,18 @@ impl<'a> Log<'a> {
 }
 
 impl EventSink for &mut Log<'_> {
+    fn offer(&mut self, images: &cam_recorder_images::ImageLease, finished: MonotonicNanos) {
+        self.live.offer(images, finished);
+    }
+
+    fn retiring(&mut self, disposition: cam_recorder_session::Disposition) {
+        self.live.retiring(disposition);
+    }
+
+    fn update(&mut self) -> Option<cam_recorder_events::PreviewFailure> {
+        self.live.update()
+    }
+
     fn append(&mut self, event: &Event) {
         // The next open, including a failed one, belongs to the new acquisition.
         // Keep this context even when we defer the final event until after cleanup.
@@ -381,4 +399,29 @@ fn a_failed_open_keeps_even_a_run_without_requests() {
     (&mut log).append(&example("recovery-retry"));
     assert!(!log.close(Some(run), Outputs::Safe).unwrap());
     assert!(path.join("runtime.jsonl").is_file());
+}
+
+#[test]
+fn preview_warnings_and_deferred_shutdown_keep_the_session_indices() {
+    use cam_recorder_events::{PreviewFailure, StatusStream};
+    let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut log = Log::start(file.reopen().unwrap(), &mut status).unwrap();
+    (&mut log).append(&Event {
+        monotonic_ns: HostNanos(1),
+        acquisition_index: NonZeroU64::new(3).unwrap(),
+        configuration_revision: 2,
+        body: EventBody::ShutdownComplete(ShutdownComplete::without_hardware()),
+    });
+    log.emit(EventBody::PreviewFailure(PreviewFailure {
+        message: "preview did not stop".into(),
+    }));
+    log.close(None, Outputs::Untouched).unwrap();
+    let text = std::fs::read_to_string(file.path()).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    for line in text.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["acquisition_index"], 3);
+        assert_eq!(event["configuration_revision"], 2);
+    }
 }

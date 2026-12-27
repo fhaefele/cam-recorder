@@ -47,6 +47,38 @@ fn a_port_in_use_is_a_warning() {
     assert_eq!(ready.ssh_forwarding, Some(command));
 }
 
+fn preview_port(preview: &Preview) -> u16 {
+    let port = preview
+        .url()
+        .trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .unwrap();
+    port.parse().unwrap()
+}
+
+#[test]
+fn the_age_on_the_page_includes_time_in_transit() {
+    let settings = settings(&SMALL, PixelFormat::Mono8, 200, "port = 0");
+    let cameras = Cameras::new(&settings, 1);
+    let group = cameras.group(|_, _, _| 7).unwrap();
+    let mut started = Preview::start(&settings, "/run".as_ref()).ok().unwrap();
+    let mut page = Page::new(preview_port(&started.preview), "a");
+    let reader = thread::spawn(move || page.images().0);
+    let start = Instant::now();
+    let finished = start - Duration::from_secs(2);
+    while !reader.is_finished() {
+        started.feed.offer_since(&group, finished);
+        assert!(start.elapsed() < PATIENCE);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let header = reader.join().unwrap();
+    for index in 0..SMALL.len() {
+        let age = header["cameras"][index]["age_ms"].as_f64().unwrap();
+        assert!(age >= 2000.0, "{age}");
+    }
+}
+
 #[test]
 fn a_page_learns_the_state_and_the_outcome() {
     let mut recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", |_, _, _, _| 3);
@@ -140,13 +172,7 @@ fn a_preview_that_fails_gives_everything_back() {
         mut feed,
         reporter: _reporter,
     } = started;
-    let port = preview
-        .url()
-        .trim_end_matches('/')
-        .rsplit(':')
-        .next()
-        .unwrap();
-    let port = port.parse().unwrap();
+    let port = preview_port(&preview);
     let mut page = Page::new(port, "a");
     page.ask();
     let waiting = page.send();
