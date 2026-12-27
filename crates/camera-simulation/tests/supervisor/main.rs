@@ -735,7 +735,7 @@ fn a_program_that_is_no_camera_program_is_refused() {
     let other = VERSION + 1;
     // It gets the version of the recorder and nothing after it.
     let error = start(&format!(
-        r#"printf 'CRCAMERA\00{other}\000\000\000\001\000\000\000' >&0; exec cat > "$0""#
+        r#"printf 'CRCAMERA\{other:03o}\000\000\000\001\000\000\000' >&0; exec cat > "$0""#
     ));
     assert_eq!(
         error.to_string(),
