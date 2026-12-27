@@ -258,22 +258,23 @@ mod installed {
     }
 
     impl NewComputer {
-        fn new() -> Self {
+        fn offline() -> Self {
             let directory = tempfile::tempdir().unwrap();
             fs::create_dir(directory.path().join("home")).unwrap();
-            let order = Arc::new(Mutex::new("ahead"));
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let api = format!("http://{}", listener.local_addr().unwrap());
-            // It ends with the process of the tests.
-            thread::spawn({
-                let order = order.clone();
-                move || compare(&listener, &order)
-            });
             Self {
                 directory,
-                order,
-                api,
+                order: Arc::new(Mutex::new("ahead")),
+                api: "http://127.0.0.1:9".to_owned(),
             }
+        }
+
+        fn new() -> Self {
+            let mut computer = Self::offline();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            computer.api = format!("http://{}", listener.local_addr().unwrap());
+            let order = computer.order.clone();
+            thread::spawn(move || compare(&listener, &order));
+            computer
         }
 
         fn path(&self, path: &str) -> PathBuf {
@@ -295,8 +296,9 @@ mod installed {
         fn build(&self, commit: &str) {
             let build = archive(self.directory.path(), commit);
             let script = format!(
-                "#!/bin/sh\ncase $* in\n'auth token'*) echo secret ;;\n*/runs\\?*) echo 7 ;;\n\
+                "#!/bin/sh\ncase $* in\n'auth token'*) echo secret ;;\n*/runs\\?*head_sha*) echo 7 {} ;;\n*/runs\\?*) echo 7 ;;\n\
                  */runs/7/artifacts*) echo '8 sha256:{}' ;;\n*) exit 1 ;;\nesac\n",
+                commit.repeat(40),
                 &checksum(&build)[..64],
             );
             self.gh(&script);
@@ -367,6 +369,53 @@ mod installed {
 
     fn checksum(path: &Path) -> String {
         text(&Command::new("sha256sum").arg(path).output().unwrap())
+    }
+
+    #[test]
+    fn the_script_checks_the_commit_of_the_main_build() {
+        let computer = NewComputer::offline();
+        computer.build("a");
+        let gh = fs::read_to_string(computer.path("tools/gh")).unwrap();
+        computer.gh(&gh.replace(&"a".repeat(40), &"b".repeat(40)));
+        let refused = error(&computer.run("sh", &["--channel", "main"]));
+        assert!(
+            refused.contains("commit") && refused.contains(&"b".repeat(12)),
+            "{refused}"
+        );
+        assert!(computer.names_in_home().is_empty());
+    }
+
+    #[test]
+    fn the_script_lets_the_installer_read_the_channel() {
+        let computer = NewComputer::offline();
+        computer.publish("latest/download", "a");
+        computer.build("b");
+        text(&computer.run("sh", &["--channel", "main"]));
+        let settings = computer.path("home/.local/share/cam-recorder-install/settings.json");
+        let compact: serde_json::Value = serde_json::from_str(&computer.settings()).unwrap();
+        fs::write(&settings, compact.to_string()).unwrap();
+        let again = text(&computer.run("sh", &[]));
+        assert!(
+            again.contains("already installed") && again.contains(&"b".repeat(12)),
+            "{again}"
+        );
+        fs::rename(computer.path("fhaefele"), computer.path("unavailable")).unwrap();
+        let again = text(&computer.run("sh", &[]));
+        assert!(
+            again.contains("already installed") && again.contains(&"b".repeat(12)),
+            "{again}"
+        );
+        fs::rename(computer.path("unavailable"), computer.path("fhaefele")).unwrap();
+        fs::remove_file(&settings).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&settings)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let refused = error(&computer.run("sh", &[]));
+        assert!(refused.contains("not a regular file"), "{refused}");
     }
 
     #[test]

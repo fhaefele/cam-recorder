@@ -389,6 +389,27 @@ impl Installation {
         }
     }
 
+    /// Refuses a main build from another workflow run.
+    pub fn check_commit(release: &Path, wanted: &str) -> Result<(), Error> {
+        let release = Release::open(release)?;
+        let found = &release.manifest().commit;
+        if found == wanted {
+            Ok(())
+        } else {
+            Err(Error::Choice(format!(
+                "the files are from commit {found} instead of {wanted}"
+            )))
+        }
+    }
+
+    /// The channel for install.sh when no version or channel was requested.
+    pub fn saved_channel(&self) -> Result<Channel, Error> {
+        Ok(self
+            .saved()?
+            .and_then(|settings| settings.channel)
+            .unwrap_or(Channel::Stable))
+    }
+
     pub fn sdk(&self) -> Option<Sdk> {
         Sdk::find(&self.computer)
     }
