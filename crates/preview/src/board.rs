@@ -382,7 +382,7 @@ impl Board {
         enabled: bool,
     ) -> Result<DisplayChange, &'static str> {
         let mut state = self.lock();
-        if state.is_stopping() {
+        if state.page.end.is_some() {
             return Err("the preview has stopped");
         }
         if generation != state.page.generation || revision != state.page.encoding_version {
@@ -651,6 +651,20 @@ mod tests {
             display_version: 1,
             cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
             crops,
+        }
+    }
+
+    #[test]
+    fn bandwidth_changes_are_refused_after_failure_or_shutdown() {
+        for end in [
+            End::Failed("image thread failed".into()),
+            End::Session(None),
+        ] {
+            let board = Board::new(status::channel().1, Configuration::default());
+            board.end(end);
+            let before = board.settings();
+            assert!(board.set_bandwidth(Generation::INITIAL, 1, true).is_err());
+            assert_eq!(board.settings(), before);
         }
     }
 
