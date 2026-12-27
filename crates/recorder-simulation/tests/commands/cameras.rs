@@ -163,8 +163,8 @@ fn a_session_that_fits_is_ready_and_its_exact_rate_is_left_to_the_start() {
     assert_eq!(comparisons.len(), 49);
     let rate = comparison(&document, "camera1.data_rate_hz");
     assert_eq!(rate["estimated"], true);
-    // 10 Gbit/s for 800 x 600 samples of 8 bits.
-    assert_eq!(rate["actual"], json!({"maximum": 2604.16}));
+    // Estimated readout for 600 lines, with the margin of 0.5 %.
+    assert_eq!(rate["actual"], json!({"maximum": 567.35}));
     let (code, shown, errors) = rig.check_text();
     assert_eq!((code, &*errors), (0, ""));
     assert!(shown.starts_with("Recording readiness  READY\n"));
@@ -380,8 +380,8 @@ fn a_camera_with_the_settings_of_the_session_tells_its_own_highest_rate() {
         "{reasons}"
     );
     assert!(reasons.contains("at most 212.61 Hz"), "{reasons}");
-    // Another exposure has another limit, which only the start can find out.
-    assert_eq!(at("213", "1001", 213.675).0, 0);
+    // The same readout still limits the rate at a different exposure.
+    assert_eq!(at("213", "1001", 213.675).0, 3);
     // A limit that nobody can use is none.
     let (code, reasons, ..) = at("100", "1000", f64::INFINITY);
     assert_eq!(code, 3);

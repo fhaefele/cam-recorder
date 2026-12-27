@@ -41,7 +41,7 @@ use std::{
 /// Other programs are not noticed: do not run it while the Python recorder or a
 /// tool of Basler uses the frame grabber, because their recording would stop.
 ///
-/// The highest frame rate is calculated from the size and format of the images.
+/// The highest frame rate is estimated from image size, format and exposure.
 /// Only a camera that already has the settings of the session tells the exact one.
 /// For any other, `record` checks it when it starts.
 ///

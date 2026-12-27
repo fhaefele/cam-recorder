@@ -4,7 +4,7 @@ use super::{Comparison, HardwareFindings, required::BOARD_INDEX};
 use crate::inventory::{has_generator, interface_id, ranges};
 use cam_recorder_camera_protocol::{
     BLACK_LEVEL_STEP, BOARD_MODELS, CAMERA_MODEL, CameraState, EXPOSURE_STEP_US, Fact, FoundCamera,
-    Inventory, SettingRange, board_serial, camera_link_rate_hz, check_camera_link,
+    Inventory, RATE_MARGIN, SettingRange, board_serial, camera_link_rate_hz, check_camera_link,
     check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{Camera, Hardware, Settings};
@@ -304,19 +304,18 @@ impl OneCamera<'_> {
             Ok(shape) => shape,
             Err(error) => return unknown(&error),
         };
-        let estimate = Comparison::rate(&name, rate_hz, camera_link_rate_hz(shape)).estimated();
+        let link_hz = camera_link_rate_hz(shape);
         if let Err(error) = check_camera_link(self.name, shape, rate_hz) {
-            return estimate.refused(error);
+            return Comparison::rate(&name, rate_hz, link_hz)
+                .estimated()
+                .refused(error);
         }
-        if !self.is_set(state) {
-            return Comparison {
-                note: Some(format!(
-                    "{} has other settings now, so `record` checks its exact highest rate when it \
-                     starts",
-                    self.name
-                )),
-                ..estimate
-            };
+        let same_image = self.same_image(state);
+        let exposure_us = self.camera.settings.exposure_time_us;
+        if !same_image || state.settings.exposure_time_us != Ok(exposure_us) {
+            let readout = state.limits.as_ref().ok().map(|limits| limits.readout_us);
+            let readout = readout.filter(|us| same_image && us.is_finite() && *us > 0.0);
+            return self.estimated_rate(&name, shape, readout, link_hz);
         }
         match &state.limits {
             Ok(limits) => {
@@ -330,15 +329,44 @@ impl OneCamera<'_> {
         }
     }
 
-    /// Whether the camera has the settings already that decide about its highest rate.
-    fn is_set(&self, state: &CameraState) -> bool {
+    /// Readout and exposure overlap. The measured cameras need the time of 268
+    /// extra rows for readout and a pause of 263 us between exposures.
+    fn estimated_rate(
+        &self,
+        name: &str,
+        shape: ImageShape,
+        readout_us: Option<f64>,
+        link_hz: f64,
+    ) -> Comparison {
+        let readout_us = readout_us.unwrap_or_else(|| (shape.height() as f64 + 268.0) * 2.0205);
+        let exposure_us = self.camera.settings.exposure_time_us;
+        let shortest_us = readout_us.max(exposure_us + 263.0);
+        let highest_hz = link_hz.min(1e6 / shortest_us / (1.0 + RATE_MARGIN));
+        let rate_hz = self.settings.hardware.frame_rate_hz;
+        let estimate = Comparison::rate(name, rate_hz, highest_hz).estimated();
+        if rate_hz > highest_hz {
+            return estimate.refused(format!(
+                "{} cannot deliver {rate_hz} Hz with the estimated timing. Reduce the frame rate, \
+                 shorten the exposure or use a smaller readout region",
+                self.name
+            ));
+        }
+        Comparison {
+            note: Some(format!(
+                "{} has other settings now, so `record` checks its exact highest rate when it starts",
+                self.name
+            )),
+            ..estimate
+        }
+    }
+
+    fn same_image(&self, state: &CameraState) -> bool {
         let (now, wanted) = (&state.settings, &self.camera.settings);
         let region = [&now.offset_x, &now.offset_y, &now.width, &now.height];
         let wanted_region = wanted.readout_region.to_array();
         let mut region = region.into_iter().zip(wanted_region);
         region.all(|(now, wanted)| *now == Ok(wanted))
             && now.pixel_format.as_deref() == Ok(self.settings.pixel_format.name())
-            && now.exposure_time_us == Ok(wanted.exposure_time_us)
     }
 }
 

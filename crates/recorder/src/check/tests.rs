@@ -129,3 +129,40 @@ fn the_rounded_pulse_must_leave_a_pause_before_the_next_frame() {
     settings.hardware.pulse_width_us = 4999.9968;
     assert!(comparison(&settings, &inventory(), pulse).passed);
 }
+
+#[test]
+fn another_exposure_still_needs_time_before_the_next_frame() {
+    let mut settings = session();
+    settings.hardware.frame_rate_hz = 210.0;
+    for (exposure, fits) in [(4475.0, true), (4476.0, false), (4760.0, false)] {
+        for camera in settings.cameras.values_mut() {
+            camera.settings.exposure_time_us = exposure;
+        }
+        let rate = comparison(&settings, &inventory(), "camera1.data_rate_hz");
+        assert!(rate.estimated);
+        assert_eq!(rate.passed, fits, "{rate:?}");
+    }
+}
+
+#[test]
+fn the_readout_limits_the_rate_even_with_other_settings() {
+    let mut settings = session();
+    let mut found = inventory();
+    let state = found.cameras[0].state.as_mut().unwrap();
+    state.settings.exposure_time_us = Ok(900.0);
+    settings.hardware.frame_rate_hz = 213.0;
+    let rate = comparison(&settings, &found, "camera1.data_rate_hz");
+    assert!(rate.estimated && !rate.passed, "{rate:?}");
+    assert_eq!(rate.actual["maximum"], 212.61);
+
+    for camera in settings.cameras.values_mut() {
+        camera.settings.readout_region =
+            cam_recorder_model::ReadoutRegion::new(0, 0, 2448, 1024).unwrap();
+    }
+    // With 1024 lines the measured limit was 383 Hz before the margin.
+    for (hz, fits) in [(381.0, true), (382.0, false)] {
+        settings.hardware.frame_rate_hz = hz;
+        let rate = comparison(&settings, &found, "camera1.data_rate_hz");
+        assert_eq!(rate.passed, fits, "{rate:?}");
+    }
+}
