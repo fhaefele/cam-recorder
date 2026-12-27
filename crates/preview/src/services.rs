@@ -414,7 +414,11 @@ mod tests {
         }
         started.preview.restart();
         assert_eq!(post("2", crop).status(), 422);
-        assert_eq!(state(&services, &live)["viewport"], initial);
+        // Full-sensor preview and restoration both replace the acquisition.
+        // Retain the selected camera, but never reuse the old crop.
+        let mut restored = initial;
+        restored["camera"] = "camera2".into();
+        assert_eq!(state(&services, &live)["viewport"], restored);
     }
 
     #[test]
