@@ -47,10 +47,10 @@ struct PulseCounter {
     rate: FrameRate,
     /// The last value that can be true, and a time before it was read.
     last: Option<(u64, Instant)>,
-    /// Pulses since the baseline. After an error there may have been more.
+    /// Pulses since the baseline, at least.
     pulses: u64,
-    /// The first error.
-    error: Option<PulseCountError>,
+    /// Why there may have been more pulses, which no later value can tell.
+    uncertain: Option<PulseCountError>,
 }
 
 impl PulseCounter {
@@ -60,7 +60,7 @@ impl PulseCounter {
             rate,
             last: baseline.ok().map(|value| (value, began)),
             pulses: 0,
-            error: baseline.err(),
+            uncertain: baseline.err(),
         }
     }
 
@@ -71,20 +71,10 @@ impl PulseCounter {
         began: Instant,
         ended: Instant,
     ) -> Result<u64, PulseCountError> {
-        if let Err(error) = self.count(value, began, ended) {
-            self.error.get_or_insert(error);
-        }
-        self.error.map_or(Ok(self.pulses), Err)
-    }
-
-    /// A value that cannot be true changes nothing, so the next one is compared with the
-    /// last one that can.
-    fn count(&mut self, value: u64, began: Instant, ended: Instant) -> Result<(), PulseCountError> {
+        // A value that cannot be true changes nothing, so the next one is compared with the
+        // last one that can.
         let value = in_range(value)?;
-        let Some((last, last_began)) = self.last else {
-            self.last = Some((value, began));
-            return Ok(());
-        };
+        let (last, last_began) = *self.last.get_or_insert((value, began));
         let elapsed = ended.saturating_duration_since(last_began);
         let pulses = (value + PULSE_COUNT_MODULUS - last) % PULSE_COUNT_MODULUS;
         // Twice the applied rate leaves room for the time a read itself takes.
@@ -96,9 +86,10 @@ impl PulseCounter {
         self.pulses += pulses;
         self.last = Some((value, began));
         if possible >= PULSE_COUNT_MODULUS {
-            return Err(PulseCountError::AmbiguousGap { elapsed });
+            let ambiguous = PulseCountError::AmbiguousGap { elapsed };
+            self.uncertain.get_or_insert(ambiguous);
         }
-        Ok(())
+        self.uncertain.map_or(Ok(self.pulses), Err)
     }
 }
 
@@ -348,7 +339,8 @@ impl PulseAudit {
     /// Follows the counter while pulses are generated. The value was read between
     /// `began` and `ended`.
     ///
-    /// After an error the audit can only end as inconclusive.
+    /// A value that cannot be true is left out. After a gap in which the counter may have
+    /// wrapped unnoticed, the audit can only end as inconclusive.
     pub fn sample(
         &mut self,
         pulse_count: u64,
@@ -654,16 +646,17 @@ mod tests {
     }
 
     #[test]
-    fn a_value_that_cannot_be_true_adds_neither_pulses_nor_time() {
-        use CountVerdict::{FramesMissing, Possible};
-        for wrong in [70_000, 150] {
+    fn a_value_that_cannot_be_true_is_left_out() {
+        // Outside of the range, back by some pulses, and more than twice the rate.
+        for wrong in [70_000, 150, 1100] {
             let mut audit = begin(200.0, quiet(0, &[0, 0]));
             assert_eq!(audit.sample(200, SECOND), Ok(200));
             assert!(audit.sample(wrong, SECOND).is_err());
-            let mut verdict = |frames| audit.verdict((600, frames), Duration::ZERO);
-            assert_eq!(verdict(&[600, 600]), Possible);
-            assert_eq!(verdict(&[600, 599]), FramesMissing);
-            assert_eq!(verdict(&[599, 599]), FramesMissing);
+            assert_eq!(audit.sample(600, SECOND), Ok(600));
+            assert_eq!(
+                audit.finish(Ok(quiet(800, &[800, 800])), SECOND),
+                AuditDecision::Agreed { pulses: 800 }
+            );
         }
     }
 
@@ -673,7 +666,7 @@ mod tests {
     fn the_time_counts_from_the_last_value_that_can_be_true() {
         let mut audit = begin(200.0, quiet(0, &[0]));
         assert!(audit.sample(70_000, SECOND).is_err());
-        assert!(audit.sample(201, Duration::from_millis(5)).is_err());
+        assert_eq!(audit.sample(201, Duration::from_millis(5)), Ok(201));
         let last = Duration::from_millis(326_775);
         assert_eq!(
             audit.verdict((20, &[20]), last),

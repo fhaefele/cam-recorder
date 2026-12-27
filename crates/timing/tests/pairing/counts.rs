@@ -54,7 +54,7 @@ proptest! {
             pulses += more;
             pause += more;
             now += time(more);
-            is_known &= !is_wrong && 2 * pause + 3 < WRAP;
+            is_known &= 2 * pause + 3 < WRAP;
             let shown = (baseline + pulses) % WRAP;
             let counted = run.read_pulses(PulseReading {
                 capture: OWN,
@@ -62,7 +62,7 @@ proptest! {
                 began: now,
                 ended: now,
             });
-            prop_assert!(!is_known || counted == Ok(pulses));
+            prop_assert_eq!(counted.ok(), (is_known && !is_wrong).then_some(pulses));
             if !is_wrong {
                 pause = 0;
             }

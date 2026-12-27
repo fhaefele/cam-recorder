@@ -327,8 +327,11 @@ impl PulseRun {
     /// Readings that began after the program told the generator to stop only follow the
     /// counter and are not compared.
     ///
-    /// Returns the pulses since the baseline. After an error no later reading counts,
-    /// and the comparison at the stop can only be inconclusive.
+    /// Returns the pulses since the baseline. A value that cannot be true is an error and
+    /// proves nothing, and the next one that can is compared again. If the counter may have
+    /// wrapped unnoticed since the last such value, which is possible after more than 32766
+    /// periods, no later reading counts and the comparison at the stop can only be
+    /// inconclusive.
     pub fn read_pulses(&mut self, reading: PulseReading) -> Result<u64, Refused<PulseCountError>> {
         self.capture.accept(reading.capture)?;
         let PulseReading {
