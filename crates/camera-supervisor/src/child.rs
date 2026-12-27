@@ -388,7 +388,7 @@ pub(super) fn separate() -> io::Result<()> {
 pub struct Report {
     pub message: Option<FromCameras>,
     is_contradicted: bool,
-    timed_out: bool,
+    pub timed_out: bool,
     pub exit: Exit,
 }
 
