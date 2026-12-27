@@ -44,7 +44,7 @@ fn keys(value: &Value, path: &str, found: &mut BTreeSet<String>) {
 
 /// Each object with its keys. Indented lines continue the one before.
 const KEYS: &str = "
-report: artifacts changed_during_inspection errors errors_omitted kind metadata_only
+report: artifacts changed_during_inspection errors errors_omitted has_errors kind metadata_only
     other_files outcome path report_format_version requests runtime summary warnings
     warnings_omitted
 summary: accepted_count aliases_count artifact_count artifact_list_complete
@@ -205,4 +205,21 @@ fn a_failure_has_its_first_and_last_time() {
         keys.map(|key| failure[key].as_u64().unwrap()),
         [4, 2030, 6, 4030, 3]
     );
+}
+
+/// An explained run can have an error or none.
+#[test]
+fn a_script_can_read_whether_there_are_errors() {
+    for (end, has_errors) in [
+        (End::Valid, false),
+        (End::Invalid, false),
+        (End::Failed, true),
+    ] {
+        let mut run = Run::start();
+        run.record("one", end);
+        run.stop();
+        let report = run.report();
+        assert_eq!(report.has_errors(), has_errors, "{end:?}");
+        assert_eq!(document(&report)["has_errors"], json!(has_errors));
+    }
 }

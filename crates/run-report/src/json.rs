@@ -26,6 +26,8 @@ struct Document<'a, C> {
     /// such a file.
     path: Option<&'a str>,
     outcome: Outcome,
+    /// See [`RunReport::has_errors`]. It does not follow from the outcome.
+    has_errors: bool,
     /// Something in the directory changed while the report was made.
     changed_during_inspection: bool,
     summary: Summary<'a>,
@@ -57,6 +59,7 @@ impl<'a, C> Document<'a, C> {
             kind: "session",
             path: report.path.to_str(),
             outcome: report.outcome(),
+            has_errors: report.has_errors(),
             changed_during_inspection: report.changed,
             summary: Summary::new(report),
             requests: requests
