@@ -81,7 +81,9 @@ fn two_missing_opens_then_a_new_request_keeps_the_cut_and_new_images_apart() {
     rig.missing_camera();
     rig.reopen(Script {
         pace: Pace::RealTime,
-        front_input: vec![(Duration::from_secs(1), true)],
+        // The fresh counter sample proving history arrives after about
+        // one second. A request at that same instant can precede admission.
+        front_input: vec![(Duration::from_secs(2), true)],
         ..Script::default()
     });
     let mut child = rig.start();
@@ -110,6 +112,9 @@ fn two_missing_opens_then_a_new_request_keeps_the_cut_and_new_images_apart() {
     assert_eq!(complete["episode_attempts"], 3);
     assert_eq!(complete["trigger_gate_open"], true);
     assert_eq!(complete["trigger_eligible"], true);
+    let fresh = events(&log, "request").pop().unwrap();
+    assert_eq!(fresh["decision"], "accepted");
+    assert!(fresh["detected_ns"].as_u64().unwrap() >= complete["monotonic_ns"].as_u64().unwrap());
     let mut replacement = log.iter().filter(|line| line["acquisition_index"] == 2);
     for name in [
         "recovery-retry",

@@ -328,7 +328,14 @@ impl Rig {
                 let _ = child.kill();
                 child.wait().unwrap();
                 let events = fs::read_to_string(&log).unwrap_or_default();
-                let tail: Vec<_> = events.lines().rev().take(20).collect();
+                let tail: Vec<_> = events
+                    .lines()
+                    .rev()
+                    .filter(|line| {
+                        !line.contains("camera-timing") && !line.contains("integrity-counters")
+                    })
+                    .take(32)
+                    .collect();
                 panic!(
                     "missing {message}: {}\nLatest events: {tail:#?}",
                     self.output("stderr")
