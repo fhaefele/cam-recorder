@@ -240,6 +240,8 @@ function showList(list, texts) {
 
 function showPosition() {
   const {source, shown, problem, failure, isPlaying} = playhead;
+  // A step and the start of playback can fall between two rate readings.
+  if (!isPlaying) stage.showRates(playhead.rate, false);
   $('play').ariaLabel = isPlaying ? 'Pause' : 'Play';
   // Nobody wants to hear thirty numbers per second.
   $('status').ariaLive = isPlaying ? 'off' : 'polite';

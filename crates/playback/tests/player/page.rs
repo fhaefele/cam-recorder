@@ -1762,6 +1762,35 @@ fn a_failure_counts_only_until_the_same_position_is_shown() {
     assert_eq!(browser.run(SHOWN), second);
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn steps_while_paused_do_not_count_towards_the_viewing_rate() {
+    // Take the first rate reading immediately after starting playback.
+    let prepare = |browser: &mut Chromium| {
+        browser.prepare(
+            "window.setInterval = show => { window.showRate = show; };
+         window.now = 0;
+         performance.now = () => window.now;",
+        )
+    };
+    let (_directory, mut browser) = start(prepare, &[Recording::simple(0)]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    for position in 1..=2 {
+        browser.run("window.now += 100");
+        seek(&mut browser, &[position]);
+        browser.wait_for(&format!(
+            "document.querySelector('#counter').textContent === '{} / 10'",
+            position + 1
+        ));
+    }
+    let rate = browser.run(
+        "document.querySelector('#play').click();
+         window.showRate();
+         document.querySelector('.rate').textContent",
+    );
+    assert_eq!(rate, "Target 30.0 fps · Viewing 0.0 fps");
+}
+
 /// Playback at one image per second, while the same image is drawn many times.
 #[test]
 #[ignore = "needs a Chromium"]
