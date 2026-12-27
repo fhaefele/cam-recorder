@@ -661,11 +661,14 @@ fn an_unusual_but_honest_session_has_a_known_outcome() {
 
 #[test]
 fn a_writer_failure_after_giving_up_recovery_is_reported_too() {
-    for failed in [false, true] {
+    for (failed, writer_first) in [(false, false), (true, false), (true, true), (false, true)] {
         let mut recorder = Recorder::new();
         recorder.open();
         recorder.accept();
         recorder.fail();
+        if writer_first {
+            recorder.finish(Some("not stored"));
+        }
         if failed {
             recorder.emit("recovery-failed", json!({"message": "cannot reopen"}));
         } else {
@@ -674,7 +677,14 @@ fn a_writer_failure_after_giving_up_recovery_is_reported_too() {
                 json!({"reason": "acquisition-integrity-fault"}),
             );
         }
-        recorder.finish(Some("not stored"));
+        if writer_first {
+            recorder.emit(
+                "failure",
+                json!({"error_type": "publication", "message": "writer failed"}),
+            );
+        } else {
+            recorder.finish(Some("not stored"));
+        }
         let session = recorder.end_closed();
         let log = session.log();
         let mut reader = LogReader::new(log.as_bytes());
