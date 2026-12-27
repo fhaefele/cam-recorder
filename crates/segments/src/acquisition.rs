@@ -33,7 +33,7 @@ pub struct AcquisitionStart {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoFinalCounts {
     Unsettled(Unsettled),
-    /// The counters could not be read.
+    /// The counters could not be read, or their values are not final.
     Failed {
         capture: CaptureId,
         error: String,

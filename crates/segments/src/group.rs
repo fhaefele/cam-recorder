@@ -52,12 +52,16 @@ pub struct Frame<H> {
     pub image: H,
 }
 
-/// A frame without a usable image. The driver took a buffer for it, so it is not the same
-/// as a camera that delivered nothing.
+/// A frame without a usable image. The driver reported something for it, so it is not the
+/// same as a camera that delivered nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedFrame {
-    /// Like [`Frame::frame_id`]. `None` if the driver did not tell. The next frame is then
-    /// expected to have the number after the missing one.
+    /// Like [`Frame::frame_id`]. `None` if the driver did not tell. It counts as one frame,
+    /// and the next one is expected to have the number after the missing one.
+    ///
+    /// The driver may have had no frame at all. Then later ones do not fit their groups any
+    /// more, so end the acquisition with this group, and do not use the counts of its
+    /// [end](crate::Selector::end_acquisition).
     pub frame_id: Option<u64>,
     /// Like [`Frame::timestamp_ns`].
     pub timestamp_ns: Option<DeviceNanos>,

@@ -753,6 +753,25 @@ fn a_failed_frame_without_a_receive_time_delays_the_proof_by_a_group() {
     }
 }
 
+/// The transport counters are read from time to time, and their last reading did not come. It
+/// could have shown a fault in every group since the one before.
+#[test]
+fn a_missing_last_reading_speaks_against_the_groups_since_the_one_before() {
+    let mut rig = Rig::new(2, 1, 1, 2);
+    let (slot, valid) = written(&mut rig);
+    let groups_at_last_reading = rig.selector.received_groups();
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    rig.selector.stop();
+    assert!(!rig.end());
+    rig.fault("no last reading", groups_at_last_reading, AfterFault::Stop);
+    assert!(rig.selector.clear_for_publication(slot, &valid).is_ok());
+    let outcome = rig.publish().1;
+    assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+    assert!(outcome.failure_cause().unwrap().contains("no last reading"));
+}
+
 /// The driver has counted a damaged image like every other one. If the program leaves it
 /// out of the counts of the end, it seems to have more frames than there were.
 #[test]

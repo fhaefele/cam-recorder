@@ -525,7 +525,9 @@ impl<H> Selector<H> {
     /// No unpublished segment with `first_group` or a later one is valid. For a
     /// counter that is read from time to time this is the number of
     /// [received groups](Self::received_groups) at the previous reading, and 0 if
-    /// nothing is known. An unfinished segment keeps its frames.
+    /// nothing is known. If the last reading of such a counter is missing, report that in the
+    /// same way before the segments are published, also after the end of the acquisition:
+    /// nobody knows what it would have shown. An unfinished segment keeps its frames.
     ///
     /// A fault of another acquisition changes nothing.
     pub fn fault(
@@ -573,6 +575,11 @@ impl<H> Selector<H> {
     /// `received` in these counts has to include every frame that was taken from the
     /// driver, also a [failed](crate::FailedFrame) one. If a frame that was observed is not in
     /// them, they contradict the frames, and no segment that is not published yet is valid.
+    ///
+    /// Two equal readings are not enough. Pass counts only if whoever read them says that no
+    /// frame is on its way and that every frame is in them. Otherwise, and always after a
+    /// failed frame without a number, pass [`NoFinalCounts::Failed`]. Wrong counts that happen
+    /// to agree would prove a wrong segment.
     ///
     /// Counts of another acquisition or of other cameras change nothing, and the
     /// acquisition has not ended.
