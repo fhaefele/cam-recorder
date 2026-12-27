@@ -75,7 +75,7 @@ impl DiskTurn {
 pub enum Command {
     Unlock,
     Lock,
-    Apply,
+    Replace(RestartPurpose),
     RefuseCommit,
     ExpectDraining,
     ExpectUnlocked,
@@ -97,7 +97,9 @@ impl Admission for Controller {
         }
         match purpose {
             RestartPurpose::Apply => assert!(number > self.revision),
-            RestartPurpose::Restore => assert_eq!(number, self.revision),
+            RestartPurpose::Restore | RestartPurpose::Preview(_) => {
+                assert_eq!(number, self.revision)
+            }
             RestartPurpose::Lock => panic!("a Lock is not an installation"),
         }
         self.revision = number;
@@ -509,12 +511,11 @@ impl Bench {
                             now
                         ))
                     }
-                    Command::Apply => {
-                        assert!(self.core.retire_for_tuning(
-                            RestartPurpose::Apply,
-                            "test-apply".into(),
-                            now
-                        ))
+                    Command::Replace(purpose) => {
+                        assert!(
+                            self.core
+                                .retire_for_tuning(purpose, "test-replace".into(), now)
+                        )
                     }
                     Command::RefuseCommit => {
                         assert!(self.core.is_deciding());
@@ -567,6 +568,7 @@ impl Bench {
                         std::process::id(),
                         Some(&request),
                         &plan.route,
+                        None,
                         now,
                     )
                     .unwrap();
@@ -1491,7 +1493,10 @@ fn tuning_apply_requires_the_matching_pool_and_a_clean_retirement() {
     for same_pool in [true, false] {
         let (bench, _root) = captured(
             &Story {
-                tuning: vec![(300, Command::Unlock), (350, Command::Apply)],
+                tuning: vec![
+                    (300, Command::Unlock),
+                    (350, Command::Replace(RestartPurpose::Apply)),
+                ],
                 ..Story::default()
             },
             true,

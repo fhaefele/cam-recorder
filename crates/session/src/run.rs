@@ -732,10 +732,16 @@ impl<S: EventSink> Session<S> {
         Ok(())
     }
 
+    /// A confirmed temporary acquisition still needs its recording settings
+    /// back, including after camera loss and unsuccessful recovery attempts.
+    pub fn previewing(&self) -> bool {
+        self.core.previewing()
+    }
+
     /// After handing the pool to the announced process, prepare its first
-    /// start. Supply the new revision and configuration event for Apply, or
-    /// neither for Restore. Both need the four startup events. Only a usable
-    /// baseline and [`Admission::started`] make them visible.
+    /// start. Supply a new revision for Apply, temporary settings numbered
+    /// like the current revision for Preview, and neither for Restore.
+    /// Only a usable baseline and [`Admission::started`] publish the events.
     pub fn replace_for_tuning(
         &mut self,
         process: &CameraProcess<'_>,
@@ -788,6 +794,28 @@ impl<S: EventSink> Session<S> {
         process: &CameraProcess<'_>,
         route: &AcknowledgementRoute,
     ) -> Result<(), PlanError> {
+        self.restart_with_pool(opened, process, route, None)
+    }
+
+    /// After losing a temporary full-sensor acquisition, bind a fresh pool
+    /// for the committed settings. Hand it over only after this succeeds.
+    pub fn restart_after_preview(
+        &mut self,
+        opened: &Opened,
+        process: &CameraProcess<'_>,
+        route: &AcknowledgementRoute,
+        images: &ImagePool,
+    ) -> Result<(), PlanError> {
+        self.restart_with_pool(opened, process, route, Some(images))
+    }
+
+    fn restart_with_pool(
+        &mut self,
+        opened: &Opened,
+        process: &CameraProcess<'_>,
+        route: &AcknowledgementRoute,
+        images: Option<&ImagePool>,
+    ) -> Result<(), PlanError> {
         if !self.core.opening || self.launch.as_ref() != Some(process.launch()) {
             self.reject_process("This replacement process was not announced");
             return Err(PlanError::NotRecovering);
@@ -796,8 +824,21 @@ impl<S: EventSink> Session<S> {
             return Err(PlanError::NotRecovering);
         }
         let result = check_opened(process, opened).and_then(|actual| {
-            self.core
-                .restart(actual, process.id(), process.open_request(), route, now())
+            if images.is_some_and(|pool| Some(pool.id()) == self.pool || process.pool().is_some()) {
+                return Err(PlanError::OtherSettings);
+            }
+            self.core.restart(
+                actual,
+                process.id(),
+                process.open_request(),
+                route,
+                images,
+                now(),
+            )?;
+            if let Some(pool) = images {
+                self.pool = Some(pool.id());
+            }
+            Ok(())
         });
         if let Err(error) = &result {
             self.fail(Problem {
