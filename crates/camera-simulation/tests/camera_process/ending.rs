@@ -184,15 +184,15 @@ fn the_front_input_is_not_read_after_a_fault() {
     let pool = recorder.capture(&request(2), 7, start);
     let is_input = |message: &FromCameras| {
         use FromCameras::{Input, InputPaused};
-        matches!(message, Input(_) | InputPaused { .. })
+        matches!(message, Input(..) | InputPaused { .. })
     };
     let (mut before, mut has_started) = (0, false);
     loop {
         match recorder.next() {
-            FromCameras::Fault(_) => break,
+            FromCameras::Fault(..) => break,
             // Without new slots the bad image cannot come before the end of the start.
-            FromCameras::Group(group) => drop(accept(&pool, group)),
-            FromCameras::Started(result) => has_started = result.is_ok(),
+            FromCameras::Group(_, group) => drop(accept(&pool, group)),
+            FromCameras::Started(_, result) => has_started = result.is_ok(),
             message => before += u32::from(is_input(&message)),
         }
         if has_started {
@@ -298,16 +298,16 @@ fn a_recorder_that_pauses_for_seconds_loses_nothing() {
     let mut samples = Vec::new();
     for message in recorder.until_now() {
         match message {
-            FromCameras::Group(group) => {
+            FromCameras::Group(_, group) => {
                 groups += 1;
                 assert_eq!(numbers(&group.frames), [groups; 2]);
                 drop(pool.accept(group.slot).unwrap());
             }
-            FromCameras::Input(next) => {
+            FromCameras::Input(_, next) => {
                 inputs += 1;
                 samples.extend(next);
             }
-            FromCameras::Started(Ok(_)) | FromCameras::InputPaused { .. } => {}
+            FromCameras::Started(_, Ok(_)) | FromCameras::InputPaused { .. } => {}
             other => panic!("unexpected {other:?}"),
         }
     }
