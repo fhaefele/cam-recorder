@@ -43,6 +43,7 @@ serde = { version = "1.0", features = ["derive"] }
 # Without this feature the parser changes the last digit of some numbers.
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.11"
+tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
 toml = { version = "1.2", default-features = false, features = ["parse", "std"] }
 
