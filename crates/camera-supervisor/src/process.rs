@@ -414,9 +414,8 @@ impl<'a> CameraProcess<'a> {
         if self.pool.is_none() {
             return Err(RequestError::NoPool);
         }
-        // Before anything is sent. A pool that was asked back gets no more slots. A
-        // fault of the capture that is being stopped can still arrive, and it would
-        // count for the new one.
+        // Before anything is sent. A pool that was asked back gets no more
+        // slots. A stop has to finish before the next start.
         for operation in [Operation::Start, Operation::ReturnPool, Operation::Stop] {
             if self.expected.has(operation) {
                 return Err(RequestError::NotAnsweredYet(operation));
@@ -437,8 +436,8 @@ impl<'a> CameraProcess<'a> {
             quiet: capture.quiet,
         };
         // Before the first message of the capture can arrive.
-        self.arrivals.starting();
-        self.request(Operation::Start, limit, ToCameras::Start(capture))?;
+        let id = self.arrivals.starting();
+        self.request(Operation::Start, limit, ToCameras::Start(id, capture))?;
         self.requested = Some(requested);
         Ok(())
     }
@@ -500,7 +499,10 @@ impl<'a> CameraProcess<'a> {
     /// images had all arrived by now has come before it. Only the newest request is answered,
     /// and none while the capture delivers nothing, so whoever waits needs a limit.
     pub fn find_boundary(&mut self, request: u64) -> Result<(), RequestError> {
-        let bytes = encode(ToCameras::FindBoundary { request });
+        let Some(capture) = self.arrivals.delivering() else {
+            return Ok(());
+        };
+        let bytes = encode(ToCameras::FindBoundary { capture, request });
         let bytes = bytes.map_err(RequestError::TooLong)?;
         self.send(&bytes);
         Ok(())
@@ -574,6 +576,9 @@ impl<'a> CameraProcess<'a> {
         }
         let bytes = encode(message).map_err(RequestError::TooLong)?;
         for (operation, limit) in answers {
+            if operation == Operation::Stop {
+                self.arrivals.stopping();
+            }
             self.expect(operation, limit);
         }
         self.send(&bytes);
@@ -749,7 +754,7 @@ impl<'a> CameraProcess<'a> {
                 self.answered(Operation::TakePool, arrived)?;
                 return Ok(None);
             }
-            FromCameras::Started(result) => {
+            FromCameras::Started(_, result) => {
                 self.answered(Operation::Start, arrived)?;
                 let requested = self.requested.take().unwrap_or_default();
                 // An error can also mean that an earlier capture goes on.
@@ -771,7 +776,7 @@ impl<'a> CameraProcess<'a> {
                 self.expected.set_limit(Operation::Stop, limit);
                 Event::Started(result)
             }
-            FromCameras::Stopped(result) => {
+            FromCameras::Stopped(_, result) => {
                 self.answered(Operation::Stop, arrived)?;
                 self.is_capturing = false;
                 Event::Stopped(result.map(Box::new))
@@ -834,7 +839,7 @@ impl<'a> CameraProcess<'a> {
             _ if self.opened().is_none() => {
                 return Err("a capture report before the cameras opened".to_owned());
             }
-            FromCameras::Group(group) => {
+            FromCameras::Group(_, group) => {
                 // The first ones can come before the answer to the start.
                 if !self.is_capturing && !self.expected.can_answer(Operation::Start, arrived) {
                     return Err("a group outside of a capture".to_owned());
@@ -842,14 +847,14 @@ impl<'a> CameraProcess<'a> {
                 self.expected.renew(Operation::DeliverGroup, arrived);
                 Event::Group(self.accept(group, at)?)
             }
-            FromCameras::BoundaryFound { request } => Event::BoundaryFound { request },
-            FromCameras::Counters(report) => Event::Counters(report),
-            FromCameras::Pulses(reading) => Event::Pulses(reading),
-            FromCameras::LinkErrors(errors) => Event::LinkErrors(errors),
-            FromCameras::Input(samples) => Event::Input(samples),
-            FromCameras::InputPaused { from, to } => Event::InputPaused { from, to },
-            FromCameras::InputFailed(error) => Event::InputFailed(error),
-            FromCameras::Fault(fault) => {
+            FromCameras::BoundaryFound { request, .. } => Event::BoundaryFound { request },
+            FromCameras::Counters(_, report) => Event::Counters(report),
+            FromCameras::Pulses(_, reading) => Event::Pulses(reading),
+            FromCameras::LinkErrors(_, errors) => Event::LinkErrors(errors),
+            FromCameras::Input(_, samples) => Event::Input(samples),
+            FromCameras::InputPaused { from, to, .. } => Event::InputPaused { from, to },
+            FromCameras::InputFailed(_, error) => Event::InputFailed(error),
+            FromCameras::Fault(_, fault) => {
                 self.expected.end(Operation::DeliverGroup, arrived);
                 Event::Fault(fault)
             }
@@ -1017,11 +1022,11 @@ const fn ends(message: &FromCameras, operation: Operation) -> bool {
     match message {
         FromCameras::Opened(_) => matches!(operation, Operation::Open),
         FromCameras::PoolTaken { .. } => matches!(operation, Operation::TakePool),
-        FromCameras::Started(_) => matches!(operation, Operation::Start),
-        FromCameras::Group(_) | FromCameras::Fault(_) => {
+        FromCameras::Started(..) => matches!(operation, Operation::Start),
+        FromCameras::Group(..) | FromCameras::Fault(..) => {
             matches!(operation, Operation::DeliverGroup)
         }
-        FromCameras::Stopped(_) => matches!(operation, Operation::Stop),
+        FromCameras::Stopped(..) => matches!(operation, Operation::Stop),
         FromCameras::PoolReturned { .. } => matches!(operation, Operation::ReturnPool),
         FromCameras::AcknowledgementRaised(_) => {
             matches!(operation, Operation::RaiseAcknowledgement)
@@ -1049,14 +1054,13 @@ fn read(connection: &Connection, arrivals: &Sender) {
             Ok(None) | Err(ReadError::Io(_) | ReadError::CutOff) => return,
             Err(error) => Err(error.to_string()),
         };
-        let last = message.is_err();
         has_closed |= matches!(message, Ok(FromCameras::Closed(_)));
         let arrival = Arrival {
             at: MonotonicNanos::now(),
             arrived: Instant::now(),
             message,
         };
-        if !arrivals.send(arrival) || last {
+        if !arrivals.send(arrival) {
             return;
         }
     }

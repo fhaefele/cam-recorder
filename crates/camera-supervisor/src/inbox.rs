@@ -92,12 +92,15 @@ impl Shared {
 }
 
 impl Sender {
-    /// Returns when the next message may be read, or `false` if nobody takes it.
-    pub fn send(&self, arrival: Arrival) -> bool {
+    /// Returns false after a wrong message or when nobody takes the messages.
+    pub fn send(&self, mut arrival: Arrival) -> bool {
         let mut state = self.0.lock();
-        if let Ok(message) = &arrival.message {
-            state.pulses.note(message);
+        if let Ok(message) = &arrival.message
+            && let Err(text) = state.pulses.note(message)
+        {
+            arrival.message = Err(text.to_owned());
         }
+        let last = arrival.message.is_err();
         state.groups += usize::from(is_group(&arrival));
         state.messages.push_back(arrival);
         state.arrived += 1;
@@ -106,7 +109,7 @@ impl Sender {
             let woken = self.0.changed.wait(state);
             state = woken.unwrap_or_else(PoisonError::into_inner);
         }
-        !state.is_closed
+        !state.is_closed && !last
     }
 }
 
@@ -118,8 +121,16 @@ impl Drop for Sender {
 
 impl Receiver {
     /// Call this before a request to start a capture is sent.
-    pub fn starting(&self) {
-        self.0.lock().pulses.starting();
+    pub fn starting(&self) -> u64 {
+        self.0.lock().pulses.starting()
+    }
+
+    pub fn stopping(&self) {
+        self.0.lock().pulses.stopping();
+    }
+
+    pub fn delivering(&self) -> Option<u64> {
+        self.0.lock().pulses.delivering()
     }
 
     /// The next message. Returns one that is there also if the time is over.
@@ -161,7 +172,7 @@ impl Receiver {
 }
 
 const fn is_group(arrival: &Arrival) -> bool {
-    matches!(arrival.message, Ok(FromCameras::Group(_)))
+    matches!(arrival.message, Ok(FromCameras::Group(..)))
 }
 
 impl Drop for Receiver {
@@ -200,6 +211,27 @@ mod tests {
             arrived: Instant::now(),
             message: Ok(message),
         }
+    }
+
+    #[test]
+    fn a_stale_start_failure_cannot_advance_the_watchdog_past_unread_messages() {
+        let (sender, receiver, progress) = inbox();
+        let failure = || {
+            arrival(FromCameras::Started(
+                1,
+                Err(cam_recorder_camera_protocol::CameraError::UnsettledBaseline),
+            ))
+        };
+        receiver.starting();
+        assert!(sender.send(failure()));
+        receiver.receive(Instant::now()).unwrap();
+        receiver.starting();
+        assert!(sender.send(arrival(FromCameras::Input(2, vec![]))));
+        assert!(!sender.send(failure()));
+        assert_eq!(progress.read(), 1);
+        let input = receiver.receive(Instant::now()).unwrap();
+        assert!(matches!(input.message, Ok(FromCameras::Input(2, _))));
+        assert!(receiver.receive(Instant::now()).unwrap().message.is_err());
     }
 
     #[test]
