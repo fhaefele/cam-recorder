@@ -12,6 +12,11 @@ use serde::{
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
 
+/// In `acquisition-stopped`, prefix the camera's counter name with this in
+/// [`TransportCounters::raw_diagnostics`] for its rise since opening the camera.
+/// Omit unknown rises and those that do not fit. They never prove frame loss.
+pub const LINK_ERROR_RISE_PREFIX: &str = "link_error_rise.";
+
 /// Counters of the CoaXPress transport of one camera. `None` means that a
 /// counter could not be read, which is not the same as zero.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
