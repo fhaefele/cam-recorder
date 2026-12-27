@@ -219,6 +219,7 @@ const STALLED_SYSTEM: &str = r#"
     #define _GNU_SOURCE
     #include <fcntl.h>
     #include <pthread.h>
+    #include <errno.h>
     #include <sys/prctl.h>
     #include <pwd.h>
     #include <stdlib.h>
@@ -238,21 +239,31 @@ const STALLED_SYSTEM: &str = r#"
         if (is_stalled(name)) stall();
         return prctl(PR_SET_NAME, name);
     }
+    static int path_contains(int file, const char *part);
     int fsync(int file) {
         char thread[16] = "";
         prctl(PR_GET_NAME, thread);
-        if (is_stalled("publish") && !strcmp(thread, "writer-1")) stall();
+        if (!strcmp(thread, "writer-1")) {
+            if (is_stalled("publish")) stall();
+            if (is_stalled("wait for release")) {
+                while (access(getenv("WAITING"), F_OK) != 0) usleep(1000);
+            }
+            if (is_stalled("second recording") && path_contains(file, "clip-0002")) {
+                errno = EIO;
+                return -1;
+            }
+        }
         if (is_stalled("create run") && !strcmp(thread, "new-run")) stall();
         if (is_stalled("save settings") && !strcmp(thread, "save-settings")) stall();
         return syscall(SYS_fsync, file);
     }
-    static int is_stalled_file(int file) {
+    static int path_contains(int file, const char *part) {
         char link[64] = "/proc/self/fd/", path[4096] = "", digits[12];
         int count = 0;
         do digits[count++] = '0' + file % 10; while (file /= 10);
         for (int end = strlen(link); count; ) link[end++] = digits[--count];
         readlink(link, path, sizeof path - 1);
-        return strstr(path, "stalled-output") != 0;
+        return strstr(path, part) != 0;
     }
     int open64(const char *path, int flags, ...) {
         const char *name = strrchr(path, '/');
@@ -268,11 +279,11 @@ const STALLED_SYSTEM: &str = r#"
     int isatty(int file) {
         struct termios settings;
         if (is_stalled("terminal") && file == 0) stall();
-        if (is_stalled("output terminal") && is_stalled_file(file)) stall();
+        if (is_stalled("output terminal") && path_contains(file, "stalled-output")) stall();
         return tcgetattr(file, &settings) == 0;
     }
     int statx(int file, const char *path, int flags, unsigned mask, struct statx *found) {
-        if (is_stalled("output") && !*path && is_stalled_file(file)) stall();
+        if (is_stalled("output") && !*path && path_contains(file, "stalled-output")) stall();
         return syscall(SYS_statx, file, path, flags, mask, found);
     }
 "#;
