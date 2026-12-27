@@ -397,6 +397,8 @@ impl RecordStatus {
     /// process. If nobody reads stderr, the process hangs there until somebody
     /// does, or until `SIGQUIT` or `SIGKILL` ends it.
     ///
+    /// After ten panics, only their number is told, at the end of the session.
+    ///
     /// The line has the place and the message. There is no backtrace, whatever
     /// `RUST_BACKTRACE` says.
     pub fn report_panics(&mut self) {
@@ -411,6 +413,7 @@ impl RecordStatus {
     /// Rust writes later panics itself again, so that none of them ends up in a
     /// stream that is closed.
     pub fn close(mut self) {
+        // From here on, Rust reports panics itself. Those before are told now.
         self.panics = None;
         if let Some(loss) = self.output.close() {
             let loss = bounded_line(&format!("The output is not complete, {loss}"));
@@ -431,6 +434,9 @@ impl RecordStatus {
     ) {
         if matches!(self.form, Form::Text(_)) {
             return;
+        }
+        if let Some(panics) = &self.panics {
+            panics.tell_rest();
         }
         let event = FinalEvent {
             event,
