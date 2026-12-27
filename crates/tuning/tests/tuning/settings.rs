@@ -7,9 +7,9 @@ use cam_recorder_model::{
 };
 use cam_recorder_session_file::SessionFile;
 use cam_recorder_tuning::{
-    CameraField, CameraOutcome, CameraSpeed, Conflict, Field, Problem, Suggestion, SuggestionKind,
-    Trial, changes, check_draft, check_exposure, check_rate, from_upright, judge, nearest_region,
-    smaller_region, to_upright,
+    CameraField, CameraOutcome, CameraSpeed, Conflict, Field, NoReport, Problem, Suggestion,
+    SuggestionKind, Trial, changes, check_draft, check_exposure, check_rate, from_upright, judge,
+    nearest_region, smaller_region, to_upright,
 };
 use proptest::prelude::*;
 
@@ -292,7 +292,7 @@ fn rate_conflict(values: &cam_recorder_config::TunedValues) -> Option<Conflict> 
 
 fn conflict_after(requested: &RequestedSession, trial: &Trial) -> Option<Conflict> {
     judge(requested, trial, &limits()).err().map(|rejected| {
-        assert_eq!(rejected.problem, None);
+        assert_eq!(rejected.problems, [""; 0]);
         rejected.conflict
     })
 }
@@ -557,13 +557,19 @@ fn a_reported_value_has_to_be_the_requested_one() {
     ));
     for rate in [90.0, 99.0, 99.89, 100.11, f64::NAN] {
         let slower = outcome(&|trial| trial.trigger.as_mut().unwrap().frame_rate_hz = rate);
-        let problem = slower.unwrap_err().problem.unwrap();
-        assert!(problem.contains("hardware.frame_rate_hz"), "{problem}");
+        let problems = slower.unwrap_err().problems;
+        assert!(
+            problems[0].contains("hardware.frame_rate_hz"),
+            "{problems:?}"
+        );
     }
     let pulse = |width| outcome(&|trial| trial.trigger.as_mut().unwrap().pulse_width_us = width);
     for width in [0.5, 11.9, 12.1, 500.0, 9999.0, 1e6, f64::NAN] {
-        let problem = pulse(width).unwrap_err().problem.unwrap();
-        assert!(problem.contains("hardware.pulse_width_us"), "{problem}");
+        let problems = pulse(width).unwrap_err().problems;
+        assert!(
+            problems[0].contains("hardware.pulse_width_us"),
+            "{problems:?}"
+        );
     }
     // The board has steps of 0.0032 us.
     assert_eq!(
@@ -571,7 +577,53 @@ fn a_reported_value_has_to_be_the_requested_one() {
         12.0032
     );
     let silent = outcome(&|trial| trial.trigger = Err("no answer".into()));
-    assert!(silent.unwrap_err().problem.unwrap().contains("no answer"));
+    assert!(silent.unwrap_err().problems[0].contains("no answer"));
+}
+
+#[test]
+fn only_the_reports_of_the_requested_cameras_count() {
+    let requested = session();
+    // The same camera a second time, or one that the session does not know.
+    for hardware_id in ["cam-left", "cam-top"] {
+        let mut trial = trial(&requested);
+        let mut extra = report(&mut trial, Camera1).clone();
+        extra.hardware_id = hardware_id.into();
+        extra.readback.settings.gain_db = 19.0;
+        trial.cameras.insert(Camera3, Ok(extra));
+        let rejected = judge(&requested, &trial, &limits()).unwrap_err();
+        assert_eq!(
+            rejected.to_string(),
+            "there is a report of camera3, which the session does not have"
+        );
+    }
+    // A camera under the names of two others.
+    let mut trial = trial(&requested);
+    let twice = report(&mut trial, Camera1).clone();
+    *report(&mut trial, Camera2) = twice;
+    let rejected = judge(&requested, &trial, &limits()).unwrap_err();
+    let outcome = &rejected.cameras[&Camera2];
+    assert!(matches!(outcome, CameraOutcome::Failed(_)), "{outcome:?}");
+}
+
+#[test]
+fn a_camera_without_a_report_may_have_been_set() {
+    let requested = session();
+    let unknown = Trial::unknown("the connection broke");
+    let mut one_not_set = unknown.clone();
+    let not_set = Err(NoReport::NotSet);
+    one_not_set.cameras.insert(Camera4, not_set);
+    let text = |trial| judge(&requested, trial, &limits()).unwrap_err().to_string();
+    let not_known = |name| format!("it is not known which settings {name} has; ");
+    let of_two = not_known("camera1") + &not_known("camera2");
+    let trigger = "the frame trigger: the connection broke";
+    assert_eq!(
+        text(&unknown),
+        of_two.clone() + &not_known("camera4") + trigger
+    );
+    assert_eq!(
+        text(&one_not_set),
+        of_two + "camera4 was not set; " + trigger
+    );
 }
 
 #[test]

@@ -46,8 +46,9 @@ const fn usual_step(field: CameraField) -> f64 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trial {
     pub trigger: Result<TriggerReadback, String>,
-    /// A camera that was not reached any more is missing.
-    pub cameras: BTreeMap<CameraName, Result<CameraReport, String>>,
+    /// The cameras of the session and no others. If one is missing, it is not known what
+    /// became of it.
+    pub cameras: BTreeMap<CameraName, Result<CameraReport, NoReport>>,
     /// The highest rate at which the frame grabber passes on the images of all cameras,
     /// if it is known.
     pub board_hz: Option<f64>,
@@ -62,6 +63,15 @@ impl Trial {
             board_hz: None,
         }
     }
+}
+
+/// Why a camera has no report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoReport {
+    /// The attempt ended before anything was written to it.
+    NotSet,
+    /// Setting it or reading it back failed.
+    Failed(String),
 }
 
 /// Nothing was stopped or written, and the cameras still run as before. The reason is
@@ -97,16 +107,18 @@ pub enum CameraOutcome {
     Differs(Vec<FieldError>),
     /// Setting it or reading it back failed.
     Failed(String),
-    /// The attempt ended before its turn.
-    NotReached,
+    /// The attempt ended before anything was written to it.
+    NotSet,
+    /// Nothing was reported, so it can have the old or the new settings or a part of them.
+    NotKnown,
 }
 
 /// Why settings that were tried are not used.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rejected {
     pub cameras: BTreeMap<CameraName, CameraOutcome>,
-    /// A problem of the board or the whole group.
-    pub problem: Option<String>,
+    /// Those of the board or the whole group.
+    pub problems: Vec<String>,
     /// The settings were confirmed, but do not fit together.
     pub conflict: Conflict,
 }
@@ -120,13 +132,23 @@ pub fn judge(
     let settings = requested.settings();
     let mut rejected = Rejected {
         cameras: BTreeMap::new(),
-        problem: None,
+        problems: Vec::new(),
         conflict: Conflict::default(),
     };
+    for name in trial.cameras.keys() {
+        if !settings.cameras.contains_key(name) {
+            let problem = format!("there is a report of {name}, which the session does not have");
+            rejected.problems.push(problem);
+        }
+    }
+    // Only what was compared with the request can become a revision.
+    let mut confirmed = BTreeMap::new();
+    let mut speeds = BTreeMap::new();
     for (name, camera) in &settings.cameras {
         let outcome = match trial.cameras.get(name) {
-            None => CameraOutcome::NotReached,
-            Some(Err(error)) => CameraOutcome::Failed(error.clone()),
+            None => CameraOutcome::NotKnown,
+            Some(Err(NoReport::NotSet)) => CameraOutcome::NotSet,
+            Some(Err(NoReport::Failed(error))) => CameraOutcome::Failed(error.clone()),
             Some(Ok(report)) if report.hardware_id != camera.hardware_id => {
                 CameraOutcome::Failed(format!(
                     "the settings of camera {} were read back instead of those of {}",
@@ -139,7 +161,11 @@ pub fn judge(
                     settings: camera.settings.clone(),
                 };
                 match differences(*name, &wanted, &report.readback, limits) {
-                    errors if errors.is_empty() => CameraOutcome::Confirmed,
+                    errors if errors.is_empty() => {
+                        confirmed.insert(camera.hardware_id.clone(), report.readback.clone());
+                        speeds.insert(*name, report.speed);
+                        CameraOutcome::Confirmed
+                    }
                     errors => CameraOutcome::Differs(errors),
                 }
             }
@@ -149,7 +175,9 @@ pub fn judge(
     let trigger = match &trial.trigger {
         Ok(trigger) => trigger,
         Err(error) => {
-            rejected.problem = Some(format!("the frame trigger: {error}"));
+            rejected
+                .problems
+                .push(format!("the frame trigger: {error}"));
             return Err(rejected);
         }
     };
@@ -169,41 +197,26 @@ pub fn judge(
         ),
     ] {
         if !is_close(wanted, reported, step.max(wanted.abs() * BOARD_SHARE)) {
-            rejected.problem = Some(differs(field, wanted, reported).to_string());
+            let problem = differs(field, wanted, reported).to_string();
+            rejected.problems.push(problem);
         }
     }
-    let confirmed = rejected
-        .cameras
-        .values()
-        .all(|outcome| *outcome == CameraOutcome::Confirmed);
-    if !confirmed || rejected.problem.is_some() {
+    if confirmed.len() != settings.cameras.len() || !rejected.problems.is_empty() {
         return Err(rejected);
     }
 
-    let reports: BTreeMap<CameraName, &CameraReport> = trial
-        .cameras
-        .iter()
-        .filter_map(|(name, report)| Some((*name, report.as_ref().ok()?)))
-        .collect();
     let readback = Readback {
         frame_rate_hz: trigger.frame_rate_hz,
         pulse_width_us: trigger.pulse_width_us,
-        cameras: reports
-            .values()
-            .map(|report| (report.hardware_id.clone(), report.readback.clone()))
-            .collect(),
+        cameras: confirmed,
     };
     let applied = match requested.applied(&readback) {
         Ok(applied) => applied,
         Err(error) => {
-            rejected.problem = Some(error.to_string());
+            rejected.problems.push(error.to_string());
             return Err(rejected);
         }
     };
-    let speeds = reports
-        .iter()
-        .map(|(name, report)| (*name, report.speed))
-        .collect();
     // The values that were read back can be a little longer than the requested ones.
     let fits = check_exposure(applied.settings(), limits)
         .and_then(|()| check_rate(applied.settings(), &speeds, trial.board_hz, limits));
@@ -367,10 +380,13 @@ impl fmt::Display for Rejected {
                     reasons.extend(errors.iter().map(ToString::to_string))
                 }
                 CameraOutcome::Failed(error) => reasons.push(format!("{name}: {error}")),
-                CameraOutcome::NotReached => reasons.push(format!("{name} was not set")),
+                CameraOutcome::NotSet => reasons.push(format!("{name} was not set")),
+                CameraOutcome::NotKnown => {
+                    reasons.push(format!("it is not known which settings {name} has"));
+                }
             }
         }
-        reasons.extend(self.problem.clone());
+        reasons.extend(self.problems.clone());
         reasons.extend(self.conflict.errors.iter().map(ToString::to_string));
         f.write_str(&reasons.join("; "))
     }

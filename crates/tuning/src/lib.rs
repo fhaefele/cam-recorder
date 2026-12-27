@@ -35,7 +35,9 @@
 //!   A [`LastingAction`] always has to be reported, also if it failed. Otherwise every
 //!   later command is refused.
 //! - Report [`NotStarted`] only if nothing at all was stopped or written. After the first
-//!   change there is always a [`Trial`], if need be [`Trial::unknown`].
+//!   change there is always a [`Trial`], if need be [`Trial::unknown`]. Report
+//!   [`NoReport::NotSet`] only for a camera to which nothing was written. If that is not
+//!   certain, leave the camera out.
 //! - Check memory and disk space for new settings before [`CameraTask::Configure`]
 //!   changes anything.
 //! - Do not wait for a [`LastingAction`] on the thread that receives images.
@@ -105,7 +107,7 @@ pub use action::{
     LastingActionId, LastingTask, RecoveryId, Revision,
 };
 pub use apply::{
-    ApplyReport, ApplyResult, CameraOutcome, CameraReport, NotStarted, Rejected, Trial,
+    ApplyReport, ApplyResult, CameraOutcome, CameraReport, NoReport, NotStarted, Rejected, Trial,
     TriggerReadback, judge,
 };
 pub use command::{Accepted, Command, Handled, Lease, Refusal, RefusalReason, Request};

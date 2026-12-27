@@ -5,8 +5,8 @@ use cam_recorder_events::{HostNanos, RejectionReason};
 use cam_recorder_model::CameraName::*;
 use cam_recorder_tuning::{
     Action, ApplyResult, CameraAction, CameraField, CameraOutcome, CameraState, CameraTask,
-    Command, Committed, Field, FileContent, LastingTask, NotStarted, OperationState, Phase,
-    RefusalReason, Request, SuggestionKind, Trial, Tuning, changes,
+    Command, Committed, Field, FileContent, LastingTask, NoReport, NotStarted, OperationState,
+    Phase, RefusalReason, Request, SuggestionKind, Trial, Tuning, changes,
 };
 
 use crate::support::*;
@@ -314,10 +314,11 @@ fn a_failed_apply_shows_which_camera_failed_and_takes_everything_back() {
     });
     let configure = rig.begin(Request::Apply);
     let restore = rig.configure(configure, |trial| {
-        trial
-            .cameras
-            .insert(Camera2, Err("the camera refused Gamma".into()));
-        trial.cameras.remove(&Camera4);
+        trial.cameras.insert(
+            Camera2,
+            Err(NoReport::Failed("the camera refused Gamma".into())),
+        );
+        trial.cameras.insert(Camera4, Err(NoReport::NotSet));
     });
     let report = rig.tuning.status().last_apply.unwrap();
     assert_eq!(report.changes.len(), 3);
@@ -329,7 +330,7 @@ fn a_failed_apply_shows_which_camera_failed_and_takes_everything_back() {
         [
             CameraOutcome::Confirmed,
             CameraOutcome::Failed("the camera refused Gamma".into()),
-            CameraOutcome::NotReached,
+            CameraOutcome::NotSet,
         ]
     );
     assert_restored(&mut rig, restore.unwrap());

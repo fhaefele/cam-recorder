@@ -11,8 +11,8 @@ use cam_recorder_events::HostNanos;
 use cam_recorder_model::CameraName::{self, *};
 use cam_recorder_tuning::{
     Action, CameraAction, CameraField, CameraState, CameraTask, Command, Committed, Field,
-    LastingAction, LastingTask, NotStarted, Phase, RecoveryId, RefusalReason, Request, Status,
-    SuggestionKind, Trial, judge,
+    LastingAction, LastingTask, NoReport, NotStarted, Phase, RecoveryId, RefusalReason, Request,
+    Status, SuggestionKind, Trial,
 };
 use proptest::{prelude::*, sample::select};
 
@@ -54,6 +54,11 @@ enum Outcome {
     OneFails(CameraName),
     /// A camera reads back with other settings.
     OneDiffers(CameraName),
+    /// Everything works, but there is a report of a camera that nobody asked for, with
+    /// the identifier of this one and other settings.
+    Foreign(CameraName),
+    /// The settings were written, but nothing can be read back.
+    Silent,
     /// Nothing was done.
     NotStarted,
 }
@@ -64,6 +69,8 @@ fn outcome() -> impl Strategy<Value = Outcome> {
         12 => Just(Outcome::Works),
         1 => camera().prop_map(Outcome::OneFails),
         1 => camera().prop_map(Outcome::OneDiffers),
+        1 => camera().prop_map(Outcome::Foreign),
+        1 => Just(Outcome::Silent),
         1 => Just(Outcome::NotStarted),
     ]
 }
@@ -118,6 +125,24 @@ fn step() -> impl Strategy<Value = Step> {
         4 => outcome().prop_map(Step::Open),
         5 => (0..3_usize).prop_map(Step::Recovered),
     ]
+}
+
+/// The settings that the cameras and the board have after they reported this. It is
+/// independent of what the crate makes of the reports.
+fn on_the_hardware(requested: &RequestedSession, trial: &mut Trial) -> TunedValues {
+    let mut values = requested.tuned_values();
+    values.frame_rate_hz = trial.trigger.as_ref().unwrap().frame_rate_hz;
+    for (name, camera) in &mut values.cameras {
+        let own = &report(trial, *name).readback.settings;
+        camera.readout_region = own.readout_region.to_array().map(|pixels| pixels as f64);
+        camera.exposure_time_us = own.exposure_time_us;
+        camera.gain_db = own.gain_db;
+        camera.black_level = own.black_level;
+        camera.gamma = own.gamma;
+        camera.reverse_horizontal = own.reverse_horizontal;
+        camera.reverse_vertical = own.reverse_vertical;
+    }
+    values
 }
 
 /// A tab with every lease and version that it ever saw, the newest last.
@@ -379,18 +404,24 @@ impl World {
         outcome: Outcome,
     ) -> Result<Trial, NotStarted> {
         let mut trial = trial(requested);
+        let taken = Some(on_the_hardware(requested, &mut trial));
         match outcome {
             Outcome::NotStarted => return Err(NotStarted("too little memory".into())),
-            Outcome::Works => {
-                self.hardware = Some(match judge(requested, &trial, &limits()) {
-                    Ok(applied) => applied.tuned_values(),
-                    // They have the settings, although they are too slow for them.
-                    Err(_) => requested.tuned_values(),
-                });
-            }
+            Outcome::Works => self.hardware = taken,
             Outcome::OneFails(name) => {
                 self.hardware = None;
-                trial.cameras.insert(name, Err("refused".into()));
+                let refused = NoReport::Failed("refused".into());
+                trial.cameras.insert(name, Err(refused));
+            }
+            Outcome::Foreign(name) => {
+                self.hardware = taken;
+                let mut extra = report(&mut trial, name).clone();
+                extra.readback.settings.gain_db += 1.0;
+                trial.cameras.insert(Camera3, Ok(extra));
+            }
+            Outcome::Silent => {
+                self.hardware = taken;
+                trial = Trial::unknown("the connection broke");
             }
             Outcome::OneDiffers(name) => {
                 self.hardware = None;
