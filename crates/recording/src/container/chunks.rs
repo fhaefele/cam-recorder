@@ -14,10 +14,6 @@ use rust_hdf5::format::{
 };
 use std::{num::NonZeroU32, ops::Range};
 
-/// Chunks of all datasets of a file together. 100,000 images of four cameras
-/// with 2048 lines have 3.2 million. A list of them needs 64 MiB, whether they
-/// were written or not.
-pub(crate) const MAX_CHUNKS: u64 = 4 << 20;
 /// Larger pages would be read before their size is known to be right.
 const MAX_PAGE_BITS: u8 = 16;
 
@@ -196,8 +192,10 @@ fn walk_tree(
     let reserved_bytes = node_children.map_or(0, bytes_for);
     let mut chunks = Vec::new();
     let mut index = Vec::new();
-    let mut pending = vec![(root, None)];
-    while let Some((address, level)) = pending.pop() {
+    // Keys that lie between these two lead to a node.
+    let everything = Vec::new()..vec![u64::MAX];
+    let mut pending = vec![(root, None, everything)];
+    while let Some((address, level, within)) = pending.pop() {
         let rest = file.end().saturating_sub(address);
         let mut block = file.read(address, usual_bytes.min(rest))?;
         let bytes = TreeNode::bytes(&block, key_bytes)?;
@@ -217,16 +215,28 @@ fn walk_tree(
         if node.children == 0 {
             return Err(DAMAGED.into());
         }
+        let keys = (0..=node.children).map(|index| offsets(node.key(index)));
+        let keys: Vec<_> = keys.collect();
+        // The HDF5 library compares a place with the keys on both sides of it.
+        // Where they are wrong, it takes a chunk that exists for a missing one.
+        let is_start = |key: &Vec<u64>| key.iter().zip(grid.chunk).all(|(at, one)| at % one == 0);
+        if !keys.is_sorted_by(|one, next| one < next) || !keys.iter().all(is_start) {
+            return Err(DAMAGED.into());
+        }
         if let Some(below) = node.level.checked_sub(1) {
             for index in (0..node.children).rev() {
-                pending.push((node.child(index)?, Some(below)));
+                let start = keys[index].clone().max(within.start.clone());
+                let end = keys[index + 1].clone().min(within.end.clone());
+                pending.push((node.child(index)?, Some(below), start..end));
             }
             continue;
         }
-        for index in 0..node.children {
+        for (index, offsets) in keys[..node.children].iter().enumerate() {
+            if !within.contains(offsets) {
+                return Err(DAMAGED.into());
+            }
             let key = node.key(index);
-            let offsets = key[8..].as_chunks().0.iter().copied();
-            let place = grid.place(offsets.map(u64::from_le_bytes));
+            let place = grid.place(offsets.iter().copied());
             // An entry with a wrong place takes that of another one, which shows
             // here unless that one is missing as well.
             let place = place.filter(|&place| place >= chunks.len() as u64);
@@ -238,6 +248,12 @@ fn walk_tree(
         }
     }
     Ok(Listed { chunks, index })
+}
+
+/// The place in a key, which can be compared with others.
+fn offsets(key: &[u8]) -> Vec<u64> {
+    let offsets = key[8..].as_chunks().0.iter().copied();
+    offsets.map(u64::from_le_bytes).collect()
 }
 
 fn read_array(file: &Allocated, address: u64, total: u64) -> Result<Listed> {
