@@ -331,9 +331,13 @@ fn capture(
             return Err(error);
         }
     };
-    log.live
-        .start(settings, run.path(), preview_warning, &mut events);
+    // Give the recording workers first claim on the available threads.
+    let directory = run.path().to_owned();
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
+    session
+        .sink_mut()
+        .live
+        .start(settings, &directory, preview_warning, &mut events);
     for event in events {
         session.announce(event);
     }

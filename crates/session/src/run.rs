@@ -129,6 +129,11 @@ impl<S: EventSink> Session<S> {
         })
     }
 
+    /// For starting optional services after the recording workers are ready.
+    pub fn sink_mut(&mut self) -> &mut S {
+        &mut self.sink
+    }
+
     /// Writes an event of the start or of the end into the log, in its place between the
     /// others.
     pub fn announce(&mut self, body: EventBody) {
