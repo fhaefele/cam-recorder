@@ -310,6 +310,13 @@ impl Core {
     }
 
     pub(in crate::core) fn log_acquisition_stopped(&mut self, closed: &Closed) {
+        // Even a zero-frame timing carries the configured rate. A candidate
+        // that never started may have a different rate from the last revision.
+        let camera_timing = if self.unconfirmed_restart() {
+            BTreeMap::new()
+        } else {
+            self.capture.deliveries.timings(&self.cameras)
+        };
         let capture = &mut self.capture;
         let mut transport_counters = capture.counters.last(&self.cameras);
         // Link diagnostics alone cannot stand in for a missing board report.
@@ -328,7 +335,7 @@ impl Core {
         let stopped = AcquisitionStopped {
             frame_triggers_stopped: capture.triggers_stopped.or(closed.frame_triggers_stopped),
             preallocated_image_bytes: self.pool_bytes,
-            camera_timing: capture.deliveries.timings(&self.cameras),
+            camera_timing,
             capture_timeout_ms: self.cameras.deadline.as_millis() as u64,
             frame_ids: numbers
                 .filter_map(|(id, number)| Some((id.clone(), (*number)?)))
