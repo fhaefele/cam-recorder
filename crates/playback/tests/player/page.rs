@@ -30,7 +30,7 @@ const NOTE_EVERYTHING: &str = "window.notes = [];
   const note = () => {
     const first = canvas => canvas.hidden ? null
       : canvas.getContext('2d').getImageData(0, 0, 1, 1).data[0];
-    const counter = document.querySelector('#counter')?.textContent;
+    const counter = document.querySelector('#counter')?.textContent ?? '';
     const samples = [...document.querySelectorAll('.card canvas')].map(first);
     const [text, last] = [JSON.stringify([counter, samples]), window.notes.at(-1)];
     if (last !== text) window.notes.push(text);
