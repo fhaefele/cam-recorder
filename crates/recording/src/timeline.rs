@@ -630,6 +630,8 @@ mod tests {
         let unexplained = [
             (vec![501, 503], json!([elsewhere])),
             (vec![501, 503], json!([lost(1, 502)])),
+            // This is the frame after the jump.
+            (vec![501, 503], json!([lost(0, 503)])),
             (vec![501, 504], json!([unnumbered])),
             // This explains the first jump only.
             (vec![501, 503, 506], json!([gap(0, 502, 501, 503)])),

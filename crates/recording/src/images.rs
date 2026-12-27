@@ -3,12 +3,14 @@
 //! This is deliberately not the code of an HDF5 library: the same code later
 //! proves that a recording was written correctly.
 
-use crate::container::{Chunk, Container, Dataset, Element, Filter, Storage, Unreadable, product};
+use crate::{
+    container::{Chunk, Container, Dataset, Element, Filter, Storage, Unreadable, product},
+    layout::MAX_IMAGE_BYTES,
+};
 use cam_recorder_model::PixelFormat;
 use flate2::bufread::ZlibDecoder;
 use std::{fmt, io::Read, ops::Range, sync::Arc};
 
-pub(crate) const MAX_FRAME_BYTES: u64 = 32 << 20;
 /// Work for one frame, which can be much more than the frame if it shares its
 /// chunks with others.
 const MAX_DECODED_BYTES: u64 = 64 << 20;
@@ -143,7 +145,7 @@ impl Images {
             chunks: Arc::default(),
             index: Arc::default(),
         };
-        if images.frame_bytes().is_none_or(|b| b > MAX_FRAME_BYTES) {
+        if images.frame_bytes().is_none_or(|b| b > MAX_IMAGE_BYTES) {
             return Err("an image is larger than 32 MiB".into());
         }
         images.check_chunks()?;

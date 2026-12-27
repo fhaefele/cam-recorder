@@ -200,6 +200,30 @@ fn a_recording_that_was_not_to_be_linked_yet_can_be_marked_and_stored() {
     );
 }
 
+/// The recorder decides at the last moment whether the recording may have its
+/// final name, and must not wait for the disk while it does.
+#[test]
+fn nothing_but_the_link_happens_between_sync_and_finish() {
+    let scene = Scene::new();
+    let (gate, steps) = gate_that_records();
+    let synced = segment(&scene, &gate).sync().unwrap();
+    // What changes in the meantime is synced again.
+    let segment = synced.into_file();
+    segment.file().write_all(b", changed").unwrap();
+    let synced = segment.sync().unwrap();
+    let before = steps.lock().unwrap().len();
+    let named = synced.give_final_name();
+    let link = (Step::Link, "s.h5".to_owned());
+    assert_eq!(steps.lock().unwrap()[before..], [link]);
+    let path = named.finish().unwrap();
+    assert_eq!(path, scene.run().join("s.h5"));
+    assert_eq!(fs::read(path).unwrap(), [FINISHED, b", changed"].concat());
+    let steps = steps.lock().unwrap();
+    let synced = steps[..before].iter().rev();
+    let last: Vec<_> = synced.take(2).map(|(step, _)| *step).collect();
+    assert_eq!(last, [Step::SyncDirectory, Step::SyncFile]);
+}
+
 #[test]
 fn a_published_recording_with_two_names_is_not_given_back() {
     let scene = Scene::new();
