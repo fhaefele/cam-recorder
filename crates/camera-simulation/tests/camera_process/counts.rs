@@ -813,9 +813,14 @@ fn cameras_that_answer_every_second_pulse_are_an_error_of_the_start() {
 }
 
 /// The first intervals are as long as those of a camera that answers only every second pulse.
+/// All images take a period to arrive, so the counter is ahead of them too.
 #[test]
 fn late_images_of_the_first_pulses_are_no_error_of_the_start() {
-    let late = [(2, 3), (3, 6), (4, 3)];
+    let late = (1..=200).map(|pulse| match pulse {
+        2 | 4 => (pulse, 5 + 3),
+        3 => (pulse, 5 + 6),
+        _ => (pulse, 5),
+    });
     let mut recorder = Recorder::start(Script {
         pace: Pace::RealTime,
         incidents: late
@@ -824,7 +829,7 @@ fn late_images_of_the_first_pulses_are_no_error_of_the_start() {
                 pulse,
                 by: Duration::from_millis(ms),
             })
-            .into(),
+            .collect(),
         ..Script::default()
     });
     let pool = recorder.default_capture(&request(2));
