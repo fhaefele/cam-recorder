@@ -65,7 +65,8 @@
 //!    `recovery-history-ready`, `recovery-complete` and all faults. It repeats the
 //!    faults of its acquisition. A `lifecycle` hardware-ready, armed,
 //!    capturing_post, writer_busy or frame-triggers-stopped and an eligible
-//!    `trigger-eligibility` can come at any time, but only if a camera was opened.
+//!    `trigger-eligibility` also show that a camera was opened. They can follow
+//!    `acquisition-stopped` but must stay in their acquisition.
 //!
 //! A recording:
 //!
