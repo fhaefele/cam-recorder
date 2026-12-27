@@ -937,7 +937,11 @@ fn nothing_is_saved_or_reloaded_if_the_path_leads_elsewhere() {
             let error = result.unwrap_err();
             // The directory of the file is gone in the last case.
             let expected = now.map(|now| root.join(now));
-            match (&error.problem, file.reload().unwrap_err()) {
+            let reload = file.reload().unwrap_err();
+            let prefix = format!("{}: ", link.display());
+            assert!(error.to_string().starts_with(&prefix), "{error}");
+            assert!(reload.to_string().starts_with(&prefix), "{reload}");
+            match (&error.problem, reload) {
                 (SaveProblem::OtherFile(saved), ReloadError::OtherFile { now, opened }) => {
                     assert_eq!((saved, &now), (&expected, &expected));
                     assert_eq!((&error.path, &opened), (&link, &link));
@@ -993,14 +997,25 @@ fn a_directory_that_must_not_be_entered_is_a_problem_of_the_path() {
     fs::create_dir(&private).unwrap();
     let path = private.join("session.toml");
     fs::write(&path, SESSION).unwrap();
-    let file = SessionFile::read(&path).unwrap();
+    let link = rig.root.join("current.toml");
+    symlink("private/session.toml", &link).unwrap();
+    let file = SessionFile::read(&link).unwrap();
     let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
     fs::set_permissions(&private, Permissions::from_mode(0o000)).unwrap();
+    // A privileged process can still traverse this directory.
+    let accessible = fs::canonicalize(&link).is_ok();
     let result = file.save(&applied, at());
+    let reload = file.reload();
     fs::set_permissions(&private, Permissions::from_mode(0o755)).unwrap();
-    // Root can enter every directory.
-    let Err(error) = result else { return };
+    if accessible {
+        return;
+    }
+    let error = result.unwrap_err();
     assert!(matches!(error.problem, SaveProblem::Path(_)), "{error:?}");
+    let reload = reload.unwrap_err();
+    let prefix = format!("{}: ", link.display());
+    assert!(error.to_string().starts_with(&prefix), "{error}");
+    assert!(reload.to_string().starts_with(&prefix), "{reload}");
     assert_eq!(fs::read_to_string(&path).unwrap(), SESSION);
 }
 
@@ -1183,6 +1198,14 @@ fn every_message_says_what_happened_and_what_to_do() {
         (
             ReloadError::Load(cam_recorder_config::LoadError {
                 path: path(),
+                problem: cam_recorder_config::LoadProblem::Read(denied()),
+            }),
+            "permission denied. No setting was changed. Correct that and reload again, or use \
+             Export to keep the settings",
+        ),
+        (
+            ReloadError::Load(cam_recorder_config::LoadError {
+                path: path(),
                 problem: cam_recorder_config::LoadProblem::Config(wrong()),
             }),
             "hardware.pulse_width_us must be a finite positive number (got 0 us). No setting was \
@@ -1221,6 +1244,47 @@ fn every_message_says_what_happened_and_what_to_do() {
          denied. After a power failure the file could be the old one again. Save again, or use \
          Export for a second copy"
     );
+}
+
+#[test]
+fn a_full_disk_names_the_session_path_and_leaves_the_original_intact() {
+    let rig = Rig::new(SESSION);
+    let link = rig.root.join("current.toml");
+    symlink("session.toml", &link).unwrap();
+    let file = SessionFile::read(&link).unwrap();
+    let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+    let full = || std::io::Error::from_raw_os_error(libc::ENOSPC);
+
+    // A filesystem can run out of space flushing data or replacing the name.
+    for on_rename in [false, true] {
+        let error = file
+            .save_with(
+                &applied,
+                at(),
+                |new| {
+                    if on_rename {
+                        new.sync_all()
+                    } else {
+                        Err(full())
+                    }
+                },
+                || assert!(on_rename),
+                |_, _| Err(full()),
+            )
+            .unwrap_err();
+        assert!(matches!(error.problem, SaveProblem::Write(_)), "{error:?}");
+        assert!(error.problem.is_file_as_known());
+        let message = error.to_string();
+        assert!(
+            message.starts_with(&format!("{}: ", link.display())),
+            "{message}"
+        );
+        assert!(message.contains(&full().to_string()), "{message}");
+        assert!(!message.contains(".session.toml."), "{message}");
+        assert_eq!(rig.content(), SESSION);
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("session.toml"));
+        assert_eq!(names(&rig.root), ["current.toml", "session.toml"]);
+    }
 }
 
 #[test]
