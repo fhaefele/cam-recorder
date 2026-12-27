@@ -453,7 +453,8 @@ fn the_embedded_player_shows_recorder_state_and_a_lost_connection() {
     use cam_recorder_playback::{Player, page};
     use cam_recorder_preview::{Preview, Services};
 
-    let settings = settings(&[(1, 16, 8, 0)], PixelFormat::Mono8, 200, "port = 0");
+    let cameras = [(1, 16, 8, 0), (2, 16, 8, 0)];
+    let settings = settings(&cameras, PixelFormat::Mono8, 200, "port = 0");
     let (player, publications) = Player::embedded();
     let services =
         Services::default().player(player.collection_id().to_owned(), page, move |request| {
