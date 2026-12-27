@@ -108,7 +108,6 @@ struct Lines {
     /// Everything else that has to be there besides the result.
     proof: Vec<usize>,
     result: usize,
-    revision: u64,
     acquisition: u64,
 }
 
@@ -118,7 +117,6 @@ fn expected(
     step: &Step,
     lines: &Lines,
     intact: &dyn Fn(usize) -> bool,
-    has_settings: bool,
     is_doubtful: bool,
 ) -> Option<RequestState> {
     use RequestState as State;
@@ -126,8 +124,7 @@ fn expected(
         return None;
     }
     let has_result = intact(lines.result);
-    let has_proof =
-        intact(lines.acceptance) && has_settings && lines.proof.iter().all(|&line| intact(line));
+    let has_proof = intact(lines.acceptance) && lines.proof.iter().all(|&line| intact(line));
     let has_unfinished_name = step.damage == Damage::Unpublished
         || step.end == End::Incomplete && step.damage != Damage::Accompanied;
     Some(match (step.end, step.damage) {
@@ -217,7 +214,7 @@ proptest! {
         for (index, step) in steps.iter().enumerate() {
             let name = format!("r{index}");
             let first = run.events.len();
-            let (revision, acquisition) = (run.revision, run.acquisition);
+            let acquisition = run.acquisition;
             run.record(&name, step.end);
             let proof = ["acknowledgement", "capture-complete", "frame-loss", "writer-start"];
             // A capture that is cut off can end before the writer begins, and its
@@ -235,7 +232,6 @@ proptest! {
                     .filter_map(|event| line_of(&run, event))
                     .max()
                     .unwrap(),
-                revision,
                 acquisition,
             });
             harm(&run, &name, step);
@@ -295,11 +291,7 @@ proptest! {
             // A line that cannot be read can tell of a fault.
             let is_doubtful = matches!(log_damage, LogDamage::Garbled(_))
                 || unexplained.get(&lines.acquisition).into_iter().flatten().any(|line| intact(*line));
-            let mut events = run.events.iter().enumerate();
-            let has_settings = events.any(|(line, event)| intact(line)
-                && (event["event"] == "startup" || event["event"] == "configuration-applied")
-                && event["configuration_revision"] == lines.revision);
-            if let Some(state) = expected(step, lines, &intact, has_settings, is_doubtful) {
+            if let Some(state) = expected(step, lines, &intact, is_doubtful) {
                 model.push((format!("r{index}"), state));
             }
         }

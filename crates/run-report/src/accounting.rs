@@ -514,10 +514,6 @@ impl Judge<'_> {
             );
             return (RequestState::Renamed, Some(reason));
         }
-        if self.request.frame_counts.is_none() && !matches!(result, None | Some(Failed)) {
-            let reason = "the log does not tell how many images were captured";
-            return (RequestState::Unconfirmed, Some(reason.into()));
-        }
         let state = match result {
             Some(Valid) => return self.valid(),
             Some(Unproven | Invalid) if self.request.called_valid == Some(true) => {

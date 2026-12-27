@@ -25,9 +25,5 @@ pub(crate) fn is_about_counts(conflict: Conflict) -> bool {
 /// Whether the reason can be that a line before it is damaged. Then no other line
 /// denies what it says.
 pub(crate) fn only_lacks_line(conflict: Conflict, log_has_damage: bool) -> bool {
-    log_has_damage
-        && matches!(
-            conflict,
-            Conflict::Place | Conflict::NeverAccepted | Conflict::Settings | Conflict::Verdict
-        )
+    log_has_damage && matches!(conflict, Conflict::Place | Conflict::NeverAccepted)
 }
