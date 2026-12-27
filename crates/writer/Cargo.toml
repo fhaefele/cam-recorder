@@ -23,6 +23,7 @@ rust-hdf5.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 tempfile.workspace = true
 

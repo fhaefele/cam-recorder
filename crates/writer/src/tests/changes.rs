@@ -1,0 +1,175 @@
+//! What happens between writing a recording and giving it its final name.
+
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+};
+
+use cam_recorder_events::Validity;
+use cam_recorder_model::PixelFormat;
+use cam_recorder_recording::{CompletionState, Playback, Recording};
+use cam_recorder_segments::{NotCleared, SegmentOutcome};
+
+use super::{
+    contents::{ONE, THREE, assert_images, complete},
+    rig::{Rig, Setup},
+};
+use crate::{
+    Publication, Written,
+    probe::{Probe, Step},
+    store::write_segment_with,
+};
+
+const INCOMPLETE: &str = "take-000001.incomplete.h5";
+
+fn assert_send<T: Send>(_: &T) {}
+
+#[track_caller]
+fn failure(publication: Publication) -> String {
+    match publication {
+        Publication::Failed(failure) => failure.error,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn what_is_found_out_while_the_file_is_written_gets_into_it() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = rig.record();
+    let (slot, written) = rig.write(reservation, handoff);
+    assert_send(&written);
+    assert!(written.outcome().is_valid());
+    for reason in ["the board lost its clock", "a second fault"] {
+        rig.fault(reason, 0);
+    }
+    let (event, recording) = complete(rig.publish(slot, Ok(written)));
+    let Validity::Invalid { cause } = &event.validity else {
+        panic!("{event:?}");
+    };
+    assert!(cause.contains("the board lost its clock"), "{cause}");
+    // There are no remains of the first outcome. Only which frame is affected is
+    // not known.
+    let findings: Vec<_> = recording.findings().iter().map(|f| &*f.problem).collect();
+    let [unknown] = findings[..] else {
+        panic!("{findings:?}");
+    };
+    assert!(unknown.starts_with("Frame positions are unknown"));
+    let contents = recording.contents();
+    assert_eq!(contents.valid(), Some(false));
+    assert_eq!(contents.capture_complete(), Some(true));
+    let losses = contents.losses.as_deref().unwrap();
+    assert_eq!(losses.first(), Some(cause));
+    assert!(losses[1].contains("a second fault"), "{losses:?}");
+    for camera in [ONE, THREE] {
+        assert_images(&recording, camera, &[0, 1, 2, 3, 4], PixelFormat::Mono8);
+    }
+    assert_eq!(rig.files(), ["take-000001.h5".to_owned()].into());
+    assert_eq!(rig.retained(), 0);
+}
+
+/// Fails when `step` is reached for the second time.
+struct SecondTime(Step, AtomicU32);
+
+impl Probe for SecondTime {
+    fn reached(&self, step: Step) -> io::Result<()> {
+        if step == self.0 && self.1.fetch_add(1, Relaxed) == 1 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_recording_whose_outcome_cannot_be_replaced_is_not_published() {
+    for step in [Step::Verified, Step::MarkedComplete, Step::ReadyToSync] {
+        let mut rig = Rig::new(Setup::small());
+        let (reservation, handoff) = rig.record();
+        let written = write_segment_with(
+            reservation,
+            handoff.segment,
+            handoff.provisional_outcome,
+            Arc::clone(&rig.session),
+            Arc::new(SecondTime(step, AtomicU32::new(0))),
+        );
+        rig.fault("the board lost its clock", 0);
+        let error = failure(rig.publish(handoff.slot, written));
+        assert!(error.contains("no storage space"), "{error}");
+        assert_failed(&rig, INCOMPLETE);
+        assert_eq!(rig.retained(), 0);
+    }
+}
+
+/// The recording only has its temporary name and says that it is not good.
+fn assert_failed(rig: &Rig, name: &str) {
+    let kept = Recording::open(&rig.path(name)).unwrap();
+    let state = kept.contents().completion_state();
+    assert_eq!(state, Some(CompletionState::VerificationFailed));
+    assert!(matches!(kept.playback(), Playback::Unpublished(_)));
+    assert!(!rig.path(&name.replace(".incomplete", "")).exists());
+}
+
+/// Mixing up two recordings must not publish the wrong one.
+#[test]
+fn a_clearance_counts_only_for_its_recording() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = rig.record();
+    let (first, first_written) = rig.write(reservation, handoff);
+    let (reservation, handoff) = rig.record();
+    let (_second, second_written) = rig.write(reservation, handoff);
+    let clearance = rig
+        .selector
+        .clear_for_publication(first, first_written.outcome());
+    let clearance = clearance.unwrap();
+    let error = failure(second_written.publish(&clearance).finish());
+    assert!(error.contains("was for something else"), "{error}");
+    assert_failed(&rig, "take-000002.incomplete.h5");
+    complete(first_written.publish(&clearance).finish());
+}
+
+#[test]
+fn a_clearance_counts_only_for_its_outcome() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = rig.record();
+    let (slot, written) = rig.write(reservation, handoff);
+    rig.fault("the board lost its clock", 0);
+    let cleared = rig.selector.clear_for_publication(slot, written.outcome());
+    let Err(NotCleared::Changed { slot, outcome }) = cleared else {
+        panic!("{cleared:?}");
+    };
+    let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+    failure(written.publish(&clearance).finish());
+    assert_failed(&rig, INCOMPLETE);
+}
+
+/// The slot is free although the disk has not confirmed the name yet.
+#[test]
+fn images_are_released_before_anybody_waits_for_the_disk() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = rig.record();
+    let (slot, written) = rig.write(reservation, handoff);
+    assert_eq!(rig.retained(), 5);
+    let cleared = rig.selector.clear_for_publication(slot, written.outcome());
+    let clearance = cleared.unwrap();
+    let published = written.publish(&clearance);
+    assert_eq!(rig.retained(), 0);
+    assert!(rig.path("take-000001.h5").exists());
+    rig.selector.release(clearance).unwrap();
+    assert_send(&published);
+    complete(published.finish());
+}
+
+#[test]
+fn a_recording_that_is_given_up_keeps_its_temporary_name() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = rig.record();
+    let (slot, written): (_, Written) = rig.write(reservation, handoff);
+    assert_eq!(*written.outcome(), SegmentOutcome::Valid);
+    drop(written);
+    rig.selector.abandon(slot).unwrap();
+    assert_eq!(rig.files(), [INCOMPLETE.to_owned()].into());
+    let kept = Recording::open(&rig.path(INCOMPLETE)).unwrap();
+    assert!(matches!(kept.playback(), Playback::Unpublished(_)));
+}

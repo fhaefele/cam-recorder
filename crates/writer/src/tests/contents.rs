@@ -13,10 +13,10 @@ use cam_recorder_segments::{DamageKind, Handoff, Route, TriggerRequest};
 use super::rig::{Delivered, Rig, Setup, damage, hardware_id, sample};
 use crate::{CapturedImage, Publication, probe::Production};
 
-const ONE: CameraName = CameraName::Camera1;
-const THREE: CameraName = CameraName::Camera3;
+pub const ONE: CameraName = CameraName::Camera1;
+pub const THREE: CameraName = CameraName::Camera3;
 
-fn complete(publication: Publication) -> (WriterComplete, Recording) {
+pub fn complete(publication: Publication) -> (WriterComplete, Recording) {
     let Publication::Complete(event) = publication else {
         panic!("{publication:?}");
     };
@@ -24,7 +24,7 @@ fn complete(publication: Publication) -> (WriterComplete, Recording) {
     (event, recording)
 }
 
-fn incomplete(publication: Publication) -> (SegmentIncomplete, Recording) {
+pub fn incomplete(publication: Publication) -> (SegmentIncomplete, Recording) {
     let Publication::Incomplete(event) = publication else {
         panic!("{publication:?}");
     };
@@ -41,7 +41,12 @@ fn cause(event: &WriterComplete) -> &str {
 
 /// The groups whose images a camera has in the file.
 #[track_caller]
-fn assert_images(recording: &Recording, camera: CameraName, groups: &[u64], format: PixelFormat) {
+pub fn assert_images(
+    recording: &Recording,
+    camera: CameraName,
+    groups: &[u64],
+    format: PixelFormat,
+) {
     let id = hardware_id(camera);
     let mut cameras = recording.contents().cameras.iter();
     let index = cameras.position(|camera| camera.hardware_id.as_ref() == Some(&id));

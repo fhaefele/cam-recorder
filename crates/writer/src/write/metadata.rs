@@ -347,10 +347,12 @@ fn write_observations(group: &Group, frames: &[Frame<CapturedImage>]) -> Result<
     // stored as 0.
     let times: Vec<_> = transfers.iter().map(|time| time.unwrap_or(0)).collect();
     let available: Vec<_> = transfers.iter().map(Option::is_some).collect();
-    for name in ["device_timestamp", "raw_ticks"] {
-        let suffix = if name == "raw_ticks" { "" } else { "_ns" };
-        group.write(&format!("{name}{suffix}"), Column::Unsigned(&times))?;
-        group.write(&format!("{name}_available"), Column::Boolean(&available))?;
+    for (name, is_known) in [
+        ("device_timestamp_ns", "device_timestamp_available"),
+        ("raw_ticks", "raw_ticks_available"),
+    ] {
+        group.write(name, Column::Unsigned(&times))?;
+        group.write(is_known, Column::Boolean(&available))?;
     }
     let frequency = |time: &Option<u64>| time.map_or(f64::NAN, |_| TRANSFER_CLOCK_HZ);
     let frequencies: Vec<_> = transfers.iter().map(frequency).collect();

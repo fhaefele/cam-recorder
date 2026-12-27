@@ -215,6 +215,7 @@ dependencies = [
  "cam-recorder-timing",
  "hdf5-metno-sys",
  "libdeflater",
+ "proptest",
  "rust-hdf5",
  "rustix",
  "serde_json",

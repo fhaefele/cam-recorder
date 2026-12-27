@@ -243,7 +243,7 @@ impl Stored {
         compare_numbers(path, &dataset, expected)
     }
 
-    /// A column in which every text takes the same number of bytes.
+    /// A column in which every text takes as many bytes as the longest one.
     pub fn texts<'a>(
         &mut self,
         path: &str,
@@ -274,11 +274,10 @@ impl Stored {
             return Err(differs(path));
         }
         let bytes = dataset.read_raw_bytes()?;
-        if bytes
-            .chunks_exact(width)
-            .map(without_padding)
-            .eq(expected.map(str::as_bytes))
-        {
+        let mut longest = 1;
+        let expected = expected.inspect(|text| longest = longest.max(text.len()));
+        let rows = bytes.chunks_exact(width).map(without_padding);
+        if rows.eq(expected.map(str::as_bytes)) && width == longest {
             Ok(())
         } else {
             Err(differs(path))
@@ -369,9 +368,10 @@ impl Expected<'_> {
             Self::Boolean(value) => {
                 Flag::is_stored_as(kind) && is_one(1) && Flag::decode(bytes) == value.into()
             }
+            // An empty text has one byte, because there is no type without any.
             Self::Text(text) => {
                 matches!(kind, DatatypeMessage::FixedString { size, .. }
-                    if is_one(*size as usize))
+                    if *size as usize == text.len().max(1) && is_one(*size as usize))
                     && without_padding(bytes) == text.as_bytes()
             }
         }

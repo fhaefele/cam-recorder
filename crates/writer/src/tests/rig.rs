@@ -39,7 +39,7 @@ const FRAME_NS: u64 = 5_000_000;
 const TRANSFER_START_NS: u64 = 5_000_000_000_000;
 
 /// The cameras and settings of a session.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Setup {
     /// Slot, width and height.
     pub cameras: Vec<(CameraName, u64, u64)>,
@@ -125,7 +125,7 @@ fn session_record(setup: &Setup) -> SessionRecord {
 }
 
 /// What a camera delivers for a group.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Delivered {
     Image,
     /// The frame has this number instead of the expected one.
@@ -133,6 +133,13 @@ pub enum Delivered {
     Lost(Damage),
     /// The driver does not know when the lost frame was transferred.
     Untimed(Damage, Option<DeviceNanos>),
+    /// No frame at all, which ends the capture.
+    Nothing,
+}
+
+/// The number of the first frame that can be recorded.
+pub fn first_frame_id(camera: CameraName) -> u64 {
+    1000 * (1 + camera as u64)
 }
 
 pub fn damage(kind: DamageKind) -> Damage {
@@ -158,6 +165,8 @@ pub struct Rig {
     next_group: i64,
     /// Frame Triggers so far.
     pulses: u64,
+    /// How many of them each camera answered.
+    answered: Vec<u64>,
     clock: u64,
     _directory: tempfile::TempDir,
 }
@@ -194,7 +203,7 @@ impl Rig {
             window: SegmentWindow::new(setup.pre, setup.post).unwrap(),
             frame_rate: rate,
             cameras: vec![timing; setup.cameras.len()],
-            baseline: counts(0, setup.cameras.len()),
+            baseline: counts(0, &vec![0; setup.cameras.len()]),
             baseline_read: HostNanos(HOST_START_NS),
         };
         let armed = HostNanos(HOST_START_NS);
@@ -211,6 +220,7 @@ impl Rig {
             images: Box::new(distinct_samples),
             next_group: -settling,
             pulses: 0,
+            answered: vec![0; setup.cameras.len()],
             clock: HOST_START_NS,
             setup,
             _directory: directory,
@@ -251,7 +261,10 @@ impl Rig {
         let cameras = self.setup.cameras.iter().zip(0..);
         let frames = cameras.map(|(&(camera, ..), place)| {
             let delivered = deliver(camera);
-            let expected = 1000 * (1 + camera as i64) + index;
+            if let Delivered::Nothing = delivered {
+                return None;
+            }
+            let expected = first_frame_id(camera).cast_signed() + index;
             let transferred = TRANSFER_START_NS + elapsed + place * 7;
             Some(Frame {
                 frame_id: match delivered {
@@ -265,14 +278,18 @@ impl Rig {
                 received_ns: HostNanos(received + place * 11),
                 image: match delivered {
                     Delivered::Lost(damage) | Delivered::Untimed(damage, _) => Err(damage),
-                    _ => Ok(CapturedImage {
+                    Delivered::Image | Delivered::Numbered(_) => Ok(CapturedImage {
                         image: lease.camera_image(camera).unwrap(),
                         acquisition_latency_ns: 70 + self.pulses + place,
                     }),
+                    Delivered::Nothing => unreachable!(),
                 },
             })
         });
-        let frames = frames.collect();
+        let frames: Vec<_> = frames.collect();
+        for (answered, frame) in self.answered.iter_mut().zip(&frames) {
+            *answered += u64::from(frame.is_some());
+        }
         let group = Group {
             capture: CAPTURE,
             frames,
@@ -372,21 +389,29 @@ impl Rig {
         reservation
     }
 
-    /// Ends an open capture early.
-    pub fn stop_capture(&mut self) {
+    /// Finds out that something was wrong since the group `first`.
+    pub fn fault(&mut self, reason: &str, first: u64) {
         let fault = Fault {
-            reason: "the cable was pulled out".into(),
+            reason: reason.into(),
             evidence: FaultEvidence::AcquisitionError {
                 error_type: cam_recorder_events::ErrorType::Acquisition,
             },
         };
-        let group = self.selector.received_groups();
-        let known = self.selector.fault(CAPTURE, fault, group, AfterFault::Stop);
-        assert!(known.unwrap());
-        // The pulses stop, and the counts prove the groups so far.
+        let is_new = self.selector.fault(CAPTURE, fault, first, AfterFault::Stop);
+        assert!(is_new.unwrap());
+    }
+
+    /// Ends an open capture early.
+    pub fn stop_capture(&mut self) {
+        self.fault("the cable was pulled out", self.selector.received_groups());
+        self.end();
+    }
+
+    /// Stops the pulses. The counts of the end prove the groups so far.
+    pub fn end(&mut self) {
         let now = HostNanos(HOST_START_NS + self.pulses * PERIOD_NS - 1000);
         self.selector.stop_generator(now, || ());
-        let end = counts(self.pulses, self.setup.cameras.len());
+        let end = counts(self.pulses, &self.answered);
         let read = HostNanos(now.0 + 2 * PERIOD_NS);
         self.selector.end_acquisition(Ok(end), read).unwrap();
     }
@@ -426,6 +451,18 @@ impl Rig {
         let session = Arc::clone(&self.session);
         let written = write_segment_with(reservation, segment, provisional_outcome, session, probe);
         self.publish(slot, written)
+    }
+
+    /// The part of [`store_handoff`](Self::store_handoff) that takes long.
+    pub fn write(
+        &self,
+        reservation: SegmentReservation,
+        handoff: Handoff<CapturedImage>,
+    ) -> (Slot, Written) {
+        let session = Arc::clone(&self.session);
+        let (segment, outcome) = (handoff.segment, handoff.provisional_outcome);
+        let written = crate::write_segment(reservation, segment, outcome, session);
+        (handoff.slot, written.unwrap())
     }
 
     pub fn publish(
@@ -483,16 +520,16 @@ impl Rig {
     }
 }
 
-/// All cameras answered each of these pulses.
-fn counts(pulses: u64, cameras: usize) -> QuietBoundary {
-    let delivered = || CameraDeliveries {
-        received: pulses,
+fn counts(pulses: u64, answered: &[u64]) -> QuietBoundary {
+    let answered = answered.iter();
+    let cameras = answered.map(|&received| CameraDeliveries {
+        received,
         queued: 0,
-    };
+    });
     let reading = BoundaryReading {
         capture: CAPTURE,
         pulse_count: pulses % 65_536,
-        cameras: iter::repeat_with(delivered).take(cameras).collect(),
+        cameras: cameras.collect(),
     };
     QuietBoundary::settled(&reading, reading.clone()).unwrap()
 }
