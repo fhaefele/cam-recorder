@@ -1,7 +1,9 @@
 //! The command owns the board lock, terminal and log around a recording session.
 
 use super::{
+    budget::RecoveryBudget,
     log::Log,
+    recovery::Recovery,
     startup::{self, Space},
 };
 use crate::{
@@ -150,7 +152,6 @@ pub(crate) fn record(
         run_directory: run.path().display().to_string(),
     }));
     log.emit(space.event());
-    let recovery = loaded.session.settings().recording.auto_recovery;
     // Retain the last evidence across an unwind, even after capture and before
     // the session has produced its summary.
     let mut outputs = Outputs::Untouched;
@@ -187,13 +188,7 @@ pub(crate) fn record(
             (None, Err(error))
         }
         Ok(report) => {
-            let finished = outcome(
-                report.outcome,
-                &mut log,
-                &controls,
-                report.run.as_ref(),
-                recovery,
-            );
+            let finished = outcome(report.outcome, &mut log, &controls, report.run.as_ref());
             (report.run, finished)
         }
     };
@@ -222,7 +217,7 @@ fn the_recorder_names_a_panic_only_once() {
     );
 }
 
-fn unsafe_outputs(message: String) -> EventBody {
+pub(super) fn unsafe_outputs(message: String) -> EventBody {
     EventBody::CleanupFailure(CleanupFailure {
         stage: CleanupStage::HardwareClose,
         error_type: ErrorType::Hardware,
@@ -235,7 +230,6 @@ fn outcome(
     log: &mut Log<'_>,
     controls: &Controls<'_>,
     run: Option<&RunDirectory>,
-    recovery: bool,
 ) -> Result<FinishedSession> {
     for notice in outcome.notices {
         log.notice(notice);
@@ -268,11 +262,6 @@ fn outcome(
             sentence(&mut reason, &format!("Unfinished recording: {path}"));
         }
     }
-    if recovery && kind == RecordProblem::Acquisition {
-        let notice = "Automatic recovery is not available. The session ended at the fault.";
-        log.notice(notice);
-        sentence(&mut reason, notice);
-    }
     Err(RecordError::new(kind, reason))
 }
 
@@ -296,9 +285,9 @@ fn capture(
     controls.check()?;
     let mut process = supervisor.start().map_err(hardware)?;
     controls.check()?;
-    process
-        .open(OpenRequest::from(loaded.session.settings()))
-        .map_err(hardware)?;
+    let request = OpenRequest::from(loaded.session.settings());
+    let budget = RecoveryBudget::new(MonotonicNanos::now().0);
+    process.open(request).map_err(hardware)?;
     *outputs = Outputs::Unknown;
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
@@ -317,12 +306,21 @@ fn capture(
             return Err(error);
         }
     };
-    let ready = prepare(&mut process, loaded, run, opened, pool, controls, log);
+    let ready = prepare(
+        &mut process,
+        loaded.clone(),
+        run,
+        opened,
+        pool,
+        controls,
+        log,
+    );
     let Ready {
         run,
         plan,
         events,
         binding,
+        facts,
     } = match ready {
         Ok(ready) => ready,
         Err(error) => {
@@ -333,6 +331,7 @@ fn capture(
         }
     };
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
+    session.enable_recovery();
     for event in events {
         session.announce(event);
     }
@@ -351,16 +350,14 @@ fn capture(
         }
     };
     let ended = session.capture_with_signals(process, &controls.inputs, controls.signals);
-    *outputs = ended.process.outputs;
-    let cleanup = supervisor.settle();
-    // The operator may need to switch something off even while writers are stuck.
-    if let Some(message) = cleanup.and_then(problem) {
-        session.announce(unsafe_outputs(message));
-    }
+    let mut recovery = Recovery {
+        budget,
+        loaded,
+        facts,
+    };
+    recovery.run(&mut session, supervisor, controls, outputs, ended);
     let mut wait = Saving::default();
-    let report = session.finish_until(&ended, cleanup, |log, count| {
-        wait.give_up(log, count, controls)
-    });
+    let report = session.finish_retired_until(|log, count| wait.give_up(log, count, controls));
     // Keyboard also restores the terminal on unwind, with the same time limit.
     if let Some(keyboard) = keyboard
         && let Err(error) = keyboard.close()
@@ -370,11 +367,6 @@ fn capture(
             error_type: ErrorType::Io,
             message: error_text(&error),
         }));
-    }
-    log.end(&ended.process, report.outcome.problem.is_some());
-    if let Some(end) = cleanup {
-        log.status
-            .camera_output(&end.output.text, !end.outputs_are_safe());
     }
     Ok(report)
 }
@@ -428,6 +420,7 @@ struct Ready {
     plan: Plan,
     events: Vec<EventBody>,
     binding: Option<KeyboardBinding>,
+    facts: startup::Facts,
 }
 
 fn prepare(
@@ -452,7 +445,12 @@ fn prepare(
         log.notice(warning);
     }
     process.hand_over(pool).map_err(hardware)?;
-    let (run, plan, events) = controls.step("save-settings", move || {
+    let startup::Saved {
+        run,
+        plan,
+        events,
+        facts,
+    } = controls.step("save-settings", move || {
         startup::save(run, loaded, opened, applied)
     })?;
     Ok(Ready {
@@ -460,6 +458,7 @@ fn prepare(
         plan,
         events,
         binding,
+        facts,
     })
 }
 
