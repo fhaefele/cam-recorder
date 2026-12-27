@@ -14,6 +14,8 @@ use crate::{
 /// Between two images a camera also needs time that does not depend on the height of
 /// the region. The cameras that were measured need as long as for 268 more rows.
 const EXTRA_ROWS: f64 = 280.0;
+/// The time that the measured cameras need after an exposure before the next one is 263 us.
+const AFTER_EXPOSURE_US: f64 = 270.0;
 
 /// What a camera reports for exactly the settings that it has.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -189,7 +191,7 @@ pub fn check_rate(
                 ranges.exposure_time_us.at_most(longest_us, 1.0)
             });
         collect(&mut shorter, *name, exposure);
-        let region = (region_is_the_reason && exposure_us < period_us)
+        let region = (region_is_the_reason && exposure_us + AFTER_EXPOSURE_US <= period_us)
             .then_some(ranges)
             .flatten()
             .and_then(|ranges| {
