@@ -4,7 +4,7 @@ use cam_recorder_events::HostNanos;
 
 use crate::{
     CameraTiming, Contradiction, Delivery, FrameRate,
-    pace::AlreadyShown,
+    pace::{AlreadyShown, compare_exactly},
     pairing::saturate,
     tolerances::{COUNTER_SPREAD_NS, at_least, signed_ns},
 };
@@ -167,6 +167,17 @@ impl NextPulse {
             ..self
         }
     }
+
+    /// The one of both after which later pulses come later. `later` is from a later reading.
+    fn stricter(self, rate: FrameRate, later: Self) -> Self {
+        let elapsed = compare_exactly(
+            later.not_before_ns - self.not_before_ns,
+            (1, 1),
+            later.number - self.number,
+            rate.shortest_period_ns(),
+        );
+        if elapsed.is_ge() { later } else { self }
+    }
 }
 
 impl RunningComparison {
@@ -293,8 +304,10 @@ impl RunningComparison {
             }
             Some(last) => {
                 // This pulse has come since, so it came after that reading.
-                let known_ns = self.not_before_ns(last.number);
-                self.next_pulse = Some(last.not_before(known_ns.unwrap_or(last.not_before_ns)));
+                self.next_pulse = Some(match self.next_pulse {
+                    Some(known) => known.stricter(self.rate, last),
+                    None => last,
+                });
                 self.compare();
             }
             None => {}

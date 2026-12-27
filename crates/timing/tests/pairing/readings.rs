@@ -25,6 +25,10 @@ enum Tale {
     TooFast(usize, i64),
     /// This many pulses more, but this many ns after the next one must have come.
     TooSlow(usize, i64),
+    /// So often one pulse more after the shortest tolerated period and this many ns.
+    Fastest(usize, i64),
+    /// The same after the longest one.
+    Slowest(usize, i64),
 }
 
 #[derive(Clone, Debug)]
@@ -38,8 +42,10 @@ fn tale() -> impl Strategy<Value = Tale> {
     prop_oneof![
         (0.0..2.0_f64).prop_map(Tale::Nothing),
         (1..4_usize, 0.0..4.0_f64).prop_map(|(pulses, wait)| Tale::More(pulses, wait)),
-        (pulses(), 20..60_i64).prop_map(|(pulses, ns)| Tale::TooFast(pulses, ns)),
-        (pulses(), 20..60_i64).prop_map(|(pulses, ns)| Tale::TooSlow(pulses, ns)),
+        (pulses(), -40..60_i64).prop_map(|(pulses, ns)| Tale::TooFast(pulses, ns)),
+        (pulses(), -40..60_i64).prop_map(|(pulses, ns)| Tale::TooSlow(pulses, ns)),
+        (1..30_usize, -1..=1_i64).prop_map(|(times, ns)| Tale::Fastest(times, ns)),
+        (1..30_usize, -1..=1_i64).prop_map(|(times, ns)| Tale::Slowest(times, ns)),
     ]
 }
 
@@ -66,18 +72,26 @@ fn readings(
     let mut told = true_until;
     let mut now = shown[true_until - 1].max(readings.last().map_or(0, |last| last.began));
     for tale in tales {
-        let (more, wait) = match tale {
-            Tale::Nothing(wait) => (0, ns(wait)),
-            Tale::More(more, wait) => (more, ns(wait)),
-            Tale::TooFast(more, ns) => (more, soonest(hz, more) - ns),
-            Tale::TooSlow(more, ns) => (more, latest(hz, more) + ns),
+        let (times, more, wait) = match tale {
+            Tale::Nothing(wait) => (1, 0, ns(wait)),
+            Tale::More(more, wait) => (1, more, ns(wait)),
+            Tale::TooFast(more, ns) => (1, more, soonest(hz, more) - ns),
+            Tale::TooSlow(more, ns) => (1, more, latest(hz, more) + ns),
+            Tale::Fastest(times, ns) => {
+                (times, 1, 8 * 5_000 * 1_000_000_000 / (9 * hz * 5_001) + ns)
+            }
+            Tale::Slowest(times, ns) => {
+                (times, 1, 8 * 5_000 * 1_000_000_000 / (7 * hz * 4_999) + ns)
+            }
         };
-        told += more;
-        now += wait.max(0);
-        readings.push(Reading {
-            told: Some(told),
-            ..Reading::at(now)
-        });
+        for _ in 0..times {
+            told += more;
+            now += wait.max(0);
+            readings.push(Reading {
+                told: Some(told),
+                ..Reading::at(now)
+            });
+        }
     }
     readings
 }

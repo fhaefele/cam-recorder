@@ -1543,6 +1543,39 @@ fn fast_rises_add_up_to_an_error() {
     );
 }
 
+/// Every reading comes one pulse and the longest tolerated time after the one before, or less
+/// than 1 ns later. So the first one is the strictest, and only it shows the stop.
+#[test]
+fn rounding_does_not_hide_a_stop() {
+    let mut camera = Camera::steady(37);
+    (camera.exposure_us, camera.readout_us) = (1000.0, 500.0);
+    let late = camera.clone().delayed(0, vec![5 * MS; 37]);
+    let mut rig = Rig::at(200.0, vec![late, camera.skipping(&[0])]);
+    let readings = (0..6).map(|i| Reading::at(150_100_000 + i * 5_715_432));
+    rig.host.readings = Some(readings.collect());
+    let (mut run, _, _) = play(&rig);
+    run.read(&Reading::at(190_119_446), 37);
+    run.read(&Reading::at(195_834_874), 38);
+    assert!(rig.is_torn(35));
+    assert_eq!(judge(35..36, &run), SegmentProof::Open);
+}
+
+/// The same for the shortest tolerated time.
+#[test]
+fn rounding_does_not_weaken_the_upper_limit() {
+    let mut run = without_readings(Rig::at(200.0, vec![Camera::steady(40)])).begin();
+    for i in 0..8 {
+        run.read(&Reading::at(154_900_000 + i * 4_443_554), 31 + i as usize);
+    }
+    assert_eq!(
+        run.try_to_read(&Reading::at(190_439_545), 40),
+        Err(PulseCountError::TooManyPulses {
+            pulses: 2,
+            possible: 1,
+        })
+    );
+}
+
 #[test]
 fn a_group_passed_on_late_still_contradicts_a_reading() {
     let mut rig = Rig::at(200.0, vec![Camera::steady(30); 2]);
