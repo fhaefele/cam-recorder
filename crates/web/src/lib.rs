@@ -16,4 +16,6 @@ pub use packet::{MAX_PARTS, PacketTooLarge, packet};
 pub use page::{HTML, SCRIPT, STYLE, SVG, file, shared_file};
 pub use request::{Method, Query, Request};
 pub use response::{Piece, Response};
-pub use server::{RunningServer, Server};
+#[cfg(unix)]
+pub use server::RunningServer;
+pub use server::Server;

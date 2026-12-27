@@ -170,6 +170,7 @@ fn a_request_that_never_ends_loses_its_connection() {
     assert!(start.elapsed() < Duration::from_secs(10));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_server_stops_in_time_whatever_its_connections_do() {
     let held = Arc::new(());
@@ -195,6 +196,7 @@ fn a_server_stops_in_time_whatever_its_connections_do() {
     assert!(Server::bind(port).is_ok(), "the port is free");
 }
 
+#[cfg(unix)]
 #[test]
 fn an_answer_on_its_way_arrives_before_the_server_stops() {
     let gate = Arc::new(Gate::default());
@@ -214,6 +216,7 @@ fn an_answer_on_its_way_arrives_before_the_server_stops() {
     opening.join().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_request_without_an_end_does_not_hold_up_the_stop() {
     let gate = Arc::new(Gate::default());

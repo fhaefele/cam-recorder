@@ -5,7 +5,7 @@ use crate::{
 use std::{
     collections::BTreeMap,
     io,
-    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
@@ -15,6 +15,7 @@ use std::{
 /// A browser opens up to six connections per page.
 const MAX_CONNECTIONS: usize = 32;
 /// How long [`RunningServer::stop`] waits after it has cut all connections.
+#[cfg(unix)]
 const CUT_TIME: Duration = Duration::from_millis(500);
 
 /// An HTTP server for browsers on this machine.
@@ -57,6 +58,10 @@ impl Server {
 
     /// Like [`Self::serve`], but on threads of its own and until it is stopped.
     /// The threads have the priority of the calling one.
+    ///
+    /// Only on Unix, because Windows does not reliably end a read or write that waits
+    /// when [`RunningServer::stop`] cuts its connection.
+    #[cfg(unix)]
     pub fn start(
         self,
         answer: impl Fn(&Request) -> Response + Send + Sync + 'static,
@@ -112,11 +117,13 @@ impl Server {
 }
 
 /// A server that answers requests in the background, also if this is dropped.
+#[cfg(unix)]
 pub struct RunningServer {
     port: u16,
     connections: Arc<Connections>,
 }
 
+#[cfg(unix)]
 impl RunningServer {
     /// Frees the port and ends all connections. Answers on their way have the
     /// time `grace` to arrive, then they are cut.
@@ -132,7 +139,7 @@ impl RunningServer {
             return true;
         }
         for stream in self.connections.lock().open.values() {
-            let _ = stream.shutdown(Shutdown::Both);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         self.connections.wait_for_end(CUT_TIME / 2)
     }
@@ -176,6 +183,7 @@ struct Connections {
 
 #[derive(Default)]
 struct State {
+    #[cfg(unix)]
     is_accepting: bool,
     is_stopping: bool,
     last_id: u64,
@@ -188,6 +196,7 @@ impl Connections {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(unix)]
     fn wait_for_end(&self, limit: Duration) -> bool {
         let is_active = |state: &mut State| state.is_accepting || !state.open.is_empty();
         let result = self
