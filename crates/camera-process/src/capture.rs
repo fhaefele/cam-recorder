@@ -349,7 +349,11 @@ impl<C: Cameras> Capture<C> {
         }
         // The outstanding call could still hold an image or fail. Join it and
         // check the driver again while the acquisition is still open.
-        self.context.shared.outputs.turn_off(Output::Pulses)?;
+        self.context
+            .shared
+            .outputs
+            .turn_off(Output::Pulses)
+            .map_err(|failure| failure.error)?;
         self.end_delivery();
         if self.has_image(Duration::ZERO)?
             || earlier.pulse_count != Ok(self.context.cameras.pulse_count()?)
