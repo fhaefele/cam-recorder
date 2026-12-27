@@ -302,7 +302,8 @@ impl Run {
             }
             EventBody::RecoveryAcquisitionStopped(stopped) => {
                 let is_due = self.recovery == Recovery::Started && self.cameras == Cameras::Stopped;
-                let is_safe = has_stopped(stopped);
+                let is_safe = has_stopped(stopped)
+                    && (!self.tuning.unlocked() || stopped.outstanding_segments == 0);
                 self.recover(is_due && is_safe, Recovery::Closed, ENDLESS)
             }
             EventBody::RecoveryRestarting(restart) => {
@@ -321,7 +322,8 @@ impl Run {
                 fits(self.is_recovering)
             }
             EventBody::RecoveryHistoryReady(ready) => {
-                let has_history = self.has_history(ready.pre_trigger_frames);
+                let has_history =
+                    self.has_history(ready.pre_trigger_frames) && self.tuning.recovery_ready();
                 // Another thread can report the next fault before it.
                 if self.recovery == Recovery::Fault {
                     return fits(has_history);

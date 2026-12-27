@@ -307,8 +307,15 @@ impl Recorder {
         fault.remove("capture_acquisition_index");
     }
 
+    fn outstanding(&self) -> u64 {
+        self.accepted.saturating_sub(self.summary.accepted())
+    }
+
     pub fn restart(&mut self) {
-        self.emit("recovery-acquisition-stopped", json!({}));
+        self.emit(
+            "recovery-acquisition-stopped",
+            json!({"outstanding_segments": self.outstanding()}),
+        );
         let next = json!({"next_acquisition_index": self.acquisition + 1});
         self.emit("recovery-restarting", next);
         self.acquisition += 1;
@@ -350,6 +357,7 @@ impl Recorder {
         if !has_failed {
             stopped = json!({"integrity_faults": [], "observation_losses": 0});
         }
+        stopped["outstanding_segments"] = self.outstanding().into();
         self.emit("acquisition-stopped", stopped);
     }
 

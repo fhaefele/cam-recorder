@@ -151,7 +151,9 @@ impl Tuning {
             Phase::Restarting(restart) => Some(restart),
             Phase::Failed => return false,
             Phase::Refused if cameras == Cameras::Opening => return false,
-            Phase::Applied | Phase::Refused => Some(Restart::StayUnlocked),
+            // After a recovery marker, the new startup also needs hardware
+            // and route confirmation before it can have a usable history.
+            Phase::Applied | Phase::Refused | Phase::Drained => Some(Restart::StayUnlocked),
             _ => None,
         };
         if let Some(restart) = restart {
@@ -228,12 +230,11 @@ impl Tuning {
     }
 
     pub fn stop(&mut self, cameras: Cameras, stopped: &AcquisitionStopped) -> Result<(), Conflict> {
-        self.clean_stop = stopped.frame_triggers_stopped == Some(true)
-            && !stopped.trigger_eligible
-            && stopped.outstanding_segments == 0
-            && cameras != Cameras::Stopped;
+        let drained = !stopped.trigger_eligible && stopped.outstanding_segments == 0;
+        self.clean_stop =
+            stopped.frame_triggers_stopped == Some(true) && drained && cameras != Cameras::Stopped;
         if self.unlocked() {
-            fits(cameras != Cameras::Stopped && self.phase != Phase::Applied)?;
+            fits(drained && cameras != Cameras::Stopped && self.phase != Phase::Applied)?;
         }
         Ok(())
     }
@@ -242,10 +243,18 @@ impl Tuning {
         // Fresh hardware facts during recovery belong to the unchanged revision.
         // On return a Lock still needs a clean restart and fresh history.
         if self.unlocked() {
-            fits(self.phase != Phase::Applied)?;
+            // A second fault cannot erase missing startup evidence.
+            fits(!matches!(
+                self.phase,
+                Phase::Applied | Phase::Started(_) | Phase::Hardware(_)
+            ))?;
             self.phase = Phase::Drained;
         }
         Ok(())
+    }
+
+    pub fn recovery_ready(&self) -> bool {
+        !self.unlocked() || self.phase == Phase::Drained
     }
 
     pub fn can_end(&self) -> bool {

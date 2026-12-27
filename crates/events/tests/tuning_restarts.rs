@@ -24,7 +24,6 @@ fn unlocked() -> Recorder {
 
 fn restart(run: &mut Recorder) {
     run.close(false);
-    run.events.last_mut().unwrap()["outstanding_segments"] = json!(0);
     run.emit(
         "tuning-restarting",
         json!({"next_acquisition_index": run.acquisition + 1}),
@@ -171,17 +170,21 @@ fn a_failed_open_has_no_startup_and_any_use_of_the_cameras_needs_a_stop() {
     }
 }
 
+fn recover_unlocked(run: &mut Recorder) {
+    run.fail();
+    run.restart();
+    start(run);
+    run.emit("recovery-history-ready", run.history());
+    let mut complete = run.history();
+    complete["trigger_eligible"] = json!(false);
+    complete["trigger_gate_open"] = json!(false);
+    run.emit("recovery-complete", complete);
+}
+
 #[test]
 fn a_fault_during_tuning_needs_recovery_that_returns_disarmed() {
     let mut run = unlocked();
-    run.fail();
-    run.restart();
-    run.emit_startup();
-    run.emit("recovery-history-ready", run.history());
-    run.emit(
-        "recovery-complete",
-        json!({"trigger_eligible": false, "trigger_gate_open": false, "pre_trigger_frames": 50}),
-    );
+    recover_unlocked(&mut run);
     restart(&mut run);
     start(&mut run);
     run.emit("tuning-locked", run.history());
@@ -196,6 +199,86 @@ fn a_fault_during_tuning_needs_recovery_that_returns_disarmed() {
     start(&mut run);
     run.emit("tuning-locked", run.history());
     verify(&run.stop().events, None);
+}
+
+#[test]
+fn unlocked_stops_cannot_claim_eligibility_or_outstanding_work() {
+    let mut run = unlocked();
+    recover_unlocked(&mut run);
+    let run = run.stop();
+    verify(&run.events, Some(Outcome::Ok));
+    for (index, event) in run.events.iter().enumerate() {
+        let acquisition = event["event"] == "acquisition-stopped";
+        if acquisition || event["event"] == "recovery-acquisition-stopped" {
+            assert_eq!(event["outstanding_segments"], 0);
+            let mut lines = run.events.clone();
+            lines[index]["outstanding_segments"] = json!(1);
+            verify(&lines, None);
+            if acquisition {
+                let mut lines = run.events.clone();
+                lines[index]["trigger_eligible"] = json!(true);
+                verify(&lines, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_locked_recovery_can_still_finish_a_writer_without_new_route_reports() {
+    for explicit in [false, true] {
+        let mut run = if explicit {
+            let mut run = unlocked();
+            restart(&mut run);
+            start(&mut run);
+            run.emit("tuning-locked", run.history());
+            run
+        } else {
+            let mut run = Recorder::new();
+            run.open();
+            run
+        };
+        run.accept();
+        run.capture(true);
+        run.fail();
+        run.restart();
+        for name in ["acquisition-stopped", "recovery-acquisition-stopped"] {
+            assert_eq!(run.last(name)["outstanding_segments"], 1);
+        }
+        run.finish(None);
+        run.emit_startup();
+        run.emit("recovery-history-ready", run.history());
+        run.emit("recovery-complete", run.history());
+        verify(&run.stop().events, Some(Outcome::Ok));
+    }
+}
+
+#[test]
+fn recovery_cannot_skip_or_erase_hardware_and_route_confirmation_while_unlocked() {
+    let mut run = applied();
+    recover_unlocked(&mut run);
+    let run = run.stop();
+    verify(&run.events, Some(Outcome::Ok));
+    // Acquisition 2 is the interrupted Apply, acquisition 3 the recovery.
+    for acquisition in [2, 3] {
+        for missing in [
+            ["hardware-configuration", "acknowledgement-startup"].as_slice(),
+            &["acknowledgement-startup"],
+            &["hardware-configuration"],
+        ] {
+            let mut lines = run.events.clone();
+            lines.retain(|line| {
+                line["acquisition_index"] != acquisition
+                    || !missing.contains(&line["event"].as_str().unwrap())
+            });
+            verify(&lines, None);
+        }
+    }
+    let mut late = run.events.clone();
+    late.swap(
+        run.place("acknowledgement-startup"),
+        run.place("recovery-history-ready"),
+    );
+    verify(&late, None);
 }
 
 #[test]
