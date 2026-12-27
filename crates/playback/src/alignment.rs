@@ -19,8 +19,9 @@
 //!    level. Skipped pulses cannot lower the level, so the first image was
 //!    delayed.
 //! 2. After the level has risen, an image is *undecided* until enough images
-//!    have stayed on the new level. Without them, a delay that lasts until the
-//!    end of the recording looks the same. At 200 Hz seven images are enough.
+//!    have stayed on the new level, all without a gap in the frame numbers.
+//!    Without them, a delay that lasts until the end of the recording looks the
+//!    same. It takes one image and three more for every 100 Hz, so 7 at 200 Hz.
 //! 3. The remaining images are *steady*. Together they show the phase of the
 //!    pulses, and a steady image that fits this phase is an *anchor*: its pulse
 //!    is known. A level that has not risen by whole periods does not fit.
@@ -44,7 +45,7 @@
 //!   latest,
 //! - a delayed camera comes closer to its pulses by at least a hundredth of a
 //!   period with every frame until the delay is over, or by a twentieth in a
-//!   recording of fewer than 12 frames,
+//!   recording that has fewer frames than step 2 needs,
 //! - it skips no pulse between the start of a delay of half a period or more and
 //!   the first frame with a time that is on time again, and
 //! - the pulse rate is within 200 ppm of the configured one.

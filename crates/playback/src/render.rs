@@ -10,26 +10,34 @@ use std::{
 };
 
 /// Answers with images that exist at the same time, from reading the samples
-/// until the browser has taken the files. Each can hold about 9 bytes per pixel:
-/// 180 MB for four cameras with 2448 x 2048 pixels, and never more than 400 MB.
+/// until the browser has taken the files.
 const MAX_ANSWERS: usize = 4;
+/// Their memory together. The largest recording needs almost all of it for one
+/// answer.
+const MAX_BYTES: u64 = 900_000_000;
+/// The most that was measured, for noise with 12 bits. It includes what the
+/// allocator keeps.
+const BYTES_PER_PIXEL: u64 = 12;
+const ADJUSTED_BYTES_PER_PIXEL: u64 = 19;
 /// How long a request waits for its turn.
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
-/// The images of all cameras at one position as PNG files, or nothing if one of
-/// them cannot be read. `reductions` has one for each camera. Each camera has its
-/// own thread.
+/// The images of all cameras at one position as PNG files, or why one cannot be
+/// read. `reductions` has one for each camera. Each camera has its own thread.
 pub(crate) fn images(
     clip: &Clip,
     cells: &[Cell],
     settings: &Settings,
     reductions: &[Reduction],
-) -> Result<Vec<Option<Vec<u8>>>, String> {
+) -> Vec<Result<Option<Vec<u8>>, String>> {
     let render = |(camera, cell): (usize, &Cell)| {
         let Cell::Image(image) = *cell else {
             return Ok(None);
         };
-        let samples = clip.read_image(camera, image)?;
+        // The page counts positions from 1, so it is said what this counts.
+        let samples = clip.read_image(camera, image).map_err(|problem| {
+            format!("stored image {image}, counted from 0, cannot be read: {problem}")
+        })?;
         let reduction = reductions[camera];
         let camera = &clip.cameras()[camera];
         let image = Image {
@@ -45,7 +53,7 @@ pub(crate) fn images(
         };
         Ok(Some(png(&image, settings, reduction)))
     };
-    let results: Vec<Result<_, String>> = thread::scope(|scope| {
+    thread::scope(|scope| {
         let threads: Vec<_> = cells
             .iter()
             .enumerate()
@@ -61,42 +69,79 @@ pub(crate) fn images(
             Err(error) => Err(format!("cannot start a thread: {error}")),
         });
         results.collect()
-    });
-    let results = clip.cameras().iter().zip(results);
-    results
-        .map(|(camera, result)| result.map_err(|problem| format!("{}: {problem}", camera.name)))
-        .collect()
+    })
+}
+
+/// How much memory an answer with the images of all cameras needs at most.
+pub(crate) fn needed_bytes(clip: &Clip, settings: &Settings) -> u64 {
+    let pixels = clip
+        .cameras()
+        .iter()
+        .map(|camera| camera.width * camera.height);
+    let is_adjusted = *settings != Settings::default();
+    let each = if is_adjusted {
+        ADJUSTED_BYTES_PER_PIXEL
+    } else {
+        BYTES_PER_PIXEL
+    };
+    pixels.sum::<u64>() * each
 }
 
 /// Limits the memory of all answers together.
 #[derive(Default)]
 pub(crate) struct Turns {
-    taken: Mutex<usize>,
+    taken: Mutex<Taken>,
     freed: Condvar,
 }
 
+#[derive(Default)]
+struct Taken {
+    answers: usize,
+    bytes: u64,
+}
+
 /// The right to hold the images of one answer.
-pub(crate) struct Turn(Arc<Turns>);
+pub(crate) struct Turn {
+    turns: Arc<Turns>,
+    bytes: u64,
+}
 
 impl Turns {
-    /// Nothing if all are taken for too long. The browser can ask again.
-    pub(crate) fn take(self: &Arc<Self>) -> Option<Turn> {
+    /// Nothing if the others need too much for too long. The browser can ask
+    /// again. A single answer always gets its turn.
+    pub(crate) fn take(self: &Arc<Self>, bytes: u64) -> Option<Turn> {
+        let is_full = |taken: &mut Taken| {
+            let is_too_much = taken.answers > 0 && taken.bytes + bytes > MAX_BYTES;
+            is_too_much || taken.answers == MAX_ANSWERS
+        };
         let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut taken, _) = self
             .freed
-            .wait_timeout_while(taken, LONGEST_WAIT, |taken| *taken == MAX_ANSWERS)
+            .wait_timeout_while(taken, LONGEST_WAIT, is_full)
             .unwrap_or_else(PoisonError::into_inner);
-        (*taken < MAX_ANSWERS).then(|| {
-            *taken += 1;
-            Turn(Arc::clone(self))
+        if is_full(&mut taken) {
+            return None;
+        }
+        taken.answers += 1;
+        taken.bytes += bytes;
+        Some(Turn {
+            turns: Arc::clone(self),
+            bytes,
         })
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        *self.0.taken.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        self.0.freed.notify_one();
+        let mut taken = self
+            .turns
+            .taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        taken.answers -= 1;
+        taken.bytes -= self.bytes;
+        // Another one may need less than the first that waits.
+        self.turns.freed.notify_all();
     }
 }
 
@@ -107,13 +152,24 @@ mod tests {
     #[test]
     fn a_turn_that_ends_goes_to_one_that_waits() {
         let turns = Arc::new(Turns::default());
-        let mut taken: Vec<_> = (0..MAX_ANSWERS).map(|_| turns.take().unwrap()).collect();
-        assert!(turns.take().is_none());
+        let mut taken: Vec<_> = (0..MAX_ANSWERS).map(|_| turns.take(1).unwrap()).collect();
+        assert!(turns.take(1).is_none());
         thread::scope(|scope| {
-            let waiting = scope.spawn(|| turns.take().is_some());
+            let waiting = scope.spawn(|| turns.take(1).is_some());
             thread::sleep(Duration::from_millis(50));
             taken.pop();
             assert!(waiting.join().unwrap());
         });
+    }
+
+    #[test]
+    fn large_answers_have_fewer_turns() {
+        let turns = Arc::new(Turns::default());
+        let large = turns.take(MAX_BYTES / 2 + 1).unwrap();
+        assert!(turns.take(MAX_BYTES / 2).is_none());
+        assert!(turns.take(MAX_BYTES / 3).is_some());
+        drop(large);
+        // It would never come otherwise.
+        assert!(turns.take(2 * MAX_BYTES).is_some());
     }
 }

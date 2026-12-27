@@ -183,10 +183,9 @@ fn a_replaced_recording_goes_on_while_it_is_open_and_the_new_one_has_its_own_id(
     wait_until("another file is ready", || browser.ids("b.h5").len() == 1);
     let other = browser.ids("b.h5").remove(0);
     assert_eq!(shade(&browser, &other), Ok(3));
-    assert_eq!(
-        shade(&browser, &old),
-        Err("unknown recording selection".into())
-    );
+    let error = "the file of this recording was deleted or replaced";
+    assert_eq!(shade(&browser, &old), Err(error.into()));
+    assert_eq!(browser.select(&old).unwrap_err(), error);
     assert_eq!(browser.ids("a.h5"), [new]);
 }
 
@@ -309,7 +308,10 @@ fn a_selection_that_fails_leaves_the_old_one() {
     assert_eq!(browser.recording()["filename"], "a.h5");
     let list = browser.list();
     assert_eq!(list["entries"][1]["error"], problem);
-    assert_eq!(list["selected_id"], list["entries"][0]["id"]);
+    assert_eq!(
+        browser.recording()["recording_id"],
+        list["entries"][0]["id"]
+    );
 
     // After a repair it can be selected under the same ID.
     Recording::simple(2).write(&path("b.h5"));

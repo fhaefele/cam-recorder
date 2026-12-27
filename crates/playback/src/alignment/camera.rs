@@ -4,6 +4,8 @@ use super::{Frame, Limits, grid::Reading};
 
 /// A delay ends by at least one part in this many of a period with every frame.
 const SLOWEST_RECOVERY: f64 = 100.0;
+/// The same for a delay that lasts for the whole of a recording of a few frames.
+const RECOVERY_OF_FEW: f64 = 20.0;
 /// Frames that differ by no more than this can have the same level. The usual
 /// jitter is 0.07 ms to each side.
 const LARGEST_WAVER_NS: f64 = 150_000.0;
@@ -30,12 +32,14 @@ pub(super) fn steady(frames: &[Frame], origin_ns: i64, limits: &Limits) -> Vec<b
         is_late[index] = levels[index] - lowest > limits.late_ns;
     }
 
-    let lasting = Lasting::new(limits.period_ns);
-    // A recording of a few frames cannot show more, but half of them must agree.
-    let at_first = match levels.len() {
-        few if few < lasting.frames => few.div_ceil(2).max(2),
-        _ => lasting.frames,
+    // A late frame and lost ones that hide the end of its delay look like a
+    // skipped pulse, so a new level is proven without a gap.
+    let gapless = |from: usize| {
+        let next = |pair: &&[Frame]| pair[1].id == pair[0].id + 1;
+        from + 1 + frames[from..].windows(2).take_while(next).count()
     };
+    let after_rise = Lasting::new(limits);
+    let at_first = Lasting::new(limits).at_first(frames.len());
     let mut steady = vec![false; frames.len()];
     // The lowest level since the last skipped pulse, and where it was seen last.
     let mut base: Option<(f64, usize)> = None;
@@ -54,8 +58,14 @@ pub(super) fn steady(frames: &[Frame], origin_ns: i64, limits: &Limits) -> Vec<b
                 continue;
             }
         }
-        let needed = base.map_or(at_first, |_| lasting.frames);
-        if lasting.is_level(&levels[index..], needed) {
+        if index > 0 && base.is_some() && frames[index].id != frames[index - 1].id + 1 {
+            risen = index;
+        }
+        let is_proven = match base {
+            None => at_first.is_level(&levels[index..]),
+            Some(_) => after_rise.is_level(&levels[index..gapless(index)]),
+        };
+        if is_proven {
             // What proves this level also proves it for the frames before.
             for before in risen..=index {
                 let distance = (levels[before] - levels[index]).abs();
@@ -70,36 +80,55 @@ pub(super) fn steady(frames: &[Frame], origin_ns: i64, limits: &Limits) -> Vec<b
 
 /// Tells a level that stays from a delay, which would become shorter.
 struct Lasting {
-    period_ns: f64,
-    waver_ns: f64,
-    /// So many that the slowest recovery is clearly larger than the jitter.
+    limits: Limits,
+    /// How many frames have to stay on the level.
     frames: usize,
+    /// How far apart they can be.
+    waver_ns: f64,
 }
 
 impl Lasting {
-    fn new(period_ns: f64) -> Self {
-        let waver_ns = LARGEST_WAVER_NS.min(period_ns / 20.0);
-        let recovery_ns = period_ns / SLOWEST_RECOVERY;
+    /// The slowest recovery is clearly larger than the jitter.
+    fn new(limits: &Limits) -> Self {
+        let recovery_ns = limits.period_ns / SLOWEST_RECOVERY;
         Self {
-            period_ns,
-            waver_ns,
-            frames: 1 + (2.0 * waver_ns / recovery_ns).ceil() as usize,
+            limits: *limits,
+            frames: 1 + (2.0 * LARGEST_WAVER_NS / recovery_ns).ceil() as usize,
+            waver_ns: LARGEST_WAVER_NS,
         }
     }
 
-    /// Whether so many frames have the first level before one is lower. Frames
+    /// For the first level of a recording. A few frames cannot show more, but half
+    /// of them must agree.
+    fn at_first(self, frames: usize) -> Self {
+        if frames >= self.frames {
+            return self;
+        }
+        let half = frames.div_ceil(2).max(2);
+        let recovery_ns = (half - 1) as f64 * self.limits.period_ns / RECOVERY_OF_FEW;
+        Self {
+            frames: half,
+            waver_ns: self.waver_ns.min(recovery_ns),
+            ..self
+        }
+    }
+
+    /// Whether enough frames have the first level before one is lower. Frames
     /// that are late, or whose camera has skipped more pulses, do not disturb.
-    fn is_level(&self, levels: &[f64], needed: usize) -> bool {
+    fn is_level(&self, levels: &[f64]) -> bool {
         let mut found = 0;
-        for level in levels.iter().take(8 * self.frames) {
+        for (distance, level) in levels.iter().enumerate().take(8 * self.frames) {
+            let period_ns = self.limits.period_ns;
             let risen_ns = level - levels[0];
-            if risen_ns < -self.waver_ns {
+            let skipped = (risen_ns / period_ns).round();
+            let pulses = distance as f64 + skipped.max(0.0);
+            let waver_ns = self.waver_ns + self.limits.drift_ns(pulses);
+            if risen_ns < -waver_ns {
                 return false;
             }
-            let skipped = (risen_ns / self.period_ns).round();
-            let is_same = (risen_ns - skipped * self.period_ns).abs() <= self.waver_ns;
+            let is_same = (risen_ns - skipped * period_ns).abs() <= waver_ns;
             found += usize::from(is_same);
-            if found >= needed {
+            if found >= self.frames {
                 return true;
             }
         }

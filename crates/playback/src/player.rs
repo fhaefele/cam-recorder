@@ -2,7 +2,6 @@
 //!
 //! | Request | Fields | Answer |
 //! | --- | --- | --- |
-//! | `GET /api/workspace` | | What this server offers |
 //! | `GET /api/collection` | | The list of recordings |
 //! | `POST /api/selection` | `id` | Like `/api/recording`, for all browsers from now on |
 //! | `GET /api/recording` | `recording_id` | Cameras and positions, or `null` if nothing is selected |
@@ -10,7 +9,7 @@
 //!
 //! `/player/…` are the files of the [page](crate::page).
 //!
-//! Every request except the first can name the `collection_id` that it is about,
+//! Every other request can name the `collection_id` that it is about,
 //! and `/api/frame` must. Errors have a text for the operator: 422 if the
 //! request cannot be fulfilled and 503 if it can be repeated soon.
 
@@ -66,7 +65,6 @@ impl Player {
     pub fn answer(&self, request: &Request) -> Option<Response> {
         type Route = fn(&Player, &Query) -> Result<Response>;
         let (method, route): (_, Route) = match request.path.as_str() {
-            "/api/workspace" => (Method::Get, Self::workspace),
             "/api/collection" => (Method::Get, Self::list),
             "/api/selection" => (Method::Post, Self::select),
             "/api/recording" => (Method::Get, Self::recording),
@@ -81,10 +79,6 @@ impl Player {
             Problem::Refused(problem) => Response::error(422, &problem),
             Problem::Busy => Response::error(503, "the viewer is busy"),
         }))
-    }
-
-    fn workspace(&self, _: &Query) -> Result<Response> {
-        Ok(Response::json(&json!({ "live": false, "player": true })))
     }
 
     fn list(&self, query: &Query) -> Result<Response> {
@@ -114,7 +108,6 @@ impl Player {
         Ok(Response::json(&json!({
             "collection_id": self.collection.id(),
             "entries": entries,
-            "selected_id": overview.selected.map(|id| id.0.to_string()),
             "watch": self.collection.watch(),
             "omitted_failures": overview.omitted_failures,
             "directory_error": overview.directory_problem,
@@ -154,8 +147,8 @@ impl Player {
         let order = order.ok_or("unknown playback alignment")?;
         let settings = query.get("settings").map(Settings::from_json);
         let settings = settings.transpose().map_err(|error| error.to_string())?;
+        let settings = settings.unwrap_or_default();
 
-        let turn = self.turns.take().ok_or(Problem::Busy)?;
         let clip = self.collection.clip(id)?;
         let positions = clip.positions(order)?;
         let cells: Option<Vec<_>> = (0..clip.cameras().len())
@@ -163,8 +156,9 @@ impl Player {
             .collect();
         let cells = cells.ok_or("frame position outside recording")?;
         let reductions = reductions(query.get("reduction"), cells.len())?;
-        let images = render::images(&clip, &cells, &settings.unwrap_or_default(), &reductions)
-            .map_err(|problem| format!("corrupt or unreadable frame: {problem}"))?;
+        let turn = self.turns.take(render::needed_bytes(&clip, &settings));
+        let turn = turn.ok_or(Problem::Busy)?;
+        let images = render::images(&clip, &cells, &settings, &reductions);
 
         let mut files = Vec::new();
         let cameras: Vec<_> = clip
@@ -172,21 +166,17 @@ impl Player {
             .iter()
             .zip(cells.iter().zip(images))
             .map(|(camera, (cell, image))| {
+                let (state, image, error) = match (cell, image) {
+                    (_, Err(problem)) => ("unreadable", None, Some(problem)),
+                    (Cell::Image(_), Ok(image)) => ("image", image, None),
+                    (Cell::Missing, _) => ("missing", None, None),
+                    (Cell::Uncertain, _) => ("uncertain", None, None),
+                };
                 let part = image.map(|image| {
                     files.push(image);
                     files.len() - 1
                 });
-                let (state, number) = match cell {
-                    Cell::Image(number) => ("image", Some(number)),
-                    Cell::Missing => ("missing", None),
-                    Cell::Uncertain => ("uncertain", None),
-                };
-                json!({
-                    "name": camera.name,
-                    "state": state,
-                    "image": part,
-                    "image_number": number,
-                })
+                json!({ "name": camera.name, "state": state, "image": part, "error": error })
             })
             .collect();
         let header = json!({
@@ -274,7 +264,7 @@ struct RecordingDocument<'a> {
     configured_rate_hz: Option<f64>,
     valid: Option<bool>,
     losses: Option<&'a [String]>,
-    /// Contradictions in the file that do not concern its images.
+    /// Contradictions in the file.
     problems: Vec<String>,
     cameras: Vec<CameraDocument<'a>>,
     /// What to show unless somebody asks for something else.
@@ -317,7 +307,6 @@ struct CameraDocument<'a> {
     /// How far the image has to be turned clockwise to be upright.
     turn_clockwise: u16,
     pixel_format: &'static str,
-    bit_depth: u32,
     settings: Option<&'a cam_recorder_recording::Attributes>,
     timing: Option<&'a cam_recorder_recording::Attributes>,
 }
@@ -332,7 +321,6 @@ impl<'a> CameraDocument<'a> {
             // The stored image is turned this far counter-clockwise.
             turn_clockwise: shown.orientation.degrees(),
             pixel_format: shown.format.name(),
-            bit_depth: shown.format.significant_bits(),
             settings: stored.settings.as_ref(),
             timing: stored.timing.as_ref(),
         }

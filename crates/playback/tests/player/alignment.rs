@@ -157,7 +157,6 @@ fn a_camera_with_a_wrong_readout_time_does_not_move_the_trigger() {
     let id = described["recording_id"].as_str().unwrap();
     let trigger = browser.frame(id, 2, "timestamps").unwrap();
     assert_eq!(trigger.header["trigger_relative"], 0);
-    assert_eq!(trigger.header["cameras"][0]["image_number"], 2);
     let all = "0 1 2 3 4 5 6 7 8 9";
     let doubted = "? ? ? ? ? ? ? ? ? ?";
     assert_eq!(

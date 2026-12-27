@@ -36,7 +36,6 @@ pub enum EntryState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Overview {
     pub recordings: Vec<Listed>,
-    pub selected: Option<RecordingId>,
     pub omitted_failures: usize,
     pub directory_problem: Option<String>,
 }
@@ -125,7 +124,7 @@ impl Entries {
                 // Somebody can have opened a newer file since the directory was
                 // read, so a difference is looked at again.
                 Some(listed) if listed.file == entry.file.file => None,
-                None if complete && !entry.is_explicit => {
+                None if !entry.is_explicit && (complete || is_deleted(&entry.file.path)) => {
                     if self.is_open(entry.id) {
                         self.all.push(gone(entry));
                     }
@@ -143,6 +142,15 @@ impl Entries {
 
     pub(super) fn path(&self, id: RecordingId) -> Option<PathBuf> {
         Some(self.entry(id)?.file.path.clone())
+    }
+
+    /// Why there is no [`path`](Self::path).
+    pub(super) fn absence(&self, id: RecordingId) -> &'static str {
+        if (1..=self.last_id).contains(&id.0) {
+            "the file of this recording was deleted or replaced"
+        } else {
+            "unknown recording selection"
+        }
     }
 
     pub(super) fn next_pending(&self) -> Option<(RecordingId, PathBuf)> {
@@ -294,16 +302,46 @@ impl Entries {
         });
         Overview {
             recordings: recordings.collect(),
-            selected: self.selected,
             omitted_failures: failures.saturating_sub(MAX_FAILURES),
             directory_problem: self.directory_problem.clone(),
         }
     }
 }
 
+/// A file that cannot be reached at the moment can still exist.
+fn is_deleted(path: &Path) -> bool {
+    path.try_exists().is_ok_and(|exists| !exists)
+}
+
 fn gone(entry: Entry) -> Entry {
     Entry {
         state: EntryState::Gone,
         ..entry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One directory below that cannot be read must not keep deleted files in the
+    /// list.
+    #[test]
+    fn deleted_files_disappear_even_if_not_everything_could_be_searched() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = ["deleted.h5", "named.h5", "unread.h5"].map(|name| directory.path().join(name));
+        for path in &paths {
+            std::fs::write(path, "").unwrap();
+        }
+        let [deleted, named, unread] = &paths;
+        let mut entries = Entries::default();
+        entries.add([Found::at(named)].into_iter(), true);
+        entries.add([deleted, unread].map(Found::at).into_iter(), false);
+        std::fs::remove_file(deleted).unwrap();
+        std::fs::remove_file(named).unwrap();
+        entries.update(Vec::new(), false);
+        let listed = entries.overview().recordings;
+        let listed: Vec<_> = listed.iter().map(|listed| &listed.path).collect();
+        assert_eq!(listed, [named, unread]);
     }
 }

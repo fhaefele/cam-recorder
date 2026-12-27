@@ -4,7 +4,7 @@ mod entries;
 mod search;
 
 use crate::{
-    clip::{self, Clip},
+    clip::{self, Clip, Order},
     labels::labels,
     listing::Directory,
 };
@@ -43,7 +43,8 @@ pub struct Collection {
     id: String,
     watch: bool,
     entries: Arc<Mutex<Entries>>,
-    /// Held while a recording is opened, because that can take much memory.
+    /// Held while a recording is opened, because that can take much memory. A
+    /// recording that is open already does not wait for it.
     opening: Mutex<()>,
     wake: mpsc::SyncSender<()>,
 }
@@ -113,6 +114,9 @@ impl Collection {
     /// changes all the time, so this is not for every image.
     pub fn clip_with_log(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
         let clip = self.clip(id)?;
+        if clip.positions(Order::Timestamps).is_ok() {
+            return Ok(clip);
+        }
         let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
         let path = lock(&self.entries).path(id);
         let Some(aligned) = path.and_then(|path| clip.with_new_log(&path)) else {
@@ -125,13 +129,17 @@ impl Collection {
 
     /// The recording with this ID, and never another one that has its name now.
     pub fn clip(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
+        if let Some(clip) = lock(&self.entries).open_clip(id) {
+            return Ok(clip);
+        }
         let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
         let path = {
             let mut entries = lock(&self.entries);
+            // Another request can have opened it in the meantime.
             if let Some(clip) = entries.open_clip(id) {
                 return Ok(clip);
             }
-            entries.path(id).ok_or("unknown recording selection")?
+            entries.path(id).ok_or_else(|| entries.absence(id))?
         };
         // From before the attempt, so that a change during it is noticed.
         let found = Found::at(&path);
@@ -198,4 +206,33 @@ fn lock(entries: &Mutex<Entries>) -> MutexGuard<'_, Entries> {
 fn new_id() -> String {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     format!("{:x}-{:x}", now.as_nanos(), std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, time::Duration};
+
+    /// Opening a large recording takes long enough to be seen.
+    #[test]
+    fn an_open_recording_is_played_while_another_one_is_opened() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
+        let collection = Collection::open(Sources {
+            files: vec![data.join("valid.h5")],
+            ..Sources::default()
+        });
+        let collection = collection.unwrap();
+        let id = collection.selected().unwrap();
+        let collection = &collection;
+        let opening = collection.opening.lock().unwrap();
+        thread::scope(|scope| {
+            let (send, played) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = send.send(collection.clip(id).is_ok());
+            });
+            let played = played.recv_timeout(Duration::from_secs(5));
+            drop(opening);
+            assert_eq!(played, Ok(true));
+        });
+    }
 }

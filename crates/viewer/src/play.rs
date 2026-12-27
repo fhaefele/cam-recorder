@@ -79,9 +79,7 @@ fn prepare(arguments: Arguments) -> Result<(Server, Player), Failure> {
             "{path} is a directory, use --directory {path}"
         )));
     }
-    // Nothing has to be finished or saved, so the process can just end.
-    ctrlc::set_handler(|| std::process::exit(0))
-        .map_err(|error| failed(format!("cannot listen for signals: {error}")))?;
+    end_when_stopped().map_err(|error| failed(format!("cannot listen for signals: {error}")))?;
     let recursive = arguments.recursive;
     let collection = Collection::open(Sources {
         files: arguments.files,
@@ -95,4 +93,27 @@ fn prepare(arguments: Arguments) -> Result<(Server, Player), Failure> {
     let server = Server::bind(port)
         .map_err(|error| failed(format!("cannot listen on port {port}: {error}")))?;
     Ok((server, Player::new(collection)))
+}
+
+/// Nothing has to be finished or saved, so the process can just end.
+fn end_when_stopped() -> Result<(), ctrlc::Error> {
+    #[cfg(unix)]
+    let outlives_terminal = ignores_hangup();
+    ctrlc::set_handler(|| std::process::exit(0))?;
+    #[cfg(unix)]
+    if outlives_terminal {
+        // SAFETY: no code of this process runs for an ignored signal.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    }
+    Ok(())
+}
+
+/// Whether the process was started with `nohup` or in a similar way.
+#[cfg(unix)]
+fn ignores_hangup() -> bool {
+    // SAFETY: all zeros is a valid value of this C structure.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: without a new action, the call only writes to `current`.
+    let failed = unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) } != 0;
+    !failed && current.sa_sigaction == libc::SIG_IGN
 }
