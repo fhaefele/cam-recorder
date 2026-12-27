@@ -15,6 +15,13 @@ impl Rig {
         rig
     }
 
+    fn without_recovery(&self) {
+        self.session.change(
+            "recording_capacity = 1",
+            "recording_capacity = 1\nauto_recovery = false",
+        );
+    }
+
     fn trigger(&mut self) {
         self.script.front_input = vec![(Duration::from_millis(500), true)];
     }
@@ -188,6 +195,7 @@ fn neither_input_can_request_a_recording_when_both_are_disabled() {
 fn failed_capture(fault: Fault) {
     let is_panic = fault == Fault::Panic;
     let mut rig = Rig::recording();
+    rig.without_recovery();
     rig.script.faults.push(PlannedFault::new(
         Step::TakeImage {
             camera: CameraName::ALL[0],
@@ -197,11 +205,9 @@ fn failed_capture(fault: Fault) {
     ));
     let last = rig.finish(rig.start(), 1);
     assert_eq!(last["code"], "acquisition_failed", "{last}");
-    assert!(
-        rig.output("stderr")
-            .contains(". Automatic recovery is not available")
-    );
     let log = rig.log();
+    assert!(!log.iter().any(|entry| entry["event"] == "recovery-started"));
+    assert_eq!(rig.board().calls(Step::Open), 1);
     assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
     assert_eq!(one(&log, "failure")["error_type"], "acquisition");
     assert!(one(&log, "integrity-fault")["reason"].is_string());
@@ -347,6 +353,7 @@ fn a_double_press_during_close_and_one_press_during_saving_keep_the_recording() 
 #[test]
 fn ctrl_c_after_a_fault_keeps_the_accepted_recording() {
     let mut rig = Rig::recording();
+    rig.without_recovery();
     rig.trigger();
     rig.script.faults.push(PlannedFault::new(
         Step::TakeImage {
@@ -739,6 +746,7 @@ fn killing_the_recorder_stops_both_outputs_and_leaves_no_false_success() {
 #[test]
 fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     let mut rig = Rig::recording();
+    rig.without_recovery();
     rig.trigger();
     let child = rig.start();
     wait_for(&rig.session, "request");
@@ -860,7 +868,8 @@ fn a_failed_camera_close_is_reported_even_with_both_outputs_low() {
     let child = rig.start();
     wait_for(&rig.session, "trigger-eligibility");
     signal(&child, Signal::INT);
-    rig.finish(child, 1);
+    let last = rig.finish(child, 3);
+    assert_eq!(last["code"], "hardware_unavailable");
     let log = rig.log();
     let failure = one(&log, "cleanup-failure");
     assert_eq!(failure["stage"], "recording-hardware-close");
