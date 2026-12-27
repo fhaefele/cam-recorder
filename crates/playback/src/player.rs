@@ -158,6 +158,10 @@ impl Player {
         let turn = self.turns.take(render::needed_bytes(&clip, &settings));
         let turn = turn.ok_or(Problem::Busy)?;
         let images = render::images(&clip, &cells, &settings, reduction);
+        if images.iter().any(|image| image.is_err()) {
+            // If somebody has written to the file, this fails with the reason.
+            self.collection.clip(id)?;
+        }
 
         let mut files = Vec::new();
         let cameras: Vec<_> = clip
