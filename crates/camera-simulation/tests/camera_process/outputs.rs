@@ -59,7 +59,10 @@ fn close(mut recorder: Recorder) {
 #[test]
 fn a_capture_that_fails_before_the_pulses_is_an_error_of_the_start() {
     let bench = Bench::new();
-    let step = Step::WaitImage { camera: Camera1 };
+    let step = Step::WaitImage {
+        camera: Camera1,
+        taken: 0,
+    };
     let mut recorder = with_faults(&bench, [fail(step, "no buffer")]);
     let _pool = recorder.default_capture(&request(2));
     // This is the first message, so there was no fault before it.

@@ -628,7 +628,9 @@ impl Cameras for SimulatedCameras {
             Some(camera) => camera.shape,
             None => return Err(CameraError::failed("there is no such camera").into()),
         };
-        self.hardware.call(Step::WaitImage { camera }, || Ok(()))?;
+        let taken = self.state().streams.get(&camera).map_or(0, |s| s.taken);
+        let step = Step::WaitImage { camera, taken };
+        self.hardware.call(step, || Ok(()))?;
         loop {
             let mut state = self.state();
             if !state.acquiring {
