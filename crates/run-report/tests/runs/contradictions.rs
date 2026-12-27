@@ -6,6 +6,7 @@ use crate::{
 };
 use cam_recorder_run_report::{Outcome, RequestState, RequestState::*, RunReport};
 use serde_json::{Value, json};
+use std::fs;
 
 fn assert_contradicts(report: &RunReport, state: RequestState, about: &impl std::fmt::Debug) {
     assert_eq!(states(report), [("one", state)], "{about:?}");
@@ -640,9 +641,49 @@ fn a_request_has_the_route_of_its_acquisition() {
     assert_contradicts(&run.report(), Contradictory, &"details");
 
     let mut run = recorded();
-    let route = route(true, true);
-    event(&mut run, "request")["acknowledgement_route_startup"] = route;
+    let same = route(true, true);
+    event(&mut run, "request")["acknowledgement_route_startup"] = same;
     assert_eq!(run.report().outcome(), Outcome::Complete);
+
+    // A new acquisition announces it again.
+    let mut run = Run::start();
+    run.recover();
+    run.record("one", End::Valid);
+    run.stop();
+    let is_it = |event: &Value| event["event"] == "acknowledgement-startup";
+    let second = run.events.iter().rposition(is_it).unwrap();
+    run.events.remove(second);
+    assert_contradicts(&run.report(), Doubtful, &"first acquisition");
+}
+
+#[test]
+fn a_damaged_line_can_have_told_the_route() {
+    let run = recorded();
+    let log = run.log();
+    let log = log.replacen("\"acknowledgement-startup\"", "acknowledgement-startup", 1);
+    run.write("runtime.jsonl", log.as_bytes());
+    let report = RunReport::new(run.path());
+    assert_eq!(report.outcome(), Outcome::Unknown);
+    let mut errors = report.errors().iter();
+    assert!(!errors.any(|one| one.contains("acknowledgement route")));
+}
+
+/// The writer leaves out what does not fit into a recording.
+#[test]
+fn a_recording_can_lack_the_details_of_a_long_route() {
+    let mut run = recorded();
+    event(&mut run, "acknowledgement-startup")["details"]["adapter"] = json!("x".repeat(70_000));
+    let content = fs::read(run.file("one.h5")).unwrap();
+    let content = changed(&content, |video| {
+        let recording = video.group("recording").unwrap();
+        let trigger = recording.group("recording_trigger").unwrap();
+        let omitted = "{\"omitted_bytes\":70140}";
+        text(&trigger, "acknowledgement_route_startup_json", omitted);
+    });
+    run.write("one.h5", &content);
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid)]);
+    assert!(!report.has_errors(), "{:?}", report.errors());
 }
 
 /// The time of a reading counts, not the place of its line.
@@ -825,6 +866,18 @@ fn only_the_follower_of_a_generator_need_not_count_its_events() {
         (json!([missed]), json!({})),
         (json!([missed]), json!({missed: ""})),
         (json!([missed]), json!({missed: "read failed"})),
+        (
+            json!([missed]),
+            json!({missed: FOLLOWS.trim_start_matches("CXP ")}),
+        ),
+        (
+            json!([missed]),
+            json!({missed: FOLLOWS.replace("another", "no")}),
+        ),
+        (
+            json!([missed]),
+            json!({missed: format!("{FOLLOWS}: read failed")}),
+        ),
         (json!([]), json!({missed: "read failed"})),
         (
             json!(["overflow_count"]),

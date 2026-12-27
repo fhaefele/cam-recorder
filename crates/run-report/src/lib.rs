@@ -1113,6 +1113,26 @@ mod tests {
         assert_eq!(report.log.history.lines_left_out, 0);
     }
 
+    #[test]
+    fn long_texts_of_recordings_count_for_the_limit() {
+        let left_out = |cause: &str| {
+            let log = failed_session().replace("disk full", cause);
+            let logs = (3..23).map(|number| log.replace("1.h5", &format!("{number}.h5")));
+            let lines = logs.flat_map(|log| {
+                let lines = log.lines().map(str::to_owned);
+                lines
+                    .filter(|line| line.contains(".h5"))
+                    .collect::<Vec<_>>()
+            });
+            let log = session_with(lines.collect(), 0, 20);
+            let limit = 20 * 2 * size_of::<history::LoggedRequest>() + 10_000;
+            let history = History::read(log.as_bytes(), limit, &mut Problems::default());
+            history.lines_left_out
+        };
+        assert_eq!(left_out("full"), 0);
+        assert!(left_out(&"full".repeat(2_000)) > 0);
+    }
+
     /// The log itself is whole here, so only what was left out is not known.
     #[test]
     fn settings_beyond_the_limit_make_the_outcome_unknown() {
