@@ -46,6 +46,8 @@ pub struct Frame {
     pub has_no_id: bool,
     /// Bits of the stored timestamp that are not those of the clock.
     pub flipped_bits: u64,
+    /// How much later the observation says that it arrived than its image does.
+    pub host_error_ns: i64,
     /// Added to its number wherever the file has it.
     pub id_error: u64,
 }
@@ -72,6 +74,7 @@ impl Camera {
             is_lost: false,
             has_no_id: false,
             flipped_bits: 0,
+            host_error_ns: 0,
             id_error: 0,
         };
         Self {
@@ -404,7 +407,11 @@ impl Recording {
             .map(|(&id, &has_id)| if has_id { id } else { 0 })
             .collect();
         write_ids(&seen, &seen_ids);
-        seen.column("timestamp_ns", &received);
+        let observed = received.iter().zip(&camera.frames);
+        let observed: Vec<_> = observed
+            .map(|(time, frame)| time + frame.host_error_ns)
+            .collect();
+        seen.column("timestamp_ns", &observed);
         seen.column("received_timestamp_ns", &received);
         let stored_times = camera.frames.iter().zip(&times);
         let stored_times: Vec<_> = stored_times

@@ -282,6 +282,28 @@ fn a_recording_with_other_transfer_times_is_aligned_again() {
     assert_eq!(samples, recording.cameras[1].samples(0, 0));
 }
 
+/// The match is the same, but the recording does not prove it any more.
+#[test]
+fn a_recording_that_contradicts_itself_since_is_another_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.h5");
+    let mut recording = Recording::simple(0);
+    recording.write_with_log(&path);
+    let browser = Browser::of_files(&[&path]);
+    let old = browser.ids("a.h5").remove(0);
+    assert!(browser.frame(&old, 1, "timestamps").is_ok());
+
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    recording.cameras[1].frames[4].host_error_ns = 1000;
+    recording.write(&path);
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(time).unwrap();
+    assert!(browser.frame(&old, 1, "timestamps").is_err());
+    let new = browser.ids("a.h5").remove(0);
+    assert_ne!(new, old);
+    assert!(browser.frame(&new, 1, "timestamps").is_err());
+}
+
 /// The log arrives while a request that opened the recording before still works.
 #[test]
 fn a_request_from_before_the_log_does_not_take_the_alignment_back() {
