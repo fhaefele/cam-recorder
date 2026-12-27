@@ -1,12 +1,9 @@
 use cam_recorder_events::{DeviceNanos, FrameTiming, HostNanos};
 use cam_recorder_timing::{
-    CameraCadence, CameraTiming, FrameRate, InvalidTiming, capture_deadline,
+    CameraCadence, CameraTiming, FrameRate, InvalidTiming, TRANSFER_CLOCK, capture_deadline,
 };
 
 use crate::content::{Observation, fill_unknown};
-
-/// The clock with which the frame grabber stamps the end of a transfer.
-pub(crate) const TRANSFER_CLOCK: &str = "sdk-dma-transfer";
 
 /// The regularity of the frames that a camera contributed to a segment.
 pub(crate) fn frame_timing(
@@ -28,26 +25,15 @@ pub(crate) fn frame_timing(
     let is_timed = frames.iter().any(|frame| frame.transferred_ns.is_some());
     // An unknown time would count as an interval of any length.
     let has_receive_times = frames.iter().all(|frame| frame.received_ns.is_some());
+    let clock_source = if is_timed {
+        TRANSFER_CLOCK
+    } else {
+        "unspecified"
+    };
+    let timing = statistics.to_frame_timing(clock_source);
     Ok(FrameTiming {
-        configured_rate_hz: Some(statistics.configured_rate_hz),
-        observed_rate_hz: statistics.observed_rate_hz,
-        receive_rate_hz: statistics.receive_rate_hz.filter(|_| has_receive_times),
-        clock_source: if is_timed {
-            TRANSFER_CLOCK
-        } else {
-            "unspecified"
-        }
-        .into(),
-        observed_frames: statistics.observed_frames,
-        frame_id_gaps: statistics.frame_id_gaps,
-        nonmonotonic_timestamps: statistics.nonmonotonic_timestamps,
-        longest_interval_ns: statistics.longest_interval_ns,
-        drift_ns: statistics.drift_ns,
-        segment_rate_hz: statistics.segment_rate_hz,
-        interval_stddev_ns: Some(statistics.interval_stddev_ns),
-        stall_count: statistics.stall_count,
-        drift_ppm: Some(statistics.drift_ppm),
-        sustained_drift: statistics.sustained_drift,
+        receive_rate_hz: timing.receive_rate_hz.filter(|_| has_receive_times),
+        ..timing
     })
 }
 
