@@ -891,7 +891,10 @@ impl Session {
             Err(NotCleared::Unknown(_)) => panic!("the slot is one of this selector"),
         };
         self.check_outcome(&segment, clearance.outcome(), &expected);
-        let StillHeld(clearance) = self.rig.selector.release(clearance).unwrap_err();
+        let refusal = self.rig.selector.release(clearance).unwrap_err();
+        let NotReleased::StillHeld(clearance) = refusal else {
+            panic!("the slot is one of this selector");
+        };
         drop(segment);
         self.rig.selector.release(clearance).unwrap();
     }

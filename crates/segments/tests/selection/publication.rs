@@ -70,7 +70,9 @@ fn a_clearance_counts_for_one_segment_and_not_for_its_number() {
 
     // Neither does it free a slot of the other session.
     drop(theirs.segment);
-    let StillHeld(clearance) = second.selector.release(clearance).unwrap_err();
+    let NotReleased::Unknown(clearance) = second.selector.release(clearance).unwrap_err() else {
+        panic!("the segment is not one of this session");
+    };
     assert_eq!(second.selector.capacity().outstanding_segments, 1);
     first.selector.release(clearance).unwrap();
     assert_eq!(first.selector.capacity().outstanding_segments, 0);
@@ -93,12 +95,18 @@ fn a_slot_is_free_only_without_its_images() {
         } = rig.hand_over().unwrap();
         if published {
             let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
-            let StillHeld(clearance) = rig.selector.release(clearance).unwrap_err();
+            let refusal = rig.selector.release(clearance).unwrap_err();
+            let NotReleased::StillHeld(clearance) = refusal else {
+                panic!("the segment is one of this session");
+            };
             assert_eq!(rig.selector.capacity().outstanding_segments, 1);
             drop(segment);
             rig.selector.release(clearance).unwrap();
         } else {
-            let StillHeld(slot) = rig.selector.abandon(slot).unwrap_err();
+            let refusal = rig.selector.abandon(slot).unwrap_err();
+            let NotReleased::StillHeld(slot) = refusal else {
+                panic!("the segment is one of this session");
+            };
             assert_eq!(rig.selector.capacity().outstanding_segments, 1);
             drop(segment);
             rig.selector.abandon(slot).unwrap();

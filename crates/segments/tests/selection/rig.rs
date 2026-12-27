@@ -479,7 +479,7 @@ impl Rig {
     /// Accepts a request and finishes its acknowledgement.
     pub fn trigger(&mut self) {
         for clearance in std::mem::take(&mut self.published) {
-            if let Err(StillHeld(clearance)) = self.selector.release(clearance) {
+            if let Err(NotReleased::StillHeld(clearance)) = self.selector.release(clearance) {
                 self.published.push(clearance);
             }
         }

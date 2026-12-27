@@ -1,8 +1,8 @@
 use crate::{
     Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
     EndRefused, Group, Handoff, HandoffId, NoAcknowledgementExpected, NoFinalCounts, NotCleared,
-    NotReady, NotRecording, Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome,
-    Slot, StartRefused, StillHeld, Ticket, TriggerRequest, UnknownTicket,
+    NotReady, NotRecording, NotReleased, Obstacle, OutputSwitch, Rejection, RestartRefused,
+    SegmentOutcome, Slot, StartRefused, Ticket, TriggerRequest, UnknownTicket,
     acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
     publication::{Outstanding, Standing},
@@ -712,37 +712,28 @@ impl<H> Selector<H> {
 
     /// The segment is published and reported. Its slot is free once the
     /// [`Segment`](crate::Segment) with its images is dropped, so do that before.
-    pub fn release(&mut self, clearance: Clearance) -> Result<(), StillHeld<Clearance>> {
-        if self.free(clearance.handoff_id()) {
-            Ok(())
-        } else {
-            Err(StillHeld(clearance))
-        }
+    pub fn release(&mut self, clearance: Clearance) -> Result<(), NotReleased<Clearance>> {
+        self.free(clearance, Clearance::handoff_id)
     }
 
     /// Like [`release`](Self::release) for a segment that is not published, for
     /// example because it could not be written.
-    pub fn abandon(&mut self, slot: Slot) -> Result<(), StillHeld<Slot>> {
-        if self.free(&slot.id) {
-            Ok(())
-        } else {
-            Err(StillHeld(slot))
-        }
+    pub fn abandon(&mut self, slot: Slot) -> Result<(), NotReleased<Slot>> {
+        self.free(slot, |slot| &slot.id)
     }
 
-    /// Returns false while the images of the segment are held, and for a segment of another
-    /// selector.
-    fn free(&mut self, id: &HandoffId) -> bool {
+    fn free<T>(&mut self, owner: T, id: fn(&T) -> &HandoffId) -> Result<(), NotReleased<T>> {
+        let id = id(&owner);
         let mut segments = self.handed_over.iter();
         let Some(index) = segments.position(|segment| segment.id == *id) else {
-            return false;
+            return Err(NotReleased::Unknown(owner));
         };
         if id.0.strong_count() > 0 {
-            return false;
+            return Err(NotReleased::StillHeld(owner));
         }
         self.handed_over.remove(index);
         self.finish_draining();
-        true
+        Ok(())
     }
 
     /// Stops accepting requests for good. An open capture goes on.
