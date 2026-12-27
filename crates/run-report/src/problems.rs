@@ -63,10 +63,10 @@ pub(crate) fn plural(count: u64, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-pub(crate) fn shortened(mut text: String) -> String {
-    if let Some((end, _)) = text.char_indices().nth(MAX_CHARACTERS) {
-        text.truncate(end);
-        text.push('…');
+/// A shortened text is a copy, because the original would keep all its memory.
+pub(crate) fn shortened(text: String) -> String {
+    match text.char_indices().nth(MAX_CHARACTERS) {
+        Some((end, _)) => [&text[..end], "…"].concat(),
+        None => text,
     }
-    text
 }

@@ -344,14 +344,10 @@ impl Incident {
     }
 
     fn shortened(self) -> Self {
+        let cameras = self.cameras.iter().take(16);
         Self {
             kind: self.kind.map(shortened),
-            cameras: self
-                .cameras
-                .into_iter()
-                .take(16)
-                .map(shortened_id)
-                .collect(),
+            cameras: cameras.map(|camera| shortened_id(camera)).collect(),
             recording: self.recording.map(shortened),
             description: shortened(self.description),
             ..self
@@ -359,13 +355,14 @@ impl Incident {
     }
 }
 
-/// Many problems are kept, and each can name many cameras.
-fn shortened_id(mut camera: String) -> String {
-    if camera.len() > MAX_ID_BYTES {
-        camera.truncate(camera.floor_char_boundary(MAX_ID_BYTES - '…'.len_utf8()));
-        camera.push('…');
+/// Many problems are kept, and each can name many cameras. A copy, because the
+/// original would keep all its memory.
+fn shortened_id(camera: &str) -> String {
+    if camera.len() <= MAX_ID_BYTES {
+        return camera.to_owned();
     }
-    camera
+    let end = camera.floor_char_boundary(MAX_ID_BYTES - '…'.len_utf8());
+    [&camera[..end], "…"].concat()
 }
 
 /// The kinds of faults that [`Described::of`] knows.

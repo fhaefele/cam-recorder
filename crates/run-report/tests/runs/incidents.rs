@@ -266,14 +266,14 @@ fn the_list_stays_short_however_many_cameras_a_log_names() {
 
 /// Such a log is damaged, but its report still has to fit into memory.
 #[test]
-fn the_list_stays_small_however_long_the_names_of_cameras_are() {
+fn the_list_stays_small_however_long_its_texts_are() {
     let mut run = Run::start();
     let long = "ü".repeat(1500);
     let mut skip = |group: u64, reason: u64| {
-        let late = (0..20).map(|camera| (format!("{group}-{camera}-{long}"), json!(20_000_000)));
+        let late = (0..200).map(|camera| (format!("{group}-{camera}-{long}"), json!(20_000_000)));
         let mut fault = correspondence(group);
         fault["frame_intervals_ns"] = late.collect::<serde_json::Map<_, _>>().into();
-        fault["reason"] = json!(reason.to_string());
+        fault["reason"] = json!(format!("{reason}-{}", "ü".repeat(20_000)));
         run.event("integrity-fault", fault);
     };
     for group in 0..70 {
@@ -287,10 +287,17 @@ fn the_list_stays_small_however_long_the_names_of_cameras_are() {
     assert_eq!(kept.len(), 70 + 31);
     let omitted: Vec<_> = report.incidents().omitted().collect();
     assert_eq!(omitted.len(), 1);
+    // Memory that is reserved counts as well.
+    for incident in &kept {
+        let description = &incident.description;
+        assert!(description.ends_with("ü…"));
+        assert!(description.capacity() <= 2 * 2048 + 3);
+    }
     let kept = kept.into_iter().map(|one| &one.cameras);
     for cameras in kept.chain([&omitted[0].cameras]) {
         assert_eq!(cameras.len(), 16);
-        let bytes: usize = cameras.iter().map(String::len).sum();
+        assert!(cameras.capacity() <= 32, "{}", cameras.capacity());
+        let bytes: usize = cameras.iter().map(String::capacity).sum();
         assert!(bytes <= 16 * 512, "{bytes}");
         assert!(cameras.iter().all(|camera| camera.ends_with("ü…")));
     }
