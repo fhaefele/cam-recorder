@@ -239,3 +239,14 @@ fn cameras_that_were_exchanged_since_they_were_opened_are_refused() {
         "{refusal}"
     );
 }
+
+#[test]
+fn the_plan_must_agree_with_the_trigger_output_set_at_open() {
+    let refusal = Setup::default().refusal(|text| {
+        text.replace(
+            "[hardware]",
+            "[hardware]\nframe_trigger_output_enabled = true",
+        )
+    });
+    assert!(matches!(refusal, PlanError::ChangedHardware), "{refusal}");
+}

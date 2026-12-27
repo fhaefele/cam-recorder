@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
-use cam_recorder_camera_protocol::Opened;
+use cam_recorder_camera_protocol::{OpenRequest, Opened};
 use cam_recorder_config::{AppliedSession, RequestedSession, Settings};
 use cam_recorder_events::AcknowledgementRoute;
 use cam_recorder_model::{CameraName, RunId};
@@ -45,26 +45,21 @@ impl Revision {
         reported.is_ok_and(|reported| reported == *self.applied)
     }
 
-    /// Whether the images of each camera come from the one that these settings give its name.
-    /// `requested` has the hardware IDs with which the cameras were opened.
-    ///
-    /// What the cameras have reported does not show an exchange of two cameras with equal
-    /// settings, because it only has their hardware IDs.
-    pub(crate) fn check_names(
-        &self,
-        requested: Option<&BTreeMap<CameraName, String>>,
-    ) -> Result<(), PlanError> {
+    /// Also compare settings the camera readback does not contain, such as
+    /// trigger export and the front connector selected for acknowledgement.
+    pub(crate) fn check_request(&self, request: Option<&OpenRequest>) -> Result<(), PlanError> {
+        let request = request.ok_or(PlanError::OtherSettings)?;
+        let requested = &request.cameras;
         if let Some(extra) = requested
-            .into_iter()
-            .flat_map(|map| map.keys())
+            .keys()
             .find(|name| !self.settings().cameras.contains_key(name))
         {
             return Err(PlanError::OtherCameras(*extra));
         }
         let cameras = self.settings().cameras.iter();
         for (name, camera) in cameras {
-            let requested = requested.and_then(|cameras| cameras.get(name));
-            let requested = requested.ok_or(PlanError::OtherCameras(*name))?;
+            let camera_request = requested.get(name).ok_or(PlanError::OtherCameras(*name))?;
+            let requested = &camera_request.hardware_id;
             if *requested != camera.hardware_id {
                 return Err(PlanError::OtherHardware {
                     camera: *name,
@@ -72,6 +67,9 @@ impl Revision {
                     planned: camera.hardware_id.clone(),
                 });
             }
+        }
+        if *request != OpenRequest::from(self.requested.settings()) {
+            return Err(PlanError::ChangedHardware);
         }
         Ok(())
     }

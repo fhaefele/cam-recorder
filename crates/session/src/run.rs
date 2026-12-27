@@ -107,7 +107,7 @@ impl<S: EventSink> Session<S> {
         process: &CameraProcess<'_>,
         sink: S,
     ) -> Result<Self, PlanError> {
-        plan.revision.check_names(process.requested_cameras())?;
+        plan.revision.check_request(process.open_request())?;
         check_opened(process, &plan.opened)?;
         let pool_bytes = process.pool().map_or(0, ImagePool::bytes);
         let core = Core::new(plan, pool_bytes, process.id(), now())?;
@@ -467,13 +467,8 @@ impl<S: EventSink> Session<S> {
             return Err(PlanError::NotRecovering);
         }
         let result = check_opened(process, opened).and_then(|actual| {
-            self.core.restart(
-                actual,
-                process.id(),
-                process.requested_cameras(),
-                route,
-                now(),
-            )
+            self.core
+                .restart(actual, process.id(), process.open_request(), route, now())
         });
         if let Err(error) = &result {
             self.fail(Problem {

@@ -443,18 +443,12 @@ impl Bench {
                     self.perform(false);
                 }
                 self.core.opening().unwrap();
-                let ids = plan
-                    .revision
-                    .settings()
-                    .cameras
-                    .iter()
-                    .map(|(&name, camera)| (name, camera.hardware_id.clone()))
-                    .collect();
+                let request = OpenRequest::from(plan.revision.settings());
                 self.core
                     .restart(
                         &plan.opened,
                         std::process::id(),
-                        Some(&ids),
+                        Some(&request),
                         &plan.route,
                         now,
                     )

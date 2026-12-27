@@ -561,6 +561,8 @@ pub fn assert_images(path: &Path) {
 }
 
 enum Attempt {
+    ChangedExport,
+    ChangedConnector,
     ChangedGain,
     Cancelled,
     Unannounced,
@@ -571,6 +573,8 @@ enum Attempt {
 #[test]
 fn the_plan_and_each_restart_must_match_their_own_process() {
     replacement(Attempt::ChangedGain);
+    replacement(Attempt::ChangedExport);
+    replacement(Attempt::ChangedConnector);
 }
 
 #[test]
@@ -654,6 +658,13 @@ fn replacement(attempt: Attempt) {
         let camera = request.cameras.values_mut().next().unwrap();
         camera.settings.gain_db += 1.0;
     }
+    if matches!(attempt, Attempt::ChangedExport) {
+        request.hardware.frame_trigger_output_enabled =
+            !request.hardware.frame_trigger_output_enabled;
+    }
+    if matches!(attempt, Attempt::ChangedConnector) {
+        request.front_gpio_board_index += 1;
+    }
     let actual = open(&mut replacement, request);
     if matches!(attempt, Attempt::StaleTerminal) {
         session.restart(&actual, &replacement, &route()).unwrap();
@@ -693,6 +704,16 @@ fn replacement(attempt: Attempt) {
         .restart(&opened, &replacement, &route())
         .unwrap_err();
     match attempt {
+        Attempt::ChangedExport | Attempt::ChangedConnector => {
+            assert_eq!(actual, opened);
+            assert!(matches!(refused, PlanError::ChangedHardware));
+            let board = Board::read(&root.path().join(BOARD)).unwrap();
+            assert!(!board.pulses_running);
+            assert_eq!(
+                board.log.iter().filter(|line| *line == "pulses on").count(),
+                1
+            );
+        }
         Attempt::ChangedGain => {
             assert_ne!(actual.applied, opened.applied);
             assert!(matches!(refused, PlanError::OtherSettings));
