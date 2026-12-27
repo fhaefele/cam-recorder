@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-use tempfile::NamedTempFile;
+use rustix::fs::{MemfdFlags, memfd_create};
 
 use crate::{
     Failure, hdf5,
@@ -35,7 +35,8 @@ pub(super) fn change(
     let images = images.start.min(declared)..images.end.min(declared);
     let parts = [0..images.start, images.end..length];
 
-    let (copy, name) = in_memory()?.into_parts();
+    // It has no name, so the system frees it even if the process is killed.
+    let copy = fs::File::from(memfd_create("recording", MemfdFlags::CLOEXEC)?);
     copy.set_len(length)?;
     let mut before = Vec::new();
     for part in &parts {
@@ -43,8 +44,8 @@ pub(super) fn change(
         copy.write_all_at(&bytes, part.start)?;
         before.push(bytes);
     }
-    let library = hdf5::File::open(&name)?;
-    drop(name);
+    probe.reached(Step::Copied)?;
+    let library = hdf5::File::open(&copy)?;
     edit(&library)?;
     library.close()?;
 
@@ -81,11 +82,6 @@ pub(super) fn change(
         file.set_len(new_length)?;
     }
     Ok(())
-}
-
-/// The library needs a name, so this cannot be a file without one.
-fn in_memory() -> io::Result<NamedTempFile> {
-    NamedTempFile::new_in("/dev/shm").or_else(|_| NamedTempFile::new())
 }
 
 fn read(file: &fs::File, part: &Range<u64>) -> io::Result<Vec<u8>> {

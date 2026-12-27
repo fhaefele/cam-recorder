@@ -1,10 +1,11 @@
 //! Failures, panics and the end of the process while a segment is stored.
 
 use std::{
-    env, io,
+    collections::BTreeMap,
+    env, fs, io,
     num::NonZeroUsize,
-    os::unix::process::ExitStatusExt as _,
-    path::Path,
+    os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _},
+    path::{Path, PathBuf},
     process::{self, Command},
     sync::{
         Arc,
@@ -31,12 +32,13 @@ use crate::{
 const PUBLISHED: &str = "take-000001.h5";
 const INCOMPLETE: &str = "take-000001.incomplete.h5";
 /// Every step before the recording has its final name, in order.
-const STEPS: [Step; 8] = [
+const STEPS: [Step; 9] = [
     Step::Created,
     Step::MetadataWritten,
     Step::ChunkWritten,
     Step::Written,
     Step::Verified,
+    Step::Copied,
     Step::RoomMade,
     Step::MarkedComplete,
     Step::ReadyToSync,
@@ -189,7 +191,7 @@ fn an_existing_recording_is_never_touched() {
         let (reservation, handoff) = rig.record();
         let path = reservation.path();
         let target = path.clone();
-        let put = move || std::fs::write(&target, OTHER);
+        let put = move || fs::write(&target, OTHER);
         let probe: Arc<dyn Probe> = match step {
             None => {
                 put().unwrap();
@@ -199,7 +201,7 @@ fn an_existing_recording_is_never_touched() {
         };
         let error = failure(rig.store_handoff(reservation, handoff, probe));
         assert!(error.contains(PUBLISHED), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), OTHER);
+        assert_eq!(fs::read(&path).unwrap(), OTHER);
         assert_eq!(rig.retained(), 0);
         if step.is_some() {
             assert!(error.contains(INCOMPLETE), "{error}");
@@ -236,7 +238,7 @@ fn child(test: &str, argument: &str, directory: &Path) -> std::process::Output {
 }
 
 /// What the only run in `directory` contains.
-fn run_of(directory: &Path) -> std::path::PathBuf {
+fn run_of(directory: &Path) -> PathBuf {
     let mut path = directory.to_owned();
     for _ in 0..3 {
         let names = names(&path);
@@ -339,6 +341,48 @@ fn a_killed_process_costs_no_image_of_a_recording_that_was_compared() {
     }
 }
 
+/// A name in a directory in memory would stay behind when the process is killed.
+#[test]
+fn the_copy_for_a_change_has_no_name() {
+    let test = "the_copy_for_a_change_has_no_name";
+    if env::var(CHILD).is_err() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = child(test, "", directory.path());
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    // Nothing else runs in this process, but it can have files of the one that
+    // started it, because the library lets them pass.
+    let open_files = || -> io::Result<BTreeMap<PathBuf, PathBuf>> {
+        let entries = fs::read_dir("/proc/self/fd")?;
+        let paths = entries.map(|entry| Ok(entry?.path()));
+        let paths = paths.collect::<io::Result<Vec<_>>>()?;
+        // The directory that was read here is closed again.
+        let opened = paths.into_iter();
+        let opened = opened.filter_map(|path| Some((path.clone(), fs::read_link(&path).ok()?)));
+        Ok(opened.collect())
+    };
+    let inherited = open_files().unwrap();
+    let mut rig = Rig::new(Setup::small());
+    let recording = rig.path(INCOMPLETE);
+    let looked = At::new(Step::Copied, move || {
+        let mut copies = 0;
+        for (path, target) in open_files()? {
+            if inherited.contains_key(&path) || target == recording {
+                continue;
+            }
+            let metadata = fs::metadata(&path)?;
+            assert!(!metadata.is_file() || metadata.nlink() == 0, "{target:?}");
+            copies += u32::from(target == Path::new("/memfd:recording (deleted)"));
+        }
+        assert_eq!(copies, 1);
+        Ok(())
+    });
+    let publication = rig.store_with(Arc::new(looked));
+    let is_complete = matches!(publication, Publication::Complete(_));
+    assert!(is_complete, "{publication:?}");
+}
+
 fn store_with_late_fault(
     rig: &mut Rig,
     probe: Arc<dyn Probe>,
@@ -368,7 +412,7 @@ fn a_full_disk_costs_no_image_of_a_recording_that_was_compared() {
     let maximum = largest.maximum;
     let fill = move |path: &Path, room: u64| {
         let limit = Rlimit {
-            current: Some(std::fs::metadata(path).unwrap().len() + room),
+            current: Some(fs::metadata(path).unwrap().len() + room),
             maximum,
         };
         setrlimit(Resource::Fsize, limit).unwrap();
@@ -467,7 +511,7 @@ fn a_full_disk_costs_only_the_recordings_that_do_not_fit() {
     let Publication::Complete(event) = rig.store_with(Arc::new(Production)) else {
         panic!("not stored without a limit");
     };
-    let needed = std::fs::metadata(&event.path).unwrap().len();
+    let needed = fs::metadata(&event.path).unwrap().len();
     let mut failed = 0;
     // Other images need a little more or less.
     for bytes in (0..needed - 1000).step_by(3000) {

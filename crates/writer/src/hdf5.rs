@@ -7,8 +7,8 @@
 use std::{
     cell::Cell,
     ffi::{CStr, CString, c_uint, c_void},
-    fmt, io,
-    os::unix::ffi::OsStrExt as _,
+    fmt, fs, io,
+    os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _},
     path::Path,
     ptr,
     sync::Once,
@@ -29,8 +29,8 @@ use hdf5_metno_sys::{
     h5l::{H5Lcreate_hard, H5Ldelete},
     h5p::{
         H5P_CLS_DATASET_CREATE, H5P_CLS_FILE_ACCESS, H5P_DEFAULT, H5Pclose, H5Pcreate,
-        H5Pset_chunk, H5Pset_deflate, H5Pset_file_locking, H5Pset_fletcher32, H5Pset_libver_bounds,
-        H5Pset_obj_track_times, H5Pset_shuffle,
+        H5Pset_chunk, H5Pset_deflate, H5Pset_fapl_stdio, H5Pset_file_locking, H5Pset_fletcher32,
+        H5Pset_libver_bounds, H5Pset_obj_track_times, H5Pset_shuffle,
     },
     h5s::{H5S_ALL, H5S_SCALAR, H5S_UNLIMITED, H5Sclose, H5Screate, H5Screate_simple},
     h5t::{
@@ -285,12 +285,19 @@ impl File {
         })
     }
 
-    /// Opens a file to change it.
-    pub fn open(path: &Path) -> Result<Self> {
+    /// Opens a file to change it. It does not need a name.
+    pub fn open(file: &fs::File) -> Result<Self> {
         let action = "open the file again";
-        Self::with(path, action, |path, access| {
-            // SAFETY: as in `create`.
-            unsafe { H5Fopen(path, H5F_ACC_RDWR, access) }
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        Self::with(path.as_ref(), action, |path, access| {
+            // SAFETY: as in `create`. The usual driver would ask the system
+            // for the real path behind this one, and there is none.
+            unsafe {
+                if H5Pset_fapl_stdio(access) < 0 {
+                    return -1;
+                }
+                H5Fopen(path, H5F_ACC_RDWR, access)
+            }
         })
     }
 

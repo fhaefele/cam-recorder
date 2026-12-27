@@ -39,6 +39,11 @@ fn assert_refused(mut rig: Rig, mistake: impl Probe + 'static, expected: &str) {
     assert_eq!(state, Some(CompletionState::VerificationFailed));
 }
 
+fn open(path: &Path) -> File {
+    let file = fs::File::options().read(true).write(true).open(path);
+    File::open(&file.unwrap()).unwrap()
+}
+
 fn small(format: PixelFormat) -> Rig {
     Rig::new(Setup::with(format))
 }
@@ -188,7 +193,7 @@ struct DamagedLate {
 impl Probe for DamagedLate {
     fn reached(&self, step: Step) -> std::io::Result<()> {
         if step == Step::MarkedComplete {
-            let file = File::open(&self.path).unwrap();
+            let file = open(&self.path);
             let settings = file.group("/Video/Camera_3/settings").unwrap();
             settings.replace("gamma", Value::Real(1.5)).unwrap();
             drop(settings);
@@ -260,7 +265,7 @@ impl Target {
                 let shape = attribute.shape().unwrap();
                 let kind = attribute.datatype().unwrap();
                 drop((attribute, reader));
-                let file = File::open(path).unwrap();
+                let file = open(path);
                 let group = file.group(group).unwrap();
                 let words: Vec<[u8; 8]> = raw.as_chunks().0.to_vec();
                 match kind {
@@ -298,7 +303,7 @@ impl Target {
                 if bytes.is_empty() {
                     return false;
                 }
-                let file = File::open(path).unwrap();
+                let file = open(path);
                 let start = file.dataset_position(name).unwrap();
                 file.close().unwrap();
                 let place = start + bytes.len() as u64 - 1;
@@ -355,7 +360,7 @@ fn every_value_and_every_unknown_object_is_compared() {
 
     let change = |path: &str, change: &dyn Fn(&crate::hdf5::Group)| {
         restore();
-        let file = File::open(&changed).unwrap();
+        let file = open(&changed);
         change(&file.group(path).unwrap());
         file.close().unwrap();
         assert!(check().is_err());

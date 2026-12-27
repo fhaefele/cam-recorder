@@ -12,6 +12,8 @@ pub(crate) enum Step {
     Written,
     /// The file was compared with the segment for the first time.
     Verified,
+    /// A change of the file has its copy in memory, and the file is as before.
+    Copied,
     /// A change of the file has room behind its end, and nothing else is different
     /// yet.
     RoomMade,
