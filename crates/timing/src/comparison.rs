@@ -313,7 +313,8 @@ impl RunningComparison {
         let Some(next_ns) = self.not_before_ns(group + 1) else {
             return;
         };
-        let own_ns = self.not_before_ns(group);
+        // Nothing is known about the time at which the counter shows the first pulse.
+        let own_ns = self.not_before_ns(group).filter(|_| group > 0);
         let cameras = self.cameras.iter_mut().zip(&latest.ended_ns);
         for (index, (camera, &ended_ns)) in cameras.enumerate() {
             let Some(ended_ns) = ended_ns else {

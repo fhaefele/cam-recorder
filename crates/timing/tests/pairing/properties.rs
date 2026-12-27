@@ -75,11 +75,12 @@ fn slow_ppm() -> impl Strategy<Value = f64> {
 /// all others.
 fn counter_ns(pulses: usize, period: i64) -> impl Strategy<Value = Vec<i64>> {
     let later = prop::collection::vec(part(), pulses);
-    (part(), later).prop_map(move |(first, later)| {
+    (part(), part(), later).prop_map(move |(all, first, later)| {
+        let all = within(0..=(period / 8).min(180_000), all);
         let later = later
             .into_iter()
-            .map(|part| within(0..=COUNTER_SPREAD_NS, part));
-        let first = within(0..=(period / 2).min(150_000), first);
+            .map(|part| all + within(0..=COUNTER_SPREAD_NS, part));
+        let first = all + within(0..=(period / 2).min(150_000), first);
         std::iter::once(first).chain(later.skip(1)).collect()
     })
 }
@@ -249,18 +250,22 @@ fn counting_rig() -> impl Strategy<Value = Rig> {
                     latencies_ns: latencies.into_iter().map(ns).collect(),
                     waits_ns: waits.into_iter().map(ns).collect(),
                 };
-                // The limit counts from the moment at which the counter shows the pulse, but not for
-                // the first one. Pulses and frames are rounded to 1 ns.
-                let early = within(0..=199_998, early);
-                let shown = rig.pulses_ns().zip(rig.shown_ns()).skip(1);
-                let latest = shown.map(|(pulse, shown)| early.min(199_998 - (shown - pulse)));
-                rig.early_ns = std::iter::once(early)
-                    .chain(latest)
-                    .map(|ns| ns as u64)
-                    .collect();
+                rig.early_ns = earliest_ends(&rig, within(0..=199_998, early));
                 rig
             },
         )
+}
+
+/// By how much the frames of each pulse end sooner: `early`, or less where that is not allowed.
+/// The limit counts from the moment at which the counter shows the pulse, but not for the first
+/// one. Pulses and frames are rounded to 1 ns.
+fn earliest_ends(rig: &Rig, early: i64) -> Vec<u64> {
+    let shown = rig.pulses_ns().zip(rig.shown_ns()).skip(1);
+    let others = shown.map(|(pulse, shown)| early.min(199_998 - (shown - pulse)).max(0));
+    std::iter::once(early)
+        .chain(others)
+        .map(|ns| ns as u64)
+        .collect()
 }
 
 /// What the driver gives instead of the frame of a group.

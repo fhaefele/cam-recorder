@@ -1581,6 +1581,22 @@ fn a_frame_that_came_too_early_is_reported_before_the_count() {
     );
 }
 
+/// The counter shows the first pulse 0.1 ms later than all others, and its frames end 0.1 ms
+/// sooner. No other frame does.
+#[test]
+fn the_first_frame_does_not_need_the_later_end_bound() {
+    let mut camera = Camera::steady(20);
+    (camera.exposure_us, camera.readout_us) = (1000.0, 4200.0);
+    let mut rig = Rig::at(200.0, vec![camera; 2]);
+    rig.counter_ns = vec![130_000; 20];
+    rig.counter_ns[0] = 230_000;
+    rig.early_ns = vec![0; 20];
+    rig.early_ns[0] = 100_000;
+    rig.host.readings = Some(vec![Reading::at(5_129_000), Reading::at(5_150_000)]);
+    let (run, _, _) = play(&rig);
+    assert_eq!(run.contradiction(), None);
+}
+
 #[test]
 fn a_reading_after_the_last_pulse_refutes_no_right_group() {
     for stops_first in [false, true] {

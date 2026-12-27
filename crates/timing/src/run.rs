@@ -272,8 +272,9 @@ impl RunEnd {
 ///   up to 150 ms.
 /// - The counter shows one pulse at most 10 us later after its start than another one. On the
 ///   hardware two pulses differed by about 5 us, and by less than 8 us including the
-///   uncertainty of the reading. The first one was shown about 0.1 ms late, so the time at which
-///   it is shown is never used.
+///   uncertainty of the reading. The first one was shown about 0.1 ms late, so nothing follows
+///   from the time at which it is shown or at which its frames end, except that the next one is
+///   due less than two periods later.
 /// - Every reading that can be true is true. One that is too low, such as a repeated old
 ///   value, could give a wrong proof. One that is too high could do so only after the
 ///   generator has stopped by itself, and directly before the stop it makes frames seem to
