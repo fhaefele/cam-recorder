@@ -284,6 +284,24 @@ impl Session {
         &self.settings
     }
 
+    /// Whether a session file with these settings needs no change to give the `other`
+    /// ones.
+    ///
+    /// This is equality, but for a frame rate that only differs by the noise of its
+    /// calculation. A board that was set to 59.94 Hz reports 59.939999999999976 Hz.
+    pub fn has_same_settings(&self, other: &Self) -> bool {
+        let rate = other.settings.hardware.frame_rate_hz;
+        if self.canonical_json == other.canonical_json {
+            return true;
+        }
+        if !is_same_frame_rate(self.settings.hardware.frame_rate_hz, rate) {
+            return false;
+        }
+        let mut settings = self.settings.clone();
+        settings.hardware.frame_rate_hz = rate;
+        render::canonical_json(&settings, &self.directory_text()) == other.canonical_json
+    }
+
     /// Every key of a session file with the value that it has here, all defaults
     /// included and repeated for each camera.
     pub fn tables(&self) -> Tables {
@@ -390,4 +408,9 @@ fn check_filename(settings: &Settings) -> Result<(), ConfigError> {
     (1..=10)
         .filter_map(NonZeroU64::new)
         .try_for_each(|recording| stem(settings, SystemTime::UNIX_EPOCH, recording, run).map(drop))
+}
+
+/// Whether two frame rates differ by no more than the noise of a calculation.
+pub fn is_same_frame_rate(left: f64, right: f64) -> bool {
+    (left - right).abs() <= left.abs() * 1e-9
 }
