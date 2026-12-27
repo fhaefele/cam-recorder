@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error,
-    disk::{CopyError, Disk},
+    disk::Disk,
     ownership::{exists, is_incomplete, read_text},
 };
 
@@ -62,11 +62,7 @@ impl Settings {
         if !disk.remove(&new, is_own)? {
             return Err(Error::Unexpected(new));
         }
-        disk.write_new(&new, &mut bytes.as_slice(), false)
-            .map_err(|error| match error {
-                CopyError::Disk(error) => error,
-                CopyError::Source(error) => Error::disk("write", &new, error),
-            })?;
+        disk.write_text(&new, &bytes)?;
         disk.replace(&new, path, is_own)?;
         disk.sync_directory(path.parent().unwrap_or(path))
     }

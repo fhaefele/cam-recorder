@@ -317,3 +317,48 @@ fn missing_commands() {
     let had_none = format!("{} had no command", scene.path("bin").display());
     told(installation.uninstall(), &had_none);
 }
+
+// What an installer left that was ended early: the names and permissions.
+
+/// The file is not finished before it is compared, so it is known afterwards.
+#[test]
+fn a_program_that_changes_while_it_is_copied() {
+    for is_first in [true, false] {
+        let scene = if is_first {
+            Scene::new()
+        } else {
+            Scene::with_old()
+        };
+        let program = scene.camera_program(NEW, "5.11");
+        let release = scene.release(NEW);
+        for source in [program.clone(), release.join("cam-recorder")] {
+            let intact = fs::read(&source).unwrap();
+            let before = state(&scene);
+            let copy = if source == program {
+                CAMERA_PROGRAM
+            } else {
+                "cam-recorder"
+            };
+            let gate = gate_when(
+                move |step, path| step == Step::CreateFile && path.ends_with(copy),
+                {
+                    let source = source.clone();
+                    move || {
+                        let mut text = fs::read(&source)?;
+                        text.push(b'\n');
+                        fs::write(&source, text)
+                    }
+                },
+            );
+            let options = Options {
+                camera_program: Some(program.clone()),
+                ..default()
+            };
+            Scene::with_gate(scene.home.path(), gate)
+                .install(&release, &options)
+                .unwrap_err();
+            assert_eq!(state(&scene), before);
+            fs::write(&source, intact).unwrap();
+        }
+    }
+}

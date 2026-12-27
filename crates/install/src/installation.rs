@@ -302,8 +302,10 @@ impl Installation {
         for name in manifest.commands() {
             probe::check_command(&staged.join(name), name, &manifest.version)?;
         }
-        if let Some(program) = &options.camera_program {
-            self.copy_camera_program(program, &manifest, &staged)?;
+        if let Some(program) = &options.camera_program
+            && let Some(record) = manifest.files.get(CAMERA_PROGRAM)
+        {
+            self.copy_camera_program(program, record, &staged)?;
         }
         // Before a version is complete, so that one without settings shows that they
         // were lost.
@@ -352,7 +354,7 @@ impl Installation {
     fn copy_camera_program(
         &self,
         program: &Path,
-        manifest: &Manifest,
+        record: &FileRecord,
         staged: &Path,
     ) -> Result<(), Error> {
         let copy = staged.join(CAMERA_PROGRAM);
@@ -362,17 +364,12 @@ impl Installation {
         };
         File::open(program)
             .map_err(CopyError::Source)
-            .and_then(|mut source| self.disk.write_new(&copy, &mut source, true))
+            .and_then(|source| self.disk.write_new(&copy, source, record, true))
             .map_err(|error| match error {
                 CopyError::Source(error) => refuse(format!("it cannot be read: {error}")),
                 CopyError::Disk(error) => error,
-            })?;
-        let copied = FileRecord::of(&copy).map_err(|error| Error::disk("read", &copy, error))?;
-        if manifest.files.get(CAMERA_PROGRAM) == Some(&copied) {
-            Ok(())
-        } else {
-            Err(refuse("it changed while it was copied".to_owned()))
-        }
+                CopyError::Changed => refuse("it changed while it was copied".to_owned()),
+            })
     }
 
     /// Refuses an update after which a program would be missing. Returns a note if

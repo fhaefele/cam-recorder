@@ -16,7 +16,7 @@ use flate2::bufread::GzDecoder;
 use crate::{
     Error,
     disk::{CopyError, Disk},
-    manifest::{CAMERA_PROGRAM, FileRecord, MANIFEST, Manifest, Measured, is_program},
+    manifest::{CAMERA_PROGRAM, FileRecord, MANIFEST, Manifest, is_program},
 };
 
 const LONGEST_MANIFEST: u64 = 1 << 20;
@@ -54,10 +54,14 @@ impl<'a> Release<'a> {
             is_archive,
             manifest,
         };
-        release.each_file(|_, source| {
-            io::copy(source, &mut io::sink())
-                .map(drop)
-                .map_err(CopyError::Source)
+        release.each_file(|_, record, source| {
+            // One byte more shows that a file is too long.
+            let source = source.take(record.size.saturating_add(1));
+            match FileRecord::read(source) {
+                Ok(found) if found == *record => Ok(()),
+                Ok(_) => Err(CopyError::Changed),
+                Err(error) => Err(CopyError::Source(error)),
+            }
         })?;
         Ok(release)
     }
@@ -68,30 +72,30 @@ impl<'a> Release<'a> {
 
     /// Copies the files of the manifest into a new directory and checks them again.
     pub fn copy(&self, disk: &Disk, directory: &Path) -> Result<(), Error> {
-        self.each_file(|name, mut source| {
-            disk.write_new(&directory.join(name), &mut source, is_program(name))
+        self.each_file(|name, record, source| {
+            disk.write_new(&directory.join(name), source, record, is_program(name))
         })
     }
 
-    /// Hands every file of the manifest to `take`, which reads it to its end, and
-    /// refuses a release that is not exactly what the manifest says.
+    /// Hands every file of the manifest with its record to `take`, which compares it
+    /// with that, and refuses a release that is not exactly what the manifest says.
     fn each_file(
         &self,
-        mut take: impl FnMut(&str, &mut dyn Read) -> Result<(), CopyError>,
+        mut take: impl FnMut(&str, &FileRecord, &mut dyn Read) -> Result<(), CopyError>,
     ) -> Result<(), Error> {
         let source = Source(self.path);
         if self.is_archive {
             return self.unpack(&source, &mut take);
         }
         self.manifest.files.iter().try_for_each(|(name, record)| {
-            source.check(name, record, source.open(name)?, &mut take)
+            take(name, record, &mut source.open(name)?).map_err(|error| source.failed(name, error))
         })
     }
 
     fn unpack(
         &self,
         source: &Source<'_>,
-        take: &mut impl FnMut(&str, &mut dyn Read) -> Result<(), CopyError>,
+        take: &mut impl FnMut(&str, &FileRecord, &mut dyn Read) -> Result<(), CopyError>,
     ) -> Result<(), Error> {
         let mut unpacked = source.unpack()?;
         let mut archive = tar::Archive::new(&mut unpacked);
@@ -102,7 +106,7 @@ impl<'a> Release<'a> {
         }
         let mut found = BTreeSet::new();
         for entry in entries {
-            let entry = entry.map_err(|error| source.unreadable(&error))?;
+            let mut entry = entry.map_err(|error| source.unreadable(&error))?;
             let Some(name) = source.file_name(&entry, &mut top)? else {
                 continue;
             };
@@ -112,7 +116,7 @@ impl<'a> Release<'a> {
             if !found.insert(name.clone()) {
                 return Err(source.refuse(format!("contains {name} twice")));
             }
-            source.check(&name, record, entry, take)?;
+            take(&name, record, &mut entry).map_err(|error| source.failed(&name, error))?;
         }
         if let Some(missing) = self
             .manifest
@@ -264,24 +268,13 @@ impl Source<'_> {
         Ok(manifest)
     }
 
-    /// Hands a file to `take` and compares it with its record.
-    fn check(
-        &self,
-        name: &str,
-        record: &FileRecord,
-        source: impl Read,
-        take: &mut impl FnMut(&str, &mut dyn Read) -> Result<(), CopyError>,
-    ) -> Result<(), Error> {
-        // One byte more shows that a file is too long.
-        let mut source = Measured::new(source.take(record.size.saturating_add(1)));
-        take(name, &mut source).map_err(|error| match error {
+    fn failed(&self, name: &str, error: CopyError) -> Error {
+        match error {
             CopyError::Source(error) => self.unreadable(&error),
             CopyError::Disk(error) => error,
-        })?;
-        if source.finish() == *record {
-            Ok(())
-        } else {
-            Err(self.refuse(format!("{name} does not have the checksum in {MANIFEST}")))
+            CopyError::Changed => {
+                self.refuse(format!("{name} does not have the checksum in {MANIFEST}"))
+            }
         }
     }
 }

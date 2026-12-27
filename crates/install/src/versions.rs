@@ -21,7 +21,7 @@ use std::{
 
 use crate::{
     Error,
-    disk::{CopyError, Disk, HeldLock},
+    disk::{Disk, HeldLock},
     manifest::{MANIFEST, Manifest, is_lower_hex, is_program, version_name},
     ownership::{
         exists, is_directory, is_file_with, is_incomplete, is_link_to, open_directory, read_text,
@@ -120,12 +120,7 @@ impl Versions<'_> {
         self.disk.create_directory(&path)?;
         // First, so that an interrupted installation can be told from files of
         // somebody else.
-        self.disk
-            .write_new(&path.join(MANIFEST), &mut bytes.as_slice(), false)
-            .map_err(|error| match error {
-                CopyError::Disk(error) => error,
-                CopyError::Source(error) => Error::disk("write", &path, error),
-            })?;
+        self.disk.write_text(&path.join(MANIFEST), &bytes)?;
         // Otherwise a power failure could leave programs without it.
         self.disk.sync_directory(&path)?;
         Ok(path)

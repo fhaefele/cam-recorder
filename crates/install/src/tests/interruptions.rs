@@ -251,6 +251,13 @@ fn everything_is_synced_before_it_is_used() {
                         assert!(later[..next].contains(&sync), "{shown}");
                     }
                 }
+                // Otherwise a power failure could keep the permissions of a complete
+                // file, but not its content.
+                Step::Complete => {
+                    let before = steps[..at].iter().rfind(|(_, found)| found == path);
+                    assert_eq!(before.unwrap().0, Step::SyncFile, "{shown}");
+                    assert!(synced(Step::SyncFile, path), "{shown}");
+                }
                 // The link that the switch renames is synced with it.
                 Step::CreateLink if parent == scene.root() => {}
                 Step::CreateLink | Step::Rename | Step::CreateDirectory => {
