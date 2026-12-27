@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     mem,
     os::unix::net::UnixStream,
     sync::{
@@ -20,7 +21,7 @@ use crate::{
     CameraDriver, Cameras, OpenFailure,
     acknowledgement::Command,
     alarm::Alarm,
-    capture::Capture,
+    capture::{Capture, LastCounts},
     outbox::Outbox,
     outputs::{NotOn, Output, Outputs},
     slots::Slots,
@@ -36,6 +37,9 @@ const BASELINE_LIMIT: Duration = Duration::from_secs(1);
 pub enum Work {
     Open(OpenRequest),
     Start(StartCapture),
+    /// A request to start that came before the answer to a request to stop. A message of
+    /// the old capture could otherwise be taken for one of the new capture.
+    StartDuringStop,
     Stop(StopCapture),
     ReturnPool,
     Close,
@@ -53,9 +57,17 @@ pub struct Shared {
     pub acknowledgement: Sender<Command>,
 }
 
-/// A driver reserves memory for the images before it knows whether it gets them.
-fn check_images(request: &OpenRequest) -> Result<(), CameraError> {
+/// What no driver has to check. It reserves memory for the images before it knows whether
+/// it gets them. And two names for one camera would share its settings.
+fn check(request: &OpenRequest) -> Result<(), CameraError> {
+    let mut names = BTreeMap::new();
     for (name, camera) in &request.cameras {
+        if let Some(other) = names.insert(&camera.hardware_id, name) {
+            return Err(CameraError::failed(format_args!(
+                "{other} and {name} are the same camera {}",
+                camera.hardware_id
+            )));
+        }
         let region = camera.settings.readout_region;
         let shape = ImageShape::new(region, request.pixel_format);
         if !shape.is_ok_and(|shape| shape.bytes() <= MOST_IMAGE_BYTES) {
@@ -85,10 +97,15 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
     };
     loop {
         let message = reader.read(socket);
+        let mut is_stopping = false;
         if let Ok(Some(message)) = &message {
-            // A `match` on the call itself would hold the lock while the text is
-            // written, which can block. The watch needs this lock.
-            let accepted = shared.out.contact().received(message, Instant::now());
+            // The lock is not held while the text is written, which can block. The watch
+            // needs this lock.
+            let accepted = {
+                let mut contact = shared.out.contact();
+                is_stopping = contact.is_stopping();
+                contact.received(message, Instant::now())
+            };
             match accepted {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -97,12 +114,17 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
         }
         let request = match message {
             Ok(Some(ToCameras::Open(request))) => Work::Open(request),
+            Ok(Some(ToCameras::Start(_))) if is_stopping => Work::StartDuringStop,
             Ok(Some(ToCameras::Start(request))) => Work::Start(request),
             Ok(Some(ToCameras::Stop(request))) => Work::Stop(request),
             Ok(Some(ToCameras::ReturnPool)) => Work::ReturnPool,
-            Ok(Some(ToCameras::Close)) => Work::Close,
+            Ok(Some(ToCameras::Close)) => {
+                // At once, whatever the main thread still has to do before.
+                let _ = shared.acknowledgement.send(Command::End);
+                Work::Close
+            }
             Ok(Some(ToCameras::PulseAcknowledgement { length })) => {
-                // Its thread ends only after a request to close.
+                // Its thread ends only after a request to close, and then no pulse follows.
                 let _ = shared.acknowledgement.send(Command::Pulse(length));
                 continue;
             }
@@ -161,7 +183,16 @@ struct Open<C: Cameras> {
     layout: Option<SlotLayout>,
     shortest_quiet: Duration,
     shortest_group_limit: Duration,
-    capture: Option<Capture<C>>,
+    acquisition: Acquisition<C>,
+}
+
+/// What the cameras do, as far as a start and a stop are concerned.
+enum Acquisition<C: Cameras> {
+    Stopped,
+    /// It could not be stopped after a start that failed. Nobody takes its images.
+    Abandoned,
+    /// It runs for this capture, or could not be stopped after it.
+    Captured(Box<Capture<C>>),
 }
 
 impl<D: CameraDriver> Session<D> {
@@ -185,6 +216,9 @@ impl<D: CameraDriver> Session<D> {
                     Ok(()) => continue,
                     Err(error) => FromCameras::Started(Err(error)),
                 },
+                Work::StartDuringStop => FromCameras::Started(Err(not_now(
+                    "the request to stop the capture before has no answer yet",
+                ))),
                 Work::Stop(request) => FromCameras::Stopped(self.stop(request)),
                 Work::ReturnPool => FromCameras::PoolReturned(self.return_pool()),
                 Work::Close | Work::End => break,
@@ -215,7 +249,7 @@ impl<D: CameraDriver> Session<D> {
                 return Err(not_now("the cameras were opened before"));
             }
         };
-        if let Err(error) = check_images(request) {
+        if let Err(error) = check(request) {
             self.state = State::Unopened(driver);
             return Err(error);
         }
@@ -230,7 +264,7 @@ impl<D: CameraDriver> Session<D> {
                     layout: request.slot_layout(&opened.applied),
                     shortest_quiet: opened.shortest_quiet(),
                     shortest_group_limit: opened.shortest_group_limit(),
-                    capture: None,
+                    acquisition: Acquisition::Stopped,
                 });
                 Ok(opened)
             }
@@ -253,7 +287,7 @@ impl<D: CameraDriver> Session<D> {
     fn start(&mut self, request: StartCapture) -> Result<(), CameraError> {
         let shared = Arc::clone(&self.shared);
         let open = self.opened()?;
-        if open.capture.is_some() {
+        if let Acquisition::Captured(_) = open.acquisition {
             return Err(not_now("a capture is running already"));
         }
         let pool = shared
@@ -292,8 +326,11 @@ impl<D: CameraDriver> Session<D> {
                  {shortest:?} is the shortest"
             )));
         }
+        if let Acquisition::Abandoned = open.acquisition {
+            open.stop_acquisition()?;
+        }
         let started = open.start_capture(&shared, pool, request);
-        started.map_err(|error| match open.end_capture() {
+        started.map_err(|error| match open.abandon_capture() {
             Ok(()) => error,
             Err(also) => CameraError::failed(format_args!("{error}, and then {also}")),
         })
@@ -302,24 +339,23 @@ impl<D: CameraDriver> Session<D> {
     fn stop(&mut self, request: StopCapture) -> Result<CaptureEnd, CameraError> {
         let outputs = Arc::clone(&self.shared.outputs);
         let open = self.opened()?;
-        let Some(capture) = &mut open.capture else {
+        let Acquisition::Captured(capture) = &mut open.acquisition else {
             return Err(not_now("no capture is running"));
         };
-        capture.expect_images(false);
+        capture.expect_silence();
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
-        let (boundaries, has_ended) = capture.finish(request.limit);
-        // Last, because the driver can still lose an image of the last pulses.
-        let layout = open.layout.iter().flat_map(SlotLayout::shapes);
-        let lost = layout
-            .map(|(camera, _)| (camera, open.cameras.lost_images(camera)))
-            .collect();
+        let LastCounts {
+            boundaries,
+            lost,
+            has_ended,
+        } = capture.finish(request.limit);
         Ok(CaptureEnd {
             triggers_stopped,
             boundaries,
             lost,
             // It must not stop while a thread can still have an image.
             acquisition_stopped: if has_ended {
-                open.end_capture()
+                open.stop_acquisition()
             } else {
                 let error = "a call to the cameras did not return in time";
                 Err(CameraError::failed(error))
@@ -329,7 +365,8 @@ impl<D: CameraDriver> Session<D> {
 
     fn return_pool(&mut self) -> Result<(), CameraError> {
         if let State::Open(Open {
-            capture: Some(_), ..
+            acquisition: Acquisition::Captured(_),
+            ..
         }) = self.state
         {
             return Err(not_now("a capture is running"));
@@ -346,21 +383,22 @@ impl<D: CameraDriver> Session<D> {
             State::Open(open) => open,
         };
         let outputs = &self.shared.outputs;
-        if let Some(capture) = &open.capture {
-            capture.expect_images(false);
+        // First, because everything else can take long. A request to close has done this
+        // already.
+        let _ = self.shared.acknowledgement.send(Command::End);
+        if let Acquisition::Captured(capture) = &open.acquisition {
+            capture.expect_silence();
         }
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
-        let acquisition = open.end_capture();
-        // Ends its thread, which can still raise the output until then.
-        let _ = self.shared.acknowledgement.send(Command::End);
+        let acquisition = open.abandon_capture();
         if let Some(thread) = self.acknowledgement.take() {
             let _ = thread.join();
         }
         let acknowledgement_low = outputs.turn_off(Output::Acknowledgement).map(drop);
         outputs.disconnect();
         let mut shared = open.cameras;
-        // Only a guard of the outputs can still use the cameras. If it hangs, the
-        // alarm ends the process.
+        // Only a guard of the outputs or a thread that reads something for a capture can
+        // still use the cameras. All outputs are off.
         let cameras = loop {
             match Arc::try_unwrap(shared) {
                 Ok(cameras) => break cameras,
@@ -390,7 +428,11 @@ impl<C: Cameras> Open<C> {
     ) -> Result<(), CameraError> {
         self.cameras.start_acquisition()?;
         let capture = Capture::start(&self.cameras, shared, pool, request);
-        let capture = self.capture.insert(capture.map_err(CameraError::failed)?);
+        let capture = Box::new(capture.map_err(CameraError::failed)?);
+        self.acquisition = Acquisition::Captured(capture);
+        let Acquisition::Captured(capture) = &self.acquisition else {
+            unreachable!("it was assigned just now");
+        };
         let limit = BASELINE_LIMIT.max(2 * request.quiet);
         let boundaries = capture.boundaries(limit);
         // It must not go on without somebody who takes the images.
@@ -413,17 +455,27 @@ impl<C: Cameras> Open<C> {
             Err(NotOn::Refused(error)) => return Err(error),
             Err(NotOn::Failed { error, off }) => return Err(still_on(error, *off)),
         }
-        capture.expect_images(true);
+        capture.expect_images(&boundaries);
         capture
             .announce(boundaries)
             .map_err(|error| still_on(error, shared.outputs.turn_off(Output::Pulses)))
     }
 
-    /// Ends the threads of a capture and then the acquisition.
-    fn end_capture(&mut self) -> Result<(), CameraError> {
-        if let Some(capture) = self.capture.take() {
+    /// Ends a capture whose counts nobody needs, and the acquisition.
+    fn abandon_capture(&mut self) -> Result<(), CameraError> {
+        if let Acquisition::Captured(mut capture) =
+            mem::replace(&mut self.acquisition, Acquisition::Abandoned)
+        {
             capture.end();
         }
-        self.cameras.stop_acquisition()
+        self.stop_acquisition()
+    }
+
+    /// After an error everything stays as it is, so that this can be tried again. No thread
+    /// may have an image.
+    fn stop_acquisition(&mut self) -> Result<(), CameraError> {
+        self.cameras.stop_acquisition()?;
+        self.acquisition = Acquisition::Stopped;
+        Ok(())
     }
 }

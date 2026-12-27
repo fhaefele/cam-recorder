@@ -2,7 +2,7 @@ use std::{
     fmt,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cam_recorder_camera_protocol::{
@@ -12,12 +12,15 @@ use cam_recorder_camera_protocol::{
 use crate::{
     Cameras,
     alarm::{Alarm, exit},
-    switch::Switch,
+    switch::{Lowering, Switch},
 };
 
 /// How often an output is switched off before the process gives up and ends.
 const ATTEMPTS: u32 = 5;
 const RETRY_PAUSE: Duration = Duration::from_millis(10);
+/// How long it may take altogether until an output is off. A call takes milliseconds, so
+/// one that takes longer hangs.
+pub const SWITCH_OFF_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Output {
@@ -30,8 +33,10 @@ pub enum Output {
 /// process.
 ///
 /// [`Switch`] decides what counts as evidence that an output is off. It never stays
-/// without: either switching off succeeds after some attempts, or the alarm is raised
-/// and the process ends. Its exit reason is then [`ExitReason::OutputsUnknown`], and
+/// without once somebody wants it off: either that succeeds after some attempts and within
+/// [`SWITCH_OFF_LIMIT`], or the alarm is raised and the process ends. This goes for every
+/// caller, also if the call never returns, because the watch looks at the time. Its exit
+/// reason is then [`ExitReason::OutputsUnknown`], and
 /// the recorder starts a cleanup. An output is switched on only while it is known to
 /// be off, and never after the alarm.
 ///
@@ -47,8 +52,43 @@ struct State {
     /// Present while the cameras are open. A panic elsewhere cannot drop them.
     cameras: Option<Arc<dyn Switches>>,
     board: Board,
-    pulses: Switch,
-    acknowledgement: Switch,
+    pulses: Line,
+    acknowledgement: Line,
+}
+
+#[derive(Debug, Default)]
+struct Line {
+    switch: Switch,
+    /// Since when somebody wants it to be off, while it is not known to be.
+    wanted_off: Option<Instant>,
+}
+
+impl Line {
+    /// It was read back as off.
+    fn set_off(&mut self) {
+        self.switch.set_off();
+        self.wanted_off = None;
+    }
+
+    fn want_off(&mut self) {
+        if !self.switch.is_off() {
+            self.wanted_off.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// See [`Switch::lowered`].
+    fn lowered(&mut self, lowering: Lowering) -> bool {
+        let counts = self.switch.lowered(lowering);
+        if self.switch.is_off() {
+            self.wanted_off = None;
+        }
+        counts
+    }
+
+    fn is_overdue(&self) -> bool {
+        self.wanted_off
+            .is_some_and(|since| since.elapsed() > SWITCH_OFF_LIMIT)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,7 +130,7 @@ pub enum NotOn {
 }
 
 impl State {
-    fn switch(&mut self, output: Output) -> &mut Switch {
+    fn line(&mut self, output: Output) -> &mut Line {
         match output {
             Output::Pulses => &mut self.pulses,
             Output::Acknowledgement => &mut self.acknowledgement,
@@ -165,7 +205,8 @@ impl Outputs {
     /// Whether nobody has to switch anything off after this process.
     fn is_settled(&self) -> bool {
         let state = self.state();
-        state.board == Board::Untouched || state.pulses.is_off() && state.acknowledgement.is_off()
+        state.board == Board::Untouched
+            || state.pulses.switch.is_off() && state.acknowledgement.switch.is_off()
     }
 
     pub fn turn_on(&self, output: Output) -> Result<Switched, NotOn> {
@@ -179,7 +220,7 @@ impl Outputs {
             if self.alarm.raised().is_some() {
                 return refused("the camera process is ending");
             }
-            if !state.switch(output).begin_raising() {
+            if !state.line(output).switch.begin_raising() {
                 return refused(match output {
                     Output::Pulses => "the pulses are running already",
                     Output::Acknowledgement => {
@@ -192,7 +233,7 @@ impl Outputs {
         let started = MonotonicNanos::now();
         let result = cameras.switch(output, true);
         let completed = MonotonicNanos::now();
-        self.state().switch(output).end_raising();
+        self.state().line(output).switch.end_raising();
         match result {
             Ok(()) => Ok(Switched { started, completed }),
             Err(error) => Err(NotOn::Failed {
@@ -202,9 +243,10 @@ impl Outputs {
         }
     }
 
-    /// Switches an output off and reads that back. If this fails again and again,
-    /// the process ends.
+    /// Switches an output off and reads that back. If this fails again and again or takes
+    /// too long, the process ends.
     pub fn turn_off(&self, output: Output) -> Result<Switched, CameraError> {
+        self.state().line(output).want_off();
         let started = MonotonicNanos::now();
         let mut attempt = 1;
         loop {
@@ -226,16 +268,22 @@ impl Outputs {
     fn try_off(&self, output: Output) -> Result<(), CameraError> {
         let (cameras, lowering) = {
             let mut state = self.state();
-            (state.cameras()?, state.switch(output).begin_lowering())
+            (state.cameras()?, state.line(output).switch.begin_lowering())
         };
         cameras.switch(output, false)?;
-        if self.state().switch(output).lowered(lowering) {
+        if self.state().line(output).lowered(lowering) {
             Ok(())
         } else {
             Err(CameraError::failed(
                 "another call was switching the output on at the same time",
             ))
         }
+    }
+
+    /// Whether an output should be off for too long already. Never blocks for long.
+    pub fn is_overdue(&self) -> bool {
+        let state = self.state();
+        state.pulses.is_overdue() || state.acknowledgement.is_overdue()
     }
 
     /// Waits for the alarm, and then switches off until the output is off.
@@ -252,7 +300,7 @@ impl Outputs {
     }
 
     fn is_known_to_be_off(&self, output: Output) -> bool {
-        self.state().switch(output).is_off()
+        self.state().line(output).switch.is_off()
     }
 
     /// Ends the process, and tells if an output may still be on.

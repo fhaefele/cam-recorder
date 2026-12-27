@@ -7,7 +7,7 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CounterReading, Frame, FromCameras, ImageStatus,
-    MonotonicNanos, PulseReading, StartCapture, StopCapture, ToCameras,
+    MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_camera_simulation::{
     FIRST_PULSE_COUNT, Fault, Incident, Pace, PlannedFault, Script, Step, TRANSFER_ERROR,
@@ -191,32 +191,236 @@ fn the_pulses_are_not_read_after_a_fault() {
     assert!(readings <= 1, "{readings}");
 }
 
+/// Reads and gives back all groups until the answer to a stop that all threads have obeyed.
+fn stopped(recorder: &mut Recorder, pool: &ImagePool) -> CaptureEnd {
+    loop {
+        match recorder.receive().unwrap() {
+            FromCameras::Stopped(end) => {
+                let end = end.unwrap();
+                assert_eq!(end.acquisition_stopped, Ok(()));
+                return end;
+            }
+            FromCameras::Group(group) => {
+                drop(accept(pool, group));
+                recorder.grant(pool);
+            }
+            FromCameras::Started(Ok(_)) | FromCameras::Counters(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+/// As [`stopped`], with the readings of the pulses that are usual.
+fn stop_answer(recorder: &mut Recorder, pool: &ImagePool) {
+    loop {
+        match recorder.next() {
+            FromCameras::Stopped(end) => {
+                return assert_eq!(end.unwrap().acquisition_stopped, Ok(()));
+            }
+            FromCameras::Group(group) => drop(accept(pool, group)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
 /// It would look as if it belonged to the next capture.
 #[test]
-fn a_reading_that_ends_after_its_capture_was_given_up_is_dropped() {
+fn a_slow_reading_of_the_pulses_holds_up_nothing_and_stays_in_its_capture() {
     let by = Duration::from_secs(3);
     let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
         incidents: vec![Incident::SlowPulseCount { by }],
+        ..Script::default()
+    });
+    let pool = recorder.capture(&request(2), 128, START);
+    recorder.group(&pool);
+    // The first reading begins within some milliseconds.
+    std::thread::sleep(Duration::from_millis(200));
+    let begin = Instant::now();
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    stopped(&mut recorder, &pool);
+    assert!(begin.elapsed() < by / 3, "{:?}", begin.elapsed());
+
+    recorder.grant(&pool);
+    let second = MonotonicNanos::now();
+    recorder.send(ToCameras::Start(START));
+    let readings = pulse_readings(&mut recorder, &pool, 1);
+    assert!(readings[0].began > second);
+}
+
+#[test]
+fn a_slow_reading_of_the_front_input_says_nothing_after_its_capture() {
+    let slow = Duration::from_secs(2);
+    let bench = Bench::new();
+    let step = Step::ReadFrontInput;
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(step, Fault::Slow(slow)).times(1)],
+        ..bench.script()
+    });
+    let start = StartCapture {
+        watch_front_input: true,
+        ..START
+    };
+    let pool = recorder.capture(&request(2), 6, start);
+    bench.wait_for_board("the reading", |board| board.has_begun(step));
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    // Fails with a sample, which cannot come before the call has returned.
+    stopped(&mut recorder, &pool);
+    std::thread::sleep(slow);
+    assert_eq!(recorder.until_now(), []);
+}
+
+/// A transfer that takes long shows nowhere, so the counts look final before it ends.
+#[test]
+fn images_that_are_still_on_their_way_are_not_lost() {
+    let bench = Bench::new();
+    let late = [Camera1, Camera2].map(|camera| Incident::LateImage {
+        camera,
+        pulse: 1,
+        by: Duration::from_millis(250),
+    });
+    let slow = Fault::Slow(Duration::from_millis(350));
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: late.into(),
+        faults: vec![PlannedFault::new(Step::StopAcquisition, slow)],
+        ..bench.script()
+    });
+    let pool = recorder.capture(&request(2), 100, START);
+    bench.wait_for_board("pulses", |board| board.pulses_running);
+    std::thread::sleep(Duration::from_millis(30));
+    recorder.send(ToCameras::Stop(STOP));
+    let end = loop {
+        match recorder.next() {
+            FromCameras::Stopped(end) => break end.unwrap(),
+            FromCameras::Group(group) => drop(accept(&pool, group)),
+            FromCameras::Started(Ok(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(end.boundaries.settled() && pulses(&end) > 0);
+    for camera in end.boundaries.later.cameras.values() {
+        assert_eq!(camera.received, pulses(&end));
+    }
+}
+
+/// A camera that skips pulses makes each stop a little longer, but the counts are final
+/// long before the limit.
+#[test]
+fn a_stop_waits_only_for_a_missing_image_and_not_for_long() {
+    let skipped = Incident::SkippedPulse {
+        camera: Camera2,
+        pulse: 4,
+    };
+    let latest = QuietBoundaries::LATEST_IMAGE;
+    for (incidents, missing) in [(vec![], 0), (vec![skipped], 1)] {
+        let mut recorder = Recorder::start(Script {
+            incidents,
+            ..Script::default()
+        });
+        let pool = recorder.default_capture(&request(2));
+        for _ in 0..8 {
+            recorder.group(&pool);
+        }
+        let begin = Instant::now();
+        // One more group than the other camera has images for would be a fault.
+        recorder.send(ToCameras::Stop(STOP));
+        let end = loop {
+            match recorder.next() {
+                FromCameras::Stopped(end) => break end.unwrap(),
+                FromCameras::Group(group) => {
+                    drop(accept(&pool, group));
+                    recorder.grant(&pool);
+                }
+                FromCameras::Fault(_) if missing > 0 => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let took = begin.elapsed();
+        assert_eq!(took >= latest, missing > 0, "{took:?}");
+        assert!(took < STOP.limit / 2, "{took:?}");
+        assert!(end.boundaries.is_complete && end.boundaries.is_none_on_its_way);
+        let received = end.boundaries.later.cameras[&Camera2].received;
+        assert_eq!(received + missing, pulses(&end));
+    }
+}
+
+/// The cameras still run then, so nothing else may begin.
+#[test]
+fn an_acquisition_that_does_not_stop_can_be_stopped_again() {
+    let fail = Fault::Fail("still acquiring".to_owned());
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::StopAcquisition, fail).times(1)],
         ..Script::default()
     });
     let pool = recorder.default_capture(&request(2));
     recorder.group(&pool);
-    // The first reading begins within some milliseconds.
-    std::thread::sleep(Duration::from_millis(200));
-    recorder.send(ToCameras::Stop(SHORT_STOP));
-    loop {
-        match recorder.receive().unwrap() {
-            FromCameras::Stopped(end) => break assert!(end.unwrap().acquisition_stopped.is_err()),
-            FromCameras::Pulses(_) => panic!("the reading was not slow enough"),
-            _ => {}
-        }
-    }
-    std::thread::sleep(by);
-    let stop = ToCameras::Stop(SHORT_STOP);
-    let readings = readings_until(&mut recorder, stop, |message| {
-        matches!(message, FromCameras::Stopped(Ok(_)))
+    let (_, first) = stop(&mut recorder, &pool);
+    assert!(first.acquisition_stopped.is_err());
+    let refused = |text: &str| Err(CameraError::NotPossibleNow(text.to_owned()));
+    recorder.send(ToCameras::Start(START));
+    let running = refused("a capture is running already");
+    assert_eq!(
+        recorder.next(),
+        FromCameras::Started(running.map(|()| unreachable!()))
+    );
+    recorder.send(ToCameras::ReturnPool);
+    let running = refused("a capture is running");
+    assert_eq!(recorder.next(), FromCameras::PoolReturned(running));
+
+    let (_, second) = stop(&mut recorder, &pool);
+    assert_eq!(second.acquisition_stopped, Ok(()));
+    assert_eq!(
+        (second.boundaries, second.lost),
+        (first.boundaries, first.lost)
+    );
+    recorder.send(ToCameras::Start(START));
+    assert_eq!(numbers(&recorder.group(&pool).0.frames), [1, 1]);
+    close(recorder);
+}
+
+/// Nobody can ask for a stop of a capture that did not start.
+#[test]
+fn an_acquisition_that_runs_on_after_a_failed_start_is_stopped_by_the_next_one() {
+    let fail = |step| PlannedFault::new(step, Fault::Fail("busy".to_owned())).times(1);
+    let mut recorder = Recorder::start(Script {
+        faults: vec![fail(Step::StartTriggers), fail(Step::StopAcquisition)],
+        ..Script::default()
     });
-    assert_eq!(readings, 0);
+    let pool = recorder.default_capture(&request(2));
+    let error = CameraError::Failed("busy, and then busy".to_owned());
+    assert_eq!(recorder.next(), FromCameras::Started(Err(error)));
+    recorder.send(ToCameras::Start(START));
+    recorder.group(&pool);
+    close(recorder);
+}
+
+/// A fault of the old capture could otherwise be taken for one of the new capture.
+#[test]
+fn a_start_before_the_answer_to_a_stop_is_refused() {
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(300));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::StopAcquisition, slow)],
+        ..bench.script()
+    });
+    let pool = recorder.default_capture(&request(2));
+    recorder.group(&pool);
+    recorder.send(ToCameras::Stop(STOP));
+    bench.wait_for_board("the stop", |board| board.has_begun(Step::StopAcquisition));
+    recorder.send(ToCameras::Start(START));
+    stop_answer(&mut recorder, &pool);
+    let answer = recorder.next();
+    let FromCameras::Started(Err(CameraError::NotPossibleNow(_))) = answer else {
+        panic!("unexpected {answer:?}");
+    };
+    let starts = bench.board().log;
+    let starts = starts.iter().filter(|line| *line == "pulses on");
+    assert_eq!(starts.count(), 1);
+    // Afterwards it is possible.
+    recorder.send(ToCameras::Start(START));
+    recorder.group(&pool);
+    close(recorder);
 }
 
 /// The images go on while a reading takes long, and the reading says how long.
