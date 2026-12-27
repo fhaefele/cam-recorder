@@ -58,6 +58,8 @@ struct Waiting {
     items: VecDeque<Item>,
     /// When the first message was added that the thread is sending now.
     sending_since: Option<Instant>,
+    /// The last message was added.
+    has_ended: bool,
 }
 
 #[derive(Debug)]
@@ -68,7 +70,7 @@ struct Item {
 
 #[derive(Debug)]
 enum Content {
-    Message(Vec<u8>),
+    Message { bytes: Vec<u8>, is_last: bool },
     Flush(SyncSender<()>),
 }
 
@@ -89,7 +91,7 @@ impl Queue {
         waiting.sending_since = waiting.items.front().map(|item| item.added);
         while batch.len() < BATCH_BYTES {
             match waiting.items.pop_front()?.content {
-                Content::Message(bytes) => batch.extend(bytes),
+                Content::Message { bytes, .. } => batch.extend(bytes),
                 Content::Flush(done) => return Some(done),
             }
         }
@@ -127,16 +129,25 @@ impl Outbox {
         self.contact.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Nothing follows [`FromCameras::Closed`]. The threads that read requests and switch the
+    /// acknowledgement do not know when that is sent, so they can still have an answer.
     pub fn send(&self, message: FromCameras) {
         self.contact().sending(&message, Instant::now());
+        let is_last = matches!(message, FromCameras::Closed(_));
         match encode(message) {
-            Ok(bytes) => self.put(Content::Message(bytes)),
+            Ok(bytes) => self.put(Content::Message { bytes, is_last }),
             Err(error) => self.alarm.raise_with(ExitReason::Panicked, error),
         }
     }
 
     fn put(&self, content: Content) {
         let mut waiting = self.queue.lock();
+        if let Content::Message { is_last, .. } = content {
+            if waiting.has_ended {
+                return;
+            }
+            waiting.has_ended = is_last;
+        }
         if waiting.items.len() >= MOST_WAITING {
             drop(waiting);
             return self.alarm.raise(ExitReason::RecorderNotReading);
@@ -208,6 +219,8 @@ fn unread(socket: &UnixStream) -> io::Result<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    use cam_recorder_camera_protocol::MessageReader;
+
     use super::*;
 
     /// Nobody sends here, as if the thread for it did not get its turn.
@@ -224,5 +237,25 @@ mod tests {
         out.send(FromCameras::PoolTaken);
         std::thread::sleep(2 * A_MOMENT);
         assert!(out.is_crowded());
+    }
+
+    /// The recorder would take it for a broken rule, and then trust no report.
+    #[test]
+    fn nothing_follows_the_last_message() {
+        let (socket, theirs) = UnixStream::pair().unwrap();
+        let out = Outbox::start(socket, Arc::new(Alarm::new().unwrap())).unwrap();
+        for message in [
+            FromCameras::PoolTaken,
+            FromCameras::Closed(None),
+            FromCameras::PoolTaken,
+        ] {
+            out.send(message);
+        }
+        assert!(out.flush(None));
+        out.socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reader = MessageReader::new();
+        let received = std::iter::from_fn(|| reader.read::<FromCameras>(&theirs).unwrap());
+        let expected = [FromCameras::PoolTaken, FromCameras::Closed(None)];
+        assert!(received.eq(expected));
     }
 }
