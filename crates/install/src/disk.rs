@@ -351,14 +351,19 @@ impl Disk {
     /// Removes a file or link, but only if it is `is_own` right before that.
     /// Returns whether nothing has the name any more.
     pub fn remove(&self, path: &Path, is_own: impl Fn(&Path) -> bool) -> Result<bool, Error> {
-        if !exists(path) {
+        let missing = || match path.symlink_metadata() {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        };
+        if missing().map_err(|error| Error::disk("examine", path, error))? {
             return Ok(true);
         }
         self.step(Step::Remove, path, || {
             if is_own(path) {
                 fs::remove_file(path)?;
             }
-            Ok(!exists(path))
+            missing()
         })
     }
 

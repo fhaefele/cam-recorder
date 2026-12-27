@@ -24,6 +24,9 @@ pub(crate) struct Settings {
     /// The directory with the commands. Removing them later must find them, also
     /// if the environment has changed.
     pub commands: PathBuf,
+    /// An interrupted move may have created new commands before reporting the old ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_commands: Option<PathBuf>,
     /// Where updates come from. `None` after the installation of a file.
     #[serde(default)]
     pub channel: Option<Channel>,
@@ -40,6 +43,7 @@ impl Settings {
         Self {
             format: FORMAT,
             commands,
+            previous_commands: None,
             channel: None,
             cameras: false,
             shells: Vec::new(),

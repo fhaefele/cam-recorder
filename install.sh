@@ -44,10 +44,14 @@ load_release() {
     else
         place=$github/$repository/releases/latest/download
     fi
-    load "$place/$file.sha256" "$work/checksum" ||
-        fail "there is no such release, or it cannot be reached. --channel main installs the newest state of the main branch"
-    load "$place/$file" "$work/$file" || fail "the release cannot be loaded"
+    load "$place/$file.sha256" "$work/checksum" || return 1
+    load "$place/$file" "$work/$file" || return 1
     checksum=$(cut -c 1-64 "$work/checksum")
+}
+
+release_unavailable() {
+    cat "$work/errors" >&2
+    fail "there is no such release, or it cannot be reached. --channel main installs the newest state of the main branch"
 }
 
 # Loads the newest build of the main branch that passed all checks. GitHub gives
@@ -59,8 +63,10 @@ load_main() {
         fail "the channel main is only for GitHub users. Log in with \`gh auth login\` and try again"
     actions=repos/$repository/actions
     run=$(ask "$actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
-        --jq '.workflow_runs[0].id // empty') || fail "GitHub cannot be asked"
+        --jq '.workflow_runs[0] // empty | "\(.id) \(.head_sha)"') || fail "GitHub cannot be asked"
     [ -n "$run" ] || fail "no build of the main branch has passed all checks yet"
+    commit=${run#* }
+    run=${run%% *}
     found=$(ask "$actions/runs/$run/artifacts?per_page=100" --jq \
         "[.artifacts[] | select(.name == \"$file\" and (.expired | not))][0] // empty | \"\\(.id) \\(.digest)\"") ||
         fail "GitHub cannot be asked"
@@ -73,14 +79,17 @@ load_main() {
     checksum=${found##*sha256:}
 }
 
-# Prints the channel that the installed version follows, if there is one.
-saved_channel() {
-    case ${XDG_DATA_HOME-} in
-    /*) data=$XDG_DATA_HOME ;;
-    *) data=${HOME-}/.local/share ;;
-    esac
-    sed -n 's/^ *"channel": "\([a-z]*\)",\{0,1\}$/\1/p' \
-        "$data/cam-recorder-install/settings.json" 2>/dev/null || :
+# Only an installer from a checked archive reads the settings. A command in
+# PATH or even in the installation itself can belong to another program.
+unpack() {
+    [ "$(sha256sum <"$work/$file" | cut -c 1-64)" = "$checksum" ] ||
+        fail "the archive does not have the right checksum. Try again"
+    mkdir "$work/$1"
+    tar -xzf "$work/$file" -C "$work/$1"
+    release=$(echo "$work/$1"/*)
+    installer=$release/cam-recorder-install
+    [ ! -L "$release" ] && [ ! -L "$installer" ] && [ -f "$installer" ] && [ -x "$installer" ] ||
+        fail "the archive has no installer of its own"
 }
 
 # In a function, so that nothing runs if only a part of this script arrives.
@@ -114,11 +123,6 @@ main() {
 
     [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] ||
         fail "this script is for Linux on x86-64. For macOS and Windows, load cam-recorder-viewer from $github/$repository/releases"
-    if [ -z "$channel" ]; then
-        # A version names a release.
-        [ -n "$version" ] || channel=$(saved_channel)
-        channel=${channel:-stable}
-    fi
     # The installer compares the version. Without one, it keeps an installed one that
     # is newer.
     if [ -n "$version" ]; then
@@ -134,17 +138,41 @@ main() {
     trap 'rm -rf "$work"' EXIT
     trap 'exit 1' HUP INT TERM
 
+    case ${XDG_DATA_HOME-} in
+    /*) data=$XDG_DATA_HOME ;;
+    *) data=${HOME-}/.local/share ;;
+    esac
+    if [ -z "$channel" ] && { [ -n "$version" ] || [ ! -e "$data/cam-recorder-install/settings.json" ]; }; then
+        channel=stable
+    fi
     case $channel in
-    stable) load_release ;;
-    main) load_main ;;
+    "" | stable)
+        if load_release 2>"$work/errors"; then
+            unpack stable
+            [ -n "$channel" ] || channel=$("$installer" saved-channel)
+        elif [ -z "$channel" ]; then
+            # Until an installer can read the channel, a failure to load main
+            # is no reason to tell a stable user to install gh.
+            (load_main && echo "$commit $checksum" >"$work/build") 2>/dev/null || release_unavailable
+            read -r commit checksum <"$work/build"
+            unpack main
+            channel=$("$installer" saved-channel)
+            [ "$channel" = main ] || release_unavailable
+        else
+            release_unavailable
+        fi
+        ;;
+    main) ;;
     *) fail "the channel $channel does not exist. There are stable and main" ;;
     esac
-    [ "$(sha256sum <"$work/$file" | cut -c 1-64)" = "$checksum" ] ||
-        fail "the archive does not have the right checksum. Try again"
-    mkdir "$work/release"
-    tar -xzf "$work/$file" -C "$work/release"
-    release=$(echo "$work"/release/*)
-    "$release/cam-recorder-install" install "$release" --channel "$channel" "$@" </dev/null
+    if [ "$channel" = main ]; then
+        if [ ! -d "$work/main" ]; then
+            load_main
+            unpack main
+        fi
+        set -- --commit "$commit" "$@"
+    fi
+    "$installer" install "$release" --channel "$channel" "$@" </dev/null
 }
 
 # The braces stop a script whose last characters are missing.
