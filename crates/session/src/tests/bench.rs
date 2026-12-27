@@ -398,13 +398,14 @@ impl Bench {
             self.perform(false);
         }
         let had_late_work = !self.core.is_drained();
-        let outcome = self.core.finish(HostNanos(self.now));
+        self.core.finish(HostNanos(self.now));
         self.perform(false);
         // The threads of the disk wake up when nobody listens any more.
         self.disk_works(true);
         let closed = self.log.close(Duration::from_secs(20));
         assert!(closed.failure.is_none(), "{:?}", closed.failure);
-        drop((self.core, self.work, self.answers, self.written));
+        let outcome = self.core.outcome();
+        drop((self.work, self.answers, self.written));
         Done {
             outcome,
             events: self.events,

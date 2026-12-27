@@ -254,12 +254,16 @@ impl<S: EventSink> Session<S> {
         self.perform(None);
         self.wait_for_writers();
         self.check_location();
-        let outcome = self.core.finish(now());
+        self.core.finish(now());
         self.perform(None);
         // Threads that still write have to see that nobody permits anything any more.
         drop(self.writers);
         let run = self.files.close(self.limits.files);
-        Report { outcome, run }
+        Report {
+            // The last events may have been the first ones that nobody could write.
+            outcome: self.core.outcome(),
+            run,
+        }
     }
 
     fn wait_for_writers(&mut self) {

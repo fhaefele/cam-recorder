@@ -61,6 +61,8 @@ pub struct Setup {
     pub spare_slots: u32,
     /// The session panics at the first event with this name.
     pub panic_at: Option<&'static str>,
+    /// The log takes no more events from the first one with this name on.
+    pub log_full_at: Option<&'static str>,
 }
 
 impl Default for Setup {
@@ -83,6 +85,7 @@ impl Default for Setup {
             pulse_ms: 5,
             spare_slots: 100,
             panic_at: None,
+            log_full_at: None,
         }
     }
 }
@@ -102,6 +105,9 @@ pub struct Done {
 struct Sink<'a> {
     /// The name of the event at which it panics once.
     panic_at: Option<&'static str>,
+    /// The name of the first event that it cannot write.
+    full_at: Option<&'static str>,
+    is_full: bool,
     log: &'a SessionLog,
     copy: Sender<Event>,
 }
@@ -112,11 +118,18 @@ impl EventSink for Sink<'_> {
             self.panic_at = None;
             panic!("a synthetic mistake");
         }
+        self.is_full |= self.full_at == Some(event.body.name());
+        if self.is_full {
+            return;
+        }
         let _ = self.log.append(event);
         let _ = self.copy.send(event.clone());
     }
 
     fn failure(&mut self) -> Option<String> {
+        if self.is_full {
+            return Some("a synthetic full disk".into());
+        }
         self.log.failure().map(|failure| failure.to_string())
     }
 }
@@ -360,6 +373,8 @@ impl Setup {
         };
         let sink = Sink {
             panic_at: self.panic_at,
+            full_at: self.log_full_at,
+            is_full: false,
             log: &log,
             copy,
         };

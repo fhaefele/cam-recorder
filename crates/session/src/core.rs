@@ -124,6 +124,8 @@ pub(crate) struct Core {
     /// Complete files whose place in the session was not reported yet.
     handoffs: Vec<PublishedHandoff>,
     stored: Vec<(u64, String)>,
+    /// The files of recordings that had no result when the session was over.
+    unfinished: Vec<String>,
     /// The valid recordings of this acquisition whose slots are free again.
     kept: Vec<KeptRecording>,
     summary: RecordingSummary,
@@ -176,6 +178,7 @@ impl Core {
             recordings: Vec::new(),
             handoffs: Vec::new(),
             stored: Vec::new(),
+            unfinished: Vec::new(),
             kept: Vec::new(),
             summary: RecordingSummary::default(),
             faults: Vec::new(),
@@ -350,8 +353,9 @@ impl Core {
     }
 
     /// The session is over. Recordings without a result have none, and nobody knows what
-    /// will become of their files.
-    pub fn finish(&mut self, now: HostNanos) -> Outcome {
+    /// will become of their files. The [`outcome`](Self::outcome) is known once the last events
+    /// are in the log.
+    pub fn finish(&mut self, now: HostNanos) {
         self.advance(now);
         let mut unfinished = Vec::new();
         for recording in std::mem::take(&mut self.recordings) {
@@ -393,14 +397,18 @@ impl Core {
             },
         }));
         self.is_over = true;
+        self.unfinished = unfinished;
+    }
+
+    pub fn outcome(mut self) -> Outcome {
         self.notices.extend(self.input_pauses.notice());
         self.stored.sort();
         Outcome {
             summary: self.summary,
-            recordings: self.stored.drain(..).map(|(_, path)| path).collect(),
-            problem: self.problem.clone(),
-            notices: std::mem::take(&mut self.notices),
-            unfinished,
+            recordings: self.stored.into_iter().map(|(_, path)| path).collect(),
+            problem: self.problem,
+            notices: self.notices,
+            unfinished: self.unfinished,
             pauses: self.pauses,
         }
     }
