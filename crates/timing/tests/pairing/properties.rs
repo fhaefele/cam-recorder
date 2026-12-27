@@ -3,7 +3,10 @@
 
 use std::{collections::BTreeSet, ops::RangeInclusive, time::Duration};
 
-use cam_recorder_timing::{FrameRate, PairingFaultCause, PulseRun, SegmentProof, capture_deadline};
+use cam_recorder_events::DeviceNanos;
+use cam_recorder_timing::{
+    Delivery, FrameRate, PairingFaultCause, PulseRun, SegmentProof, capture_deadline,
+};
 use proptest::prelude::*;
 
 use crate::simulator::{Camera, FIRST_PULSE_NS, Host, Reading, Rig, Run};
@@ -260,6 +263,90 @@ fn counting_rig() -> impl Strategy<Value = Rig> {
         )
 }
 
+/// What the driver gives instead of the frame of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Defect {
+    /// Nothing. The frame comes in the next group.
+    Nothing,
+    /// The frame before once more.
+    Again,
+    /// The next frame. This one is lost, which the numbers show.
+    NextFrame,
+    NoTime,
+    ZeroTime,
+    /// The last time that was known.
+    SameTime,
+    EarlierTime,
+}
+
+fn defect() -> impl Strategy<Value = Defect> {
+    prop_oneof![
+        Just(Defect::NoTime),
+        Just(Defect::ZeroTime),
+        Just(Defect::SameTime),
+        Just(Defect::EarlierTime),
+        Just(Defect::Nothing),
+        Just(Defect::Again),
+        Just(Defect::NextFrame),
+    ]
+}
+
+/// The groups that a program receives if the driver fails at these cameras and groups, with
+/// the pulse behind each frame. A wrong time is always one that can be recognised.
+fn failing(
+    rig: &Rig,
+    mut defects: Vec<(prop::sample::Index, prop::sample::Index, Defect)>,
+) -> Vec<Vec<(Option<usize>, Option<Delivery>)>> {
+    let groups = rig.groups();
+    let mut cameras: Vec<Vec<_>> = (0..rig.cameras.len())
+        .map(|camera| {
+            let frames = groups.iter().enumerate();
+            frames
+                .map(|(group, frames)| (Some(rig.pulse(camera, group)), frames[camera]))
+                .collect()
+        })
+        .collect();
+    defects.sort_by_key(|&(.., defect)| defect);
+    for (camera, group, defect) in defects {
+        let frames = &mut cameras[camera.index(rig.cameras.len())];
+        if frames.is_empty() {
+            continue;
+        }
+        let group = group.index(frames.len());
+        let before = frames[..group].last().copied();
+        let mut known = frames[..group]
+            .iter()
+            .rev()
+            .filter_map(|(_, frame)| (*frame)?.timestamp_ns);
+        let known = known.find(|ns| ns.0 > 0);
+        let mut time = |ns| {
+            if let Some(frame) = &mut frames[group].1 {
+                frame.timestamp_ns = ns;
+            }
+        };
+        match defect {
+            Defect::NoTime => time(None),
+            Defect::ZeroTime => time(Some(DeviceNanos(0))),
+            // The first frame has none before it.
+            Defect::SameTime if known.is_some() => time(known),
+            Defect::EarlierTime if known.is_some() => {
+                time(known.map(|ns| DeviceNanos(ns.0.saturating_sub(1000))));
+            }
+            Defect::SameTime | Defect::EarlierTime => {}
+            Defect::Nothing => frames.insert(group, (None, None)),
+            Defect::Again => {
+                if let Some(before) = before {
+                    frames.insert(group, before);
+                }
+            }
+            Defect::NextFrame => drop(frames.remove(group)),
+        }
+    }
+    let count = cameras.iter().map(Vec::len).min().unwrap_or(0);
+    let group = |group: usize| cameras.iter().map(|frames| frames[group]).collect();
+    (0..count).map(group).collect()
+}
+
 /// Feeds a rig and checks after every group that nothing false is confirmed or
 /// called on time. Returns the run and the group at which it stopped.
 fn check_claims(rig: &Rig) -> Result<(Run, Option<usize>), TestCaseError> {
@@ -480,16 +567,28 @@ proptest! {
     }
 
     #[test]
-    fn no_comparison_passes_a_camera_that_has_skipped_a_pulse(rig in counting_rig()) {
-        let first_skip = rig.cameras.iter().filter_map(|camera| camera.skipped.first()).min();
+    fn no_comparison_passes_a_camera_that_has_skipped_a_pulse(
+        rig in counting_rig(),
+        defects in prop::collection::vec((any::<prop::sample::Index>(), any::<prop::sample::Index>(), defect()), 0..3),
+    ) {
+        let groups = failing(&rig, defects);
+        let is_right = |group: usize| groups[group].iter().all(|&(pulse, _)| pulse == Some(group));
+        let first_wrong = (0..groups.len()).find(|&group| !is_right(group));
         let mut run = rig.begin();
-        for group in rig.groups() {
-            let observed = run.observe(&group);
+        let mut had_fault = false;
+        for group in &groups {
+            let frames: Vec<_> = group.iter().map(|&(_, frame)| frame).collect();
+            let observed = run.observe(&frames);
             let shown = run.compared_groups() as usize;
-            prop_assert!(first_skip.is_none_or(|&skip| shown <= skip), "{} groups", shown);
+            prop_assert!(first_wrong.is_none_or(|wrong| shown <= wrong), "{} groups", shown);
             prop_assert!(!run.has_contradiction());
-            if observed.is_err() {
-                break;
+            if let Err(fault) = observed && !std::mem::replace(&mut had_fault, true) {
+                for evidence in &fault.groups {
+                    let group = evidence.group as usize;
+                    for (frame, (pulse, _)) in evidence.frames.iter().zip(&groups[group]) {
+                        prop_assert!(!frame.on_time || *pulse == Some(group));
+                    }
+                }
             }
         }
         let shown = run.compared_groups();
@@ -498,7 +597,7 @@ proptest! {
         prop_assert!(!has_fault || run.compared_groups() == shown);
         for group in limits(rig.rate_hz).start..run.received_groups() as usize {
             let proof = run.judge(group as u64..group as u64 + 1);
-            prop_assert!(proof != Ok(SegmentProof::Proven) || !rig.is_torn(group));
+            prop_assert!(proof != Ok(SegmentProof::Proven) || is_right(group));
         }
     }
 

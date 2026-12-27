@@ -166,7 +166,8 @@ pub struct RunEnd {
 ///    later ones.
 /// 2. A segment is proven if the [comparison while pulses
 ///    run](#comparison-while-pulses-run) covers it and the timestamps confirm it. This
-///    cannot be lost through a later fault, and no count at the stop is needed for it.
+///    cannot be lost through a later fault, and no count at the stop is needed for it. The
+///    last group that can add to it is the one that shows the fault.
 /// 3. At a stop without any fault, complete counts that agree prove all other segments.
 /// 4. After a fault, or if frames are missing at the stop, all other segments are refuted.
 /// 5. Counts that [cannot be true](Self::contradiction) refute every segment.
@@ -206,9 +207,11 @@ pub struct RunEnd {
 /// sooner, so it can postpone this proof but not fake it, however long it lasts.
 ///
 /// The comparison covers a segment if every camera has shown this in the last group of the
-/// segment or a later one. If a frame ended before its own pulse could have caused it, or
-/// a reading does not count a pulse whose frames had ended long enough before, that is a
-/// [contradiction](Self::contradiction).
+/// segment or a later one. Lost or repeated deliveries and missing timestamps do not disturb
+/// it: a frame says nothing if its camera may have sent an earlier pulse than that of its
+/// group, or if its time is missing or cannot be true. If a frame ended before its own pulse
+/// could have caused it, or a reading does not count a pulse whose frames had ended long
+/// enough before, that is a [contradiction](Self::contradiction).
 ///
 /// This needs the following, and nothing about delays or jitter:
 ///
@@ -225,7 +228,8 @@ pub struct RunEnd {
 ///   generator has stopped by itself, and directly before the stop it makes frames seem to
 ///   be missing. A count that rose by more pulses than the rate allows since the reading before
 ///   cannot be true.
-/// - All cameras share one transfer clock.
+/// - All cameras share one transfer clock. A timestamp is true, or it is missing or not later
+///   than the one before.
 /// - The time between two pulses differs from the applied period by at most 200 ppm of
 ///   the rate, until the generator stops.
 /// - No frame ends sooner after the counter shows its pulse than exposure plus readout less
@@ -349,7 +353,8 @@ impl PulseRun {
     /// comparison while pulses run has not covered.
     ///
     /// The group is counted and named even if it shows a fault. After a fault the same one
-    /// is returned for every further group.
+    /// is returned for every further group. Such groups prove nothing more, but their frames can
+    /// still show a contradiction.
     ///
     /// # Panics
     ///
@@ -361,10 +366,13 @@ impl PulseRun {
         received: HostNanos,
     ) -> Result<ReceivedGroup, OtherCapture> {
         self.capture.accept(capture)?;
-        let group = CaptureGroups::one(self.capture, self.received);
+        let number = self.received;
+        let group = CaptureGroups::one(self.capture, number);
         self.received += 1;
         let is_first_fault = self.pairing.fault().is_none();
         let mut status = self.pairing.observe(deliveries);
+        // Before a fault ends all proofs, its own frames may still show what is right.
+        self.running.observe(number, deliveries, received);
         if let Err(fault) = &mut status {
             if is_first_fault {
                 self.pairing.trust_only(self.running.frames());
@@ -376,13 +384,6 @@ impl PulseRun {
         }
         for (observed, delivery) in self.observed.iter_mut().zip(deliveries) {
             *observed += u64::from(delivery.is_some());
-        }
-        // A group without a fault has a timestamp for every camera.
-        let ended = deliveries
-            .iter()
-            .map(|frame| Some(frame.as_ref()?.timestamp_ns?.0));
-        if let (Ok(status), Some(ended_ns)) = (&status, ended.collect()) {
-            self.running.observe(status.group, ended_ns, received);
         }
         Ok(ReceivedGroup {
             group,

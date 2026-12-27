@@ -402,10 +402,10 @@ impl PairingMonitor {
     /// Takes the word of the timestamps back that a frame shows the pulse of its group, if
     /// one before it from the same camera has not been compared. `shown` holds the number
     /// of first frames of each camera that have.
-    pub(crate) fn trust_only(&mut self, shown: &[u64]) {
+    pub(crate) fn trust_only(&mut self, shown: impl Iterator<Item = u64> + Clone) {
         let groups = self.fault.iter_mut().flat_map(|fault| &mut fault.groups);
         for group in groups {
-            for (frame, &shown) in group.frames.iter_mut().zip(shown) {
+            for (frame, shown) in group.frames.iter_mut().zip(shown.clone()) {
                 frame.on_time &= shown >= group.group;
             }
         }

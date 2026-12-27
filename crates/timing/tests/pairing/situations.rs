@@ -471,13 +471,29 @@ fn a_wrong_time_base_confirms_no_group_that_was_still_waiting() {
     assert_eq!(confirmed(&run), START..end - 1);
 }
 
+/// Nothing is skipped, but both cameras are late for longer than tolerated.
+fn late_for_too_long() -> Rig {
+    let camera = Camera::steady(60).delayed(0, vec![4_700_000; START + 5]);
+    Rig::at(200.0, vec![camera; 2])
+}
+
+/// Their first frames on time are a fault, because the time expected before was wrong. The same
+/// frames show that nothing was skipped before them.
+#[test]
+fn the_group_with_a_fault_can_prove_the_groups_before_it() {
+    let rig = late_for_too_long();
+    let (mut run, _, fault) = play(&rig);
+    let first = fault.unwrap().first_group() as usize;
+    assert_eq!(judge(START..first, &run), SegmentProof::Proven);
+    assert_eq!(judge(START..first + 1, &run), SegmentProof::Refuted);
+    rig.stop(&mut run);
+    assert_eq!(judge(START..first, &run), SegmentProof::Proven);
+}
+
 #[test]
 fn a_fault_refutes_what_was_not_compared_whatever_is_counted_later() {
-    // Nothing is skipped, but both cameras are late for longer than tolerated.
-    let camera = Camera::steady(60).delayed(0, vec![4_700_000; START + 5]);
-    let complete = Rig::at(200.0, vec![camera.clone(), camera]);
-    let short = without_readings(losing_triggers(60, &[30, 50]));
-    for rig in [complete, short] {
+    for rig in [late_for_too_long(), losing_triggers(60, &[30, 50])] {
+        let rig = without_readings(rig);
         let (mut run, _, fault) = play(&rig);
         assert!(fault.is_some());
         let segment = START..START + 4;
@@ -1219,11 +1235,61 @@ fn a_reading_after_a_fault_still_shows_a_wrong_counter() {
     assert_eq!(
         run.contradictions(),
         [Contradiction::FewerPulsesThanGroups {
-            group: 29,
+            group: 30,
             pulses: 29,
         }]
     );
     assert_eq!(judge(START..30, &run), SegmentProof::Refuted);
+}
+
+#[test]
+fn the_group_with_a_fault_and_later_ones_still_show_a_contradiction() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(33); 2]);
+    let readings = (1..=20).map(|pulse| Reading::at(pulse * 5 * MS - 1000));
+    rig.host.readings = Some(readings.collect());
+    let mut groups = rig.groups();
+    // Camera 1 says nothing about its pulses from here on.
+    groups[30][1] = None;
+    for last in 30..33 {
+        let mut run = rig.begin();
+        for group in &groups[..=last] {
+            let _ = run.observe(group);
+        }
+        assert_eq!(run.fault().unwrap().first_group(), 30);
+        assert_eq!(judge(START..30, &run), SegmentProof::Proven);
+        // Camera 0 alone needed one pulse more.
+        run.read(&Reading::at((last as i64 + 2) * 5 * MS), last);
+        let group = last as u64;
+        let fewer = Contradiction::FewerPulsesThanGroups {
+            group,
+            pulses: group,
+        };
+        assert_eq!(run.contradictions(), [fewer]);
+        assert_eq!(judge(START..30, &run), SegmentProof::Refuted);
+    }
+
+    // The frame of camera 0 in the group with the fault comes before its pulse.
+    let mut groups = rig.groups();
+    groups[30][1].as_mut().unwrap().timestamp_ns = None;
+    let ns = groups[30][0]
+        .as_mut()
+        .unwrap()
+        .timestamp_ns
+        .as_mut()
+        .unwrap();
+    ns.0 -= 500_000;
+    let mut run = rig.begin();
+    for group in &groups[..=30] {
+        let _ = run.observe(group);
+    }
+    assert!(matches!(
+        run.contradictions(),
+        [Contradiction::FrameBeforePulse {
+            camera: 0,
+            group: 30,
+            ..
+        }]
+    ));
 }
 
 /// Reads just before every pulse and once this long after the pulse that would have
