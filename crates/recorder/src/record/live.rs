@@ -35,6 +35,7 @@ pub(super) struct Live {
     changed: bool,
     last: Option<Instant>,
     phase: Phase,
+    withdrawing: bool,
     failed: bool,
     failure: Option<PreviewFailure>,
 }
@@ -58,6 +59,7 @@ impl Live {
             changed: false,
             last: None,
             phase: Phase::Recording,
+            withdrawing: false,
             failed: false,
             failure: None,
         }
@@ -113,7 +115,9 @@ impl Live {
 
     pub fn offer(&mut self, images: &ImageLease, finished: MonotonicNanos) {
         self.guard(|live| {
-            if let Some(started) = &mut live.started {
+            if !live.withdrawing
+                && let Some(started) = &mut live.started
+            {
                 // Sample Instant first so a pause between clock reads can only age the image.
                 let now = Instant::now();
                 if let Some(since) = now.checked_sub(MonotonicNanos::now().since(finished)) {
@@ -221,7 +225,10 @@ impl Live {
         self.changed = true;
         if matches!(
             event,
-            EventBody::ShutdownRequested(_) | EventBody::RecoveryStarted(_)
+            EventBody::ShutdownRequested(_)
+                | EventBody::RecoveryStarted(_)
+                | EventBody::RecoveryCancelled(_)
+                | EventBody::RecoveryFailed(_)
         ) {
             self.report();
         }
@@ -239,6 +246,11 @@ impl Live {
     /// have supplied a shutdown event at all.
     pub fn retiring(&mut self, disposition: Disposition) {
         self.guard(|live| {
+            // The same pool serves the next acquisition. A stalled worker
+            // may keep one slot, but neither close nor restart can wait for it.
+            if let Some(started) = &mut live.started {
+                live.withdrawing = !started.feed.withdraw();
+            }
             live.status.state = match disposition {
                 Disposition::Recovering => "recovering",
                 _ if live.status.publishing > 0 => "saving",
@@ -257,6 +269,9 @@ impl Live {
                 live.report();
             }
             if let Some(started) = &mut live.started {
+                if live.withdrawing {
+                    live.withdrawing = !started.feed.withdraw();
+                }
                 live.failure = started.feed.take_failure();
             }
         });

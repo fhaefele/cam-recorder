@@ -74,6 +74,64 @@ fn check_run(log: &[Value]) {
 }
 
 #[test]
+fn live_follows_the_gate_and_new_images_across_a_replacement() {
+    let mut rig = live::configured("port = 0");
+    rig.script.incidents.push(Incident::CorruptImage {
+        camera: CameraName::ALL[0],
+        pulse: 300,
+    });
+    rig.reopen(Script {
+        pace: Pace::RealTime,
+        faults: vec![PlannedFault::new(
+            Step::Open,
+            Fault::Slow(Duration::from_millis(500)),
+        )],
+        ..Script::default()
+    });
+    let (mut screen, _terminal, child, _) = rig.armed_keyboard(None);
+    let mut page = live::watch(&rig);
+    live::until(&mut page, "armed");
+    let (before, _) = page.images();
+    live::until(&mut page, "recovering");
+    let recovery = Instant::now();
+    press(&mut screen);
+    wait_for(&rig.session, "request");
+    while page.state["status"]["last_decline"] != "not armed" {
+        page.ask();
+        assert_eq!(page.state["status"]["state"], "recovering");
+        assert!(recovery.elapsed() < Duration::from_secs(10));
+    }
+    live::until(&mut page, "armed");
+    let (after, images) = page.images();
+    assert_eq!(before["session"], after["session"]);
+    assert_eq!(images.len(), 2);
+    // A cached group from the old acquisition would predate recovery.
+    let elapsed_ms = recovery.elapsed().as_secs_f64() * 1000.0;
+    for camera in after["cameras"].as_array().unwrap() {
+        assert!(camera["age_ms"].as_f64().unwrap() < elapsed_ms);
+    }
+    press(&mut screen);
+    wait_for(&rig.session, "writer-complete");
+    signal(&child, Signal::INT);
+    while page.state["is_over"] != true {
+        page.ask();
+    }
+    let last = rig.finish(child, 0);
+    for key in ["saved_valid", "rejected"] {
+        assert_eq!(page.state["outcome"][key], 1);
+        assert_eq!(last["summary"][key], 1);
+    }
+    let log = rig.log();
+    check_run(&log);
+    assert_eq!(events(&log, "preview-ready").len(), 1);
+    assert!(events(&log, "preview-failure").is_empty());
+    let saved = one(&log, "writer-complete");
+    assert_eq!(saved["capture_acquisition_index"], 2);
+    check_window(saved["path"].as_str().unwrap(), 1, None);
+    assert_eq!(rig.inspect()["outcome"], "explained");
+}
+
+#[test]
 fn two_missing_opens_then_a_new_request_keeps_the_cut_and_new_images_apart() {
     let mut rig = Rig::damaged_image();
     rig.trigger();
