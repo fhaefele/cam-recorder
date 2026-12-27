@@ -228,18 +228,20 @@ fn frames_of_a_camera_may_have_the_same_receive_time() {
 /// The host clock is no reason to hide what the driver lost.
 #[test]
 fn a_lost_frame_is_reported_even_if_the_receive_time_went_back() {
-    let mut rig = Rig::new(2, 1, 2, 1);
+    let mut rig = Rig::new(3, 1, 2, 1);
     rig.groups(1);
     rig.trigger();
     rig.lose(1, 1);
     let mut group = rig.next();
     group.frames[0].as_mut().unwrap().received_ns = HostNanos(1);
+    group.frames[2] = None;
     let faults = rig.observe_group(group).faults;
     let reasons: Vec<_> = faults.iter().map(|fault| &fault.reason).collect();
     assert_eq!(
         reasons,
         [
             "the receive time of frames went back for cam-red",
+            "no frame before the capture deadline from cam-blue",
             "delivery identifier is not consecutive",
         ]
     );

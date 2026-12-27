@@ -341,8 +341,16 @@ fn an_image_without_a_usable_time_is_reported_next_to_other_faults() {
         let periods = 3 * 20_000_000;
         *time = time.map(|DeviceNanos(ns)| DeviceNanos(ns - periods));
     }
-    let cases: [(Change, &[&str]); 6] = [
+    let cases: [(Change, &[&str]); 7] = [
         (turn_back, &[went_back]),
+        // The same time as before.
+        (
+            |_, group| {
+                let time = &mut group.frames[1].as_mut().unwrap().timestamp_ns;
+                *time = time.map(|DeviceNanos(ns)| DeviceNanos(ns - 20_000_000));
+            },
+            &[went_back],
+        ),
         (
             |rig, group| {
                 lose_red(rig, group);
