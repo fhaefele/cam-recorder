@@ -143,7 +143,8 @@ impl Recording {
 
     /// `resolved` is where the links in `path` lead to. A link that somebody
     /// changes in the meantime cannot combine the content of one file with the
-    /// name of another one, because nobody follows it again.
+    /// name of another one, because nobody follows it again, and a new link in the
+    /// place of the file is refused.
     pub(crate) fn open_resolved(path: &Path, resolved: &Path) -> Result<Self, OpenError> {
         let file = PinnedFile::open(resolved)?;
         let is_unfinished = [path, resolved].into_iter().any(has_unfinished_name);
@@ -415,5 +416,14 @@ mod tests {
         std::os::unix::fs::symlink(&finished, &link).unwrap();
         assert!(!Recording::open(&link).unwrap().is_published());
         assert!(Recording::open(&finished).unwrap().is_published());
+
+        let resolved = finished.canonicalize().unwrap();
+        std::fs::remove_file(&finished).unwrap();
+        std::os::unix::fs::symlink(&unfinished, &finished).unwrap();
+        let error = Recording::open_resolved(&finished, &resolved)
+            .err()
+            .unwrap();
+        let problem = "the recording was replaced by a link while it was opened, open it again";
+        assert_eq!(error.to_string(), problem);
     }
 }
