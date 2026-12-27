@@ -310,7 +310,7 @@ fn outputs_that_may_be_switched_on_are_the_first_problem() {
             ),
             (Step::LowerAcknowledgement, vec![], None),
         ] {
-            let mut faults = vec![fail(step), fail(clean_up.clone())];
+            let mut faults = vec![fail(step), fail(clean_up)];
             if earlier.is_none() {
                 faults.push(fail(Step::MakeSafe).after(1));
             }
