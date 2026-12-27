@@ -87,6 +87,9 @@ pub enum FromCameras {
     /// No further group arrives until the next start. The process stops the pulses
     /// right after this message, and the end of the capture still has all counts. A
     /// capture that fails before [`Self::Started`] is an error of the start instead.
+    ///
+    /// The front input and the pulses are not read any more either, and only their last
+    /// readings can still follow. So the recorder may take as long as it needs until it stops the capture.
     Fault(CaptureFault),
 
     /// The only message of a cleanup process.
@@ -183,6 +186,9 @@ pub struct CameraFacts {
     pub highest_acquisition_rate_hz: f64,
     /// The highest rate that the connection to the board allows with them.
     pub highest_transfer_rate_hz: f64,
+    /// Speed and number of the links in use, in the words of the camera, such as
+    /// `CXP12_X1`.
+    pub link: Result<String, CameraError>,
 }
 
 impl Opened {
@@ -224,15 +230,21 @@ pub struct StartCapture {
     /// An image on its way is in no reading, so less than
     /// [`Opened::shortest_quiet`] is refused.
     pub quiet: Duration,
-    /// Time between two [`FromCameras::Pulses`].
+    /// Time between the beginnings of two [`FromCameras::Pulses`]. Less than
+    /// [`PulseReading::SHORTEST_INTERVAL`] is refused.
     pub pulse_reading_interval: Duration,
-    /// Whether to read the front input during the capture.
+    /// Whether to read the front input from here to the stop or a fault.
     pub watch_front_input: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopCapture {
     /// When to give up waiting for equal readings.
+    ///
+    /// The last pair of readings can begin at its end, and afterwards the threads of the
+    /// capture have one more second to end. So the answer can take this limit, one
+    /// [quiet time](StartCapture::quiet) and a second, and the time to switch the pulses
+    /// off and to read the counts.
     pub limit: Duration,
 }
 
@@ -272,7 +284,8 @@ impl QuietBoundaries {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundaryReading {
-    /// The counter of the generator as read. It wraps and starts anywhere.
+    /// The counter of the generator as read. It wraps and starts anywhere, and counts a
+    /// pulse when it begins.
     pub pulse_count: Result<u64, CameraError>,
     pub cameras: BTreeMap<CameraName, Deliveries>,
 }
@@ -297,6 +310,25 @@ pub struct CaptureEnd {
     /// An error also if the capture could not be ended in time. It counts as running
     /// then, and another request to stop tries again.
     pub acquisition_stopped: Result<(), CameraError>,
+    /// What each camera counted from before the first pulse until after the last image,
+    /// one entry for each of its counters. An error is a reason why nothing is known.
+    ///
+    /// They are a hint at a bad cable and no fault of the recording. A link can have such
+    /// errors for each image and lose none.
+    pub link_errors: BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>,
+}
+
+/// Errors of the connection to the board that a camera counted on its own side.
+///
+/// The board only counts errors in what it receives. A trigger that is damaged on its way
+/// to the camera can show here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkErrorRise {
+    /// The vendor's name for the counter.
+    pub counter: String,
+    /// If this is an error, the counters may have begun anew, and the numbers of the
+    /// others are not certain either.
+    pub errors: Result<u64, CameraError>,
 }
 
 /// One image of each camera in the order of their arrival.
@@ -308,9 +340,6 @@ pub struct CompletedGroup {
     pub slot: FilledSlot,
     /// Has an entry for every camera of the session.
     pub frames: BTreeMap<CameraName, Frame>,
-    /// The counter of the generator after the last image was received, if it
-    /// could be read.
-    pub pulse_count: Option<u64>,
     /// When the slot was full and this message was made.
     pub finished: MonotonicNanos,
 }
@@ -409,7 +438,8 @@ pub struct FrameFacts {
     pub number: u64,
     /// End of the transfer on the clock of the board, which all cameras share.
     pub transferred_ns: u64,
-    /// When the camera process received the image.
+    /// When the camera process had taken the image from the driver, before it copied any
+    /// image of the group.
     pub received: MonotonicNanos,
     /// Images between the previous frame and this one that were not delivered.
     pub missing_before: u64,
@@ -418,17 +448,27 @@ pub struct FrameFacts {
     pub lost: u64,
 }
 
-/// The counter of the generator while a capture runs, for a comparison of the
-/// clocks of board and host.
+/// The counter of the generator while pulses come.
 ///
-/// Readings go on until the threads of the capture end, which is after the generator
-/// has stopped. So one that began after the request to stop does not count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The images do not decide when it is read. A reading right after each image would always
+/// see the same part of a period, and with some exposures it could then never show that
+/// every pulse before it was answered.
+///
+/// The first reading begins after the generator was started, and none begins after the
+/// process has begun to stop it. One that was late is not made up for.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PulseReading {
-    /// When the reading began, so every pulse before that is counted.
-    pub before: MonotonicNanos,
-    /// See [`BoundaryReading::pulse_count`]. `None` if it could not be read.
-    pub count: Option<u64>,
+    /// Every pulse that began before this is counted.
+    pub began: MonotonicNanos,
+    /// No pulse that began after this is counted.
+    pub ended: MonotonicNanos,
+    /// See [`BoundaryReading::pulse_count`].
+    pub count: Result<u64, CameraError>,
+}
+
+impl PulseReading {
+    /// Without a limit the messages could fill the memory.
+    pub const SHORTEST_INTERVAL: Duration = Duration::from_millis(1);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -448,12 +488,23 @@ pub struct CameraCounters {
     pub packet_buffer_overflows: CounterReading,
     pub frames_lost: CounterReading,
     pub frames_corrupt: CounterReading,
-    /// Trigger packets that the camera did not confirm. It may have skipped the pulse
-    /// then, and its frame numbers do not show that. This points to the connection.
+    /// Trigger packets that the camera did not confirm. It probably got no trigger then and
+    /// skipped the pulse, and its frame numbers do not show that. This points to the
+    /// connection. Only the number of its images proves that one is missing.
     ///
     /// A camera that is not ready confirms the packet and skips the pulse as well. So
     /// images that are missing without a rise here point to the settings.
     pub trigger_acks_missing: CounterReading,
+    /// Triggers that the board did not send, because it was still sending the one before.
+    pub triggers_skipped: CounterReading,
+    /// Errors in the header or trailer of packets from the camera that the board
+    /// corrected. Like the next two this says nothing about packets to the camera, see
+    /// [`LinkErrorRise`] for those.
+    pub errors_corrected: CounterReading,
+    /// Such errors that it could not correct.
+    pub errors_uncorrected: CounterReading,
+    /// Packets from the camera with a wrong checksum.
+    pub crc_errors: CounterReading,
     pub period_limit_exceeded: CounterReading,
     pub pulses_in: CounterReading,
     pub pulses_out: CounterReading,
@@ -470,6 +521,10 @@ impl CameraCounters {
             frames_lost: reading.clone(),
             frames_corrupt: reading.clone(),
             trigger_acks_missing: reading.clone(),
+            triggers_skipped: reading.clone(),
+            errors_corrected: reading.clone(),
+            errors_uncorrected: reading.clone(),
+            crc_errors: reading.clone(),
             period_limit_exceeded: reading.clone(),
             pulses_in: reading.clone(),
             pulses_out: reading.clone(),
@@ -684,6 +739,7 @@ wire_struct!(CameraFacts {
     sensor_readout_us,
     highest_acquisition_rate_hz,
     highest_transfer_rate_hz,
+    link,
 });
 wire_struct!(StartCapture {
     group_limit,
@@ -707,11 +763,12 @@ wire_struct!(CaptureEnd {
     boundaries,
     lost,
     acquisition_stopped,
+    link_errors,
 });
+wire_struct!(LinkErrorRise { counter, errors });
 wire_struct!(CompletedGroup {
     slot,
     frames,
-    pulse_count,
     finished,
 });
 wire_enum!(Frame {
@@ -741,13 +798,21 @@ wire_struct!(FrameFacts {
     missing_before,
     lost,
 });
-wire_struct!(PulseReading { before, count });
+wire_struct!(PulseReading {
+    began,
+    ended,
+    count,
+});
 wire_struct!(CounterReport { at, cameras });
 wire_struct!(CameraCounters {
     packet_buffer_overflows,
     frames_lost,
     frames_corrupt,
     trigger_acks_missing,
+    triggers_skipped,
+    errors_corrected,
+    errors_uncorrected,
+    crc_errors,
     period_limit_exceeded,
     pulses_in,
     pulses_out,

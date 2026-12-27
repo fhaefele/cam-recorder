@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     mem,
     os::unix::net::UnixStream,
     sync::{
@@ -10,16 +11,19 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, MOST_IMAGE_BYTES, MessageReader,
-    OpenRequest, Opened, ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
+    CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, LinkErrorRise, MOST_IMAGE_BYTES,
+    MessageReader, OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture,
+    StopCapture, ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
+use cam_recorder_model::CameraName;
 
 use crate::{
     CameraDriver, Cameras, OpenFailure,
     acknowledgement::Command,
     alarm::Alarm,
     capture::Capture,
+    link_errors::{self, LinkErrorCounts},
     outbox::Outbox,
     outputs::{NotOn, Output, Outputs},
     slots::Slots,
@@ -85,7 +89,10 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
     loop {
         let message = reader.read(socket);
         if let Ok(Some(message)) = &message {
-            match shared.out.contact().received(message, Instant::now()) {
+            // A `match` on the call itself would hold the lock while the text is
+            // written, which can block. The watch needs this lock.
+            let accepted = shared.out.contact().received(message, Instant::now());
+            match accepted {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(text) => return wrong(&text),
@@ -160,6 +167,8 @@ struct Open<C: Cameras> {
     shortest_quiet: Duration,
     shortest_group_limit: Duration,
     capture: Option<Capture<C>>,
+    /// Read before the pulses of the last capture.
+    link_errors: BTreeMap<CameraName, Result<LinkErrorCounts, CameraError>>,
 }
 
 impl<D: CameraDriver> Session<D> {
@@ -230,6 +239,7 @@ impl<D: CameraDriver> Session<D> {
                     shortest_quiet: opened.shortest_quiet(),
                     shortest_group_limit: opened.shortest_group_limit(),
                     capture: None,
+                    link_errors: BTreeMap::new(),
                 });
                 Ok(opened)
             }
@@ -281,6 +291,16 @@ impl<D: CameraDriver> Session<D> {
                 )));
             }
         }
+        let (interval, shortest) = (
+            request.pulse_reading_interval,
+            PulseReading::SHORTEST_INTERVAL,
+        );
+        if interval < shortest {
+            return Err(CameraError::failed(format_args!(
+                "a time of {interval:?} between two readings of the pulses is too short, \
+                 {shortest:?} is the shortest"
+            )));
+        }
         let started = open.start_capture(&shared, pool, request);
         started.map_err(|error| match open.end_capture() {
             Ok(()) => error,
@@ -302,10 +322,13 @@ impl<D: CameraDriver> Session<D> {
         let lost = layout
             .map(|(camera, _)| (camera, open.cameras.lost_images(camera)))
             .collect();
+        let no_traffic = triggers_stopped.is_ok() && has_ended && boundaries.settled();
+        let link_errors = open.link_errors_since_start(no_traffic);
         Ok(CaptureEnd {
             triggers_stopped,
             boundaries,
             lost,
+            link_errors,
             // It must not stop while a thread can still have an image.
             acquisition_stopped: if has_ended {
                 open.end_capture()
@@ -391,6 +414,10 @@ impl<C: Cameras> Open<C> {
             let error = boundaries.failure().cloned();
             return Err(error.unwrap_or_else(|| CameraError::failed(arriving)));
         }
+        let cameras = self.layout.iter().flat_map(SlotLayout::shapes);
+        self.link_errors = cameras
+            .map(|(camera, _)| (camera, self.cameras.link_errors(camera)))
+            .collect();
         let still_on = |error: CameraError, off: Result<_, CameraError>| match off {
             Ok(_) => error,
             Err(off) => CameraError::failed(format_args!(
@@ -407,6 +434,22 @@ impl<C: Cameras> Open<C> {
             .await_first_pulses()
             .and_then(|()| capture.announce(boundaries))
             .map_err(|error| still_on(error, shared.outputs.turn_off(Output::Pulses)))
+    }
+
+    /// Reads nothing while triggers or images may be on their way.
+    fn link_errors_since_start(
+        &self,
+        no_traffic: bool,
+    ) -> BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>> {
+        let errors = |(&camera, earlier): (&CameraName, &Result<LinkErrorCounts, CameraError>)| {
+            let later = if no_traffic {
+                self.cameras.link_errors(camera)
+            } else {
+                Err(not_now("pulses or images may still have been on their way"))
+            };
+            (camera, link_errors::between(earlier.clone(), later))
+        };
+        self.link_errors.iter().map(errors).collect()
     }
 
     /// Ends the threads of a capture and then the acquisition.

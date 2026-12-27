@@ -6,11 +6,11 @@ use cam_recorder_camera_protocol::{
     BoardConnection, BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts,
     CameraLimits, CameraState, CaptureEnd, CaptureFault, CompletedGroup, CounterReading,
     CounterReport, Deliveries, Discovery, ExitReason, FailedImage, FoundCamera, Frame, FrameFacts,
-    FromCameras, Hello, ImageStatus, Input, InputSample, Inventory, MAX_MESSAGE_BYTES,
-    MessageReader, MonotonicNanos, OpenRequest, Opened, PciLink, PulseReading, QuietBoundaries,
-    ReadError, ReleaseReport, RequestedCamera, Role, Schema, SettingRange, SettingRanges,
-    StartCapture, StopCapture, Switched, ToCameras, TriggerRouting, VERSION, Wire, WrongHello,
-    encode,
+    FromCameras, Hello, ImageStatus, Input, InputSample, Inventory, LinkErrorRise,
+    MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened, PciLink, PulseReading,
+    QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema, SettingRange,
+    SettingRanges, StartCapture, StopCapture, Switched, ToCameras, TriggerRouting, VERSION, Wire,
+    WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
@@ -68,7 +68,7 @@ fn to_cameras() -> Vec<ToCameras> {
         ToCameras::Start(StartCapture {
             group_limit: Duration::from_millis(43),
             quiet: Duration::from_millis(20),
-            pulse_reading_interval: Duration::from_millis(37),
+            pulse_reading_interval: Duration::from_micros(3090),
             watch_front_input: true,
         }),
         ToCameras::Stop(StopCapture {
@@ -148,6 +148,7 @@ fn from_cameras() -> Vec<FromCameras> {
                     driver_buffers: 12,
                     highest_acquisition_rate_hz: 220.5,
                     highest_transfer_rate_hz: 213.5,
+                    link: Ok("CXP12_X1".to_owned()),
                 },
             )]),
             generator: CameraName::Camera2,
@@ -163,6 +164,23 @@ fn from_cameras() -> Vec<FromCameras> {
             triggers_stopped: Err(error()),
             lost: [(CameraName::Camera1, Ok(2))].into(),
             acquisition_stopped: Ok(()),
+            link_errors: [
+                (
+                    CameraName::Camera1,
+                    Ok(vec![
+                        LinkErrorRise {
+                            counter: "SyntheticErrors".to_owned(),
+                            errors: Ok(91),
+                        },
+                        LinkErrorRise {
+                            counter: "OtherErrors".to_owned(),
+                            errors: Err(error()),
+                        },
+                    ]),
+                ),
+                (CameraName::Camera2, Err(error())),
+            ]
+            .into(),
         })),
         FromCameras::PoolReturned(Err(CameraError::NotPossibleNow("capturing".to_owned()))),
         FromCameras::AcknowledgementRaised(Ok(switched)),
@@ -181,16 +199,17 @@ fn from_cameras() -> Vec<FromCameras> {
                 (CameraName::Camera3, Frame::Failed(failed())),
             ]
             .into(),
-            pulse_count: Some(65_535),
             finished: MonotonicNanos(u64::MAX),
         }),
         FromCameras::Pulses(PulseReading {
-            before: MonotonicNanos(81),
-            count: Some(65_535),
+            began: MonotonicNanos(81),
+            ended: MonotonicNanos(82),
+            count: Ok(65_535),
         }),
         FromCameras::Pulses(PulseReading {
-            before: MonotonicNanos(82),
-            count: None,
+            began: MonotonicNanos(83),
+            ended: MonotonicNanos(84),
+            count: Err(error()),
         }),
         FromCameras::Counters(CounterReport {
             at: MonotonicNanos(11),
@@ -386,7 +405,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (8, 6_861_784_969_885_965_413, 15_031_028_264_092_779_987),
+        (9, 489_379_470_950_420_548, 4_052_216_845_184_163_619),
         "{structure}"
     );
 }

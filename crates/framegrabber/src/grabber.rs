@@ -55,6 +55,9 @@ pub trait FrameGrabber: Send + Sync + Sized + 'static {
     ) -> Result<Limits<T>>;
     fn clock_hz(&self, channel: u32) -> Result<u64>;
     fn counter(&self, channel: u32, counter: Counter) -> Result<Count>;
+    /// The counters of a camera by name. [`Board::link_errors`] refuses this while a
+    /// generator runs, but does not notice an image that is still transferred.
+    fn link_errors(&self, channel: u32) -> Result<Vec<(&'static str, Result<u64>)>>;
     fn count_missed_events(&self, channel: u32) -> Result<()>;
     fn missed_events(&self, channel: u32) -> Result<u64>;
     fn start(&self, channel: u32, buffers: u32) -> Result<()>;
@@ -134,6 +137,12 @@ impl FrameGrabber for Board {
 
     fn counter(&self, channel: u32, counter: Counter) -> Result<Count> {
         self.counter(channel, counter)
+    }
+
+    fn link_errors(&self, channel: u32) -> Result<Vec<(&'static str, Result<u64>)>> {
+        let errors = self.link_errors(channel)?;
+        let counts = errors.counts().iter();
+        Ok(counts.map(|one| (one.name, one.count.clone())).collect())
     }
 
     fn count_missed_events(&self, channel: u32) -> Result<()> {

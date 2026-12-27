@@ -99,9 +99,6 @@ fn two_captures_deliver_every_image_and_count_every_pulse() {
             received += 1;
             let (group, images) = recorder.group(&pool);
             assert_eq!(numbers(&group.frames), [number; 3]);
-            // The generator may be ahead of the images.
-            let counted = group.pulse_count.unwrap().wrapping_sub(FIRST_PULSE_COUNT) as u16;
-            assert!(u64::from(counted) >= pulse, "{counted}");
             assert_images(
                 &images,
                 &images.cameras().iter().map(|&c| (c, pulse)).collect(),

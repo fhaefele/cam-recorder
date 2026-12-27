@@ -3,9 +3,10 @@
 use basler_framegrabber::{
     Camera, Error, OpenFailure as NotOpened, OutputState,
     parameter::{
-        EXPOSURE_TIME, FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, Generator, PULSE_GENERATOR_WIDTH,
-        RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE, SENSOR_READOUT_TIME,
-        TRIGGER_OUTPUT_FREQUENCY, TRIGGER_STATE, TriggerState,
+        EXPOSURE_TIME, FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, Generator,
+        LINK_CONFIGURATION_STATUS, PULSE_GENERATOR_WIDTH, RESULTING_ACQUISITION_FRAME_RATE,
+        RESULTING_TRANSFER_FRAME_RATE, SENSOR_READOUT_TIME, TRIGGER_OUTPUT_FREQUENCY,
+        TRIGGER_STATE, TriggerState,
     },
 };
 use cam_recorder_camera_process::{CameraDriver, OpenFailure};
@@ -303,6 +304,7 @@ fn inspect(
     let found = grabber.cameras();
     let found = found.iter().find(|found| found.dma == channel);
     let port = found.map_or(0, |found| found.port);
+    let link = grabber.read(channel, LINK_CONFIGURATION_STATUS);
     Ok(CameraFacts {
         model: CAMERA_MODEL.to_owned(),
         connector: connector(port),
@@ -311,6 +313,8 @@ fn inspect(
         sensor_readout_us: limits.readout_us,
         highest_acquisition_rate_hz: limits.sensor_hz,
         highest_transfer_rate_hz: limits.link_hz,
+        // A camera without this setting works as well.
+        link: link.map_err(|error| channels.error(error)),
     })
 }
 

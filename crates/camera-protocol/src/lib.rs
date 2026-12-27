@@ -17,7 +17,7 @@
 //! | open, take the pool, start, stop, return the pool, close | request and answer | The recorder must know the result before it continues, and it limits the time. |
 //! | acknowledgement high and low | request and answer | Whether and when the output changed belongs to the recording. |
 //! | grants | stream | A lost grant is impossible, and a wrong one ends the process. An answer would only add delay. |
-//! | groups, counters, front input, faults | stream | They come from the hardware, not from a question. Asking for each group would cost a round trip per frame. |
+//! | groups, counters, pulses, front input, faults | stream | They come from the hardware, not from a question. Asking for each group would cost a round trip per frame. |
 //!
 //! # One connection
 //!
@@ -55,9 +55,9 @@ pub use inventory::{
 pub use messages::{
     BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,
     CaptureFault, CompletedGroup, CounterReading, CounterReport, Deliveries, FailedImage, Frame,
-    FrameFacts, FromCameras, ImageStatus, InputSample, OpenRequest, Opened, PulseReading,
-    QuietBoundaries, ReleaseReport, RequestedCamera, StartCapture, StopCapture, Switched,
-    ToCameras,
+    FrameFacts, FromCameras, ImageStatus, InputSample, LinkErrorRise, OpenRequest, Opened,
+    PulseReading, QuietBoundaries, ReleaseReport, RequestedCamera, StartCapture, StopCapture,
+    Switched, ToCameras,
 };
 pub use program::{ExitReason, Role};
 pub use time::MonotonicNanos;
