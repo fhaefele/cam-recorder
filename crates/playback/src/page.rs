@@ -1,6 +1,6 @@
 //! The page that plays recordings, as part of the program.
 
-use cam_recorder_web::{HTML, Request, Response, SCRIPT, STYLE, SVG, file, shared_file};
+use cam_recorder_web::{Page, Request, Response, SCRIPT, STYLE, SVG, file, shared_file};
 
 /// Below this path are the files that only this page loads.
 const FILES: &str = "/player/";
@@ -8,7 +8,11 @@ const FILES: &str = "/player/";
 /// The page itself. The program decides at which path, because it can have
 /// others.
 pub fn page(request: &Request) -> Response {
-    file(request, HTML, include_str!("../page/index.html"))
+    Page::Player.serve(
+        request,
+        include_str!("../page/index.html"),
+        request.path == "/player",
+    )
 }
 
 pub(crate) fn file_of_page(request: &Request) -> Option<Response> {

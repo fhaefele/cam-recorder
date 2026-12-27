@@ -4,6 +4,7 @@ use crate::{
     image_thread::ImageThread,
     limits,
     routes::Routes,
+    services::Services,
     status::{self, Outcome, Reporter},
 };
 use cam_recorder_config::Settings;
@@ -37,11 +38,20 @@ impl Preview {
     /// Starts the preview with the applied settings of a session. An error is no
     /// reason not to record.
     pub fn start(settings: &Settings, run_directory: &Path) -> Result<Started, PreviewFailure> {
+        Self::start_with(settings, run_directory, Services::default())
+    }
+
+    /// Starts one low-priority server for Live and the other parts of this run.
+    pub fn start_with(
+        settings: &Settings,
+        run_directory: &Path,
+        services: Services,
+    ) -> Result<Started, PreviewFailure> {
         // Threads inherit the priority of the one that starts them.
         let start = || {
             limits::lower_priority()
                 .map_err(|error| format!("cannot lower the priority: {error}"))?;
-            Self::start_threads(settings, run_directory)
+            Self::start_threads(settings, run_directory, services)
         };
         let result = thread::scope(|scope| {
             let thread = thread::Builder::new().name("preview start".into());
@@ -57,7 +67,11 @@ impl Preview {
         })
     }
 
-    fn start_threads(settings: &Settings, run_directory: &Path) -> Result<Started, String> {
+    fn start_threads(
+        settings: &Settings,
+        run_directory: &Path,
+        services: Services,
+    ) -> Result<Started, String> {
         let port = settings.preview.port;
         let server =
             Server::bind(port).map_err(|error| format!("cannot listen on port {port}: {error}"))?;
@@ -90,7 +104,7 @@ impl Preview {
         };
         // If this fails, the drop of the preview ends the image thread.
         let server = server
-            .start(move |request| routes.answer(request))
+            .start(move |request| services.answer(&routes, request))
             .map_err(|error| format!("cannot start a thread: {error}"))?;
         preview.server = Some(server);
         Ok(Started {

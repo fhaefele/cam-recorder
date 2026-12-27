@@ -352,6 +352,7 @@ dependencies = [
  "cam-recorder-events",
  "cam-recorder-images",
  "cam-recorder-model",
+ "cam-recorder-playback",
  "cam-recorder-web",
  "png",
  "rustix",

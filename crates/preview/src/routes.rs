@@ -94,22 +94,22 @@ impl Routes {
         }
     }
 
-    pub(crate) fn answer(&self, request: &Request) -> Response {
+    pub(crate) fn answer(&self, request: &Request, player: bool) -> Option<Response> {
         type Route = fn(&Routes, &Query) -> Result<Response>;
         let (method, route): (_, Route) = match request.path.as_str() {
             "/api/live" => (Method::Get, Self::live),
             "/api/state" => (Method::Get, Self::state),
             "/api/display" => (Method::Post, Self::display),
-            _ => return page::answer(request),
+            _ => return page::answer(request, player),
         };
         if request.method != method {
-            return Response::error(405, "method not allowed");
+            return Some(Response::error(405, "method not allowed"));
         }
         let result = route(self, &request.query);
-        result.unwrap_or_else(|problem| match problem {
+        Some(result.unwrap_or_else(|problem| match problem {
             Problem::Refused(problem) => Response::error(422, &problem),
             Problem::Busy(problem) => Response::error(503, &problem),
-        })
+        }))
     }
 
     fn live(&self, query: &Query) -> Result<Response> {

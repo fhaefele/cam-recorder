@@ -31,6 +31,7 @@ mod page;
 mod picture;
 mod preview;
 mod routes;
+mod services;
 mod status;
 
 #[cfg(test)]
@@ -39,4 +40,5 @@ mod simulation;
 
 pub use handover::Feed;
 pub use preview::{Preview, Started};
+pub use services::Services;
 pub use status::{Ending, Outcome, Reporter, Status, Warning};
