@@ -4,9 +4,11 @@
 //! TMPDIR=/var/tmp cargo test --release -p cam-recorder-writer speed -- --ignored --nocapture
 //! ```
 //!
-//! It needs 6 GB of memory and up to 4 GB of disk, and `SPEED_KEEP` names a
-//! directory that gets the recordings. `SPEED_THREADS` selects the number of
-//! writer threads (default 8), `SPEED_PAIRS` the number of frame pairs (480).
+//! It needs 6 GB of memory and up to 4 GB of disk per saved run, and `SPEED_KEEP` names a
+//! directory on the same filesystem for the recordings. Existing files are
+//! never replaced. Each additional run adds a numbered pair of files.
+//! `SPEED_THREADS` selects the number of writer threads (default 8),
+//! `SPEED_PAIRS` the number of frame pairs (480).
 //! `SPEED_RUNS` repeats both cases in one process (default 1).
 
 use std::{
@@ -96,12 +98,40 @@ fn repeated(make: fn(ImageShape, u64) -> Vec<u8>, shape: ImageShape) -> Images {
 fn full_size_recordings() {
     let pairs = setting("SPEED_PAIRS", 480);
     let threads = setting("SPEED_THREADS", 8);
-    for _ in 0..setting("SPEED_RUNS", 1) {
-        run(pairs, threads);
+    for attempt in 1..=setting("SPEED_RUNS", 1) {
+        run(pairs, threads, attempt);
     }
 }
 
-fn run(pairs: u32, threads: u32) {
+fn keep_recording(path: &Path, directory: &Path, name: &str, attempt: u32) -> io::Result<()> {
+    let file = if attempt == 1 {
+        format!("{name}.h5")
+    } else {
+        format!("{name}-{attempt}.h5")
+    };
+    // The test rig removes its own name when it drops.
+    fs::hard_link(path, directory.join(file))
+}
+
+#[test]
+fn repeated_runs_keep_each_recording_and_never_replace_a_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let first = dir.join("first");
+    let second = dir.join("second");
+    fs::write(&first, b"first").unwrap();
+    fs::write(&second, b"second").unwrap();
+    keep_recording(&first, dir, "dark", 1).unwrap();
+    keep_recording(&second, dir, "dark", 2).unwrap();
+    assert_eq!(
+        keep_recording(&second, dir, "dark", 1).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(dir.join("dark.h5")).unwrap(), b"first");
+    assert_eq!(fs::read(dir.join("dark-2.h5")).unwrap(), b"second");
+}
+
+fn run(pairs: u32, threads: u32, attempt: u32) {
     let cameras = vec![
         (CameraName::Camera1, 2448, 2048),
         (CameraName::Camera3, 2448, 2048),
@@ -141,7 +171,7 @@ fn run(pairs: u32, threads: u32) {
             steps.lock().unwrap().join(", "),
         );
         if let Some(keep) = &keep {
-            fs::rename(&event.path, Path::new(keep).join(format!("{name}.h5"))).unwrap();
+            keep_recording(Path::new(&event.path), Path::new(keep), name, attempt).unwrap();
         }
         drop(rig);
         if let Ok(status) = fs::read_to_string("/proc/self/status")
