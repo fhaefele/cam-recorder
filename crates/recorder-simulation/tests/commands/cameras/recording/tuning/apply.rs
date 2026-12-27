@@ -143,6 +143,50 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
 }
 
 #[test]
+fn a_different_board_with_an_unusable_rate_cannot_trigger_a_restore() {
+    let mut rig = live::configured("port = 0");
+    let mut changed = inventory();
+    changed.board.serial.push_str("-other");
+    // Make the proposed rate unusable as well. A settings refusal on its
+    // own would ask the recorder to restore the previous revision.
+    changed.connection.as_mut().unwrap().current = PciLink {
+        gigatransfers_per_s: 0.0001,
+        lanes: 1,
+    };
+    rig.reopen(Script {
+        inventory: Some(changed),
+        ..Script::default()
+    });
+    // Count even an unsuccessful third open on the simulated board.
+    rig.reopen(Script {
+        faults: vec![PlannedFault::new(
+            Step::Open,
+            Fault::Fail("unexpected restore".into()),
+        )],
+        ..Script::default()
+    });
+    let (_screen, _terminal, child, _) = rig.armed_keyboard(None);
+    let _tab = apply(&rig);
+    let last = rig.finish(child, 3);
+    assert_eq!(last["code"], "hardware_unavailable", "{last}");
+    assert!(
+        last["message"].as_str().unwrap().contains("camera group"),
+        "{last}"
+    );
+    let board = rig.board();
+    assert_eq!(board.calls(Step::Open), 2);
+    assert_eq!(board.calls(Step::StartTriggers), 1);
+    assert_eq!(board.calls(Step::RaiseAcknowledgement), 0);
+    assert!(board.is_safe() && board.closed);
+    let log = rig.log();
+    assert!(events(&log, "configuration-applied").is_empty());
+    assert_eq!(events(&log, "startup").len(), 1);
+    let end = one(&log, "shutdown-complete");
+    assert_eq!(end["acknowledgement_output"], "low");
+    assert_eq!(end["frame_triggers_stopped"], true);
+}
+
+#[test]
 fn a_refused_readback_restores_the_original_settings_without_arming() {
     // This gain is too far from the request. Opening the candidate fails.
     let mut rig = candidate(3.0);
