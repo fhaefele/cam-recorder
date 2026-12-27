@@ -8,6 +8,11 @@
 //! GET /api/tuning?client=...&id=... includes the matching recent operation, if
 //! known. Claims, takeovers and releases finish on acceptance. For Lock, wait
 //! for phase Locked before announcing readiness to record.
+//!
+//! Send `{"edit-region":"camera2"}` to preview one full sensor. Wait for
+//! `cameras.state` to be `Previewing` and check `cameras.camera` before drawing
+//! the region. Send `"end-region-edit"` to restore the applied settings.
+//! The phase is `ChangingPreview` during either transition.
 
 mod files;
 mod protocol;
