@@ -382,6 +382,10 @@ impl Run {
             | EventBody::TuningOperationFailed(_)
             | EventBody::TuningRoiContext(_)
             | EventBody::TuningRoiSuggestion(_) => Ok(()),
+            EventBody::WriterFailure(failure) => {
+                self.troubles.writer_failed(&failure.error);
+                self.observe_recording(&failure.segment, body)
+            }
             EventBody::PublicationDrained(drained) => {
                 if drained.reason == DrainReason::WriterFailure {
                     self.troubles.stop_with(&StopReason::WriterFailure);

@@ -19,6 +19,7 @@ pub(super) struct Troubles {
     pub fault: Option<Trouble>,
     /// The first trouble while the session was shut down.
     shutdown: Option<Trouble>,
+    has_writer_error: bool,
 }
 
 impl Troubles {
@@ -47,6 +48,21 @@ impl Troubles {
             outcome,
             reason: format!("the session stopped because {what} could not be written"),
         });
+    }
+
+    /// A writer can still be finishing a recording when recovery fails.
+    /// Keep its first error alongside the reason for stopping.
+    pub fn writer_failed(&mut self, message: &str) {
+        if !self.has_writer_error
+            && let Some(trouble) = self.error.as_mut().or(self.stop.as_mut())
+            && trouble.outcome == Outcome::AcquisitionFailed
+        {
+            trouble
+                .reason
+                .push_str(". A recording could not be written: ");
+            trouble.reason.push_str(message);
+            self.has_writer_error = true;
+        }
     }
 
     /// No later recovery makes up for one that the session gave up.
