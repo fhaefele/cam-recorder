@@ -195,7 +195,7 @@ impl<'a> Reader<'a> {
 
     /// The address of the root group. Looks at the header of the file, which the
     /// indexes of all groups depend on and which says where the file ends.
-    pub(super) fn root(&mut self) -> Result<u64> {
+    pub(super) fn root(&mut self, recover: bool) -> Result<u64> {
         let block = self.up_to(0, 128)?;
         let (bytes, sizes, base, end, root) = match detect_superblock_version(&block)? {
             0 | 1 => {
@@ -233,7 +233,7 @@ impl<'a> Reader<'a> {
         if sizes != [8, 8] || base != 0 {
             return Err("an unusual form of HDF5".into());
         }
-        self.file = self.file.clone().until(end)?;
+        self.file = self.file.clone().until(end, recover)?;
         self.blocks.push(self.file.part(0, bytes)?);
         Ok(root)
     }
@@ -426,7 +426,7 @@ impl<'a> Reader<'a> {
             let size = self.group_blocks.map(|blocks| blocks.tree_node);
             let used = |start: &[u8]| TreeNode::bytes(start, 8);
             let block = self.index_block(address, size, used, &mut has_more)?;
-            let node = TreeNode::decode(block, TreeKind::Group, level)?;
+            let node = TreeNode::decode(block, TreeKind::Group, level, 8)?;
             if let Some(below) = node.level.checked_sub(1) {
                 for index in (0..node.children).rev() {
                     pending.push((node.child(index)?, Some(below)));
@@ -590,10 +590,15 @@ impl TreeNode {
 
     /// `level` is what the node above says, or `None` for the first one. Levels
     /// only go down, so no path leads back to a node.
-    pub(super) fn decode(block: Vec<u8>, kind: TreeKind, level: Option<u8>) -> Result<Self> {
+    pub(super) fn decode(
+        block: Vec<u8>,
+        kind: TreeKind,
+        level: Option<u8>,
+        key_bytes: usize,
+    ) -> Result<Self> {
         let children = usize::from(u16_at(&block, 6)?);
         let node = Self {
-            key_bytes: (block.len() - 24 - 8 * children) / (children + 1),
+            key_bytes,
             level: *block.get(5).ok_or(CUT)?,
             children,
             block,
@@ -607,8 +612,22 @@ impl TreeNode {
         Ok(node)
     }
 
-    pub(super) fn key(&self, index: usize) -> &[u8] {
-        &self.block[24 + index * (self.key_bytes + 8)..][..self.key_bytes]
+    /// A cut can leave the last address or the closing key incomplete.
+    pub(super) fn complete_entries(&self) -> usize {
+        self.block.len().saturating_sub(24) / (self.key_bytes + 8)
+    }
+
+    /// Test the smaller write unit. A 4 KiB boundary is also a sector boundary.
+    pub(super) fn crosses_sector(&self, address: u64, index: usize) -> bool {
+        const SECTOR: u64 = 512;
+        let size = (self.key_bytes + 8) as u64;
+        let start = address + 24 + index as u64 * size;
+        start % SECTOR + size > SECTOR
+    }
+
+    pub(super) fn key(&self, index: usize) -> Option<&[u8]> {
+        let start = 24 + index * (self.key_bytes + 8);
+        self.block.get(start..start + self.key_bytes)
     }
 
     pub(super) fn child(&self, index: usize) -> Result<u64> {
