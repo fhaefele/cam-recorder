@@ -1,4 +1,4 @@
-//! Keeps the preview within its share of the processor and the memory.
+//! Keeps the preview within its share of the recorder's resources.
 
 use rustix::{process, time};
 use std::{
@@ -9,6 +9,33 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// Check just before binding, when the recorder already has its log, settings,
+/// image pool and connections to the camera process. Leave room for the keyboard,
+/// directory scans and the pipes and sockets of a fresh camera or cleanup process.
+/// Each writer can hold the staged file, reopen it and use both a memory file and
+/// an HDF5 handle for a rewrite. Allow twice that many per writer.
+pub(crate) fn check_file_descriptors(writers: u64) -> Result<(), String> {
+    let Some(limit) = process::getrlimit(process::Resource::Nofile).current else {
+        return Ok(());
+    };
+    let sockets = cam_recorder_web::Server::MAX_OPEN_SOCKETS as u64;
+    let needed = (sockets + 24).saturating_add(writers.saturating_mul(8));
+    let shortage = || {
+        format!(
+            "preview and recording need at least {needed} free file descriptors under the open file limit of {limit}"
+        )
+    };
+    let mut spare = limit.checked_sub(needed).ok_or_else(shortage)?;
+    let unknown = |error| format!("cannot count open files for preview: {error}");
+    // Count even the directory itself and inherited handles above a lowered limit.
+    // Stop as soon as the remaining space would be insufficient.
+    for entry in std::fs::read_dir("/proc/self/fd").map_err(unknown)? {
+        entry.map_err(unknown)?;
+        spare = spare.checked_sub(1).ok_or_else(shortage)?;
+    }
+    Ok(())
+}
 
 /// As low as possible, except for work that is only done on an idle computer.
 fn preview_niceness(current: i32) -> i32 {

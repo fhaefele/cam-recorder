@@ -78,6 +78,46 @@ fn memory_for_recording_alone_is_enough() {
 }
 
 #[test]
+fn a_low_open_file_limit_costs_only_the_preview() {
+    // At 68 the limit itself would suffice, but the recorder already has files open.
+    for limit in ["--nofile=32", "--nofile=68"] {
+        let mut rig = configured("port = 0");
+        rig.trigger();
+        warning(&rig, rig.limited(limit), "open file limit");
+    }
+}
+
+#[test]
+fn all_preview_connections_leave_room_to_finish_an_accepted_recording() {
+    drop(TcpListener::bind("127.0.0.1:0").unwrap());
+    let mut baseline = configured("enabled = false");
+    baseline.trigger();
+    let child = baseline.limited("--nofile=32");
+    wait_for(&baseline.session, "request");
+    signal(&child, Signal::INT);
+    let expected = verified(&baseline, child);
+
+    let mut rig = configured("port = 0");
+    rig.trigger();
+    let child = rig.limited("--nofile=96");
+    let port = port(&rig);
+    let connect = || TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // Occupy half the sockets during reservation and the rest during post-trigger
+    // capture. No client sends anything, so the server keeps every socket open.
+    let mut held: Vec<_> = (0..16).map(|_| connect()).collect();
+    wait_for(&rig.session, "request");
+    held.extend((0..16).map(|_| connect()));
+    let refused = connect();
+    refused.set_read_timeout(Some(page::PATIENCE)).unwrap();
+    wait_for(&rig.session, "capacity-released");
+    signal(&child, Signal::INT);
+    let actual = verified(&rig, child);
+    drop(held);
+    assert_eq!(page::read(refused).status, 503);
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn a_stalled_preview_start_does_not_prevent_recording() {
     let mut rig = Rig::recording();
     rig.trigger();
