@@ -84,19 +84,21 @@ fn a_timeout_discards_even_a_success_already_in_the_queue() {
     files.order(FilesOrder::CheckLocation);
     checks.recv_timeout(LIMIT).unwrap();
     // Even after the worker finishes, the first answer is outstanding.
+    assert!(files.snapshot_pending());
     assert!(
         files
             .save_snapshot(1, applied, Instant::now() + LIMIT)
             .is_err()
     );
+    assert!(pending.poll().unwrap().unwrap_err().contains("timed out"));
+    assert!(!files.snapshot_pending());
+    assert!(pending.poll().is_none());
     let run = files.close(LIMIT).unwrap();
     assert!(run.path().join("effective-session-0001.toml").is_file());
-    assert!(pending.poll().unwrap().unwrap_err().contains("timed out"));
-    assert!(pending.poll().is_none());
 }
 
 #[test]
-fn a_late_snapshot_cannot_answer_a_retry_or_be_overwritten() {
+fn a_stalled_snapshot_stays_pending_after_timeout_and_cannot_answer_a_retry() {
     for timeout in [false, true] {
         let (_root, run, applied) = setup();
         // Hold the worker at a location check before the write, then wait
@@ -109,7 +111,9 @@ fn a_late_snapshot_cannot_answer_a_retry_or_be_overwritten() {
             wait.recv_timeout(LIMIT).unwrap();
         })
         .unwrap();
+        assert!(!files.snapshot_pending());
         files.order(FilesOrder::CheckLocation);
+        checks.recv_timeout(LIMIT).unwrap();
         let deadline = Instant::now() + LIMIT;
         let mut pending = files
             .save_snapshot(
@@ -124,11 +128,12 @@ fn a_late_snapshot_cannot_answer_a_retry_or_be_overwritten() {
             assert!(pending.poll().is_none());
         }
         drop(pending);
+        assert!(files.snapshot_pending());
         assert!(files.save_snapshot(1, applied.clone(), deadline).is_err());
         files.order(FilesOrder::CheckLocation);
-        checks.recv_timeout(LIMIT).unwrap();
         resume.send(()).unwrap();
         checks.recv_timeout(LIMIT).unwrap();
+        assert!(!files.snapshot_pending());
         let mut retry = files.save_snapshot(1, applied.clone(), deadline).unwrap();
         assert!(retry.poll().is_none());
         resume.send(()).unwrap();

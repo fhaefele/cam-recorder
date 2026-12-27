@@ -121,13 +121,17 @@ impl Files {
         })
     }
 
+    pub fn snapshot_pending(&self) -> bool {
+        self.snapshot.strong_count() != 0
+    }
+
     pub fn save_snapshot(
         &mut self,
         revision: u32,
         applied: AppliedSession,
         deadline: Instant,
     ) -> Result<PendingSnapshot, String> {
-        if self.snapshot.strong_count() != 0 {
+        if self.snapshot_pending() {
             return Err("a settings snapshot is still pending".into());
         }
         let applied = Arc::new(applied);

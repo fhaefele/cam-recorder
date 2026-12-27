@@ -221,6 +221,13 @@ impl<S: EventSink> Session<S> {
         self.perform(None);
     }
 
+    /// Whether a snapshot write or its answer is still outstanding. Even
+    /// after a timeout, wait to rearm until the worker that reserves recording
+    /// names has finished the write.
+    pub fn snapshot_pending(&self) -> bool {
+        self.files.snapshot_pending()
+    }
+
     /// Queue the effective settings for a candidate revision while images are
     /// stopped. Keep servicing the session and poll the returned handle until
     /// completion. Abandon the handle on stop or loss of the camera action.
