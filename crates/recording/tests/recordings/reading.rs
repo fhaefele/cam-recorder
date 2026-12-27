@@ -1,4 +1,4 @@
-use crate::edit::{CAMERA_1, Copy, Edit, RECORDING, fixture};
+use crate::edit::{CAMERA_1, CAMERA_3, Copy, Edit, RECORDING, fixture};
 use cam_recorder_model::{Orientation, PixelFormat};
 use cam_recorder_recording::{CompletionState, Contents, Playback, Recording, Samples, Timeline};
 use rust_hdf5::H5Group;
@@ -168,6 +168,38 @@ fn images_are_not_read_from_a_file_that_changed() {
 }
 
 #[test]
+fn observed_frames_say_when_each_image_arrived_and_which_one_was_lost() {
+    let recording = Recording::open(&fixture("dropped-frame.h5")).unwrap();
+    let frames = recording.observed_frames(1, "sdk-dma-transfer").unwrap();
+    let images: Vec<_> = frames.iter().map(|frame| frame.image).collect();
+    assert_eq!(images, [Some(0), Some(1), Some(2), None, Some(3)]);
+    for (position, frame) in (0..).zip(&frames) {
+        assert_eq!(frame.frame_id, Some(2000 + position));
+        let arrival = 7_000_000_340 + position * 10_000_000;
+        assert_eq!(frame.device_timestamp_ns, Some(arrival));
+    }
+    let frames = recording.observed_frames(1, "another-clock").unwrap();
+    assert!(frames.iter().all(|f| f.device_timestamp_ns.is_none()));
+    assert!(recording.observed_frames(2, "sdk-dma-transfer").is_err());
+}
+
+#[test]
+fn device_timestamps_that_are_not_their_ticks_are_refused() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let observations = root.at(CAMERA_3).at("observations");
+        let ticks = (0..5).map(|row| 7_000_000_340 + row * 10_000_000 + u64::from(row == 3));
+        observations.column("raw_ticks", &ticks.collect::<Vec<_>>());
+    });
+    let recording = copy.open();
+    let error = recording
+        .observed_frames(1, "sdk-dma-transfer")
+        .unwrap_err();
+    assert!(error.contains("contradict their own ticks"), "{error}");
+    // They are not used then.
+    assert!(recording.observed_frames(1, "another-clock").is_ok());
+}
+
+#[test]
 fn a_recording_can_be_shared_between_threads() {
     let recording = Recording::open(&fixture("valid.h5")).unwrap();
     std::thread::scope(|scope| {
@@ -275,4 +307,26 @@ fn a_new_name_counts_as_a_change_and_the_message_says_so() {
     let problem = "the recording, its name or its permissions changed after it was opened, \
                    open it again";
     assert_eq!(error.to_string(), problem);
+}
+
+/// Only its content can prove that it is the same recording.
+#[cfg(unix)]
+#[test]
+fn an_open_recording_can_be_read_again_after_its_file_was_renamed_and_deleted() {
+    let copy = Copy::of("valid.h5");
+    let recording = copy.open();
+    assert!(recording.is_untouched());
+    let renamed = copy.path.with_file_name("renamed.h5");
+    std::fs::rename(&copy.path, &renamed).unwrap();
+    assert!(!recording.is_untouched());
+    let again = recording.open_again().unwrap();
+    assert!(again.is_untouched());
+    let [before, now] = [&recording, &again].map(Recording::file_state);
+    assert!(now.seems_renamed_from(&before) && !now.seems_renamed_from(&now));
+
+    std::fs::remove_file(&renamed).unwrap();
+    assert!(!again.is_untouched());
+    let again = again.open_again().unwrap();
+    assert_eq!(again.contents(), recording.contents());
+    assert_eq!(again.read_image(0, 1).unwrap(), first_camera(1));
 }
