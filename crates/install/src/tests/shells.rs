@@ -106,19 +106,6 @@ fn everything_else_in_the_files_stays() {
         }
         let installation = scene.installation();
         let release_old = release(&scene, OLD);
-        installation.install(&release_old, &all()).unwrap();
-        let written = fs::read_to_string(bashrc).unwrap();
-        assert!(written.starts_with(content.unwrap_or_default()));
-        // Its last line does not continue in the first one of the installer.
-        assert!(written.lines().any(|line| line == "# >>> cam-recorder >>>"));
-        // Neither again nor by an update.
-        installation.install(&release_old, &all()).unwrap();
-        installation
-            .install(&release(&scene, NEW), &Options::default())
-            .unwrap();
-        assert_eq!(fs::read_to_string(bashrc).unwrap(), written);
-
-        // With other wishes the block changes in its place.
         let only_path = ShellSetup {
             shell: Shell::Bash,
             completion: false,
@@ -128,11 +115,22 @@ fn everything_else_in_the_files_stays() {
             shells: vec![only_path],
             ..Options::default()
         };
-        installation
-            .install(&release(&scene, NEW), &options)
-            .unwrap();
+        installation.install(&release_old, &options).unwrap();
         let shorter = fs::read_to_string(bashrc).unwrap();
         assert!(shorter.contains("PATH") && !shorter.contains("completion bash"));
+        // With other wishes the block changes in its place.
+        installation.install(&release_old, &all()).unwrap();
+        let written = fs::read_to_string(bashrc).unwrap();
+        assert!(written.contains("PATH") && written.contains("completion bash"));
+        assert!(written.starts_with(content.unwrap_or_default()));
+        // Its last line does not continue in the first one of the installer.
+        assert!(written.lines().any(|line| line == "# >>> cam-recorder >>>"));
+        // Neither again nor by an update.
+        installation.install(&release_old, &all()).unwrap();
+        installation
+            .install(&release(&scene, NEW), &Options::default())
+            .unwrap();
+        assert_eq!(fs::read_to_string(bashrc).unwrap(), written);
 
         installation.uninstall().unwrap();
         let left = fs::read_to_string(bashrc).ok();

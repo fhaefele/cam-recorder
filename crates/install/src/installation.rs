@@ -53,6 +53,8 @@ pub struct Installation {
 pub enum Source {
     /// An archive or a directory on this computer.
     File(PathBuf),
+    /// The same, but it is the newest build of the channel, which was loaded before.
+    Loaded(PathBuf),
     /// The channel of the installation, with a version if it should not be the
     /// newest one.
     Channel(Option<String>),
@@ -91,6 +93,8 @@ pub enum Update {
     None(String),
     /// The build with this name would be installed.
     Available(String),
+    /// There is nothing newer, but the build with this name would be installed again.
+    Again { build: String, problem: String },
 }
 
 /// The state after a change.
@@ -367,7 +371,26 @@ impl Installation {
     pub fn install(&self, release: &Path, options: &Options) -> Result<Change, Error> {
         // What cannot be used is refused before anything is changed.
         let release = Release::open(release)?;
-        self.change_first(|before| self.install_from(&release, options, before))
+        self.change_first(|before| {
+            let mut change = self.install_from(&release, options, before)?;
+            let new = &release.manifest().version;
+            change
+                .notes
+                .extend(before.and_then(|before| older_note(new, before)));
+            Ok(change)
+        })
+    }
+
+    /// The same with the newest build of a channel that was loaded before, unless the
+    /// installed one is newer.
+    pub fn install_loaded(&self, release: &Path, options: &Options) -> Result<Change, Error> {
+        self.change_first(|before| self.install_found(Wanted::Loaded(release), options, before))
+    }
+
+    /// Where the first version comes from, or `None` if that is known.
+    pub fn first_channel(&self) -> Result<Option<Channel>, Error> {
+        let is_known = self.saved()?.is_some_and(|saved| saved.channel.is_some());
+        Ok((!is_known && self.is_empty()?).then_some(Channel::Stable))
     }
 
     /// The same with the newest build of a channel, or the release with a version.
@@ -376,7 +399,7 @@ impl Installation {
         version: Option<String>,
         options: &Options,
     ) -> Result<Change, Error> {
-        self.change_first(|before| self.install_found(version.as_deref(), options, before))
+        self.change_first(|before| self.install_found(Wanted::new(&version), options, before))
     }
 
     /// Installs a newer version from the channel of the installation, or the
@@ -387,7 +410,7 @@ impl Installation {
             return Err(self.not_installed());
         }
         self.change_version(before.as_deref(), |before| {
-            self.install_found(version.as_deref(), options, before)
+            self.install_found(Wanted::new(&version), options, before)
         })
     }
 
@@ -475,43 +498,47 @@ impl Installation {
 
     fn install_found(
         &self,
-        version: Option<&str>,
+        wanted: Wanted<'_>,
         options: &Options,
         before: Option<&str>,
     ) -> Result<Change, Error> {
+        let options = &self.with_channel(wanted, options)?;
         let github = self.github(PATIENCE);
-        let build = match self.find(&github, version, options, before)? {
-            Found::Build(build) => build,
-            Found::Nothing(reason) => {
-                let saved = self.saved()?;
-                let mut settings = self.chosen_settings(options)?;
-                let mut notes = vec![reason];
-                let other = self.other_directory(saved.as_ref(), &settings);
-                let is_without_commands = other.is_some();
-                notes.extend(other);
-                if saved.as_ref() != Some(&settings) {
-                    settings.write(&self.disk, &self.root.join(SETTINGS))?;
-                }
-                if (is_without_commands || options.commands.is_some())
-                    && let Some(before) = before
-                {
-                    let manifest = read_manifest(&self.versions().path(before))?;
-                    self.commands(&settings).check(manifest.commands())?;
-                    self.switch(before, false, &manifest, &settings)?;
-                }
-                let setups = shells_to_set_up(saved.as_ref(), &settings, options);
-                notes.extend(self.set_up_shells(&setups, &mut settings));
-                return Ok(Change {
-                    active: before.map(ToOwned::to_owned),
-                    notes,
-                });
+        match self.decide(&github, wanted, options, before)? {
+            Decision::Install { build, note, .. } => {
+                let program = self.kept_camera_program(before, &build, options)?;
+                let options = Options {
+                    cameras: program.map_or_else(|| options.cameras.clone(), Cameras::Ready),
+                    ..options.clone()
+                };
+                let mut change = self.install_build(&github, &build, &options, before)?;
+                change.notes.extend(note);
+                Ok(change)
             }
-        };
-        let options = Options {
-            channel: Some(build.channel),
-            ..options.clone()
-        };
-        self.install_build(&github, &build, &options, before)
+            Decision::Stay { version, reason } => self.complete(&version, reason, options),
+        }
+    }
+
+    /// Does what was asked for although no version has to be installed for that.
+    fn complete(&self, name: &str, reason: String, options: &Options) -> Result<Change, Error> {
+        let saved = self.saved()?;
+        let mut settings = self.chosen_settings(options)?;
+        let mut notes = vec![reason];
+        notes.extend(self.other_directory(saved.as_ref(), &settings));
+        let manifest = read_manifest(&self.versions().path(name))?;
+        self.commands(&settings).check(manifest.commands())?;
+        if saved.as_ref() != Some(&settings) {
+            settings.write(&self.disk, &self.root.join(SETTINGS))?;
+        }
+        let created = self.switch(name, false, &manifest, &settings)?;
+        notes.extend(created.iter().map(|path| is_back(path)));
+        notes.extend(new_channel(saved.as_ref(), &settings));
+        let setups = self.shells_to_set_up(saved.as_ref(), &settings, options);
+        notes.extend(self.set_up_shells(&setups, &mut settings));
+        Ok(Change {
+            active: Some(name.to_owned()),
+            notes,
+        })
     }
 
     fn install_build(
@@ -521,6 +548,9 @@ impl Installation {
         options: &Options,
         before: Option<&str>,
     ) -> Result<Change, Error> {
+        if let Some(path) = build.local_path() {
+            return self.install_from(&Release::open(path)?, options, before);
+        }
         let work = Work::create(&self.disk, &self.root, work::LOADED)?;
         let archive = work.path.join("release.tar.gz");
         github.load(build, &archive)?;
@@ -542,24 +572,16 @@ impl Installation {
         self.install_from(&release, options, before)
     }
 
-    /// Looks for the build that an update would install.
-    fn find(
-        &self,
-        github: &GitHub<'_>,
-        version: Option<&str>,
-        options: &Options,
-        before: Option<&str>,
-    ) -> Result<Found, Error> {
-        let old_channel = self.saved()?.and_then(|saved| saved.channel);
-        let wanted = self.chosen_settings(options)?;
-        let channel = match (version, options.channel) {
-            (Some(_), Some(Channel::Main)) => {
+    /// The options with the channel for this and later updates.
+    fn with_channel(&self, wanted: Wanted<'_>, options: &Options) -> Result<Options, Error> {
+        let channel = match (wanted, options.channel) {
+            (Wanted::Version(_), Some(Channel::Main)) => {
                 return Err(Error::Choice(
                     "a version names a release, so it cannot come from the channel main".to_owned(),
                 ));
             }
-            (Some(_), _) => Channel::Stable,
-            (None, _) => wanted.channel.ok_or_else(|| {
+            (Wanted::Version(_), _) => Channel::Stable,
+            _ => self.chosen_settings(options)?.channel.ok_or_else(|| {
                 Error::Choice(
                     "the programs were installed from a file. Name the channel for updates with \
                      --channel"
@@ -567,137 +589,427 @@ impl Installation {
                 )
             })?,
         };
-        let installed = before.map(parts_of_name);
-        let build = match channel {
-            Channel::Stable => github.release(version.map(|name| name.trim_start_matches('v')))?,
-            Channel::Main => github.main_build(None, installed.map(|(_, commit)| commit))?,
+        Ok(Options {
+            channel: Some(channel),
+            ..options.clone()
+        })
+    }
+
+    /// Decides what a call has to do. A preview uses the same decision. `options` name
+    /// the channel.
+    fn decide(
+        &self,
+        github: &GitHub<'_>,
+        wanted: Wanted<'_>,
+        options: &Options,
+        before: Option<&str>,
+    ) -> Result<Decision, Error> {
+        let settings = self.chosen_settings(options)?;
+        let (build, reason) = match self.find(github, wanted, &settings, before)? {
+            Found::Other { build, note } => {
+                return Ok(Decision::Install {
+                    build,
+                    problem: None,
+                    note,
+                });
+            }
+            Found::Installed(build) => {
+                let reason = format!("{} is already installed", build.name());
+                (Some(build), reason)
+            }
+            Found::Older(build) => (None, older_reason(&build)),
         };
-        let Some((old_version, old_commit)) = installed else {
-            return Ok(Found::Build(build));
+        let version = before.unwrap_or_default().to_owned();
+        match self.inspect(&version, options, &settings) {
+            Ok(_) => Ok(Decision::Stay { version, reason }),
+            Err(problem) => {
+                let build = match build {
+                    Some(build) => build,
+                    None => {
+                        let channel = self.saved()?.and_then(|saved| saved.channel);
+                        self.build_of(github, &version, channel)?
+                    }
+                };
+                Ok(Decision::Install {
+                    note: Some(format!(
+                        "{} was installed again, because {problem}",
+                        build.name()
+                    )),
+                    build,
+                    problem: Some(problem),
+                })
+            }
+        }
+    }
+
+    /// Looks for the wanted build and compares it with the installed version.
+    fn find(
+        &self,
+        github: &GitHub<'_>,
+        wanted: Wanted<'_>,
+        settings: &Settings,
+        before: Option<&str>,
+    ) -> Result<Found, Error> {
+        let channel = settings.channel.unwrap_or(Channel::Stable);
+        let installed = before.map(parts_of_name);
+        let build = match (wanted, channel) {
+            (Wanted::Loaded(path), _) => {
+                Build::local(channel, Release::open(path)?.manifest(), path)
+            }
+            (Wanted::Version(name), _) => github.release(Some(name.trim_start_matches('v')))?,
+            (Wanted::Newest, Channel::Stable) => github.release(None)?,
+            (Wanted::Newest, Channel::Main) => {
+                github.main_build(None, installed.map(|(_, commit)| commit))?
+            }
+        };
+        let (Some(name), Some((old_version, old_commit))) = (before, installed) else {
+            return Ok(Found::Other { build, note: None });
         };
         if build.commit.starts_with(old_commit) {
-            // Only the camera program can be missing.
-            return Ok(if wanted.cameras && !self.has_camera_program()? {
-                Found::Build(build)
-            } else {
-                Found::Nothing(format!("{} is already installed", build.name()))
-            });
+            return Ok(Found::Installed(build));
         }
-        let is_older = match channel {
-            Channel::Main => match github.order(&build.commit, old_commit)? {
-                Order::Newer => false,
-                Order::Older => true,
-                Order::Unrelated => {
+        let is_lower = build
+            .version
+            .as_deref()
+            .is_some_and(|new| is_lower(new, old_version));
+        let is_older = is_lower
+            || match github.order(&build.commit, old_commit) {
+                Ok(Order::Newer) => false,
+                Ok(Order::Older) => true,
+                Ok(Order::Unrelated) if channel == Channel::Stable => false,
+                Ok(Order::Unrelated) => {
                     return Err(Error::Choice(format!(
                         "the installed commit {old_commit} is not part of the main branch, so \
                          nothing can be said about what is newer. Uninstall first to change to \
                          the main branch"
                     )));
                 }
+                // Whoever names a version gets it anyway.
+                Err(_) if matches!(wanted, Wanted::Version(_)) => false,
+                Err(error) => return Err(error),
+            };
+        Ok(match wanted {
+            Wanted::Version(_) => Found::Other {
+                note: is_older.then(|| replaces_newer(&build.name(), name)),
+                build,
             },
-            // Whoever names a version or changes to this channel wants just that.
-            Channel::Stable if version.is_some() || old_channel != Some(channel) => false,
-            Channel::Stable => {
-                let new = build.version.as_deref().map(Semver::parse);
-                matches!((new, Semver::parse(old_version)), (Some(Ok(new)), Ok(old)) if new < old)
-            }
-        };
-        Ok(if is_older {
-            Found::Nothing(format!(
-                "the newest one is {}, which is older than the installed version",
-                build.name()
-            ))
-        } else {
-            Found::Build(build)
+            _ if is_older => Found::Older(build),
+            _ => Found::Other { build, note: None },
         })
+    }
+
+    /// The manifest of an installed version, or what is wrong with it. It must be
+    /// intact and have the camera program that is wanted.
+    fn inspect(
+        &self,
+        name: &str,
+        options: &Options,
+        settings: &Settings,
+    ) -> Result<Manifest, String> {
+        let (manifest, _) = self.examine(name).map_err(|error| error.to_string())?;
+        match self.wrong_camera_program(&manifest, options, settings) {
+            Some(problem) => Err(problem),
+            None => Ok(manifest),
+        }
+    }
+
+    fn wrong_camera_program(
+        &self,
+        manifest: &Manifest,
+        options: &Options,
+        settings: &Settings,
+    ) -> Option<String> {
+        let installed = manifest.files.get(CAMERA_PROGRAM);
+        // Otherwise the program that is there does.
+        let is_sdk_wanted =
+            options.cameras == Cameras::Build || self.computer.sdk.is_some() && settings.cameras;
+        match (&options.cameras, &manifest.camera_program) {
+            (Cameras::Ready(path), _) => {
+                let given = FileRecord::of(path).ok();
+                (given.is_none() || given.as_ref() != installed)
+                    .then(|| "it does not have the camera program that was given".to_owned())
+            }
+            (Cameras::No, Some(_)) => {
+                Some("it has a camera program, which this computer does not need".to_owned())
+            }
+            (_, None) => settings
+                .cameras
+                .then(|| "it has no camera program".to_owned()),
+            (_, Some(built)) if is_sdk_wanted => {
+                let version = self.sdk()?.version;
+                // As the camera program calls it.
+                let wanted = version.as_deref().unwrap_or("unknown");
+                (wanted != built.sdk).then(|| {
+                    format!(
+                        "its camera program was built with SDK {} and not with {wanted}",
+                        built.sdk
+                    )
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The camera program of the installed version, if the build is of the same commit
+    /// and the program is intact and as wanted. Building it again takes minutes.
+    fn kept_camera_program(
+        &self,
+        before: Option<&str>,
+        build: &Build,
+        options: &Options,
+    ) -> Result<Option<PathBuf>, Error> {
+        let settings = self.chosen_settings(options)?;
+        let Some(name) = before.filter(|name| build.commit.starts_with(parts_of_name(name).1))
+        else {
+            return Ok(None);
+        };
+        let directory = self.versions().path(name);
+        let Ok(manifest) = read_manifest(&directory) else {
+            return Ok(None);
+        };
+        let program = directory.join(CAMERA_PROGRAM);
+        let is_kept = settings.cameras
+            && !matches!(options.cameras, Cameras::Ready(_))
+            && self
+                .wrong_camera_program(&manifest, options, &settings)
+                .is_none()
+            && manifest
+                .files
+                .get(CAMERA_PROGRAM)
+                .is_some_and(|known| is_file_with(&program, known))
+            // It can be intact and not start, after the SDK was replaced.
+            && probe::check_camera_program(&program, &manifest.version, &build.commit).is_ok();
+        Ok(is_kept.then_some(program))
     }
 
     /// Looks for an update without changing anything.
     pub fn find_update(&self, version: Option<&str>, options: &Options) -> Result<Update, Error> {
-        self.look_for_update(version, options, PATIENCE)
+        let before = self.active()?;
+        let wanted = version.map_or(Wanted::Newest, Wanted::Version);
+        let options = self.with_channel(wanted, options)?;
+        let github = self.github(PATIENCE);
+        Ok(
+            match self.decide(&github, wanted, &options, Some(&before))? {
+                Decision::Install {
+                    build,
+                    problem: None,
+                    ..
+                } => Update::Available(build.name()),
+                Decision::Install {
+                    build,
+                    problem: Some(problem),
+                    ..
+                } => Update::Again {
+                    build: build.name(),
+                    problem,
+                },
+                Decision::Stay { reason, .. } => Update::None(reason),
+            },
+        )
     }
 
-    /// The same for somebody who only wants to know the state.
+    /// The same for somebody who only wants to know the state, and sees elsewhere
+    /// whether the installed version is intact.
     pub fn find_update_quickly(&self) -> Result<Update, Error> {
-        self.look_for_update(None, &Options::default(), SHORT_PATIENCE)
+        let before = self.active()?;
+        let options = self.with_channel(Wanted::Newest, &Options::default())?;
+        let settings = self.chosen_settings(&options)?;
+        let github = self.github(SHORT_PATIENCE);
+        Ok(
+            match self.find(&github, Wanted::Newest, &settings, Some(&before))? {
+                Found::Other { build, .. } => Update::Available(build.name()),
+                Found::Installed(build) => {
+                    Update::None(format!("{} is already installed", build.name()))
+                }
+                Found::Older(build) => Update::None(older_reason(&build)),
+            },
+        )
     }
 
-    fn look_for_update(
-        &self,
-        version: Option<&str>,
-        options: &Options,
-        patience: Duration,
-    ) -> Result<Update, Error> {
-        let before = self
-            .versions()
-            .current()?
-            .ok_or_else(|| self.not_installed())?;
-        let github = self.github(patience);
-        Ok(match self.find(&github, version, options, Some(&before))? {
-            Found::Build(build) => Update::Available(build.name()),
-            Found::Nothing(reason) => Update::None(reason),
-        })
+    fn active(&self) -> Result<String, Error> {
+        let active = self.versions().current()?;
+        active.ok_or_else(|| self.not_installed())
     }
 
     /// What [`Self::install`] would do, one sentence each.
     pub fn plan_install(&self, source: &Source, options: &Options) -> Result<Vec<String>, Error> {
         let (_lock, before) = self.look()?;
+        let before = before.as_deref();
+        let wanted = match source {
+            Source::File(path) => return self.plan_file(path, options, before),
+            Source::Loaded(path) => Wanted::Loaded(path),
+            Source::Channel(version) => Wanted::new(version),
+        };
+        let options = &self.with_channel(wanted, options)?;
+        let saved = self.saved()?;
         let settings = self.chosen_settings(options)?;
         let mut plan = Vec::new();
-        let saved = self.saved()?;
         let note = self.other_directory(saved.as_ref(), &settings);
         plan.extend(note.map(|note| format!("say that {note}")));
-        match source {
-            Source::File(path) => {
-                let release = Release::open(path)?;
-                let manifest = release.manifest();
-                for name in self.installed(before.as_deref())? {
-                    let note = self.check_nothing_is_lost(&name, manifest)?;
+        let github = self.github(PATIENCE);
+        match self.decide(&github, wanted, options, before)? {
+            Decision::Install {
+                build,
+                problem,
+                note,
+            } => {
+                plan.push(match &problem {
+                    Some(problem) => format!("install {} again, because {problem}", build.name()),
+                    None => format!("install {}", build.name()),
+                });
+                if problem.is_none() {
                     plan.extend(note.map(|note| format!("go on, although {note}")));
                 }
+                let is_kept = self.kept_camera_program(before, &build, options)?.is_some();
+                plan.extend(self.plan_version(&settings, options, before, is_kept));
+                // Which commands the new version has is only known when it is loaded.
+                match before.map(|name| read_manifest(&self.versions().path(name))) {
+                    Some(Ok(manifest)) => {
+                        plan.extend(plan_commands(&self.commands(&settings), &manifest)?);
+                    }
+                    Some(Err(_)) => {}
+                    None => plan.push(format!(
+                        "create the commands in {}",
+                        settings.commands.display()
+                    )),
+                }
+                plan.extend(self.plan_settings(saved.as_ref(), &settings, options));
+            }
+            Decision::Stay { version, reason } => {
+                let manifest = read_manifest(&self.versions().path(&version))?;
                 let commands = self.commands(&settings);
                 commands.check(manifest.commands())?;
-                plan.push(format!(
-                    "install version {} from commit {}",
-                    manifest.version,
-                    &manifest.commit[..12]
-                ));
-                plan.extend(plan_commands(&commands, manifest)?);
-            }
-            Source::Channel(version) => {
-                let github = self.github(PATIENCE);
-                match self.find(&github, version.as_deref(), options, before.as_deref())? {
-                    Found::Build(build) => plan.push(format!("install {}", build.name())),
-                    Found::Nothing(reason) => {
-                        plan.push(if plan.is_empty() {
-                            format!("change nothing: {reason}")
-                        } else {
-                            format!("create the commands, but install nothing: {reason}")
-                        });
-                        return Ok(plan);
-                    }
-                }
+                plan.extend(plan_commands(&commands, &manifest)?);
+                plan.extend(self.plan_settings(saved.as_ref(), &settings, options));
+                plan.push(if plan.is_empty() {
+                    format!("change nothing: {reason}")
+                } else {
+                    format!("install nothing: {reason}")
+                });
             }
         }
-        if settings.cameras && !matches!(options.cameras, Cameras::Ready(_)) {
+        Ok(plan)
+    }
+
+    fn plan_file(
+        &self,
+        path: &Path,
+        options: &Options,
+        before: Option<&str>,
+    ) -> Result<Vec<String>, Error> {
+        let saved = self.saved()?;
+        let settings = self.chosen_settings(options)?;
+        let mut plan = Vec::new();
+        let note = self.other_directory(saved.as_ref(), &settings);
+        plan.extend(note.map(|note| format!("say that {note}")));
+        let release = Release::open(path)?;
+        let manifest = release.manifest();
+        let older = before.and_then(|before| older_note(&manifest.version, before));
+        plan.extend(older.map(|note| format!("go on, although {note}")));
+        for name in self.installed(before)? {
+            let note = self.check_nothing_is_lost(&name, manifest)?;
+            plan.extend(note.map(|note| format!("go on, although {note}")));
+        }
+        let commands = self.commands(&settings);
+        commands.check(manifest.commands())?;
+        plan.push(format!(
+            "install version {} from commit {}",
+            manifest.version,
+            &manifest.commit[..12]
+        ));
+        plan.extend(plan_commands(&commands, manifest)?);
+        plan.extend(self.plan_version(&settings, options, before, false));
+        plan.extend(self.plan_settings(saved.as_ref(), &settings, options));
+        Ok(plan)
+    }
+
+    /// What a new version needs and replaces.
+    fn plan_version(
+        &self,
+        settings: &Settings,
+        options: &Options,
+        before: Option<&str>,
+        is_camera_program_kept: bool,
+    ) -> Vec<String> {
+        let mut plan = Vec::new();
+        let is_given = is_camera_program_kept || matches!(options.cameras, Cameras::Ready(_));
+        if settings.cameras && !is_given {
             plan.push("build the camera program, which can take some minutes".to_owned());
         }
         if let Some(before) = before {
             plan.push(format!("remove version {before} when no program uses it"));
         }
-        for setup in &options.shells {
+        plan
+    }
+
+    /// What changes besides the version and the commands.
+    fn plan_settings(
+        &self,
+        saved: Option<&Settings>,
+        settings: &Settings,
+        options: &Options,
+    ) -> Vec<String> {
+        let mut plan = Vec::new();
+        if let Some(saved) = saved {
+            if let Some(channel) = settings.channel
+                && saved.channel != settings.channel
+            {
+                plan.push(format!("take later updates from the channel {channel}"));
+            }
+            if saved.cameras != settings.cameras {
+                let cameras = if settings.cameras {
+                    "cameras"
+                } else {
+                    "no cameras"
+                };
+                plan.push(format!("remember that this computer has {cameras}"));
+            }
+        }
+        for setup in self.shells_to_set_up(saved, settings, options) {
             let old = settings
                 .shells
                 .iter()
                 .find(|block| block.shell == setup.shell);
-            let block = Block::new(*setup, &self.computer, &settings.commands, old)?;
-            plan.push(format!(
-                "set up {} in {}",
-                setup.shell,
-                block.file.display()
-            ));
+            let block = Block::new(setup, &self.computer, &settings.commands, old);
+            plan.push(match block {
+                Ok(block) => format!("set up {} in {}", setup.shell, block.file.display()),
+                Err(error) => format!("say that {} was not set up: {error}", setup.shell),
+            });
         }
-        Ok(plan)
+        plan
+    }
+
+    /// Those that were asked for and are not set up like that yet, and those whose
+    /// lines name another directory for the commands than the one that is used now.
+    /// What a shell was set up for before stays.
+    fn shells_to_set_up(
+        &self,
+        saved: Option<&Settings>,
+        settings: &Settings,
+        options: &Options,
+    ) -> Vec<ShellSetup> {
+        let mut setups = options.shells.clone();
+        let is_moved = saved.is_some_and(|saved| saved.commands != settings.commands);
+        for block in &settings.shells {
+            let old = block.setup();
+            match setups.iter_mut().find(|setup| setup.shell == old.shell) {
+                Some(setup) => {
+                    setup.completion |= old.completion;
+                    setup.search_path |= old.search_path;
+                }
+                None if is_moved => setups.push(old),
+                None => {}
+            }
+        }
+        setups.retain(|setup| {
+            !settings.shells.iter().any(|block| {
+                block.shell == setup.shell
+                    && block.state().is_ok_and(|state| state == BlockState::Intact)
+                    && Block::new(*setup, &self.computer, &settings.commands, Some(block))
+                        .is_ok_and(|new| new == *block)
+            })
+        });
+        setups
     }
 
     fn install_from(
@@ -782,10 +1094,14 @@ impl Installation {
             Ok(left) => notes.extend(left.iter().map(|(name, why)| self.still_there(name, why))),
             Err(error) => notes.push(format!("old versions were not removed: {error}")),
         }
-        let setups = shells_to_set_up(saved.as_ref(), &settings, options);
+        notes.extend(new_channel(saved.as_ref(), &settings));
+        let setups = self.shells_to_set_up(saved.as_ref(), &settings, options);
         notes.extend(self.set_up_shells(&setups, &mut settings));
-        let is_path_set_up = setups.iter().any(|setup| setup.search_path);
-        if !is_path_set_up {
+        if !settings
+            .shells
+            .iter()
+            .any(|block| block.setup().search_path)
+        {
             notes.extend(names.iter().find_map(|name| commands.hidden(name)));
         }
         Ok(Change {
@@ -881,13 +1197,10 @@ impl Installation {
         let is_active = active.is_some();
         let name = self.version_to_repair(active)?;
         let settings = self.usable_settings()?;
-        let mut change = match self.examine(&name) {
-            Ok((manifest, _)) => {
+        let mut change = match self.inspect(&name, &Options::default(), &settings) {
+            Ok(manifest) => {
                 let missing = self.switch(&name, !is_active, &manifest, &settings)?;
-                let mut notes: Vec<_> = missing
-                    .iter()
-                    .map(|path| format!("{} is there again", path.display()))
-                    .collect();
+                let mut notes: Vec<_> = missing.iter().map(|path| is_back(path)).collect();
                 if !is_active {
                     notes.push("this version is active again".to_owned());
                 }
@@ -896,7 +1209,7 @@ impl Installation {
                     notes,
                 }
             }
-            Err(_) => self.replace_damaged(&name, is_active, &settings)?,
+            Err(_) => self.replace(&name, is_active, &settings)?,
         };
         for block in &settings.shells {
             let file = block.file.display();
@@ -929,51 +1242,48 @@ impl Installation {
         Ok((manifest, is_quiet))
     }
 
-    fn replace_damaged(
-        &self,
-        name: &str,
-        is_active: bool,
-        settings: &Settings,
-    ) -> Result<Change, Error> {
+    /// Installs the build of a version again.
+    fn replace(&self, name: &str, is_active: bool, settings: &Settings) -> Result<Change, Error> {
         let github = self.github(PATIENCE);
-        let build = self.build_of(&github, name, settings)?;
-        // The camera program takes minutes to build, so an intact one is used
-        // again.
-        let program = self.versions().path(name).join(CAMERA_PROGRAM);
-        let known = read_manifest(&self.versions().path(name)).ok();
-        let known = known.and_then(|manifest| manifest.files.get(CAMERA_PROGRAM).cloned());
-        let is_intact = known.is_some_and(|known| is_file_with(&program, &known))
-            // It can be intact and not start, after the SDK was replaced.
-            && probe::check_camera_program(&program, parts_of_name(name).0, &build.commit).is_ok();
-        let options = Options {
-            cameras: if settings.cameras && is_intact {
-                Cameras::Ready(program)
-            } else {
-                Cameras::Keep
-            },
-            ..Options::default()
-        };
+        let build = self.build_of(&github, name, settings.channel)?;
+        let mut options = Options::default();
+        if let Some(program) = self.kept_camera_program(Some(name), &build, &options)? {
+            options.cameras = Cameras::Ready(program);
+        }
         self.change_version(is_active.then_some(name), |before| {
             self.install_build(&github, &build, &options, before)
         })
     }
 
-    /// The build that a version was installed from.
+    /// The build that a version was installed from. It can come from the other channel,
+    /// because a newer version stays if the channel changes.
     fn build_of(
         &self,
         github: &GitHub<'_>,
         name: &str,
-        settings: &Settings,
+        channel: Option<Channel>,
     ) -> Result<Build, Error> {
         let (version, commit) = parts_of_name(name);
-        match settings.channel {
-            Some(Channel::Stable) => github.release(Some(version)),
-            Some(Channel::Main) => {
-                let full = github.commit(commit)?.ok_or_else(|| {
-                    Error::Online(format!("GitHub does not know the commit {commit}"))
-                })?;
-                github.main_build(Some(&full), None)
+        let release = || {
+            let build = github.release(Some(version))?;
+            if build.commit.starts_with(commit) {
+                Ok(build)
+            } else {
+                Err(Error::Online(format!(
+                    "{} is not from commit {commit}",
+                    build.name()
+                )))
             }
+        };
+        let main = || {
+            let full = github.commit(commit)?.ok_or_else(|| {
+                Error::Online(format!("GitHub does not know the commit {commit}"))
+            })?;
+            github.main_build(Some(&full), None)
+        };
+        match channel {
+            Some(Channel::Stable) => release().or_else(|error| main().map_err(|_| error)),
+            Some(Channel::Main) => main().or_else(|error| release().map_err(|_| error)),
             None => Err(Error::Choice(format!(
                 "version {name} was installed from a file. Install the same file again"
             ))),
@@ -987,16 +1297,16 @@ impl Installation {
         let name = self.version_to_repair(active)?;
         let settings = self.usable_settings()?;
         let mut plan = Vec::new();
-        match self.examine(&name) {
-            Ok((manifest, _)) => {
+        match self.inspect(&name, &Options::default(), &settings) {
+            Ok(manifest) => {
                 plan.extend(plan_commands(&self.commands(&settings), &manifest)?);
                 if !is_active {
                     plan.push(format!("make version {name} active again"));
                 }
             }
-            Err(error) => {
-                let build = self.build_of(&self.github(PATIENCE), &name, &settings)?;
-                plan.push(format!("install {} again, because {error}", build.name()));
+            Err(problem) => {
+                let build = self.build_of(&self.github(PATIENCE), &name, settings.channel)?;
+                plan.push(format!("install {} again, because {problem}", build.name()));
             }
         }
         for block in &settings.shells {
@@ -1376,10 +1686,76 @@ impl Installation {
     }
 }
 
+/// What a call wants to have.
+#[derive(Clone, Copy)]
+enum Wanted<'a> {
+    Newest,
+    Version(&'a str),
+    /// The newest one, which was loaded before.
+    Loaded(&'a Path),
+}
+
+impl<'a> Wanted<'a> {
+    fn new(version: &'a Option<String>) -> Self {
+        version.as_deref().map_or(Self::Newest, Self::Version)
+    }
+}
+
+/// How the wanted build relates to the installed version.
 enum Found {
-    Build(Build),
-    /// With the reason.
-    Nothing(String),
+    /// It takes the place of the installed one. The note says what is unusual.
+    Other {
+        build: Build,
+        note: Option<String>,
+    },
+    Installed(Build),
+    /// It is older, and nobody has named it.
+    Older(Build),
+}
+
+enum Decision {
+    Install {
+        build: Build,
+        /// Why the installed version is installed again.
+        problem: Option<String>,
+        note: Option<String>,
+    },
+    /// The installed version is intact and has everything that is wanted of it.
+    Stay { version: String, reason: String },
+}
+
+fn older_reason(build: &Build) -> String {
+    format!(
+        "the newest one is {}, which is older than the installed version. Only --version installs \
+         an older one",
+        build.name()
+    )
+}
+
+fn replaces_newer(new: &str, before: &str) -> String {
+    format!("{new} is older than version {before}, which it replaces")
+}
+
+/// Says that a file has an older version than the installed one, as far as the numbers
+/// tell.
+fn older_note(new: &str, before: &str) -> Option<String> {
+    is_lower(new, parts_of_name(before).0)
+        .then(|| replaces_newer(&format!("version {new}"), before))
+}
+
+fn is_lower(new: &str, old: &str) -> bool {
+    matches!((Semver::parse(new), Semver::parse(old)), (Ok(new), Ok(old)) if new < old)
+}
+
+/// Says that later updates come from another place than before.
+fn new_channel(saved: Option<&Settings>, settings: &Settings) -> Option<String> {
+    let channel = settings.channel?;
+    let is_new = saved.is_some_and(|saved| saved.channel != Some(channel));
+    is_new.then(|| format!("later updates come from the channel {channel}"))
+}
+
+fn is_back(path: &Path) -> String {
+    format!("{} is there again", path.display())
 }
 
 /// The commands that are missing.
@@ -1391,24 +1767,6 @@ fn plan_commands(commands: &Commands<'_>, manifest: &Manifest) -> Result<Vec<Str
         }
     }
     Ok(plan)
-}
-
-/// Those that were asked for, and those whose lines name another directory for the
-/// commands than the one that is used now.
-fn shells_to_set_up(
-    saved: Option<&Settings>,
-    settings: &Settings,
-    options: &Options,
-) -> Vec<ShellSetup> {
-    let mut setups = options.shells.clone();
-    if saved.is_some_and(|saved| saved.commands != settings.commands) {
-        for block in &settings.shells {
-            if !setups.iter().any(|setup| setup.shell == block.shell) {
-                setups.push(block.setup());
-            }
-        }
-    }
-    setups
 }
 
 fn changed_block(block: &Block) -> String {

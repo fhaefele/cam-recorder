@@ -34,7 +34,7 @@ END
 chmod +x "$program"
 "#;
 
-fn with_cameras() -> Online {
+pub(super) fn with_cameras() -> Online {
     let online = Online::new();
     let log = online.scene.path("cargo.log");
     let cargo = CARGO.replace("LOG", &format!("'{}'", log.display()));
@@ -46,7 +46,7 @@ fn with_cameras() -> Online {
     online
 }
 
-fn add_sdk(online: &Online, version: &str) -> PathBuf {
+pub(super) fn add_sdk(online: &Online, version: &str) -> PathBuf {
     let sdk = online
         .scene
         .path(&format!("vendor/FramegrabberSDK{version}"));
@@ -81,19 +81,19 @@ fn set_source(online: &Online, version: &str, named: &str, files: &[(&str, &str)
     online.server.set(&path, 200, archive);
 }
 
-fn set_good_source(online: &Online, version: &str) {
+pub(super) fn set_good_source(online: &Online, version: &str) {
     let files = [("rust-toolchain.toml", TOOLCHAIN), ("version", version)];
     set_source(online, version, version, &files);
 }
 
-fn cameras(channel: Channel) -> Options {
+pub(super) fn cameras(channel: Channel) -> Options {
     Options {
         cameras: Cameras::Build,
         ..from(channel)
     }
 }
 
-fn sdk_of_active(online: &Online) -> Option<String> {
+pub(super) fn sdk_of_active(online: &Online) -> Option<String> {
     let version = InstalledVersion::in_directory(&online.scene.active());
     let version = version.unwrap().unwrap();
     let program = version.camera_program().unwrap();
@@ -320,11 +320,20 @@ fn a_recording_that_begins_during_the_build_is_noticed() {
                 }
             }
         };
-        let gate = gate_when(is_it, {
+        let begin = gate_when(is_it, {
             let (recorder, active) = (recorder.clone(), active.clone());
             move || {
                 *recorder.lock().unwrap() = Some(running::Recorder::start(&active, true));
                 Ok(())
+            }
+        });
+        let is_copied = Arc::new(Mutex::new(false));
+        let gate: Gate = Arc::new({
+            let (is_copied, versions) = (is_copied.clone(), root.join("versions"));
+            move |step, path| {
+                *is_copied.lock().unwrap() |=
+                    step == Step::CreateDirectory && path.parent() == Some(&versions);
+                begin(step, path)
             }
         });
         let result =
@@ -333,6 +342,8 @@ fn a_recording_that_begins_during_the_build_is_noticed() {
         assert!(matches!(error, Error::Running { .. }), "{error}");
         online.scene.assert_runs(OLD);
         assert_eq!(online.scene.versions().len(), 1);
+        // No new program was started beside the recording.
+        assert_eq!(*is_copied.lock().unwrap(), is_late);
         drop(recorder.lock().unwrap().take());
     }
     installation.update(None, &Options::default()).unwrap();

@@ -72,12 +72,18 @@ mod linux {
     struct Install {
         /// The archive of a release or the directory from it, instead of a download
         release: Option<PathBuf>,
-        /// Where this version and later updates come from [default: stable]
+        /// Where this version and later updates come from
+        ///
+        /// By default as before, and stable for the first installation. If the installed
+        /// version is newer than what the channel has, it stays.
         #[arg(long, value_enum)]
         channel: Option<Channel>,
         /// Install this release instead of the newest one
         #[arg(long, value_name = "VERSION", conflicts_with = "release")]
         version: Option<String>,
+        /// The release is the newest one of the channel, which install.sh has loaded.
+        #[arg(long, hide = true, requires = "release")]
+        loaded: bool,
         #[command(flatten)]
         cameras: CameraArguments,
         /// Use this camera program instead of building one
@@ -91,9 +97,13 @@ mod linux {
         #[arg(long, value_name = "DIRECTORY")]
         command_directory: Option<PathBuf>,
         /// Set up Tab completion in these shells, separated by commas
+        ///
+        /// What a shell was set up for before stays.
         #[arg(long, value_enum, value_name = "SHELL", value_delimiter = ',')]
         completion: Vec<Shell>,
         /// Let these shells find the commands, separated by commas
+        ///
+        /// What a shell was set up for before stays.
         #[arg(long, value_enum, value_name = "SHELL", value_delimiter = ',')]
         search_path: Vec<Shell>,
         #[command(flatten)]
@@ -115,15 +125,17 @@ mod linux {
         let installation = Installation::of_this_user()?;
         let is_first = installation.is_empty()?;
         let source = match arguments.release {
+            Some(release) if arguments.loaded => Source::Loaded(release),
             Some(release) => Source::File(release),
             None => Source::Channel(arguments.version),
         };
-        let is_from_channel = matches!(source, Source::Channel(_));
+        let channel = match source {
+            Source::File(_) => None,
+            Source::Loaded(_) | Source::Channel(_) => installation.first_channel()?,
+        };
         let mut options = Options {
             commands: arguments.command_directory,
-            channel: arguments
-                .channel
-                .or((is_first && is_from_channel).then_some(Channel::Stable)),
+            channel: arguments.channel.or(channel),
             cameras: match arguments.camera_program {
                 Some(program) => Cameras::Ready(program),
                 None => arguments.cameras.choice(),
@@ -143,6 +155,7 @@ mod linux {
         }
         let change = match source {
             Source::File(release) => installation.install(&release, &options)?,
+            Source::Loaded(release) => installation.install_loaded(&release, &options)?,
             Source::Channel(version) => installation.install_from_channel(version, &options)?,
         };
         Ok(change.into())
@@ -166,7 +179,7 @@ mod linux {
         source: &Source,
         options: &mut Options,
     ) -> Result<(), cam_recorder_install::Error> {
-        let Source::File(release) = source else {
+        let (Source::File(release) | Source::Loaded(release)) = source else {
             return Ok(());
         };
         if options.cameras == Cameras::Keep

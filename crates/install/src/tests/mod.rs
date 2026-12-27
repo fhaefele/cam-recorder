@@ -24,6 +24,7 @@ mod facts;
 mod interruptions;
 mod owners;
 mod releases;
+mod requests;
 mod running;
 mod server;
 mod shells;

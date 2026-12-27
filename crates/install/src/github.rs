@@ -7,7 +7,7 @@
 use std::{
     env::consts::{ARCH, OS},
     fs::File,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
@@ -17,7 +17,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use crate::{
     Channel, Error,
     computer::Computer,
-    manifest::{FileRecord, is_lower_hex},
+    manifest::{FileRecord, Manifest, is_lower_hex},
     process::{self, Failure, Finished},
 };
 
@@ -33,7 +33,6 @@ const COMMIT_NAME: &str = "application/vnd.github.sha";
 /// A build that can be installed on this kind of computer.
 #[derive(Clone, Debug)]
 pub(crate) struct Build {
-    pub channel: Channel,
     /// Only a release says this before it is loaded.
     pub version: Option<String>,
     pub commit: String,
@@ -53,9 +52,34 @@ struct Remote {
 enum Place {
     Address(String),
     Artifact(u64),
+    /// Somebody else has loaded and checked it, and maybe unpacked it.
+    Local(PathBuf),
 }
 
 impl Build {
+    /// The newest build of a channel, which was loaded already.
+    pub fn local(channel: Channel, manifest: &Manifest, path: &Path) -> Self {
+        Self {
+            version: (channel == Channel::Stable).then(|| manifest.version.clone()),
+            commit: manifest.commit.clone(),
+            file: Some(Remote {
+                place: Place::Local(path.to_owned()),
+                size: 0,
+                digest: String::new(),
+            }),
+        }
+    }
+
+    pub fn local_path(&self) -> Option<&Path> {
+        match &self.file {
+            Some(Remote {
+                place: Place::Local(path),
+                ..
+            }) => Some(path),
+            _ => None,
+        }
+    }
+
     /// How people call it.
     pub fn name(&self) -> String {
         let commit = &self.commit[..12];
@@ -131,7 +155,6 @@ impl GitHub<'_> {
         let file = release.assets.into_iter().find(|asset| asset.name == name);
         let file = file.ok_or_else(|| online(format!("release {tag} has no {name}")))?;
         Ok(Build {
-            channel: Channel::Stable,
             version: Some(tag.trim_start_matches('v').to_owned()),
             commit,
             file: Some(Remote {
@@ -190,7 +213,6 @@ impl GitHub<'_> {
             let is_installed = installed.is_some_and(|own| run.head_sha.starts_with(own));
             if file.is_some() || is_installed {
                 return Ok(Build {
-                    channel: Channel::Main,
                     version: None,
                     commit: run.head_sha,
                     file: file.map(|file| Remote {
@@ -262,6 +284,7 @@ impl GitHub<'_> {
         match &file.place {
             Place::Address(address) => self.load_address(address, path)?,
             Place::Artifact(id) => self.load_artifact(*id, path)?,
+            Place::Local(_) => return Ok(()),
         }
         let found = FileRecord::of(path).map_err(|error| Error::disk("read", path, error))?;
         if file.digest == format!("sha256:{}", found.sha256) {

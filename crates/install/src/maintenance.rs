@@ -57,11 +57,15 @@ pub struct UpdateArguments {
     #[arg(long, conflicts_with = "dry_run")]
     check: bool,
     /// Where this and later updates come from, instead of the installed channel
+    ///
+    /// If the installed version is newer than what the channel has, it stays until
+    /// the channel has a newer one.
     #[arg(long, value_enum)]
     channel: Option<Channel>,
     /// Install this release, which can also be an earlier one
     ///
-    /// Later updates then come from the channel stable.
+    /// Later updates then come from the channel stable, also if this release is
+    /// already installed.
     #[arg(long, value_name = "VERSION")]
     version: Option<String>,
     #[command(flatten)]
@@ -206,6 +210,10 @@ mod linux {
             Update::Available(build) => {
                 format!("update: {build} is available. Install it with `{program} update`\n")
             }
+            Update::Again { build, problem } => format!(
+                "update: none, but `{program} update` would install {build} again, because \
+                 {problem}\n"
+            ),
             Update::None(reason) => format!("update: none, {reason}\n"),
         }
     }

@@ -144,7 +144,7 @@ impl Online {
         self.server.set("actions/artifacts", 200, all);
     }
 
-    fn set_order(&self, old: &str, new: &str, status: &str) {
+    pub fn set_order(&self, old: &str, new: &str, status: &str) {
         let path = format!("compare/{}...{}", &commit(old)[..12], commit(new));
         let answer = json!({"status": status}).to_string();
         self.server.set(&path, 200, answer);
@@ -337,18 +337,15 @@ fn a_change_of_the_channel_is_remembered() {
     online.build(&["1.3.0", "1.2.0"]);
     update(&online).unwrap();
     online.scene.assert_runs("1.3.0");
-    // Whoever goes back to the releases wants the newest one, also if it is older.
+    // Back at the releases, the newer version stays until one is newer than that.
     installation.update(None, &stable).unwrap();
-    online.scene.assert_runs(NEW);
-    assert_eq!(
-        installation.status().unwrap().channel,
-        Some(Channel::Stable)
-    );
-
-    // Also if the same commit is the newest one of both.
-    online.build(&[NEW]);
-    installation.update(None, &from(Channel::Main)).unwrap();
-    assert_eq!(installation.status().unwrap().channel, Some(Channel::Main));
+    online.scene.assert_runs("1.3.0");
+    online.build(&["1.5.0", "1.3.0"]);
+    update(&online).unwrap();
+    online.scene.assert_runs("1.3.0");
+    online.publish_newest("1.4.0");
+    update(&online).unwrap();
+    online.scene.assert_runs("1.4.0");
 }
 
 #[test]
@@ -593,7 +590,8 @@ fn missing_commands_of_the_newest_version() {
     assert!(plan[0].contains("change nothing"), "{plan:?}");
     fs::remove_dir_all(online.scene.path("bin")).unwrap();
     let plan = installation.plan_install(&source, &stable).unwrap();
-    assert!(plan[1].contains("create the commands"), "{plan:?}");
+    assert!(plan[1].contains("bin/cam-recorder"), "{plan:?}");
+    assert!(plan[3].contains("install nothing"), "{plan:?}");
     let notes = update(&online).unwrap().notes;
     assert!(notes[0].contains("already installed"), "{notes:?}");
     assert!(notes[1].contains("had no command"), "{notes:?}");
