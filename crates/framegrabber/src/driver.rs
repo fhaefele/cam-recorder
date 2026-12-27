@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use basler_framegrabber::{
-    Camera, Error, OpenFailure as NotOpened, OutputState, Parameter,
+    Camera, Error, ImageLayout, OpenFailure as NotOpened, OutputState, Parameter,
     parameter::{
         FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, Generator,
         LINK_CONFIGURATION_STATUS, RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE,
@@ -20,7 +20,7 @@ use cam_recorder_images::ImageShape;
 use cam_recorder_model::CameraName;
 
 use crate::{
-    cameras::RealCameras,
+    cameras::{Buffers, RealCameras},
     configuration::{self, Connected},
     discovery,
     error::Channels,
@@ -78,8 +78,8 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let grabber = opened.map_err(|failure| not_opened(failure, || bank.clone()))?;
         let channels = Channels::new(&grabber, request);
         match self.set_up(&grabber, &channels, request, &bank) {
-            Ok((opened, generator)) => {
-                let cameras = RealCameras::new(grabber, channels, generator, &opened);
+            Ok((opened, generator, buffers)) => {
+                let cameras = RealCameras::new(grabber, channels, generator, buffers);
                 Ok((cameras, opened))
             }
             Err(error) => Err(OpenFailure {
@@ -137,14 +137,14 @@ impl<I: Installation> CameraDriver for Driver<I> {
 }
 
 impl<I: Installation> Driver<I> {
-    /// Returns the channel of the generator as well.
+    /// Returns the generator channel and the DMA buffers for these settings.
     fn set_up(
         &self,
         grabber: &I::Grabber,
         channels: &Channels,
         request: &OpenRequest,
         bank: &Result<(), CameraError>,
-    ) -> Result<(Opened, u32), CameraError> {
+    ) -> Result<(Opened, u32, Buffers), CameraError> {
         let library = |error| channels.error(error);
         let cameras = connected(grabber, request)?;
         for (_, connected) in &cameras {
@@ -193,9 +193,10 @@ impl<I: Installation> Driver<I> {
             generator,
             warnings: Vec::new(),
         };
+        let mut buffers = Buffers::new();
         for (name, camera) in cameras {
             let applied = &opened.applied.cameras[&camera.request.hardware_id];
-            let facts = inspect(
+            let (facts, layout) = inspect(
                 grabber,
                 channels,
                 name,
@@ -203,11 +204,12 @@ impl<I: Installation> Driver<I> {
                 applied,
                 hardware.frame_rate_hz,
             )?;
+            buffers.insert(camera.channel, (facts.driver_buffers, layout));
             opened.warnings.extend(slow_link(name, &facts));
             opened.cameras.insert(name, facts);
         }
         self.check_connection(request, &mut opened)?;
-        Ok((opened, triggering.channel))
+        Ok((opened, triggering.channel, buffers))
     }
 
     /// Refuses images that the board cannot pass on to the computer.
@@ -323,7 +325,7 @@ fn inspect(
     channel: u32,
     applied: &CameraReadback,
     frame_rate_hz: f64,
-) -> Result<CameraFacts, CameraError> {
+) -> Result<(CameraFacts, ImageLayout), CameraError> {
     let limits = limits(&Ok(applied.settings.exposure_time_us), |parameter| {
         grabber
             .read(channel, parameter)
@@ -338,7 +340,12 @@ fn inspect(
     let found = found.iter().find(|found| found.dma == channel);
     let port = found.map_or(0, |found| found.port);
     let link = grabber.read(channel, LINK_CONFIGURATION_STATUS);
-    Ok(CameraFacts {
+    let layout = ImageLayout {
+        width: u32::try_from(shape.width()).map_err(CameraError::failed)?,
+        height: u32::try_from(shape.height()).map_err(CameraError::failed)?,
+        format: configuration::of_library(shape.format()),
+    };
+    let facts = CameraFacts {
         model: CAMERA_MODEL.to_owned(),
         connector: connector(port),
         channel: channel as u8,
@@ -348,7 +355,8 @@ fn inspect(
         highest_transfer_rate_hz: limits.link_hz,
         // A camera without this setting works as well.
         link: link.map_err(|error| channels.error(error)),
-    })
+    };
+    Ok((facts, layout))
 }
 
 /// The protocol has one result for all four readings. Name the ones that
