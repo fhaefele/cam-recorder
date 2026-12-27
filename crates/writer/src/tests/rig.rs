@@ -6,26 +6,36 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
 
 use cam_recorder_config::{CameraReadback, DeclaredSession, Readback};
 use cam_recorder_events::{
     Decision, DeviceNanos, EventId, Fault, FaultEvidence, HostNanos, RequestSource, SegmentRef,
+    WriterFailure,
 };
 use cam_recorder_images::{CameraPool, ImagePool, ImageShape, SlotLayout};
-use cam_recorder_model::{CameraName, PixelFormat};
+use cam_recorder_model::{CameraName, PixelFormat, SegmentWindow};
 use cam_recorder_output::{RunDirectory, SegmentReservation};
 use cam_recorder_segments::*;
+use cam_recorder_timing::{
+    BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, FrameRate, PulseReading, PulseRun,
+    QuietBoundary,
+};
 
 use crate::{
-    CapturedImage, Publication, SessionRecord,
+    CapturedImage, Publication, SessionRecord, Written,
     probe::{Probe, Production},
-    store::store_with,
+    store::write_segment_with,
 };
 
 pub const PERIOD_NS: u64 = 8_000_000;
+/// The host clock at the first pulse.
 const HOST_START_NS: u64 = 4_000_000_000_000;
+const CAPTURE: CaptureId = CaptureId(1);
+/// From a pulse until its frame is received.
+const FRAME_NS: u64 = 5_000_000;
 const TRANSFER_START_NS: u64 = 5_000_000_000_000;
 
 /// The cameras and settings of a session.
@@ -120,32 +130,34 @@ pub enum Delivered {
     Image,
     /// The frame has this number instead of the expected one.
     Numbered(u64),
-    /// An image whose transfer time is not known.
-    WithoutTransferTime,
-    Lost(LostFrame),
+    Lost(Damage),
+    /// The driver does not know when the lost frame was transferred.
+    Untimed(Damage, Option<DeviceNanos>),
 }
 
-pub fn lost(kind: LossKind, frame_id: Option<u64>) -> Delivered {
-    Delivered::Lost(LostFrame {
+pub fn damage(kind: DamageKind) -> Damage {
+    Damage {
         kind,
-        frame_id,
         error_code: Some(-31),
         error_description: Some("Übertragung gestört".into()),
-    })
+    }
 }
 
 pub type Images = Box<dyn Fn(u64, CameraName, ImageShape, &mut Vec<u8>)>;
 
 pub struct Rig {
     pub setup: Setup,
-    pub session: SessionRecord,
+    pub session: Arc<SessionRecord>,
     pub selector: Selector<CapturedImage>,
     pub pool: ImagePool,
     camera_side: CameraPool,
     run: RunDirectory,
     /// Makes images as a camera delivers them.
     images: Images,
-    next_group: u64,
+    /// Counted from the first group that can be recorded.
+    next_group: i64,
+    /// Frame Triggers so far.
+    pulses: u64,
     clock: u64,
     _directory: tempfile::TempDir,
 }
@@ -172,25 +184,33 @@ impl Rig {
         let (recorder, camera) = UnixStream::pair().unwrap();
         pool.send_to(&recorder).unwrap();
         let camera_side = CameraPool::receive_from(&camera).unwrap();
-        let windows = Windows {
-            pre_trigger_frames: setup.pre,
-            post_trigger_frames: NonZeroU32::new(setup.post).unwrap(),
-        };
-        let ids = setup
-            .cameras
-            .iter()
-            .map(|(camera, ..)| hardware_id(*camera));
+        let ids = setup.cameras.iter();
+        let ids = ids.map(|(camera, ..)| hardware_id(*camera));
         let capacity = NonZeroU64::new(setup.capacity.into()).unwrap();
+        let rate = FrameRate::from_hz(1e9 / PERIOD_NS as f64).unwrap();
+        let timing = CameraTiming::new(1498.5, 3000.0).unwrap();
+        let start = AcquisitionStart {
+            capture: CAPTURE,
+            window: SegmentWindow::new(setup.pre, setup.post).unwrap(),
+            frame_rate: rate,
+            cameras: vec![timing; setup.cameras.len()],
+            baseline: counts(0, setup.cameras.len()),
+            baseline_read: HostNanos(HOST_START_NS),
+        };
+        let armed = HostNanos(HOST_START_NS);
+        let selector = Selector::new(ids.collect(), capacity, false, armed, start);
+        let settling = PulseRun::settling_groups(rate) as i64;
         let root = fs::canonicalize(directory.path()).unwrap();
-        let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let created = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         Self {
-            selector: Selector::new(ids.collect(), windows, capacity),
-            run: RunDirectory::create(&root.join("takes"), start).unwrap(),
-            session,
+            selector: selector.unwrap(),
+            run: RunDirectory::create(&root.join("takes"), created).unwrap(),
+            session: Arc::new(session),
             pool,
             camera_side,
             images: Box::new(distinct_samples),
-            next_group: 0,
+            next_group: -settling,
+            pulses: 0,
             clock: HOST_START_NS,
             setup,
             _directory: directory,
@@ -209,11 +229,6 @@ impl Rig {
 
     /// One Frame Trigger. `deliver` says what each camera makes of it.
     pub fn group(&mut self, deliver: impl Fn(CameraName) -> Delivered) {
-        self.unconfirmed_group(deliver);
-        self.selector.confirm_groups(self.next_group);
-    }
-
-    pub fn unconfirmed_group(&mut self, deliver: impl Fn(CameraName) -> Delivered) {
         let index = self.next_group;
         self.next_group += 1;
         self.camera_side
@@ -222,43 +237,62 @@ impl Rig {
         let mut slot = self.camera_side.begin().unwrap();
         let mut delivered = Vec::new();
         for image in slot.images() {
-            if !matches!(deliver(image.camera()), Delivered::Lost(_)) {
+            if let Delivered::Image | Delivered::Numbered(_) = deliver(image.camera()) {
+                let index = index.cast_unsigned();
                 (self.images)(index, image.camera(), image.shape(), &mut delivered);
                 image.fill(&delivered).unwrap();
             }
         }
-        let lease = self.pool.accept(slot.finish().unwrap()).unwrap();
-        self.clock = self.clock.max(HOST_START_NS + index * PERIOD_NS);
+        let lease = self.pool.accept(slot.finish()).unwrap();
+        let elapsed = self.pulses * PERIOD_NS;
+        self.pulses += 1;
+        self.clock = self.clock.max(HOST_START_NS + elapsed + FRAME_NS);
         let received = self.now().0;
-        let frames = self
-            .setup
-            .cameras
-            .iter()
-            .zip(0..)
-            .map(|(&(camera, ..), place)| {
-                let accepted = |number, has_time: bool| Delivery::Accepted {
-                    frame_id: number,
-                    image: CapturedImage {
-                        lease: lease.clone(),
-                        transferred_ns: has_time.then_some(DeviceNanos(
-                            TRANSFER_START_NS + index * PERIOD_NS + place * 7,
-                        )),
-                        acquisition_latency_ns: 70 + index + place,
-                    },
-                };
-                let number = 1000 * (1 + camera as u64) + index;
-                Frame {
-                    received_ns: HostNanos(received + place * 11),
-                    delivery: match deliver(camera) {
-                        Delivered::Image => accepted(number, true),
-                        Delivered::Numbered(number) => accepted(number, true),
-                        Delivered::WithoutTransferTime => accepted(number, false),
-                        Delivered::Lost(lost) => Delivery::Lost(lost),
-                    },
-                }
-            });
+        let cameras = self.setup.cameras.iter().zip(0..);
+        let frames = cameras.map(|(&(camera, ..), place)| {
+            let delivered = deliver(camera);
+            let expected = 1000 * (1 + camera as i64) + index;
+            let transferred = TRANSFER_START_NS + elapsed + place * 7;
+            Some(Frame {
+                frame_id: match delivered {
+                    Delivered::Numbered(number) => number,
+                    _ => expected.try_into().unwrap(),
+                },
+                timestamp_ns: match delivered {
+                    Delivered::Untimed(_, time) => time,
+                    _ => Some(DeviceNanos(transferred)),
+                },
+                received_ns: HostNanos(received + place * 11),
+                image: match delivered {
+                    Delivered::Lost(damage) | Delivered::Untimed(damage, _) => Err(damage),
+                    _ => Ok(CapturedImage {
+                        image: lease.camera_image(camera).unwrap(),
+                        acquisition_latency_ns: 70 + self.pulses + place,
+                    }),
+                },
+            })
+        });
         let frames = frames.collect();
-        self.selector.observe(Group { index, frames }).unwrap();
+        let group = Group {
+            capture: CAPTURE,
+            frames,
+        };
+        // Its faults also speak from the outcome of the segment.
+        let _ = self.selector.observe(group).unwrap();
+        self.read_pulses();
+    }
+
+    /// Reads the counter just before the next pulse, which proves that all
+    /// frames so far belong to their Frame Trigger.
+    fn read_pulses(&mut self) {
+        let now = HostNanos(HOST_START_NS + self.pulses * PERIOD_NS - 1000);
+        let reading = PulseReading {
+            capture: CAPTURE,
+            pulse_count: self.pulses % 65_536,
+            began: now,
+            ended: now,
+        };
+        self.selector.read_pulses(reading).unwrap();
     }
 
     pub fn groups(&mut self, count: u32) {
@@ -313,10 +347,7 @@ impl Rig {
         let reservation = self.run.reserve(&stem).unwrap();
         let path = reservation.path().to_str().unwrap().to_owned();
         let commitment = Commitment {
-            boundary_group: self
-                .selector
-                .boundary()
-                .map_or(0, |boundary| boundary.group),
+            boundary_group: self.selector.boundary().unwrap().group.clone(),
             segment: SegmentRef {
                 event_id: EventId::new(path).unwrap(),
                 capture_acquisition_index: NonZeroU64::MIN,
@@ -349,9 +380,15 @@ impl Rig {
                 error_type: cam_recorder_events::ErrorType::Acquisition,
             },
         };
-        let group = self.next_group;
-        self.selector
-            .fault(fault, Extent::From { group }, AfterFault::Stop);
+        let group = self.selector.received_groups();
+        let known = self.selector.fault(CAPTURE, fault, group, AfterFault::Stop);
+        assert!(known.unwrap());
+        // The pulses stop, and the counts prove the groups so far.
+        let now = HostNanos(HOST_START_NS + self.pulses * PERIOD_NS - 1000);
+        self.selector.stop_generator(now, || ());
+        let end = counts(self.pulses, self.setup.cameras.len());
+        let read = HostNanos(now.0 + 2 * PERIOD_NS);
+        self.selector.end_acquisition(Ok(end), read).unwrap();
     }
 
     /// A valid segment.
@@ -363,19 +400,66 @@ impl Rig {
     }
 
     /// Stores a valid segment while `probe` interferes.
-    pub fn store_with(&mut self, probe: &dyn Probe) -> Publication {
+    pub fn store_with(&mut self, probe: Arc<dyn Probe>) -> Publication {
         let (reservation, handoff) = self.record();
-        let publication = store_with(reservation, handoff.segment, &self.session, probe);
-        self.selector.release(handoff.slot);
-        publication
+        self.store_handoff(reservation, handoff, probe)
     }
 
     /// Stores the segment whose capture has ended.
     pub fn store_ended(&mut self, reservation: SegmentReservation) -> Publication {
         let handoff = self.selector.hand_over().unwrap();
-        let publication = store_with(reservation, handoff.segment, &self.session, &Production);
-        self.selector.release(handoff.slot);
-        publication
+        self.store_handoff(reservation, handoff, Arc::new(Production))
+    }
+
+    /// What a session does with a segment.
+    pub fn store_handoff(
+        &mut self,
+        reservation: SegmentReservation,
+        handoff: Handoff<CapturedImage>,
+        probe: Arc<dyn Probe>,
+    ) -> Publication {
+        let Handoff {
+            slot,
+            segment,
+            provisional_outcome,
+        } = handoff;
+        let session = Arc::clone(&self.session);
+        let written = write_segment_with(reservation, segment, provisional_outcome, session, probe);
+        self.publish(slot, written)
+    }
+
+    pub fn publish(
+        &mut self,
+        mut slot: Slot,
+        mut written: Result<Written, WriterFailure>,
+    ) -> Publication {
+        loop {
+            let recording = match written {
+                Ok(recording) => recording,
+                Err(failure) => {
+                    self.selector.abandon(slot).unwrap();
+                    return Publication::Failed(failure);
+                }
+            };
+            match self
+                .selector
+                .clear_for_publication(slot, recording.outcome())
+            {
+                Ok(clearance) => {
+                    let published = recording.publish(&clearance);
+                    self.selector.release(clearance).unwrap();
+                    return published.finish();
+                }
+                Err(NotCleared::Changed {
+                    slot: same,
+                    outcome,
+                }) => {
+                    slot = same;
+                    written = recording.rewrite(outcome);
+                }
+                Err(NotCleared::Unknown(slot)) => panic!("{slot:?} was never handed over"),
+            }
+        }
     }
 
     /// The names of all files of the run.
@@ -399,6 +483,20 @@ impl Rig {
     }
 }
 
+/// All cameras answered each of these pulses.
+fn counts(pulses: u64, cameras: usize) -> QuietBoundary {
+    let delivered = || CameraDeliveries {
+        received: pulses,
+        queued: 0,
+    };
+    let reading = BoundaryReading {
+        capture: CAPTURE,
+        pulse_count: pulses % 65_536,
+        cameras: iter::repeat_with(delivered).take(cameras).collect(),
+    };
+    QuietBoundary::settled(&reading, reading.clone()).unwrap()
+}
+
 pub fn names(directory: &Path) -> BTreeSet<String> {
     let entries = fs::read_dir(directory).unwrap();
     entries
@@ -415,7 +513,8 @@ pub fn sample(
     column: usize,
     format: PixelFormat,
 ) -> u16 {
-    let place = group * 1_000_003 + camera as u64 * 7919 + row as u64 * 257 + column as u64;
+    let place =
+        group.wrapping_mul(1_000_003) + camera as u64 * 7919 + row as u64 * 257 + column as u64;
     (place.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as u16 & format.max_sample()
 }
 

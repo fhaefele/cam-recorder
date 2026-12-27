@@ -1,7 +1,7 @@
 //! What a recording says against itself.
 
 use cam_recorder_events::{FrameIdSource, FrameSource, FrameStatus};
-use cam_recorder_segments::{Loss, LossKind};
+use cam_recorder_segments::{DamageKind, Loss};
 use serde_json::{Value, json};
 
 use crate::text::storable;
@@ -61,8 +61,8 @@ impl Losses {
 
 fn with_storable_description(loss: &Loss) -> Loss {
     let mut loss = loss.clone();
-    if let Loss::Reported { frame, .. } = &mut loss
-        && let Some(description) = &mut frame.error_description
+    if let Loss::Reported { damage, .. } = &mut loss
+        && let Some(description) = &mut damage.error_description
     {
         *description = storable(description, MAX_DESCRIPTION_BYTES).into_owned();
     }
@@ -75,19 +75,20 @@ fn evidence(loss: &Loss) -> Option<String> {
         Loss::Reported {
             camera_id,
             position,
-            frame,
+            frame_id,
+            damage,
         } => {
-            let status = FrameStatus::from(frame.kind);
-            let kind = match frame.kind {
-                LossKind::FailedBuffer => status.as_str().to_owned(),
+            let status = FrameStatus::from(damage.kind);
+            let kind = match damage.kind {
+                DamageKind::FailedBuffer => status.as_str().to_owned(),
                 _ => format!("{status}_frame"),
             };
-            let reported = (frame.kind == LossKind::Dropped).then_some(true);
+            let reported = (damage.kind == DamageKind::Dropped).then_some(true);
             let fields = vec![
-                ("error_code", json!(frame.error_code)),
-                ("error_description", json!(frame.error_description)),
+                ("error_code", json!(damage.error_code)),
+                ("error_description", json!(damage.error_description)),
                 ("expected_position", json!(position)),
-                ("frame_id", json!(frame.frame_id)),
+                ("frame_id", json!(frame_id)),
                 ("kind", json!(kind)),
                 ("reported_by_transport", json!(reported)),
             ];
@@ -161,15 +162,15 @@ fn ascii(json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cam_recorder_segments::LostFrame;
+    use cam_recorder_segments::Damage;
 
     fn corrupt(position: u64, description: &str) -> Loss {
         Loss::Reported {
             camera_id: "SYN-3".into(),
             position,
-            frame: LostFrame {
-                kind: LossKind::Corrupt,
-                frame_id: None,
+            frame_id: 40 + position,
+            damage: Damage {
+                kind: DamageKind::Corrupt,
                 error_code: Some(-17),
                 error_description: Some(description.into()),
             },
@@ -198,7 +199,7 @@ mod tests {
         assert_eq!(
             losses.evidence,
             [
-                r#"{"camera_id": "SYN-3", "error_code": -17, "error_description": "m\u00fcde \ud834\udd1e\n\ufffd", "expected_position": 2, "kind": "corrupt_frame", "source": "framegrabber_sdk"}"#,
+                r#"{"camera_id": "SYN-3", "error_code": -17, "error_description": "m\u00fcde \ud834\udd1e\n\ufffd", "expected_position": 2, "frame_id": 42, "kind": "corrupt_frame", "source": "framegrabber_sdk"}"#,
                 r#"{"camera_id": "SYN-5", "expected_frame_id": 107, "expected_position": 7, "kind": "dropped_frame", "next_frame_id": 108, "previous_frame_id": 106, "reported_by_transport": false, "source": "framegrabber_sdk"}"#,
                 r#"{"actual_count": 4, "camera_id": "SYN-5", "counter_name": "sdk_dma_number_sequence", "expected_count": 10, "kind": "counter_mismatch", "next_frame_id": 4, "previous_frame_id": 9, "source": "framegrabber_sdk"}"#,
             ]

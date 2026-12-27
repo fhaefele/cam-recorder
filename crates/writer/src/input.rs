@@ -1,8 +1,7 @@
 use std::{error::Error, fmt};
 
 use cam_recorder_config::{AppliedSession, RequestedSession};
-use cam_recorder_events::DeviceNanos;
-use cam_recorder_images::ImageLease;
+use cam_recorder_images::CameraImage;
 use cam_recorder_timing::FrameRate;
 
 use crate::text::MAX_ATTRIBUTE_BYTES;
@@ -10,15 +9,10 @@ use crate::text::MAX_ATTRIBUTE_BYTES;
 /// The largest text that readers of recordings accept.
 const MAX_TEXT_BYTES: usize = 4 << 20;
 
-/// The image of one camera and what is known about its transfer.
-///
-/// All cameras of a group share one lease, so each of them holds a clone.
+/// What a segment keeps of a frame that has an image.
 #[derive(Clone, Debug)]
 pub struct CapturedImage {
-    pub lease: ImageLease,
-    /// When the frame grabber had the whole frame, by its own clock. `None` if
-    /// it did not say.
-    pub transferred_ns: Option<DeviceNanos>,
+    pub image: CameraImage,
     /// From the start of waiting for the frame until it was received.
     pub acquisition_latency_ns: u64,
 }

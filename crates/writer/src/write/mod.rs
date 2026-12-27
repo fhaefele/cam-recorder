@@ -50,10 +50,17 @@ impl CompletionState {
     }
 }
 
+/// Makes the recording of a segment say another outcome. It is incomplete again.
+pub(crate) fn replace_outcome(path: &Path, content: &Content) -> Result<(), Failure> {
+    let file = File::open(path)?;
+    metadata::replace_outcome(&file, content)?;
+    Ok(file.close()?)
+}
+
 /// Changes the completion state of a recording and nothing else.
 pub(crate) fn mark(path: &Path, state: CompletionState) -> Result<(), Failure> {
     let file = File::open(path)?;
-    let recording = file.group("/Video/recording")?;
+    let recording = file.group(metadata::RECORDING)?;
     recording.replace("completion_state", Value::Text(state.as_str()))?;
     drop(recording);
     Ok(file.close()?)

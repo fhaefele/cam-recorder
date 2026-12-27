@@ -41,7 +41,7 @@ mod verify;
 mod write;
 
 pub use input::{CapturedImage, SessionRecord, UnstorableSession};
-pub use store::{Publication, store};
+pub use store::{Publication, Published, Written, write_segment};
 
 /// Why a segment could not be stored. It ends as a text in the session log.
 pub(crate) type Failure = Box<dyn std::error::Error + Send + Sync>;

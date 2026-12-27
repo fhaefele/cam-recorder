@@ -7,7 +7,7 @@
 //! It needs 6 GB of memory and up to 4 GB of disk, and `SPEED_KEEP` names a
 //! directory that gets the recordings.
 
-use std::{env, fs, path::Path, time::Instant};
+use std::{env, fs, path::Path, sync::Arc, time::Instant};
 
 use cam_recorder_images::ImageShape;
 use cam_recorder_model::{CameraName, PixelFormat};
@@ -83,7 +83,7 @@ fn full_size_recordings() {
         let shape = rig.shape(CameraName::Camera1);
         rig = rig.with_images(repeated(make, shape));
         let started = Instant::now();
-        let publication = rig.store_with(&Production);
+        let publication = rig.store_with(Arc::new(Production));
         let all = started.elapsed();
         let Publication::Complete(event) = publication else {
             panic!("{publication:?}");

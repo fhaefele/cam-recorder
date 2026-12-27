@@ -26,7 +26,7 @@ use hdf5_metno_sys::{
     },
     h5g::{H5Gclose, H5Gcreate2, H5Gopen2},
     h5i::hid_t,
-    h5l::H5Lcreate_hard,
+    h5l::{H5Lcreate_hard, H5Ldelete},
     h5p::{
         H5P_CLS_DATASET_CREATE, H5P_CLS_FILE_ACCESS, H5P_DEFAULT, H5Pclose, H5Pcreate,
         H5Pset_chunk, H5Pset_deflate, H5Pset_file_locking, H5Pset_fletcher32, H5Pset_libver_bounds,
@@ -377,11 +377,25 @@ impl Group {
 
     /// Replaces the value of an existing attribute, also by a longer one.
     pub fn replace(&self, attribute: &str, value: Value) -> Result<()> {
-        let action = format!("replace the attribute {attribute}");
-        let stored = name(attribute, &action)?;
-        // SAFETY: the group is open and the name ends with a zero byte.
-        locked(|| check(unsafe { H5Adelete(self.0.id, stored.as_ptr()) }, &action))?;
+        self.remove_attribute(attribute)?;
         self.set(attribute, value)
+    }
+
+    pub fn remove_attribute(&self, attribute: &str) -> Result<()> {
+        let action = format!("remove the attribute {attribute}");
+        let attribute = name(attribute, &action)?;
+        // SAFETY: the group is open and the name ends with a zero byte.
+        let status = || unsafe { H5Adelete(self.0.id, attribute.as_ptr()) };
+        locked(|| check(status(), &action))
+    }
+
+    /// Removes a member. Its values are gone if it has no other name.
+    pub fn remove(&self, member: &str) -> Result<()> {
+        let action = format!("remove {member}");
+        let member = name(member, &action)?;
+        // SAFETY: as in `remove_attribute`.
+        let status = || unsafe { H5Ldelete(self.0.id, member.as_ptr(), H5P_DEFAULT) };
+        locked(|| check(status(), &action))
     }
 
     pub fn write(&self, name: &str, column: Column) -> Result<Dataset> {

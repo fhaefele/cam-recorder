@@ -4,19 +4,20 @@ use std::{
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    time::Instant,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use cam_recorder_events::{
     EventBody, SegmentIncomplete, SegmentRef, Validity, WriterComplete, WriterFailure,
 };
-use cam_recorder_output::{SegmentFile, SegmentReservation};
+use cam_recorder_output::{NamedSegment, SegmentFile, SegmentReservation, SyncedSegment};
 use cam_recorder_recording::CompletionState;
-use cam_recorder_segments::Segment;
+use cam_recorder_segments::{Clearance, Segment, SegmentOutcome};
 
 use crate::{
     CapturedImage, Failure, SessionRecord,
-    content::Content,
+    content::{CameraContent, Content},
     probe::{Probe, Production, Step},
     verify::verify,
     write,
@@ -34,7 +35,8 @@ pub enum Publication {
     /// The capture ended early. What there was is verified and keeps its
     /// temporary name.
     Incomplete(SegmentIncomplete),
-    /// There is no finished recording. The error says where the rest is.
+    /// The recorder cannot vouch for a finished recording. The error says what
+    /// there is and where.
     Failed(WriterFailure),
 }
 
@@ -58,139 +60,268 @@ impl From<Publication> for EventBody {
     }
 }
 
-/// Writes a segment, verifies the file against the images in memory and
-/// publishes it.
+/// Writes a segment and compares the file with the images in memory.
 ///
-/// The images are released on return, when they are stored or cannot be. This
-/// waits for the disk and does not panic.
+/// `outcome` is the one that the segment was handed over with. This takes long
+/// and waits for the disk, so call it on a thread of its own. It does not panic.
 ///
-/// A file gets its final name only after two verifications: one of what was
-/// written, and one after it was marked as complete. After a failure the file
-/// keeps its temporary name and says `verification_failed` if that can still be
-/// written. Existing files are never touched.
-pub fn store(
+/// After a failure the file keeps its temporary name and says
+/// `verification_failed` if that can still be written. The images are released
+/// then, so the slot of the segment can be abandoned.
+pub fn write_segment(
     reservation: SegmentReservation,
     segment: Segment<CapturedImage>,
-    session: &SessionRecord,
-) -> Publication {
-    store_with(reservation, segment, session, &Production)
+    outcome: SegmentOutcome,
+    session: Arc<SessionRecord>,
+) -> Result<Written, WriterFailure> {
+    write_segment_with(reservation, segment, outcome, session, Arc::new(Production))
 }
 
-pub(crate) fn store_with(
+pub(crate) fn write_segment_with(
     reservation: SegmentReservation,
     segment: Segment<CapturedImage>,
-    session: &SessionRecord,
-    probe: &dyn Probe,
-) -> Publication {
-    let identity = segment.identity.clone();
-    // The segment is dropped inside, also by a panic.
-    contained(move || try_store(reservation, &segment, session, probe)).unwrap_or_else(|error| {
-        Publication::Failed(WriterFailure {
-            segment: identity,
-            error: error.to_string(),
-        })
-    })
-}
-
-fn try_store(
-    reservation: SegmentReservation,
-    segment: &Segment<CapturedImage>,
-    session: &SessionRecord,
-    probe: &dyn Probe,
-) -> Result<Publication, Failure> {
+    outcome: SegmentOutcome,
+    session: Arc<SessionRecord>,
+    probe: Arc<dyn Probe>,
+) -> Result<Written, WriterFailure> {
     let started = Instant::now();
-    let path = reservation.path();
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let content = Content::new(segment, session, &file_name)?;
-    let file = reservation.create()?;
-    if let Err(error) = contained(|| prepare(file.library_path(), &content, probe)) {
-        return Err(abandon(file, &error));
+    let identity = segment.identity.clone();
+    let create = move || {
+        let path = reservation.path();
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        let content = Content::new(&segment, &outcome, &session, &file_name)?;
+        let file = fill(reservation.create()?, &content, &*probe, |path| {
+            probe.reached(Step::Created)?;
+            write::write(path, &content, THREADS, &*probe)
+        })?;
+        let report = report(&content);
+        Ok(Written {
+            file_name: file_name.into_owned(),
+            file,
+            report,
+            segment,
+            outcome,
+            session,
+            work: started.elapsed(),
+            probe,
+        })
+    };
+    contained(create).map_err(|error| failure(identity, &error))
+}
+
+/// A recording that was compared with its segment and is safe on the disk, but
+/// has only its temporary name.
+///
+/// It keeps the images of the segment. Dropping it leaves the file as it is.
+#[must_use = "the recording is not published"]
+pub struct Written {
+    file: SyncedSegment,
+    file_name: String,
+    segment: Segment<CapturedImage>,
+    outcome: SegmentOutcome,
+    session: Arc<SessionRecord>,
+    /// Lacks the path and the duration.
+    report: Publication,
+    /// How long the recorder has worked on it.
+    work: Duration,
+    probe: Arc<dyn Probe>,
+}
+
+impl Written {
+    /// What the file says about the segment. A [`Clearance`] has to be for it.
+    pub fn outcome(&self) -> &SegmentOutcome {
+        &self.outcome
     }
-    let stored = if content.is_complete() {
-        file.publish()
-    } else {
-        file.keep_incomplete()
-    };
-    let path = match stored {
-        Ok(path) => path.to_string_lossy().into_owned(),
-        Err(error) => {
-            let problem = error.to_string();
-            if content.is_complete()
-                && let Some(file) = error.into_unpublished()
-            {
-                mark_failed(&file);
-            }
-            return Err(problem.into());
+
+    /// Stores another outcome, because something has spoken against the segment
+    /// in the meantime. The file is compared with the segment again, which takes
+    /// about as long as before. Otherwise this behaves like [`write_segment`].
+    pub fn rewrite(self, outcome: SegmentOutcome) -> Result<Self, WriterFailure> {
+        let started = Instant::now();
+        let identity = self.segment.identity.clone();
+        let change = move || {
+            let content = Content::new(&self.segment, &outcome, &self.session, &self.file_name)?;
+            let file = fill(self.file.into_file(), &content, &*self.probe, |path| {
+                write::replace_outcome(path, &content)
+            })?;
+            let report = report(&content);
+            Ok(Self {
+                file,
+                report,
+                outcome,
+                work: self.work + started.elapsed(),
+                ..self
+            })
+        };
+        contained(change).map_err(|error| failure(identity, &error))
+    }
+
+    /// Gives the recording its final name and releases the images, so the slot
+    /// of the segment is free afterwards.
+    ///
+    /// This does not wait for data. Call it directly after the selector gave the
+    /// clearance, before it learns anything else. A recording that `clearance`
+    /// is not for gets no final name.
+    ///
+    /// The recording of a capture that ended early keeps its temporary name.
+    pub fn publish(self, clearance: &Clearance) -> Published {
+        let is_meant = clearance.recording_number() == self.segment.recording_number
+            && *clearance.outcome() == self.outcome;
+        let _ = self.probe.reached(Step::Cleared);
+        let file = match self.report {
+            _ if !is_meant => LastStep::Refuse(self.file),
+            Publication::Complete(_) => LastStep::Publish(self.file.give_final_name()),
+            _ => LastStep::Keep(self.file),
+        };
+        let _ = self.probe.reached(Step::Named);
+        Published {
+            file,
+            report: self.report,
+            work: self.work,
+            probe: self.probe,
         }
-    };
-    // The recording is stored, so nothing can change the outcome any more.
-    let _ = probe.reached(Step::Stored);
-    let segment_ref = segment.identity.clone();
-    let cameras = || content.cameras.iter();
-    let id = |camera: &crate::content::CameraContent| camera.frames.camera_id.clone();
-    Ok(if content.is_complete() {
-        let mut losses = content.losses.texts.iter();
-        Publication::Complete(WriterComplete {
-            segment: segment_ref,
-            path,
-            validity: match losses.next() {
-                None => Validity::Valid,
-                Some(cause) => Validity::Invalid {
-                    cause: cause.clone(),
-                },
+    }
+}
+
+/// A recording that has its last name unless that failed.
+#[must_use = "only `finish` tells what became of the recording"]
+pub struct Published {
+    file: LastStep,
+    report: Publication,
+    work: Duration,
+    probe: Arc<dyn Probe>,
+}
+
+enum LastStep {
+    Publish(NamedSegment),
+    Keep(SyncedSegment),
+    Refuse(SyncedSegment),
+}
+
+impl Published {
+    /// Waits until the name is safe on the disk and tells what became of the
+    /// segment. This can be done on any thread and needs no images.
+    pub fn finish(self) -> Publication {
+        let started = Instant::now();
+        let stored = match self.file {
+            LastStep::Publish(file) => file.finish().map_err(Failure::from),
+            LastStep::Keep(file) => file.into_file().keep_incomplete().map_err(Failure::from),
+            LastStep::Refuse(file) => {
+                let problem = "the permission to publish was for something else";
+                Err(keep_failed(file.into_file(), &problem.into()))
+            }
+        };
+        let stored_path = match stored {
+            Ok(path) => path.to_string_lossy().into_owned(),
+            Err(error) => {
+                let identity = self.report.segment().clone();
+                return Publication::Failed(failure(identity, &error));
+            }
+        };
+        let _ = self.probe.reached(Step::Stored);
+        let mut report = self.report;
+        match &mut report {
+            Publication::Complete(WriterComplete {
+                path,
+                write_duration_seconds,
+                ..
+            }) => {
+                *path = stored_path;
+                *write_duration_seconds = self.work + started.elapsed();
+            }
+            Publication::Incomplete(SegmentIncomplete { path, .. }) => *path = stored_path,
+            Publication::Failed(_) => {}
+        }
+        report
+    }
+}
+
+fn failure(segment: SegmentRef, error: &Failure) -> WriterFailure {
+    WriterFailure {
+        segment,
+        error: error.to_string(),
+    }
+}
+
+/// What will be reported about a recording, without its path and duration.
+fn report(content: &Content) -> Publication {
+    let segment = content.segment.identity.clone();
+    let id = |camera: &CameraContent| camera.frames.camera_id.clone();
+    let cameras = content.cameras.iter();
+    if content.is_complete() {
+        // The first loss is the cause that the operator sees.
+        let validity = match content.losses.texts.first() {
+            None => Validity::Valid,
+            Some(cause) => Validity::Invalid {
+                cause: cause.clone(),
             },
+        };
+        Publication::Complete(WriterComplete {
+            segment,
+            path: String::new(),
+            validity,
             uncompressed_bytes: content.uncompressed_bytes(),
-            write_duration_seconds: started.elapsed(),
+            write_duration_seconds: Duration::ZERO,
         })
     } else {
+        let counts = cameras.clone();
+        let counts = counts.map(|camera| (id(camera), camera.stored_frames().count() as u64));
         Publication::Incomplete(SegmentIncomplete {
-            segment: segment_ref,
-            path,
+            segment,
+            path: String::new(),
             failure_cause: content.failure_cause.clone().into_owned(),
-            frame_counts: cameras()
-                .map(|camera| (id(camera), camera.stored_frames().count() as u64))
-                .collect(),
-            camera_timing: cameras()
+            frame_counts: counts.collect(),
+            camera_timing: cameras
                 .map(|camera| (id(camera), camera.timing.clone()))
                 .collect(),
         })
+    }
+}
+
+/// Lets `write` change the file, compares it with the segment and makes it ready
+/// for its last name.
+fn fill(
+    file: SegmentFile,
+    content: &Content,
+    probe: &dyn Probe,
+    write: impl FnOnce(&Path) -> Result<(), Failure>,
+) -> Result<SyncedSegment, Failure> {
+    let path = file.library_path();
+    let prepared = contained(|| {
+        write(path)?;
+        verify(path, content, CompletionState::Incomplete, THREADS)?;
+        probe.reached(Step::Verified)?;
+        if content.is_complete() {
+            write::mark(path, write::CompletionState::Complete)?;
+            probe.reached(Step::MarkedComplete)?;
+            verify(path, content, CompletionState::Complete, THREADS)?;
+        }
+        Ok(probe.reached(Step::ReadyToSync)?)
+    });
+    if let Err(error) = prepared {
+        return Err(keep_failed(file, &error));
+    }
+    file.sync().map_err(|error| {
+        let problem = Failure::from(format!("cannot sync it: {}", error.source));
+        match error.into_unpublished() {
+            Some(file) => keep_failed(file, &problem),
+            None => problem,
+        }
     })
 }
 
-/// Makes the file ready for its final name, or for good if the capture ended
-/// early.
-fn prepare(path: &Path, content: &Content, probe: &dyn Probe) -> Result<(), Failure> {
-    probe.reached(Step::Created)?;
-    write::write(path, content, THREADS, probe)?;
-    verify(path, content, CompletionState::Incomplete, THREADS)?;
-    probe.reached(Step::Verified)?;
-    if content.is_complete() {
-        write::mark(path, write::CompletionState::Complete)?;
-        probe.reached(Step::MarkedComplete)?;
-        verify(path, content, CompletionState::Complete, THREADS)?;
-    }
-    Ok(probe.reached(Step::ReadyToPublish)?)
-}
-
 /// Keeps what was written under its temporary name.
-fn abandon(file: SegmentFile, error: &Failure) -> Failure {
+fn keep_failed(file: SegmentFile, error: &Failure) -> Failure {
     let path = file.path();
-    mark_failed(&file);
+    // The file may be too damaged for that, and its name says enough.
+    let state = write::CompletionState::VerificationFailed;
+    let _ = contained(|| write::mark(file.library_path(), state));
     let rest = match file.keep_incomplete() {
         Ok(path) => format!("What was written is in {}", path.display()),
         Err(error) => error.to_string(),
     };
-    format!(
-        "cannot store the recording {}: {error}. {rest}",
-        path.display()
-    )
-    .into()
-}
-
-/// The file may be too damaged for that, and its name says enough.
-fn mark_failed(file: &SegmentFile) {
-    let state = write::CompletionState::VerificationFailed;
-    let _ = contained(|| write::mark(file.library_path(), state));
+    let path = path.display();
+    format!("cannot store the recording {path}: {error}. {rest}").into()
 }
 
 /// Turns a panic into a failure, so that it only costs one recording.

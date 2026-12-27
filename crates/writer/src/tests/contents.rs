@@ -1,12 +1,16 @@
 //! What a stored recording says, read by the reader of recordings.
 
-use cam_recorder_events::{RequestSource, SegmentIncomplete, Validity, WriterComplete};
+use std::sync::Arc;
+
+use cam_recorder_events::{
+    DeviceNanos, RequestSource, SegmentIncomplete, Validity, WriterComplete,
+};
 use cam_recorder_model::{CameraName, PixelFormat};
 use cam_recorder_output::SegmentReservation;
 use cam_recorder_recording::{Compression, Playback, Recording, Samples};
-use cam_recorder_segments::{Handoff, LossKind, Route, TriggerRequest};
+use cam_recorder_segments::{DamageKind, Handoff, Route, TriggerRequest};
 
-use super::rig::{Delivered, Rig, Setup, hardware_id, lost, sample};
+use super::rig::{Delivered, Rig, Setup, damage, hardware_id, sample};
 use crate::{CapturedImage, Publication, probe::Production};
 
 const ONE: CameraName = CameraName::Camera1;
@@ -69,8 +73,8 @@ pub fn damaged(rig: &mut Rig) -> (SegmentReservation, Handoff<CapturedImage>) {
     rig.arm();
     let reservation = rig.trigger();
     rig.group(|camera| match camera {
-        CameraName::Camera1 => lost(LossKind::Corrupt, Some(1002)),
-        _ => Delivered::WithoutTransferTime,
+        CameraName::Camera1 => Delivered::Untimed(damage(DamageKind::Corrupt), None),
+        _ => Delivered::Image,
     });
     rig.groups(rig.setup.post - 1);
     (reservation, rig.selector.hand_over().unwrap())
@@ -80,7 +84,7 @@ pub fn damaged(rig: &mut Rig) -> (SegmentReservation, Handoff<CapturedImage>) {
 fn every_pixel_format_reads_back_as_captured() {
     for format in PixelFormat::ALL {
         let mut rig = Rig::new(Setup::with(format));
-        let (event, recording) = complete(rig.store_with(&Production));
+        let (event, recording) = complete(rig.store_with(Arc::new(Production)));
         assert_eq!(event.validity, Validity::Valid);
         let image = 24 * 260 * format.bytes_per_sample() as u64;
         assert_eq!(event.uncompressed_bytes, 10 * (image + 16));
@@ -127,22 +131,22 @@ fn four_unequal_cameras_keep_their_own_shapes() {
 fn an_invalid_segment_is_published_with_its_losses() {
     for (kind, counter, text) in [
         (
-            LossKind::Dropped,
+            DamageKind::Dropped,
             "camera_dropped_frame_count",
             "kind=dropped_frame;",
         ),
         (
-            LossKind::Corrupt,
+            DamageKind::Corrupt,
             "camera_frame_corrupt_count",
             "kind=corrupt_frame;",
         ),
         (
-            LossKind::Incomplete,
+            DamageKind::Incomplete,
             "incomplete_frame_count",
             "kind=incomplete_frame;",
         ),
         (
-            LossKind::FailedBuffer,
+            DamageKind::FailedBuffer,
             "incomplete_frame_count",
             "kind=failed_buffer;",
         ),
@@ -152,7 +156,7 @@ fn an_invalid_segment_is_published_with_its_losses() {
         let reservation = rig.trigger();
         rig.groups(1);
         rig.group(|camera| match camera {
-            CameraName::Camera1 => lost(kind, Some(1003)),
+            CameraName::Camera1 => Delivered::Lost(damage(kind)),
             _ => Delivered::Image,
         });
         rig.groups(1);
@@ -263,27 +267,46 @@ fn a_segment_without_any_image_is_stored() {
     assert_images(&recording, ONE, &[], PixelFormat::Mono8);
 }
 
+/// Drivers know nothing about some lost frames, or say 0.
 #[test]
-fn a_camera_without_transfer_times_is_timed_by_the_host() {
-    let mut rig = Rig::new(Setup::small());
-    let (reservation, handoff) = damaged(&mut rig);
-    let publication = crate::store(reservation, handoff.segment, &rig.session);
-    let (_, recording) = complete(publication);
-    let cameras = &recording.contents().cameras;
-    let source = |camera: usize| {
-        let timing = cameras[camera].timing.as_ref().unwrap();
-        timing.text("clock_source").unwrap()
-    };
-    assert_eq!(source(0), "sdk-dma-transfer");
-    assert_eq!(source(1), "host-monotonic");
-    assert_eq!(cameras[1].observations.with_device_timestamp, Some(4));
+fn unknown_transfer_times_are_not_stored_as_known() {
+    for time in [None, Some(DeviceNanos(0))] {
+        let mut setup = Setup::small();
+        setup.pre = 0;
+        setup.post = 2;
+        let mut rig = Rig::new(setup);
+        rig.arm();
+        let reservation = rig.trigger();
+        for _ in 0..2 {
+            rig.group(|camera| match camera {
+                CameraName::Camera1 => Delivered::Untimed(damage(DamageKind::Dropped), time),
+                _ => Delivered::Image,
+            });
+        }
+        let (event, recording) = complete(rig.store_ended(reservation));
+        assert!(
+            cause(&event).starts_with("kind=dropped_frame;"),
+            "{event:?}"
+        );
+        assert_eq!(recording.findings().errors().next(), None);
+        let cameras = &recording.contents().cameras;
+        let source = |camera: usize| {
+            let timing = cameras[camera].timing.as_ref().unwrap();
+            timing.text("clock_source").unwrap()
+        };
+        assert_eq!((source(0), source(1)), ("unspecified", "sdk-dma-transfer"));
+        let known = |camera: usize| cameras[camera].observations.with_device_timestamp;
+        assert_eq!((known(0), known(1)), (Some(0), Some(2)));
+        assert_images(&recording, ONE, &[], PixelFormat::Mono8);
+        assert_images(&recording, THREE, &[0, 1], PixelFormat::Mono8);
+    }
 }
 
 #[test]
 fn refused_requests_are_stored_with_the_next_segment() {
     let mut rig = Rig::new(Setup::small());
     let (reservation, handoff) = damaged(&mut rig);
-    let (_, recording) = complete(crate::store(reservation, handoff.segment, &rig.session));
+    let (_, recording) = complete(rig.store_handoff(reservation, handoff, Arc::new(Production)));
     let rejections = &recording.contents().rejections;
     assert_eq!(rejections.count, Some(2));
     let sources = rejections.by_source.as_ref().unwrap();
@@ -323,8 +346,8 @@ fn texts_that_do_not_fit_are_shortened() {
 fn a_segment_of_another_session_is_not_stored() {
     let mut rig = Rig::new(Setup::small());
     let (reservation, handoff) = rig.record();
-    let other = Rig::new(Setup::with(PixelFormat::Mono12)).session;
-    let publication = crate::store(reservation, handoff.segment, &other);
+    rig.session = Rig::new(Setup::with(PixelFormat::Mono12)).session;
+    let publication = rig.store_handoff(reservation, handoff, Arc::new(Production));
     assert!(matches!(publication, Publication::Failed(_)));
     assert!(rig.files().is_empty());
     assert_eq!(rig.retained(), 0);

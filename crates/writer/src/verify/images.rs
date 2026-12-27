@@ -83,7 +83,7 @@ impl Task<'_> {
         let samples = recording
             .read_image(self.camera, self.row)
             .map_err(|error| format!("{}: {error}", place()))?;
-        if is_equal(&self.frame.image(), &samples, captured) {
+        if is_equal(&self.frame.image, &samples, captured) {
             Ok(())
         } else {
             Err(differs(place()))

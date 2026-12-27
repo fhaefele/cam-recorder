@@ -3,21 +3,22 @@
 use std::collections::HashMap;
 
 use cam_recorder_events::{FrameIdSource, FrameSource, FrameStatus};
-use cam_recorder_segments::{Delivery, Frame};
+use cam_recorder_segments::Frame;
 
 use super::{CompletionState, images::chunk_rows};
 use crate::{
     CapturedImage, Failure,
-    content::{CameraContent, Content},
+    content::{CameraContent, Content, transferred_ns},
     hdf5::{Column, Dataset, File, Group, ImageLayout, Images, Value},
-    timing::{HOST_CLOCK, TRANSFER_CLOCK},
+    timing::TRANSFER_CLOCK,
 };
 
+pub(super) const RECORDING: &str = "/Video/recording";
 const SOURCE: &str = "cam-recorder";
 const SCHEMA_VERSION: i64 = 4;
+const HOST_CLOCK: &str = "host-monotonic";
 const TRANSFER_CLOCK_REASON: &str = "FG_TIMESTAMP_LONG / FG_TIMESTAMP_LONG_FREQUENCY";
 const NO_TRANSFER_CLOCK_REASON: &str = "device timestamp unavailable";
-/// Transfer times are already in nanoseconds.
 const TRANSFER_CLOCK_HZ: f64 = 1e9;
 
 /// Writes all metadata and returns the empty image datasets of the cameras.
@@ -39,20 +40,40 @@ pub(super) fn write_metadata(file: &File, content: &Content) -> Result<Vec<Image
 }
 
 fn write_recording(file: &File, content: &Content) -> Result<(), Failure> {
-    let segment = content.segment;
-    let recording = file.create_group("/Video/recording")?;
-    let detected = signed(segment.trigger.request.detected_ns.0)?;
-    recording.set(
-        "completion_state",
-        Value::Text(CompletionState::Incomplete.as_str()),
-    )?;
+    let recording = file.create_group(RECORDING)?;
+    let detected = signed(content.segment.trigger.request.detected_ns.0)?;
     recording.set("trigger_timestamp_ns", Value::Integer(detected))?;
-    recording.set("valid", Value::Boolean(segment.outcome.is_valid()))?;
+    write_outcome(&recording, content)
+}
+
+/// Writes what the outcome of the segment says. This is the only part of a
+/// recording that can change after the capture.
+fn write_outcome(recording: &Group, content: &Content) -> Result<(), Failure> {
+    let state = CompletionState::Incomplete;
+    recording.set("completion_state", Value::Text(state.as_str()))?;
+    recording.set("valid", Value::Boolean(content.outcome.is_valid()))?;
     recording.set("capture_complete", Value::Boolean(content.is_complete()))?;
     recording.set("failure_cause", Value::Text(&content.failure_cause))?;
     recording.write_texts("losses", &content.losses.texts)?;
     recording.write_texts("evidence", &content.losses.evidence)?;
     Ok(())
+}
+
+/// Replaces what [`write_outcome`] has written before.
+pub(super) fn replace_outcome(file: &File, content: &Content) -> Result<(), Failure> {
+    let recording = file.group(RECORDING)?;
+    for attribute in [
+        "completion_state",
+        "valid",
+        "capture_complete",
+        "failure_cause",
+    ] {
+        recording.remove_attribute(attribute)?;
+    }
+    for dataset in ["losses", "evidence"] {
+        recording.remove(dataset)?;
+    }
+    write_outcome(&recording, content)
 }
 
 fn write_rejections(file: &File, content: &Content) -> Result<(), Failure> {
@@ -97,15 +118,12 @@ fn write_rejections(file: &File, content: &Content) -> Result<(), Failure> {
 fn write_configuration(file: &File, content: &Content) -> Result<(), Failure> {
     let session = content.session;
     let settings = session.applied.settings();
-    let windows = content.segment.windows;
+    let window = content.segment.window;
     let group = file.create_group("/Video/recording/configuration")?;
     group.set("fps", Value::Real(settings.hardware.frame_rate_hz))?;
     let frames = |count: u32| Value::Integer(count.into());
-    group.set("pre_trigger_frames", frames(windows.pre_trigger_frames))?;
-    group.set(
-        "post_trigger_frames",
-        frames(windows.post_trigger_frames.get()),
-    )?;
+    group.set("pre_trigger_frames", frames(window.pre_trigger_frames()))?;
+    group.set("post_trigger_frames", frames(window.post_trigger_frames()))?;
     group.set(
         "configuration_revision",
         Value::Integer(signed(session.revision)?),
@@ -162,7 +180,7 @@ fn write_trigger(file: &File, content: &Content) -> Result<(), Failure> {
         Value::Boolean(validated),
     )?;
 
-    let cameras = content.segment.cameras.iter();
+    let cameras = content.segment.cameras().iter();
     let cameras: Vec<_> = cameras.map(|camera| &camera.camera_id).collect();
     group.write_texts("boundary_camera_id", &cameras)?;
     group.write(
@@ -303,11 +321,8 @@ fn write_accounting(group: &Group, camera: &CameraContent) -> Result<(), Failure
         group.set(name, Value::Integer(signed(count)?))?;
     }
     let latency = |frame: &Frame<CapturedImage>| {
-        signed(
-            frame
-                .image()
-                .map_or(0, |image| image.acquisition_latency_ns),
-        )
+        let image = frame.image.as_ref();
+        signed(image.map_or(0, |image| image.acquisition_latency_ns))
     };
     let latencies = camera.frames.frames.iter().map(latency);
     let latencies = latencies.collect::<Result<Vec<_>, _>>()?;
@@ -317,32 +332,35 @@ fn write_accounting(group: &Group, camera: &CameraContent) -> Result<(), Failure
 
 /// Returns the column with the frame IDs.
 fn write_observations(group: &Group, frames: &[Frame<CapturedImage>]) -> Result<Dataset, Failure> {
-    let ids: Vec<_> = frames.iter().map(Frame::frame_id).collect();
-    write_available(group, "frame_id_available", &ids)?;
-    let ids = write_optional(group, "frame_id", &ids)?;
+    let ids: Vec<_> = frames.iter().map(|frame| frame.frame_id).collect();
+    let ids = group.write("frame_id", Column::Unsigned(&ids))?;
+    let available = vec![true; frames.len()];
+    group.write("frame_id_available", Column::Boolean(&available))?;
 
     let received = frames.iter().map(|frame| signed(frame.received_ns.0));
     let received = received.collect::<Result<Vec<_>, _>>()?;
     group.write("timestamp_ns", Column::Signed(&received))?;
     group.write("received_timestamp_ns", Column::Signed(&received))?;
 
-    let transfers: Vec<_> = frames
-        .iter()
-        .map(|frame| Some(frame.image()?.transferred_ns?.0))
-        .collect();
-    write_available(group, "device_timestamp_available", &transfers)?;
-    write_optional(group, "device_timestamp_ns", &transfers)?;
-    write_available(group, "raw_ticks_available", &transfers)?;
-    write_optional(group, "raw_ticks", &transfers)?;
+    let transfers: Vec<_> = frames.iter().map(transferred_ns).collect();
+    // The clock counts nanoseconds, so its ticks are the time. Unknown ones are
+    // stored as 0.
+    let times: Vec<_> = transfers.iter().map(|time| time.unwrap_or(0)).collect();
+    let available: Vec<_> = transfers.iter().map(Option::is_some).collect();
+    for name in ["device_timestamp", "raw_ticks"] {
+        let suffix = if name == "raw_ticks" { "" } else { "_ns" };
+        group.write(&format!("{name}{suffix}"), Column::Unsigned(&times))?;
+        group.write(&format!("{name}_available"), Column::Boolean(&available))?;
+    }
     let frequency = |time: &Option<u64>| time.map_or(f64::NAN, |_| TRANSFER_CLOCK_HZ);
     let frequencies: Vec<_> = transfers.iter().map(frequency).collect();
     group.write("tick_frequency_hz", Column::Real(&frequencies))?;
 
     let statuses: Vec<_> = frames
         .iter()
-        .map(|frame| match &frame.delivery {
-            Delivery::Accepted { .. } => FrameStatus::Accepted,
-            Delivery::Lost(lost) => lost.kind.into(),
+        .map(|frame| match &frame.image {
+            Ok(_) => FrameStatus::Accepted,
+            Err(damage) => damage.kind.into(),
         })
         .collect();
     write_dictionary(group, "status", statuses.iter().map(FrameStatus::as_str))?;
@@ -362,18 +380,6 @@ fn write_observations(group: &Group, frames: &[Frame<CapturedImage>]) -> Result<
     let reasons = known(TRANSFER_CLOCK_REASON, NO_TRANSFER_CLOCK_REASON);
     write_dictionary(group, "device_clock_reason", reasons)?;
     Ok(ids)
-}
-
-/// Unknown numbers are stored as 0.
-fn write_optional(group: &Group, name: &str, values: &[Option<u64>]) -> Result<Dataset, Failure> {
-    let values: Vec<_> = values.iter().map(|value| value.unwrap_or(0)).collect();
-    Ok(group.write(name, Column::Unsigned(&values))?)
-}
-
-fn write_available(group: &Group, name: &str, values: &[Option<u64>]) -> Result<(), Failure> {
-    let available: Vec<_> = values.iter().map(Option::is_some).collect();
-    group.write(name, Column::Boolean(&available))?;
-    Ok(())
 }
 
 /// Stores each different text once, with its length in front, and for every row

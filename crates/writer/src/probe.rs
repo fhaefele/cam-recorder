@@ -13,9 +13,14 @@ pub(crate) enum Step {
     /// The file was compared with the segment for the first time.
     Verified,
     MarkedComplete,
-    /// The file was compared a second time and is about to be published.
-    ReadyToPublish,
-    /// The file has its last name.
+    /// The file was compared a second time.
+    ReadyToSync,
+    /// The file is safe on the disk and may be published. From here on only the
+    /// end of the process is of interest, and errors have no effect.
+    Cleared,
+    /// The file has got its last name if it could.
+    Named,
+    /// The last name is safe on the disk.
     Stored,
 }
 
@@ -31,7 +36,7 @@ pub(crate) struct Place {
 
 /// Lets tests disturb a store at every step and make the mistakes that the
 /// verifier has to find.
-pub(crate) trait Probe: Sync {
+pub(crate) trait Probe: Send + Sync {
     fn reached(&self, _: Step) -> io::Result<()> {
         Ok(())
     }

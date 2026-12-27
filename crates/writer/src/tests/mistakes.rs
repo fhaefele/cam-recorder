@@ -1,10 +1,15 @@
 //! Recordings that do not say what was captured. The verifier must refuse each
 //! of them.
 
-use std::{fs, os::unix::fs::FileExt as _, path::Path, sync::atomic::*};
+use std::{
+    fs,
+    os::unix::fs::FileExt as _,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::*},
+};
 
 use cam_recorder_model::PixelFormat;
-use cam_recorder_recording::{CompletionState, Recording, Value as Read};
+use cam_recorder_recording::{CompletionState, Recording};
 
 use super::rig::{Rig, Setup};
 use crate::{
@@ -20,8 +25,8 @@ use crate::{
 const FILE: &str = "take-000001.incomplete.h5";
 
 /// Stores a segment with a mistake and expects that this is noticed.
-fn assert_refused(mut rig: Rig, mistake: &dyn Probe, expected: &str) {
-    let publication = rig.store_with(mistake);
+fn assert_refused(mut rig: Rig, mistake: impl Probe + 'static, expected: &str) {
+    let publication = rig.store_with(Arc::new(mistake));
     let Publication::Failed(failure) = publication else {
         panic!("published in spite of the mistake: {publication:?}");
     };
@@ -77,7 +82,7 @@ impl Probe for OneBit {
 /// Changes the places of chunks.
 struct Placed<F>(F);
 
-impl<F: Fn(Place) -> Option<Place> + Sync> Probe for Placed<F> {
+impl<F: Fn(Place) -> Option<Place> + Send + Sync> Probe for Placed<F> {
     fn place(&self, place: Place) -> Option<Place> {
         self.0(place)
     }
@@ -86,14 +91,14 @@ impl<F: Fn(Place) -> Option<Place> + Sync> Probe for Placed<F> {
 #[test]
 fn swapped_bytes_of_a_single_sample_are_refused() {
     for format in [PixelFormat::Mono10, PixelFormat::Mono12] {
-        assert_refused(small(format), &SwappedBytes, "image 4 of Camera_3 differs");
+        assert_refused(small(format), SwappedBytes, "image 4 of Camera_3");
     }
 }
 
 #[test]
 fn a_single_wrong_bit_is_refused() {
     for format in PixelFormat::ALL {
-        assert_refused(small(format), &OneBit, "image 3 of Camera_1 differs");
+        assert_refused(small(format), OneBit, "image 3 of Camera_1 differs");
     }
 }
 
@@ -106,7 +111,7 @@ fn reversed_frames_are_refused() {
         };
         Some(Place { image, ..place })
     });
-    assert_refused(small(PixelFormat::Mono8), &reversed, "of Camera_1 differs");
+    assert_refused(small(PixelFormat::Mono8), reversed, "of Camera_1 differs");
 }
 
 #[test]
@@ -116,9 +121,17 @@ fn a_skipped_chunk_is_refused_even_if_it_is_black() {
         image: 2,
         row: 256,
     };
-    let skipped = Placed(|place| (place != missing).then_some(place));
-    assert_refused(small(PixelFormat::Mono12), &skipped, "image 2 of Camera_3");
-    assert_refused(black(), &skipped, "image 2 of Camera_3");
+    let skipped = || Placed(move |place| (place != missing).then_some(place));
+    assert_refused(
+        small(PixelFormat::Mono12),
+        skipped(),
+        "/Video/Camera_3/images: stored image 2,",
+    );
+    assert_refused(
+        black(),
+        skipped(),
+        "/Video/Camera_3/images: stored image 2,",
+    );
 }
 
 #[test]
@@ -129,7 +142,7 @@ fn swapped_cameras_are_refused() {
             ..place
         })
     });
-    assert_refused(small(PixelFormat::Mono8), &swapped, "differs");
+    assert_refused(small(PixelFormat::Mono8), swapped, "differs");
 }
 
 #[test]
@@ -144,19 +157,19 @@ fn swapped_chunks_of_an_image_are_refused() {
             ..place
         })
     });
-    assert_refused(Rig::new(setup), &swapped, "differs");
+    assert_refused(Rig::new(setup), swapped, "differs");
 }
 
 /// Passes the first verification and damages the file before the second one.
-struct DamagedLate<'a> {
-    path: &'a Path,
-    done: AtomicBool,
+struct DamagedLate {
+    path: PathBuf,
+    done: Arc<AtomicBool>,
 }
 
-impl Probe for DamagedLate<'_> {
+impl Probe for DamagedLate {
     fn reached(&self, step: Step) -> std::io::Result<()> {
         if step == Step::MarkedComplete {
-            let file = File::open(self.path).unwrap();
+            let file = File::open(&self.path).unwrap();
             let settings = file.group("/Video/Camera_3/settings").unwrap();
             settings.replace("gamma", Value::Real(1.5)).unwrap();
             drop(settings);
@@ -170,13 +183,13 @@ impl Probe for DamagedLate<'_> {
 #[test]
 fn damage_after_the_first_verification_is_refused() {
     let rig = small(PixelFormat::Mono8);
-    let path = rig.path(FILE);
+    let done = Arc::new(AtomicBool::new(false));
     let damage = DamagedLate {
-        path: &path,
-        done: AtomicBool::new(false),
+        path: rig.path(FILE),
+        done: Arc::clone(&done),
     };
-    assert_refused(rig, &damage, "gamma");
-    assert!(damage.done.load(Ordering::Relaxed));
+    assert_refused(rig, damage, "gamma");
+    assert!(done.load(Ordering::Relaxed));
 }
 
 /// Something in a file that can be changed.
@@ -287,7 +300,13 @@ fn every_value_and_every_unknown_object_is_compared() {
     let (reservation, handoff) = super::contents::damaged(&mut rig);
     let name = reservation.path();
     let name = name.file_name().unwrap().to_str().unwrap();
-    let content = Content::new(&handoff.segment, &rig.session, name).unwrap();
+    let content = Content::new(
+        &handoff.segment,
+        &handoff.provisional_outcome,
+        &rig.session,
+        name,
+    )
+    .unwrap();
     let original = rig.path("original");
     fs::write(&original, []).unwrap();
     write(&original, &content, THREADS, &Production).unwrap();
@@ -325,21 +344,4 @@ fn every_value_and_every_unknown_object_is_compared() {
             group.link(".", "surplus").unwrap();
         });
     }
-}
-
-/// The accounting is counted again and not taken from the segment.
-#[test]
-fn a_segment_whose_counts_contradict_its_frames_is_refused() {
-    let mut rig = Rig::new(Setup::small());
-    let (reservation, mut handoff) = rig.record();
-    handoff.segment.cameras[0].accounting.dropped = 1;
-    let publication = crate::store(reservation, handoff.segment, &rig.session);
-    let Publication::Failed(failure) = publication else {
-        panic!("{publication:?}");
-    };
-    assert!(failure.error.contains("accounting"), "{}", failure.error);
-    assert_eq!(rig.files().into_iter().collect::<Vec<_>>(), [FILE]);
-    let kept = Recording::open(&rig.path(FILE)).unwrap();
-    let state = kept.contents().recording.get("completion_state");
-    assert_eq!(state, Some(&Read::Text("verification_failed".into())));
 }

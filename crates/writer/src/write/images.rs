@@ -86,7 +86,7 @@ pub(super) fn write_images(
             let encoded = catch_unwind(AssertUnwindSafe(|| {
                 let first = chunk.place.row;
                 let rows = first..first + chunk.rows;
-                let image = chunk.frame.image();
+                let image = chunk.frame.image;
                 let samples = encoder.load(&image, rows, chunk.chunk_rows);
                 probe.samples(chunk.place, samples);
                 encoder.encode(image.shape().format().bytes_per_sample() == 2, &mut buffer)

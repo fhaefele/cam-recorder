@@ -5,7 +5,10 @@ use std::{
     os::unix::process::ExitStatusExt as _,
     path::Path,
     process::Command,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
 };
 
 use cam_recorder_recording::{CompletionState, Playback, Recording};
@@ -27,7 +30,7 @@ const STEPS: [Step; 7] = [
     Step::Written,
     Step::Verified,
     Step::MarkedComplete,
-    Step::ReadyToPublish,
+    Step::ReadyToSync,
 ];
 
 /// Does something when a step is reached for the `count`-th time.
@@ -37,7 +40,7 @@ struct At<F> {
     act: F,
 }
 
-impl<F: Fn() -> io::Result<()> + Sync> At<F> {
+impl<F: Fn() -> io::Result<()> + Send + Sync> At<F> {
     fn new(step: Step, act: F) -> Self {
         Self {
             step,
@@ -48,7 +51,7 @@ impl<F: Fn() -> io::Result<()> + Sync> At<F> {
     }
 }
 
-impl<F: Fn() -> io::Result<()> + Sync> Probe for At<F> {
+impl<F: Fn() -> io::Result<()> + Send + Sync> Probe for At<F> {
     fn reached(&self, step: Step) -> io::Result<()> {
         if step == self.step && self.count.fetch_sub(1, Relaxed) == 1 {
             (self.act)()?;
@@ -77,7 +80,7 @@ fn assert_only_one_is_lost(mut rig: Rig, step: Step) {
         }
         Err(_) => assert_eq!(step, Step::Created),
     }
-    let next = rig.store_with(&Production);
+    let next = rig.store_with(Arc::new(Production));
     assert!(matches!(next, Publication::Complete(_)), "{next:?}");
 }
 
@@ -86,7 +89,7 @@ fn a_failure_at_any_step_costs_only_one_recording() {
     for step in STEPS {
         let mut rig = Rig::new(Setup::small());
         let failing = At::new(step, || Err(io::ErrorKind::StorageFull.into()));
-        let error = failure(rig.store_with(&failing));
+        let error = failure(rig.store_with(Arc::new(failing)));
         assert!(error.contains("no storage space"), "{error}");
         assert!(error.contains(INCOMPLETE), "{error}");
         assert_only_one_is_lost(rig, step);
@@ -98,7 +101,7 @@ fn a_panic_at_any_step_costs_only_one_recording() {
     for step in STEPS {
         let mut rig = Rig::new(Setup::small());
         let panicking = At::new(step, || panic!("synthetic panic"));
-        let error = failure(rig.store_with(&panicking));
+        let error = failure(rig.store_with(Arc::new(panicking)));
         assert!(error.contains("the writer panicked: synthetic panic"));
         assert_only_one_is_lost(rig, step);
     }
@@ -113,35 +116,38 @@ fn a_panic_while_images_are_compressed_costs_only_one_recording() {
         }
     }
     let mut rig = Rig::new(Setup::small());
-    let error = failure(rig.store_with(&Panicking));
+    let error = failure(rig.store_with(Arc::new(Panicking)));
     assert!(error.contains("synthetic panic"), "{error}");
     assert_only_one_is_lost(rig, Step::ChunkWritten);
 }
 
 #[test]
 fn an_existing_recording_is_never_touched() {
-    for step in [None, Some(Step::ReadyToPublish)] {
+    const OTHER: &[u8] = b"somebody else's recording";
+    for step in [None, Some(Step::ReadyToSync), Some(Step::Cleared)] {
         let mut rig = Rig::new(Setup::small());
         let (reservation, handoff) = rig.record();
         let path = reservation.path();
-        let put = || std::fs::write(&path, "somebody else's recording");
-        let publication = match step {
+        let target = path.clone();
+        let put = move || std::fs::write(&target, OTHER);
+        let probe: Arc<dyn Probe> = match step {
             None => {
                 put().unwrap();
-                crate::store(reservation, handoff.segment, &rig.session)
+                Arc::new(Production)
             }
-            Some(step) => {
-                let probe = At::new(step, put);
-                crate::store::store_with(reservation, handoff.segment, &rig.session, &probe)
-            }
+            Some(step) => Arc::new(At::new(step, put)),
         };
-        let error = failure(publication);
+        let error = failure(rig.store_handoff(reservation, handoff, probe));
         assert!(error.contains(PUBLISHED), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"somebody else's recording");
+        assert_eq!(std::fs::read(&path).unwrap(), OTHER);
+        assert_eq!(rig.retained(), 0);
         if step.is_some() {
+            assert!(error.contains(INCOMPLETE), "{error}");
+            // It is, but its name keeps everybody from taking it for a finished one.
             let kept = Recording::open(&rig.path(INCOMPLETE)).unwrap();
             let state = kept.contents().completion_state();
-            assert_eq!(state, Some(CompletionState::VerificationFailed));
+            assert_eq!(state, Some(CompletionState::Complete));
+            assert!(matches!(kept.playback(), Playback::Unpublished(_)));
         }
     }
 }
@@ -177,14 +183,18 @@ fn run_of(directory: &Path) -> std::path::PathBuf {
 
 #[test]
 fn a_killed_process_leaves_no_file_that_looks_finished() {
-    let steps = || STEPS.into_iter().chain([Step::Stored]);
+    let steps = || {
+        STEPS
+            .into_iter()
+            .chain([Step::Cleared, Step::Named, Step::Stored])
+    };
     if let Ok(argument) = env::var(CHILD) {
         let step = steps().nth(argument.parse().unwrap()).unwrap();
         let killed = At::new(step, || {
             kill_process(getpid(), Signal::KILL)?;
             unreachable!()
         });
-        Rig::new(Setup::small()).store_with(&killed);
+        Rig::new(Setup::small()).store_with(Arc::new(killed));
         return;
     }
     for (index, step) in steps().enumerate() {
@@ -194,8 +204,12 @@ fn a_killed_process_leaves_no_file_that_looks_finished() {
         assert_eq!(output.status.signal(), Some(9), "{output:?}");
         let run = run_of(directory.path());
         let names: Vec<_> = names(&run).into_iter().collect();
-        if step == Step::Stored {
-            assert_eq!(names, [PUBLISHED]);
+        if matches!(step, Step::Named | Step::Stored) {
+            if step == Step::Named {
+                assert_eq!(names, [PUBLISHED, INCOMPLETE]);
+            } else {
+                assert_eq!(names, [PUBLISHED]);
+            }
             let recording = Recording::open(&run.join(PUBLISHED)).unwrap();
             assert_eq!(recording.findings().iter().next(), None);
             assert!(matches!(recording.playback(), Playback::Ready(_)));
@@ -230,7 +244,7 @@ fn a_full_disk_costs_only_the_recordings_that_do_not_fit() {
         };
         setrlimit(Resource::Fsize, limit).unwrap();
     };
-    let Publication::Complete(event) = rig.store_with(&Production) else {
+    let Publication::Complete(event) = rig.store_with(Arc::new(Production)) else {
         panic!("not stored without a limit");
     };
     let needed = std::fs::metadata(&event.path).unwrap().len();
@@ -240,8 +254,7 @@ fn a_full_disk_costs_only_the_recordings_that_do_not_fit() {
         let (reservation, handoff) = rig.record();
         let path = reservation.path();
         limit(bytes);
-        let publication = crate::store(reservation, handoff.segment, &rig.session);
-        rig.selector.release(handoff.slot);
+        let publication = rig.store_handoff(reservation, handoff, Arc::new(Production));
         setrlimit(Resource::Fsize, largest).unwrap();
         let error = failure(publication);
         assert!(error.contains("File too large"), "{bytes}: {error}");
@@ -250,7 +263,7 @@ fn a_full_disk_costs_only_the_recordings_that_do_not_fit() {
     }
     assert!(failed > 10);
     assert_eq!(rig.files().len(), 1 + failed);
-    let next = rig.store_with(&Production);
+    let next = rig.store_with(Arc::new(Production));
     assert!(matches!(next, Publication::Complete(_)), "{next:?}");
     assert_eq!(rig.retained(), 0);
 }
