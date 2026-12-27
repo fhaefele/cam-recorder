@@ -3,8 +3,9 @@
 use cam_recorder_events::{HostNanos, RejectionReason};
 use cam_recorder_model::CameraName::*;
 use cam_recorder_tuning::{
-    ApplyResult, CameraField, CameraOutcome, CameraState, Command, Committed, Field,
-    OperationState, Phase, RefusalReason, Request, SuggestionKind, Task,
+    Action, ApplyResult, CameraAction, CameraField, CameraOutcome, CameraState, CameraTask,
+    Command, Committed, Field, LastingTask, NotStarted, OperationState, Phase, RefusalReason,
+    Request, SuggestionKind, Trial, Tuning,
 };
 
 use crate::support::*;
@@ -15,7 +16,7 @@ fn a_change_is_recorded_only_after_it_was_confirmed_and_locked() {
     assert_eq!(rig.tuning.may_record(HostNanos(1001)), Ok(0));
 
     // Recording is locked out at once, not only after the last recording is finished.
-    let drain = rig.begin(Request::Unlock);
+    let drain = rig.begin_lasting(Request::Unlock);
     assert_eq!(
         rig.tuning.may_record(HostNanos(2000)),
         Err(RejectionReason::Tuning)
@@ -43,7 +44,7 @@ fn a_change_is_recorded_only_after_it_was_confirmed_and_locked() {
     assert!(!rig.can_record());
 
     let restart = rig.begin(Request::Lock);
-    assert_eq!(restart.task, Task::Restart);
+    assert_eq!(restart.task, CameraTask::Restart);
     assert_eq!(
         rig.tuning.may_record(HostNanos(4000)),
         Err(RejectionReason::Tuning)
@@ -80,7 +81,9 @@ fn a_delayed_command_of_a_former_controller_is_refused() {
         Request::Release,
     ]
     .map(|request| rig.in_control(request));
-    let claim = rig.tuning.command("tab-b", "b-1", Command::Claim);
+    let claim = send_claim(&mut rig, "tab-b", "b-1", |version| Command::Claim {
+        version,
+    });
     assert_eq!(
         claim.reply.unwrap_err().reason,
         RefusalReason::OtherController
@@ -136,7 +139,9 @@ fn a_repeated_command_gets_the_same_reply_and_does_nothing_again() {
     let mut rig = Rig::armed();
     let unlock = rig.in_control(Request::Unlock);
     let first = rig.tuning.command(TAB, "x", unlock.clone());
-    let drain = first.action.unwrap();
+    let Some(Action::Lasting(drain)) = first.action else {
+        panic!("no work");
+    };
     assert!(rig.tuning.drained(drain.id));
     let before = rig.tuning.status();
     let again = rig.tuning.command(TAB, "x", unlock.clone());
@@ -156,7 +161,7 @@ fn a_repeated_command_gets_the_same_reply_and_does_nothing_again() {
 #[test]
 fn another_tab_can_go_on_where_one_vanished() {
     let mut rig = Rig::armed();
-    let drain = rig.begin(Request::Unlock);
+    let drain = rig.begin_lasting(Request::Unlock);
     // The first tab is closed here. The recorder finishes what it began.
     rig.take_over("tab-b");
     assert!(rig.tuning.drained(drain.id));
@@ -177,7 +182,9 @@ fn another_tab_can_go_on_where_one_vanished() {
     rig.accept(Request::Release);
     assert_eq!(rig.tuning.status().controller, None);
     assert_eq!(rig.refused(Request::Lock), RefusalReason::NotInControl);
-    let claim = rig.tuning.command("tab-c", "c-1", Command::Claim);
+    let claim = send_claim(&mut rig, "tab-c", "c-1", |version| Command::Claim {
+        version,
+    });
     assert!(claim.reply.unwrap().lease.is_some());
 }
 
@@ -190,7 +197,7 @@ fn locking_with_unapplied_changes_is_refused() {
     }
     rig.accept(Request::Discard);
     assert_eq!(rig.refused(Request::Apply), RefusalReason::NothingToApply);
-    assert_eq!(rig.begin(Request::Lock).task, Task::Restart);
+    assert_eq!(rig.begin(Request::Lock).task, CameraTask::Restart);
 }
 
 #[test]
@@ -212,13 +219,13 @@ fn nothing_can_be_changed_while_the_settings_are_locked_or_in_use() {
     for request in edits() {
         assert_eq!(rig.refused(request), RefusalReason::NotUnlocked);
     }
-    rig.begin(Request::Unlock);
+    let _ = rig.begin_lasting(Request::Unlock);
     for request in edits().into_iter().chain([Request::Unlock]) {
         assert_eq!(rig.refused(request), RefusalReason::Busy);
     }
     let mut rig = Rig::unlocked();
     assert_eq!(rig.refused(Request::Unlock), RefusalReason::AlreadyUnlocked);
-    rig.begin(Request::Save);
+    let _ = rig.begin_lasting(Request::Save);
     for request in edits() {
         assert_eq!(rig.refused(request), RefusalReason::Busy);
     }
@@ -272,12 +279,12 @@ fn settings_that_cannot_fit_are_refused_before_the_cameras_are_touched() {
 
 /// An Apply that failed after the cameras were changed: they get their old settings
 /// back, and the operator sees those as the applied ones.
-fn assert_restored(rig: &mut Rig, restore: cam_recorder_tuning::Action) {
+fn assert_restored(rig: &mut Rig, restore: CameraAction) {
     assert_eq!(settings_to_write(&restore), rig.tuning.current().requested);
     assert_eq!(rig.tuning.status().cameras, CameraState::Changing);
     assert!(!rig.can_record());
     let resume = rig.configure(restore, |_| ()).unwrap();
-    assert_eq!(resume.task, Task::Resume);
+    assert_eq!(resume.task, CameraTask::Resume);
     rig.tuning.resumed(resume.id, Ok(()));
     let status = rig.tuning.status();
     assert_eq!(
@@ -369,7 +376,7 @@ fn an_apply_that_did_not_begin_leaves_the_cameras_running() {
     let configure = rig.begin(Request::Apply);
     let next = rig
         .tuning
-        .configured(configure.id, Err("too little memory".into()));
+        .configured(configure.id, Err(NotStarted("too little memory".into())));
     assert_eq!(next, None);
     let status = rig.tuning.status();
     assert_eq!(
@@ -381,7 +388,7 @@ fn an_apply_that_did_not_begin_leaves_the_cameras_running() {
         ApplyResult::NotStarted("too little memory".into())
     );
     rig.accept(Request::Discard);
-    assert_eq!(rig.begin(Request::Lock).task, Task::Restart);
+    assert_eq!(rig.begin(Request::Lock).task, CameraTask::Restart);
 }
 
 #[test]
@@ -413,8 +420,9 @@ fn cameras_whose_settings_are_unknown_need_an_apply() {
             rig.tuning.restart_failed(restart.id, "no images".into());
         },
         |rig| {
-            rig.tuning.cameras_lost("a cable");
-            assert_eq!(rig.tuning.recovered(Err("no camera".into())), None);
+            let recovery = rig.lose();
+            let trial = Trial::unknown("no camera");
+            assert_eq!(rig.tuning.recovered(recovery, &trial), None);
         },
     ];
     for fail in failures {
@@ -435,7 +443,7 @@ fn cameras_whose_settings_are_unknown_need_an_apply() {
     }
 }
 
-fn fail_an_apply(rig: &mut Rig) -> cam_recorder_tuning::Action {
+fn fail_an_apply(rig: &mut Rig) -> CameraAction {
     rig.stage(|values| values.frame_rate_hz = 80.0);
     let configure = rig.begin(Request::Apply);
     let restore = rig.configure(configure, |trial| trial.trigger = Err("gone".into()));
@@ -445,25 +453,25 @@ fn fail_an_apply(rig: &mut Rig) -> cam_recorder_tuning::Action {
 #[test]
 fn a_camera_fault_locks_recording_out_until_the_same_settings_are_back() {
     let mut rig = Rig::armed();
-    rig.tuning.cameras_lost("frame 7 is missing");
+    let recovery = rig.lose();
     assert_eq!(
         rig.tuning.may_record(HostNanos(3000)),
         Err(RejectionReason::NotArmed)
     );
-    let restart = rig.tuning.recovered(Ok(trial(&session()))).unwrap();
-    assert_eq!(restart.task, Task::Restart);
+    let restart = rig.recover(recovery).unwrap();
+    assert_eq!(restart.task, CameraTask::Restart);
     assert!(!rig.can_record());
     assert!(rig.tuning.ready(restart.id, HostNanos(4000)));
     assert_eq!(rig.tuning.may_record(HostNanos(4001)), Ok(0));
 
     // Another camera behind the same name is no recovery.
-    rig.tuning.cameras_lost("again");
+    let recovery = rig.lose();
     let mut other = trial(&session());
     report(&mut other, Camera1).hardware_id = "cam-new".into();
-    assert_eq!(rig.tuning.recovered(Ok(other)), None);
+    assert_eq!(rig.tuning.recovered(recovery, &other), None);
     assert!(!rig.can_record());
     // The operator can still unlock and try the settings again.
-    let drain = rig.begin(Request::Unlock);
+    let drain = rig.begin_lasting(Request::Unlock);
     assert!(rig.tuning.drained(drain.id));
     assert_eq!(rig.apply(), 1);
 }
@@ -471,16 +479,31 @@ fn a_camera_fault_locks_recording_out_until_the_same_settings_are_back() {
 #[test]
 fn a_fault_in_the_middle_keeps_the_phase_and_makes_late_results_worthless() {
     // While recordings are finished, unlocking goes on.
-    let mut rig = Rig::armed();
-    let drain = rig.begin(Request::Unlock);
-    rig.tuning.cameras_lost("a cable");
-    assert!(rig.tuning.drained(drain.id));
-    rig.stage(|values| values.frame_rate_hz = 80.0);
-    assert_eq!(
-        rig.refused(Request::Apply),
-        RefusalReason::CamerasRecovering
-    );
-    assert_eq!(rig.tuning.recovered(Ok(trial(&session()))), None);
+    for drained_first in [true, false] {
+        let mut rig = Rig::armed();
+        let drain = rig.begin_lasting(Request::Unlock);
+        let recovery = rig.lose();
+        if drained_first {
+            assert!(rig.tuning.drained(drain.id));
+            rig.stage(|values| values.frame_rate_hz = 80.0);
+            let recovering = RefusalReason::CamerasRecovering;
+            assert_eq!(rig.refused(Request::Apply), recovering);
+            assert_eq!(rig.refused(Request::Lock), recovering);
+        }
+        // The operator sees live images again, and only then counts the camera as back.
+        let resume = rig.recover(recovery).unwrap();
+        assert_eq!(resume.task, CameraTask::Resume);
+        assert_eq!(rig.tuning.status().cameras, CameraState::Recovering);
+        if !drained_first {
+            assert_eq!(rig.tuning.status().phase, Phase::Draining);
+            assert!(rig.tuning.drained(drain.id));
+        }
+        rig.tuning.resumed(resume.id, Ok(()));
+        let status = rig.tuning.status();
+        assert_eq!(status.phase, Phase::Unlocked);
+        assert_eq!(status.cameras, CameraState::Verified);
+        assert!(!rig.can_record());
+    }
 
     // In an Apply, whether before or after the cameras confirmed the settings.
     for confirmed in [false, true] {
@@ -489,27 +512,316 @@ fn a_fault_in_the_middle_keeps_the_phase_and_makes_late_results_worthless() {
         if confirmed {
             action = rig.configure(action, |_| ()).unwrap();
         }
-        rig.tuning.cameras_lost("a cable");
+        let recovery = rig.lose();
         let before = rig.tuning.status();
         assert_eq!(
             before.last_apply.clone().unwrap().result,
             ApplyResult::CamerasLost("a cable".into())
         );
-        end_every_way(&mut rig.tuning, action.id);
+        end_every_way(&mut rig.tuning, &Action::Cameras(action));
         assert_eq!(rig.tuning.status(), before);
-        assert_eq!(rig.tuning.recovered(Ok(trial(&session()))), None);
+        let resume = rig.recover(recovery).unwrap();
+        rig.tuning.resumed(resume.id, Ok(()));
         assert_eq!(rig.tuning.status().cameras, CameraState::Verified);
         assert_eq!(rig.apply(), 1);
+    }
+
+    // On the way back the operator still sees why the settings were refused.
+    for confirmed in [false, true] {
+        let mut rig = Rig::unlocked();
+        let mut action = fail_an_apply(&mut rig);
+        let before = rig.tuning.status();
+        if confirmed {
+            action = rig.configure(action, |_| ()).unwrap();
+        }
+        rig.lose();
+        let after = rig.tuning.status();
+        assert!(matches!(after.last_apply, Some(ref report)
+            if matches!(report.result, ApplyResult::Rejected(_))));
+        assert_eq!(after.last_apply, before.last_apply);
+        assert_eq!(after.operation, before.operation);
+        end_every_way(&mut rig.tuning, &Action::Cameras(action));
+        assert_eq!(rig.tuning.status(), after);
     }
 
     // While the history is filled, it has to be filled again.
     let mut rig = Rig::unlocked();
     let first = rig.begin(Request::Lock);
-    rig.tuning.cameras_lost("a cable");
-    let second = rig.tuning.recovered(Ok(trial(&session()))).unwrap();
+    let recovery = rig.lose();
+    let tuning = Err(RejectionReason::Tuning);
+    assert_eq!(rig.tuning.may_record(HostNanos(9000)), tuning);
+    let second = rig.recover(recovery).unwrap();
+    assert_eq!(rig.tuning.may_record(HostNanos(9000)), tuning);
     assert!(!rig.tuning.ready(first.id, HostNanos(7000)));
     assert!(!rig.can_record());
     assert!(rig.tuning.ready(second.id, HostNanos(8000)));
+}
+
+#[test]
+fn only_the_newest_recovery_counts_and_only_once() {
+    let mut rig = Rig::armed();
+    let first = rig.lose();
+    // The cameras were read back, but fail again before the result arrives.
+    let second = rig.lose();
+    let before = rig.tuning.status();
+    assert_eq!(rig.recover(first), None);
+    assert_eq!(rig.tuning.status(), before);
+    let restart = rig.recover(second).unwrap();
+    let before = rig.tuning.status();
+    for old in [first, second] {
+        assert_eq!(rig.recover(old), None);
+        let failed = Trial::unknown("too late");
+        assert_eq!(rig.tuning.recovered(old, &failed), None);
+        assert_eq!(rig.tuning.status(), before);
+    }
+    assert!(rig.tuning.ready(restart.id, HostNanos(2000)));
+    let before = rig.tuning.status();
+    assert_eq!(rig.recover(second), None);
+    assert_eq!(rig.tuning.status(), before);
+    assert!(rig.can_record());
+
+    // A recorder that stops does not open its cameras again.
+    let recovery = rig.lose();
+    rig.tuning.stop();
+    assert_eq!(rig.recover(recovery), None);
+    assert_eq!(rig.tuning.cameras_lost("a cable"), None);
+}
+
+#[test]
+fn a_failed_restart_without_tuning_waits_for_the_next_recovery() {
+    for at_the_start in [true, false] {
+        let (mut rig, mut restart) = Rig::starting();
+        if !at_the_start {
+            assert!(rig.tuning.ready(restart.id, HostNanos(1000)));
+            let recovery = rig.lose();
+            restart = rig.recover(recovery).unwrap();
+        }
+        rig.tuning.restart_failed(restart.id, "no images".into());
+        let status = rig.tuning.status();
+        assert_eq!(status.phase, Phase::Locking);
+        assert_eq!(status.cameras, CameraState::Unverified("no images".into()));
+        let refused = Err(RejectionReason::NotArmed);
+        assert_eq!(rig.tuning.may_record(HostNanos(u64::MAX)), refused);
+        end_every_way(&mut rig.tuning, &Action::Cameras(restart));
+        assert_eq!(rig.tuning.status(), status);
+
+        // Nobody is there to unlock anything.
+        let recovery = rig.lose();
+        let restart = rig.recover(recovery).unwrap();
+        assert_eq!(restart.task, CameraTask::Restart);
+        assert!(rig.tuning.ready(restart.id, HostNanos(3000)));
+        assert_eq!(rig.tuning.may_record(HostNanos(3001)), Ok(0));
+    }
+
+    // An operator can go on as well.
+    let (mut rig, restart) = Rig::starting();
+    rig.tuning.restart_failed(restart.id, "no images".into());
+    rig.take_over(TAB);
+    let drain = rig.begin_lasting(Request::Unlock);
+    assert!(rig.tuning.drained(drain.id));
+    assert_eq!(rig.apply(), 1);
+}
+
+#[test]
+fn images_that_fail_after_an_unlock_are_noticed() {
+    let failed = CameraState::Unverified("no images".into());
+    // Before anything else happens, and while recordings are finished.
+    for drained_first in [true, false] {
+        let mut rig = Rig::unlocked();
+        let restart = rig.begin(Request::Lock);
+        let drain = rig.begin_lasting(Request::Unlock);
+        if drained_first {
+            assert!(rig.tuning.drained(drain.id));
+        }
+        rig.tuning.restart_failed(restart.id, "no images".into());
+        assert_eq!(rig.tuning.status().cameras, failed);
+        if !drained_first {
+            assert!(rig.tuning.drained(drain.id));
+        }
+        assert_eq!(rig.refused(Request::Lock), RefusalReason::NotVerified);
+        assert_eq!(rig.apply(), 1);
+    }
+
+    // While the memory for new settings is checked.
+    let unlocked_again = || {
+        let mut rig = Rig::unlocked();
+        let restart = rig.begin(Request::Lock);
+        let drain = rig.begin_lasting(Request::Unlock);
+        assert!(rig.tuning.drained(drain.id));
+        rig.stage(|values| values.frame_rate_hz = 80.0);
+        let configure = rig.begin(Request::Apply);
+        (rig, restart, configure)
+    };
+    let not_started = || Err(NotStarted("too little memory".into()));
+    let (mut rig, restart, configure) = unlocked_again();
+    rig.tuning.restart_failed(restart.id, "no images".into());
+    assert_eq!(rig.tuning.status().cameras, CameraState::Changing);
+    assert_eq!(rig.tuning.configured(configure.id, not_started()), None);
+    assert_eq!(rig.tuning.status().cameras, failed);
+    // Or after it.
+    let (mut rig, restart, configure) = unlocked_again();
+    assert_eq!(rig.tuning.configured(configure.id, not_started()), None);
+    assert_eq!(rig.tuning.status().cameras, CameraState::Verified);
+    rig.tuning.restart_failed(restart.id, "no images".into());
+    assert_eq!(rig.tuning.status().cameras, failed);
+    // New settings that were written end the old images.
+    let (mut rig, restart, configure) = unlocked_again();
+    let commit = rig.configure(configure, |_| ()).unwrap();
+    let before = rig.tuning.status();
+    rig.tuning.restart_failed(restart.id, "no images".into());
+    assert_eq!(rig.tuning.status(), before);
+    assert_eq!(rig.tuning.committed(commit.id, Ok(1)), Committed::InEffect);
+}
+
+#[test]
+fn settings_that_are_half_written_are_never_taken_for_the_old_ones() {
+    let mut rig = rig_with_change();
+    let configure = rig.begin(Request::Apply);
+    let trial = Trial::unknown("the connection broke");
+    let restore = rig.tuning.configured(configure.id, Ok(trial)).unwrap();
+    assert_restored(&mut rig, restore);
+    // On the way back it makes no difference that nothing more was touched.
+    let restore = {
+        rig.accept(Request::Discard);
+        fail_an_apply(&mut rig)
+    };
+    let not_started = Err(NotStarted("too little memory".into()));
+    assert_eq!(rig.tuning.configured(restore.id, not_started), None);
+    let unknown = CameraState::Unverified("too little memory".into());
+    assert_eq!(rig.tuning.status().cameras, unknown);
+}
+
+#[test]
+fn a_change_that_a_camera_ignored_is_shown() {
+    let mut rig = Rig::unlocked();
+    rig.stage(|values| {
+        camera(values, Camera1).black_level = 0.03;
+        camera(values, Camera2).black_level = 0.1;
+    });
+    let configure = rig.begin(Request::Apply);
+    let commit = rig.configure(configure, |trial| {
+        report(trial, Camera1).readback.settings.black_level = 0.0;
+        report(trial, Camera2).readback.settings.black_level = 0.125;
+    });
+    let commit = commit.unwrap();
+    assert_eq!(rig.tuning.committed(commit.id, Ok(1)), Committed::InEffect);
+    let status = rig.tuning.status();
+    let ApplyResult::Applied { rounded, .. } = status.last_apply.unwrap().result else {
+        panic!("not applied");
+    };
+    let rounded: Vec<String> = rounded.iter().map(ToString::to_string).collect();
+    assert_eq!(rounded.len(), 2);
+    assert!(rounded[0].contains("camera1.black_level") && rounded[0].contains("0.03"));
+    assert!(rounded[1].contains("camera2.black_level") && rounded[1].contains("0.125"));
+    assert_eq!(status.applied.cameras[&Camera1].black_level, 0.0);
+    assert_eq!(status.draft, status.applied);
+
+    // Nothing is listed if the cameras did what was requested.
+    rig.stage(|values| values.frame_rate_hz = 80.0);
+    rig.stage(|values| camera(values, Camera1).black_level = 1.0);
+    rig.apply();
+    let result = rig.tuning.status().last_apply.unwrap().result;
+    let rounded = Vec::new();
+    assert_eq!(
+        result,
+        ApplyResult::Applied {
+            revision: 2,
+            rounded
+        }
+    );
+}
+
+#[test]
+fn a_recovery_names_what_is_different() {
+    let mut rig = Rig::armed();
+    let recovery = rig.lose();
+    let mut other = trial(&session());
+    other.trigger.as_mut().unwrap().pulse_width_us = 12.0032;
+    assert_eq!(rig.tuning.recovered(recovery, &other), None);
+    let CameraState::Unverified(reason) = rig.tuning.status().cameras else {
+        panic!("verified");
+    };
+    assert!(
+        reason.ends_with("revision 0 again: hardware.pulse_width_us"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_recorder_starts_only_with_settings_that_a_recovery_accepts() {
+    // 213.7 Hz are possible, but not with the margin.
+    let values = changed(|values| {
+        values.frame_rate_hz = 212.8;
+        camera(values, Camera1).readout_region = [0.0, 0.0, 2448.0, 2048.0];
+    });
+    let requested = session().with_tuned_values(&values).unwrap();
+    let start = |trial| Tuning::new(requested.clone(), &trial, limits());
+    let rejected = start(trial(&requested)).unwrap_err();
+    assert_eq!(rejected.conflict.errors.len(), 1);
+    assert!(start(Trial::unknown("no camera")).is_err());
+}
+
+#[test]
+fn a_delayed_or_repeated_takeover_changes_nothing() {
+    let mut rig = Rig::armed();
+    let version = rig.tuning.status().version;
+    let take_over = || Command::TakeOver { version };
+    let accepted = rig.tuning.command("tab-b", "b-1", take_over());
+    let first = accepted.reply.unwrap();
+    rig.take_over(TAB);
+    let before = rig.tuning.status();
+    // Another one that was sent at the same time as the first.
+    for command in [take_over(), Command::Claim { version }] {
+        let late = rig.tuning.command("tab-b", "b-2", command);
+        let reason = late.reply.unwrap_err().reason;
+        assert_eq!(reason, RefusalReason::OutdatedVersion);
+    }
+    // A repeated one gets the old reply as long as that is known.
+    let again = |rig: &mut Rig| rig.tuning.command("tab-b", "b-1", take_over()).reply;
+    assert_eq!(again(&mut rig).unwrap(), first);
+    assert_eq!(rig.tuning.status(), before);
+    for _ in 0..126 {
+        rig.take_over(TAB);
+    }
+    assert_eq!(again(&mut rig).unwrap(), first);
+    rig.take_over(TAB);
+    let before = rig.tuning.status();
+    let forgotten = again(&mut rig).unwrap_err().reason;
+    assert_eq!(forgotten, RefusalReason::OutdatedVersion);
+    assert_eq!(rig.tuning.status(), before);
+}
+
+#[test]
+fn a_camera_that_the_session_does_not_have_is_refused() {
+    let mut rig = Rig::unlocked();
+    let gain = CameraField::Gain;
+    for request in [
+        Request::Copy(Camera3, gain),
+        Request::Reset(Field::Camera(Camera3, gain)),
+    ] {
+        assert_eq!(rig.refused(request), RefusalReason::UnknownCamera);
+    }
+}
+
+#[test]
+fn the_noise_of_the_board_is_no_change() {
+    let values = changed(|values| values.frame_rate_hz = 59.94);
+    let requested = session().with_tuned_values(&values).unwrap();
+    let mut trial = trial(&requested);
+    trial.trigger.as_mut().unwrap().frame_rate_hz = 59.939_999_999_999_976;
+    let (tuning, _) = Tuning::new(requested, &trial, limits()).unwrap();
+    let status = tuning.status();
+    assert!(!status.has_unsaved_changes && !status.has_unapplied_changes);
+}
+
+fn send_claim(
+    rig: &mut Rig,
+    tab: &str,
+    id: &str,
+    command: fn(u64) -> Command,
+) -> cam_recorder_tuning::Handled {
+    let version = rig.tuning.status().version;
+    rig.tuning.command(tab, id, command(version))
 }
 
 fn rig_with_change() -> Rig {
@@ -522,17 +834,18 @@ fn rig_with_change() -> Rig {
 fn a_history_that_never_fills_can_be_given_up() {
     let mut rig = Rig::unlocked();
     let restart = rig.begin(Request::Lock);
-    let drain = rig.begin(Request::Unlock);
+    let drain = rig.begin_lasting(Request::Unlock);
     assert!(!rig.tuning.ready(restart.id, HostNanos(7000)));
     assert!(rig.tuning.drained(drain.id));
     assert_eq!(rig.tuning.status().phase, Phase::Unlocked);
+    assert_eq!(rig.tuning.status().cameras, CameraState::Verified);
     assert!(!rig.can_record());
 }
 
 #[test]
 fn a_recorder_that_stops_accepts_nothing_more() {
     let mut rig = Rig::armed();
-    let drain = rig.begin(Request::Unlock);
+    let drain = rig.begin_lasting(Request::Unlock);
     rig.tuning.stop();
     assert_eq!(
         rig.tuning.may_record(HostNanos(u64::MAX)),
@@ -544,7 +857,9 @@ fn a_recorder_that_stops_accepts_nothing_more() {
     );
     assert!(!rig.tuning.drained(drain.id));
     assert_eq!(rig.refused(Request::Release), RefusalReason::ShuttingDown);
-    let claim = rig.tuning.command("tab-b", "b-1", Command::TakeOver);
+    let claim = send_claim(&mut rig, "tab-b", "b-1", |version| Command::TakeOver {
+        version,
+    });
     assert_eq!(claim.reply.unwrap_err().reason, RefusalReason::ShuttingDown);
 
     // Settings that arrive during the stop are not used, and nothing is restored.
@@ -552,6 +867,10 @@ fn a_recorder_that_stops_accepts_nothing_more() {
         let mut rig = rig_with_change();
         let configure = rig.begin(Request::Apply);
         rig.tuning.stop();
+        let status = rig.tuning.status();
+        assert_eq!(status.phase, Phase::Stopping);
+        assert_eq!(status.operation.unwrap().state, OperationState::Cancelled);
+        assert_eq!(status.last_apply.unwrap().result, ApplyResult::Cancelled);
         let next = rig.configure(configure, |trial| {
             if !trigger {
                 trial.trigger = Err("stopped".into());
@@ -561,11 +880,21 @@ fn a_recorder_that_stops_accepts_nothing_more() {
         assert_eq!(rig.tuning.current().number, 0);
         assert!(!rig.can_record());
     }
+    // Nor is anything started again after the old settings were written.
+    let mut rig = Rig::unlocked();
+    let restore = fail_an_apply(&mut rig);
+    rig.tuning.stop();
+    assert_eq!(rig.configure(restore, |_| ()), None);
+    // A recorder that only waits for a trigger shows the stop, too.
+    let mut rig = Rig::armed();
+    rig.tuning.stop();
+    assert_eq!(rig.tuning.status().phase, Phase::Stopping);
     let mut rig = Rig::unlocked();
     let restart = rig.begin(Request::Lock);
     rig.tuning.stop();
     let stopped = rig.tuning.status();
-    end_every_way(&mut rig.tuning, restart.id);
+    assert_eq!(stopped.phase, Phase::Stopping);
+    end_every_way(&mut rig.tuning, &Action::Cameras(restart));
     assert_eq!(rig.tuning.status(), stopped);
 }
 
@@ -577,13 +906,13 @@ fn the_session_file_is_saved_and_read_without_touching_the_cameras() {
     rig.apply();
     assert!(rig.tuning.status().has_unsaved_changes);
 
-    let save = rig.begin(Request::Save);
-    let Task::Save(applied) = &save.task else {
+    let save = rig.begin_lasting(Request::Save);
+    let LastingTask::Save(applied) = &save.task else {
         panic!("{save:?}");
     };
     assert_eq!(**applied, rig.tuning.current().applied);
     // A fault of the cameras does not matter for the file.
-    rig.tuning.cameras_lost("a cable");
+    let recovery = rig.lose();
     rig.tuning
         .file_done(save.id, Err("changed by another program".into()));
     let status = rig.tuning.status();
@@ -592,13 +921,15 @@ fn the_session_file_is_saved_and_read_without_touching_the_cameras() {
     assert_eq!(status.operation.unwrap().state, failed);
     assert_eq!(status.saved.cameras[&Camera4].gain_db, 0.0);
 
-    let save = rig.begin(Request::Save);
+    let resume = rig.recover(recovery).unwrap();
+    rig.tuning.resumed(resume.id, Ok(()));
+    let save = rig.begin_lasting(Request::Save);
     let content = session().with_tuned_values(&status.applied).unwrap();
     rig.tuning.file_done(save.id, Ok(content));
     assert!(!rig.tuning.status().has_unsaved_changes);
 
-    let reload = rig.begin(Request::Reload);
-    assert_eq!(reload.task, Task::Reload);
+    let reload = rig.begin_lasting(Request::Reload);
+    assert_eq!(reload.task, LastingTask::Reload);
     let edited = changed(|values| values.frame_rate_hz = 70.0);
     let edited = session().with_tuned_values(&edited).unwrap();
     rig.tuning.file_done(reload.id, Ok(edited));
@@ -614,11 +945,47 @@ fn the_session_file_is_saved_and_read_without_touching_the_cameras() {
 #[test]
 fn a_reloaded_draft_is_compared_with_the_cameras_before_an_apply() {
     let mut rig = Rig::unlocked();
-    let reload = rig.begin(Request::Reload);
+    let reload = rig.begin_lasting(Request::Reload);
     let edited = changed(|values| camera(values, Camera1).gain_db = 40.0);
     let edited = session().with_tuned_values(&edited).unwrap();
     rig.tuning.file_done(reload.id, Ok(edited));
     let (reply, action) = rig.send(Request::Apply);
     assert_eq!(reply.unwrap_err().fields[0].field, "camera1.gain_db");
     assert_eq!(action, None);
+}
+
+#[test]
+fn wrong_values_of_a_reloaded_draft_are_shown_and_corrected_one_by_one() {
+    let mut rig = Rig::unlocked();
+    let reload = rig.begin_lasting(Request::Reload);
+    let edited = changed(|values| {
+        camera(values, Camera1).gain_db = 40.0;
+        camera(values, Camera2).gain_db = 40.0;
+        camera(values, Camera4).readout_region = [8.0, 32.0, 800.0, 602.0];
+    });
+    let edited = session().with_tuned_values(&edited).unwrap();
+    rig.tuning.file_done(reload.id, Ok(edited));
+    let invalid = |rig: &Rig| -> Vec<String> {
+        let errors = rig.tuning.status().invalid;
+        errors.into_iter().map(|error| error.field).collect()
+    };
+    let roi = ["camera4.roi.x", "camera4.roi.height"];
+    assert_eq!(
+        invalid(&rig),
+        ["camera1.gain_db", "camera2.gain_db", roi[0], roi[1]]
+    );
+    // Another setting can be changed as well.
+    rig.stage(|values| values.frame_rate_hz = 80.0);
+    rig.stage(|values| camera(values, Camera2).gain_db = 4.0);
+    assert_eq!(invalid(&rig), ["camera1.gain_db", roi[0], roi[1]]);
+    // A new wrong value is still refused.
+    let mut wrong = rig.tuning.status().draft;
+    camera(&mut wrong, Camera1).gain_db = 41.0;
+    let refused = rig.refused(Request::Stage(wrong));
+    assert_eq!(refused, RefusalReason::InvalidSettings);
+    rig.stage(|values| camera(values, Camera4).readout_region = [16.0, 32.0, 800.0, 600.0]);
+    assert_eq!(rig.refused(Request::Apply), RefusalReason::InvalidSettings);
+    rig.accept(Request::Copy(Camera2, CameraField::Gain));
+    assert_eq!(invalid(&rig), [""; 0]);
+    rig.apply();
 }

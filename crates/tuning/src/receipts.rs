@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::control::{Accepted, Command};
+use crate::command::{Accepted, Command};
 
 const KEPT: usize = 128;
 

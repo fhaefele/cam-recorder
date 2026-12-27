@@ -10,8 +10,9 @@ use cam_recorder_config::{RequestedSession, TunedValues};
 use cam_recorder_events::HostNanos;
 use cam_recorder_model::CameraName::{self, *};
 use cam_recorder_tuning::{
-    Action, CameraField, CameraState, Command, Committed, Field, Phase, RefusalReason, Request,
-    SuggestionKind, Task, Trial, judge,
+    Action, CameraAction, CameraField, CameraState, CameraTask, Command, Committed, Field,
+    LastingAction, LastingTask, NotStarted, Phase, RecoveryId, RefusalReason, Request,
+    SuggestionKind, Trial, judge,
 };
 use proptest::{prelude::*, sample::select};
 
@@ -26,18 +27,23 @@ enum Step {
         request: Request,
         age: usize,
     },
-    TakeOver(usize),
+    /// Sent now or with what the tab knew some time ago, like a request.
+    TakeOver(usize, usize),
     Claim(usize),
     /// A command arrives a second time.
     Repeat(usize),
     /// The hardware does the open task.
     Work(Outcome),
-    /// The open file task ends.
-    File(bool),
+    /// The open work that does not need the cameras ends.
+    Finish(bool),
     /// The result of one of the last tasks arrives again.
     LateResult(usize),
     Lose,
-    Recover(Outcome),
+    /// The cameras are opened again, but the result does not arrive yet.
+    Open(Outcome),
+    /// One of the last results of [`Self::Open`] arrives, perhaps not for the first time
+    /// and not in their order.
+    Recovered(usize),
     Stop,
 }
 
@@ -102,14 +108,15 @@ fn step() -> impl Strategy<Value = Step> {
         24 => request().prop_map(|request| Step::Send { tab: None, request, age: 0 }),
         4 => (0..2_usize, request(), 0..4_usize)
             .prop_map(|(tab, request, age)| Step::Send { tab: Some(tab), request, age }),
-        2 => (0..2_usize).prop_map(Step::TakeOver),
+        2 => (0..2_usize, 0..3_usize).prop_map(|(tab, age)| Step::TakeOver(tab, age)),
         1 => (0..2_usize).prop_map(Step::Claim),
         1 => (0..20_usize).prop_map(Step::Repeat),
         24 => outcome().prop_map(Step::Work),
-        2 => any::<bool>().prop_map(Step::File),
+        8 => prop::bool::weighted(0.8).prop_map(Step::Finish),
         2 => (0..5_usize).prop_map(Step::LateResult),
-        1 => Just(Step::Lose),
-        3 => outcome().prop_map(Step::Recover),
+        2 => Just(Step::Lose),
+        4 => outcome().prop_map(Step::Open),
+        5 => (0..3_usize).prop_map(Step::Recovered),
     ]
 }
 
@@ -126,8 +133,15 @@ struct World {
     hardware: Option<TunedValues>,
     /// Since when the history holds only images with these settings.
     history: Option<TunedValues>,
-    open: Option<Action>,
-    open_file: Option<Action>,
+    open: Option<CameraAction>,
+    /// Images that go on until new settings are really written.
+    behind: Option<CameraAction>,
+    lasting: Option<LastingAction>,
+    /// The cameras have to be opened again.
+    lost: Option<RecoveryId>,
+    /// The result of this attempt was not reported yet.
+    awaited: Option<RecoveryId>,
+    recoveries: Vec<(RecoveryId, Trial)>,
     ended: Vec<Action>,
     tabs: [Tab; 2],
     sent: Vec<(usize, String, Command)>,
@@ -149,7 +163,11 @@ impl World {
             hardware: Some(applied),
             history: None,
             open: Some(action),
-            open_file: None,
+            behind: None,
+            lasting: None,
+            lost: None,
+            awaited: None,
+            recoveries: Vec::new(),
             ended: Vec::new(),
             tabs: Default::default(),
             sent: Vec::new(),
@@ -161,6 +179,7 @@ impl World {
 
     fn step(&mut self, step: Step) {
         self.now += 10;
+        let before = self.rig.tuning.status();
         match step {
             Step::Send { tab, request, age } => {
                 let controller = self.rig.tuning.status().controller;
@@ -189,13 +208,27 @@ impl World {
                     "an old version was accepted"
                 );
             }
-            Step::TakeOver(tab) => {
-                assert_eq!(self.send(tab, Command::TakeOver), !self.stopped);
+            Step::TakeOver(tab, age) => {
+                let version = if age == 0 {
+                    before.version
+                } else {
+                    let seen = &self.tabs[tab].seen;
+                    seen.iter()
+                        .rev()
+                        .nth(age - 1)
+                        .map_or(0, |(_, version)| *version)
+                };
+                let accepted = self.send(tab, Command::TakeOver { version });
+                assert_eq!(accepted, version == before.version && !self.stopped);
             }
             Step::Claim(tab) => {
-                let controller = self.rig.tuning.status().controller;
-                let free = controller.is_none_or(|other| other == TABS[tab]);
-                assert_eq!(self.send(tab, Command::Claim), free && !self.stopped);
+                let free = before
+                    .controller
+                    .as_deref()
+                    .is_none_or(|other| other == TABS[tab]);
+                let version = before.version;
+                let accepted = self.send(tab, Command::Claim { version });
+                assert_eq!(accepted, free && !self.stopped);
             }
             Step::Repeat(which) => {
                 if let Some((tab, id, command)) = self.sent.get(which).cloned() {
@@ -207,41 +240,60 @@ impl World {
                 }
             }
             Step::Work(outcome) => self.work(outcome),
-            Step::File(works) => {
-                if let Some(action) = self.open_file.take() {
-                    let result = match &action.task {
-                        _ if !works => Err("no access".to_owned()),
-                        Task::Save(applied) => Ok(session()
-                            .with_tuned_values(&applied.tuned_values())
-                            .unwrap()),
-                        _ => Ok(session()),
-                    };
-                    self.rig.tuning.file_done(action.id, result);
-                    self.ended.push(action);
+            Step::Finish(works) => {
+                if let Some(action) = self.lasting.take() {
+                    let too_much = changed(|values| camera(values, Camera1).gain_db = 40.0);
+                    let content = |values| session().with_tuned_values(values).unwrap();
+                    let tuning = &mut self.rig.tuning;
+                    match &action.task {
+                        LastingTask::Drain => {
+                            assert_eq!(tuning.drained(action.id), !self.stopped);
+                        }
+                        _ if !works => tuning.file_done(action.id, Err("no access".into())),
+                        LastingTask::Save(applied) => {
+                            tuning.file_done(action.id, Ok(content(&applied.tuned_values())));
+                        }
+                        LastingTask::Reload if self.now.is_multiple_of(3) => {
+                            tuning.file_done(action.id, Ok(content(&too_much)));
+                        }
+                        LastingTask::Reload => tuning.file_done(action.id, Ok(session())),
+                    }
+                    self.ended.push(Action::Lasting(action));
                 }
             }
             Step::LateResult(which) => {
                 if let Some(action) = self.ended.iter().rev().nth(which) {
                     let before = self.rig.tuning.status();
-                    end_every_way(&mut self.rig.tuning, action.id);
+                    end_every_way(&mut self.rig.tuning, action);
                     assert_eq!(self.rig.tuning.status(), before);
                 }
             }
             Step::Lose => {
-                self.rig.tuning.cameras_lost("a cable");
+                self.lost = self.rig.tuning.cameras_lost("a cable");
+                assert_eq!(self.lost.is_none(), self.stopped);
+                self.awaited = None;
                 self.hardware = None;
                 self.history = None;
                 self.admission = false;
-                // Draining does not need the cameras.
-                if let Some(action) = self.open.take_if(|action| action.task != Task::Drain) {
-                    self.ended.push(action);
-                }
+                let given_up = self.open.take().into_iter().chain(self.behind.take());
+                self.ended.extend(given_up.map(Action::Cameras));
             }
-            Step::Recover(outcome) => {
-                if self.rig.tuning.status().cameras == CameraState::Recovering {
+            Step::Open(outcome) => {
+                if let Some(id) = self.lost.take() {
                     let requested = self.rig.tuning.current().requested.clone();
                     let trial = self.write(&requested, outcome);
-                    if let Some(action) = self.rig.tuning.recovered(trial) {
+                    let trial = trial.unwrap_or_else(|NotStarted(reason)| Trial::unknown(reason));
+                    self.recoveries.push((id, trial));
+                    self.awaited = Some(id);
+                }
+            }
+            Step::Recovered(which) => {
+                if let Some((id, trial)) = self.recoveries.iter().rev().nth(which) {
+                    let action = self.rig.tuning.recovered(*id, trial);
+                    if self.stopped || self.awaited.take_if(|awaited| awaited == id).is_none() {
+                        assert_eq!(action, None);
+                        assert_eq!(self.rig.tuning.status(), before);
+                    } else if let Some(action) = action {
                         assert_eq!(self.open.replace(action), None);
                     }
                 }
@@ -251,6 +303,11 @@ impl World {
                 self.stopped = true;
                 self.admission = false;
             }
+        }
+        let after = self.rig.tuning.status();
+        if after.version <= before.version {
+            // A page that knows this version does not look again.
+            assert_eq!(after, before);
         }
         self.check();
     }
@@ -267,7 +324,10 @@ impl World {
                 assert_eq!(handled.action, None);
                 assert_eq!(self.rig.tuning.status(), before);
                 assert_eq!(refusal.version, before.version);
-                assert!(controls || refusal.reason != RefusalReason::OutdatedVersion);
+                let needs_control = matches!(command, Command::InControl { .. });
+                assert!(
+                    controls || !needs_control || refusal.reason == RefusalReason::NotInControl
+                );
                 return false;
             }
         };
@@ -280,29 +340,45 @@ impl World {
             self.tabs[tab].seen.push((newest, reply.version));
             if *request == Request::Unlock {
                 self.admission = false;
-                self.history = None;
-                // Whatever filled the history is given up.
-                self.ended.extend(self.open.take());
+                // The images go on, but do not lead to a recording any more.
             }
         }
         if self.sent.len() < 20 {
             self.sent.push((tab, id, command));
         }
         match handled.action {
-            Some(action) if matches!(action.task, Task::Save(_) | Task::Reload) => {
-                assert_eq!(self.open_file.replace(action), None);
+            Some(Action::Lasting(action)) => assert_eq!(self.lasting.replace(action), None),
+            Some(Action::Cameras(action)) => {
+                // Only images can still be open here.
+                let old = self.open.replace(action);
+                assert!(
+                    old.as_ref()
+                        .is_none_or(|old| old.task == CameraTask::Restart)
+                );
+                self.behind = old;
+                self.end_behind(|task| matches!(task, CameraTask::Configure(_)));
             }
-            Some(action) => assert_eq!(self.open.replace(action), None),
             None => {}
         }
         true
     }
 
+    /// Ends the images from before the open action, unless it keeps them for now.
+    fn end_behind(&mut self, keeps: impl FnOnce(&CameraTask) -> bool) {
+        if !self.open.as_ref().is_some_and(|action| keeps(&action.task)) {
+            self.ended.extend(self.behind.take().map(Action::Cameras));
+        }
+    }
+
     /// Writes settings to the cameras and reads them back.
-    fn write(&mut self, requested: &RequestedSession, outcome: Outcome) -> Result<Trial, String> {
+    fn write(
+        &mut self,
+        requested: &RequestedSession,
+        outcome: Outcome,
+    ) -> Result<Trial, NotStarted> {
         let mut trial = trial(requested);
         match outcome {
-            Outcome::NotStarted => return Err("too little memory".into()),
+            Outcome::NotStarted => return Err(NotStarted("too little memory".into())),
             Outcome::Works => {
                 self.hardware = Some(match judge(requested, &trial, &limits()) {
                     Ok(applied) => applied.tuned_values(),
@@ -330,15 +406,16 @@ impl World {
         let works = matches!(outcome, Outcome::Works);
         let tuning = &mut self.rig.tuning;
         let next = match &action.task {
-            Task::Drain => {
-                assert_eq!(tuning.drained(action.id), !self.stopped);
-                None
-            }
-            Task::Configure(requested) => {
+            CameraTask::Configure(requested) => {
                 let trial = self.write(requested, outcome);
-                self.rig.tuning.configured(action.id, trial)
+                let started = trial.is_ok();
+                let next = self.rig.tuning.configured(action.id, trial);
+                if started {
+                    self.ended.extend(self.behind.take().map(Action::Cameras));
+                }
+                next.or(self.behind.take())
             }
-            Task::Commit(revision) => {
+            CameraTask::Commit(revision) => {
                 // Sometimes the next numbers are taken already.
                 let stored = works.then_some(revision.number + self.now as u32 % 3);
                 let stored = stored.ok_or_else(|| "disk full".to_owned());
@@ -354,25 +431,26 @@ impl World {
                     }
                 }
             }
-            Task::Resume => {
+            CameraTask::Resume => {
                 let result = works.then_some(()).ok_or_else(|| "no images".to_owned());
                 tuning.resumed(action.id, result);
                 None
             }
-            Task::Restart if works => {
+            CameraTask::Restart if works => {
                 self.history = self.hardware.clone();
                 tuning.waiting_for_input(action.id);
+                let locking = tuning.status().phase == Phase::Locking;
                 self.admission = tuning.ready(action.id, HostNanos(self.now));
-                assert_eq!(self.admission, !self.stopped);
+                assert_eq!(self.admission, locking);
                 None
             }
-            Task::Restart => {
+            CameraTask::Restart => {
                 tuning.restart_failed(action.id, "no images".into());
+                assert!(self.stopped || tuning.status().cameras != CameraState::Verified);
                 None
             }
-            Task::Save(_) | Task::Reload => unreachable!("files have their own place"),
         };
-        self.ended.push(action);
+        self.ended.push(Action::Cameras(action));
         self.open = next;
     }
 
@@ -404,7 +482,13 @@ impl World {
     /// What an operator with a new tab does, if everything works from now on.
     fn go_on(&mut self) {
         self.finish_everything();
-        self.step(Step::TakeOver(0));
+        // Without an operator, the recorder comes back after the next fault.
+        if self.rig.tuning.status().phase != Phase::Unlocked {
+            self.step(Step::Lose);
+            self.finish_everything();
+            assert!(self.admission);
+        }
+        self.step(Step::TakeOver(0, 0));
         if self.rig.tuning.status().phase != Phase::Unlocked {
             self.request(Request::Unlock);
         }
@@ -436,8 +520,9 @@ impl World {
     }
 
     fn finish_everything(&mut self) {
-        self.step(Step::File(true));
-        self.step(Step::Recover(Outcome::Works));
+        self.step(Step::Finish(true));
+        self.step(Step::Open(Outcome::Works));
+        self.step(Step::Recovered(0));
         while self.open.is_some() {
             self.step(Step::Work(Outcome::Works));
         }

@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, fmt, str::FromStr};
 
-use cam_recorder_config::{Session, TunedValues};
+use cam_recorder_config::{Session, TunedValues, is_same_frame_rate};
 use cam_recorder_model::CameraName;
 
 /// One tunable setting. Its text is the key in the session file, such as
@@ -72,7 +72,7 @@ impl Field {
         .chain(cameras)
     }
 
-    const fn table_and_key(self) -> (&'static str, &'static str) {
+    pub(crate) const fn table_and_key(self) -> (&'static str, &'static str) {
         match self {
             Self::PixelFormat => ("camera", "pixel_format"),
             Self::FrameRate => ("hardware", "frame_rate_hz"),
@@ -111,17 +111,20 @@ impl FromStr for Field {
     }
 }
 
-/// The settings that differ between two states of one session.
+/// The settings that differ between two states of one session. The noise of a frame
+/// rate that was read back is no difference.
 ///
 /// A changed [`Field::PixelFormat`] concerns every camera. The orientation and the
 /// frames of a recording change nothing in a camera.
 pub fn changes(before: &Session, after: &Session) -> BTreeSet<Field> {
+    let rate = |session: &Session| session.settings().hardware.frame_rate_hz;
+    let is_same_rate = is_same_frame_rate(rate(before), rate(after));
     let (before, after) = (before.tables(), after.tables());
     Field::all()
         .filter(|field| {
             let (table, key) = field.table_and_key();
             let value = |tables: &cam_recorder_config::Tables| tables.get(table)?.get(key).cloned();
-            value(&before) != value(&after)
+            value(&before) != value(&after) && !(*field == Field::FrameRate && is_same_rate)
         })
         .collect()
 }

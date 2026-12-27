@@ -144,7 +144,7 @@ pub fn check_exposure(settings: &Settings, limits: &Limits) -> Result<(), Confli
 ///
 /// `settings` are those that were read back, `speeds` what each camera reports for
 /// them, and `board_hz` is the highest rate at which the frame grabber passes on such
-/// images of all cameras, if it is known.
+/// images of all cameras, if it is known. NaN is no known rate.
 pub fn check_rate(
     settings: &Settings,
     speeds: &BTreeMap<CameraName, CameraSpeed>,
@@ -182,7 +182,11 @@ pub fn check_rate(
         ));
         let ranges = limits.cameras.get(name);
         let exposure_us = camera.settings.exposure_time_us;
-        let region_is_the_reason = speed.link_hz < speed.sensor_hz || period_us < speed.readout_us;
+        // A camera can count its connection in both rates. So a shorter exposure only
+        // helps if the exposure explains the whole period.
+        let region_is_the_reason = speed.link_hz < speed.sensor_hz
+            || period_us < speed.readout_us
+            || exposure_us + AFTER_EXPOSURE_US < shortest_us;
         let exposure = (!region_is_the_reason)
             .then_some(ranges)
             .flatten()
@@ -203,9 +207,9 @@ pub fn check_rate(
         collect(&mut smaller, *name, region);
     }
     let mut only_rate_helps = false;
-    if let Some(board_hz) = board_hz {
+    if let Some(board_hz) = board_hz.filter(|rate| !rate.is_nan()) {
         highest_rate_hz = highest_rate_hz.min(board_hz);
-        if rate > board_hz || board_hz.is_nan() {
+        if rate > board_hz {
             only_rate_helps = true;
             let problem = Problem::BoardTooSlow {
                 highest_rate_hz: board_hz,

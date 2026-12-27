@@ -205,7 +205,21 @@ fn a_slow_connection_is_no_reason_for_a_shorter_exposure() {
     };
     let speeds = by_camera([(Camera1, fast), (Camera2, slow), (Camera4, fast)]);
     let check = |speeds, board_hz| check_rate(session.settings(), &speeds, board_hz, &limits());
-    let conflict = check(speeds.clone(), None).unwrap_err();
+    let conflict_of_slow = check(speeds.clone(), None).unwrap_err();
+    let conflict = &conflict_of_slow;
+    let kinds: Vec<_> = conflict.suggestions.iter().map(Suggestion::kind).collect();
+    assert_eq!(
+        kinds,
+        [SuggestionKind::LowerRate, SuggestionKind::SmallerRegion]
+    );
+
+    // A camera can count its connection in both rates.
+    let slow = CameraSpeed {
+        sensor_hz: 90.0,
+        ..slow
+    };
+    let slow = by_camera([(Camera1, fast), (Camera2, slow), (Camera4, fast)]);
+    let conflict = check(slow, None).unwrap_err();
     let kinds: Vec<_> = conflict.suggestions.iter().map(Suggestion::kind).collect();
     assert_eq!(
         kinds,
@@ -217,6 +231,12 @@ fn a_slow_connection_is_no_reason_for_a_shorter_exposure() {
     check(all_fast.clone(), Some(100.0)).unwrap();
     let conflict = check(all_fast, Some(99.999)).unwrap_err();
     assert_eq!(conflict.suggestions, [Suggestion::LowerRate(99.99)]);
+
+    // Nor if the board does not know what it can pass on.
+    let all_fast = by_camera([(Camera1, fast), (Camera2, fast), (Camera4, fast)]);
+    check(all_fast, Some(f64::NAN)).unwrap();
+    let unknown = check(speeds.clone(), Some(f64::NAN)).unwrap_err();
+    assert_eq!(unknown, conflict_of_slow);
 
     // Without an answer of a camera nothing is known.
     for unknown in [0.0, f64::NAN, f64::INFINITY] {
@@ -231,6 +251,18 @@ fn a_slow_connection_is_no_reason_for_a_shorter_exposure() {
     }
     let conflict = check(by_camera([(Camera1, fast), (Camera4, fast)]), None).unwrap_err();
     assert_eq!(conflict.errors[0].field, "camera2");
+}
+
+#[test]
+fn a_smaller_region_is_not_suggested_if_the_exposure_is_too_long_as_well() {
+    let values = changed(|values| {
+        values.frame_rate_hz = 300.0;
+        camera(values, Camera1).readout_region = [0.0, 0.0, 2448.0, 2048.0];
+        camera(values, Camera2).exposure_time_us = 3200.0;
+    });
+    let conflict = rate_conflict(&values).unwrap();
+    let kinds: Vec<_> = conflict.suggestions.iter().map(Suggestion::kind).collect();
+    assert_eq!(kinds, [SuggestionKind::LowerRate]);
 }
 
 proptest! {
@@ -327,16 +359,91 @@ fn a_reported_value_has_to_be_the_requested_one() {
         swapped.cameras[&Camera2],
         CameraOutcome::Failed(_)
     ));
-    let slower = outcome(&|trial| trial.trigger.as_mut().unwrap().frame_rate_hz = 90.0);
-    assert!(
-        slower
-            .unwrap_err()
-            .problem
-            .unwrap()
-            .contains("hardware.frame_rate_hz")
+    for rate in [90.0, 99.0, 99.89, 100.11, f64::NAN] {
+        let slower = outcome(&|trial| trial.trigger.as_mut().unwrap().frame_rate_hz = rate);
+        let problem = slower.unwrap_err().problem.unwrap();
+        assert!(problem.contains("hardware.frame_rate_hz"), "{problem}");
+    }
+    let pulse = |width| outcome(&|trial| trial.trigger.as_mut().unwrap().pulse_width_us = width);
+    for width in [0.5, 11.9, 12.1, 500.0, 9999.0, 1e6, f64::NAN] {
+        let problem = pulse(width).unwrap_err().problem.unwrap();
+        assert!(problem.contains("hardware.pulse_width_us"), "{problem}");
+    }
+    // The board has steps of 0.0032 us.
+    assert_eq!(
+        pulse(12.0032).unwrap().settings().hardware.pulse_width_us,
+        12.0032
     );
     let silent = outcome(&|trial| trial.trigger = Err("no answer".into()));
     assert!(silent.unwrap_err().problem.unwrap().contains("no answer"));
+}
+
+#[test]
+fn values_are_compared_with_the_rounding_of_real_cameras() {
+    type Setting = fn(&mut cam_recorder_config::CameraSettings) -> &mut f64;
+    let exposure: Setting = |settings| &mut settings.exposure_time_us;
+    let gain: Setting = |settings| &mut settings.gain_db;
+    let black: Setting = |settings| &mut settings.black_level;
+    let gamma: Setting = |settings| &mut settings.gamma;
+    let mut without_steps = limits();
+    for ranges in without_steps.cameras.values_mut() {
+        ranges.exposure_time_us.step = None;
+    }
+    for (setting, wanted, reported, limits, confirmed) in [
+        // Measured with real cameras, which name no steps.
+        (exposure, 50.5, 51.0, &without_steps, true),
+        (exposure, 1234.567, 1235.0, &without_steps, true),
+        (gain, 0.1, 0.100_016_886, &without_steps, true),
+        (gain, 5.0, 4.999_976_194, &without_steps, true),
+        (black, 0.1, 0.125, &without_steps, true),
+        (black, 2.3, 2.25, &without_steps, true),
+        (gamma, 0.45, 0.449_996_948, &without_steps, true),
+        // More than rounding.
+        (exposure, 3002.0, 3000.0, &without_steps, false),
+        (gain, 6.01, 6.0, &without_steps, false),
+        (black, 0.1, 0.0, &without_steps, false),
+        (gamma, 1.001, 1.0, &without_steps, false),
+        // A step that a camera names is the better limit.
+        (exposure, 3000.4, 3000.0, &limits(), true),
+        (exposure, 3000.6, 3000.0, &limits(), false),
+    ] {
+        let mut requested = session().tuned_values();
+        let camera = camera(&mut requested, Camera2);
+        for (target, field) in [
+            (&mut camera.exposure_time_us, exposure),
+            (&mut camera.gain_db, gain),
+            (&mut camera.black_level, black),
+            (&mut camera.gamma, gamma),
+        ] {
+            if std::ptr::fn_addr_eq(field, setting) {
+                *target = wanted;
+            }
+        }
+        let requested = session().with_tuned_values(&requested).unwrap();
+        let mut trial = trial(&requested);
+        *setting(&mut report(&mut trial, Camera2).readback.settings) = reported;
+        let judged = judge(&requested, &trial, limits);
+        assert_eq!(
+            judged.is_ok(),
+            confirmed,
+            "{wanted} and {reported}: {judged:?}"
+        );
+    }
+}
+
+#[test]
+fn the_timing_is_checked_with_the_values_that_were_read_back() {
+    // A period of 10000 us divided by 1.005 leaves 9950.2 us.
+    let values = changed(|values| camera(values, Camera2).exposure_time_us = 9950.0);
+    let requested = session().with_tuned_values(&values).unwrap();
+    check_exposure(requested.settings(), &limits()).unwrap();
+    let mut trial = trial(&requested);
+    let readback = report(&mut trial, Camera2);
+    readback.readback.settings.exposure_time_us = 9950.5;
+    readback.speed.sensor_hz = 500.0;
+    readback.speed.link_hz = 500.0;
+    let conflict = judge(&requested, &trial, &limits()).unwrap_err().conflict;
+    assert_eq!(conflict.errors[0].field, "camera2.exposure_time_us");
 }
 
 #[test]

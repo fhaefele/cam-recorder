@@ -23,23 +23,29 @@
 //! well. In both cases recording stays locked out until the operator locks the settings
 //! and the history before a trigger holds only new images.
 
+mod action;
 mod apply;
+mod command;
 mod control;
 mod field;
 mod limits;
 mod rate;
 mod receipts;
 mod region;
+mod status;
 
+pub use action::{
+    Action, CameraAction, CameraActionId, CameraTask, Committed, LastingAction, LastingActionId,
+    LastingTask, RecoveryId, Revision,
+};
 pub use apply::{
-    ApplyReport, ApplyResult, CameraOutcome, CameraReport, Rejected, Trial, TriggerReadback, judge,
+    ApplyReport, ApplyResult, CameraOutcome, CameraReport, NotStarted, Rejected, Trial,
+    TriggerReadback, judge,
 };
-pub use control::{
-    Accepted, Action, ActionId, CameraState, Command, Committed, FileKind, Handled, Lease,
-    Operation, OperationState, Phase, Refusal, RefusalReason, Request, Revision, Status, Task,
-    Tuning,
-};
+pub use command::{Accepted, Command, Handled, Lease, Refusal, RefusalReason, Request};
+pub use control::Tuning;
 pub use field::{CameraField, Field, UnknownField, changes};
 pub use limits::{CameraRanges, FieldError, Limits, Problem, SettingRange, check_draft};
 pub use rate::{CameraSpeed, Conflict, Suggestion, SuggestionKind, check_exposure, check_rate};
 pub use region::{from_upright, nearest_region, smaller_region, to_upright};
+pub use status::{CameraState, Operation, OperationState, Phase, Status};

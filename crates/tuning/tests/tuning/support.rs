@@ -9,9 +9,9 @@ use cam_recorder_config::{
 use cam_recorder_events::HostNanos;
 use cam_recorder_model::{CameraName, PixelFormat};
 use cam_recorder_tuning::{
-    Accepted, Action, ActionId, CameraRanges, CameraReport, CameraSpeed, Command, Committed, Lease,
-    Limits, Refusal, RefusalReason, Request, SettingRange, Task, Trial, TriggerReadback, Tuning,
-    judge,
+    Accepted, Action, CameraAction, CameraRanges, CameraReport, CameraSpeed, CameraTask, Command,
+    Committed, LastingAction, LastingTask, Lease, Limits, RecoveryId, Refusal, RefusalReason,
+    Request, SettingRange, Trial, TriggerReadback, Tuning, judge,
 };
 
 pub const SESSION: &str = r#"
@@ -143,9 +143,10 @@ pub const TAB: &str = "tab-a";
 
 impl Rig {
     /// Just started, with the action that makes recording possible.
-    pub fn starting() -> (Self, Action) {
+    pub fn starting() -> (Self, CameraAction) {
         let requested = session();
-        let (tuning, action) = Tuning::new(requested.clone(), applied(&requested), limits());
+        let (tuning, action) =
+            Tuning::new(requested.clone(), &trial(&requested), limits()).unwrap();
         let rig = Self {
             tuning,
             lease: Lease(0),
@@ -157,7 +158,7 @@ impl Rig {
     /// Ready to record since the time 1000, with `TAB` in control.
     pub fn armed() -> Self {
         let (mut rig, start) = Self::starting();
-        assert_eq!(start.task, Task::Restart);
+        assert_eq!(start.task, CameraTask::Restart);
         assert!(rig.tuning.ready(start.id, HostNanos(1000)));
         rig.take_over(TAB);
         rig
@@ -165,8 +166,8 @@ impl Rig {
 
     pub fn unlocked() -> Self {
         let mut rig = Self::armed();
-        let drain = rig.begin(Request::Unlock);
-        assert_eq!(drain.task, Task::Drain);
+        let drain = rig.begin_lasting(Request::Unlock);
+        assert_eq!(drain.task, LastingTask::Drain);
         assert!(rig.tuning.drained(drain.id));
         rig
     }
@@ -178,7 +179,8 @@ impl Rig {
 
     pub fn take_over(&mut self, tab: &str) {
         let id = self.next_id();
-        let handled = self.tuning.command(tab, &id, Command::TakeOver);
+        let version = self.tuning.status().version;
+        let handled = self.tuning.command(tab, &id, Command::TakeOver { version });
         self.lease = handled.reply.unwrap().lease.unwrap();
     }
 
@@ -205,11 +207,34 @@ impl Rig {
         assert_eq!(action, None);
     }
 
-    /// Sends a request that is accepted and needs an action.
-    pub fn begin(&mut self, request: Request) -> Action {
+    /// Sends a request that is accepted and needs the cameras.
+    pub fn begin(&mut self, request: Request) -> CameraAction {
         let (reply, action) = self.send(request);
         reply.unwrap();
-        action.unwrap()
+        match action {
+            Some(Action::Cameras(action)) => action,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Sends a request that is accepted and needs work without the cameras.
+    pub fn begin_lasting(&mut self, request: Request) -> LastingAction {
+        let (reply, action) = self.send(request);
+        reply.unwrap();
+        match action {
+            Some(Action::Lasting(action)) => action,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    pub fn lose(&mut self) -> RecoveryId {
+        self.tuning.cameras_lost("a cable").unwrap()
+    }
+
+    /// The cameras are open again with the settings of the current revision.
+    pub fn recover(&mut self, id: RecoveryId) -> Option<CameraAction> {
+        let trial = trial(&self.tuning.current().requested);
+        self.tuning.recovered(id, &trial)
     }
 
     /// Sends a request that must be refused without any effect.
@@ -227,8 +252,12 @@ impl Rig {
         self.accept(Request::Stage(values));
     }
 
-    /// Reports what the hardware does with the settings of a [`Task::Configure`].
-    pub fn configure(&mut self, action: Action, change: impl FnOnce(&mut Trial)) -> Option<Action> {
+    /// Reports what the hardware does with the settings of a [`CameraTask::Configure`].
+    pub fn configure(
+        &mut self,
+        action: CameraAction,
+        change: impl FnOnce(&mut Trial),
+    ) -> Option<CameraAction> {
         let mut trial = trial(&settings_to_write(&action));
         change(&mut trial);
         self.tuning.configured(action.id, Ok(trial))
@@ -249,31 +278,37 @@ impl Rig {
     }
 }
 
-pub fn settings_to_write(action: &Action) -> RequestedSession {
+pub fn settings_to_write(action: &CameraAction) -> RequestedSession {
     match &action.task {
-        Task::Configure(session) => RequestedSession::clone(session),
+        CameraTask::Configure(session) => RequestedSession::clone(session),
         other => panic!("{other:?} instead of new settings"),
     }
 }
 
-pub fn revision_to_store(action: &Action) -> u32 {
+pub fn revision_to_store(action: &CameraAction) -> u32 {
     match &action.task {
-        Task::Commit(revision) => revision.number,
+        CameraTask::Commit(revision) => revision.number,
         other => panic!("{other:?} instead of a commit"),
     }
 }
 
 /// Every method that ends an action, with a successful result.
-pub fn end_every_way(tuning: &mut Tuning, id: ActionId) {
+pub fn end_every_way(tuning: &mut Tuning, action: &Action) {
     let requested = session();
-    assert!(!tuning.drained(id));
-    assert_eq!(tuning.configured(id, Ok(trial(&requested))), None);
-    assert_eq!(tuning.committed(id, Ok(1000)), Committed::Ignored);
-    tuning.resumed(id, Ok(()));
-    tuning.waiting_for_input(id);
-    assert!(!tuning.ready(id, HostNanos(1)));
-    tuning.restart_failed(id, "too late".into());
-    tuning.file_done(id, Ok(requested));
+    match action {
+        Action::Cameras(CameraAction { id, .. }) => {
+            assert_eq!(tuning.configured(*id, Ok(trial(&requested))), None);
+            assert_eq!(tuning.committed(*id, Ok(1000)), Committed::Ignored);
+            tuning.resumed(*id, Ok(()));
+            tuning.waiting_for_input(*id);
+            assert!(!tuning.ready(*id, HostNanos(1)));
+            tuning.restart_failed(*id, "too late".into());
+        }
+        Action::Lasting(LastingAction { id, .. }) => {
+            assert!(!tuning.drained(*id));
+            tuning.file_done(*id, Ok(requested));
+        }
+    }
 }
 
 /// Settings by the name of the camera, for suggestions.

@@ -1,284 +1,23 @@
 //! Who is in control, what state the cameras are in, and when recording is allowed.
 
-use std::fmt;
-
-use cam_recorder_config::{AppliedSession, RequestedSession, TunedValues};
+use cam_recorder_config::{AppliedSession, RequestedSession, Session, TunedValues};
 use cam_recorder_events::{HostNanos, RejectionReason};
-use cam_recorder_model::CameraName;
 
 use crate::{
-    apply::{ApplyReport, ApplyResult, Rejected, Trial, judge},
-    field::{self, CameraField, Field, changes},
-    limits::{FieldError, Limits, check_draft},
+    action::{
+        Action, CameraAction, CameraActionId, CameraTask, Committed, LastingAction,
+        LastingActionId, LastingTask, RecoveryId, Revision,
+    },
+    apply::{ApplyReport, ApplyResult, NotStarted, Rejected, Trial, judge, rounded},
+    command::{Accepted, Command, Handled, Lease, Refusal, RefusalReason, Request},
+    field::{self, Field, changes},
+    limits::{FieldError, Limits, check_draft, check_edit},
     rate::{Conflict, Suggestion, SuggestionKind, check_exposure},
     receipts::{Known, Receipts},
+    status::{CameraState, Operation, OperationState, Phase, Status},
 };
 
-/// Names one stay of a tab in control. An older one is never valid again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Lease(pub u64);
-
-/// Names one [`Action`], so that its late result cannot be taken for that of another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ActionId(u64);
-
-/// What a browser asks for.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Command {
-    /// Take control if nobody has it, or renew it.
-    Claim,
-    /// Take control, whoever has it.
-    TakeOver,
-    /// Anything else needs control and knowledge of the current state.
-    InControl {
-        lease: Lease,
-        /// [`Status::version`] as the browser last saw it.
-        version: u64,
-        request: Request,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Request {
-    /// Give up control. Everything else stays as it is.
-    Release,
-    /// Lock recording out and finish the accepted recordings.
-    Unlock,
-    /// Replace the whole draft.
-    Stage(TunedValues),
-    /// Copy one setting of a camera to all others in the draft.
-    Copy(CameraName, CameraField),
-    /// Give one setting of the draft the value from the session file.
-    Reset(Field),
-    /// Give the draft the applied settings.
-    Discard,
-    UseSuggestion(SuggestionKind),
-    Apply,
-    /// Allow recording again, once the history is fresh.
-    Lock,
-    /// Write the applied settings to the session file.
-    Save,
-    /// Read the session file into the draft.
-    Reload,
-}
-
-impl Request {
-    pub const fn name(&self) -> &'static str {
-        match self {
-            Self::Release => "release",
-            Self::Unlock => "unlock",
-            Self::Stage(_) => "stage",
-            Self::Copy(..) => "copy",
-            Self::Reset(_) => "reset",
-            Self::Discard => "discard",
-            Self::UseSuggestion(_) => "use-suggestion",
-            Self::Apply => "apply",
-            Self::Lock => "lock",
-            Self::Save => "save",
-            Self::Reload => "reload",
-        }
-    }
-}
-
-/// The reply to a command, and what the owner of the cameras has to do now.
-#[derive(Debug)]
-#[must_use = "an action that is not done keeps recording locked out"]
-pub struct Handled {
-    pub reply: Result<Accepted, Refusal>,
-    pub action: Option<Action>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Accepted {
-    pub version: u64,
-    /// The lease for a command that took control.
-    pub lease: Option<Lease>,
-}
-
-/// The command changed nothing.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Refusal {
-    pub reason: RefusalReason,
-    /// The settings that are the reason.
-    pub fields: Vec<FieldError>,
-    pub version: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RefusalReason {
-    /// Another tab is in control. It can be taken over.
-    OtherController,
-    /// The tab is not in control, or not any more.
-    NotInControl,
-    /// The state changed since the browser last saw it.
-    OutdatedVersion,
-    /// A command with the same identifier was different.
-    ReusedOperation,
-    Busy,
-    AlreadyUnlocked,
-    NotUnlocked,
-    /// The cameras stopped and are being opened again.
-    CamerasRecovering,
-    /// The settings of the cameras are not known. An Apply is needed.
-    NotVerified,
-    UnappliedChanges,
-    NothingToApply,
-    InvalidSettings,
-    NoSuggestion,
-    ShuttingDown,
-}
-
-impl fmt::Display for RefusalReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::OtherController => "another browser tab controls the settings",
-            Self::NotInControl => "this browser tab does not control the settings any more",
-            Self::OutdatedVersion => "the settings changed in the meantime, look at them again",
-            Self::ReusedOperation => "another command had the same identifier",
-            Self::Busy => "wait until the last command has finished",
-            Self::AlreadyUnlocked => "the settings are unlocked already",
-            Self::NotUnlocked => "unlock the settings first",
-            Self::CamerasRecovering => "wait until the cameras are back",
-            Self::NotVerified => "apply settings first, those of the cameras are not known",
-            Self::UnappliedChanges => "apply or discard the changes first",
-            Self::NothingToApply => "nothing was changed",
-            Self::InvalidSettings => "the settings cannot be used",
-            Self::NoSuggestion => "there is no such suggestion for these settings",
-            Self::ShuttingDown => "the recorder is stopping",
-        })
-    }
-}
-
-/// Something that the owner of the cameras has to do.
-///
-/// It reports the end with the method that the [`Task`] names. If the cameras stop by
-/// themselves in the meantime, it calls [`Tuning::cameras_lost`] instead and gives the
-/// task up.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Action {
-    pub id: ActionId,
-    pub task: Task,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Task {
-    /// Finish all accepted recordings with their files, then call [`Tuning::drained`].
-    Drain,
-    /// Stop the images, write these settings to all cameras and the board, read
-    /// everything back and call [`Tuning::configured`]. The images stay stopped.
-    ///
-    /// Before anything is stopped, check whether there is enough memory for them.
-    Configure(Box<RequestedSession>),
-    /// Store these settings as a new file in the run directory, start live images with
-    /// them and call [`Tuning::committed`].
-    Commit(Box<Revision>),
-    /// Start live images with the settings of the current revision, which the cameras
-    /// have again, and call [`Tuning::resumed`].
-    Resume,
-    /// Start images with an empty history and forget all requests for recordings. Call
-    /// [`Tuning::ready`] when the history is full and no key is half read, or
-    /// [`Tuning::restart_failed`].
-    Restart,
-    /// Write these settings to the session file and call [`Tuning::file_done`].
-    Save(Box<AppliedSession>),
-    /// Read the session file again and call [`Tuning::file_done`].
-    Reload,
-}
-
-/// What the end of [`Task::Commit`] means.
-#[derive(Clone, Debug, PartialEq)]
-#[must_use = "settings that are not in effect have to be taken back"]
-pub enum Committed {
-    /// The settings are now [`Tuning::current`].
-    InEffect,
-    TakeBack(Action),
-    /// The result came too late to matter.
-    Ignored,
-}
-
-/// Settings that all cameras confirmed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Revision {
-    /// 0 for those from the start of the session.
-    pub number: u32,
-    pub requested: RequestedSession,
-    pub applied: AppliedSession,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileKind {
-    Save,
-    Reload,
-}
-
-/// How far tuning is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    /// Recording is possible.
-    Locked,
-    /// Accepted recordings are being finished.
-    Draining,
-    Unlocked,
-    Applying,
-    /// The history is being filled again, or the cameras are not back yet.
-    Locking,
-}
-
-/// What is known about the settings of the cameras.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CameraState {
-    /// They have the settings of the current revision.
-    Verified,
-    /// An Apply is changing them.
-    Changing,
-    /// They stopped and are being opened again.
-    Recovering,
-    /// They are stopped or have other settings, for this reason. An Apply is needed.
-    Unverified(String),
-}
-
-/// The last command that changed something.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Operation {
-    pub client: String,
-    pub id: String,
-    /// [`Request::name`]
-    pub name: &'static str,
-    pub state: OperationState,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OperationState {
-    Running,
-    Complete,
-    Failed(String),
-    /// The recorder began to stop.
-    Cancelled,
-}
-
-/// Everything that a page shows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Status {
-    /// Rises with every change of anything in here.
-    pub version: u64,
-    pub phase: Phase,
-    pub cameras: CameraState,
-    /// The tab in control, which may be closed already.
-    pub controller: Option<String>,
-    pub revision: u32,
-    /// The settings of the revision, whatever the cameras have at the moment.
-    pub applied: TunedValues,
-    pub draft: TunedValues,
-    /// What the session file says.
-    pub saved: TunedValues,
-    pub has_unapplied_changes: bool,
-    pub has_unsaved_changes: bool,
-    /// Why the draft cannot be applied, as far as it is known.
-    pub conflict: Option<Conflict>,
-    pub waiting_for_input: bool,
-    pub operation: Option<Operation>,
-    pub last_apply: Option<ApplyReport>,
-}
+const STOPPING: &str = "the recorder is stopping";
 
 #[derive(Clone, Debug)]
 enum State {
@@ -286,12 +25,11 @@ enum State {
     Locked {
         since: HostNanos,
     },
-    Draining(ActionId),
+    Draining(LastingActionId),
     Unlocked,
     Applying(Step),
     Locking {
-        /// `None` until the cameras are back.
-        restart: Option<ActionId>,
+        /// Whether an operator locked the settings, or the recorder does this on its own.
         after_tuning: bool,
         waiting_for_input: bool,
     },
@@ -301,17 +39,30 @@ enum State {
 #[derive(Clone, Debug)]
 enum Step {
     Trying {
-        action: ActionId,
+        action: CameraActionId,
         candidate: Box<RequestedSession>,
         /// What the cameras go back to if nothing was changed.
         before: CameraState,
     },
     Committing {
-        action: ActionId,
+        action: CameraActionId,
         revision: Box<Revision>,
     },
-    Restoring(ActionId),
-    Resuming(ActionId),
+    Restoring(CameraActionId),
+    Resuming(CameraActionId),
+}
+
+/// An open action that starts images outside of an Apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Images {
+    Restart(CameraActionId),
+    Resume(CameraActionId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileKind {
+    Save,
+    Reload,
 }
 
 #[derive(Clone, Debug)]
@@ -339,7 +90,9 @@ pub struct Tuning {
     leases: u64,
     actions: u64,
     version: u64,
-    file: Option<(ActionId, FileKind)>,
+    images: Option<Images>,
+    recovery: Option<RecoveryId>,
+    file: Option<(LastingActionId, FileKind)>,
     operation: Option<Operation>,
     last_apply: Option<ApplyReport>,
     receipts: Receipts,
@@ -347,14 +100,16 @@ pub struct Tuning {
 }
 
 impl Tuning {
-    /// Starts with the settings that the cameras confirmed when they were opened.
+    /// Starts with what was read back when the cameras were opened with `requested`. Like
+    /// after a fault, the cameras must have these settings and be able to deliver them.
     ///
     /// Recording is locked out until the returned action is done.
     pub fn new(
         requested: RequestedSession,
-        applied: AppliedSession,
+        trial: &Trial,
         limits: Limits,
-    ) -> (Self, Action) {
+    ) -> Result<(Self, CameraAction), Rejected> {
+        let applied = judge(&requested, trial, &limits)?;
         let mut tuning = Self {
             state: State::Unlocked,
             cameras: CameraState::Verified,
@@ -367,6 +122,8 @@ impl Tuning {
             },
             limits,
             tried: None,
+            images: None,
+            recovery: None,
             controller: None,
             leases: 0,
             actions: 0,
@@ -378,7 +135,7 @@ impl Tuning {
             stopping: false,
         };
         let action = tuning.restart(false);
-        (tuning, action)
+        Ok((tuning, action))
     }
 
     /// The settings with which recordings are described.
@@ -408,6 +165,7 @@ impl Tuning {
         Status {
             version: self.version,
             phase: match self.state {
+                _ if self.stopping => Phase::Stopping,
                 State::Locked { .. } => Phase::Locked,
                 State::Draining(_) => Phase::Draining,
                 State::Unlocked => Phase::Unlocked,
@@ -421,7 +179,8 @@ impl Tuning {
             draft: self.draft.tuned_values(),
             saved: self.saved.tuned_values(),
             has_unapplied_changes: self.has_unapplied_changes(),
-            has_unsaved_changes: !changes(&self.saved, &self.current.applied).is_empty(),
+            has_unsaved_changes: !self.saved.has_same_settings(&self.current.applied),
+            invalid: self.check_draft().err().unwrap_or_default(),
             conflict: self.conflict(),
             waiting_for_input: matches!(
                 self.state,
@@ -449,8 +208,8 @@ impl Tuning {
             None => {}
         }
         let result = match &command {
-            Command::Claim => self.claim(client, false),
-            Command::TakeOver => self.claim(client, true),
+            Command::Claim { version } => self.claim(client, *version, false),
+            Command::TakeOver { version } => self.claim(client, *version, true),
             Command::InControl {
                 lease,
                 version,
@@ -491,6 +250,7 @@ impl Tuning {
     fn claim(
         &mut self,
         client: &str,
+        version: u64,
         take_over: bool,
     ) -> Result<(Option<Lease>, Option<Action>), No> {
         let other = self
@@ -499,6 +259,9 @@ impl Tuning {
             .is_some_and(|tab| tab.client != client);
         if self.stopping {
             return Err(no(RefusalReason::ShuttingDown));
+        }
+        if version != self.version {
+            return Err(no(RefusalReason::OutdatedVersion));
         }
         if other && !take_over {
             return Err(no(RefusalReason::OtherController));
@@ -541,15 +304,20 @@ impl Tuning {
         let action = match request {
             Request::Unlock if unlocked => return Err(no(RefusalReason::AlreadyUnlocked)),
             Request::Unlock => {
-                let action = self.action(Task::Drain);
+                let action = self.lasting(LastingTask::Drain);
                 self.state = State::Draining(action.id);
-                Some(action)
+                Some(Action::Lasting(action))
             }
             _ if !unlocked => return Err(no(RefusalReason::NotUnlocked)),
             Request::Release => None,
             Request::Stage(values) => {
                 self.stage(values)?;
                 None
+            }
+            Request::Copy(camera, _) | Request::Reset(Field::Camera(camera, _))
+                if !self.current.applied.settings().cameras.contains_key(camera) =>
+            {
+                return Err(no(RefusalReason::UnknownCamera));
             }
             Request::Copy(camera, field) => {
                 let mut values = self.draft.tuned_values();
@@ -575,19 +343,19 @@ impl Tuning {
                 self.stage(&values)?;
                 None
             }
-            Request::Apply => Some(self.apply()?),
+            Request::Apply => Some(Action::Cameras(self.apply()?)),
             Request::Lock => {
                 self.require_verified()?;
                 self.require_no_changes()?;
-                Some(self.restart(true))
+                Some(Action::Cameras(self.restart(true)))
             }
             Request::Save => {
                 self.require_no_changes()?;
-                Some(self.use_file(FileKind::Save))
+                Some(Action::Lasting(self.use_file(FileKind::Save)))
             }
             Request::Reload => {
                 self.require_no_changes()?;
-                Some(self.use_file(FileKind::Reload))
+                Some(Action::Lasting(self.use_file(FileKind::Reload)))
             }
         };
         let is_running = action.is_some() && *request != Request::Lock;
@@ -605,12 +373,19 @@ impl Tuning {
     }
 
     fn stage(&mut self, values: &TunedValues) -> Result<(), No> {
-        self.draft = check_draft(&self.current.applied, values, &self.limits)
+        let now = self.draft.tuned_values();
+        self.draft = check_edit(&self.current.applied, &now, values, &self.limits)
             .map_err(|fields| (RefusalReason::InvalidSettings, fields))?;
         Ok(())
     }
 
-    fn apply(&mut self) -> Result<Action, No> {
+    /// The values of a draft from the session file were not compared with the ranges yet.
+    fn check_draft(&self) -> Result<(), Vec<FieldError>> {
+        let values = self.draft.tuned_values();
+        check_draft(&self.current.applied, &values, &self.limits).map(drop)
+    }
+
+    fn apply(&mut self) -> Result<CameraAction, No> {
         let verified = self.cameras == CameraState::Verified;
         if self.cameras == CameraState::Recovering {
             return Err(no(RefusalReason::CamerasRecovering));
@@ -618,10 +393,8 @@ impl Tuning {
         if verified && !self.has_unapplied_changes() {
             return Err(no(RefusalReason::NothingToApply));
         }
-        // A draft from the session file was not compared with the ranges yet.
         let invalid = |fields| (RefusalReason::InvalidSettings, fields);
-        let values = self.draft.tuned_values();
-        check_draft(&self.current.applied, &values, &self.limits).map_err(invalid)?;
+        self.check_draft().map_err(invalid)?;
         check_exposure(self.draft.settings(), &self.limits)
             .map_err(|conflict| invalid(conflict.errors))?;
 
@@ -630,7 +403,7 @@ impl Tuning {
             changes: changes(&self.current.applied, &candidate),
             result: ApplyResult::Running,
         });
-        let action = self.action(Task::Configure(candidate.clone()));
+        let action = self.with_cameras(CameraTask::Configure(candidate.clone()));
         self.state = State::Applying(Step::Trying {
             action: action.id,
             candidate,
@@ -640,7 +413,7 @@ impl Tuning {
     }
 
     /// All accepted recordings are finished. Returns whether this unlocked the settings.
-    pub fn drained(&mut self, id: ActionId) -> bool {
+    pub fn drained(&mut self, id: LastingActionId) -> bool {
         let State::Draining(action) = self.state else {
             return false;
         };
@@ -653,10 +426,12 @@ impl Tuning {
         true
     }
 
-    /// The end of [`Task::Configure`]. An error means that nothing was stopped or changed,
-    /// for example because there is too little memory. If a camera refused something, the
-    /// [`Trial`] says so.
-    pub fn configured(&mut self, id: ActionId, trial: Result<Trial, String>) -> Option<Action> {
+    /// The end of [`CameraTask::Configure`].
+    pub fn configured(
+        &mut self,
+        id: CameraActionId,
+        trial: Result<Trial, NotStarted>,
+    ) -> Option<CameraAction> {
         let State::Applying(step) = &self.state else {
             return None;
         };
@@ -666,19 +441,19 @@ impl Tuning {
                 candidate,
                 before,
             } if *action == id => match trial {
-                Err(reason) => {
+                Err(NotStarted(reason)) => {
                     self.cameras = before.clone();
                     self.state = State::Unlocked;
                     self.fail_apply(ApplyResult::NotStarted(reason));
                     None
                 }
                 Ok(_) if self.stopping => {
-                    self.cannot_verify("the recorder is stopping".to_owned());
-                    self.finish_operation(OperationState::Cancelled);
+                    self.cannot_verify(STOPPING.to_owned());
                     None
                 }
                 Ok(trial) => {
                     let candidate = RequestedSession::clone(candidate);
+                    self.images = None;
                     match judge(&candidate, &trial, &self.limits) {
                         Ok(applied) => Some(self.commit(candidate, applied)),
                         Err(rejected) => {
@@ -691,13 +466,17 @@ impl Tuning {
                 }
             },
             Step::Restoring(action) if *action == id => {
-                match trial.and_then(|trial| self.check_current(&trial)) {
+                let result = match trial {
+                    Ok(trial) => self.check_current(&trial),
+                    Err(NotStarted(reason)) => Err(reason),
+                };
+                match result {
                     Ok(()) if self.stopping => {
-                        self.cannot_verify("the recorder is stopping".to_owned());
+                        self.cannot_verify(STOPPING.to_owned());
                         None
                     }
                     Ok(()) => {
-                        let action = self.action(Task::Resume);
+                        let action = self.with_cameras(CameraTask::Resume);
                         self.state = State::Applying(Step::Resuming(action.id));
                         Some(action)
                     }
@@ -713,13 +492,13 @@ impl Tuning {
         next
     }
 
-    fn commit(&mut self, requested: RequestedSession, applied: AppliedSession) -> Action {
+    fn commit(&mut self, requested: RequestedSession, applied: AppliedSession) -> CameraAction {
         let revision = Box::new(Revision {
             number: self.current.number.saturating_add(1),
             requested,
             applied,
         });
-        let action = self.action(Task::Commit(revision.clone()));
+        let action = self.with_cameras(CameraTask::Commit(revision.clone()));
         self.state = State::Applying(Step::Committing {
             action: action.id,
             revision,
@@ -727,9 +506,9 @@ impl Tuning {
         action
     }
 
-    /// The end of [`Task::Commit`], with the number of the file that was stored. It is
+    /// The end of [`CameraTask::Commit`], with the number of the file that was stored. It is
     /// higher than requested if that one was taken.
-    pub fn committed(&mut self, id: ActionId, stored: Result<u32, String>) -> Committed {
+    pub fn committed(&mut self, id: CameraActionId, stored: Result<u32, String>) -> Committed {
         let State::Applying(step) = &self.state else {
             return Committed::Ignored;
         };
@@ -755,7 +534,10 @@ impl Tuning {
                 self.draft = self.unchanged_draft();
                 self.tried = None;
                 self.state = State::Unlocked;
-                self.end_apply(ApplyResult::Applied { revision: number });
+                self.end_apply(ApplyResult::Applied {
+                    revision: number,
+                    rounded: rounded(&self.current.requested, &self.current.applied),
+                });
                 self.finish_operation(OperationState::Complete);
                 Committed::InEffect
             }
@@ -770,55 +552,56 @@ impl Tuning {
     }
 
     /// Gives the cameras the settings of the current revision again.
-    fn restore(&mut self) -> Option<Action> {
+    fn restore(&mut self) -> Option<CameraAction> {
         if self.stopping {
-            self.cannot_verify("the recorder is stopping".to_owned());
+            self.cannot_verify(STOPPING.to_owned());
             return None;
         }
-        let action = self.action(Task::Configure(Box::new(self.current.requested.clone())));
+        let action = self.with_cameras(CameraTask::Configure(Box::new(
+            self.current.requested.clone(),
+        )));
         self.state = State::Applying(Step::Restoring(action.id));
         Some(action)
     }
 
-    /// The end of [`Task::Resume`].
-    pub fn resumed(&mut self, id: ActionId, result: Result<(), String>) {
-        let is_current = matches!(
-            &self.state,
-            State::Applying(Step::Resuming(action)) if *action == id
-        );
-        if !is_current {
+    /// The end of [`CameraTask::Resume`].
+    pub fn resumed(&mut self, id: CameraActionId, result: Result<(), String>) {
+        if matches!(self.state, State::Applying(Step::Resuming(action)) if action == id) {
+            self.state = State::Unlocked;
+        } else if self.images == Some(Images::Resume(id)) {
+            self.images = None;
+        } else {
             return;
         }
         self.version += 1;
-        match result {
-            Ok(()) => {
-                self.cameras = CameraState::Verified;
-                self.state = State::Unlocked;
-            }
-            Err(reason) => self.cannot_verify(reason),
-        }
+        self.cameras = match result {
+            Ok(()) => CameraState::Verified,
+            Err(reason) => CameraState::Unverified(reason),
+        };
     }
 
     /// The input is all that is missing before recording is allowed again.
-    pub fn waiting_for_input(&mut self, id: ActionId) {
-        if let State::Locking {
-            restart: Some(action),
-            waiting_for_input: waiting @ false,
-            ..
-        } = &mut self.state
-            && *action == id
+    pub fn waiting_for_input(&mut self, id: CameraActionId) {
+        if self.images == Some(Images::Restart(id))
+            && let State::Locking {
+                waiting_for_input: waiting @ false,
+                ..
+            } = &mut self.state
         {
             *waiting = true;
             self.version += 1;
         }
     }
 
-    /// The end of [`Task::Restart`]: the history holds only images from after it began.
-    /// Returns whether recording is allowed from `now` on.
-    pub fn ready(&mut self, id: ActionId, now: HostNanos) -> bool {
-        let is_current =
-            matches!(self.state, State::Locking { restart: Some(action), .. } if action == id);
-        if !is_current || self.cameras != CameraState::Verified {
+    /// The end of [`CameraTask::Restart`]: the history holds only images from after it
+    /// began. Returns whether recording is allowed from `now` on.
+    pub fn ready(&mut self, id: CameraActionId, now: HostNanos) -> bool {
+        if self.images != Some(Images::Restart(id)) {
+            return false;
+        }
+        self.images = None;
+        // The operator can have unlocked the settings in the meantime.
+        if !matches!(self.state, State::Locking { .. }) || self.cameras != CameraState::Verified {
             return false;
         }
         self.state = State::Locked { since: now };
@@ -826,16 +609,38 @@ impl Tuning {
         true
     }
 
-    /// [`Task::Restart`] failed. The operator can apply settings again.
-    pub fn restart_failed(&mut self, id: ActionId, reason: String) {
-        if matches!(self.state, State::Locking { restart: Some(action), .. } if action == id) {
-            self.cannot_verify(reason);
-            self.version += 1;
+    /// [`CameraTask::Restart`] failed.
+    ///
+    /// If an operator locked the settings, they are unlocked again and can be applied.
+    /// Otherwise the recorder keeps waiting for its cameras, and the next recovery starts
+    /// the images again: call [`Self::cameras_lost`] and try to open the cameras.
+    pub fn restart_failed(&mut self, id: CameraActionId, reason: String) {
+        if self.images != Some(Images::Restart(id)) {
+            return;
+        }
+        self.images = None;
+        self.version += 1;
+        let cameras = CameraState::Unverified(reason);
+        match &mut self.state {
+            // The new settings can still be refused before anything is changed.
+            State::Applying(Step::Trying { before, .. }) => *before = cameras,
+            state => {
+                if matches!(
+                    state,
+                    State::Locking {
+                        after_tuning: true,
+                        ..
+                    }
+                ) {
+                    *state = State::Unlocked;
+                }
+                self.cameras = cameras;
+            }
         }
     }
 
-    /// The end of [`Task::Save`] or [`Task::Reload`], with what the file says now.
-    pub fn file_done(&mut self, id: ActionId, result: Result<RequestedSession, String>) {
+    /// The end of [`LastingTask::Save`] or [`LastingTask::Reload`], with what the file says now.
+    pub fn file_done(&mut self, id: LastingActionId, result: Result<RequestedSession, String>) {
         let Some((_, kind)) = self.file.take_if(|(action, _)| *action == id) else {
             return;
         };
@@ -858,27 +663,22 @@ impl Tuning {
         });
     }
 
-    /// The cameras stopped by themselves or their images cannot be trusted. The owner now
-    /// opens them again with [`Self::current`] and calls [`Self::recovered`].
+    /// The cameras stopped by themselves or their images cannot be trusted.
     ///
-    /// It must have given up every action that concerns the cameras.
-    pub fn cameras_lost(&mut self, reason: &str) {
+    /// The owner gives up its [`CameraAction`], opens the cameras again with the settings
+    /// of [`Self::current`], and reports with the returned identifier. If that fails, or
+    /// if another fault comes first, it calls this again for the next attempt. A stopping
+    /// recorder does not need its cameras any more.
+    pub fn cameras_lost(&mut self, reason: &str) -> Option<RecoveryId> {
         self.version += 1;
+        self.images = None;
+        let is_locking = |after_tuning| State::Locking {
+            after_tuning,
+            waiting_for_input: false,
+        };
         match &self.state {
-            State::Locked { .. } => {
-                self.state = State::Locking {
-                    restart: None,
-                    after_tuning: false,
-                    waiting_for_input: false,
-                };
-            }
-            State::Locking { after_tuning, .. } => {
-                self.state = State::Locking {
-                    restart: None,
-                    after_tuning: *after_tuning,
-                    waiting_for_input: false,
-                };
-            }
+            State::Locked { .. } => self.state = is_locking(false),
+            State::Locking { after_tuning, .. } => self.state = is_locking(*after_tuning),
             State::Applying(step) => {
                 let failed_before = matches!(step, Step::Restoring(_) | Step::Resuming(_));
                 self.state = State::Unlocked;
@@ -888,30 +688,33 @@ impl Tuning {
             }
             State::Draining(_) | State::Unlocked => {}
         }
-        self.cameras = CameraState::Recovering;
+        if self.stopping {
+            self.recovery = None;
+            self.cameras = CameraState::Unverified(reason.to_owned());
+        } else {
+            self.recovery = Some(RecoveryId(self.next_number()));
+            self.cameras = CameraState::Recovering;
+        }
+        self.recovery
     }
 
-    /// The cameras were opened again with [`Self::current`], or the owner gave up trying.
-    ///
-    /// While the settings are unlocked, live images must run already. Otherwise the
-    /// returned action starts images with a fresh history.
-    pub fn recovered(&mut self, trial: Result<Trial, String>) -> Option<Action> {
-        if self.cameras != CameraState::Recovering {
-            return None;
-        }
+    /// The end of one attempt to open the cameras again, with what was read back. The
+    /// images are still stopped, and the returned action starts them.
+    pub fn recovered(&mut self, id: RecoveryId, trial: &Trial) -> Option<CameraAction> {
+        self.recovery.take_if(|recovery| *recovery == id)?;
         self.version += 1;
-        let result = trial.and_then(|trial| self.check_current(&trial));
-        if let Err(reason) = result {
+        if let Err(reason) = self.check_current(trial) {
             self.cameras = CameraState::Unverified(reason);
             return None;
         }
-        self.cameras = CameraState::Verified;
-        match self.state {
-            State::Locking { after_tuning, .. } if !self.stopping => {
-                Some(self.restart(after_tuning))
-            }
-            _ => None,
+        if let State::Locking { after_tuning, .. } = self.state {
+            self.cameras = CameraState::Verified;
+            return Some(self.restart(after_tuning));
         }
+        // The cameras are not back before they send images.
+        let action = self.with_cameras(CameraTask::Resume);
+        self.images = Some(Images::Resume(action.id));
+        Some(action)
     }
 
     /// The recorder stops. From now on no recording may start and no command is accepted.
@@ -919,10 +722,13 @@ impl Tuning {
     pub fn stop(&mut self) {
         self.stopping = true;
         self.version += 1;
-        match &mut self.state {
-            State::Draining(_) => self.finish_operation(OperationState::Cancelled),
-            State::Locking { restart, .. } => *restart = None,
-            _ => {}
+        self.images = None;
+        self.recovery = None;
+        if matches!(self.state, State::Draining(_) | State::Applying(_)) {
+            self.finish_operation(OperationState::Cancelled);
+        }
+        if let State::Applying(Step::Trying { .. } | Step::Committing { .. }) = self.state {
+            self.end_apply(ApplyResult::Cancelled);
         }
     }
 
@@ -930,45 +736,52 @@ impl Tuning {
     fn check_current(&self, trial: &Trial) -> Result<(), String> {
         let applied = judge(&self.current.requested, trial, &self.limits)
             .map_err(|rejected| rejected.to_string())?;
-        if applied.canonical_json() == self.current.applied.canonical_json() {
+        if applied.has_same_settings(&self.current.applied) {
             return Ok(());
         }
-        let changed: Vec<String> = changes(&self.current.applied, &applied)
-            .iter()
-            .map(ToString::to_string)
-            .collect();
         Err(format!(
             "the cameras do not have the settings of revision {} again: {}",
             self.current.number,
-            changed.join(", ")
+            differences(&self.current.applied, &applied).join(", ")
         ))
     }
 
-    fn restart(&mut self, after_tuning: bool) -> Action {
-        let action = self.action(Task::Restart);
+    fn restart(&mut self, after_tuning: bool) -> CameraAction {
+        let action = self.with_cameras(CameraTask::Restart);
+        self.images = Some(Images::Restart(action.id));
         self.state = State::Locking {
-            restart: Some(action.id),
             after_tuning,
             waiting_for_input: false,
         };
         action
     }
 
-    fn use_file(&mut self, kind: FileKind) -> Action {
-        let action = self.action(match kind {
-            FileKind::Save => Task::Save(Box::new(self.current.applied.clone())),
-            FileKind::Reload => Task::Reload,
+    fn use_file(&mut self, kind: FileKind) -> LastingAction {
+        let action = self.lasting(match kind {
+            FileKind::Save => LastingTask::Save(Box::new(self.current.applied.clone())),
+            FileKind::Reload => LastingTask::Reload,
         });
         self.file = Some((action.id, kind));
         action
     }
 
-    fn action(&mut self, task: Task) -> Action {
-        self.actions += 1;
-        Action {
-            id: ActionId(self.actions),
+    fn with_cameras(&mut self, task: CameraTask) -> CameraAction {
+        CameraAction {
+            id: CameraActionId(self.next_number()),
             task,
         }
+    }
+
+    fn lasting(&mut self, task: LastingTask) -> LastingAction {
+        LastingAction {
+            id: LastingActionId(self.next_number()),
+            task,
+        }
+    }
+
+    fn next_number(&mut self) -> u64 {
+        self.actions += 1;
+        self.actions
     }
 
     fn cannot_verify(&mut self, reason: String) {
@@ -988,8 +801,13 @@ impl Tuning {
     }
 
     fn finish_operation(&mut self, state: OperationState) {
+        // While the recorder stops, a result can still come after the operation was
+        // cancelled. Then the result is what counts.
         if let Some(operation) = &mut self.operation
-            && operation.state == OperationState::Running
+            && matches!(
+                operation.state,
+                OperationState::Running | OperationState::Cancelled
+            )
         {
             operation.state = state;
         }
@@ -1050,35 +868,16 @@ fn draft_of(applied: &AppliedSession, requested: &RequestedSession) -> Requested
         .unwrap_or_else(|_| requested.clone())
 }
 
-impl fmt::Display for Rejected {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use crate::CameraOutcome as Outcome;
-        let mut reasons: Vec<String> = Vec::new();
-        for (name, outcome) in &self.cameras {
-            match outcome {
-                Outcome::Confirmed => {}
-                Outcome::Differs(errors) => reasons.extend(errors.iter().map(ToString::to_string)),
-                Outcome::Failed(error) => reasons.push(format!("{name}: {error}")),
-                Outcome::NotReached => reasons.push(format!("{name} was not set")),
+/// The keys with different values, which include those that cannot be tuned.
+fn differences(before: &Session, after: &Session) -> Vec<String> {
+    let after = after.tables();
+    let mut keys = Vec::new();
+    for (table, values) in before.tables() {
+        for (key, value) in values {
+            if after[table].get(key) != Some(&value) {
+                keys.push(format!("{table}.{key}"));
             }
         }
-        reasons.extend(self.problem.clone());
-        reasons.extend(self.conflict.errors.iter().map(ToString::to_string));
-        f.write_str(&reasons.join("; "))
     }
-}
-
-impl fmt::Display for ApplyResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Running => f.write_str("the settings are being applied"),
-            Self::Applied { revision } => write!(f, "applied as revision {revision}"),
-            Self::NotStarted(reason) => write!(f, "nothing was changed: {reason}"),
-            Self::Rejected(rejected) => rejected.fmt(f),
-            Self::NotCommitted(reason) => {
-                write!(f, "the settings could not be put into effect: {reason}")
-            }
-            Self::CamerasLost(reason) => write!(f, "the cameras stopped: {reason}"),
-        }
-    }
+    keys
 }

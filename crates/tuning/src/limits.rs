@@ -219,6 +219,17 @@ pub fn check_draft(
     values: &TunedValues,
     limits: &Limits,
 ) -> Result<RequestedSession, Vec<FieldError>> {
+    check_edit(applied, &applied.tuned_values(), values, limits)
+}
+
+/// Checks the values that differ from those `now`, which the operator is editing. So
+/// two wrong ones can be corrected one after the other.
+pub(crate) fn check_edit(
+    applied: &AppliedSession,
+    now: &TunedValues,
+    values: &TunedValues,
+    limits: &Limits,
+) -> Result<RequestedSession, Vec<FieldError>> {
     let checked = applied.with_tuned_values(values);
     let mut errors: Vec<FieldError> = Vec::new();
     let broken = match &checked {
@@ -227,7 +238,6 @@ pub fn check_draft(
     };
     errors.extend(broken.iter().cloned().map(FieldError::from));
 
-    let now = applied.tuned_values();
     let mut found = Vec::new();
     let mut check = |field: Field, value: f64, now: f64, range: &SettingRange| {
         if value != now && !range.contains(value) {
@@ -271,7 +281,7 @@ pub fn check_draft(
     }
     for (name, ranges) in &limits.cameras {
         let region = |values: &TunedValues| Some(values.cameras.get(name)?.readout_region);
-        if let Some(wanted) = region(values).filter(|wanted| Some(*wanted) != region(&now)) {
+        if let Some(wanted) = region(values).filter(|wanted| Some(*wanted) != region(now)) {
             found.extend(region::check(*name, wanted, ranges));
         }
     }
@@ -286,7 +296,10 @@ pub fn check_draft(
         found.push(FieldError::new(Field::PixelFormat, problem));
     }
     // The rule of the session file explains the same value better.
-    found.retain(|error| errors.iter().all(|known| known.field != error.field));
+    found.retain(|error| {
+        let is_known = |known: &FieldError| error.field.starts_with(&known.field);
+        !errors.iter().any(is_known)
+    });
     errors.extend(found);
     match checked {
         Ok(session) if errors.is_empty() => Ok(session),

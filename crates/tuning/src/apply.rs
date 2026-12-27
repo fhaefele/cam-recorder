@@ -1,22 +1,47 @@
 //! What an Apply did to the cameras, and whether the result can be used.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use cam_recorder_config::{AppliedSession, CameraReadback, Readback, RequestedSession};
 use cam_recorder_model::CameraName;
 
 use crate::{
-    field::{CameraField, Field},
-    limits::{FieldError, Limits, Problem, SettingRange},
-    rate::{CameraSpeed, Conflict, check_rate},
+    field::{CameraField, Field, changes},
+    limits::{CameraRanges, FieldError, Limits, Problem, SettingRange},
+    rate::{CameraSpeed, Conflict, check_exposure, check_rate},
 };
 
-/// A number may differ by this share if the camera names no step for it.
-const TOLERANCE: f64 = 0.001;
+/// How far the board may be from a requested rate or pulse width, as a share of it.
+const BOARD_SHARE: f64 = 0.001;
+/// The board counts pulse widths in steps of 0.0032 us.
+const PULSE_WIDTH_STEP_US: f64 = 0.0032;
+
+/// The step in which the measured cameras round a value, or a little more. It holds
+/// for a camera that names no step itself.
+///
+/// If a camera is further away, it did something else than rounding.
+const fn usual_step(field: CameraField) -> f64 {
+    match field {
+        CameraField::ExposureTime => 1.0,
+        // The step is that of the factor, so in dB it depends on the gain.
+        CameraField::Gain => 0.001,
+        CameraField::BlackLevel => 0.0625,
+        CameraField::Gamma => 0.0001,
+        // These have to be exact.
+        CameraField::ReadoutRegion
+        | CameraField::ReverseHorizontal
+        | CameraField::ReverseVertical
+        | CameraField::Orientation => 0.0,
+    }
+}
 
 /// What was read back after settings were written to all cameras and to the board.
 ///
-/// It must come from the hardware. A value that was only written does not count.
+/// It must come from the hardware. A value that was only written does not count. If
+/// anything was stopped or written, there is a trial, however it ended.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trial {
     pub trigger: Result<TriggerReadback, String>,
@@ -26,6 +51,25 @@ pub struct Trial {
     /// if it is known.
     pub board_hz: Option<f64>,
 }
+
+impl Trial {
+    /// Nothing could be read back, for this reason.
+    pub fn unknown(reason: impl Into<String>) -> Self {
+        Self {
+            trigger: Err(reason.into()),
+            cameras: BTreeMap::new(),
+            board_hz: None,
+        }
+    }
+}
+
+/// Nothing was stopped or written, and the cameras still run as before. The reason is
+/// for example that there is too little memory for the new settings.
+///
+/// This is no error like others: after the first change of anything only a [`Trial`]
+/// says what the cameras have now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotStarted(pub String);
 
 /// What the board reports about its frame triggers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,10 +152,24 @@ pub fn judge(
             return Err(rejected);
         }
     };
-    let rate = settings.hardware.frame_rate_hz;
-    if !is_close(rate, trigger.frame_rate_hz, limits.frame_rate_hz.step) {
-        let error = differs(Field::FrameRate, rate, trigger.frame_rate_hz);
-        rejected.problem = Some(error.to_string());
+    let wanted = &settings.hardware;
+    for (field, wanted, reported, step) in [
+        (
+            "hardware.frame_rate_hz",
+            wanted.frame_rate_hz,
+            trigger.frame_rate_hz,
+            0.0,
+        ),
+        (
+            "hardware.pulse_width_us",
+            wanted.pulse_width_us,
+            trigger.pulse_width_us,
+            PULSE_WIDTH_STEP_US,
+        ),
+    ] {
+        if !is_close(wanted, reported, step.max(wanted.abs() * BOARD_SHARE)) {
+            rejected.problem = Some(differs(field, wanted, reported).to_string());
+        }
     }
     let confirmed = rejected
         .cameras
@@ -145,7 +203,10 @@ pub fn judge(
         .iter()
         .map(|(name, report)| (*name, report.speed))
         .collect();
-    match check_rate(applied.settings(), &speeds, trial.board_hz, limits) {
+    // The values that were read back can be a little longer than the requested ones.
+    let fits = check_exposure(applied.settings(), limits)
+        .and_then(|()| check_rate(applied.settings(), &speeds, trial.board_hz, limits));
+    match fits {
         Ok(()) => Ok(applied),
         Err(conflict) => {
             rejected.conflict = conflict;
@@ -194,7 +255,8 @@ fn differences(
         }
     }
     let ranges = limits.cameras.get(&camera);
-    let step = |range: fn(&crate::CameraRanges) -> &SettingRange| range(ranges?).step;
+    let step =
+        |range: fn(&CameraRanges) -> &SettingRange| range(ranges?).step.filter(|step| *step > 0.0);
     for (name, wanted, reported, step) in [
         (
             CameraField::ExposureTime,
@@ -221,20 +283,24 @@ fn differences(
             step(|ranges| &ranges.gamma),
         ),
     ] {
-        if !is_close(wanted, reported, step) {
+        if !is_close(wanted, reported, step.unwrap_or(usual_step(name))) {
             errors.push(differs(field(name), wanted, reported));
         }
     }
     errors
 }
 
-/// Whether a camera can have rounded `wanted` to `reported`.
-fn is_close(wanted: f64, reported: f64, step: Option<f64>) -> bool {
-    let allowed = step.unwrap_or(0.0).max(wanted.abs() * TOLERANCE);
-    (wanted - reported).abs() <= allowed
+/// Whether `wanted` can have been rounded to `reported`. Without a number it cannot.
+fn is_close(wanted: f64, reported: f64, step: f64) -> bool {
+    let noise = wanted.abs() * 1e-9;
+    (wanted - reported).abs() <= step + noise
 }
 
-fn differs(field: Field, requested: impl ToString, reported: impl ToString) -> FieldError {
+fn differs(
+    field: impl fmt::Display,
+    requested: impl ToString,
+    reported: impl ToString,
+) -> FieldError {
     FieldError::new(
         field,
         Problem::Differs {
@@ -242,6 +308,18 @@ fn differs(field: Field, requested: impl ToString, reported: impl ToString) -> F
             reported: reported.to_string(),
         },
     )
+}
+
+/// The settings that the hardware rounded, with what was requested and what it has.
+pub(crate) fn rounded(requested: &RequestedSession, applied: &AppliedSession) -> Vec<FieldError> {
+    let (before, after) = (requested.tables(), applied.tables());
+    changes(requested, applied)
+        .into_iter()
+        .map(|field| {
+            let (table, key) = field.table_and_key();
+            differs(field, &before[table][key], &after[table][key])
+        })
+        .collect()
 }
 
 /// The last Apply, for the operator.
@@ -257,7 +335,12 @@ pub enum ApplyResult {
     /// The cameras are still being changed.
     Running,
     /// The settings are in effect as this revision.
-    Applied { revision: u32 },
+    Applied {
+        revision: u32,
+        /// Every setting that the cameras or the board rounded. If the value is the one
+        /// from before, the operator sees here that the change had no effect.
+        rounded: Vec<FieldError>,
+    },
     /// Nothing was changed, because of this problem.
     NotStarted(String),
     /// The cameras did not take the settings or cannot deliver them.
@@ -266,4 +349,41 @@ pub enum ApplyResult {
     NotCommitted(String),
     /// The cameras stopped in the middle.
     CamerasLost(String),
+    /// The recorder began to stop in the middle.
+    Cancelled,
+}
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut reasons: Vec<String> = Vec::new();
+        for (name, outcome) in &self.cameras {
+            match outcome {
+                CameraOutcome::Confirmed => {}
+                CameraOutcome::Differs(errors) => {
+                    reasons.extend(errors.iter().map(ToString::to_string))
+                }
+                CameraOutcome::Failed(error) => reasons.push(format!("{name}: {error}")),
+                CameraOutcome::NotReached => reasons.push(format!("{name} was not set")),
+            }
+        }
+        reasons.extend(self.problem.clone());
+        reasons.extend(self.conflict.errors.iter().map(ToString::to_string));
+        f.write_str(&reasons.join("; "))
+    }
+}
+
+impl fmt::Display for ApplyResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Running => f.write_str("the settings are being applied"),
+            Self::Applied { revision, .. } => write!(f, "applied as revision {revision}"),
+            Self::NotStarted(reason) => write!(f, "nothing was changed: {reason}"),
+            Self::Rejected(rejected) => rejected.fmt(f),
+            Self::NotCommitted(reason) => {
+                write!(f, "the settings could not be put into effect: {reason}")
+            }
+            Self::CamerasLost(reason) => write!(f, "the cameras stopped: {reason}"),
+            Self::Cancelled => f.write_str("the recorder began to stop"),
+        }
+    }
 }
