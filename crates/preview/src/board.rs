@@ -257,18 +257,21 @@ impl Board {
         read(&state.page)
     }
 
+    /// Returns the version of the state that has these settings.
     pub(crate) fn set_display(
         &self,
         camera: CameraName,
         fields: Map<String, Value>,
         settings: Settings,
-    ) {
+    ) -> u64 {
         let mut state = self.lock();
         state.page.display.insert(camera, fields);
         state.page.settings.insert(camera, settings);
         state.page.version += 1;
+        let version = state.page.version;
         drop(state);
         self.changed.notify_all();
+        version
     }
 
     // ---- The end ----

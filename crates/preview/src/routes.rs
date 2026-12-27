@@ -204,8 +204,8 @@ impl Routes {
         let settings = Display::from_json(text);
         let settings = settings.map_err(|error| Problem::Refused(error.to_string()))?;
         let fields = serde_json::from_str(text).map_err(|_| "invalid display settings")?;
-        self.board.set_display(camera, fields, settings);
-        Ok(Response::json(&json!({})))
+        let version = self.board.set_display(camera, fields, settings);
+        Ok(Response::json(&json!({ "version": version })))
     }
 
     fn crop(&self, text: &str) -> Result<Crop> {
