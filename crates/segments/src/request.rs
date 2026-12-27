@@ -61,6 +61,8 @@ impl std::error::Error for UnknownTicket {}
 pub enum Obstacle {
     /// The session has begun to stop since the request was admitted.
     ShuttingDown,
+    /// Admission closed for camera tuning before the boundary was committed.
+    Tuning,
     /// The queued groups could not be observed, or not in time.
     BoundaryUnavailable,
     /// The text says why there is no file name.
@@ -71,6 +73,7 @@ impl Obstacle {
     pub(crate) fn into_reason(self) -> (RejectionReason, Option<String>) {
         match self {
             Self::ShuttingDown => (RejectionReason::ShuttingDown, None),
+            Self::Tuning => (RejectionReason::Tuning, None),
             Self::BoundaryUnavailable => (RejectionReason::BoundaryUnavailable, None),
             Self::FilenameUnavailable(error) => (RejectionReason::FilenameUnavailable, Some(error)),
         }
