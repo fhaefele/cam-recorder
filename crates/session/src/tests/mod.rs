@@ -4,3 +4,4 @@ mod bench;
 mod camera;
 mod cases;
 mod random;
+mod snapshots;

@@ -11,6 +11,7 @@ use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos, Opened, ReleaseRe
 use cam_recorder_camera_supervisor::{
     CameraProcess, CleanUpEnd, End, Exit, Failure, LaunchId, Outputs,
 };
+use cam_recorder_config::AppliedSession;
 use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, ErrorType, Event, EventBody, HostNanos,
     SessionLog,
@@ -23,7 +24,7 @@ use crate::{
     core::{
         CameraOrder, Closed, Core, Disposition, Effect, Outcome, Problem, faults::lost_delivery,
     },
-    files::{Files, FilesAnswer, FilesOrder},
+    files::{Files, FilesAnswer, FilesOrder, PendingSnapshot},
     plan::{Plan, PlanError},
     writers::{WriterAnswer, Writers, message},
 };
@@ -218,6 +219,30 @@ impl<S: EventSink> Session<S> {
             self.core.retry(reason, now());
         }
         self.perform(None);
+    }
+
+    /// Queue the effective settings for a candidate revision while images are
+    /// stopped. Keep servicing the session and poll the returned handle until
+    /// completion. Abandon the handle on stop or loss of the camera action.
+    pub fn save_snapshot(
+        &mut self,
+        revision: u32,
+        applied: AppliedSession,
+        limit: Duration,
+    ) -> Result<PendingSnapshot, String> {
+        if self.disposition() == Disposition::Stopping {
+            return Err("the session is stopping".into());
+        }
+        if u64::from(revision) <= self.core.plan.revision.number {
+            return Err("the settings revision must increase".into());
+        }
+        if limit.is_zero() {
+            return Err("the settings snapshot needs a positive time limit".into());
+        }
+        let deadline = Instant::now()
+            .checked_add(limit)
+            .ok_or("the settings snapshot deadline is out of range")?;
+        self.files.save_snapshot(revision, applied, deadline)
     }
 
     /// For starting optional services and forwarding camera output between captures.
