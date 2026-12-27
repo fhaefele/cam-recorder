@@ -112,6 +112,17 @@ fn a_stretch_of_late_images_is_uncertain_and_ends() {
     expect([&STEADY, late], -1, ["0 1 2 3 4 5", "0 1 ? ? ? 5"]);
 }
 
+/// Neither do the images before it have enough others behind them.
+#[test]
+fn a_late_image_near_the_start_leaves_the_others_known() {
+    let every = times(200.0, (0..12).map(f64::from));
+    let mut late = every.clone();
+    late[3] += 1.6;
+    let alignment = align(200.0, &cameras([&every, &late])).unwrap();
+    assert_eq!(shown(&alignment, 1), "0 1 2 ? 4 5 6 7 8 9 10 11");
+    assert_eq!(alignment.first_trigger_relative(), Some(-1));
+}
+
 /// Images 2 and 3 arrive when images 3 and 4 are expected.
 #[test]
 fn images_that_are_late_by_a_whole_period_are_not_shown_at_the_next_pulse() {

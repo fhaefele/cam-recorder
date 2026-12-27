@@ -10,8 +10,8 @@ const USUAL_WAVER_NS: f64 = 150_000.0;
 /// The most frames that prove the first one of them. They can then be 0.15 periods
 /// away from it.
 const LONGEST_PROOF: usize = 31;
-/// A frame this close to a pulse, in periods, can belong to it if the count of
-/// the frames says so.
+/// How far, in periods, a frame can seem to be from the pulse that the count of
+/// the frames gives. A skipped pulse makes it more.
 const NEAR: f64 = 0.2;
 
 /// Which frames are proven to be on time by those that follow (step 1).
@@ -232,16 +232,16 @@ impl Camera<'_> {
         reading.phase_ns + (reading.slot - slot) as f64 * period_ns
     }
 
-    fn is_near(&self, anchor: usize, frame: usize, period_ns: f64) -> bool {
-        let slot = self.counted(anchor, frame);
-        self.phase_ns(frame, slot, period_ns).abs() <= NEAR * period_ns
+    /// How much later than the counted pulse the frame came, in periods.
+    fn lateness(&self, anchor: usize, frame: usize, period_ns: f64) -> f64 {
+        self.phase_ns(frame, self.counted(anchor, frame), period_ns) / period_ns
     }
 
     /// The last frame up to `end` before which the camera skipped no pulse after
     /// the anchor (step 3).
     fn last_with(&self, anchor: usize, end: usize, period_ns: f64) -> usize {
         let mut later = (anchor + 1..=end).rev();
-        let last = later.find(|&frame| self.is_near(anchor, frame, period_ns));
+        let last = later.find(|&frame| self.lateness(anchor, frame, period_ns) <= NEAR);
         last.unwrap_or(anchor)
     }
 
@@ -249,7 +249,7 @@ impl Camera<'_> {
     /// before the anchor (step 4).
     fn first_with(&self, anchor: usize, start: usize, period_ns: f64) -> usize {
         let earlier = (start..anchor).rev().take_while(|&frame| {
-            self.apart(frame, frame + 1) == 1 && self.is_near(anchor, frame, period_ns)
+            self.apart(frame, frame + 1) == 1 && self.lateness(anchor, frame, period_ns) >= -NEAR
         });
         earlier.last().unwrap_or(anchor)
     }

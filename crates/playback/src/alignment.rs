@@ -51,14 +51,14 @@
 //!    most. A frame on time is off by less than 0.5 + 0.15 + 0.05 from there, so its
 //!    nearest pulse within the tolerance is its own. It is an *anchor*.
 //! 3. From an anchor on, every frame belongs at least as many pulses later as it is
-//!    frames later. If its time is within 0.2 of just that pulse, none was
+//!    frames later. If it comes no more than 0.2 after just that pulse, none was
 //!    skipped: a frame after a skipped pulse comes at least 1 - 0.5 - 0.15 - 0.05 =
-//!    0.3 later. Then the pulses of all frames in between are known as well, late
-//!    or lost ones included.
-//! 4. Back from an anchor, the frames are counted as long as each is within 0.2 of
-//!    its pulse and none is missing. A pulse skipped among them would have come
-//!    right after a frame that is late by more than half a period, which the third
-//!    limit excludes.
+//!    0.3 after it. Then the pulses of all frames in between are known as well,
+//!    late or lost ones included.
+//! 4. Back from an anchor, the frames are counted until one is missing or comes
+//!    more than 0.2 before its pulse. Without the latter, a pulse skipped among
+//!    them would have come right after a frame that is late by more than half a
+//!    period, which the third limit excludes.
 //! 5. Two anchors that are as many pulses apart as they are frames apart had no
 //!    skipped pulse between them.
 //!
