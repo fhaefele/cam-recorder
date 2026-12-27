@@ -60,7 +60,7 @@ proptest! {
         prop_assert_eq!(answer(&decision), "accepted");
         rig.low();
         for remaining in (0..post).rev() {
-            prop_assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForSegment);
+            prop_assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForSegment);
             let observed = rig.observe();
             prop_assert_eq!(observed.window_complete, remaining == 0);
         }
@@ -294,7 +294,7 @@ fn closing_admission_releases_the_history() {
         rig.trigger();
         rig.groups(1);
         // A writer still has the first segment.
-        let handoff = rig.selector.hand_over().unwrap();
+        let handoff = rig.hand_over().unwrap();
         rig.groups(2);
         close(&mut rig);
         rig.groups(1);

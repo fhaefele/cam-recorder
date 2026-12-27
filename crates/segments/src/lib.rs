@@ -25,10 +25,11 @@
 //! `cam-recorder-timing`. Its first groups after a start only settle, so they
 //! are never part of a segment and requests are refused until they are over.
 //!
-//! Whether the frames of a group belong to the same Frame Trigger is often known
-//! only some groups later. A finished segment waits here until all its groups are
-//! proven or refuted. That takes one recording slot, and other requests are
-//! accepted in the meantime.
+//! The timestamps of the frames only show faults. A group is proven by the readings
+//! of the pulse counter while pulses run, or by the counts after they stopped. A
+//! finished segment waits here until all its groups are proven or refuted. That
+//! takes one recording slot. So if nothing proves it in time while the session
+//! records, it is handed over as invalid.
 //!
 //! Every frame that was received is counted, also after a fault, because the
 //! numbers of pulses and frames can refute or prove what the timestamps say.
@@ -39,10 +40,10 @@
 //!
 //! # Outcome
 //!
-//! Even a proven segment can be refuted later, while it is being written. A
-//! [`Handoff`] therefore has only a provisional outcome.
-//! [`Selector::clear_for_publication`] asks again and is the only source of the
-//! [`Clearance`] that a publication should demand.
+//! Even a proven segment can be refuted later, while it is being written, but an
+//! invalid one never becomes valid. A [`Handoff`] therefore has only a provisional
+//! outcome. [`Selector::clear_for_publication`] asks again and is the only source of
+//! the [`Clearance`] that a publication should demand.
 //!
 //! - *Valid*: every camera has an image at every position, all groups are
 //!   proven, and there is no loss and no fault.
@@ -87,7 +88,7 @@ pub use acquisition::{AcquisitionStart, NoFinalCounts};
 pub use fault::AfterFault;
 pub use group::{Boundary, Damage, DamageKind, Frame, Group};
 pub use publication::{Clearance, Handoff, NotCleared, Slot, StillHeld};
-pub use refusal::{NoAcknowledgementExpected, NotReady, NotRecording, RestartRefused};
+pub use refusal::{EndRefused, NoAcknowledgementExpected, NotReady, NotRecording, RestartRefused};
 pub use rejection::{MAX_REJECTION_ROWS, MAX_REJECTION_TEXT_BYTES, Rejection, Rejections};
 pub use request::{Admission, Commitment, Obstacle, Route, Ticket, TriggerRequest};
 pub use segment::{

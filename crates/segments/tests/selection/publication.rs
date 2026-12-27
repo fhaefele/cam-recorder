@@ -1,14 +1,16 @@
 //! The outcome of a segment can change until it is published.
 
 use crate::rig::*;
+use cam_recorder_events::Fault;
 use cam_recorder_segments::*;
+use std::time::Duration;
 
 /// A segment with the frames 1 and 2 that is written while the cameras go on.
 fn written(rig: &mut Rig) -> (Slot, SegmentOutcome) {
     rig.groups(1);
     rig.trigger();
     rig.groups(1);
-    let handoff = rig.selector.hand_over().unwrap();
+    let handoff = rig.hand_over().unwrap();
     assert_eq!(handoff.provisional_outcome, SegmentOutcome::Valid);
     (handoff.slot, handoff.provisional_outcome)
 }
@@ -20,10 +22,10 @@ fn an_audit_refutes_a_segment_that_is_being_written() {
     let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
     assert_eq!(clearance.outcome(), &SegmentOutcome::Valid);
 
-    // The publication failed. The camera skipped a pulse that no timestamp
-    // shows.
+    // The publication failed. The driver has delivered fewer frames than the
+    // program has got.
     let slot = clearance.into_slot();
-    rig.skipped[1] = 1;
+    rig.silent[1] = 1;
     assert!(rig.end());
     let refusal = rig.selector.clear_for_publication(slot, &outcome);
     let NotCleared::Changed { slot, outcome } = refusal.unwrap_err() else {
@@ -48,7 +50,7 @@ fn a_slot_is_free_only_without_its_images() {
             slot,
             segment,
             provisional_outcome: outcome,
-        } = rig.selector.hand_over().unwrap();
+        } = rig.hand_over().unwrap();
         if published {
             let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
             let StillHeld(clearance) = rig.selector.release(clearance).unwrap_err();
@@ -65,78 +67,233 @@ fn a_slot_is_free_only_without_its_images() {
     }
 }
 
-/// A frame that comes before its pulse shows that the expected time was wrong,
-/// so what it had proven is open again until the audit.
+/// What was compared with the pulse counter does not depend on anything later.
 #[test]
-fn a_wrong_time_base_opens_a_proven_segment_again() {
-    for audited in [true, false] {
-        let mut rig = Rig::new(2, 1, 1, 1);
-        let (slot, outcome) = written(&mut rig);
-        rig.delays[1].push_back(-60);
-        assert_eq!(rig.observe().faults.len(), 1);
-        let refusal = rig.selector.clear_for_publication(slot, &outcome);
-        let NotCleared::Undecided(slot) = refusal.unwrap_err() else {
-            panic!("only the audit can decide");
-        };
-        let contradicts = match audited {
-            true => rig.end(),
-            false => rig.end_unread(),
-        };
-        assert!(!contradicts);
-        // The next acquisition says nothing about this segment.
-        rig.restart(window(1, 1)).unwrap();
-        rig.settle();
-        match rig.selector.clear_for_publication(slot, &outcome) {
-            Ok(clearance) => assert!(audited && clearance.outcome().is_valid()),
-            Err(NotCleared::Changed { outcome, .. }) => {
-                assert!(!audited);
-                assert_eq!(
-                    loss_texts(&outcome),
-                    ["Frame Trigger correspondence could not be confirmed: no pulse count"]
-                );
-            }
-            Err(NotCleared::Undecided(_)) => panic!("the acquisition is over"),
+fn faults_after_a_proven_segment_do_not_concern_it() {
+    type Later = fn(&mut Rig);
+    fn gap(rig: &mut Rig, camera: usize) {
+        rig.lose(camera, 1);
+        let _ = rig.observe();
+    }
+    fn silence(rig: &mut Rig, camera: usize) {
+        let mut group = rig.next();
+        group.frames[camera] = None;
+        let _ = rig.observe_group(group);
+    }
+    let cases: [Later; 7] = [
+        |rig| {
+            gap(rig, 0);
+            gap(rig, 1);
+        },
+        |rig| {
+            gap(rig, 1);
+            gap(rig, 1);
+        },
+        |rig| {
+            silence(rig, 0);
+            gap(rig, 1);
+        },
+        |rig| {
+            gap(rig, 0);
+            silence(rig, 1);
+        },
+        // The camera skips a pulse, and another one before the pulses stop.
+        |rig| {
+            rig.skipped[1] += 1;
+            let _ = rig.observe();
+            let _ = rig.observe();
+            rig.skipped[0] += 1;
+            let _ = rig.observe();
+        },
+        // The frame comes before its pulse, so the expected time was wrong.
+        |rig| {
+            rig.delays[1].push_back(-60);
+            let _ = rig.observe();
+        },
+        |rig| {
+            rig.fault("cable", rig.next_group, AfterFault::Recover);
+        },
+    ];
+    for later in cases {
+        for audited in [true, false] {
+            let mut rig = Rig::new(2, 1, 1, 1);
+            let (slot, outcome) = written(&mut rig);
+            later(&mut rig);
+            rig.groups(1);
+            assert_eq!(rig.selector.state(), State::Recovering);
+            let contradicts = match audited {
+                true => rig.end(),
+                false => rig.end_unread(),
+            };
+            assert!(!contradicts);
+            // The next acquisition says nothing about this segment.
+            rig.restart(window(1, 1)).unwrap();
+            rig.settle();
+            let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+            assert_eq!(clearance.outcome(), &SegmentOutcome::Valid);
         }
     }
 }
 
-/// The same for a segment that the wrong time base ends. The groups that it
-/// keeps are in doubt, not only the one that was taken away.
-#[test]
-fn what_a_wrong_time_base_leaves_of_a_segment_waits_for_the_audit() {
-    let mut rig = Rig::new(2, 1, 3, 1);
-    rig.groups(1);
-    rig.trigger();
-    rig.groups(1);
-    rig.delays[1].push_back(-60);
-    assert_eq!(rig.observe().faults.len(), 1);
-    assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
-    assert!(!rig.end_unread());
-    let (segment, outcome) = rig.publish();
-    assert_eq!(frame_ids(&segment), [[1, 2], [1, 2]]);
-    let doubt = "Frame Trigger correspondence could not be confirmed: no pulse count";
-    assert!(loss_texts(&outcome).contains(&doubt.to_owned()));
-}
-
 /// The program gave up reading the counters, but they settle after all.
 #[test]
-fn counts_that_come_late_still_decide() {
-    let mut rig = Rig::new(2, 1, 1, 1);
+fn counts_that_come_late_decide_until_the_handoff() {
+    let unread = "Frame Trigger correspondence could not be confirmed: no pulse count";
+    for handed_over in [false, true] {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        rig.groups(1);
+        rig.trigger();
+        rig.delay_next();
+        rig.groups(1);
+        assert!(!rig.end_unread());
+        if handed_over {
+            let handoff = rig.hand_over().unwrap();
+            let written = handoff.provisional_outcome;
+            assert_eq!(loss_texts(&written), [unread]);
+            assert!(!rig.end());
+            let clearance = rig.selector.clear_for_publication(handoff.slot, &written);
+            assert_eq!(clearance.unwrap().outcome(), &written);
+        } else {
+            assert!(!rig.end());
+            assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+        }
+    }
+}
+
+/// A rig with a finished segment that nothing has proven, because the pulse counter
+/// is not read.
+fn unproven() -> Rig {
+    let mut rig = Rig::unsettled(2, window(1, 1), 1, true, 50.0);
+    rig.reads = false;
+    rig.settle();
     rig.groups(1);
     rig.trigger();
-    rig.delay_next();
     rig.groups(1);
-    assert!(!rig.end_unread());
-    let handoff = rig.selector.hand_over().unwrap();
-    let written = handoff.provisional_outcome;
-    assert_eq!(
-        loss_texts(&written),
-        ["Frame Trigger correspondence could not be confirmed: no pulse count"]
-    );
-    assert!(!rig.end());
-    let refusal = rig.selector.clear_for_publication(handoff.slot, &written);
-    let NotCleared::Changed { outcome, .. } = refusal.unwrap_err() else {
-        panic!("the outcome is known");
-    };
-    assert_eq!(outcome, SegmentOutcome::Valid);
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    rig
+}
+
+const NEVER_PROVEN: &str = "Frame Trigger correspondence could not be confirmed: \
+                            nothing proved it within 0.200 s after the last frame";
+
+/// It would block the only slot for as long as the pulses run.
+#[test]
+fn a_segment_that_nothing_proves_in_time_is_invalid_for_good() {
+    for tuning in [false, true] {
+        let mut rig = unproven();
+        let received = rig.host_now() - Duration::from_millis(20) + Duration::from_micros(8681);
+        if tuning {
+            rig.selector.begin_tuning().unwrap();
+        }
+        let limit = received + rig.longest_wait();
+        assert_eq!(
+            rig.selector.hand_over(limit).unwrap_err(),
+            Waiting::ForPairing
+        );
+        assert!(!rig.selector.is_eligible());
+        let late = limit + Duration::from_nanos(1);
+        let handoff = rig.selector.hand_over(late).unwrap();
+        let written = handoff.provisional_outcome;
+        assert_eq!(loss_texts(&written), [NEVER_PROVEN]);
+        assert!(matches!(written, SegmentOutcome::Invalid { .. }));
+        drop(handoff.segment);
+
+        // These would have been a proof.
+        rig.reads = true;
+        rig.groups(3);
+        let clearance = rig.selector.clear_for_publication(handoff.slot, &written);
+        rig.selector.release(clearance.unwrap()).unwrap();
+        if tuning {
+            assert_eq!(rig.selector.state(), State::Tuning);
+        } else {
+            rig.trigger();
+            rig.groups(1);
+            assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+        }
+    }
+}
+
+/// The counts at the end can still prove it, and no request needs the slot.
+#[test]
+fn a_session_that_stops_waits_for_the_end() {
+    type Close = fn(&mut Rig);
+    let cases: [Close; 2] = [
+        |rig| rig.selector.stop(),
+        |rig| {
+            rig.fault("cable", rig.next_group, AfterFault::Recover);
+        },
+    ];
+    for close in cases {
+        let mut rig = unproven();
+        close(&mut rig);
+        let later = rig.host_now() + 100 * rig.longest_wait();
+        assert_eq!(
+            rig.selector.hand_over(later).unwrap_err(),
+            Waiting::ForPairing
+        );
+        assert!(!rig.end());
+        assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+    }
+}
+
+const TOO_EARLY: &str = "Frame Trigger correspondence is refuted, because a frame had ended \
+                         before its Frame Trigger was counted";
+
+/// The first segment is at the writer, the second one waits for its acknowledgement
+/// and the third one is being captured.
+#[test]
+fn a_contradiction_while_pulses_run_refutes_every_segment_at_once() {
+    type Contradict = fn(&mut Rig) -> Vec<Fault>;
+    let cases: [Contradict; 2] = [
+        // The counter stands still, but another group comes.
+        |rig| {
+            rig.reads = false;
+            assert_eq!(rig.observe().faults, []);
+            rig.read_pulses(rig.next_group - 1).into_iter().collect()
+        },
+        // The frames of all cameras come 5 ms sooner than their exposure allows.
+        |rig| {
+            rig.delays
+                .iter_mut()
+                .for_each(|delays| delays.push_back(-25));
+            rig.observe().faults
+        },
+    ];
+    for contradict in cases {
+        for (auto_recovery, state) in [(true, State::Recovering), (false, State::Stopping)] {
+            let mut rig = match auto_recovery {
+                true => Rig::new(2, 1, 3, 3),
+                false => Rig::without_recovery(2, 1, 3, 3),
+            };
+            for _ in 0..2 {
+                rig.groups(1);
+                rig.trigger();
+                rig.groups(3);
+            }
+            let handoff = rig.hand_over().unwrap();
+            let outcome = handoff.provisional_outcome;
+            assert_eq!(outcome, SegmentOutcome::Valid);
+            rig.groups(1);
+            rig.trigger();
+            let faults = contradict(&mut rig);
+            assert_eq!(faults.len(), 1);
+            assert_eq!(faults[0].reason, TOO_EARLY);
+            assert_eq!(rig.selector.state(), state);
+            // It is reported once.
+            rig.reads = false;
+            rig.groups(1);
+            assert!(!rig.end());
+
+            let refusal = rig.selector.clear_for_publication(handoff.slot, &outcome);
+            let NotCleared::Changed { outcome, .. } = refusal.unwrap_err() else {
+                panic!("the slot is known");
+            };
+            assert_eq!(loss_texts(&outcome), [TOO_EARLY]);
+            assert_eq!(loss_texts(&rig.publish().1), [TOO_EARLY]);
+            let (segment, outcome) = rig.publish();
+            assert_eq!(segment.cameras()[0].frames.len(), 2);
+            let ended = format!("capture incomplete: {TOO_EARLY}");
+            assert_eq!(loss_texts(&outcome), [TOO_EARLY, &ended]);
+        }
+    }
 }

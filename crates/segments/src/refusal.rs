@@ -1,3 +1,4 @@
+use cam_recorder_timing::{OtherCapture, WrongBoundary};
 use std::fmt;
 
 macro_rules! refusals {
@@ -70,3 +71,35 @@ impl fmt::Display for NoAcknowledgementExpected {
 }
 
 impl std::error::Error for NoAcknowledgementExpected {}
+
+/// Why an acquisition has not ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndRefused {
+    /// The generator was not stopped with
+    /// [`stop_generator`](crate::Selector::stop_generator), so more frames can come.
+    StillRunning,
+    WrongBoundary(WrongBoundary),
+}
+
+impl fmt::Display for EndRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StillRunning => f.write_str("the generator was not stopped yet"),
+            Self::WrongBoundary(wrong) => wrong.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for EndRefused {}
+
+impl From<WrongBoundary> for EndRefused {
+    fn from(wrong: WrongBoundary) -> Self {
+        Self::WrongBoundary(wrong)
+    }
+}
+
+impl From<OtherCapture> for EndRefused {
+    fn from(other: OtherCapture) -> Self {
+        Self::WrongBoundary(other.into())
+    }
+}

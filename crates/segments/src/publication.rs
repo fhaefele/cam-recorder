@@ -61,9 +61,8 @@ impl Clearance {
 /// Why a segment must not be published now.
 #[derive(Debug, PartialEq)]
 pub enum NotCleared {
-    /// The pairing of its groups is in doubt again. Ask again after the next
-    /// group or the end of the acquisition.
-    Undecided(Slot),
+    /// The slot is not one of this selector.
+    Unknown(Slot),
     /// The outcome is another one now. Store it and ask again.
     Changed { slot: Slot, outcome: SegmentOutcome },
 }
@@ -71,7 +70,7 @@ pub enum NotCleared {
 impl fmt::Display for NotCleared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Undecided(_) => "the outcome of the recording is not known yet",
+            Self::Unknown(_) => "the recording was not handed over by this session",
             Self::Changed { .. } => "the outcome of the recording changed while it was written",
         })
     }

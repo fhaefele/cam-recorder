@@ -1,5 +1,6 @@
 use cam_recorder_events::{DeviceNanos, Fault, FaultEvidence, FrameStatus, HostNanos};
 use cam_recorder_timing::{CaptureGroups, CaptureId};
+use std::time::Instant;
 
 /// The next frame of every camera.
 #[derive(Debug)]
@@ -10,6 +11,9 @@ pub struct Group<H> {
     /// One entry per camera, in the order given to the selector. `None` if the
     /// camera delivered nothing before the capture deadline.
     pub frames: Vec<Option<Frame<H>>>,
+    /// A time after the last of these frames was taken from the driver, to compare
+    /// them with the pulse counter.
+    pub received: Instant,
 }
 
 #[derive(Debug)]

@@ -4,8 +4,9 @@ use crate::rig::*;
 use cam_recorder_events::HostNanos;
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
-use cam_recorder_timing::{CaptureId, FrameRate, OtherCapture, Refused, WrongBoundary};
-use std::time::Duration;
+use cam_recorder_timing::{
+    CaptureId, FrameRate, OtherCapture, PulseReading, Refused, WrongBoundary,
+};
 
 /// Runs a script on two cameras and returns the answers to all requests and
 /// the outcomes of all segments.
@@ -43,7 +44,7 @@ impl Script {
                 return rig.groups(1);
             }
             "open" => {
-                assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
+                assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
                 return;
             }
             "request" => {
@@ -87,7 +88,7 @@ impl Script {
                 return rig.selector.acknowledged_low(low).unwrap();
             }
             "write" => {
-                let handoff = rig.selector.hand_over().unwrap();
+                let handoff = rig.hand_over().unwrap();
                 let number = handoff.segment.recording_number;
                 assert_eq!(handoff.slot.recording_number(), number);
                 self.outcomes.push(match handoff.provisional_outcome {
@@ -345,7 +346,7 @@ fn a_recovery_ends_only_with_a_free_slot() {
     rig.groups(1);
     rig.trigger();
     rig.groups(1);
-    let slot = rig.selector.hand_over().unwrap().slot;
+    let slot = rig.hand_over().unwrap().slot;
     rig.fault("cable", 0, AfterFault::Recover);
     assert!(!rig.end());
     rig.restart(window(1, 1)).unwrap();
@@ -366,7 +367,8 @@ fn an_acquisition_starts_only_with_its_own_number_and_counts() {
     rig.selector.begin_tuning().unwrap();
     assert!(!rig.end());
     let rate = FrameRate::from_hz(50.0).unwrap();
-    let start = |number| start(CaptureId(number), 2, window(1, 1), rate);
+    let now = rig.host_now();
+    let start = |number| start(CaptureId(number), 2, window(1, 1), rate, now);
     let refused = rig.selector.restart(start(1));
     assert_eq!(refused, Err(RestartRefused::SameCapture));
     for (counted, cameras) in [(1, 2), (2, 3)] {
@@ -398,28 +400,43 @@ fn nothing_from_another_acquisition_counts() {
         expected: CaptureId(2),
         received: old,
     };
-    let (time, selector) = (Duration::from_secs(1), &mut rig.selector);
+    let time = rig.host_now();
+    let selector = &mut rig.selector;
     assert_eq!(selector.observe(late_group), Err(other));
-    let sample = selector.sample_pulses(old, 70_000, time);
-    assert_eq!(sample, Err(Refused::OtherCapture(other)));
+    let reading = PulseReading {
+        capture: old,
+        pulse_count: 1,
+        began: time,
+        ended: time,
+    };
+    let refusal = Err(Refused::OtherCapture(other));
+    assert_eq!(selector.read_pulses(reading), refusal);
     let fault = selector.fault(old, fault("cable"), 0, AfterFault::Stop);
     assert_eq!(fault, Err(other));
     let unread = NoFinalCounts::Failed {
         capture: old,
         error: "no pulse count".into(),
     };
-    let refused = Err(WrongBoundary::OtherCapture(other));
+    let refused = Err(EndRefused::WrongBoundary(WrongBoundary::OtherCapture(
+        other,
+    )));
     assert_eq!(selector.end_acquisition(Err(unread), time), refused);
     let counts = boundary(old, 6, [6, 6].into_iter());
-    assert_eq!(selector.end_acquisition(Ok(counts), time), refused);
+    let ended = selector.end_acquisition(Ok(counts), time);
+    assert_eq!(ended, Err(EndRefused::StillRunning));
 
     assert!(rig.selector.is_capturing());
     rig.groups(1);
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+    rig.stop_generator();
+    let counts = boundary(old, 6, [6, 6].into_iter());
+    let ended = rig.selector.end_acquisition(Ok(counts), time);
+    assert_eq!(ended, refused);
     assert!(!rig.end());
     let mut late_group = rig.next();
     late_group.capture = old;
     assert_eq!(rig.selector.observe(late_group), Err(other));
+    assert_eq!(rig.selector.read_pulses(reading), refusal);
 }
 
 /// Counts of other cameras decide nothing, so the right ones can still follow.
@@ -430,10 +447,14 @@ fn an_acquisition_does_not_end_with_counts_of_other_cameras() {
     rig.trigger();
     let capture = rig.capture();
     let counts = boundary(capture, 6, [6; 3].into_iter());
-    let ended = rig
-        .selector
-        .end_acquisition(Ok(counts), Duration::from_secs(1));
-    assert!(matches!(ended, Err(WrongBoundary::OtherCameras { .. })));
+    rig.stop_generator();
+    let ended = rig.selector.end_acquisition(Ok(counts), rig.host_now());
+    assert!(matches!(
+        ended,
+        Err(EndRefused::WrongBoundary(
+            WrongBoundary::OtherCameras { .. }
+        ))
+    ));
     rig.groups(1);
     assert!(!rig.end());
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
@@ -449,7 +470,7 @@ fn nothing_opens_again_while_the_output_is_stuck() {
     let stuck = rig.switch(Some("stuck"));
     rig.selector.acknowledged_low(stuck).unwrap();
     rig.groups(1);
-    let slot = rig.selector.hand_over().unwrap().slot;
+    let slot = rig.hand_over().unwrap().slot;
     rig.selector.abandon(slot).unwrap();
     rig.selector.begin_tuning().unwrap();
     for (recovery, answer) in [(false, Err(NotReady::OutputNotLow)), (true, Ok(()))] {
@@ -496,10 +517,7 @@ fn only_an_accepted_request_is_acknowledged_and_only_once() {
     assert_eq!(answer(&rig.decide(request)), "accepted");
     assert_eq!(rig.selector.acknowledged_high(switch.clone()), unexpected);
     rig.groups(1);
-    assert_eq!(
-        rig.selector.hand_over().unwrap_err(),
-        Waiting::ForAcknowledgement
-    );
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForAcknowledgement);
     rig.low();
     assert_eq!(rig.selector.acknowledged_low(switch), unexpected);
     assert!(rig.publish().1.is_valid());

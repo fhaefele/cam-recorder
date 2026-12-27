@@ -6,7 +6,7 @@ use crate::{
 use cam_recorder_events::{HostNanos, SegmentRef};
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_timing::{CaptureGroups, OtherCapture};
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 /// An accepted segment that still belongs to the selector.
 pub(crate) struct Capture<H> {
@@ -19,6 +19,8 @@ pub(crate) struct Capture<H> {
     /// last one is the boundary until then.
     first: Option<CaptureGroups>,
     last: CaptureGroups,
+    /// When the last group was received, if one came after the boundary.
+    pub last_received: Option<Instant>,
     /// The first group whose frames were cut.
     cut_from: u64,
     /// By camera, then by position.
@@ -62,6 +64,7 @@ impl<H> Capture<H> {
             acknowledgement: Progress::Committed,
             first: history.front().map(|(name, _)| name.clone()),
             last,
+            last_received: None,
             cut_from: u64::MAX,
             frames: (0..cameras).map(|_| Vec::with_capacity(total)).collect(),
             ended: None,
@@ -82,6 +85,7 @@ impl<H> Capture<H> {
     pub fn push(&mut self, name: CaptureGroups, group: Group<H>) {
         self.first.get_or_insert_with(|| name.clone());
         self.last = name;
+        self.last_received = Some(group.received);
         self.append(group.frames);
     }
 
@@ -139,6 +143,7 @@ impl<H> Capture<H> {
         acknowledgement: Acknowledgement,
         camera_ids: &[String],
         rejections: Rejections,
+        objections: Vec<String>,
     ) -> (Segment<H>, Claim) {
         let boundary_ids = &self.trigger.boundary.frame_ids;
         let boundary_is_outside = self.window.pre_trigger_frames() == 0;
@@ -160,6 +165,7 @@ impl<H> Capture<H> {
             end_group: self.last.numbers().end,
             losses,
             ended: self.ended,
+            objections,
         };
         let cameras = camera_ids.iter().zip(self.frames);
         let segment = Segment {

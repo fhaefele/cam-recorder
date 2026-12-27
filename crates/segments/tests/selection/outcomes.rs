@@ -7,6 +7,7 @@ use cam_recorder_events::{
 };
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
+use cam_recorder_timing::PulseReading;
 use std::time::{Duration, Instant};
 
 const SKIPPED: &str = "imaWorx deliveries span different Frame Triggers";
@@ -32,19 +33,29 @@ fn the_end_decides_about_groups_that_no_later_group_proves() {
         rig.skipped[1] = 1;
         rig.end_after(8).is_some()
     };
+    // The driver has delivered fewer frames than the program has got.
+    let too_few: fn(&mut Rig) -> bool = |rig| {
+        rig.silent[1] = 1;
+        rig.end()
+    };
+    let impossible = "Frame Trigger correspondence is refuted, because the counts contradict the \
+                      received frames: 7 Frame Triggers were generated, but cam-green delivered 6 frames";
     // A group is still queued.
     let more: fn(&mut Rig) -> bool = |rig| rig.end_after(8).is_some();
     let cases = [
-        (true, agreed, None),
-        (true, mismatch, Some(refuted)),
-        (true, unread, Some(unknown)),
-        (true, more, Some(short)),
-        // The groups are proven, but the segment is still here.
-        (false, mismatch, Some(refuted)),
-        (false, unread, None),
-        (false, more, None),
+        (true, agreed, false, None),
+        (true, mismatch, true, Some(refuted)),
+        (true, unread, false, Some(unknown)),
+        (true, more, false, Some(short)),
+        (true, too_few, true, Some(impossible)),
+        // The groups were compared while pulses ran. A pulse that was skipped later
+        // does not concern them.
+        (false, mismatch, true, None),
+        (false, unread, false, None),
+        (false, more, false, None),
+        (false, too_few, true, Some(impossible)),
     ];
-    for (last_is_late, end, cause) in cases {
+    for (last_is_late, end, is_fault, cause) in cases {
         let mut rig = Rig::new(2, 1, 1, 1);
         rig.groups(1);
         rig.trigger();
@@ -53,11 +64,10 @@ fn the_end_decides_about_groups_that_no_later_group_proves() {
         }
         rig.groups(1);
         rig.selector.stop();
-        let contradicts = end(&mut rig);
-        assert_eq!(contradicts, cause == Some(refuted));
-        // The first counts decide.
+        assert_eq!(end(&mut rig), is_fault);
+        // The first counts decide, and a fault is reported once.
         if cause != Some(unknown) {
-            assert_eq!(rig.end(), contradicts);
+            assert!(!rig.end());
         }
         let (segment, outcome) = rig.publish();
         assert_eq!(outcome.failure_cause().as_deref(), cause);
@@ -87,15 +97,20 @@ fn every_received_frame_is_counted() {
 /// The readings while the pulses run belong to the same comparison as the end.
 #[test]
 fn a_pulse_count_that_was_lost_on_the_way_proves_nothing() {
-    for (elapsed, proven) in [(1, true), (3600, false)] {
+    for (elapsed_s, proven) in [(0, true), (3600, false)] {
         let mut rig = Rig::new(2, 1, 1, 1);
         rig.groups(1);
         rig.trigger();
         rig.delay_next();
         rig.groups(1);
-        let elapsed = Duration::from_secs(elapsed);
-        let count = rig.selector.sample_pulses(rig.capture(), 7, elapsed);
-        assert_eq!(count.is_ok(), proven);
+        let now = rig.host_now() + Duration::from_secs(elapsed_s);
+        let reading = PulseReading {
+            capture: rig.capture(),
+            pulse_count: 7,
+            began: now,
+            ended: now,
+        };
+        assert_eq!(rig.selector.read_pulses(reading).is_ok(), proven);
         assert!(!rig.end());
         assert_eq!(rig.publish().1.is_valid(), proven);
     }
@@ -115,7 +130,7 @@ fn frames_of_another_pulse_are_taken_out_of_a_finished_window() {
         rig.skipped[1] = 1;
         let observed = rig.observe();
         assert!(observed.window_complete && observed.faults.is_empty());
-        assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
+        assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
         let observed = rig.observe();
         let cameras = |red, green| [(camera_id(0), red), (camera_id(1), green)].into();
         let period = 20_000_000;
@@ -255,19 +270,13 @@ fn a_recording_with_a_gap_says_that_later_pairing_is_not_proven() {
     assert_eq!(rig.observe().faults.len(), 1);
     rig.skipped[0] = 3;
     rig.groups(3);
-    // The fault explains the lost frame, but not those of the other camera.
-    assert!(rig.end());
+    // After a gap nobody expects the counts to agree.
+    assert!(!rig.end());
     let losses = loss_texts(&rig.publish().1);
     assert!(losses[0].starts_with("kind=dropped_frame"));
     assert_eq!(
         losses[1..],
-        [
-            "Frame Trigger correspondence is refuted, because the counts contradict the \
-             received frames: 14 Frame Triggers were generated, but cam-red delivered 11 and \
-             cam-green delivered 13 frames"
-                .to_owned(),
-            "Frame Trigger correspondence is not proven from position 2 on".to_owned(),
-        ]
+        ["Frame Trigger correspondence is not proven from position 2 on"]
     );
 }
 
@@ -418,7 +427,7 @@ fn a_long_window_of_lost_frames_is_judged_quickly() {
         assert_eq!(rig.observe_group(group).faults.len(), 2);
     }
     let observed = start.elapsed();
-    let handoff = rig.selector.hand_over().unwrap();
+    let handoff = rig.hand_over().unwrap();
     let handed_over = start.elapsed();
     let written = &handoff.provisional_outcome;
     let cleared = rig.selector.clear_for_publication(handoff.slot, written);
@@ -436,7 +445,7 @@ fn a_fault_from_outside_concerns_unpublished_segments_from_its_group_on() {
         rig.groups(1);
     }
     let first = rig.publish().1;
-    let second = rig.selector.hand_over().unwrap();
+    let second = rig.hand_over().unwrap();
     assert_eq!(second.provisional_outcome, SegmentOutcome::Valid);
     // The segments are the groups 5, 6 and 7.
     let error = "transport fault evidence increased";
@@ -740,7 +749,7 @@ fn an_unfinished_window_is_incomplete() {
         rig.groups(1);
         if let Some(reason) = reason {
             rig.fault(reason, 7, AfterFault::Stop);
-            assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
+            assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
             rig.groups(1);
         } else {
             assert!(!rig.end());

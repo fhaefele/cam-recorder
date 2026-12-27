@@ -45,20 +45,20 @@ fn the_largest_session_stays_within_its_pool() {
             rig.delays[0].extend((0..16).map(|n| 130 - 5 * n));
             rig.groups(1);
             if number == 1 {
-                assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
+                assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
                 rig.groups(16);
-                handoffs.push(rig.selector.hand_over().unwrap());
+                handoffs.push(rig.hand_over().unwrap());
             }
         }
         rig.groups(15);
-        handoffs.push(rig.selector.hand_over().unwrap());
-        assert_eq!(rig.selector.hand_over().unwrap_err(), Waiting::ForPairing);
+        handoffs.push(rig.hand_over().unwrap());
+        assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
         let request = rig.key_press();
         assert_eq!(answer(&rig.decide(request)), "writer_busy");
         rig.groups(pre as usize + 2);
         assert_eq!(rig.ledger.most_groups() + ELSEWHERE, pool_slots(window, 3));
 
-        handoffs.push(rig.selector.hand_over().unwrap());
+        handoffs.push(rig.hand_over().unwrap());
         for handoff in handoffs {
             assert_eq!(handoff.provisional_outcome, SegmentOutcome::Valid);
         }

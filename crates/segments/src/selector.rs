@@ -1,8 +1,8 @@
 use crate::{
     Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
-    Group, Handoff, NoAcknowledgementExpected, NoFinalCounts, NotCleared, NotReady, NotRecording,
-    Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome, Slot, StillHeld, Ticket,
-    TriggerRequest,
+    EndRefused, Group, Handoff, NoAcknowledgementExpected, NoFinalCounts, NotCleared, NotReady,
+    NotRecording, Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome, Slot,
+    StillHeld, Ticket, TriggerRequest,
     acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
     publication::{Outstanding, Standing},
@@ -10,9 +10,9 @@ use crate::{
 };
 use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, RejectionReason};
 use cam_recorder_timing::{
-    CaptureId, OtherCapture, PulseCountError, QuietBoundary, Refused, WrongBoundary,
+    CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused, WrongBoundary,
 };
-use std::{collections::VecDeque, num::NonZeroU64, sync::Arc, time::Duration};
+use std::{collections::VecDeque, num::NonZeroU64, sync::Arc, time::Instant};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -65,8 +65,10 @@ pub enum Waiting {
     ForSegment,
     /// The acknowledgement output was not switched back yet.
     ForAcknowledgement,
-    /// The pairing of its groups is not proven yet. Later groups or the end of
-    /// the acquisition decide. Requests are accepted in the meantime.
+    /// The pairing of its groups is not proven yet. Ask again after the next group
+    /// or reading of the pulse counter. While the session records, this ends after
+    /// [`PulseRun::longest_wait`](cam_recorder_timing::PulseRun::longest_wait).
+    /// Requests are accepted in the meantime if a slot is free.
     ForPairing,
 }
 
@@ -76,13 +78,15 @@ pub enum Waiting {
 ///
 /// An acquisition goes through these calls:
 ///
-/// 1. [`observe`](Self::observe) for every group. A finished segment leaves with
-///    [`hand_over`](Self::hand_over).
+/// 1. [`observe`](Self::observe) for every group and
+///    [`read_pulses`](Self::read_pulses) every
+///    [`reading_interval`](cam_recorder_timing::PulseRun::reading_interval). A
+///    finished segment leaves with [`hand_over`](Self::hand_over).
 /// 2. [`stop`](Self::stop), [`begin_tuning`](Self::begin_tuning) or a fault
 ///    closes admission.
-/// 3. After the pulses are stopped and the last group is observed,
-///    [`end_acquisition`](Self::end_acquisition) decides about the segments that
-///    are still open.
+/// 3. [`stop_generator`](Self::stop_generator) stops the pulses. After the last
+///    group is observed, [`end_acquisition`](Self::end_acquisition) decides about
+///    the segments that are still open.
 /// 4. After tuning or a recovery, [`restart`](Self::restart) begins the next
 ///    acquisition and [`reopen`](Self::reopen) accepts requests again.
 ///
@@ -244,16 +248,42 @@ impl<H> Selector<H> {
         Ok(observed)
     }
 
-    /// Follows the pulse counter while pulses are generated, so that no wrap is
-    /// missed, see [`PulseRun::sample_pulses`](cam_recorder_timing::PulseRun::sample_pulses).
-    pub fn sample_pulses(
+    /// Compares a reading of the pulse counter with the groups, see
+    /// [`PulseRun::read_pulses`](cam_recorder_timing::PulseRun::read_pulses). Pass the
+    /// readings in the order in which they were taken. Those after the end change
+    /// nothing.
+    ///
+    /// Returns a fault if pulses and frames contradict each other. It is already
+    /// applied, and no segment of this acquisition is valid that is not published
+    /// yet. After an error nothing more is proven before the pulses stop.
+    pub fn read_pulses(
         &mut self,
-        capture: CaptureId,
-        count: u64,
-        elapsed: Duration,
-    ) -> Result<u64, Refused<PulseCountError>> {
+        reading: PulseReading,
+    ) -> Result<Option<Fault>, Refused<PulseCountError>> {
         let pairing = &mut self.acquisition.evidence.pairing;
-        pairing.sample_pulses(capture, count, elapsed)
+        if pairing.has_ended() {
+            pairing.accept(reading.capture)?;
+            return Ok(None);
+        }
+        let Some(contradiction) = pairing.read_pulses(reading, &self.camera_ids)? else {
+            return Ok(None);
+        };
+        let findings = Findings {
+            faults: vec![contradiction],
+            cuts: Vec::new(),
+            rest: Rest::Useless,
+        };
+        Ok(self.apply(findings).pop())
+    }
+
+    /// Runs `command`, which stops the pulses. `began` is a time before that: pass
+    /// `Instant::now()`.
+    ///
+    /// Groups and readings from before the command can still follow. Later readings
+    /// are not compared, because no pulse comes any more.
+    pub fn stop_generator<T>(&mut self, began: Instant, command: impl FnOnce() -> T) -> T {
+        self.acquisition.evidence.pairing.stop_generator(began);
+        command()
     }
 
     /// Without this, images would be held for a segment that cannot come.
@@ -273,7 +303,10 @@ impl<H> Selector<H> {
         };
         if after != AfterFault::FinishThenStop {
             let cause = findings.faults.first().map_or("", |fault| &fault.reason);
-            self.captured.extend(self.capture.take());
+            if let Some(mut capture) = self.capture.take() {
+                capture.end(cause);
+                self.captured.push_back(capture);
+            }
             for segment in &mut self.captured {
                 for (first_group, on_time) in &findings.cuts {
                     segment.cut(*first_group, on_time, cause);
@@ -501,34 +534,34 @@ impl<H> Selector<H> {
         self.release_history();
     }
 
-    /// The pulses are stopped and no further group will come. An open capture
-    /// ends as incomplete. `end` is the state of the counters after the stop, or
-    /// says why it could not be read. `elapsed` counts from the last pulse sample.
+    /// The [generator is stopped](Self::stop_generator) and no further group will
+    /// come. An open capture ends as incomplete. `end` is the state of the counters
+    /// after the stop, or says why it could not be read. `read` is a time after that.
     ///
     /// Observe every group before this, because the comparison counts them. The
     /// first counts decide. Read them again until they settle or the program gives
     /// up, and only then report that there are none. If they come after all, they
-    /// still decide.
+    /// still decide about segments that were not handed over yet.
     ///
     /// Counts of another acquisition or of other cameras change nothing, and the
     /// acquisition has not ended.
     ///
-    /// Returns how the numbers of pulses and frames contradict the timestamps. That
-    /// is an integrity fault of its own, which also casts doubt on segments of this
-    /// acquisition that are already published.
+    /// Returns a fault if the numbers of pulses and frames contradict each other in a
+    /// way that no earlier fault has shown. It also casts doubt on segments of this
+    /// acquisition that are already published, unless they were compared while the
+    /// pulses ran and the counts only show that frames are missing.
     #[must_use = "a contradiction has to be reported"]
     pub fn end_acquisition(
         &mut self,
         end: Result<QuietBoundary, NoFinalCounts>,
-        elapsed: Duration,
-    ) -> Result<Option<String>, WrongBoundary> {
-        self.acquisition.evidence.pairing.end(end, elapsed)?;
+        read: Instant,
+    ) -> Result<Option<Fault>, EndRefused> {
+        let pairing = &mut self.acquisition.evidence.pairing;
+        let contradiction = pairing.end(end, read, &self.camera_ids)?;
         if let Some(mut capture) = self.capture.take() {
             capture.end("acquisition stopped before the segment was complete");
             self.captured.push_back(capture);
         }
-        let pairing = &self.acquisition.evidence.pairing;
-        let contradiction = pairing.contradiction(&self.camera_ids);
         self.release_history();
         Ok(contradiction)
     }
@@ -541,21 +574,30 @@ impl<H> Selector<H> {
 
     /// The oldest segment whose capture ended, once its outcome is known, with
     /// the requests that were rejected until now.
-    pub fn hand_over(&mut self) -> Result<Handoff<H>, Waiting> {
+    ///
+    /// A segment that nothing has proven in time is invalid and stays so. Otherwise
+    /// it could block the only recording slot for as long as the pulses run. Once
+    /// they are about to stop, the counts at the end are awaited instead.
+    pub fn hand_over(&mut self, now: Instant) -> Result<Handoff<H>, Waiting> {
         let oldest = self.captured.front().ok_or(Waiting::ForSegment)?;
         let Progress::Finished(acknowledgement) = &oldest.acknowledgement else {
             return Err(Waiting::ForAcknowledgement);
         };
         let evidence = &self.acquisition.evidence;
-        let objections = evidence
-            .objections(&oldest.whole_groups(), &self.camera_ids)
-            .ok_or(Waiting::ForPairing)?;
+        let objections = match evidence.objections(&oldest.whole_groups(), &self.camera_ids) {
+            Some(objections) => objections,
+            None if self.has_waited_too_long(oldest, now) => {
+                vec![evidence.pairing.never_proven()]
+            }
+            None => return Err(Waiting::ForPairing),
+        };
         let acknowledgement = acknowledgement.clone();
         let oldest = self.captured.pop_front().ok_or(Waiting::ForSegment)?;
         let recording_number = oldest.recording_number;
         let rejections = self.rejections.take();
-        let (segment, claim) = oldest.split(acknowledgement, &self.camera_ids, rejections);
-        let provisional_outcome = evidence.outcome(&claim, objections, &self.camera_ids);
+        let (segment, claim) =
+            oldest.split(acknowledgement, &self.camera_ids, rejections, objections);
+        let provisional_outcome = evidence.judge(&claim, &self.camera_ids);
         self.handed_over.push(Outstanding {
             recording_number,
             standing: Standing::Current(claim),
@@ -568,6 +610,16 @@ impl<H> Selector<H> {
         })
     }
 
+    /// Only a session that records or drains keeps the pulses running until every
+    /// segment is written.
+    fn has_waited_too_long(&self, segment: &Capture<H>, now: Instant) -> bool {
+        let limit = self.acquisition.evidence.pairing.longest_wait();
+        let waited = segment.last_received;
+        let waited = waited.map(|received| now.saturating_duration_since(received));
+        matches!(self.phase, Phase::Open | Phase::Draining)
+            && waited.is_some_and(|waited| waited > limit)
+    }
+
     /// Asks for the outcome of a segment again. Do this immediately before it
     /// is published, because later groups, faults and the end of the acquisition
     /// can still speak against it. `written` is the outcome in the file.
@@ -578,21 +630,17 @@ impl<H> Selector<H> {
     ) -> Result<Clearance, NotCleared> {
         let number = slot.recording_number;
         let mut segments = self.handed_over.iter();
-        let outcome = match segments.find(|segment| segment.recording_number == number) {
-            Some(Outstanding {
-                standing: Standing::Current(claim),
-                ..
-            }) => self.acquisition.evidence.judge(claim, &self.camera_ids),
-            Some(Outstanding {
-                standing: Standing::Settled(outcome),
-                ..
-            }) => Some(outcome.clone()),
-            None => None,
+        let Some(segment) = segments.find(|segment| segment.recording_number == number) else {
+            return Err(NotCleared::Unknown(slot));
         };
-        match outcome {
-            None => Err(NotCleared::Undecided(slot)),
-            Some(outcome) if outcome == *written => Ok(Clearance { slot, outcome }),
-            Some(outcome) => Err(NotCleared::Changed { slot, outcome }),
+        let outcome = match &segment.standing {
+            Standing::Current(claim) => self.acquisition.evidence.judge(claim, &self.camera_ids),
+            Standing::Settled(outcome) => outcome.clone(),
+        };
+        if outcome == *written {
+            Ok(Clearance { slot, outcome })
+        } else {
+            Err(NotCleared::Changed { slot, outcome })
         }
     }
 
@@ -686,7 +734,6 @@ impl<H> Selector<H> {
         for segment in &mut self.handed_over {
             if let Standing::Current(claim) = &segment.standing {
                 let outcome = self.acquisition.evidence.judge(claim, &self.camera_ids);
-                let outcome = outcome.ok_or(RestartRefused::SegmentPending)?;
                 segment.standing = Standing::Settled(outcome);
             }
         }

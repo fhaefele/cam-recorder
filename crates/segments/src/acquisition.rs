@@ -10,7 +10,7 @@ use cam_recorder_timing::{
     CameraTiming, CaptureGroups, CaptureId, FrameRate, OtherCapture, QuietBoundary, Unsettled,
     WrongBoundary,
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Instant};
 
 /// What one start of the pulses depends on. The rate and the timings are those
 /// read back from the hardware.
@@ -25,6 +25,8 @@ pub struct AcquisitionStart {
     pub cameras: Vec<CameraTiming>,
     /// The counts directly before the pulses start.
     pub baseline: QuietBoundary,
+    /// A time before the later reading of `baseline`.
+    pub baseline_read: Instant,
 }
 
 /// Why there are no counts at the end of an acquisition.
@@ -140,7 +142,12 @@ impl<H> Acquisition<H> {
     ) -> Result<(CaptureGroups, Option<Findings>), OtherCapture> {
         let is_usable = self.is_usable();
         let judged = self.evidence.pairing.observe(group, camera_ids)?;
-        let JudgedGroup { name, end, untimed } = judged;
+        let JudgedGroup {
+            name,
+            end,
+            untimed,
+            contradiction,
+        } = judged;
         let index = name.numbers().start;
         let mut findings = Findings {
             faults: Vec::new(),
@@ -152,6 +159,10 @@ impl<H> Acquisition<H> {
             if let Some(fault) = end.fault {
                 self.report(&mut findings, fault, end.first_group, Rest::Useless);
             }
+        }
+        if let Some(fault) = contradiction {
+            findings.rest = Rest::Useless;
+            findings.faults.push(fault);
         }
         if is_usable {
             self.judge_frames(group, index, untimed, camera_ids, &mut findings);
@@ -182,15 +193,14 @@ impl<H> Acquisition<H> {
             // Nobody knows which cameras these frames are from.
             return;
         }
-        for fault in missing_cameras(group, camera_ids)
-            .into_iter()
-            .chain(untimed)
-        {
-            self.report(findings, fault, index, Rest::Useless);
-        }
-        if findings.rest == Rest::Useless && findings.cuts.is_empty() {
+        let missing = missing_cameras(group, camera_ids);
+        let faults: Vec<_> = missing.into_iter().chain(untimed).collect();
+        if !faults.is_empty() && findings.cuts.is_empty() {
             // The pairing check says nothing about the other frames.
             findings.cuts.push((index, Vec::new()));
+        }
+        for fault in faults {
+            self.report(findings, fault, index, Rest::Useless);
         }
         let previous = self.last_frames.iter().map(|last| last.map(|(id, _)| id));
         let lost = FrameFault::find(group, index, &previous.collect::<Vec<_>>());

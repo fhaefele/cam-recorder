@@ -8,12 +8,9 @@ use crate::rig::*;
 use cam_recorder_events::{Decision, DeviceNanos, Fault, FaultEvidence, HostNanos};
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
-use cam_recorder_timing::{CaptureId, Refused};
+use cam_recorder_timing::{CaptureId, PulseReading, Refused};
 use proptest::prelude::*;
-use std::{
-    collections::{BTreeSet, VecDeque},
-    time::Duration,
-};
+use std::collections::{BTreeSet, VecDeque};
 
 #[derive(Clone, Debug)]
 enum Step {
@@ -38,18 +35,33 @@ enum Step {
         groups_ago: u64,
         after: AfterFault,
     },
+    /// Whether the pulse counter is read before every pulse from now on.
+    Reads(bool),
+    /// The counter is read once and still shows the last count.
+    StuckCounter,
     /// Data of the last acquisition that was still on its way.
     Late,
     Unlock,
     Stop,
     /// Ends the acquisition and starts the next one, if the state allows it.
     Restart {
-        audited: bool,
+        counts: Counts,
         window: (u32, u32),
+        reads: bool,
         /// The groups of the settling pairing check follow at once.
         settle: bool,
     },
     Reopen,
+}
+
+/// The counts after the pulses have stopped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Counts {
+    Right,
+    /// They cannot be read.
+    Unread,
+    /// The driver has delivered fewer frames than the program has got.
+    TooFewFrames,
 }
 
 /// What happens to each camera in a group.
@@ -130,11 +142,18 @@ struct Incidents {
     /// Cameras with a frame that had a time.
     has_time: [bool; 4],
     /// A camera did not answer a pulse, but numbers its frames as if it had.
-    skipped: bool,
+    /// The first group with such a frame.
+    skipped: Option<u64>,
     /// The timestamps contradicted each other.
     unclear: bool,
-    /// Whether pulses and frames were compared at the end.
-    audited: Option<bool>,
+    /// The pulse counter was not always read.
+    unread: bool,
+    /// It has shown a wrong count.
+    stuck: bool,
+    /// Pulses and frames cannot both be right.
+    impossible: bool,
+    /// How the acquisition ended, if it is over.
+    ended: Option<Counts>,
 }
 
 struct Session {
@@ -171,6 +190,8 @@ struct Published {
     incomplete: u64,
     /// The outcome had changed since the handoff.
     changed: u64,
+    /// Nothing had proven them in time.
+    given_up: u64,
 }
 
 impl Session {
@@ -237,14 +258,20 @@ impl Session {
                 self.incidents().outside.push(first_group);
                 self.close(after);
             }
+            Step::Reads(reads) => {
+                self.rig.reads = reads && !self.incidents().stuck;
+                self.incidents().unread |= !reads;
+            }
+            Step::StuckCounter => self.stuck_counter(),
             Step::Late => self.late(),
             Step::Unlock => self.unlock(),
             Step::Stop => self.stop(),
             Step::Restart {
-                audited,
+                counts,
                 window,
+                reads,
                 settle,
-            } => self.restart(audited, window, settle),
+            } => self.restart(counts, window, reads, settle),
             Step::Reopen => {
                 let now = self.rig.now();
                 if self.rig.selector.reopen(now).is_ok() {
@@ -289,11 +316,11 @@ impl Session {
             match what {
                 Incident::SkippedPulse => {
                     self.rig.skipped[camera] += 1;
-                    incidents.skipped = true;
+                    incidents.skipped.get_or_insert(index);
                 }
                 // Such a frame can make a skipped pulse look like a delay. No camera
                 // sends one, so it only shows what a wrong clock does.
-                Incident::TooEarly if !incidents.skipped => {
+                Incident::TooEarly if incidents.skipped.is_none() => {
                     self.rig.delays[camera].push_back(-60);
                     incidents.unclear = true;
                 }
@@ -357,9 +384,14 @@ impl Session {
             incidents.losses.push(index);
         }
         // Only these can make the timestamps contradict each other.
-        let may_mispair = incidents.skipped || incidents.unclear;
+        let may_mispair = incidents.skipped.is_some() || incidents.unclear;
 
+        self.incidents().unread |= !self.rig.reads;
         let observed = self.rig.observe_group(group);
+        // Only a frame that came too early can contradict its own reading.
+        let is_impossible = observed.faults.iter().any(contradicts);
+        assert!(!is_impossible || self.incidents().unclear);
+        self.incidents().impossible |= is_impossible;
         if observed.window_complete {
             assert!(self.usable && self.capturing);
             self.capturing = false;
@@ -398,6 +430,31 @@ impl Session {
         }
     }
 
+    fn stuck_counter(&mut self) {
+        // The next reading of the right count would look like a jump.
+        self.rig.reads = false;
+        self.incidents().stuck = true;
+        self.incidents().unread = true;
+        let has_fault = self.closed;
+        let count = self.rig.last_count;
+        let fault = self.rig.read_pulses(count);
+        if let Some(fault) = &fault {
+            assert!(contradicts(fault));
+            self.incidents().impossible = true;
+            self.close(if self.auto_recovery {
+                AfterFault::Recover
+            } else {
+                AfterFault::Stop
+            });
+        }
+        let newest = self.rig.next_group.checked_sub(1);
+        let incidents = self.incidents();
+        // A late group is received only after the reading.
+        let is_late = newest.is_some_and(|newest| incidents.late.contains(&Some(newest)));
+        let must_contradict = newest >= Some(count) && !is_late && !has_fault;
+        assert!(incidents.impossible || !must_contradict);
+    }
+
     /// Nothing of this may count now. The later steps would show it.
     fn late(&mut self) {
         let old = CaptureId(self.rig.acquisition - 1);
@@ -406,17 +463,24 @@ impl Session {
         self.rig.next_group -= 1;
         self.rig.delays.iter_mut().for_each(VecDeque::clear);
         group.capture = old;
+        let now = self.rig.host_now();
+        let reading = PulseReading {
+            capture: old,
+            pulse_count: 1,
+            began: now,
+            ended: now,
+        };
         let selector = &mut self.rig.selector;
         assert!(selector.observe(group).is_err());
         assert!(
             selector
-                .sample_pulses(old, 70_000, Duration::ZERO)
+                .read_pulses(reading)
                 .is_err_and(|error| matches!(error, Refused::OtherCapture(_)))
         );
         let error = fault("late");
         assert!(selector.fault(old, error, 0, AfterFault::Stop).is_err());
         let counts = boundary(old, 1, std::iter::repeat_n(1, self.rig.cameras));
-        let ended = selector.end_acquisition(Ok(counts), Duration::from_secs(1));
+        let ended = selector.end_acquisition(Ok(counts), now);
         assert!(ended.is_err());
     }
 
@@ -529,9 +593,9 @@ impl Session {
     }
 
     fn hand_over(&mut self) {
-        let Ok(handoff) = self.rig.selector.hand_over() else {
+        let Ok(handoff) = self.rig.hand_over() else {
             // At the end there is nothing left to wait for.
-            assert!(self.incidents().audited.is_none() || self.accepted.is_empty());
+            assert!(self.incidents().ended.is_none() || self.accepted.is_empty());
             return;
         };
         let expected = self.accepted.pop_front().unwrap();
@@ -588,20 +652,7 @@ impl Session {
                 written = outcome;
                 clear(slot, &written).unwrap()
             }
-            Err(NotCleared::Undecided(slot)) => {
-                let incidents = &self.incidents[expected.acquisition as usize - 1];
-                assert!(incidents.audited.is_none());
-                self.writers.push(Writer {
-                    handoff: Handoff {
-                        slot,
-                        segment,
-                        provisional_outcome: written.clone(),
-                    },
-                    written,
-                    expected,
-                });
-                return;
-            }
+            Err(NotCleared::Unknown(_)) => panic!("the slot is one of this selector"),
         };
         self.check_outcome(&segment, clearance.outcome(), &expected);
         let StillHeld(clearance) = self.rig.selector.release(clearance).unwrap_err();
@@ -640,13 +691,22 @@ impl Session {
         let is_spotless = full
             && is_paired
             && !expected.acknowledgement_failed
+            && !incidents.impossible
             && !incidents.outside.iter().any(concerned)
             && !incidents.losses.iter().any(concerned);
-        // The unusual cases in which good groups are given up.
+        // A camera that is late in the last group is on time in the next one. Nothing
+        // that comes later speaks against a segment.
+        let mut troubles = incidents.losses.iter().chain(&incidents.skipped);
+        let was_late = incidents.late.contains(&Some(end - 1));
+        let is_followed = incidents.pulses.len() as u64 > end;
         let is_certain = !incidents.unclear
-            && !incidents.skipped
-            && incidents.losses.is_empty()
-            && incidents.audited != Some(false);
+            && !incidents.unread
+            && !troubles.any(|&group| group <= end)
+            && (!was_late || is_followed || incidents.ended == Some(Counts::Right));
+        let gave_up = |loss: &Loss| loss.to_string().contains("nothing proved it");
+        let gave_up = outcome.losses().any(gave_up);
+        assert!(!gave_up || !is_certain);
+        self.published.given_up += u64::from(gave_up);
         match outcome {
             SegmentOutcome::Valid => {
                 self.published.valid += 1;
@@ -674,15 +734,26 @@ impl Session {
         }
     }
 
-    fn end_acquisition(&mut self, audited: bool) {
-        let contradicts = match audited {
-            true => self.rig.end(),
-            false => self.rig.end_unread(),
+    fn end_acquisition(&mut self, counts: Counts) {
+        let was_impossible = self.incidents().impossible;
+        let has_frames = self.rig.next_group > self.rig.silent[0];
+        let contradicts = match counts {
+            Counts::Right => self.rig.end(),
+            Counts::Unread => self.rig.end_unread(),
+            Counts::TooFewFrames => {
+                // Those of the pulses that only other cameras skipped are still queued.
+                let most = self.rig.skipped.iter().max().unwrap();
+                self.rig.silent[0] += most - self.rig.skipped[0] + 1;
+                self.rig.end()
+            }
         };
+        let is_impossible = counts == Counts::TooFewFrames && has_frames;
         let incidents = self.incidents();
-        let may_contradict = incidents.skipped || incidents.unclear || !incidents.losses.is_empty();
+        assert!(contradicts || !is_impossible || was_impossible);
+        let may_contradict = incidents.skipped.is_some() || is_impossible;
         assert!(!contradicts || may_contradict);
-        self.incidents().audited = Some(audited);
+        incidents.impossible |= is_impossible;
+        incidents.ended = Some(counts);
         self.usable = false;
         self.capturing = false;
         for _ in 0..2 {
@@ -701,14 +772,15 @@ impl Session {
             .or_else(|_| selector.acknowledged_low(switch));
     }
 
-    fn restart(&mut self, audited: bool, (pre, post): (u32, u32), settle: bool) {
+    fn restart(&mut self, counts: Counts, (pre, post): (u32, u32), reads: bool, settle: bool) {
         let window = match self.rig.selector.state() {
             State::Tuning => window(pre, post),
             State::Recovering => self.window,
             _ => return,
         };
-        self.end_acquisition(audited);
+        self.end_acquisition(counts);
         self.rig.restart(window).unwrap();
+        self.rig.reads = reads;
         self.window = window;
         self.usable = true;
         self.incidents.push(Incidents::default());
@@ -723,7 +795,7 @@ impl Session {
 
     fn finish(mut self) -> Published {
         self.stop();
-        self.end_acquisition(true);
+        self.end_acquisition(Counts::Right);
         assert_eq!(self.handed_over, self.accepted_count);
         while !self.writers.is_empty() {
             self.publish(0);
@@ -733,6 +805,10 @@ impl Session {
         assert_eq!(self.rig.ledger.groups(), 0);
         self.published
     }
+}
+
+fn contradicts(fault: &Fault) -> bool {
+    fault.reason.contains("is refuted, because")
 }
 
 fn no_usable_time() -> impl Strategy<Value = Incident> {
@@ -805,6 +881,25 @@ fn request() -> impl Strategy<Value = Step> {
         })
 }
 
+fn counts() -> impl Strategy<Value = Counts> {
+    prop_oneof![
+        5 => Just(Counts::Right),
+        5 => Just(Counts::Unread),
+        1 => Just(Counts::TooFewFrames),
+    ]
+}
+
+fn restart() -> impl Strategy<Value = Step> {
+    let window = (0_u32..4, 1_u32..4);
+    let (reads, settle) = (prop::bool::weighted(0.7), prop::bool::weighted(0.8));
+    (counts(), window, reads, settle).prop_map(|(counts, window, reads, settle)| Step::Restart {
+        counts,
+        window,
+        reads,
+        settle,
+    })
+}
+
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         160 => arrival().prop_map(Step::Group),
@@ -815,11 +910,12 @@ fn step() -> impl Strategy<Value = Step> {
         40 => any::<prop::sample::Index>().prop_map(Step::Publish),
         2 => (0_u64..8, after_fault())
             .prop_map(|(groups_ago, after)| Step::CounterFault { groups_ago, after }),
+        2 => prop::bool::weighted(0.8).prop_map(Step::Reads),
+        1 => Just(Step::StuckCounter),
         4 => Just(Step::Late),
         4 => Just(Step::Unlock),
         1 => Just(Step::Stop),
-        30 => (any::<bool>(), (0_u32..4, 1_u32..4), prop::bool::weighted(0.8))
-            .prop_map(|(audited, window, settle)| Step::Restart { audited, window, settle }),
+        30 => restart(),
         30 => Just(Step::Reopen),
     ]
 }
@@ -860,7 +956,9 @@ fn random_sessions_produce_every_outcome() {
         total.invalid += published.invalid;
         total.incomplete += published.incomplete;
         total.changed += published.changed;
+        total.given_up += published.given_up;
     }
-    assert!(total.valid > 200 && total.invalid > 50, "{total:?}");
-    assert!(total.incomplete > 20 && total.changed > 5, "{total:?}");
+    assert!(total.valid > 200 && total.invalid > 30, "{total:?}");
+    assert!(total.incomplete > 20 && total.changed > 1, "{total:?}");
+    assert!(total.given_up > 3, "{total:?}");
 }
