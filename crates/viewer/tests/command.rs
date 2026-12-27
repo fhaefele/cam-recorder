@@ -1,27 +1,34 @@
 use serde_json::Value;
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output, Stdio},
 };
 
-fn command(args: &[&str]) -> Command {
+fn command(arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cam-recorder-viewer"));
-    command.args(args);
+    command.args(arguments);
     command
 }
 
-fn viewer(args: &[&str]) -> Output {
-    command(args).output().expect("start cam-recorder-viewer")
+fn viewer(arguments: &[&str]) -> Output {
+    let output = command(arguments).output();
+    output.expect("start cam-recorder-viewer")
 }
 
 fn recording(name: &str) -> String {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
-    let path: PathBuf = data.join(name);
-    path.to_str().unwrap().to_owned()
+    data.join(name).to_str().unwrap().to_owned()
 }
 
 fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
+}
+
+fn refused(arguments: &[&str]) -> String {
+    let output = viewer(arguments);
+    assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+    assert!(output.stdout.is_empty());
+    text(&output.stderr).into()
 }
 
 #[test]
@@ -38,8 +45,101 @@ fn version_names_the_command_and_release() {
 fn without_arguments_it_explains_itself() {
     let output = viewer(&[]);
     assert!(output.status.success());
-    assert!(text(&output.stdout).contains("inspect"));
     assert!(output.stderr.is_empty());
+    let help = text(&output.stdout);
+    for part in [
+        "--directory",
+        "--watch",
+        "--port",
+        "inspect",
+        "self",
+        "update",
+    ] {
+        assert!(help.contains(part), "{part}\n{help}");
+    }
+    assert_eq!(output.stdout, viewer(&["help"]).stdout);
+    // Everything about `inspect` is the same in both programs.
+    let help = viewer(&["inspect", "help"]);
+    assert!(text(&help.stdout).contains("Usage: cam-recorder-viewer inspect "));
+}
+
+#[test]
+fn wrong_arguments_are_a_usage_error() {
+    assert!(refused(&["--no-such-option"]).contains("--no-such-option"));
+    assert!(refused(&["--port", "99999", "a.h5"]).contains("0..=65535"));
+    assert!(refused(&["--port", "0x", "a.h5"]).contains("0x"));
+    assert!(refused(&["--watch", "a.h5"]).contains("--directory <DIR>"));
+    assert!(refused(&["--recursive", "a.h5"]).contains("--directory <DIR>"));
+    assert!(refused(&["--no-browser"]).contains("<FILE|--directory <DIR>>"));
+    let directory = env!("CARGO_MANIFEST_DIR");
+    assert!(refused(&[directory]).contains(&format!("use --directory {directory}")));
+    let output = viewer(&["inspect", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["code"], "usage_error");
+    let message = document["error"]["message"].as_str().unwrap();
+    assert!(message.contains("<PATH>"));
+}
+
+/// A signal would end it without a message.
+#[cfg(unix)]
+#[test]
+fn a_limit_for_the_size_of_files_is_an_error_of_the_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let report = directory.path().join("report");
+    let output = Command::new("sh")
+        .args(["-c", "ulimit -f 0; exec \"$@\" > \"$REPORT\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_cam-recorder-viewer"))
+        .args(["inspect", "--json"])
+        .env("REPORT", &report)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{:?}", output.status);
+    assert!(text(&output.stderr).contains("Cannot write the output: "));
+    assert_eq!(std::fs::read(report).unwrap(), b"");
+}
+
+#[test]
+fn a_directory_cannot_have_an_embedded_session_file() {
+    let directory = env!("CARGO_MANIFEST_DIR");
+    let errors = refused(&["inspect", "--effective-toml", directory]);
+    assert_eq!(
+        errors.trim_end(),
+        "cam-recorder-viewer: --effective-toml requires one HDF5 file, not a directory"
+    );
+}
+
+/// Remove the cases for playback when the viewer can play recordings.
+#[test]
+fn commands_without_their_work_fail_and_say_so() {
+    for (arguments, reason) in [
+        (&["a.h5"][..], "this version cannot play recordings yet"),
+        (
+            &["b.h5", "--port", "0", "a.h5", "--no-browser"],
+            "this version cannot play",
+        ),
+        (&["self", "update"], "there is no release source yet"),
+        // The last one of a repeated option counts.
+        (
+            &[
+                "--port=7",
+                "--port=8",
+                "--directory=a",
+                "--directory=b",
+                "--watch",
+                "--watch",
+            ],
+            "this version cannot play",
+        ),
+        (&["update"], "there is no release source yet"),
+    ] {
+        let output = viewer(arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert!(output.stdout.is_empty());
+        let errors = text(&output.stderr);
+        assert!(errors.starts_with("cam-recorder-viewer"), "{errors}");
+        assert!(errors.contains(reason), "{errors}");
+    }
 }
 
 /// Scripts depend on what the exit code does not say.
@@ -58,27 +158,11 @@ fn the_help_of_inspect_says_what_the_exit_code_means() {
     }
 }
 
+/// `--effective-toml` promises the stored text or nothing on stdout.
 #[test]
-fn unknown_options_are_a_usage_error() {
-    let output = viewer(&["--no-such-option"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert!(text(&output.stderr).contains("--no-such-option"));
-}
-
-#[test]
-fn usage_errors_are_also_json_for_programs() {
-    let output = viewer(&["inspect", "a.h5", "--json", "--effective-toml"]);
-    assert_eq!(output.status.code(), Some(2));
-    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(document["code"], "usage_error");
-    assert_eq!(document["exit_code"], 2);
-    assert!(
-        document["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("--json")
-    );
+fn a_session_file_and_a_report_exclude_each_other() {
+    let errors = refused(&["inspect", "a.h5", "--json", "--effective-toml"]);
+    assert!(errors.contains("'--json' cannot be used with"), "{errors}");
 }
 
 #[test]
@@ -198,5 +282,5 @@ fn output_that_cannot_be_written_is_a_failure() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(text(&output.stderr).contains("cannot write the output"));
+    assert!(text(&output.stderr).contains("Cannot write the output: "));
 }
