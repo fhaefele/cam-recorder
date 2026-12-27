@@ -49,11 +49,14 @@ proptest! {
         // Twice the rate and two pulses more are possible in a pause. The pulses since the
         // last value that can be true decide.
         let (mut pulses, mut pause, mut is_known) = (0, 0, true);
+        let mut was_wrong = false;
         for &(more, is_wrong) in samples {
             pulses += more;
             pause += more;
             now.0 += time(more);
-            is_known &= 2 * pause + 3 < WRAP;
+            // After two wrong values in a row the counter may have started again.
+            is_known &= 2 * pause + 3 < WRAP && !(was_wrong && is_wrong);
+            was_wrong = is_wrong;
             let shown = (baseline + pulses) % WRAP;
             let counted = run.read_pulses(PulseReading {
                 capture: OWN,

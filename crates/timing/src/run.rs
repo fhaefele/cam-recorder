@@ -390,9 +390,10 @@ impl PulseRun {
     /// counts an older value cannot be true.
     ///
     /// A value that cannot be true is an error and proves nothing, and the next one that can
-    /// is compared again. If the counter may have wrapped unnoticed since the last such value,
-    /// which is possible after more than 32766 periods (163 s at 200 Hz), no later reading
-    /// counts and the comparison at the stop can only be inconclusive.
+    /// is compared again. After two such values in a row the counter may have started again,
+    /// and more than 32766 periods (163 s at 200 Hz) after the last good value it may have
+    /// wrapped unnoticed. Then no later reading counts, and the comparison at the stop can only
+    /// be inconclusive.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
