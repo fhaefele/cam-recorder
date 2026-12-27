@@ -6,7 +6,7 @@ use cam_recorder_events::{Decision, EventBody, RejectionReason};
 use cam_recorder_run_report::{Outcome as RunOutcome, RequestState};
 
 use super::{
-    bench::{DiskTurn, Done, Fate, Story, opened, play, settings},
+    bench::{DiskTurn, Done, Fate, Story, opened, play, play_with_inputs, settings},
     camera::Trouble,
     random::check,
 };
@@ -176,6 +176,47 @@ fn a_fault_after_the_proof_leaves_a_recording_valid() {
     assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
     assert!(done.outcome.problem.is_some());
     assert_eq!(done.report.outcome(), RunOutcome::Explained);
+}
+
+/// At 403 ms the boundary has arrived and the camera inbox first goes quiet.
+#[test]
+fn a_stop_at_commit_counts_even_behind_several_batches_of_keys() {
+    for with_signals in [false, true] {
+        for keys in [0, 150] {
+            let mut requests_ms = vec![400];
+            requests_ms.extend(std::iter::repeat_n(403, keys));
+            let story = Story {
+                requests_ms,
+                stop_ms: 403,
+                pauses_us: vec![1000],
+                ..Story::default()
+            };
+            let done = play_with_inputs(&story, with_signals);
+            assert_eq!(done.outcome.summary.accepted(), 0, "{}", done.log());
+            assert_eq!(done.count("acknowledgement"), 0);
+            assert_eq!(
+                rejections(&done).last(),
+                Some(&RejectionReason::ShuttingDown)
+            );
+            let start = done.events[0].monotonic_ns.0;
+            assert!(time_of(&done, "shutdown-requested") <= start + 405_000_000);
+        }
+    }
+}
+
+#[test]
+fn a_clear_stop_flag_allows_commit_while_keys_are_still_queued() {
+    let mut requests_ms = vec![400];
+    requests_ms.extend(std::iter::repeat_n(403, 150));
+    let story = Story {
+        requests_ms,
+        stop_ms: 404,
+        pauses_us: vec![1000],
+        ..Story::default()
+    };
+    let done = play_with_inputs(&story, true);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    assert_eq!(done.accepted.len(), 1);
 }
 
 /// The images of the pulse are there at 404.7 ms, but the session gets them long after the

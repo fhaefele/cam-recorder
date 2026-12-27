@@ -350,7 +350,7 @@ fn capture(
             None
         }
     };
-    let ended = session.capture(process, &controls.inputs);
+    let ended = session.capture_with_signals(process, &controls.inputs, controls.signals);
     *outputs = ended.process.outputs;
     let cleanup = supervisor.settle();
     // The operator may need to switch something off even while writers are stuck.

@@ -33,6 +33,7 @@ use crate::{
     Limits, Outcome, Plan, Revision,
     core::{Closed, Core, Effect},
     files::{FilesAnswer, FilesOrder, follow as follow_files},
+    run::Inputs,
     writers::{Followed, WriteJob, WriterAnswer, WriterOrder, follow, work, write},
 };
 
@@ -246,6 +247,10 @@ pub fn settings(story: &Story, takes: &Path) -> (RequestedSession, Readback) {
 }
 
 pub fn play(story: &Story) -> Done {
+    play_with_inputs(story, false)
+}
+
+pub fn play_with_inputs(story: &Story, with_signals: bool) -> Done {
     let root = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(root.path()).unwrap();
     let takes = base.join("takes");
@@ -311,12 +316,16 @@ pub fn play(story: &Story) -> Done {
     }
     bench.core.begin(HostNanos(START));
     bench.perform(true);
-    bench.capture(story);
+    bench.capture(story, with_signals);
     bench.finish(directory, root)
 }
 
 impl Bench {
-    fn capture(&mut self, story: &Story) {
+    fn capture(&mut self, story: &Story, with_signals: bool) {
+        let (sender, queue) = mpsc::channel();
+        let stopping = Cell::new(false);
+        let stopped = || stopping.get();
+        let mut controls = Inputs::new(&queue, if with_signals { Some(&stopped) } else { None });
         let requests = story.requests_ms.iter().zip(story.keys_ms.iter().cycle());
         let requests = requests.map(|(&ms, key)| (ms + key, ms, None));
         let mut inputs: Vec<_> = requests.collect();
@@ -344,13 +353,13 @@ impl Bench {
                 self.disk_works(false);
                 self.perform(true);
             }
+            let idle = !self.cameras.is_dead && self.now >= caught_up + story.busy_ms * MS;
             if self.cameras.is_dead {
                 self.core
                     .camera_failed("synthetic end", HostNanos(self.now));
-            } else if self.now >= caught_up + story.busy_ms * MS {
+            } else if idle {
                 caught_up = self.now;
                 self.now += story.late_us * 1000;
-                self.core.caught_up(HostNanos(self.now));
             }
             self.perform(true);
             while let Some((_, ms, cause)) =
@@ -358,15 +367,19 @@ impl Bench {
             {
                 let detected = MonotonicNanos(START + ms * MS);
                 let input = match cause {
-                    Some(cause) => Input::Stop(StopRequest { cause, detected }),
+                    Some(cause) => {
+                        stopping.set(true);
+                        Input::Stop(StopRequest { cause, detected })
+                    }
                     None => Input::Request(RecordingRequest {
                         source: RequestSource::Keyboard,
                         detected,
                     }),
                 };
-                self.core.input(input, HostNanos(self.now));
-                self.perform(true);
+                sender.send(input).unwrap();
             }
+            controls.take(&mut self.core, idle, || HostNanos(self.now));
+            self.perform(true);
             if log_fails.take_if(|at| *at <= self.now).is_some() {
                 self.core.log_failed("synthetic", HostNanos(self.now));
             }
