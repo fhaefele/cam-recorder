@@ -8,7 +8,11 @@ use crate::{
 use cam_recorder_playback::{Collection, Directory, Player, Sources, page};
 use cam_recorder_web::{Response, Server};
 use serde_json::{Value, json};
-use std::{path::Path, thread};
+use std::{
+    path::Path,
+    sync::{Arc, RwLock},
+    thread,
+};
 
 /// What each camera shows: the text of its gap, or the size and the samples of
 /// its image.
@@ -34,8 +38,17 @@ const NOTE_EVERYTHING: &str = "window.notes = [];
   };
   requestAnimationFrame(note);";
 
+fn viewer(sources: Sources) -> Player {
+    Player::new(Collection::open(sources).unwrap())
+}
+
 fn serve(sources: Sources) -> String {
-    let player = Player::new(Collection::open(sources).unwrap());
+    serve_current(&Arc::new(RwLock::new(viewer(sources))))
+}
+
+/// Another program can take the place of the first one behind the same address.
+fn serve_current(current: &Arc<RwLock<Player>>) -> String {
+    let current = Arc::clone(current);
     let server = Server::bind(0).unwrap();
     let url = server.url();
     thread::spawn(move || {
@@ -43,7 +56,7 @@ fn serve(sources: Sources) -> String {
             if request.path == "/" {
                 return page(request);
             }
-            let answer = player.answer(request);
+            let answer = current.read().unwrap().answer(request);
             answer.unwrap_or_else(|| Response::error(404, "not found"))
         })
     });
@@ -339,6 +352,15 @@ fn a_replaced_recording_can_be_chosen_again_without_watching() {
     }
     let open = "document.querySelector('#recordings').selectedOptions[0].text";
     browser.wait_for(&format!("{open} === 'Choose recording'"));
+}
+
+/// Takes a recording from the list.
+fn choose(browser: &mut Chromium, name: &str) {
+    browser.run(&format!(
+        "(() => {{ const list = document.querySelector('#recordings');
+           list.value = [...list.options].find(({{text}}) => text === '{name}').value;
+           list.dispatchEvent(new Event('change')); }})()"
+    ));
 }
 
 /// Runs a request as another window of the page does.
@@ -1201,11 +1223,7 @@ fn a_tab_whose_recording_cannot_be_opened_opens_no_other() {
     browser.reload();
     status(&mut browser, "Nothing is shown");
     browser.wait_for("document.querySelector('#recordings').options.length === 3");
-    browser.run(
-        "(() => { const list = document.querySelector('#recordings');
-           list.value = [...list.options].find(({text}) => text === 'clip-0.h5').value;
-           list.dispatchEvent(new Event('change')); })()",
-    );
+    choose(&mut browser, "clip-0.h5");
     browser.wait_for("document.title === 'clip-0.h5 · Player'");
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
 
@@ -1221,6 +1239,34 @@ fn a_tab_whose_recording_cannot_be_opened_opens_no_other() {
     browser.wait_for("document.querySelector('#recordings').options.length === 3");
     let selected = "document.querySelector('#recordings').selectedOptions[0].text";
     assert_eq!(browser.run(selected), "Choose recording");
+}
+
+/// Playback has gone on in the meantime, but nothing follows a failure.
+#[test]
+#[ignore = "needs a Chromium"]
+fn playback_that_fails_at_its_first_image_shows_no_later_one() {
+    let change = "async (url, load) => {
+        if (!/[?&]position=0&/.test(url)) return load();
+        await wait(250);
+        return failure('the first one failed');
+      }";
+    let (_directory, mut browser) = start(
+        |browser| with_answers(browser, change),
+        &[Recording::simple(0)],
+    );
+    browser.wait_for("!document.querySelector('#play').disabled");
+    browser.run(
+        "(() => { const rate = document.querySelector('#fps');
+           rate.value = 120;
+           rate.dispatchEvent(new Event('input'));
+           document.querySelector('#play').click(); })()",
+    );
+    let failed = "Cannot display position 1: the first one failed";
+    status(&mut browser, failed);
+    thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(browser.run(SHOWN), json!([null, null]));
+    assert_eq!(text(&mut browser, "counter"), "");
+    status(&mut browser, failed);
 }
 
 /// The last position would end the playback.

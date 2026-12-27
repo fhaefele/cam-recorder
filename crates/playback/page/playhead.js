@@ -189,6 +189,8 @@ export class Playhead {
   /** The images before it stay, but the next step starts from here. */
   fail(position, problem) {
     this.pause();
+    // There are no images to go back to, and no later ones take their place.
+    if (this.shown === null) this.restart();
     this.wanted = this.requested = position;
     this.failure = {position, message: problem.message};
     this.changed();
