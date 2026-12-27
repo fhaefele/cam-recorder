@@ -4,13 +4,13 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     BoardConnection, BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts,
-    CameraLimits, CameraState, CaptureEnd, CaptureFault, CompletedGroup, CounterReading,
-    CounterReport, Deliveries, Discovery, ExitReason, FailedImage, FoundCamera, Frame, FrameFacts,
-    FromCameras, Hello, ImageStatus, Input, InputSample, Inventory, LinkErrorRise,
-    MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened, PciLink, PulseReading,
-    QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema, SettingRange,
-    SettingRanges, StartCapture, StopCapture, Switched, ToCameras, TriggerRouting, VERSION, Wire,
-    WrongHello, encode,
+    CameraLimits, CameraState, CaptureEnd, CaptureFault, CaptureStart, CompletedGroup,
+    CounterReading, CounterReport, Deliveries, Discovery, ExitReason, FailedImage, FoundCamera,
+    Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample, Inventory,
+    LinkErrorRise, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened, PciLink,
+    PulseReading, QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema,
+    SettingRange, SettingRanges, StartCapture, StopCapture, Switched, ToCameras, TriggerRouting,
+    VERSION, Wire, WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
@@ -159,7 +159,10 @@ fn from_cameras() -> Vec<FromCameras> {
             missing: vec!["left".to_owned(), "right".to_owned()],
         })),
         FromCameras::PoolTaken { handover: 32 },
-        FromCameras::Started(Ok(boundaries())),
+        FromCameras::Started(Ok(CaptureStart {
+            boundaries: boundaries(),
+            has_first_images: true,
+        })),
         FromCameras::Stopped(Ok(CaptureEnd {
             boundaries: boundaries(),
             triggers_stopped: Err(error()),
@@ -413,7 +416,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (11, 3_776_455_778_806_728_732, 18_149_411_410_693_515_191),
+        (11, 15_531_307_428_362_033_540, 13_823_431_868_670_074_847),
         "{structure}"
     );
 }

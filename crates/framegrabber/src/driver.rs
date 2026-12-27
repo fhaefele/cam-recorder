@@ -244,9 +244,11 @@ impl<I: Installation> Driver<I> {
     fn not_opened(&self, failure: NotOpened, board_index: u64) -> OpenFailure {
         let mut failure = not_opened(failure);
         if let Some(report) = &mut failure.released
-            && report.acknowledgement_low.is_ok()
+            && report.outputs_are_safe()
         {
-            report.acknowledgement_low = self.check_bank(board_index);
+            let bank = self.check_bank(board_index);
+            report.triggers_stopped = bank.clone();
+            report.acknowledgement_low = bank;
         }
         failure
     }
@@ -405,7 +407,7 @@ fn give_back(
     let released = grabber.close();
     let done = |result: Result<(), Error>| result.map_err(|error| channels.error(error));
     ReleaseReport {
-        triggers_stopped: done(triggers_stopped),
+        triggers_stopped: done(triggers_stopped).and(bank.clone()),
         acknowledgement_low: done(acknowledgement_low).and(bank),
         released: done(released),
     }

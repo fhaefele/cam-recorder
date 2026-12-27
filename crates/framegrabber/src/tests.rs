@@ -624,7 +624,7 @@ fn a_cleanup_tries_every_step_and_reports_each() {
         ];
         // Without the first answer nobody knows what ground means.
         let expected = [
-            [2, 3, 4].contains(&number),
+            [1, 2, 3, 4].contains(&number),
             [1, 5].contains(&number),
             number == 6,
         ];
@@ -664,9 +664,10 @@ fn ground_proves_nothing_with_another_front_gpio_bank() {
     };
     let unsafe_outputs = |report: ReleaseReport| {
         assert!(!report.outputs_are_safe());
-        assert_eq!(report.triggers_stopped, Ok(()));
-        let error = report.acknowledgement_low.unwrap_err().to_string();
-        assert!(error.contains("settings are se,pu,in"), "{error}");
+        for output in [report.triggers_stopped, report.acknowledgement_low] {
+            let error = output.unwrap_err().to_string();
+            assert!(error.contains("settings are se,pu,in"), "{error}");
+        }
         assert_eq!(report.released, Ok(()));
     };
     let fake = inverted();

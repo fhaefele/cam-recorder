@@ -11,9 +11,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, LINK_ERRORS_LIMIT, LinkErrorRise,
-    MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading, ReadError, ReleaseReport,
-    StartCapture, StopCapture, ToCameras,
+    CameraError, CaptureEnd, CaptureStart, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
+    LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading, ReadError,
+    ReleaseReport, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 use cam_recorder_model::CameraName;
@@ -429,15 +429,12 @@ impl<D: CameraDriver> Session<D> {
             capture.expect_silence();
         }
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
+        let grounded = outputs.turn_off(Output::ExportedPulses).map(drop);
         let acquisition = open.abandon_capture();
         if let Some(thread) = self.acknowledgement.take() {
             let _ = thread.join();
         }
         let acknowledgement_low = outputs.turn_off(Output::Acknowledgement).map(drop);
-        let grounded = open.cameras.ground_trigger_output();
-        if grounded.is_err() {
-            self.shared.alarm.raise(ExitReason::OutputsUnknown);
-        }
         outputs.disconnect();
         let mut shared = open.cameras;
         // Only a guard of the outputs or a thread that reads something for a capture can
@@ -491,8 +488,7 @@ impl<C: Cameras> Open<C> {
         // It must not go on without somebody who takes the images.
         capture.check()?;
         // The recorder would take an image from before the pulses for the first one.
-        let any_image = |camera: &Deliveries| camera.received != 0;
-        if !boundaries.settled() || boundaries.later.cameras.values().any(any_image) {
+        if !boundaries.settled() || capture.may_have_image()? {
             let arriving = "images or pulses arrive although the generator is stopped";
             let error = boundaries.failure().cloned();
             return Err(error.unwrap_or_else(|| CameraError::failed(arriving)));
@@ -510,8 +506,13 @@ impl<C: Cameras> Open<C> {
         }
         capture.expect_images(&boundaries);
         capture
-            .await_first_pulses()
-            .and_then(|()| capture.announce(boundaries))
+            .await_first_images()
+            .and_then(|has_first_images| {
+                capture.announce(CaptureStart {
+                    boundaries,
+                    has_first_images,
+                })
+            })
             .map_err(|error| still_on(error, shared.outputs.turn_off(Output::Pulses)))
     }
 

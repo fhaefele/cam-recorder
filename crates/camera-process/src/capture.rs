@@ -11,8 +11,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    BoundaryReading, CameraError, CaptureFault, CompletedGroup, CounterReport, Deliveries,
-    FailedImage, Frame, FromCameras, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture,
+    BoundaryReading, CameraError, CaptureFault, CaptureStart, CompletedGroup, CounterReport,
+    Deliveries, FailedImage, Frame, FromCameras, MonotonicNanos, PulseReading, QuietBoundaries,
+    StartCapture,
 };
 use cam_recorder_images::CameraPool;
 use cam_recorder_model::CameraName;
@@ -20,7 +21,6 @@ use cam_recorder_model::CameraName;
 use crate::{
     Cameras, CapturedImage,
     copying::{Copied, Copying},
-    first_pulses::FirstPulses,
     front_input,
     outputs::Output,
     session::Shared,
@@ -33,9 +33,8 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 /// the note of it.
 const PULSES_WITHOUT_WRAP: f64 = 65_000.0;
 const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
-/// How long a start waits at most until the first pulses are answered. At a rate
-/// that needs longer, a camera that skips pulses is a fault instead.
-const FIRST_PULSES_LIMIT: Duration = Duration::from_secs(1);
+/// How long a start waits at most for the first images.
+const FIRST_IMAGES_LIMIT: Duration = Duration::from_secs(1);
 /// How long the threads of a capture have at least to end. They notice it within
 /// some milliseconds, unless a call to the cameras takes longer. Only one that can have
 /// an image is waited for any longer.
@@ -82,8 +81,8 @@ struct Context<C: Cameras> {
     /// Time between two readings of the counts.
     quiet: Duration,
     ending: AtomicBool,
-    /// Whether all cameras have answered the first pulses one by one.
-    confirmed: AtomicBool,
+    /// Whether every camera has delivered its first image.
+    has_first_images: AtomicBool,
     phase: Mutex<Phase>,
     sent: Mutex<Sent>,
     /// How many calls that wait for an image have returned. What they brought is counted
@@ -131,17 +130,31 @@ impl Delivered {
     }
 }
 
+/// All images of the capture at one moment.
+#[derive(Debug)]
+struct Images {
+    /// Before the first camera was asked. An image that came later can be missing here.
+    began: Instant,
+    /// In the driver.
+    waiting: BTreeMap<CameraName, Result<u64, CameraError>>,
+    taken: BTreeMap<CameraName, Delivered>,
+    /// See [`Sent::is_uncertain`].
+    is_uncertain: bool,
+    /// Whether every image that the driver had given away is in `taken`.
+    has_all: bool,
+}
+
 /// One reading of all counts.
 #[derive(Debug)]
 struct Counts {
-    /// Before the first camera was asked. An image that came later can be missing here.
+    /// See [`Images::began`].
     began: Instant,
     reading: BoundaryReading,
     /// Whether each camera has made as many images as pulses came.
     all_answered: bool,
     /// See [`Sent::is_uncertain`].
     is_uncertain: bool,
-    /// Whether every image that the driver had given away is in the reading.
+    /// See [`Images::has_all`].
     has_all: bool,
 }
 
@@ -181,7 +194,7 @@ impl<C: Cameras> Capture<C> {
             names,
             quiet: request.quiet,
             ending: AtomicBool::new(false),
-            confirmed: AtomicBool::new(false),
+            has_first_images: AtomicBool::new(false),
             calls: AtomicU64::new(0),
             pulses_since: Mutex::new(None),
             frame_rate_hz,
@@ -273,6 +286,18 @@ impl<C: Cameras> Capture<C> {
         self.context.read_counts(false, || self.has_call_returned())
     }
 
+    /// Whether an image has come, also if a call only may have one. The boundaries read the
+    /// pulses last, which can take long, and do not have an image that comes meanwhile.
+    pub fn may_have_image(&self) -> Result<bool, CameraError> {
+        let images = self.context.read_images(false, || self.has_call_returned());
+        let is_taken = |camera: &Delivered| camera.reported + camera.in_hand > 0;
+        let mut any = !images.has_all || images.taken.values().any(is_taken);
+        for waiting in images.waiting.into_values() {
+            any |= waiting? > 0;
+        }
+        Ok(any)
+    }
+
     /// Waits until the call that was looking for an image has returned, but not for long.
     ///
     /// Until then it can have an image that is neither in the driver nor in a count.
@@ -362,35 +387,38 @@ impl<C: Cameras> Capture<C> {
         }
     }
 
-    /// Waits until the first pulses are answered, which are running now. An error of
-    /// the capture until then is the answer to the request to start.
-    pub fn await_first_pulses(&self) -> Result<(), CameraError> {
-        // If only every second pulse is answered, the fifth image belongs to the ninth pulse,
-        // which comes eight periods after the first.
+    /// Waits for the first image of every camera, but not for long, and returns whether they
+    /// came. The pulses are running now. An error of the capture until then is the answer to
+    /// the request to start.
+    pub fn await_first_images(&self) -> Result<bool, CameraError> {
+        // At low rates the images need some periods, at high ones the transfer needs its time.
         let limit = Duration::try_from_secs_f64(8.0 / self.context.frame_rate_hz);
-        let limit = limit.map_or(FIRST_PULSES_LIMIT, |limit| {
-            (limit + Duration::from_millis(100)).min(FIRST_PULSES_LIMIT)
+        let limit = limit.map_or(FIRST_IMAGES_LIMIT, |limit| {
+            (limit + Duration::from_millis(100)).min(FIRST_IMAGES_LIMIT)
         });
         let give_up = Instant::now() + limit;
-        while !self.context.confirmed.load(SeqCst) && Instant::now() < give_up {
+        loop {
             self.check()?;
+            let has_come = self.context.has_first_images.load(SeqCst);
+            if has_come || Instant::now() >= give_up {
+                return Ok(has_come);
+            }
             if !self.context.sleep(Duration::from_millis(1)) {
                 let text = "the camera process is ending";
                 return Err(CameraError::NotPossibleNow(text.to_owned()));
             }
         }
-        Ok(())
     }
 
     /// Answers the request to start, unless the capture has failed until now. A
     /// later failure is reported after this answer.
-    pub fn announce(&self, boundaries: QuietBoundaries) -> Result<(), CameraError> {
+    pub fn announce(&self, start: CaptureStart) -> Result<(), CameraError> {
         let mut phase = self.context.phase();
         if let Phase::Failed(error) = &*phase {
             return Err(error.clone());
         }
         *phase = Phase::Started;
-        self.context.send(FromCameras::Started(Ok(boundaries)));
+        self.context.send(FromCameras::Started(Ok(start)));
         Ok(())
     }
 
@@ -481,26 +509,41 @@ impl<C: Cameras> Context<C> {
     }
 
     /// After the last reading nothing of this capture is sent any more. `has_all` is asked
-    /// after the driver, see [`Counts::has_all`].
-    fn read_counts(&self, is_last: bool, has_all: impl FnOnce() -> bool) -> Counts {
+    /// after the driver, see [`Images::has_all`].
+    fn read_images(&self, is_last: bool, has_all: impl FnOnce() -> bool) -> Images {
         // Images only move from the driver to this process, so reading in this
         // order can count one twice but cannot leave one out.
         let began = Instant::now();
         let cameras = self.names.iter();
         let waiting = cameras.map(|&camera| (camera, self.cameras.waiting_images(camera)));
-        let waiting: Vec<_> = waiting.collect();
+        let waiting = waiting.collect();
         let has_all = has_all();
-        let (delivered, is_uncertain) = {
-            let mut sent = self.sent();
-            sent.is_final |= is_last;
-            (sent.images.clone(), sent.is_uncertain)
-        };
+        let mut sent = self.sent();
+        sent.is_final |= is_last;
+        Images {
+            began,
+            waiting,
+            taken: sent.images.clone(),
+            is_uncertain: sent.is_uncertain,
+            has_all,
+        }
+    }
+
+    /// See [`Self::read_images`].
+    fn read_counts(&self, is_last: bool, has_all: impl FnOnce() -> bool) -> Counts {
+        let Images {
+            began,
+            waiting,
+            taken,
+            is_uncertain,
+            has_all,
+        } = self.read_images(is_last, has_all);
         let pulse_count = self.cameras.pulse_count();
         // Before the first pulse no image is expected.
         let pulses = self.pulses_until(&pulse_count);
         let mut all_answered = !is_uncertain && !self.can_have_wrapped();
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
-            let delivered = delivered[&camera];
+            let delivered = taken[&camera];
             let queued = waiting.map(|waiting| waiting + delivered.in_hand);
             if let Some(pulses) = pulses {
                 let lost = self.cameras.lost_images(camera);
@@ -534,24 +577,6 @@ impl<C: Cameras> Context<C> {
         Some(count.as_ref().ok()?.wrapping_sub(*before) as u16)
     }
 
-    /// Whether about twice as many pulses were sent as the camera has made images, which are
-    /// this many with those that were taken.
-    ///
-    /// The counter also has the pulses whose images are still being exposed or read out. Of a
-    /// camera that answers every pulse, two such images are enough to look like this at the
-    /// third image, but at the fifth it takes four. So earlier images confirm nothing.
-    fn are_pulses_unanswered(&self, camera: CameraName, taken: u64) -> bool {
-        if taken < 5 {
-            return false;
-        }
-        // In this order, so that an image that comes in between is not missed.
-        let pulses = self.pulses_until(&self.cameras.pulse_count());
-        let waiting = self.cameras.waiting_images(camera);
-        // After its fifth image such a camera has had nine pulses.
-        let counts = pulses.zip(waiting.ok());
-        counts.is_some_and(|(pulses, waiting)| u64::from(pulses) + 1 >= 2 * (taken + waiting))
-    }
-
     /// Whether so many pulses can have come that equal numbers can differ by a whole turn of
     /// the counter.
     fn can_have_wrapped(&self) -> bool {
@@ -562,13 +587,11 @@ impl<C: Cameras> Context<C> {
     }
 
     fn deliver_groups(&self, pool: &CameraPool, group_limit: Duration) {
-        let cameras = self.names.iter().copied();
-        let mut first = FirstPulses::new(cameras, self.frame_rate_hz);
         let copying = Copying::new(pool.layout());
         let result: Result<(), Box<CaptureFault>> = thread::scope(|scope| {
             let helpers = copying.start_helpers(scope);
             let _helpers = helpers.map_err(|error| boxed(CameraError::failed(error)))?;
-            while self.deliver_group(pool, group_limit, &copying, &mut first)? {}
+            while self.deliver_group(pool, group_limit, &copying)? {}
             Ok(())
         });
         if let Err(fault) = result
@@ -610,7 +633,6 @@ impl<C: Cameras> Context<C> {
         pool: &'a CameraPool,
         limit: Duration,
         copying: &Copying<'a, C::Image<'a>>,
-        first: &mut FirstPulses,
     ) -> Result<bool, Box<CaptureFault>> {
         // All cameras come before the first copy. A copy in between would delay
         // the later cameras and make their driver buffers run out.
@@ -623,18 +645,11 @@ impl<C: Cameras> Context<C> {
         if has_ended || images.is_empty() {
             return failures.into_result().map(|()| !has_ended);
         }
-        for (&camera, frame) in &frames {
-            if let Frame::Delivered(facts) = frame
-                && let Err(error) = first.add(camera, facts, || {
-                    self.are_pulses_unanswered(camera, facts.number)
-                })
-            {
-                failures.add(error);
-                return failures.into_result().map(|()| false);
-            }
-        }
-        if first.are_confirmed() {
-            self.confirmed.store(true, SeqCst);
+        if frames
+            .values()
+            .all(|frame| matches!(frame, Frame::Delivered(_)))
+        {
+            self.has_first_images.store(true, SeqCst);
         }
 
         // Until a slot is free the images stay in the buffers of the driver, so a

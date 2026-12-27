@@ -54,10 +54,10 @@ pub use inventory::{
 };
 pub use messages::{
     BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,
-    CaptureFault, CompletedGroup, CounterReading, CounterReport, Deliveries, FailedImage, Frame,
-    FrameFacts, FromCameras, ImageStatus, InputSample, LINK_ERRORS_LIMIT, LinkErrorRise,
-    OpenRequest, Opened, PulseReading, QuietBoundaries, ReleaseReport, RequestedCamera,
-    StartCapture, StopCapture, Switched, ToCameras,
+    CaptureFault, CaptureStart, CompletedGroup, CounterReading, CounterReport, Deliveries,
+    FailedImage, Frame, FrameFacts, FromCameras, ImageStatus, InputSample, LINK_ERRORS_LIMIT,
+    LinkErrorRise, OpenRequest, Opened, PulseReading, QuietBoundaries, ReleaseReport,
+    RequestedCamera, StartCapture, StopCapture, Switched, ToCameras,
 };
 pub use program::{ExitReason, Role};
 pub use time::MonotonicNanos;
