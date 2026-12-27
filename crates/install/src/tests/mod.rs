@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod changes;
+mod facts;
 mod interruptions;
 mod owners;
 mod releases;

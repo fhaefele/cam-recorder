@@ -15,6 +15,19 @@
 //! ~/.local/bin/cam-recorder -> ~/.local/share/cam-recorder-install/current/cam-recorder
 //! ```
 //!
+//! # What the installer knows about an installation
+//!
+//! Nothing else is remembered, and none of this follows from the rest. If a change
+//! is refused or fails, all of it stays as it was.
+//!
+//! | Fact | Where it is | If it is missing | If it is wrong |
+//! |---|---|---|---|
+//! | Which files a version has | its `manifest.json`, whose checksum is in the name of the directory | The files are nobody's. An update works, says that it could not compare the versions, and names the directory, which stays. | The same. |
+//! | Which version is active | `current` | The commands do nothing. The next installation makes its version active. Until then all complete versions stay, and the new one must have what they have. | A link or file of somebody else: every change is refused. A version that is gone: an update works and says that it could not compare. |
+//! | Where the commands are | `settings.json` | Every change is refused until an installation names the directory. | Unreadable: the same, after moving it away. A directory that is gone: an update is refused until another one is named, and uninstalling names the one without commands. |
+//! | Which commands there are | the links in that directory, by name and target | The next installation creates them. Uninstalling says that there were none. | A name that belongs to somebody else: a change that needs it is refused, others leave it alone. |
+//! | What an interrupted installation left | names with `.new`, and permissions that nobody else gives a file | An unfinished file whose permissions were changed is one of somebody else. It stays and is named. | The same. |
+//!
 //! # What is protected
 //!
 //! - A version is complete, checked and synced to disk before anything leads to
@@ -31,8 +44,7 @@
 //!   content. A version is always a directory itself. Everything else stays and is
 //!   named, also a command that belongs to somebody else.
 //! - Something of somebody else in a place that a change needs stops the change
-//!   before it begins. So do settings that are lost, because only they say where
-//!   the commands are.
+//!   before it begins.
 //! - A release is read completely and compared with its manifest before anything
 //!   is changed.
 //!
@@ -41,8 +53,8 @@
 //! - Linux hides what a program with special rights runs. Only the installer calls
 //!   [`keep_version_in_use`] so far, so an update can delete the version of another
 //!   program that runs with such rights.
-//! - Some network file systems only lock a directory for programs that share it.
-//!   There, old versions stay and are named.
+//! - On a network file system, the lock of a version only works within one computer.
+//!   An update can delete a version that a program on another computer uses.
 //! - A program that somebody else puts in the place of a file between the last look
 //!   at it and the change right after that is not noticed.
 //! - The checksums find damage. They do not prove who made a release.

@@ -15,7 +15,7 @@ use crate::{
     disk::{CopyError, Disk, HeldLock},
     error::quoted,
     manifest::{CAMERA_PROGRAM, FileRecord, Manifest},
-    ownership::{exists, is_empty_file},
+    ownership::{self, exists, is_directory},
     probe,
     release::Release,
     running,
@@ -159,11 +159,15 @@ impl Installation {
     }
 
     fn commands(&self, settings: &Settings) -> Commands<'_> {
-        Commands {
+        let mut commands = Commands {
             directory: settings.commands.clone(),
             current: self.versions().current_link(),
             disk: &self.disk,
-        }
+            is_used: false,
+        };
+        // What cannot be read is reported when it is used.
+        commands.is_used = commands.own().map_or(true, |own| !own.is_empty());
+        commands
     }
 
     fn settings(&self) -> Result<Settings, Error> {
@@ -173,7 +177,7 @@ impl Installation {
             Some(saved) => Ok(saved),
             // They are written before a version is complete, so they were lost, and
             // its commands can be in any directory.
-            None if exists(&versions.current_link()) || versions.has_complete()? => {
+            None if exists(&versions.current_link()) || !versions.complete()?.is_empty() => {
                 Err(Error::UnknownCommandDirectory(path))
             }
             None => Ok(Settings::new(self.default_commands.clone())),
@@ -183,14 +187,21 @@ impl Installation {
     /// The settings with the directory that was asked for.
     fn chosen_settings(&self, options: &Options) -> Result<Settings, Error> {
         let Some(directory) = &options.commands else {
-            return self.settings();
+            let settings = self.settings()?;
+            // The commands came before the link to the active version.
+            if exists(&self.versions().current_link()) && !settings.commands.is_dir() {
+                return Err(Error::MissingCommandDirectory(settings.commands));
+            }
+            return Ok(settings);
         };
         let directory = std::path::absolute(directory)
             .map_err(|error| Error::disk("find", directory, error))?;
         match Settings::read(&self.root.join(SETTINGS))? {
             Some(saved) if is_same(&saved.commands, &directory) => Ok(saved),
-            Some(saved) => Err(Error::OtherCommandDirectory(saved.commands)),
-            None => Ok(Settings::new(directory)),
+            Some(saved) if self.commands(&saved).is_used => {
+                Err(Error::OtherCommandDirectory(saved.commands))
+            }
+            _ => Ok(Settings::new(directory)),
         }
     }
 
@@ -201,30 +212,55 @@ impl Installation {
     pub fn install(&self, release: &Path, options: &Options) -> Result<Change, Error> {
         // What cannot be used is refused before anything is changed.
         let release = Release::open(release)?;
-        self.check()?;
         self.disk.create_directories(&self.root)?;
-        let (_lock, before) = self.lock()?;
-        let versions = self.versions();
-        let existing = versions.names()?;
-        let result = self.install_from(&release, options, before.as_deref());
-        match &result {
-            // The version before is what a power failure could return to.
-            Ok(_) | Err(Error::Incomplete { .. }) => {}
-            Err(_) => {
-                // Without an active version, all of them are remains.
-                let is_kept = |name: &str| {
-                    before.is_some()
-                        && !is_unfinished_version(name)
-                        && existing.iter().any(|existing| existing == name)
-                };
-                let left = versions.prune_except(is_kept);
-                if before.is_none() && left.is_ok_and(|left| left.is_empty()) {
-                    // What stays is no reason to hide the first error.
-                    let _ = self.remove_commands().and_then(|()| self.remove_storage());
-                }
-            }
+        let _lock = self.lock()?;
+        let result = self
+            .check()
+            .and_then(|before| self.change_version(&release, options, before.as_deref()));
+        if !matches!(result, Ok(_) | Err(Error::Incomplete { .. })) && self.is_unused() {
+            // What stays is no reason to hide the first error.
+            let _ = self.remove_storage();
         }
         result
+    }
+
+    /// Installs a release. If that fails, everything that was there before is as it
+    /// was, except for what an interrupted installation left.
+    fn change_version(
+        &self,
+        release: &Release<'_>,
+        options: &Options,
+        before: Option<&str>,
+    ) -> Result<Change, Error> {
+        let versions = self.versions();
+        let existing = versions.names()?;
+        let path = self.root.join(SETTINGS);
+        let saved = Settings::read(&path)?;
+        let result = self.install_from(release, options, before);
+        // After an incomplete change, a power failure could return to the version
+        // before.
+        if !matches!(result, Ok(_) | Err(Error::Incomplete { .. })) {
+            // Nothing that fails here is as important as the first error.
+            let _ = versions.prune_except(|name| {
+                !is_unfinished_version(name) && existing.contains(&name.into())
+            });
+            let _ = match saved {
+                None => Settings::remove(&self.disk, &path),
+                Some(saved) if Settings::read(&path).ok().flatten().as_ref() != Some(&saved) => {
+                    saved.write(&self.disk, &path)
+                }
+                Some(_) => Ok(()),
+            };
+        }
+        result
+    }
+
+    /// Whether nothing here says that there is an installation.
+    fn is_unused(&self) -> bool {
+        let versions = self.versions();
+        !matches!(Settings::read(&self.root.join(SETTINGS)), Ok(Some(_)))
+            && !versions.names().is_ok_and(|names| !names.is_empty())
+            && !matches!(versions.current(), Ok(Some(_)))
     }
 
     fn install_from(
@@ -241,10 +277,23 @@ impl Installation {
             add_camera_program(program, &mut manifest)?;
         }
         let mut notes = Vec::new();
-        if let Some(before) = before {
-            notes.extend(self.check_nothing_is_lost(before, &manifest, options)?);
+        // Without the link, any of the complete versions can have been active.
+        let is_active_known = before.is_some();
+        let old = before.map_or_else(|| versions.complete(), |name| Ok(vec![name.to_owned()]))?;
+        for name in &old {
+            notes.extend(self.check_nothing_is_lost(name, &manifest, options)?);
         }
         commands.check(manifest.commands())?;
+        let path = self.root.join(SETTINGS);
+        let saved = Settings::read(&path)?;
+        // The person names the directory, but the commands can be in another one.
+        let searched = saved.as_ref().unwrap_or(&settings);
+        if (is_active_known || !old.is_empty())
+            && options.commands.is_some()
+            && !self.commands(searched).is_used
+        {
+            notes.push(no_commands_in(&searched.commands));
+        }
         // What an interrupted installation left could fill the disk. Whatever stays
         // is looked at again at the end, and is no reason to refuse a release.
         let _ = versions.prune_except(|name| !is_unfinished_version(name));
@@ -256,8 +305,10 @@ impl Installation {
         if let Some(program) = &options.camera_program {
             self.copy_camera_program(program, &manifest, &staged)?;
         }
-        if Settings::read(&self.root.join(SETTINGS))?.as_ref() != Some(&settings) {
-            settings.write(&self.disk, &self.root.join(SETTINGS))?;
+        // Before a version is complete, so that one without settings shows that they
+        // were lost.
+        if saved.as_ref() != Some(&settings) {
+            settings.write(&self.disk, &path)?;
         }
         let name = versions.add(&staged)?;
         if let Some(program) = &options.camera_program {
@@ -364,13 +415,19 @@ impl Installation {
     /// Removes all versions and commands. Files that no installer created stay.
     pub fn uninstall(&self) -> Result<Change, Error> {
         let _lock = self.lock()?;
+        let active = self.check()?;
         let versions = self.versions();
         // Fails here if it is not known where the commands are, before anything is
         // changed.
-        self.settings()?;
+        let settings = self.settings()?;
         versions.check_nothing_runs()?;
+        // Without the link to the active version, an earlier attempt can have removed
+        // them. That one left their directory.
+        let is_complete = !versions.complete()?.is_empty();
+        let had_commands = active.is_some() || is_complete && !settings.commands.is_dir();
+        let commands = self.commands(&settings);
         let partly = |error: Error| error.after("only a part of the installation is removed");
-        self.remove_commands().map_err(partly)?;
+        commands.remove_except(&BTreeSet::new()).map_err(partly)?;
         // Looks again for programs, because one can have been started since.
         let left = versions.remove_all().map_err(partly)?;
         let mut notes: Vec<_> = left
@@ -381,10 +438,13 @@ impl Installation {
         if left.iter().any(is_failed) {
             return Err(partly(Error::NotRemoved(notes)));
         }
+        if had_commands && !commands.is_used {
+            notes.push(no_commands_in(&settings.commands));
+        }
         let is_used = |(_, why): &(String, Removal)| matches!(why, Removal::InUse(_));
         if left.iter().any(is_used) {
             notes.push("uninstall again when the programs have ended".to_owned());
-        } else if self.remove_storage().map_err(partly)? && notes.is_empty() {
+        } else if self.remove_storage().map_err(partly)? && left.is_empty() {
             notes.push(format!(
                 "{} contains other files, so it is still there",
                 self.root.display()
@@ -396,20 +456,21 @@ impl Installation {
         })
     }
 
-    /// Removes all commands from the directory in the saved settings, which are
-    /// the only ones that know it.
-    fn remove_commands(&self) -> Result<(), Error> {
-        self.commands(&self.settings()?)
-            .remove_except(&BTreeSet::new())
-    }
-
     /// Removes the files around the versions. Returns whether something of
     /// somebody else is still there.
     fn remove_storage(&self) -> Result<bool, Error> {
-        self.disk.remove_empty(&self.versions().directory())?;
+        let versions = self.versions().directory();
+        if is_directory(&versions) {
+            // Otherwise a power failure could bring a version back, but not the
+            // settings.
+            self.disk.sync_directory(&versions)?;
+            self.disk.remove_empty(&versions)?;
+            self.disk.sync_directory(&self.root)?;
+        }
         Settings::remove(&self.disk, &self.root.join(SETTINGS))?;
         // Whoever waits for this file notices that it is gone, see `lock`.
-        self.disk.remove(&self.root.join(LOCK), is_empty_file)?;
+        self.disk
+            .remove(&self.root.join(LOCK), ownership::is_empty_file)?;
         if self.root.is_symlink() {
             // A person created the link and the directory behind it.
             return Ok(false);
@@ -505,22 +566,17 @@ impl Installation {
     /// Refuses something of somebody else in the places that a change needs, so
     /// that it stops before it begins. Returns the active version.
     fn check(&self) -> Result<Option<String>, Error> {
-        let lock = self.root.join(LOCK);
-        if exists(&lock) && !is_empty_file(&lock) {
-            return Err(Error::Unexpected(lock));
-        }
         Settings::check(&self.root.join(SETTINGS))?;
         self.versions().check()
     }
 
-    /// Keeps other processes from changing the installation, and returns the
-    /// active version. The system releases the lock when this process ends,
-    /// however that happens.
-    fn lock(&self) -> Result<(HeldLock, Option<String>), Error> {
+    /// Keeps other processes from changing the installation. The system releases
+    /// the lock when this process ends, however that happens. Before that, nothing
+    /// here can be judged, because another process may be changing it.
+    fn lock(&self) -> Result<HeldLock, Error> {
         if !self.root.is_dir() {
             return Err(Error::NotInstalled(self.root.clone()));
         }
-        self.check()?;
         running::release_version();
         let path = self.root.join(LOCK);
         let failed = |source| Error::disk("lock", &path, source);
@@ -537,14 +593,22 @@ impl Installation {
             let own = lock.0.metadata().map_err(failed)?;
             match path.metadata() {
                 Ok(found) if (found.dev(), found.ino()) == (own.dev(), own.ino()) => {
-                    let active = self.check()?;
-                    return Ok((lock, active));
+                    return Ok(lock);
                 }
                 Err(error) if error.kind() != ErrorKind::NotFound => return Err(failed(error)),
                 _ => {}
             }
         }
     }
+}
+
+/// The commands are nowhere else remembered, so a person has to look.
+fn no_commands_in(directory: &Path) -> String {
+    format!(
+        "{} had no command of this installation. If there are some in another directory, delete \
+         them there",
+        directory.display()
+    )
 }
 
 /// The names, or the first of them if they are many.

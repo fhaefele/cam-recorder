@@ -413,3 +413,58 @@ fn the_remedy_for_a_foreign_command_works_for_an_update() {
     assert_eq!(names(&scene.path("own")).len(), 2);
     assert_precious(&[foreign]);
 }
+
+/// Something can take the place of a file after the installer has looked at the
+/// installation, so it looks again right before each change.
+#[test]
+fn what_is_replaced_at_the_last_moment_stays() {
+    type Place = fn(&Scene) -> PathBuf;
+    let cases: [(&str, Step, Place); 8] = [
+        ("update", Step::Rename, |scene| scene.root().join("current")),
+        ("update", Step::Remove, |scene| {
+            scene.active().join("cam-recorder")
+        }),
+        ("update", Step::Remove, |scene| {
+            scene.active().join(MANIFEST)
+        }),
+        ("uninstall", Step::Remove, |scene| {
+            scene.path("bin/cam-recorder")
+        }),
+        ("uninstall", Step::Remove, |scene| {
+            scene.root().join("current")
+        }),
+        ("uninstall", Step::Remove, |scene| {
+            scene.active().join(MANIFEST)
+        }),
+        ("uninstall", Step::Remove, |scene| {
+            scene.root().join("settings.json")
+        }),
+        ("uninstall", Step::Remove, |scene| scene.root().join("lock")),
+    ];
+    for (change, step, place) in cases {
+        let scene = Scene::with_old();
+        let path = place(&scene);
+        let shown = format!("{change}: {}", path.display());
+        let gate = gate_when(
+            {
+                let path = path.clone();
+                move |found, at| found == step && at == path
+            },
+            {
+                let path = path.clone();
+                move || {
+                    fs::remove_file(&path)?;
+                    fs::write(&path, "precious")
+                }
+            },
+        );
+        let installation = Scene::with_gate(scene.home.path(), gate);
+        let result = if change == "update" {
+            installation.install(&scene.release(NEW), &Options::default())
+        } else {
+            installation.uninstall()
+        };
+        let found = fs::read_to_string(&path).ok();
+        assert_eq!(found.as_deref(), Some("precious"), "{shown}: {result:?}");
+    }
+}

@@ -308,11 +308,12 @@ impl Versions<'_> {
         read_manifest(&self.path(name)).is_ok() || self.is_remnant(name)
     }
 
-    /// Whether an installation came far enough to create commands.
-    pub fn has_complete(&self) -> Result<bool, Error> {
-        let mut names = self.names()?.into_iter();
-        Ok(names
-            .any(|name| !is_unfinished_version(&name) && read_manifest(&self.path(&name)).is_ok()))
+    /// The names of the versions that an installation completed.
+    pub fn complete(&self) -> Result<Vec<String>, Error> {
+        let mut names = self.names()?;
+        names
+            .retain(|name| !is_unfinished_version(name) && read_manifest(&self.path(name)).is_ok());
+        Ok(names)
     }
 
     /// Whether this can be what is left if an installer is killed while it writes
