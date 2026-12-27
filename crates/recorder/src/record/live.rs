@@ -275,6 +275,7 @@ impl Live {
             }
             live.status.state = match disposition {
                 Disposition::Recovering => "recovering",
+                Disposition::Replacing(_) => "tuning",
                 _ if live.status.publishing > 0 => "saving",
                 _ if matches!(live.phase, Phase::Stopping(StopReason::TerminalClosed)) => {
                     "terminal closed"
