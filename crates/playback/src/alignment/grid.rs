@@ -85,6 +85,7 @@ fn measure_again(arrivals: &[Arrival], readings: &mut [Vec<Reading>], limits: &L
         }
     }
     anchors.sort_by_key(|&(slot, _)| slot);
+    let rise_ns = rise_per_pulse(&anchors, limits);
     let mut measured: Option<(i64, f64)> = None;
     let mut around = Vec::new();
     for arrival in arrivals {
@@ -94,7 +95,11 @@ fn measure_again(arrivals: &[Arrival], readings: &mut [Vec<Reading>], limits: &L
             let from = anchors.partition_point(|&(anchor, _)| anchor < slot - WINDOW);
             let to = anchors.partition_point(|&(anchor, _)| anchor <= slot + WINDOW);
             around.clear();
-            around.extend(anchors[from..to].iter().map(|&(_, offset)| offset));
+            around.extend(
+                anchors[from..to]
+                    .iter()
+                    .map(|&(anchor, offset)| offset - (anchor - slot) as f64 * rise_ns),
+            );
             around.sort_unstable_by(f64::total_cmp);
             let middle = around.len() / 2;
             let Some(&upper) = around.get(middle) else {
@@ -110,6 +115,21 @@ fn measure_again(arrivals: &[Arrival], readings: &mut [Vec<Reading>], limits: &L
     }
 }
 
+/// How much longer the pulses are apart than configured, as far as that is
+/// possible. It matters at low rates only.
+fn rise_per_pulse(anchors: &[(i64, f64)], limits: &Limits) -> f64 {
+    let half = anchors.len() / 2;
+    let pairs = anchors.iter().zip(&anchors[half..]);
+    let mut rises: Vec<_> = pairs
+        .filter(|(a, b)| a.0 < b.0)
+        .map(|(a, b)| (b.1 - a.1) / (b.0 - a.0) as f64)
+        .collect();
+    rises.sort_unstable_by(f64::total_cmp);
+    let largest = limits.drift_ns(1.0);
+    let middle = rises.get(rises.len() / 2);
+    middle.map_or(0.0, |rise| rise.clamp(-largest, largest))
+}
+
 /// The steady frame that has the same phase as most of its neighbours. A single
 /// frame that is late would put all others in the wrong place.
 fn best_start(arrivals: &[Arrival], limits: &Limits) -> Option<usize> {
@@ -120,11 +140,13 @@ fn best_start(arrivals: &[Arrival], limits: &Limits) -> Option<usize> {
         let from = place.saturating_sub(NEIGHBOURS);
         let neighbours = &steady[from..steady.len().min(place + NEIGHBOURS + 1)];
         let time_ns = arrivals[steady[place]].time_ns;
-        let phases = neighbours.iter().map(|&neighbour| {
+        let agreeing = neighbours.iter().map(|&neighbour| {
             let distance = arrivals[neighbour].time_ns - time_ns;
-            distance - (distance / limits.period_ns).round() * limits.period_ns
+            let periods = (distance / limits.period_ns).round();
+            let tolerance_ns = limits.tolerance_ns + limits.drift_ns(periods.abs());
+            (distance - periods * limits.period_ns).abs() <= tolerance_ns
         });
-        phases.filter(|p| p.abs() <= limits.tolerance_ns).count()
+        agreeing.filter(|agrees| *agrees).count()
     };
     let places = (0..steady.len()).rev();
     Some(steady[places.max_by_key(|&place| agreeing(place))?])
@@ -139,13 +161,15 @@ struct Pulses {
 impl Pulses {
     fn read(&mut self, arrival: &Arrival, limits: &Limits) -> Result<Reading, AlignmentError> {
         let periods = ((arrival.time_ns - self.time_ns) / limits.period_ns).round();
-        if limits.drift_ns(periods.abs()) > limits.tolerance_ns / 2.0 {
+        // The expected time follows a clock that is off, but stays behind it.
+        let tolerance_ns = limits.tolerance_ns + limits.drift_ns(1.0 / FOLLOW);
+        if limits.drift_ns(periods.abs()) > tolerance_ns / 2.0 {
             return Err(AlignmentError::Pause);
         }
         let expected_ns = self.time_ns + periods * limits.period_ns;
         let phase_ns = arrival.time_ns - expected_ns;
         let slot = self.slot + periods as i64;
-        let is_anchor = arrival.is_steady && phase_ns.abs() <= limits.tolerance_ns;
+        let is_anchor = arrival.is_steady && phase_ns.abs() <= tolerance_ns;
         if is_anchor {
             *self = Self {
                 slot,

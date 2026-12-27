@@ -158,13 +158,32 @@ fn a_camera_that_is_late_in_the_whole_of_a_short_recording_has_no_certain_image(
 #[test]
 fn images_are_known_again_right_after_a_skipped_pulse() {
     for rate_hz in [60.0, 200.0, 210.0, 700.0] {
-        let every = times(rate_hz, (0..40).map(f64::from));
-        let after = (21..40).map(f64::from);
+        let every = times(rate_hz, (0..60).map(f64::from));
+        let after = (21..60).map(f64::from);
         let skipped = (0..19).map(f64::from).chain([20.02]).chain(after);
         let alignment = align(rate_hz, &cameras([&every, &times(rate_hz, skipped)])).unwrap();
-        assert_eq!(shown(&alignment, 0), images(0, 40), "{rate_hz} Hz");
-        let expected = format!("{} - {}", images(0, 19), images(19, 39));
+        assert_eq!(shown(&alignment, 0), images(0, 60), "{rate_hz} Hz");
+        let expected = format!("{} - {}", images(0, 19), images(19, 59));
         assert_eq!(shown(&alignment, 1), expected, "{rate_hz} Hz");
+    }
+}
+
+/// Between two pulses, the clocks can come further apart than the images of one.
+#[test]
+fn very_low_rates_are_aligned() {
+    for rate_hz in [0.79, 0.5, 0.05] {
+        for clock in [1.0, 1.0002, 0.9998] {
+            let started_first = times(rate_hz, (0..12).map(|pulse| f64::from(pulse) * clock));
+            let skipped = (1..14).filter(|pulse| *pulse != 6);
+            let skipped = times(rate_hz, skipped.map(|pulse| f64::from(pulse) * clock));
+            let alignment = align(rate_hz, &cameras([&started_first, &skipped])).unwrap();
+            let shown = [0, 1].map(|camera| shown(&alignment, camera));
+            let expected = [
+                "0 1 2 3 4 5 6 7 8 9 10 11 - -",
+                "- 0 1 2 3 4 - 5 6 7 8 9 10 11",
+            ];
+            assert_eq!(shown, expected, "{rate_hz} Hz, clock {clock}");
+        }
     }
 }
 
@@ -194,6 +213,19 @@ fn a_camera_without_known_pulses_adds_no_positions_and_no_trigger() {
     let early = STEADY.iter().map(|time| time - 3.0).collect::<Vec<_>>();
     let clean = "0 1 2 3 4 5";
     expect([STEADY, STEADY, &early], -1, [clean, clean, "? ? ? ? ? ?"]);
+}
+
+/// The end of the delay left no time, and a pulse was skipped right after it.
+#[test]
+fn a_late_image_before_images_without_a_time_is_uncertain() {
+    let on_time = times(200.0, (0..32).map(f64::from));
+    let pulses = (0..12).map(f64::from).chain([13.02]);
+    let pulses = pulses.chain([13.4, 14.0]).chain((18..32).map(f64::from));
+    let mut recorded = cameras([&on_time, &times(200.0, pulses)]);
+    recorded[1].frames.drain(13..15);
+    let alignment = align(200.0, &recorded).unwrap();
+    let expected = format!("{} ? ? ? ? ? ? {}", images(0, 12), images(15, 29));
+    assert_eq!(shown(&alignment, 1), expected);
 }
 
 #[test]

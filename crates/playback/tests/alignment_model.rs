@@ -221,7 +221,13 @@ fn answers(
 }
 
 fn model(jitter: impl Strategy<Value = f64>) -> impl Strategy<Value = Model> {
-    let rate = prop_oneof![Just(200.0), Just(60.0), Just(700.0), 10.0..1000.0_f64];
+    let rate = prop_oneof![
+        Just(200.0),
+        Just(60.0),
+        Just(700.0),
+        0.01..10.0,
+        10.0..1000.0_f64
+    ];
     let trouble = prop_oneof![Just(0.0), Just(0.02), Just(0.1), Just(0.3)];
     (
         rate,
@@ -233,7 +239,8 @@ fn model(jitter: impl Strategy<Value = f64>) -> impl Strategy<Value = Model> {
     )
         .prop_flat_map(|(rate_hz, trouble, jitter, cameras, frames, slow_ppm)| {
             // The limits are different for a few frames.
-            let recovery = if frames < 12 { 0.051 } else { 0.0101 };
+            let is_short = (frames as f64) < 2.0 + 0.03 * rate_hz;
+            let recovery = if is_short { 0.051 } else { 0.0101 };
             let camera = (
                 0..4_usize,
                 answers(3 * frames + 20, rate_hz, jitter, trouble, recovery),
@@ -266,13 +273,14 @@ proptest! {
     fn undisturbed_cameras_are_completely_certain(
         frames in 2..80_usize,
         starts in prop::collection::vec(0..3_usize, 2..5),
-        rate_hz in prop_oneof![Just(200.0), 20.0..700.0_f64],
+        rate_hz in prop_oneof![Just(200.0), Just(700.0), 0.01..1.0_f64, 1.0..700.0_f64],
         slow_ppm in -200.0..200.0_f64,
         noise in prop::collection::vec(-1.0..1.0_f64, 4 * 90),
     ) {
-        // As measured. A larger part of the period can look like the end of a
-        // delay in recordings of a few frames.
-        let noise_ns = (1e9 / rate_hz / 50.0).min(70_000.0);
+        // As measured. In recordings of a few frames, a larger part of the period
+        // can look like the end of a delay.
+        let largest_ns = if frames < 6 { 1e9 / rate_hz / 50.0 } else { f64::INFINITY };
+        let noise_ns = largest_ns.min(70_000.0);
         let cameras = starts.iter().enumerate().map(|(camera, &start)| {
             let late = noise[camera * 90..][..90].iter();
             let late_ns = late.map(|noise| (noise * noise_ns) as i64);
@@ -294,7 +302,7 @@ proptest! {
     #[test]
     fn images_around_skipped_pulses_are_certain(
         starts in prop::collection::vec(0..3_usize, 2..5),
-        rate_hz in prop_oneof![Just(200.0), Just(210.0), 20.0..700.0_f64],
+        rate_hz in prop_oneof![Just(200.0), Just(210.0), 0.01..1.0_f64, 1.0..700.0_f64],
         slow_ppm in -200.0..200.0_f64,
         noise in prop::collection::vec(-1.0..1.0_f64, 4 * 200),
         skips in prop::collection::vec(2..40_usize, 4 * 100),
@@ -311,7 +319,7 @@ proptest! {
             for distance in &skips[camera * 100..][..100] {
                 pulse += distance;
                 // Enough frames follow to tell the skipped pulse from a delay.
-                if pulse >= frames - 15 {
+                if pulse >= frames - 30 {
                     break;
                 }
                 answers[pulse] = Answer::Skipped;
