@@ -339,3 +339,157 @@ fn an_explicit_acquisition_has_only_one_hardware_description() {
     legacy.emit("hardware-configuration", json!({}));
     verify(&legacy.stop().events, Some(Outcome::Ok));
 }
+
+fn preview() -> Recorder {
+    let mut run = unlocked();
+    restart(&mut run);
+    run.emit("front-gpio-startup", json!({}));
+    let mut temporary = run.last("startup")["resolved_configuration"].clone();
+    temporary["hardware"] = json!({"frame_rate_hz": 25.0});
+    temporary["camera1"]["roi"] = json!([0, 0, 1920, 1080]);
+    run.emit(
+        "tuning-roi-context",
+        json!({"camera_id": "SYN-LEFT", "temporary_configuration": temporary}),
+    );
+    run.emit("hardware-configuration", json!({}));
+    run.emit("acknowledgement-startup", json!({}));
+    run
+}
+
+#[test]
+fn roi_context_is_a_temporary_startup_and_never_supplies_lock_history() {
+    verify(&preview().stop().events, Some(Outcome::Ok));
+    for name in [
+        "front-gpio-startup",
+        "tuning-roi-context",
+        "hardware-configuration",
+        "acknowledgement-startup",
+    ] {
+        let mut run = preview().stop();
+        run.events.remove(run.place(name));
+        verify(&run.events, None);
+    }
+    for (field, wrong) in [
+        ("/camera_id", json!("camera1")),
+        ("/configuration_revision", json!(1)),
+        (
+            "/temporary_configuration/camera2/hardware_id",
+            json!("SYN-LEFT"),
+        ),
+        (
+            "/temporary_configuration/recording/pre_trigger_frames",
+            json!(51),
+        ),
+        (
+            "/temporary_configuration/hardware/frame_rate_hz",
+            json!(0.0),
+        ),
+    ] {
+        let mut run = preview().stop();
+        let at = run.place("tuning-roi-context");
+        *run.events[at].pointer_mut(field).unwrap() = wrong;
+        verify(&run.events, None);
+    }
+    for restored in [false, true] {
+        let mut run = preview();
+        if restored {
+            restart(&mut run);
+            start(&mut run);
+        }
+        run.emit("tuning-locked", run.history());
+        run.accept();
+        verify(&run.stop().events, None);
+    }
+    let mut run = preview();
+    run.emit("trigger-eligibility", json!({"eligible": true}));
+    verify(&run.stop().events, None);
+    let mut run = preview();
+    run.accept();
+    verify(&run.stop().events, None);
+    let mut run = preview().stop();
+    let stop = run.place("acquisition-stopped");
+    run.events[stop]["trigger_eligible"] = json!(true);
+    verify(&run.events, None);
+}
+
+#[test]
+fn roi_context_requires_the_committed_snapshot_before_another_apply_or_lock() {
+    for apply in [false, true] {
+        let mut run = preview();
+        restart(&mut run);
+        start(&mut run);
+        let restored = run.place("startup");
+        if apply {
+            restart(&mut run);
+            run.emit_settings([3, 5]);
+            start(&mut run);
+        }
+        restart(&mut run);
+        start(&mut run);
+        run.emit("tuning-locked", run.history());
+        run.accept();
+        let mut run = run.stop();
+        verify(&run.events, Some(Outcome::Ok));
+        assert_eq!(
+            run.last("writer-complete")["configuration_revision"],
+            u64::from(apply)
+        );
+        run.events[restored]["resolved_configuration"]["camera1"]["gain_db"] = json!(2.5);
+        verify(&run.events, None);
+    }
+    let mut run = preview();
+    restart(&mut run);
+    run.emit_settings([3, 5]);
+    start(&mut run);
+    verify(&run.stop().events, None);
+}
+
+#[test]
+fn roi_context_refusal_keeps_restoration_disarmed() {
+    for used in [false, true] {
+        let mut run = unlocked();
+        restart(&mut run);
+        if used {
+            run.emit("integrity-counters", json!({}));
+        }
+        run.emit("tuning-operation-failed", json!({"action": "roi-context"}));
+        if used {
+            restart(&mut run);
+        }
+        start(&mut run);
+        let mut run = run.stop();
+        verify(&run.events, Some(Outcome::Ok));
+        run.emit("tuning-locked", run.history());
+        run.move_before("tuning-locked", "shutdown-requested");
+        verify(&run.events, None);
+    }
+}
+
+#[test]
+fn a_fault_in_roi_context_recovers_the_committed_revision_disarmed() {
+    let mut run = preview();
+    run.fail();
+    run.restart();
+    start(&mut run);
+    run.emit("recovery-history-ready", run.history());
+    run.emit(
+        "recovery-complete",
+        json!({"trigger_eligible": false, "trigger_gate_open": false, "pre_trigger_frames": 50}),
+    );
+    restart(&mut run);
+    start(&mut run);
+    run.emit("tuning-locked", run.history());
+    run.accept();
+    verify(&run.stop().events, Some(Outcome::Ok));
+}
+
+#[test]
+fn legacy_roi_context_remains_an_informational_event() {
+    let mut run = Recorder::new();
+    run.open();
+    run.emit("tuning-unlocked", json!({}));
+    run.emit("tuning-roi-context", json!({}));
+    run.emit("tuning-locked", json!({}));
+    run.accept();
+    verify(&run.stop().events, Some(Outcome::Ok));
+}
