@@ -1,0 +1,24 @@
+[package]
+name = "cam-recorder-session-file"
+description = "Saves changed camera settings into the session file of the operator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-config.workspace = true
+cam-recorder-model.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+tempfile.workspace = true
+toml_parser.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+proptest.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[lints]
+workspace = true
