@@ -460,6 +460,52 @@ fn a_list_that_arrives_late_does_not_bring_an_old_name_back() {
     }
 }
 
+/// The positions that the page knows mean other images then.
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_recording_that_another_log_aligns_differently_is_loaded_again() {
+    let mut other = Camera::new(3, 0..10);
+    other.height = 3;
+    for frame in &mut other.frames {
+        frame.late_ns = 200_000;
+    }
+    let cameras = vec![Camera::new(1, 1..11), Camera::new(2, 1..11), other];
+    let recordings = [
+        Recording::new(cameras),
+        Recording::simple(1),
+        Recording::simple(2),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let sources = write(directory.path(), &recordings);
+    let log_path = sources.files[0].with_file_name("runtime.jsonl");
+    let mut browser = Chromium::start();
+    browser.open(&serve(sources));
+    browser.press("ArrowRight");
+    browser.wait_for("document.querySelector('#counter').textContent === '2 / 11'");
+    let first = image(&recordings[0].cameras[0], 0, 0);
+    assert_eq!(browser.run(SHOWN)[0], first);
+
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let time = log.rfind("\"sensor_readout_time_us\":2000.0").unwrap();
+    let changed = log[..time].to_owned() + &log[time..].replacen("2000.0", "1999.0", 1);
+    std::fs::write(&log_path, changed).unwrap();
+    for name in ["clip-1.h5", "clip-2.h5"] {
+        select_elsewhere(&mut browser, name);
+    }
+    browser.press("ArrowRight");
+    browser.wait_for(
+        "/^Cannot display position 3: .* belong together differently/
+         .test(document.querySelector('#status').textContent)",
+    );
+    assert_eq!(browser.run(SHOWN)[0], first);
+    let open = "document.querySelector('#recordings').selectedOptions[0].text";
+    browser.wait_for(&format!("{open} === 'Choose recording'"));
+
+    choose(&mut browser, "clip-0.h5");
+    browser.wait_for("document.querySelector('#counter').textContent === '1 / 10'");
+    assert_eq!(browser.run(SHOWN)[0], first);
+}
+
 /// Nothing but its content tells that it is another recording.
 #[cfg(unix)]
 #[test]
