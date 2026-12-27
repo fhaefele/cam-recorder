@@ -909,6 +909,37 @@ fn the_session_file_has_the_applied_settings() {
     }
 }
 
+/// The other camera lost a frame, which says nothing about this one.
+#[test]
+fn a_loss_of_one_camera_does_not_explain_a_jump_of_another_one() {
+    let with_last = |camera: &str, columns: [&[u64]; 2]| {
+        let copy = Copy::of("dropped-frame.h5").edit(|root| {
+            let camera = root.at(camera);
+            camera.at("observations").column("frame_id", columns[0]);
+            camera.frame_ids(columns[1], "sdk-dma-number");
+        });
+        copy.problems()
+    };
+    let jump = "a jump in the frame numbers has no evidence of a loss";
+    let ids = [1000, 1001, 1002, 1003, 1005];
+    let problems = with_last(CAMERA_1, [&ids; 2]);
+    assert!(
+        problems.contains(&format!("Camera_1: {jump}")),
+        "{problems:#?}"
+    );
+
+    // Its own loss explains one jump and not the other.
+    let (seen, stored) = ([2000, 2001, 2002, 2003, 2005], [2000, 2001, 2002, 2005]);
+    let problems = with_last(CAMERA_3, [&seen, &stored]);
+    assert!(
+        problems.contains(&format!("Camera_3: {jump}")),
+        "{problems:#?}"
+    );
+    let (seen, stored) = ([2000, 2001, 2002, 2003, 2004], [2000, 2001, 2002, 2004]);
+    let problems = with_last(CAMERA_3, [&seen, &stored]);
+    assert!(!problems.iter().any(|p| p.contains(jump)), "{problems:#?}");
+}
+
 /// The Python recorder writes every text with exactly as many bytes as it has.
 #[test]
 fn a_text_has_the_length_that_it_declares() {

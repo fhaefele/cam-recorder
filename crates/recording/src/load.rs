@@ -689,11 +689,9 @@ impl Loader<'_> {
         }
     }
 
-    /// A lost frame makes a recording invalid.
     fn check_order(&mut self, contents: &Contents) {
-        let lost_nothing = contents.valid() == Some(true);
         for camera in &contents.cameras {
-            let result = timeline::check_order(camera, lost_nothing).map_err(Unreadable);
+            let result = timeline::check_order(camera, contents).map_err(Unreadable);
             self.note(Impact::Evidence, &camera.group, result);
         }
     }
