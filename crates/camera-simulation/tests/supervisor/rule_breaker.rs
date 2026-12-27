@@ -20,7 +20,7 @@ use cam_recorder_images::{CameraPool, SlotLayout};
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
 
 use crate::{
-    session::{capture_into, long_limits, next},
+    session::{capture_into, long_limits, next, open},
     support::{Bench, START, STOP, pool, request},
 };
 
@@ -126,6 +126,8 @@ fn is_started_as_a_camera_process() {
             return;
         }
         frames => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Ok(opened())));
             assert_eq!(next(), ToCameras::TakePool { handover: 1 });
             send_frames(&socket, next, frames);
         }
@@ -199,6 +201,7 @@ fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &
         "missing"
         | "before a start"
         | "after the stop"
+        | "group after fault"
         | "before the second answer"
         | "after the second answer" => Some((Camera2, Frame::Missing)),
         "unknown" => Some((Camera3, Frame::Missing)),
@@ -216,7 +219,8 @@ fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &
         case,
         "before the second answer" | "after the second answer" | "old counters"
     );
-    if case == "after the stop" || restart {
+    let after_fault = matches!(case, "group after fault" | "boundary after fault");
+    if case == "after the stop" || restart || after_fault {
         let started = |id| {
             FromCameras::Started(
                 id,
@@ -228,6 +232,31 @@ fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &
         };
         let send = |message| send_all(socket, &encode(message).unwrap()).unwrap();
         send(started(1));
+        if after_fault {
+            assert_eq!(
+                next(),
+                ToCameras::FindBoundary {
+                    capture: 1,
+                    request: 7
+                }
+            );
+            assert!(matches!(next(), ToCameras::Start(2, _)));
+            send(FromCameras::Fault(
+                1,
+                CameraError::failed("delivery stopped").into(),
+            ));
+            if case == "group after fault" {
+                return send(group);
+            }
+            send(FromCameras::Started(
+                2,
+                Err(CameraError::NotPossibleNow("still running".into())),
+            ));
+            return send(FromCameras::BoundaryFound {
+                capture: 1,
+                request: 7,
+            });
+        }
         assert!(matches!(next(), ToCameras::Stop(_)));
         let stopped = FromCameras::Stopped(
             1,
@@ -332,6 +361,7 @@ fn frames_that_do_not_fit_the_images_are_a_wrong_message() {
     ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
+        open(&mut process, &request(2)).unwrap();
         capture_into(&mut process, pool(layout(), 2), START);
         let result = next(&mut process);
         let is_wrong =
@@ -357,6 +387,7 @@ fn a_group_outside_of_a_capture_is_a_wrong_message() {
     ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
+        open(&mut process, &request(2)).unwrap();
         process.hand_over(pool(layout(), 2)).unwrap();
         if case != "before a start" {
             process.start_capture(START).unwrap();
@@ -385,6 +416,34 @@ fn a_group_outside_of_a_capture_is_a_wrong_message() {
         let is_wrong =
             matches!(&result, Err(Failure::WrongMessage(text)) if text.contains("outside"));
         assert!(is_wrong, "{case}: {result:?}");
+        let end = process.finish();
+        assert_eq!(end.outputs, Outputs::Unknown);
+        assert!(end.events.is_empty());
+        assert_eq!(end.pool.unwrap().usage().free, 2);
+    }
+}
+
+/// A pending or refused second start cannot revive the first delivery thread.
+#[test]
+fn a_fault_ends_both_groups_and_boundary_answers() {
+    let bench = Bench::new();
+    for case in ["group after fault", "boundary after fault"] {
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
+        let mut process = supervisor.start().unwrap();
+        open(&mut process, &request(2)).unwrap();
+        capture_into(&mut process, pool(layout(), 2), START);
+        assert!(matches!(next(&mut process), Ok(Event::Started(Ok(_)))));
+        process.find_boundary(7).unwrap();
+        process.start_capture(START).unwrap();
+        assert!(matches!(next(&mut process), Ok(Event::Fault(_))));
+        if case == "boundary after fault" {
+            assert!(matches!(next(&mut process), Ok(Event::Started(Err(_)))));
+        }
+        let result = next(&mut process);
+        assert!(
+            matches!(result, Err(Failure::WrongMessage(_))),
+            "{case}: {result:?}"
+        );
         let end = process.finish();
         assert_eq!(end.outputs, Outputs::Unknown);
         assert!(end.events.is_empty());
