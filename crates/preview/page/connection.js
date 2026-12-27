@@ -40,6 +40,7 @@ export class Connection {
     /** Why the newest images are not shown, or `null`. */
     this.imageProblem = null;
     this.isDrawing = false;
+    this.isStuck = false;
     this.isOver = false;
     // A tab in the background asks for nothing, and that is no silence. But a
     // connection that was lost before stays lost.
@@ -64,7 +65,7 @@ export class Connection {
       try {
         const answer = await this.ask();
         if (answer.header.state) this.take(answer.header.state);
-        if (answer.header.number !== null) {
+        if (answer.header.number !== null && !this.isStuck) {
           // The next images are on their way while these are drawn, but no more.
           // A drawing that is stuck holds up neither the state nor the requests.
           await Promise.race([drawing, pause(LONGEST_TURN_MS)]);
@@ -151,6 +152,12 @@ export class Connection {
   /** Draws the images of an answer, all or none. */
   async show({header, parts, wish, made}) {
     this.isDrawing = true;
+    // createImageBitmap cannot be cancelled. Stop waiting for the group, but
+    // don't start another until the decoder has actually freed this one.
+    const timeout = setTimeout(() => {
+      this.isStuck = true;
+      this.imageProblem = 'the browser does not decode the images';
+    }, LONGEST_DRAWING_MS);
     let bitmaps = [];
     try {
       const {number, cameras} = header;
@@ -158,16 +165,18 @@ export class Connection {
       this.seen = number;
       const files = cameras.map(({image, region, step}) => (
         {part: parts[image], width: Math.ceil(region.width / step), height: Math.ceil(region.height / step)}));
-      bitmaps = await decodeAll(files, AbortSignal.timeout(LONGEST_DRAWING_MS));
+      bitmaps = await decodeAll(files);
+      if (this.isStuck) return;
       const images = cameras.map((camera, index) => (
         {...camera, taken: made - camera.age_ms, bitmap: bitmaps[index]}));
       this.draw(images, header.display_version);
       this.imageProblem = null;
     } catch (error) {
-      this.imageProblem = error.name === 'TimeoutError' ? 'the browser does not decode the images' : error.message;
+      this.imageProblem = error.message;
     } finally {
+      clearTimeout(timeout);
       for (const bitmap of bitmaps) bitmap.close();
-      this.isDrawing = false;
+      this.isDrawing = this.isStuck = false;
     }
   }
 

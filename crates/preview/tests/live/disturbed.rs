@@ -145,9 +145,10 @@ fn a_decoder_that_is_stuck_is_named_and_everything_else_goes_on() {
         .reporter
         .report(crate::recorder::status("disarmed"));
     browser.wait_for("document.querySelector('#status').textContent.includes('disarmed')");
-    // One group at most waits for the decoder at a time.
-    let waiting = browser.run("window.stuck.length").as_u64().unwrap();
-    assert!((2..=8).contains(&waiting), "{waiting}");
+    // Even after the timeout and more answers, only the first group waits.
+    browser.run("window.afterTimeout = window.asked");
+    browser.wait_for("window.asked >= window.afterTimeout + 5");
+    assert_eq!(browser.run("window.stuck.length"), 2);
 
     browser.run("for (const go of window.stuck) go(); window.stuck = null");
     wait_for_images(&mut browser);
