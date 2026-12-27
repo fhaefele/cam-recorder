@@ -3,6 +3,8 @@
 use crate::rig::*;
 use cam_recorder_events::{Fault, HostNanos};
 use cam_recorder_segments::*;
+use cam_recorder_timing::{PulseReading, Refused};
+use std::time::Duration;
 
 /// A segment with the frames 1 and 2 that is written while the cameras go on.
 fn written(rig: &mut Rig) -> (Slot, SegmentOutcome) {
@@ -309,5 +311,119 @@ fn a_contradiction_while_pulses_run_refutes_every_segment_at_once() {
             let ended = format!("capture incomplete: {reason}");
             assert_eq!(loss_texts(&outcome), [reason.as_str(), &ended]);
         }
+    }
+}
+
+/// Frames that are missing at the end leave a compared segment valid. A frame more than
+/// was counted does not, and it is found only afterwards.
+#[test]
+fn a_second_contradiction_is_reported_once_and_refutes_the_compared_segments_too() {
+    let mut rig = Rig::without_recovery(2, 1, 1, 2);
+    let (slot, valid) = written(&mut rig);
+    rig.groups(1);
+    rig.trigger();
+    rig.delay_next();
+    rig.groups(1);
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    rig.skipped[1] = 1;
+    let missing = rig.end_after(rig.pulses()).unwrap();
+    assert!(missing.reason.starts_with(CONTRADICTION));
+    assert!(missing.reason.ends_with("no timestamp shows why"));
+    assert!(missing.reason.contains("cam-green"));
+    let clearance = rig.selector.clear_for_publication(slot, &valid).unwrap();
+    assert_eq!(clearance.outcome(), &SegmentOutcome::Valid);
+
+    // The program gets a frame of this camera that nobody has counted.
+    rig.reads = false;
+    rig.skipped[1] = 0;
+    let faults = [rig.observe().faults, rig.observe().faults].concat();
+    let reasons: Vec<_> = faults.iter().map(|fault| fault.reason.as_str()).collect();
+    let counted = rig.next_group - 2;
+    let reason = format!(
+        "{CONTRADICTION}{} frames of cam-green were received, but only {counted} were counted",
+        counted + 1
+    );
+    assert_eq!(reasons, [reason.as_str()]);
+    let slot = clearance.into_slot();
+    let refusal = rig.selector.clear_for_publication(slot, &valid);
+    let NotCleared::Changed { outcome, .. } = refusal.unwrap_err() else {
+        panic!("the slot is known");
+    };
+    assert_eq!(loss_texts(&outcome), [reason.as_str()]);
+    let losses = loss_texts(&rig.publish().1);
+    assert!(losses.contains(&reason) && !losses.contains(&missing.reason));
+}
+
+/// Nothing has to come after the contradiction for the segment to leave.
+#[test]
+fn a_contradiction_refutes_a_segment_that_waits_for_its_proof() {
+    let mut rig = unproven();
+    assert_eq!(rig.read_pulses(rig.next_group), None);
+    assert_eq!(rig.observe().faults, []);
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    let fault = rig.read_pulses(rig.next_group - 1).unwrap();
+    assert!(fault.reason.starts_with(CONTRADICTION));
+    let (_, outcome) = rig.publish();
+    assert_eq!(loss_texts(&outcome)[0], fault.reason);
+    assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+}
+
+#[test]
+fn after_a_count_that_cannot_be_true_the_next_one_is_compared_again() {
+    let mut rig = unproven();
+    let now = rig.host_now();
+    let reading = PulseReading {
+        capture: rig.capture(),
+        pulse_count: rig.pulses() + 1000,
+        began: now,
+        ended: now,
+    };
+    let refused = rig.selector.read_pulses(reading);
+    assert!(matches!(refused, Err(Refused::Failed(_))));
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    rig.reads = true;
+    rig.groups(2);
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
+/// The frames were on their way when the generator was told to stop.
+#[test]
+fn a_group_after_the_stop_command_can_show_a_contradiction() {
+    let mut rig = Rig::without_recovery(2, 1, 1, 1);
+    let (slot, valid) = written(&mut rig);
+    rig.selector.stop();
+    rig.stop_generator();
+    rig.reads = false;
+    for delays in &mut rig.delays {
+        delays.push_back(-25);
+    }
+    let faults = rig.observe().faults;
+    assert_eq!(faults.len(), 1);
+    assert!(faults[0].reason.starts_with(CONTRADICTION));
+    // It is reported once.
+    rig.groups(1);
+    assert!(!rig.end());
+    let refusal = rig.selector.clear_for_publication(slot, &valid);
+    let NotCleared::Changed { outcome, .. } = refusal.unwrap_err() else {
+        panic!("the slot is known");
+    };
+    assert_eq!(loss_texts(&outcome), [faults[0].reason.as_str()]);
+}
+
+/// A reading does not have to count the pulse of a frame that came after it, and the
+/// other cameras do not matter.
+#[test]
+fn the_newest_frame_of_a_group_is_compared_with_the_counter() {
+    for is_late in [false, true] {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        rig.reads = false;
+        let count = rig.next_group;
+        let mut group = rig.next();
+        if is_late {
+            let frame = group.frames[1].as_mut().unwrap();
+            frame.received_ns = later(frame.received_ns, Duration::from_millis(20));
+        }
+        assert_eq!(rig.observe_group(group).faults, []);
+        assert_eq!(rig.read_pulses(count).is_none(), is_late);
     }
 }
