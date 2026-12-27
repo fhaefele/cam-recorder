@@ -115,9 +115,9 @@ fn search(
         &output,
         searched.found.is_err() || searched.outputs.is_some(),
     );
-    let found = controls
-        .check()
-        .and_then(|()| searched.found.map_err(RecordError::from));
+    // A stop can arrive while a failed search is releasing the board.
+    // Keep that result even when a separate cleanup made the outputs safe.
+    let found = searched.found.map_err(RecordError::from);
     if let Some(reason) = searched.outputs {
         let mut error = found.err().unwrap_or_else(|| hardware(""));
         error.reason = [error.reason, reason]
@@ -127,7 +127,9 @@ fn search(
             .join("; ");
         return Err(error);
     }
-    let findings = compare(loaded.session.settings(), &found?);
+    let found = found?;
+    controls.check()?;
+    let findings = compare(loaded.session.settings(), &found);
     let loaded = loaded.clone();
     let space = controls.step("check-output", move || Space::check(&loaded, findings))?;
     Ok((supervisor, space))
