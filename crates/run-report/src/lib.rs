@@ -291,7 +291,7 @@ impl RunReport {
     fn check_readings(&mut self) {
         let history = &self.log.history;
         let cameras = history.settings.cameras().filter(|_| history.is_whole());
-        if let Some(problem) = cameras.and_then(|cameras| history.readings.problem(cameras)) {
+        if let Some(problem) = cameras.and_then(|cameras| history.named.problem(cameras)) {
             self.problems.warning(problem);
         }
     }

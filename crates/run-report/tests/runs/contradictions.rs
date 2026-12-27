@@ -359,6 +359,9 @@ fn a_recording_can_be_handed_over_in_the_next_acquisition() {
     run.recover();
     let late = handed_over(&json!(3), &json!(3));
     run.about("one", "publication-continuity", late)["capture_acquisition_index"] = json!(1);
+    let stopped = event(&mut run, "acquisition-stopped");
+    stopped["transport_counters"]["SYN-A"]["overflow_count"] = json!(7);
+    stopped["transport_counters"]["SYN-C"]["overflow_count"] = json!(3);
     run.record("two", End::Valid);
     let none = json!(0);
     run.about("two", "publication-continuity", handed_over(&none, &none));
@@ -462,6 +465,28 @@ fn a_repeated_fault_can_have_other_words() {
     assert_eq!(states(&run.report()), [("one", Valid)]);
 }
 
+/// The reason is nearly all that a log has of such a fault.
+#[test]
+fn a_fault_without_other_facts_is_known_by_its_reason() {
+    let absent = json!({"kind": "missing-group-member", "reason": "synthetic",
+        "expected": ["SYN-A", "SYN-C"], "observed": ["SYN-A"]});
+    let invalid = json!({"kind": "invalid-observation", "reason": "synthetic"});
+    for fault in [acquisition_error(), invalid, absent] {
+        for (reason, state) in [("synthetic", Valid), ("another one", Doubtful)] {
+            let mut run = Run::start();
+            run.record("one", End::Valid);
+            run.event("integrity-fault", fault.clone());
+            let mut again = fault.clone();
+            again["reason"] = json!(reason);
+            let faults = &mut run.stop_acquisition()["integrity_faults"];
+            faults.as_array_mut().unwrap().push(again);
+            run.shut_down();
+            let report = run.report();
+            assert_eq!(states(&report), [("one", state)], "{fault} {reason}");
+        }
+    }
+}
+
 /// The place of a line tells which recordings a fault concerns.
 /// Two threads can write lines in another order than their times, so this is no
 /// contradiction. But only a later time tells that something came later.
@@ -493,14 +518,13 @@ fn a_fault_or_a_reading_with_an_earlier_time_does_not_spare_a_recording() {
         run.stop();
         let report = run.report();
         assert_eq!(states(&report), [("one", Valid), ("two", Valid)], "{name}");
-        // The second recording was judged after it.
-        let (judged, late) = (place(&run, "writer-start") - 1, place(&run, name));
-        assert_eq!(run.events[judged]["phase"], "segment-summary");
-        let judged = run.events[judged]["monotonic_ns"].as_u64().unwrap();
-        run.events[late]["monotonic_ns"] = json!(judged);
+        // The capture of the second recording ended after it.
+        let (ended, late) = (place(&run, "capture-complete"), place(&run, name));
+        let ended = run.events[ended]["monotonic_ns"].as_u64().unwrap();
+        run.events[late]["monotonic_ns"] = json!(ended);
         let report = run.report();
         assert_eq!(states(&report), [("one", Valid), ("two", Valid)], "{name}");
-        run.events[late]["monotonic_ns"] = json!(judged - 1);
+        run.events[late]["monotonic_ns"] = json!(ended - 1);
         let report = run.report();
         let expected = [("one", Valid), ("two", Doubtful)];
         assert_eq!(states(&report), expected, "{name}");

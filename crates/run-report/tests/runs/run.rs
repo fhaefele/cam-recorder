@@ -231,17 +231,46 @@ impl Run {
         };
         let faults = self.events.iter().filter(own);
         let faults: Vec<_> = faults.map(fault_of).collect();
+        let counters = self.counters();
         self.event(
             "acquisition-stopped",
             json!({"frame_triggers_stopped": true, "preallocated_image_bytes": 0,
                 "camera_timing": {}, "capture_timeout_ms": 1000, "frame_ids": {},
                 "frame_id_sources": {}, "trigger_eligible": false,
                 "observed_counts": {"SYN-A": 900, "SYN-C": 900}, "observation_losses": 0,
-                "outstanding_segments": 0, "transport_counters": {},
+                "outstanding_segments": 0, "transport_counters": counters,
                 "transport_counter_error": null, "integrity_faults": faults,
                 "preview_failure_message": null, "ready_frame_counts": {},
                 "ready_frame_count_error": null, "processes": [], "resident_bytes": 0}),
         )
+    }
+
+    /// What the lines since the last start of the cameras tell of the counters.
+    fn counters(&self) -> Value {
+        let mut known = json!({"SYN-A": no_faults(), "SYN-C": no_faults()});
+        let is_start = |event: &Value| {
+            event["event"] == "startup" || event["event"] == "configuration-applied"
+        };
+        let start = self.events.iter().rposition(is_start).unwrap_or(0);
+        for event in &self.events[start..] {
+            let told = if event["kind"] == "transport" {
+                vec![json!({event["camera_id"].as_str().unwrap(): event["after"]})]
+            } else if event["capture_acquisition_index"] == self.acquisition {
+                let both = ["transport_counters_before", "transport_counters_after"];
+                both.map(|key| event[key].clone()).to_vec()
+            } else {
+                continue;
+            };
+            for (camera, counters) in told.iter().filter_map(Value::as_object).flatten() {
+                let counters = counters.as_object().unwrap().iter();
+                for (name, value) in counters.filter(|(_, value)| value.is_u64()) {
+                    // A line can tell an older value late.
+                    let highest = known[camera][name].as_u64().max(value.as_u64());
+                    known[camera][name] = json!(highest);
+                }
+            }
+        }
+        known
     }
 
     /// The cameras are started again after the first fault since the last start.
@@ -511,6 +540,15 @@ fn verdict_of_record(log: &str) -> Option<RecordOutcome> {
     }
     accepted.retain(|path| stored.contains(path));
     Some(status.finished(run_directory, &accepted))
+}
+
+/// The counters of a camera after its start.
+pub fn no_faults() -> Value {
+    json!({"trigger_input_count": 0, "camera_trigger_output_count": 9, "overflow_count": 0,
+        "camera_frame_lost_count": 0, "camera_frame_corrupt_count": 0,
+        "trigger_ack_missing_count": 0, "period_limit_violations": 0,
+        "frame_trigger_missed_count": 0, "missing_camera_response_count": 0,
+        "unavailable_reasons": {}, "raw_diagnostics": {}})
 }
 
 /// A fault that concerns no image.

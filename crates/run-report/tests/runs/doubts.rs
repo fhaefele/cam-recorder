@@ -1,6 +1,6 @@
 //! Events that speak against a session or a recording, and those that do not.
 
-use crate::{incidents::of, run::*};
+use crate::run::*;
 use cam_recorder_run_report::{Outcome, RequestState::*, RunReport};
 use serde_json::{Value, json};
 
@@ -29,16 +29,11 @@ pub fn correspondence(group: u64) -> Value {
 }
 
 pub fn transport(overflows: u64) -> Value {
-    let counters = |overflows| {
-        json!({"trigger_input_count": 0, "camera_trigger_output_count": 9,
-            "overflow_count": overflows, "camera_frame_lost_count": 0,
-            "camera_frame_corrupt_count": 0, "trigger_ack_missing_count": 0,
-            "period_limit_violations": 0, "frame_trigger_missed_count": 0,
-            "missing_camera_response_count": 0, "unavailable_reasons": {}, "raw_diagnostics": {}})
-    };
+    let mut after = no_faults();
+    after["overflow_count"] = json!(overflows);
     json!({"kind": "transport", "reason": "transport fault evidence increased",
         "camera_id": "SYN-A", "increments": {"overflow_count": overflows},
-        "before": counters(0), "after": counters(overflows)})
+        "before": no_faults(), "after": after})
 }
 
 pub fn timing(changes: &Value) -> Value {
@@ -233,10 +228,8 @@ fn every_event_that_is_not_known_to_be_harmless_counts() {
 /// These events are about a recording, but they tell of the recorder.
 #[test]
 fn an_unusual_event_about_a_recording_counts() {
-    let continued = json!({"frame_ids_before": {}, "frame_id_sources": {"SYN-A": "synthetic"},
-        "transport_counters_before": {}, "recorder_state": "armed", "frame_ids_after": {},
-        "transport_counter_errors": {"before": null, "after": null},
-        "transport_counters_after": {}});
+    let mut continued = handed_over(&json!(0), &json!(0));
+    continued["frame_id_sources"] = json!({"SYN-A": "synthetic"});
     let drained = json!({"frame_ids_before": {}, "frame_id_sources": {},
         "transport_counters_before": null, "reason": "shutdown", "rearm_expected": false,
         "transport_counter_errors": {"before": NO_COUNTERS, "after": null}});
@@ -1085,8 +1078,8 @@ fn a_session_without_readings_of_all_cameras_is_not_complete() {
     assert_eq!(
         report.warnings(),
         [
-            "Not every reading of the transport counters names camera SYN-C, so a fault of it can be \
-          missing"
+            "Not every line about the transport counters or the number of frames has all values of \
+          camera SYN-C, so a fault of it can be missing"
         ]
     );
     let outcome = "Outcome: explained - every request and file is accounted for, but something \
@@ -1115,12 +1108,11 @@ fn a_session_without_readings_of_all_cameras_is_not_complete() {
 /// readings name, and the expected warning.
 #[test]
 fn every_reading_has_to_name_all_cameras_of_the_settings() {
-    let without_one = "Not every reading of the transport counters names camera SYN-C, so a fault \
-                       of it can be missing";
+    let without_one = "has all values of camera SYN-C, so a fault of it can be missing";
     for (named, expected) in [
         (json!({"SYN-A": [], "SYN-C": []}), None),
         (json!({"SYN-A": []}), Some(without_one)),
-        (json!({}), Some("names camera SYN-A")),
+        (json!({}), Some("values of camera SYN-A")),
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
@@ -1139,15 +1131,10 @@ fn every_reading_has_to_name_all_cameras_of_the_settings() {
 /// The overflows of camera SYN-C before and after a recording was handed over.
 pub fn handed_over(before: &Value, after: &Value) -> Value {
     let counters = |overflows: &Value| {
-        let camera = |overflows: &Value| {
-            json!({"trigger_input_count": 0, "camera_trigger_output_count": 9,
-                "overflow_count": overflows, "camera_frame_lost_count": 0,
-                "camera_frame_corrupt_count": 0, "trigger_ack_missing_count": 0,
-                "period_limit_violations": 0, "frame_trigger_missed_count": 0,
-                "missing_camera_response_count": 0, "unavailable_reasons": {},
-                "raw_diagnostics": {}})
-        };
-        json!({"SYN-A": camera(&json!(7)), "SYN-C": camera(overflows)})
+        let mut cameras = json!({"SYN-A": no_faults(), "SYN-C": no_faults()});
+        cameras["SYN-A"]["overflow_count"] = json!(7);
+        cameras["SYN-C"]["overflow_count"] = overflows.clone();
+        cameras
     };
     json!({"frame_ids_before": {}, "frame_id_sources": {}, "frame_ids_after": {},
         "transport_counters_before": counters(before), "transport_counters_after": counters(after),
@@ -1159,7 +1146,7 @@ pub fn handed_over(before: &Value, after: &Value) -> Value {
 fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
     for (before, after, state, outcome) in [
         (json!(3), json!(3), Valid, Outcome::Complete),
-        (Value::Null, Value::Null, Valid, Outcome::Complete),
+        (Value::Null, Value::Null, Valid, Outcome::Explained),
         (json!(0), json!(999_999), Doubtful, Outcome::Doubtful),
         // Nobody knows whether it rose, but no fault says so.
         (json!(3), Value::Null, Valid, Outcome::Explained),
@@ -1198,6 +1185,7 @@ fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
 fn a_rise_during_a_handover_concerns_the_acquisition_of_the_recording() {
     let mut run = Run::start();
     run.record("before", End::Valid);
+    read_counters(&mut run, Value::Null, &[]);
     run.record("one", End::Valid);
     run.record("next", End::Valid);
     run.recover();
@@ -1218,7 +1206,7 @@ fn a_rise_during_a_handover_concerns_the_acquisition_of_the_recording() {
             ("after", Doubtful)
         ]
     );
-    assert!(reason(&report, 1).contains("around the end of this recording"));
+    assert!(reason(&report, 1).contains("that no line before it explains"));
     assert!(reason(&report, 4).contains("after a transport counter rose"));
     assert_eq!(report.outcome(), Outcome::Doubtful);
 }
@@ -1257,12 +1245,12 @@ fn each_counter_is_compared_and_known_by_its_own_name() {
         run.stop();
         let report = run.report();
         assert_eq!(states(&report), [("one", Doubtful)], "{name}");
-        let shown = &of(&report, "publication-continuity")[0].description;
-        assert!(
-            shown.starts_with(&format!("{name} of camera SYN-A was 1")),
-            "{shown}"
-        );
-        assert!(shown.ends_with("before and 90 after it"), "{shown}");
+        let mut warnings = report.warnings().iter();
+        let is_shown = warnings.any(|one| {
+            one.contains(&format!("the value 90 for {name} of camera SYN-A"))
+                && one.contains("tells of a change from 1")
+        });
+        assert!(is_shown, "{name} {:?}", report.warnings());
 
         // A reading without only this one.
         for (missing, state) in [(name, Doubtful), ("trigger_input_count", Valid)] {
@@ -1302,7 +1290,7 @@ fn a_camera_that_has_counters_only_after_a_recording_is_shown() {
     let report = run.report();
     assert_eq!(report.outcome(), Outcome::Explained);
     let text = report.text();
-    let sentence = "overflow_count of camera SYN-C was unknown before and 7 after it";
+    let sentence = "has all values of camera SYN-C, so a fault of it can be missing";
     assert!(text.contains(sentence), "{text}");
 }
 

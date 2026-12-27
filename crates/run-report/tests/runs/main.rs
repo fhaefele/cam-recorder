@@ -2,6 +2,7 @@
 
 mod altered;
 mod contradictions;
+mod counters;
 mod doubts;
 mod incidents;
 mod json;

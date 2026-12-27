@@ -1,7 +1,7 @@
 //! The settings and cameras of a session as its log tells them.
 
 use cam_recorder_events::{
-    CameraTimings, Capacity, ConfigurationApplied, EventBody, Lifecycle, LifecycleState, Startup,
+    CameraTimings, Capacity, ConfigurationApplied, Decision, EventBody, Startup,
 };
 use serde_json::{Map, Value};
 use std::{
@@ -177,13 +177,14 @@ impl LoggedSettings {
     /// Returns whether it agrees with the lines before it.
     pub(crate) fn observe(&mut self, revision: u64, body: &EventBody) -> bool {
         match body {
-            EventBody::Lifecycle(Lifecycle {
-                state: LifecycleState::TuningDraining,
-                ..
-            })
-            | EventBody::TuningUnlocked(_)
-            | EventBody::ConfigurationApplied(_) => self.is_tuning = true,
+            EventBody::TuningUnlocked(_) | EventBody::ConfigurationApplied(_) => {
+                self.is_tuning = true;
+            }
             EventBody::TuningLocked(_) => self.is_tuning = false,
+            // The line that tells the end can be missing.
+            EventBody::Request(request) => {
+                self.is_tuning &= matches!(request.decision, Decision::Rejected { .. });
+            }
             _ => {}
         }
         match body {

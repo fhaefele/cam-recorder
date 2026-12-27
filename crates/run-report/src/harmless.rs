@@ -4,12 +4,12 @@
 //! lists, a word of a later version and a kind of event that is added here
 //! without a decision, for which this module does not even compile.
 
-use crate::{counters, problems::plural, timing::Irregularity};
+use crate::{counters::is_excused, problems::plural, timing::Irregularity};
 use cam_recorder_events::{
     Acknowledgement, AcknowledgementOutput, AcknowledgementPhase, AcknowledgementRoute,
     AcquisitionStopped, CameraTimings, CounterErrors, Decision, DrainReason, EventBody, FrameLoss,
-    Handoff, IntegrityCounters, Lifecycle, LifecycleState, PublicationContinuity, RejectionLimit,
-    RejectionReason, Request, RequestGate, RequestRoute, RequestSource, StopReason, Stopped,
+    Handoff, IntegrityCounters, Lifecycle, LifecycleState, RejectionLimit, RejectionReason,
+    Request, RequestGate, RequestRoute, RequestSource, StopReason, Stopped,
 };
 
 /// Cameras that count nothing say so in these words. It is no failed reading.
@@ -86,8 +86,7 @@ impl Meaning {
                         (after, "the transport counters after it are missing".into()),
                     ]
                     .into_iter()
-                    .chain(handoff(&event.handoff))
-                    .chain(changed_counters(event)),
+                    .chain(handoff(&event.handoff)),
                 )
             }
             EventBody::PublicationDrained(event) => {
@@ -325,21 +324,6 @@ fn handoff(handoff: &Handoff) -> impl Iterator<Item = (bool, String)> + use<> {
     errors.into_iter().chain([missing])
 }
 
-/// Without a fault they stay the same.
-fn changed_counters(event: &PublicationContinuity) -> impl Iterator<Item = (bool, String)> {
-    let shown = |value: Option<u64>| value.map_or("unknown".into(), |value| value.to_string());
-    counters::changes(event).into_iter().map(move |change| {
-        let text = format!(
-            "{} of camera {} was {} before and {} after it",
-            change.counter,
-            change.camera,
-            shown(change.before),
-            shown(change.after)
-        );
-        (false, text)
-    })
-}
-
 fn timing(cameras: &CameraTimings) -> impl Iterator<Item = (bool, String)> {
     let irregular = |(camera, timing): (&String, _)| {
         let found = Irregularity::of(timing)?;
@@ -360,16 +344,12 @@ fn counters(event: &IntegrityCounters) -> Vec<(bool, String)> {
             error.unwrap_or_default()
         ),
     )];
-    // A camera that follows another one has no counters of the generator. The
-    // recorder gives a reason for each of them.
     facts.extend(event.unavailable.iter().map(|(camera, missing)| {
         let reasons = event.unavailable_reasons.get(camera);
-        let is_explained = |counter: &String| reasons.is_some_and(|all| all.contains_key(counter));
-        let unexplained: Vec<_> = missing.iter().filter(|one| !is_explained(one)).collect();
-        (
-            unexplained.is_empty(),
-            format!("camera {camera} does not tell {unexplained:?}"),
-        )
+        let missing = missing.iter().map(String::as_str);
+        let missing: Vec<_> = missing.filter(|one| !is_excused(one, reasons)).collect();
+        let text = format!("camera {camera} does not tell {missing:?}");
+        (missing.is_empty(), text)
     }));
     facts
 }

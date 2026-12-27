@@ -204,11 +204,24 @@ fn other_values(value: &Value) -> Vec<Value> {
     }
 }
 
+/// Whether only the end of the acquisition tells the values of the counters.
+fn tells_counters_alone(events: &[Value], line: usize) -> bool {
+    let before = events[..line].iter().rev();
+    let since =
+        before.take_while(|one| one["event"] != "startup" && one["event"] != "tuning-locked");
+    events[line]["event"] == "acquisition-stopped"
+        && !since
+            .into_iter()
+            .any(|one| one["event"] == "publication-continuity")
+}
+
 /// Returns what was changed, if some other line or a file has to contradict it.
 fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
     match damage {
         Damage::Changed(line, place, value) => {
-            let event = line.get_mut(events);
+            let line = line.index(events.len());
+            let is_alone = tells_counters_alone(events, line);
+            let event = &mut events[line];
             let mut found = Vec::new();
             places(event, "", &mut found);
             let place = place.get(&found);
@@ -222,8 +235,12 @@ fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
             let key = place.rsplit('/').next().unwrap();
             // Only recordings have them too.
             let is_requested = place.starts_with("/requested_configuration");
-            let is_told_twice =
-                says_something && is_other && !is_requested && !TOLD_ONCE.contains(&key);
+            let can_fall = place.starts_with("/transport_counters_before")
+                && ["period_limit_violations", "missing_camera_response_count"].contains(&key);
+            let is_told_once = TOLD_ONCE.contains(&key)
+                || can_fall
+                || is_alone && place.starts_with("/transport_counters/");
+            let is_told_twice = says_something && is_other && !is_requested && !is_told_once;
             is_told_twice.then(|| format!("{change} in {event}"))
         }
         Damage::Repeated(line, to) => {

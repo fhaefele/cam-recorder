@@ -4,7 +4,7 @@ use crate::{
     Excerpt, Incidents, Tally,
     clock::{Position, SinceStart},
     conflicts::{is_about_counts, is_about_one_recording, only_lacks_line},
-    counters::{self, Readings},
+    counters::{self, Moment, Named},
     faults::{self, Doubt, Faults, Place},
     harmless::Meaning,
     incidents::Described,
@@ -14,7 +14,7 @@ use crate::{
 use cam_recorder_events::{
     AcquisitionStopped, Conflict, Decision, Decoded, EventBody, EventId, FaultEvidence, FrameLoss,
     HostNanos, LineProblem, LogReader, PerCamera, Record, RecordingResult, Request, SegmentRef,
-    SessionEnd, ShutdownComplete, TransportCounters, UnknownEnd, Validity, recording_name,
+    SessionEnd, ShutdownComplete, UnknownEnd, Validity, recording_name,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -40,7 +40,7 @@ pub(crate) struct History {
     pub(crate) saved_settings: BTreeMap<String, u64>,
     pub(crate) incidents: Incidents,
     pub(crate) faults: Faults,
-    pub(crate) readings: Readings,
+    pub(crate) named: Named,
     pub(crate) events: BTreeMap<&'static str, u64>,
     pub(crate) unknown_events: Tally,
     pub(crate) unreadable_lines: u64,
@@ -77,6 +77,8 @@ pub(crate) struct LoggedRequest {
     pub(crate) frame_counts: Option<PerCamera<u64>>,
     /// When the acknowledgement output was switched on.
     acknowledged_ns: Option<[HostNanos; 2]>,
+    /// When the capture ended.
+    ended: Option<Moment>,
     pub(crate) doubt: Option<Doubt>,
     pub(crate) conflict: Option<LoggedConflict>,
 }
@@ -192,7 +194,7 @@ impl History {
             saved_settings: BTreeMap::new(),
             incidents: Incidents::default(),
             faults: Faults::default(),
-            readings: Readings::default(),
+            named: Named::default(),
             events: BTreeMap::new(),
             unknown_events: Tally::default(),
             unreadable_lines: 0,
@@ -255,7 +257,7 @@ impl History {
         self.incidents.observe(line, record, body, meaning);
         let at = self.position(line, record);
         if self.settings.is_tuning() {
-            self.faults.restarted(record.acquisition_index);
+            self.faults.restarted(record);
         }
         self.faults(at, record, body, problems);
         let revision = record.configuration_revision;
@@ -273,7 +275,8 @@ impl History {
             EventBody::ShutdownComplete(shutdown) => self.shutdown = Some(shutdown.clone()),
             _ => {
                 if let Some(segment) = body.segment() {
-                    self.recording(line, record, segment, body, problems);
+                    self.recording(line, segment, body, problems);
+                    self.capture_ended(record, segment, body);
                 }
             }
         }
@@ -304,53 +307,49 @@ impl History {
             let affected = self.faults.happened(at, record);
             self.doubt(affected);
         }
-        self.faults.lost_frame(record, body);
-        if let EventBody::FrameLoss(FrameLoss::Observed(loss)) = body {
-            let camera = std::slice::from_ref(&loss.camera_id);
-            self.faults.blame(record, Place::Here, camera);
-        }
         match body {
+            EventBody::FrameLoss(FrameLoss::Observed(loss)) => {
+                let camera = std::slice::from_ref(&loss.camera_id);
+                self.faults.lost_frame(record.acquisition_index, camera);
+                self.faults.blame(record, Place::Here, camera);
+            }
             EventBody::IntegrityCounters(reading) => {
-                self.readings.add(reading);
+                self.named.add_reading(reading);
                 self.faults.read(record, reading);
             }
-            EventBody::PublicationContinuity(event) => {
-                let has_risen =
-                    |change: &counters::Change| change.before.and(change.after).is_some();
-                let recording = self.recording_of(body);
-                for change in counters::changes(event).into_iter().filter(has_risen) {
-                    self.faults
-                        .blame(record, Place::Here, &[change.camera.to_owned()]);
-                    let counter = (change.camera, change.counter);
-                    let faults = &mut self.faults;
-                    let affected = faults.rose_during_handover(at, record, counter, recording);
-                    self.doubt(affected);
-                }
+            EventBody::AcquisitionStopped(stopped) => {
+                self.named.add(stopped.observed_counts.keys());
             }
             _ => {}
         }
-        for values in counters::values(record, body) {
-            for (camera, counters) in values.cameras {
-                if values.are_compared {
-                    self.faults.explain(values.acquisition, camera, counters);
-                } else {
-                    let values = (values.acquisition, &**camera, counters);
-                    self.compare(at, record, values, problems);
+        // Values about a recording can wait in a queue behind newer ones.
+        let is_fault = matches!(body, EventBody::IntegrityFault(_));
+        let end = body.segment().filter(|_| !is_fault).map(|segment| {
+            let recording = self.by_id.get(&segment.event_id);
+            let end = recording.and_then(|&index| self.requests[index].ended);
+            (segment.capture_acquisition_index, end.unwrap_or_default())
+        });
+        for told in counters::told_by(body) {
+            if !is_fault {
+                self.named.add(told.whole_cameras());
+            }
+            for &(camera, values) in &told.cameras {
+                let faults = &mut self.faults;
+                let (unexplained, affected) = faults.tell(at, record, (camera, values), &told, end);
+                for found in unexplained {
+                    problems.warning(format!("Line {} of the log has {found}", at.line));
                 }
+                self.doubt(affected);
             }
         }
         for (fault, place) in faults::in_event(body) {
-            if let FaultEvidence::Transport(fault) = &fault.evidence {
-                if place == Place::Here {
-                    let values = (record.acquisition_index, &*fault.camera_id, &fault.before);
-                    self.compare(at, record, values, problems);
-                }
-                if let Some(counter) = counters::wrong_increment(fault) {
-                    let what = format!("gives another increment of {counter} than its values show");
-                    self.contradicts(at.line, &what, problems);
-                }
+            if let FaultEvidence::Transport(fault) = &fault.evidence
+                && let Some(counter) = counters::wrong_increment(fault)
+            {
+                let what = format!("gives another increment of {counter} than its values show");
+                self.contradicts(at.line, &what, problems);
             }
-            let (is_new, affected) = self.faults.observe(at, record, fault, place);
+            let is_new = self.faults.observe(at, record, fault, place);
             let described = Described::of(&fault.evidence);
             self.faults.blame(record, place, &described.cameras);
             let is_repeated = !is_new && place != Place::Here;
@@ -358,40 +357,10 @@ impl History {
                 self.incidents
                     .fault(at.line, record, body, fault, described);
             }
-            self.doubt(affected);
         }
         if let EventBody::AcquisitionStopped(stopped) = body {
             self.compare_totals(at.line, record.acquisition_index, stopped, problems);
         }
-    }
-
-    /// Compares values of the transport counters with those before them. The
-    /// recorder tells of a fault if one rises, unless it stops before.
-    fn compare(
-        &mut self,
-        at: Position,
-        record: &Record,
-        (acquisition, camera, values): (NonZeroU64, &str, &TransportCounters),
-        problems: &mut Problems,
-    ) {
-        for found in self.faults.compare(acquisition, camera, values) {
-            let counter = found.counter.name();
-            problems.warning(format!(
-                "Line {} of the log has the value {} for {counter} of camera {camera}, but no line \
-                 before it tells of a change from {}",
-                at.line, found.found, found.known
-            ));
-            self.faults.blame(record, Place::Here, &[camera.to_owned()]);
-            let affected = self.faults.rose_untold(at, acquisition);
-            self.doubt(affected);
-        }
-    }
-
-    /// The recording that an event is about, with its acquisition.
-    fn recording_of(&self, body: &EventBody) -> Option<(usize, NonZeroU64)> {
-        let segment = body.segment()?;
-        let index = *self.by_id.get(&segment.event_id)?;
-        Some((index, segment.capture_acquisition_index))
     }
 
     /// Compares what the end of an acquisition counts with the other lines.
@@ -410,10 +379,13 @@ impl History {
             let what = "gives two different numbers of observed frames";
             self.contradicts(line, &what, problems);
         }
-        let has_loss = stopped.observation_losses > 0
-            || timings.values().any(|timing| timing.frame_id_gaps > 0);
-        if has_loss && !self.faults.has_loss(acquisition) {
-            let what = "counts lost frames, but no line tells of them";
+        let mut gaps = timings
+            .iter()
+            .filter(|(_, timing)| timing.frame_id_gaps > 0);
+        let is_untold = stopped.observation_losses > 0 && !self.faults.has_loss(acquisition, None)
+            || gaps.any(|(camera, _)| !self.faults.has_loss(acquisition, Some(camera)));
+        if is_untold {
+            let what = "counts lost frames of a camera, but no line tells of them";
             self.contradicts(line, &what, problems);
         }
     }
@@ -455,7 +427,6 @@ impl History {
     fn recording(
         &mut self,
         line: u64,
-        record: &Record,
         segment: &SegmentRef,
         body: &EventBody,
         problems: &mut Problems,
@@ -488,15 +459,7 @@ impl History {
                 request.cause = Some(Excerpt::new(&incomplete.failure_cause));
             }
             EventBody::CaptureComplete(_) => {}
-            EventBody::FrameLoss(FrameLoss::SegmentSummary(_)) => {
-                // The one that it was accepted in, so that there is only one.
-                let acquisition = request.segment.capture_acquisition_index;
-                let index = self.by_id[&segment.event_id];
-                if let Some(doubt) = self.faults.judged(index, acquisition, record.monotonic_ns) {
-                    self.requests[index].doubt.get_or_insert(doubt);
-                }
-                return;
-            }
+            EventBody::FrameLoss(FrameLoss::SegmentSummary(_)) => return,
             EventBody::Acknowledgement(event) => {
                 let times = [event.high_started_ns, event.high_completed_ns];
                 if *request.acknowledged_ns.get_or_insert(times) != times {
@@ -510,6 +473,28 @@ impl History {
         let counts = request.frame_counts.iter().flatten().count();
         let cause = request.cause.as_ref().map_or(0, Excerpt::held_bytes);
         self.held_bytes += cause + counts * MAX_ID_BYTES;
+    }
+
+    /// Notes when a capture ended. The first of these lines tells it.
+    fn capture_ended(&mut self, record: &Record, segment: &SegmentRef, body: &EventBody) {
+        let has_ended = matches!(
+            body,
+            EventBody::CaptureComplete(_)
+                | EventBody::SegmentIncomplete(_)
+                | EventBody::FrameLoss(FrameLoss::SegmentSummary(_))
+        );
+        // It has no entry if there was no room.
+        let index = self.by_id.get(&segment.event_id).filter(|_| has_ended);
+        if let Some(&index) = index
+            && let request = &mut self.requests[index]
+            && request.ended.is_none()
+        {
+            // The one that it was accepted in, so that there is only one.
+            let acquisition = request.segment.capture_acquisition_index;
+            let (end, doubt) = self.faults.ended(index, acquisition, record.monotonic_ns);
+            request.ended = Some(end);
+            request.doubt = request.doubt.or(doubt);
+        }
     }
 
     /// The request that a line is about, or nothing if there is no room.
@@ -533,6 +518,7 @@ impl History {
             cause: None,
             frame_counts: None,
             acknowledged_ns: None,
+            ended: None,
             doubt: None,
             conflict: None,
         });
