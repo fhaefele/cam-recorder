@@ -622,3 +622,31 @@ fn settings_that_the_open_cameras_do_not_have_are_refused() {
     let refused = Cameras::new(&revision, &opened(&names, other));
     assert!(matches!(refused, Err(PlanError::OtherSettings)));
 }
+
+/// The only slot is still in use while the next history is collected, so the session is shown
+/// as busy all the time.
+#[test]
+fn a_request_that_began_while_the_history_was_collected_is_refused_although_it_is_full() {
+    // The window ends about 430 ms after the start, the history is complete at about 445 ms,
+    // and the slot is free at about 500 ms.
+    let slow = DiskTurn {
+        before_ms: 1,
+        after_ms: 60,
+        fate: Fate::Written,
+    };
+    let story = |second_ms, key_ms| Story {
+        capacity: 1,
+        report_every_us: 20_000,
+        requests_ms: vec![400, second_ms],
+        keys_ms: vec![0, key_ms],
+        stop_ms: 900,
+        disk: vec![DiskTurn::PROMPT, slow, DiskTurn::PROMPT],
+        ..Story::default()
+    };
+    let early = play(&story(438, 200));
+    assert_eq!(rejections(&early), [RejectionReason::NotArmed]);
+    assert_eq!(early.count("acknowledgement"), 2, "{}", early.log());
+    let later = play(&story(470, 168));
+    assert_eq!(rejections(&later), []);
+    assert_eq!(later.outcome.summary.saved_valid, 2);
+}

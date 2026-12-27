@@ -77,6 +77,8 @@ pub struct Story {
     pub front: bool,
     pub auto_recovery: bool,
     pub requests_ms: Vec<u64>,
+    /// How long each request takes until it is complete, as a key that sends several bytes.
+    pub keys_ms: Vec<u64>,
     pub stop_ms: u64,
     pub troubles: Vec<Trouble>,
     /// How long the recorder does other things before it looks at the messages again.
@@ -105,6 +107,7 @@ impl Default for Story {
             front: false,
             auto_recovery: true,
             requests_ms: vec![],
+            keys_ms: vec![0],
             stop_ms: 1000,
             troubles: vec![],
             late_us: 0,
@@ -180,6 +183,12 @@ pub struct Done {
     _root: tempfile::TempDir,
 }
 
+/// Images of each camera before and after the boundary.
+struct Window {
+    pre: u64,
+    post: u64,
+}
+
 struct Bench {
     now: u64,
     core: Core,
@@ -195,6 +204,9 @@ struct Bench {
     events: Vec<Event>,
     accepted: Vec<Accepted>,
     groups_taken: usize,
+    /// Which group was the boundary of the last accepted request.
+    last_boundary: Option<usize>,
+    window: Window,
     /// Whether a request at every enabled input would be noticed.
     watches_inputs: bool,
     was_accused: bool,
@@ -275,6 +287,11 @@ pub fn play(story: &Story) -> Done {
         events: Vec::new(),
         accepted: Vec::new(),
         groups_taken: 0,
+        last_boundary: None,
+        window: Window {
+            pre: story.pre,
+            post: story.post,
+        },
         watches_inputs: !story.front,
         was_accused: false,
     };
@@ -289,10 +306,12 @@ pub fn play(story: &Story) -> Done {
 
 impl Bench {
     fn capture(&mut self, story: &Story) {
-        let mut inputs: Vec<_> = story.requests_ms.iter().map(|&ms| (ms, None)).collect();
-        inputs.push((story.stop_ms, Some(StopCause::CtrlC)));
+        let requests = story.requests_ms.iter().zip(story.keys_ms.iter().cycle());
+        let requests = requests.map(|(&ms, key)| (ms + key, ms, None));
+        let mut inputs: Vec<_> = requests.collect();
         // A session that does not end by itself is stopped at last.
-        inputs.sort_by_key(|(ms, _)| *ms);
+        inputs.push((story.stop_ms, story.stop_ms, Some(StopCause::CtrlC)));
+        inputs.sort_by_key(|(complete, ..)| *complete);
         let mut inputs = VecDeque::from(inputs);
         let mut log_fails = story.log_fails_ms.map(|ms| START + ms * MS);
         let mut accused = story.accused_ms.map(|ms| START + ms * MS);
@@ -320,8 +339,8 @@ impl Bench {
                 self.core.caught_up(HostNanos(self.now));
             }
             self.perform(true);
-            while let Some((ms, cause)) =
-                inputs.pop_front_if(|(ms, _)| START + *ms * MS <= self.now)
+            while let Some((_, ms, cause)) =
+                inputs.pop_front_if(|(complete, ..)| START + *complete * MS <= self.now)
             {
                 let detected = MonotonicNanos(START + ms * MS);
                 let input = match cause {
@@ -446,6 +465,18 @@ impl Bench {
                     && later.iter().all(|(_, received)| *received > detected),
                 "an image from before the request comes after the boundary"
             );
+            // The history begins again after each window, and has to be complete before the
+            // request begins.
+            let first = match self.last_boundary {
+                Some(boundary) => boundary + 1 + self.window.post as usize,
+                None => self.cameras.first_group,
+            };
+            let (_, is_full) = self.cameras.groups[first + self.window.pre as usize - 1];
+            assert!(
+                is_full <= detected,
+                "the request began while the history was collected"
+            );
+            self.last_boundary = Some(self.groups_taken - 1);
             self.accepted.push(Accepted {
                 path: segment.event_id.as_str().to_owned(),
                 boundary: self.cameras.groups[self.groups_taken - 1].0,

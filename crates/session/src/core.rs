@@ -143,8 +143,9 @@ pub(crate) struct Core {
     input_pauses: InputPauses,
 
     shown: Option<LifecycleState>,
-    /// Since when the images before a request are complete.
-    armed_since: Option<HostNanos>,
+    /// Since when the images before a request are complete and every input is watched. `None`
+    /// while they are collected, whatever else the session does in that time.
+    ready_since: Option<HostNanos>,
     eligible: bool,
     closed: Option<Closed>,
     is_over: bool,
@@ -187,7 +188,7 @@ impl Core {
             pauses: Pauses::default(),
             input_pauses: InputPauses::default(),
             shown: None,
-            armed_since: None,
+            ready_since: None,
             eligible: false,
             closed: None,
             is_over: false,
@@ -460,8 +461,22 @@ impl Core {
         self.hand_over();
         self.permit();
         self.free_slots();
+        self.watch_history();
         self.show_state();
         self.report_handoffs();
+    }
+
+    /// Notes since when requests count. The state that is shown does not tell this, because
+    /// a full session is busy for the operator whether or not its history is full.
+    fn watch_history(&mut self) {
+        match self.selector.as_ref().map(Selector::state) {
+            Some(State::Armed) if self.capture.watches_input() => {
+                self.ready_since.get_or_insert(self.now);
+            }
+            Some(State::Armed | State::Filling) | None => self.ready_since = None,
+            // The history is only collected again after these.
+            Some(_) => {}
+        }
     }
 
     fn capacity(&self) -> Capacity {
@@ -503,10 +518,6 @@ impl Core {
         if let Some(state) = self.state()
             && self.shown.as_ref() != Some(&state)
         {
-            let was_filling = matches!(self.shown, None | Some(LifecycleState::Arming));
-            if state == LifecycleState::Armed && (was_filling || self.armed_since.is_none()) {
-                self.armed_since = Some(self.now);
-            }
             self.shown = Some(state.clone());
             let gate = (state == LifecycleState::Armed).then_some(RequestGate::Open);
             self.log(EventBody::Lifecycle(Lifecycle {

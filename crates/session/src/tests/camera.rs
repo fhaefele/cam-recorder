@@ -207,6 +207,8 @@ pub struct Cameras {
     /// The pulse of the first camera's image in each group that was sent, and when the last
     /// image of the group was received.
     pub groups: Vec<(u64, u64)>,
+    /// How many of them are from before the last start.
+    pub first_group: usize,
     /// The first pulse of the last start.
     origin: Option<u64>,
     pulse_low_at: Option<u64>,
@@ -234,6 +236,7 @@ impl Cameras {
             running: None,
             starts: 0,
             groups: Vec::new(),
+            first_group: 0,
             origin: None,
             pulse_low_at: None,
             messages: VecDeque::new(),
@@ -299,6 +302,7 @@ impl Cameras {
         let count = self.names.len();
         let first_pulse = now + 12 * MS;
         self.origin = Some(first_pulse);
+        self.first_group = self.groups.len();
         self.starts += 1;
         self.send_report(now + MS);
         self.running = Some(Running {

@@ -76,7 +76,7 @@ impl Core {
             source: facts.source.clone(),
             detected_ns: facts.detected,
             configured_input: facts.configured_input.clone(),
-            began_while_filling: self.armed_since.is_some_and(|armed| facts.detected < armed),
+            began_while_filling: self.ready_since.is_none_or(|ready| facts.detected < ready),
             route: Some(Route {
                 validated: self.plan.route.validated,
                 details_json: details.into(),

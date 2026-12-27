@@ -75,7 +75,9 @@ fn story() -> impl Strategy<Value = Story> {
     );
     // Many requests come shortly before something goes wrong, where the mistakes are.
     let request = (1_u64..2500, prop::option::of(0_u64..400));
-    let time = (vec(request, 0..14), 1_u64..2800);
+    // Some take so long that the session is in another state when they are complete.
+    let key = prop_oneof![3 => Just(0_u64), 1 => 1_u64..80];
+    let time = (vec(request, 0..14), vec(key, 1..6), 1_u64..2800);
     let troubles = prop_oneof![2 => Just(vec![]), 3 => vec(trouble(), 1..3)];
     let pauses = vec(
         prop_oneof![8 => 200_u64..3000, 1 => 3000_u64..40_000],
@@ -120,7 +122,8 @@ fn story() -> impl Strategy<Value = Story> {
                     front,
                     auto_recovery,
                     requests_ms: requests(&time.0, &troubles),
-                    stop_ms: time.1,
+                    keys_ms: time.1,
+                    stop_ms: time.2,
                     troubles,
                     pauses_us,
                     disk,
