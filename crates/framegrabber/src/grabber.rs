@@ -6,8 +6,8 @@ use std::{
 };
 
 use basler_framegrabber::{
-    APPLET, Board, Camera, Count, Counter, Error, Frame, Image, OpenFailure, Parameter, Result,
-    Wait,
+    APPLET, Board, Camera, Count, Counter, Error, Frame, Image, ImageLayout, OpenFailure,
+    Parameter, Result, Wait,
     parameter::{Limits, Number, Setting},
 };
 use cam_recorder_camera_protocol::{BoardConnection, BoardFacts, CameraError};
@@ -69,7 +69,7 @@ pub trait FrameGrabber: Send + Sync + Sized + 'static {
     fn link_errors(&self, channel: u32) -> Result<Vec<(&'static str, Result<u64>)>>;
     fn count_missed_events(&self, channel: u32) -> Result<()>;
     fn missed_events(&self, channel: u32) -> Result<u64>;
-    fn start(&self, channel: u32, buffers: u32) -> Result<()>;
+    fn start_checked(&self, channel: u32, buffers: u32, expected: ImageLayout) -> Result<()>;
     fn stop(&self, channel: u32) -> Result<()>;
     /// `None` at the deadline.
     fn wait_image(&self, channel: u32, deadline: Instant) -> Result<Option<Self::Image<'_>>>;
@@ -174,8 +174,8 @@ impl FrameGrabber for Board {
         self.missed_events(channel)
     }
 
-    fn start(&self, channel: u32, buffers: u32) -> Result<()> {
-        self.start(channel, buffers)
+    fn start_checked(&self, channel: u32, buffers: u32, expected: ImageLayout) -> Result<()> {
+        Board::start_checked(self, channel, buffers, expected)
     }
 
     fn stop(&self, channel: u32) -> Result<()> {

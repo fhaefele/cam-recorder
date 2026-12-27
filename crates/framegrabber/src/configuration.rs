@@ -205,7 +205,7 @@ fn pixels(count: u64) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 
-fn of_library(format: PixelFormat) -> p::PixelFormat {
+pub fn of_library(format: PixelFormat) -> p::PixelFormat {
     match format {
         PixelFormat::Mono8 => p::PixelFormat::Mono8,
         PixelFormat::Mono10 => p::PixelFormat::Mono10,
