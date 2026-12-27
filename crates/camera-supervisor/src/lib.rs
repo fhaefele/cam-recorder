@@ -5,6 +5,11 @@
 //! [`Event`], and limits every wait with the clock of the recorder. Whatever the
 //! process does, its [`End`] has the groups that it finished and the image pool.
 //!
+//! For a real board, the executable must handle [`KEEPER_ARGUMENT`] before
+//! parsing operator options. Call [`keep_device`] with the same camera program
+//! and device path, then exit with its result. The supervisor starts this
+//! copy of the executable to hold the device lock across a camera crash.
+//!
 //! ```no_run
 //! # use std::{path::Path, time::{Duration, Instant}};
 //! # use cam_recorder_camera_protocol::{OpenRequest, StartCapture};
