@@ -192,17 +192,20 @@ fn a_session_whose_recordings_have_too_many_parts_is_refused() {
 }
 
 #[test]
-fn a_session_with_a_camera_identity_that_is_too_long_is_refused() {
+fn a_session_with_a_camera_identity_that_no_recording_can_hold_is_refused() {
+    let session = |id: &str| {
+        let toml = Setup::small().toml().replace(&hardware_id(THREE), id);
+        session_record(&toml, 1500.0)
+    };
     // Counted in characters, not in bytes.
     for character in ["A", "Ä"] {
-        let session = |characters| {
-            let id = character.repeat(characters);
-            let toml = Setup::small().toml().replace(&hardware_id(THREE), &id);
-            session_record(&toml, 1500.0)
-        };
-        session(512).unwrap();
-        let error = session(513).unwrap_err().to_string();
+        session(&character.repeat(512)).unwrap();
+        let error = session(&character.repeat(513)).unwrap_err().to_string();
         assert!(error.contains("camera3 has 513 characters"), "{error}");
+    }
+    for id in [r"SYN\u0000", r"\u0000SYN", r"SYN\u0000RED"] {
+        let error = session(id).unwrap_err().to_string();
+        assert!(error.contains("camera3 contains a zero"), "{error}");
     }
 }
 

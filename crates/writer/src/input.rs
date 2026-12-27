@@ -74,6 +74,13 @@ impl SessionRecord {
         }
         let (mut group_bytes, mut group_chunks) = (0, 0);
         for (camera, declared) in &settings.cameras {
+            // It would end there for everybody who reads it.
+            if declared.hardware_id.contains('\0') {
+                return Err(UnstorableSession(format!(
+                    "the hardware identity of {camera} contains a zero character, which a \
+                     recording cannot hold"
+                )));
+            }
             let characters = declared.hardware_id.chars().count();
             if characters > MAX_ID_CHARACTERS {
                 return Err(UnstorableSession(format!(
