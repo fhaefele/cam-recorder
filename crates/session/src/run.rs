@@ -233,6 +233,14 @@ impl<S: EventSink> Session<S> {
                 }
                 Effect::Cameras(order) => {
                     let result = match &mut process {
+                        // The request and pulse were queued together. A failed
+                        // log must prevent the rise but never a stop or a fall.
+                        Some(_)
+                            if self.has_log_failed
+                                && matches!(order, CameraOrder::RaiseAcknowledgement(_)) =>
+                        {
+                            Err("the session log cannot record the request".to_owned())
+                        }
                         Some(process) => send(process, order),
                         None => Err("the cameras are closed".to_owned()),
                     };

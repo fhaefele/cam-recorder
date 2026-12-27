@@ -174,3 +174,20 @@ fn a_log_that_is_full_at_its_last_event_is_a_problem_of_the_session() {
     assert_eq!(problem.kind, ErrorType::Io);
     assert!(problem.message.contains("a synthetic full disk"));
 }
+
+#[test]
+fn a_request_that_the_log_refuses_never_raises_the_output() {
+    let setup = Setup {
+        log_full_at: Some("request"),
+        ..Setup::default()
+    };
+    let done = setup.run(|operator| {
+        operator.wait_until_armed();
+        operator.press();
+    });
+    assert!(!done.board.has_begun(Step::RaiseAcknowledgement));
+    assert!(done.board.is_safe());
+    assert_eq!(done.outcome.problem.unwrap().kind, ErrorType::Io);
+    assert_eq!(done.outcome.summary.saved_valid, 0);
+    assert_eq!(done.leased_slots, 0);
+}
