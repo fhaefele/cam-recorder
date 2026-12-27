@@ -981,6 +981,26 @@ fn an_unresponsive_keyboard_fails_before_pulses_and_closes_the_cameras() {
 }
 
 #[test]
+fn ctrl_c_during_a_failed_search_keeps_the_failure_after_cleanup() {
+    let mut rig = Rig::recording();
+    rig.script.faults.extend([
+        PlannedFault::new(Step::Discover, Fault::Slow(Duration::from_millis(500))),
+        PlannedFault::new(Step::Discover, Fault::Crash),
+    ]);
+    let child = rig.start();
+    rig.wait_on_board(|board| board.has_begun(Step::Discover));
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 3);
+    assert_eq!(last["code"], "discovery_failed", "{last}");
+    assert!(
+        last["message"].as_str().unwrap().contains("signal 6"),
+        "{last}"
+    );
+    assert!(rig.board().has_begun(Step::CleanUp));
+    assert!(!rig.board().has_begun(Step::Open));
+}
+
+#[test]
 fn an_interrupted_open_logs_the_cleanup_even_when_it_failed() {
     for fail in [true, false] {
         let mut rig = Rig::recording();
