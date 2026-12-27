@@ -144,11 +144,10 @@ pub(crate) fn record(
         let file = run.create_log().map_err(resources)?;
         Ok((run, file))
     })?;
-    let directory = run.path().display().to_string();
     let mut log = Log::start(file, status)?;
     log.emit(EventBody::SessionStart(SessionStart {
         configuration_path: loaded.path.display().to_string(),
-        run_directory: directory.clone(),
+        run_directory: run.path().display().to_string(),
     }));
     log.emit(space.event());
     let recovery = loaded.session.settings().recording.auto_recovery;
@@ -188,7 +187,13 @@ pub(crate) fn record(
             (None, Err(error))
         }
         Ok(report) => {
-            let finished = outcome(report.outcome, &mut log, &controls, directory, recovery);
+            let finished = outcome(
+                report.outcome,
+                &mut log,
+                &controls,
+                report.run.as_ref(),
+                recovery,
+            );
             (report.run, finished)
         }
     };
@@ -229,7 +234,7 @@ fn outcome(
     outcome: Outcome,
     log: &mut Log<'_>,
     controls: &Controls<'_>,
-    directory: String,
+    run: Option<&RunDirectory>,
     recovery: bool,
 ) -> Result<FinishedSession> {
     for notice in outcome.notices {
@@ -239,8 +244,11 @@ fn outcome(
         if !log.armed && controls.signals.is_stopping() {
             return Err(controls.interrupted());
         }
+        let run = run.ok_or_else(|| {
+            resources("the disk did not return the run directory for verification")
+        })?;
         return Ok(FinishedSession {
-            run_directory: Some(directory),
+            run_directory: Some(run.path().display().to_string()),
             recordings: outcome.recordings,
         });
     };

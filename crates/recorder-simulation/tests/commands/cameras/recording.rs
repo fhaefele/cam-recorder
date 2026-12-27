@@ -672,6 +672,34 @@ fn ctrl_c_during_search_open_start_and_history_stops_before_admission() {
 }
 
 #[test]
+fn replacing_the_log_or_settings_fails_the_run_and_preserves_the_recording() {
+    for name in ["runtime.jsonl", "effective-session.toml"] {
+        let mut rig = Rig::recording();
+        rig.trigger();
+        let child = rig.start();
+        wait_for(&rig.session, "writer-complete");
+        let run = rig.session.run_directory();
+        let original = run.join("rotated");
+        fs::rename(run.join(name), &original).unwrap();
+        fs::write(run.join(name), "another program").unwrap();
+        signal(&child, Signal::INT);
+        let last = rig.finish(child, 1);
+        assert_eq!(last["event"], "error");
+        assert_eq!(last["summary"]["saved_valid"], 1);
+        assert!(last["message"].as_str().unwrap().contains(name), "{last}");
+        assert!(rig.output("stderr").contains(name));
+        assert_eq!(fs::read(run.join(name)).unwrap(), b"another program");
+        if name == "runtime.jsonl" {
+            let rotated = lines(&fs::read(original).unwrap());
+            assert_eq!(rotated.last().unwrap()["event"], "shutdown-complete");
+        } else {
+            assert!(original.is_file());
+        }
+        check_images(run.join("clip-0001.h5").to_str().unwrap());
+    }
+}
+
+#[test]
 fn a_moved_run_fails_and_reports_the_new_location() {
     let mut rig = Rig::recording();
     rig.trigger();
