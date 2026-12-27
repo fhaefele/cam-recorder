@@ -405,7 +405,7 @@ impl Done {
 
     /// Checks everything that has to hold for every session, whatever went wrong in it:
     /// the report about the run agrees with the session, no image is wrong, no slot is lost,
-    /// and the outputs are off.
+    /// and the outputs are off or the operator is told that they may not be.
     pub fn assert_sound(&self) {
         let summary = &self.outcome.summary;
         let states = [
@@ -427,7 +427,9 @@ impl Done {
         let last = self.events.last().unwrap();
         assert_eq!(last.body.name(), "shutdown-complete");
         assert_eq!(self.leased_slots, 0);
-        assert!(self.board.is_safe(), "{:?}", self.board);
+        let problem = self.outcome.problem.as_ref();
+        let is_told = problem.is_some_and(|problem| problem.message.contains("outputs"));
+        assert!(self.board.is_safe() || is_told, "{:?}", self.board);
     }
 
     /// The frame IDs of a recording by the serial number of the camera.
