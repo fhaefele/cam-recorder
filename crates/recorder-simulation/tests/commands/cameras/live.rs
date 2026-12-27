@@ -140,7 +140,12 @@ pub(super) fn empty_player(port: u16) -> Option<String> {
     let list = collection.json();
     assert_eq!(list["collection_id"], *player);
     assert_eq!(list["entries"], serde_json::json!([]));
-    Some(player.as_str().unwrap().to_owned())
+    // Listing the collection also works while paused. An active Player
+    // must reject a missing recording rather than defer the selection.
+    let id = player.as_str().unwrap();
+    let answer = page::post(port, &format!("/api/selection?id=1&collection_id={id}"));
+    assert_eq!(answer.status, 422);
+    Some(id.to_owned())
 }
 
 pub(super) fn selection_paused(port: u16, id: &str) {
