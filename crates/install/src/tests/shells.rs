@@ -170,6 +170,26 @@ fn everything_else_in_the_files_stays() {
     }
 }
 
+/// The line break that the installer has added then separates two lines of the person.
+#[test]
+fn lines_around_the_own_ones_stay_apart() {
+    let scene = Scene::new();
+    let file = scene.path(".bashrc");
+    let content = || fs::read_to_string(&file).unwrap();
+    let release = release(&scene, OLD);
+    let installation = scene.installation();
+    for (added, expected) in [
+        ("", "export FIRST=1"),
+        ("export SECOND=2\n", "export FIRST=1\nexport SECOND=2\n"),
+    ] {
+        fs::write(&file, "export FIRST=1").unwrap();
+        installation.install(&release, &all()).unwrap();
+        fs::write(&file, content() + added).unwrap();
+        installation.uninstall().unwrap();
+        assert_eq!(content(), expected);
+    }
+}
+
 #[test]
 fn lines_that_a_person_changed_stay() {
     let scene = Scene::new();

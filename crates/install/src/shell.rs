@@ -191,8 +191,8 @@ impl Block {
         self.replace(disk, before.as_deref(), &content)
     }
 
-    /// Removes the block unless a person has changed it. Everything else in the
-    /// file stays byte for byte.
+    /// Removes the block unless a person has changed it. Everything that a person
+    /// has written stays byte for byte.
     pub fn remove(&self, disk: &Disk) -> Result<BlockState, Error> {
         let state = self.state()?;
         let path = real(&self.file)?;
@@ -341,9 +341,13 @@ fn positions(content: &[u8], text: &[u8]) -> impl Iterator<Item = usize> {
         .map(|(position, _)| position)
 }
 
+/// A line break that the installer has added before its lines stays if a person has
+/// written something after them, because it now separates two lines of that person.
 fn without(content: &[u8], text: &str) -> Vec<u8> {
-    match positions(content, text.as_bytes()).next() {
-        Some(start) => [&content[..start], &content[start + text.len()..]].concat(),
-        None => content.to_vec(),
-    }
+    let Some(start) = positions(content, text.as_bytes()).next() else {
+        return content.to_vec();
+    };
+    let after = &content[start + text.len()..];
+    let is_needed = text.starts_with('\n') && !after.is_empty();
+    [&content[..start + usize::from(is_needed)], after].concat()
 }
