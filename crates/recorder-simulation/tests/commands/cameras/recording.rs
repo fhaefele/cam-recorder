@@ -894,3 +894,100 @@ fn the_camera_program_only_explains_the_step_that_failed() {
         );
     }
 }
+
+#[test]
+fn the_exact_rate_after_opening_can_refuse_a_different_region() {
+    let mut rig = Rig::recording();
+    rig.session.change(
+        "16, 32, 80, 60]",
+        "0, 0, 80, 2048]\nexposure_time_us = 1500",
+    );
+    rig.session
+        .change("frame_rate_hz = 125", "frame_rate_hz = 215");
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::StartTriggers, Fault::Crash));
+    let last = rig.finish(rig.start(), 3);
+    assert!(rig.board().has_begun(Step::Open));
+    assert!(!rig.board().has_begun(Step::StartTriggers));
+    assert!(
+        last["message"].as_str().unwrap().contains("212.61 Hz"),
+        "{last}"
+    );
+}
+
+#[test]
+fn memory_and_disk_shortages_both_refuse_the_session_before_opening() {
+    let rig = Rig::new();
+    rig.session
+        .change("recording_capacity = 1", "recording_capacity = 10000000");
+    let last = rig.finish(rig.start(), 1);
+    let reason = last["message"].as_str().unwrap();
+    assert!(reason.contains("exceeds available memory"), "{reason}");
+    assert!(reason.contains("exceeds free disk space"), "{reason}");
+    assert!(!rig.board().has_begun(Step::Open));
+    assert!(!rig.session.directory.path().join("recordings").exists());
+}
+
+impl Rig {
+    fn limited(&self, limit: &str) -> Child {
+        let mut command = Command::new("prlimit");
+        command.args([
+            limit,
+            "--",
+            PROGRAM,
+            "record",
+            "--json",
+            "--config",
+            &self.session.config,
+        ]);
+        self.configure(&mut command);
+        self.spawn(command)
+    }
+}
+
+#[test]
+fn the_file_size_limit_refuses_the_recording_before_opening() {
+    let rig = Rig::recording();
+    let last = rig.finish(rig.limited("--fsize=65536"), 1);
+    assert!(
+        last["message"]
+            .as_str()
+            .unwrap()
+            .contains("limit for the size of a file"),
+        "{last}"
+    );
+    assert!(!rig.board().has_begun(Step::Open));
+    assert!(!rig.session.directory.path().join("recordings").exists());
+}
+
+#[test]
+fn unlocked_memory_and_each_cameras_connector_channel_and_rate_reach_the_log() {
+    let mut rig = Rig::recording();
+    rig.session
+        .change("[camera2]", "[camera2]\nroi = [0, 0, 80, 120]");
+    rig.trigger();
+    let child = rig.limited("--memlock=0");
+    wait_for(&rig.session, "writer-complete");
+    signal(&child, Signal::INT);
+    rig.finish(child, 0);
+    let log = rig.log();
+    assert!(
+        log.iter()
+            .any(|e| e["event"] == "notice" && e.to_string().contains("ulimit -l"))
+    );
+    let hardware = one(&log, "hardware-configuration");
+    for (id, connector, height) in [("synthetic-1", 1, 60), ("synthetic-2", 2, 120)] {
+        let camera = &hardware["cameras"][id];
+        assert_eq!(hardware["ports"][id], connector);
+        assert_eq!(camera["channel"], connector - 1);
+        let rate = camera["camera"]["maximum_acquisition_rate_hz"]
+            .as_f64()
+            .unwrap();
+        let expected = 1e6 / cam_recorder_camera_simulation::readout_us(height);
+        assert!(
+            (rate - expected).abs() < 1e-9,
+            "{id}: {rate} instead of {expected}"
+        );
+    }
+}
