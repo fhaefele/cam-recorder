@@ -158,13 +158,13 @@ impl Trouble {
             | Self::NoInput { .. }
             | Self::SlowCopy { .. }
             | Self::SlowMessages { .. }
-            | Self::Alternating { .. }
             | Self::Away { .. }
             | Self::NoResponse { .. }
             | Self::RaiseFails
             | Self::LowerFails
             | Self::NoBoundary => return None,
             Self::BoardLoss { ms, .. }
+            | Self::Alternating { ms }
             | Self::Unreadable { ms, .. }
             | Self::NoAnswers { ms, .. }
             | Self::NoPulseReadings { ms }
