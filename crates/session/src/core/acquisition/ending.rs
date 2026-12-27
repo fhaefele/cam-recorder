@@ -204,7 +204,7 @@ impl Core {
             let misses_answers = self.capture.counters.misses_answers(index);
             if delivered >= generated {
                 if misses_answers && self.capture.deliveries.losses[index] == 0 {
-                    self.notices.push(format!(
+                    self.acquisition_notice(format!(
                         "Camera {id} did not confirm every Frame Trigger, but every image of it \
                          came. Check its cable, connector and port."
                     ));

@@ -406,7 +406,7 @@ impl Core {
                 _ if !self.capture.retried => {
                     self.capture.phase = Phase::Restarting;
                     self.order_stop();
-                    self.notices.push(format!(
+                    self.acquisition_notice(format!(
                         "The cameras were started a second time, because {reason}."
                     ));
                 }
@@ -691,8 +691,8 @@ impl Core {
         &mut self,
         errors: &BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>,
     ) {
-        for (name, id) in self.cameras.names.iter().zip(&self.cameras.ids) {
-            let Some(Ok(rises)) = errors.get(name) else {
+        for index in 0..self.cameras.names.len() {
+            let Some(Ok(rises)) = errors.get(&self.cameras.names[index]) else {
                 continue;
             };
             let count: u64 = rises
@@ -700,7 +700,8 @@ impl Core {
                 .filter_map(|rise| rise.errors.as_ref().ok())
                 .sum();
             if count > 0 {
-                self.notices.push(format!(
+                let id = &self.cameras.ids[index];
+                self.acquisition_notice(format!(
                     "Camera {id} counted {count} errors on its connection. Check its cable, \
                      connector and port."
                 ));

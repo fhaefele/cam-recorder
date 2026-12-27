@@ -324,7 +324,7 @@ impl Core {
             || self.recovery_cancelled && recoverable(&fault.evidence, origin)
         {
             if matches!(origin, Origin::Explained) {
-                self.notices.push(told(fault));
+                self.acquisition_notice(told(fault));
             }
             return;
         }

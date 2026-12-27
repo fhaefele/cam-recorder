@@ -1045,6 +1045,44 @@ fn restart_requires_the_same_board_cameras_and_readback() {
 }
 
 #[test]
+fn recurring_camera_advice_is_reported_in_its_own_acquisition() {
+    let faults = vec![
+        Trouble::UnsettledStart { starts: 1 },
+        Trouble::NoAnswers { camera: 0, ms: 50 },
+        Trouble::Skip {
+            camera: 1,
+            pulse: 70,
+        },
+    ];
+    let mut replacements = vec![faults.clone(); 15];
+    replacements.push(vec![]);
+    let done = play(&Story {
+        troubles: faults,
+        replacements,
+        stop_ms: 20_000,
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.problem, None);
+    assert_eq!(done.count("recovery-complete"), 16);
+    assert!(
+        done.outcome.notices.is_empty(),
+        "{:?}",
+        done.outcome.notices
+    );
+    for acquisition in 1..=16 {
+        for advice in ["a second time", "SYN-0 did not confirm", "shorter exposure"] {
+            assert!(
+                done.events.iter().any(|event| {
+                    event.acquisition_index.get() == acquisition
+                        && matches!(&event.body, EventBody::Notice(n) if n.message.contains(advice))
+                }),
+                "missing {advice} in acquisition {acquisition}"
+            );
+        }
+    }
+}
+
+#[test]
 fn old_writer_can_finish_two_acquisitions_later() {
     let done = play(&Story {
         requests_ms: vec![350, 650, 1250],

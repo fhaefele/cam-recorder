@@ -18,8 +18,8 @@ use cam_recorder_camera_protocol::{CameraError, Opened, StartCapture, StopCaptur
 use cam_recorder_camera_supervisor::Event as CameraEvent;
 use cam_recorder_events::{
     AcknowledgementOutput, CameraTiming, Capacity, ErrorType, Event, EventBody, Fault, HostNanos,
-    Lifecycle, LifecycleState, PublicationMonitor, RecordingSummary, RequestGate, SessionFailure,
-    ShutdownComplete, ShutdownRequested, StopReason, Stopped, TriggerEligibility,
+    Lifecycle, LifecycleState, Notice, PublicationMonitor, RecordingSummary, RequestGate,
+    SessionFailure, ShutdownComplete, ShutdownRequested, StopReason, Stopped, TriggerEligibility,
 };
 use cam_recorder_requests::{Input, StopCause};
 use cam_recorder_segments::{Selector, State};
@@ -103,7 +103,7 @@ pub struct Outcome {
     pub recordings: Vec<String>,
     /// The first thing that went wrong with the session itself.
     pub problem: Option<Problem>,
-    /// What the operator should know, although the recordings do not depend on it.
+    /// Warnings still to show at shutdown, including every late invalidation.
     pub notices: Vec<String>,
     /// Recordings that nobody has finished, with the paths of their files.
     pub unfinished: Vec<String>,
@@ -551,6 +551,16 @@ impl Core {
     /// Time does not go back for the events of a session.
     fn advance(&mut self, now: HostNanos) {
         self.now = self.now.max(now);
+    }
+
+    /// A managed session can replace cameras indefinitely. Report their advice
+    /// in its own acquisition instead of collecting it until the last shutdown.
+    fn acquisition_notice(&mut self, message: String) {
+        if self.managed {
+            self.log(EventBody::Notice(Notice { message }));
+        } else {
+            self.notices.push(message);
+        }
     }
 
     /// Nothing comes after `shutdown-complete`.
