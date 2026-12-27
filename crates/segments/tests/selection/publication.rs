@@ -39,6 +39,45 @@ fn an_audit_refutes_a_segment_that_is_being_written() {
     assert_eq!(rig.selector.capacity().outstanding_segments, 0);
 }
 
+/// The recordings of every session are counted from 1.
+#[test]
+fn a_clearance_counts_for_one_segment_and_not_for_its_number() {
+    let mut rigs = [(); 2].map(|()| Rig::new(2, 1, 1, 2));
+    let handoffs = rigs.each_mut().map(|rig| {
+        rig.groups(1);
+        rig.trigger();
+        rig.groups(1);
+        rig.hand_over().unwrap()
+    });
+    let [first, second] = &mut rigs;
+    let [ours, theirs] = handoffs;
+    let (id, other_id) = (ours.segment.handoff_id(), theirs.segment.handoff_id());
+    assert_ne!(id, other_id);
+    let valid = SegmentOutcome::Valid;
+
+    // The other session knows a recording with this number, but not this one.
+    let refusal = second.selector.clear_for_publication(ours.slot, &valid);
+    let NotCleared::Unknown(slot) = refusal.unwrap_err() else {
+        panic!("the segment is not one of this session");
+    };
+    let clearance = first.selector.clear_for_publication(slot, &valid).unwrap();
+    assert_eq!(clearance.recording_number(), theirs.slot.recording_number());
+
+    // It outlives the segment, as the writer needs it to.
+    drop(ours.segment);
+    assert_eq!(*clearance.handoff_id(), id);
+    assert_ne!(*clearance.handoff_id(), other_id);
+
+    // Neither does it free a slot of the other session.
+    drop(theirs.segment);
+    let StillHeld(clearance) = second.selector.release(clearance).unwrap_err();
+    assert_eq!(second.selector.capacity().outstanding_segments, 1);
+    first.selector.release(clearance).unwrap();
+    assert_eq!(first.selector.capacity().outstanding_segments, 0);
+    second.selector.abandon(theirs.slot).unwrap();
+    assert_eq!(second.selector.capacity().outstanding_segments, 0);
+}
+
 /// The pool has room for one window per slot, so a slot with images is in use.
 #[test]
 fn a_slot_is_free_only_without_its_images() {

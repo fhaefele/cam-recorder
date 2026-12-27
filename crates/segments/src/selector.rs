@@ -1,8 +1,8 @@
 use crate::{
     Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
-    EndRefused, Group, Handoff, NoAcknowledgementExpected, NoFinalCounts, NotCleared, NotReady,
-    NotRecording, Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome, Slot,
-    StillHeld, Ticket, TriggerRequest,
+    EndRefused, Group, Handoff, HandoffId, NoAcknowledgementExpected, NoFinalCounts, NotCleared,
+    NotReady, NotRecording, Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome,
+    Slot, StillHeld, Ticket, TriggerRequest,
     acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
     publication::{Outstanding, Standing},
@@ -12,7 +12,7 @@ use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, 
 use cam_recorder_timing::{
     CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused, WrongBoundary,
 };
-use std::{collections::VecDeque, num::NonZeroU64, sync::Arc};
+use std::{collections::VecDeque, num::NonZeroU64};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -636,13 +636,16 @@ impl<H> Selector<H> {
         let (segment, claim) =
             oldest.split(acknowledgement, &self.camera_ids, rejections, objections);
         let provisional_outcome = evidence.judge(&claim, &self.camera_ids);
+        let id = segment.handoff_id();
         self.handed_over.push(Outstanding {
-            recording_number,
+            id: id.clone(),
             standing: Standing::Current(claim),
-            in_use: Arc::downgrade(&segment.in_use),
         });
         Ok(Handoff {
-            slot: Slot { recording_number },
+            slot: Slot {
+                recording_number,
+                id,
+            },
             segment,
             provisional_outcome,
         })
@@ -665,9 +668,8 @@ impl<H> Selector<H> {
         slot: Slot,
         written: &SegmentOutcome,
     ) -> Result<Clearance, NotCleared> {
-        let number = slot.recording_number;
         let mut segments = self.handed_over.iter();
-        let Some(segment) = segments.find(|segment| segment.recording_number == number) else {
+        let Some(segment) = segments.find(|segment| segment.id == slot.id) else {
             return Err(NotCleared::Unknown(slot));
         };
         let outcome = match &segment.standing {
@@ -684,7 +686,7 @@ impl<H> Selector<H> {
     /// The segment is published and reported. Its slot is free once the
     /// [`Segment`](crate::Segment) with its images is dropped, so do that before.
     pub fn release(&mut self, clearance: Clearance) -> Result<(), StillHeld<Clearance>> {
-        if self.free(clearance.recording_number()) {
+        if self.free(clearance.handoff_id()) {
             Ok(())
         } else {
             Err(StillHeld(clearance))
@@ -694,23 +696,24 @@ impl<H> Selector<H> {
     /// Like [`release`](Self::release) for a segment that is not published, for
     /// example because it could not be written.
     pub fn abandon(&mut self, slot: Slot) -> Result<(), StillHeld<Slot>> {
-        if self.free(slot.recording_number) {
+        if self.free(&slot.id) {
             Ok(())
         } else {
             Err(StillHeld(slot))
         }
     }
 
-    /// Returns false while the images of the segment are held.
-    fn free(&mut self, recording_number: u64) -> bool {
-        let is_held = |segment: &Outstanding| {
-            segment.recording_number == recording_number && segment.in_use.strong_count() > 0
+    /// Returns false while the images of the segment are held, and for a segment of another
+    /// selector.
+    fn free(&mut self, id: &HandoffId) -> bool {
+        let mut segments = self.handed_over.iter();
+        let Some(index) = segments.position(|segment| segment.id == *id) else {
+            return false;
         };
-        if self.handed_over.iter().any(is_held) {
+        if id.0.strong_count() > 0 {
             return false;
         }
-        self.handed_over
-            .retain(|segment| segment.recording_number != recording_number);
+        self.handed_over.remove(index);
         self.finish_draining();
         true
     }
