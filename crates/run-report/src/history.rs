@@ -630,8 +630,8 @@ impl History {
             EventBody::Startup(_) | EventBody::ConfigurationApplied(_)
         );
         if tells_settings
-            && self.settings.revision(revision).is_none()
             && self.held_bytes > self.max_held_bytes
+            && !self.settings.are_known(revision, body)
         {
             self.lines_left_out += 1;
             return;

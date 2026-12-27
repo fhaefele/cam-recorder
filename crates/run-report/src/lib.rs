@@ -1056,6 +1056,59 @@ mod tests {
         assert!(!report.errors().iter().any(is_about_it));
     }
 
+    /// A later line can tell more about settings that are known.
+    #[test]
+    fn known_settings_do_not_grow_beyond_the_limit() {
+        let long = "2".repeat(10_000);
+        let applied = |revision: u64| {
+            let facts = json!({"configuration_sha256": "1", "resolved_configuration": settings(),
+                "requested_configuration": {}, "snapshot": "/data/syn/1.toml"});
+            line("configuration-applied", revision, facts)
+        };
+        let started = |revision: u64| {
+            let startup = session_with(Vec::new(), 0, 0);
+            let mut startup: Value = serde_json::from_str(startup.lines().nth(1).unwrap()).unwrap();
+            startup["configuration_revision"] = json!(revision);
+            startup["requested_configuration_sha256"] = json!(long);
+            startup.to_string()
+        };
+        let lines = (1..=20).map(applied).chain((1..=20).map(started));
+        let run = tempfile::tempdir().unwrap();
+        let log = session_with(lines.collect(), 20, 0);
+        fs::write(run.path().join(LOG_NAME), log).unwrap();
+        for (history_bytes, is_enough) in [(10_000, false), (1 << 20, true)] {
+            let limits = Limits {
+                history_bytes,
+                ..LIMITS
+            };
+            let report = RunReport::with(run.path(), limits, |_| ());
+            let history = &report.log.history;
+            let held = history.settings.held_bytes();
+            assert_eq!(held > 200_000, is_enough, "{held}");
+            assert!(is_enough || held < 10_000 + 2 * long.len(), "{held}");
+            assert_eq!(history.lines_left_out == 0, is_enough);
+        }
+    }
+
+    /// Only the first of these lines has anything to remember.
+    #[test]
+    fn a_repeated_line_takes_no_room_from_other_requests() {
+        let log = failed_session();
+        let is_about = |line: &&str| line.contains("1.h5");
+        let about: Vec<_> = log.lines().filter(is_about).collect();
+        let repeated = about.iter().map(|line| format!("{line}\n").repeat(500));
+        let log = log.clone() + &repeated.collect::<String>() + &accepted(2) + "\n";
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join(LOG_NAME), log).unwrap();
+        let limits = Limits {
+            history_bytes: 20_000,
+            ..LIMITS
+        };
+        let report = RunReport::with(run.path(), limits, |_| ());
+        assert_eq!(report.requests().len(), 2);
+        assert_eq!(report.log.history.lines_left_out, 0);
+    }
+
     /// The log itself is whole here, so only what was left out is not known.
     #[test]
     fn settings_beyond_the_limit_make_the_outcome_unknown() {

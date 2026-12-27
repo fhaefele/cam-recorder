@@ -213,6 +213,14 @@ impl LoggedSettings {
         }
     }
 
+    /// Whether an event tells no text about a revision that is not known yet. The
+    /// names of the cameras are only kept once.
+    pub(crate) fn are_known(&self, revision: u64, body: &EventBody) -> bool {
+        let tells_request = matches!(body, EventBody::Startup(_));
+        self.revision(revision)
+            .is_some_and(|known| !tells_request || known.requested_sha256.is_some())
+    }
+
     pub(crate) fn is_tuning(&self) -> bool {
         self.is_tuning
     }
