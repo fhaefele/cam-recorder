@@ -15,7 +15,15 @@ const PART_STEP = 16;
 
 export class LiveStage extends Stage {
   constructor(element, changed) {
-    super(element, LiveCard, changed);
+    super(element, LiveCard, () => {
+      changed();
+      this.shared?.changed();
+    });
+  }
+
+  select(name) {
+    if (this.shared?.following && name !== this.shared.current.camera) return;
+    super.select(name);
   }
 
   /**
@@ -23,7 +31,9 @@ export class LiveStage extends Stage {
    * for a view that was left since are not shown either, because the next ones
    * are on their way. Returns whether they are on the screen.
    */
-  draw(images) {
+  draw(images, viewport) {
+    // Both a POST and a later Live answer can overtake a slow decoder.
+    if (this.shared && !this.shared.matches(viewport)) return false;
     const cards = images.map(({name}) => this.cards.find(({camera}) => camera.name === name));
     if (!cards.every((card, index) => card.isFor(images[index]))) return false;
     const ready = cards.map((card, index) => card.prepareImage(images[index]));
@@ -32,6 +42,7 @@ export class LiveStage extends Stage {
       if (card.isMissing) card.showAge(card.target, card.reason, null);
     }
     for (const show of ready) show();
+    this.shared?.shown();
     return true;
   }
 
@@ -44,8 +55,8 @@ export class LiveStage extends Stage {
   }
 
   /** Clear all pictures together when their encoding has changed. */
-  discard() {
-    for (const card of this.cards) {
+  discard(cards = this.cards) {
+    for (const card of cards) {
       // Hiding a native canvas collapses the scroll area. The next crop
       // would come from the corner instead of the operator's viewport.
       if (card.isNative && !card.canvas.hidden) {
@@ -68,6 +79,156 @@ export class LiveStage extends Stage {
     const card = this.selectedCard;
     return card?.isNative ? `${card.camera.name}:${card.visiblePart().join()}` : null;
   }
+}
+
+// On a controlled Live page the recorder chooses the crop for every viewer.
+// The controller alone translates its local scroll position to stored pixels.
+export class SharedView {
+  constructor(stage, send) {
+    this.stage = stage;
+    this.send = send;
+    stage.shared = this;
+    stage.element.addEventListener('scroll', event => {
+      if (event.target === stage.selectedCard?.view && stage.isNative) this.changed();
+    }, true);
+  }
+
+  get following() {
+    return this.cards === this.stage.cards && this.current && !this.authority;
+  }
+
+  update(viewport, authority) {
+    const replaced = this.cards !== this.stage.cards;
+    if (!viewport && !this.current) return;
+    const reset = replaced || !viewport || !this.current || authority !== this.authority;
+    if (replaced || !viewport) this.current = null;
+    this.cards = this.stage.cards;
+    this.authority = authority;
+    const previous = this.current;
+    if (viewport && (!this.current || viewport.revision > this.current.revision)) {
+      this.current = viewFields(viewport);
+      // The stream can confirm our edit while its answer is still in flight.
+      // Keep any subsequent pan instead of jumping to the previous position.
+      if (!reset && sameView(this.current, this.sent)) return;
+    } else if (!reset) return;
+    this.restore(!sameView(this.current, previous));
+  }
+
+  restore(discard = false) {
+    clearTimeout(this.timer);
+    this.timer = this.sent = this.pending = null;
+    this.placing = false;
+    const native = document.getElementById('native');
+    const fit = document.getElementById('fit');
+    native.disabled = fit.disabled = Boolean(this.following);
+    if (!this.current) return;
+
+    const {stage, current} = this;
+    this.applying = true;
+    try {
+      if (stage.selected !== current.camera) stage.select(current.camera);
+      const isNative = current.mode === 'native';
+      if (stage.isNative !== isNative) stage.setLayout({isNative});
+      native.ariaPressed = String(isNative);
+      fit.ariaPressed = String(!isNative);
+      // Don't leave the old crop on either camera while awaiting new pixels.
+      if (discard) {
+        stage.discard(stage.cards.filter(card => card.taken !== null && (card.isNative || !card.showsWholeImage)));
+      }
+      if (isNative) {
+        this.placing = stage.selectedCard.taken === null;
+        this.center();
+      }
+      this.local = this.read();
+    } finally {
+      this.applying = false;
+    }
+  }
+
+  shown() {
+    // Until the first native image arrives the canvas can be hidden and the
+    // "Waiting" message takes up part of the view. Neither is a user pan.
+    if (this.placing && this.stage.selectedCard.isFresh) {
+      this.placing = false;
+      this.center();
+      this.local = this.read();
+    }
+  }
+
+  center() {
+    // The viewer may have a different window, zoom or display pixel ratio.
+    const card = this.stage.selectedCard;
+    const {width, height, turn_clockwise: turn} = card.camera;
+    const [x, y, w, h] = this.current.region.split(',').map(Number);
+    const [cx, cy] = [x + w / 2, y + h / 2];
+    const [left, top] = {
+      0: [cx, cy], 90: [height - cy, cx], 180: [width - cx, height - cy], 270: [cy, width - cx],
+    }[turn];
+    const ratio = window.devicePixelRatio;
+    card.offset = [left / ratio - card.view.clientWidth / 2, top / ratio - card.view.clientHeight / 2];
+    card.place();
+  }
+
+  read() {
+    const {selected: camera, isNative, selectedCard} = this.stage;
+    return {camera, mode: isNative ? 'native' : 'fit', scale: 1,
+      ...(isNative && {region: selectedCard.visiblePart().join()})};
+  }
+
+  changed() {
+    if (this.applying || !this.current || this.cards !== this.stage.cards) return;
+    if (this.following) {
+      if (this.stage.isNative) this.center();
+      return;
+    }
+    const local = this.read();
+    if (sameView(local, this.local)) return;
+    this.placing = false;
+    this.local = this.pending = local;
+    this.schedule();
+  }
+
+  schedule() {
+    if (this.sent || this.timer || !this.pending) return;
+    // Coalesce a drag, scrollbar motion and any intervening camera switches.
+    this.timer = setTimeout(() => this.publish(), 60);
+  }
+
+  async publish() {
+    this.timer = null;
+    const edit = this.pending;
+    this.pending = null;
+    if (sameView(edit, this.current)) return;
+    this.sent = edit;
+    const {revision} = this.current;
+    try {
+      const {viewport} = await this.send({revision, ...edit}, this.authority);
+      if (this.sent !== edit) return;
+      if (!viewport || viewport.revision <= revision) throw Error('unconfirmed view');
+      this.update(viewport, this.authority);
+    } catch {
+      // Never replay a refused edit on a different lease or newer viewport.
+      if (this.sent === edit && this.current.revision === revision) this.restore();
+    }
+    if (this.sent !== edit) return;
+    this.sent = null;
+    this.schedule();
+  }
+
+  matches(viewport) {
+    if (!this.current) return !viewport;
+    return viewport?.revision === this.current.revision && sameView(viewFields(viewport), this.current)
+      && !this.pending && (!this.sent || sameView(this.current, this.sent));
+  }
+}
+
+function viewFields({revision, camera, scale, mode, region}) {
+  return {revision, camera, mode, scale,
+    ...(region && {region: [region.x, region.y, region.width, region.height].join()})};
+}
+
+function sameView(a, b) {
+  return a && b && a.camera === b.camera && a.mode === b.mode && a.scale === b.scale && a.region === b.region;
 }
 
 class LiveCard extends Card {

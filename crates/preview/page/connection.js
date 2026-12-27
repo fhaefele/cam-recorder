@@ -20,7 +20,7 @@ const PAUSE_AFTER_END_MS = 1000;
 export class Connection {
   /**
    * `wish()` returns the fields that say what to show. `changed(state)` is called
-   * when the state of the recorder changes. `draw(images, displayVersion, captureRateHz)` is
+   * when the state changes. `draw(images, displayVersion, captureRateHz, viewport)` is
    * called with new images, and with the version of the state whose display
    * settings they have and the measured source rate of their group.
    */
@@ -65,6 +65,7 @@ export class Connection {
       if (document.hidden) await change();
       try {
         const answer = await this.ask();
+        this.viewportRevision = answer.header.viewport?.revision;
         if (answer.header.state) this.take(answer.header.state);
         if (answer.header.number !== null && !this.isStuck) {
           // The next images are on their way while these are drawn, but no more.
@@ -181,14 +182,17 @@ export class Connection {
       const files = cameras.map(({image, region, step}) => (
         {part: parts[image], width: Math.ceil(region.width / step), height: Math.ceil(region.height / step)}));
       bitmaps = await decodeAll(files);
-      // A new state can replace all cards while these files are decoding.
-      if (this.isStuck || header.generation !== this.generation) return;
+      // A newer selection or camera generation can arrive during decoding.
+      if (this.isStuck || header.generation !== this.generation
+          || header.viewport?.revision !== this.viewportRevision) return;
       const images = cameras.map((camera, index) => (
         {...camera, taken: made - camera.age_ms, bitmap: bitmaps[index]}));
-      this.draw(images, header.display_version, header.capture_rate_hz);
+      this.draw(images, header.display_version, header.capture_rate_hz, header.viewport);
       this.imageProblem = null;
     } catch (error) {
-      if (header.generation === this.generation) this.imageProblem = error.message;
+      if (header.generation === this.generation && header.viewport?.revision === this.viewportRevision) {
+        this.imageProblem = error.message;
+      }
     } finally {
       clearTimeout(timeout);
       for (const bitmap of bitmaps) bitmap.close();
@@ -197,10 +201,17 @@ export class Connection {
   }
 
   /** Fails unless the images are new, and exactly what was asked for. */
-  check({number, display_version: version, cameras}, {crop}) {
+  check({number, display_version: version, cameras, viewport}, {crop}) {
     if (!Number.isSafeInteger(number) || number <= this.seen) throw Error('the answer has old images');
     if (!Number.isSafeInteger(version)) throw Error('the display settings of the images are unknown');
     const answered = byName(cameras, this.cameras);
+    if (viewport) {
+      // Shared crops are chosen by the recorder. Another viewer may have
+      // changed the selection since this request left the browser.
+      const {camera, region} = viewport;
+      crop = viewport.mode === 'native'
+        ? `${camera}:${[region.x, region.y, region.width, region.height]}` : null;
+    }
     for (const {name, width, height} of this.cameras) {
       const image = answered.get(name);
       if (!image) continue;
