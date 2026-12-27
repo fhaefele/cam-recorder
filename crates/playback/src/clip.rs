@@ -158,18 +158,20 @@ impl Clip {
         })
     }
 
-    /// The same recording aligned with the log that is beside `path` now, or
-    /// nothing if that can make no difference.
-    pub(crate) fn with_new_log(&self, path: &Path) -> Option<Self> {
-        let log = session_log::state(path);
-        if self.timestamps.is_ok() || log == self.log {
-            return None;
-        }
-        Some(Self {
-            log,
+    /// Whether the log beside `path` can align the images although the earlier one
+    /// could not.
+    pub(crate) fn has_new_log(&self, path: &Path) -> bool {
+        self.cameras.len() > 1 && self.timestamps.is_err() && session_log::state(path) != self.log
+    }
+
+    /// The same recording aligned with the log that is beside `path` now.
+    pub(crate) fn with_new_log(&self, path: &Path) -> Self {
+        Self {
+            // From before it is read, so that a change during it is noticed.
+            log: session_log::state(path),
             timestamps: align_cameras(&self.recording, path),
             ..self.clone()
-        })
+        }
     }
 
     pub fn cameras(&self) -> &[ClipCamera] {

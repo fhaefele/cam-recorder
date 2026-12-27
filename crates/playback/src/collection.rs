@@ -4,7 +4,7 @@ mod entries;
 mod search;
 
 use crate::{
-    clip::{self, Clip, Order},
+    clip::{self, Clip},
     listing::Directory,
 };
 use entries::{Entries, Found};
@@ -113,15 +113,12 @@ impl Collection {
     /// changes all the time, so this is not for every image.
     pub fn clip_with_log(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
         let clip = self.clip(id)?;
-        if clip.positions(Order::Timestamps).is_ok() {
-            return Ok(clip);
-        }
-        let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
         let path = lock(&self.entries).path(id);
-        let Some(aligned) = path.and_then(|path| clip.with_new_log(&path)) else {
+        let Some(path) = path.filter(|path| clip.has_new_log(path)) else {
             return Ok(clip);
         };
-        let clip = Arc::new(aligned);
+        let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        let clip = Arc::new(clip.with_new_log(&path));
         lock(&self.entries).renew(id, &clip);
         Ok(clip)
     }
@@ -220,7 +217,8 @@ mod tests {
         thread::scope(|scope| {
             let (send, played) = mpsc::channel();
             scope.spawn(move || {
-                let _ = send.send(collection.clip(id).is_ok());
+                let clips = [collection.clip(id), collection.clip_with_log(id)];
+                let _ = send.send(clips.iter().all(Result::is_ok));
             });
             let played = played.recv_timeout(Duration::from_secs(5));
             drop(opening);
