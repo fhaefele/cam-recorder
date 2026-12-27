@@ -759,7 +759,12 @@ impl<'a> CameraProcess<'a> {
                 let requested = self.requested.take().unwrap_or_default();
                 // An error can also mean that an earlier capture goes on.
                 if result.is_ok() {
+                    // A pipelined Start can be refused after Open failed.
+                    // A reported success implies board use even if impossible.
                     self.has_used_board = true;
+                    if self.opened().is_none() {
+                        return Err("a successful start before the cameras opened".to_owned());
+                    }
                     self.is_capturing = true;
                     self.running = requested;
                     let is_ending = [Operation::Stop, Operation::Close]
