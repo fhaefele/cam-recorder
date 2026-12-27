@@ -264,6 +264,7 @@ impl Supervisor {
         let started = Child::start(&self.program, role, &self.device);
         let (mut child, socket) = started.map_err(StartError::Program)?;
         let deadline = Instant::now() + self.limits.hello;
+        let mut may_have_begun = false;
         let error = match child.greet(&socket, deadline) {
             Ok(()) => return Ok((child, socket)),
             Err(GreetError::Wrong(wrong)) => {
@@ -273,6 +274,9 @@ impl Supervisor {
             Err(GreetError::NoAnswer) => {
                 // A closed connection means that the process is about to end.
                 let closed = Instant::now() < deadline;
+                // If the recorder itself was held up, the process may have got its answer
+                // long ago. A search begins at once then.
+                may_have_begun = role == Role::Discover && !closed;
                 let grace = if closed {
                     self.limits.exit
                 } else {
@@ -290,6 +294,9 @@ impl Supervisor {
         };
         if child.wait(Duration::ZERO) == Exit::StillRunning {
             self.stuck = Some(child);
+        } else if may_have_begun {
+            self.keep_device();
+            self.begin_clean_up();
         }
         Err(error)
     }

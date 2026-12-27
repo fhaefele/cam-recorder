@@ -6,12 +6,12 @@ use cam_recorder_camera_protocol::{
     CameraError, Discovery, ExitReason, FromCameras, Hello, Inventory, ReleaseReport, encode,
 };
 use cam_recorder_camera_simulation::{Fault, PlannedFault, Script, Step, inventory};
-use cam_recorder_camera_supervisor::{DiscoverError, Limits, Outputs, StartError};
+use cam_recorder_camera_supervisor::{CameraProgram, DiscoverError, Limits, Outputs, StartError};
 
 use crate::{
     assert_cleaned_up,
     session::{long_limits, open, shell, simulated},
-    support::{Bench, request},
+    support::{Bench, PROGRAM, request},
 };
 
 #[test]
@@ -155,4 +155,31 @@ fn a_search_that_contradicts_itself_is_no_answer() {
         assert_eq!(result.is_ok(), is_answer, "{result:?}");
         assert_eq!(supervisor.settle().is_some(), !is_answer);
     }
+}
+
+/// The recorder can be held up while it waits for the version. The search goes on in the
+/// meantime, so it may have the board when it is killed.
+#[test]
+fn a_search_killed_during_the_greeting_is_followed_by_a_cleanup() {
+    let bench = Bench::new();
+    bench.leave_outputs_on();
+    let script = "if [ $2 = discover ]; then exec sleep 1000; else exec \"$0\" \"$1\" $2; fi";
+    let program = CameraProgram {
+        path: "/bin/sh".into(),
+        arguments: vec![
+            "-c".into(),
+            script.into(),
+            PROGRAM.into(),
+            bench.script().into_argument().into(),
+        ],
+        environment: vec![],
+    };
+    let limits = Limits {
+        hello: Duration::from_millis(200),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(program, limits);
+    let error = supervisor.discover().unwrap_err();
+    assert!(matches!(error, DiscoverError::Start(_)), "{error}");
+    assert_cleaned_up(&bench, &mut supervisor);
 }
