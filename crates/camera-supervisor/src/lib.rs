@@ -171,13 +171,16 @@ impl Default for Limits {
 
 /// Starts camera processes, one after the other.
 ///
-/// Dropping it waits for a cleanup that still runs.
+/// Dropping it waits for a cleanup that still runs. If a process outlasts
+/// even the wait after killing it, a worker keeps the lock and attempts
+/// cleanup when the process ends, for as long as the recorder lives.
 #[derive(Debug)]
 pub struct Supervisor {
     program: CameraProgram,
     limits: Limits,
     /// Open and locked.
     device: Arc<File>,
+    device_path: PathBuf,
     clean_up: Option<CleanUp>,
     /// Of the last process that used the board, if one was necessary.
     last_clean_up: Option<CleanUpEnd>,
@@ -185,6 +188,21 @@ pub struct Supervisor {
     stuck: Option<Stuck>,
     /// When the board has surely stopped writing.
     settled_at: Option<Instant>,
+}
+
+/// After an unbounded wait, another program that ignores our lock may own
+/// the board. Even opening it for cleanup would stop that program's pulses.
+fn check_access(device: &Arc<File>, path: &Path) -> Result<(), DeviceError> {
+    let failed = |problem| DeviceError {
+        path: path.to_owned(),
+        problem,
+    };
+    let free = users::recheck(Arc::clone(device), path.to_owned())
+        .map_err(|error| failed(DeviceProblem::Check(error)))?;
+    if !free {
+        return Err(failed(DeviceProblem::Shared("another program".into())));
+    }
+    Ok(())
 }
 
 impl Supervisor {
@@ -210,11 +228,36 @@ impl Supervisor {
             program,
             limits,
             device: Arc::new(file),
+            device_path: device.to_owned(),
             clean_up: None,
             last_clean_up: None,
             stuck: None,
             settled_at: None,
         })
+    }
+
+    /// Before launching a replacement, verify that the locked device is still
+    /// the same and nobody else has opened it. Call [`Self::settle`] first.
+    ///
+    /// An unreadable count or a check taking over a second ends recovery.
+    /// A vendor program can still open the device after this check.
+    pub fn recheck(&self) -> Result<(), DeviceError> {
+        if self.stuck.is_some()
+            || self.clean_up.is_some()
+            || self.settled_at.is_some()
+            || self
+                .last_clean_up
+                .as_ref()
+                .is_some_and(|end| !end.is_complete())
+        {
+            return Err(DeviceError {
+                path: self.device_path.clone(),
+                problem: DeviceProblem::Check(io::Error::other(
+                    "the previous camera process or its cleanup has not released the board",
+                )),
+            });
+        }
+        check_access(&self.device, &self.device_path)
     }
 
     /// Starts a process and checks its version. No camera is used before
@@ -288,6 +331,12 @@ impl Supervisor {
         if let Some(stuck) = &self.stuck {
             return Err(stuck.error());
         }
+        // A new search can make the outputs safe after a failed cleanup,
+        // but must not bypass a refusal to open the board for that cleanup.
+        if self.settled_at.is_some() {
+            check_access(&self.device, &self.device_path)
+                .map_err(|error| StartError::Program(io::Error::other(error)))?;
+        }
 
         let deadline = Instant::now() + self.limits.hello;
         let started = Child::start_until(&self.program, role, &self.device, deadline);
@@ -348,8 +397,13 @@ impl Supervisor {
                     Some(end.unwrap_or_else(|| CleanUpEnd::failed(stuck.error().to_string())));
                 self.stuck = Some(stuck);
             } else if matches!(stuck, Stuck::Running(_)) {
-                self.begin_clean_up(None);
-                self.wait_for_clean_up();
+                if let Err(error) = check_access(&self.device, &self.device_path) {
+                    self.keep_device();
+                    self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
+                } else {
+                    self.begin_clean_up(None);
+                    self.wait_for_clean_up();
+                }
             }
         }
         self.last_clean_up.as_ref()
@@ -389,10 +443,21 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         self.settle();
         if let Some(Stuck::Running(child)) = self.stuck.take() {
+            let program = self.program.clone();
+            let limits = self.limits.clone();
             let device = Arc::clone(&self.device);
+            let path = self.device_path.clone();
             let worker = thread::Builder::new().name("wait for cameras".into());
             let waiting = worker.spawn(move || {
                 child.reap();
+                // Only now can another process touch the board. Try once, even
+                // if the process that was stuck was itself a cleanup.
+                if check_access(&device, &path).is_ok() {
+                    let (_, stuck) = clean_up::run(&program, &limits, &device);
+                    if let Some(Stuck::Running(cleaner)) = stuck {
+                        cleaner.reap();
+                    }
+                }
                 thread::sleep(BOARD_SETTLES);
                 drop(device);
             });
@@ -419,6 +484,7 @@ pub struct DeviceError {
 enum DeviceProblem {
     Open(io::Error),
     Lock(io::Error),
+    Check(io::Error),
     InUse,
     /// With a program that does not know the lock.
     Shared(String),
@@ -446,6 +512,10 @@ impl fmt::Display for DeviceError {
                  that you have access"
             ),
             DeviceProblem::Lock(_) => write!(f, "cannot lock the frame grabber {path}"),
+            DeviceProblem::Check(error) => write!(
+                f,
+                "cannot verify exclusive access to the frame grabber {path}: {error}"
+            ),
             DeviceProblem::InUse => write!(
                 f,
                 "the frame grabber {path} is in use by another recording or another search \
@@ -465,7 +535,9 @@ impl fmt::Display for DeviceError {
 impl Error for DeviceError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match &self.problem {
-            DeviceProblem::Open(error) | DeviceProblem::Lock(error) => Some(error),
+            DeviceProblem::Open(error)
+            | DeviceProblem::Lock(error)
+            | DeviceProblem::Check(error) => Some(error),
             DeviceProblem::InUse | DeviceProblem::Shared(_) => None,
         }
     }
@@ -617,6 +689,27 @@ mod tests {
     }
 
     #[test]
+    fn recovery_requires_the_same_locked_simulated_device_and_a_complete_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("device");
+        let original = root.path().join("original");
+        File::create(&path).unwrap();
+        let mut supervisor =
+            Supervisor::new(CameraProgram::default(), &path, Limits::default()).unwrap();
+        supervisor.recheck().unwrap();
+        std::fs::rename(&path, &original).unwrap();
+        assert!(supervisor.recheck().is_err());
+        File::create(&path).unwrap();
+        assert!(supervisor.recheck().is_err());
+        std::fs::rename(&original, &path).unwrap();
+        supervisor.recheck().unwrap();
+        supervisor.last_clean_up = Some(CleanUpEnd::failed("synthetic".into()));
+        let error = supervisor.recheck().unwrap_err();
+        assert!(error.to_string().contains("cleanup"));
+        assert!(!error.is_in_use());
+    }
+
+    #[test]
     fn a_stalled_spawn_does_not_hold_up_a_start_or_cleanup() {
         for cleanup in [false, true] {
             let device = tempfile::NamedTempFile::new().unwrap();
@@ -656,26 +749,91 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_stuck_process_releases_the_lock_after_it_ends() {
-        let device = tempfile::NamedTempFile::new().unwrap();
+    const MOCK_CLEAN_UP: Duration = Duration::from_secs(1);
+
+    fn stuck_process(device: &Path, trace: &Path) -> (Supervisor, UnixStream) {
+        // The camera process records its exit after EOF. Cleanup records its
+        // start, then refuses to answer so it has to be killed at its deadline.
+        let script = r#"
+            if [ "$0" = serve ]; then read line; fi
+            echo "$0" >> "$TRACE"
+            if [ "$0" = clean-up ]; then while read line; do :; done; fi
+        "#;
         let program = CameraProgram {
             path: "/bin/sh".into(),
-            arguments: ["-c", "read line"].map(Into::into).into(),
+            arguments: ["-c", script].map(Into::into).into(),
+            environment: vec![("TRACE".into(), trace.into())],
             ..CameraProgram::default()
         };
-        let mut supervisor = Supervisor::new(program, device.path(), Limits::default()).unwrap();
+        let limits = Limits {
+            clean_up: MOCK_CLEAN_UP,
+            ..Limits::default()
+        };
+        let mut supervisor = Supervisor::new(program, device, limits).unwrap();
         let (child, input) =
             Child::start(&supervisor.program, Role::Serve, &supervisor.device).unwrap();
         // Stand in for a process still in the driver after SIGKILL.
         supervisor.stuck = Some(Stuck::Running(child));
+        (supervisor, input)
+    }
+
+    #[test]
+    fn a_stuck_process_is_cleaned_up_after_it_ends_and_before_unlock() {
+        let device = tempfile::NamedTempFile::new().unwrap();
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let (supervisor, input) = stuck_process(device.path(), trace.path());
         drop(supervisor);
         assert!(matches!(
             device.as_file().try_lock(),
             Err(TryLockError::WouldBlock)
         ));
+        assert_eq!(trace.as_file().metadata().unwrap().len(), 0);
+        let begin = Instant::now();
         drop(input);
         wait_for_unlock(device.as_file());
+        assert_eq!(
+            std::fs::read_to_string(trace.path()).unwrap(),
+            "serve\nclean-up\n"
+        );
+        assert!(begin.elapsed() >= MOCK_CLEAN_UP + BOARD_SETTLES);
+    }
+
+    #[test]
+    fn late_cleanup_never_opens_a_replacement_device() {
+        for detached in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("device");
+            let original = File::create(&path).unwrap();
+            let trace = tempfile::NamedTempFile::new().unwrap();
+            let (supervisor, input) = stuck_process(&path, trace.path());
+            let mut supervisor = Some(supervisor);
+            if detached {
+                // Change the path after the waiter has taken over.
+                drop(supervisor.take());
+            }
+            std::fs::rename(&path, root.path().join("original")).unwrap();
+            File::create(&path).unwrap();
+            let begin = Instant::now();
+            drop(input);
+            if let Some(mut supervisor) = supervisor {
+                let Some(Stuck::Running(child)) = &mut supervisor.stuck else {
+                    panic!("expected a camera process");
+                };
+                assert_ne!(child.wait(Duration::from_secs(5)), Exit::StillRunning);
+                let end = supervisor.settle().unwrap();
+                assert!(!end.outputs_are_safe());
+                assert!(
+                    end.report
+                        .as_ref()
+                        .unwrap_err()
+                        .contains("file has changed")
+                );
+                assert!(matches!(supervisor.start(), Err(StartError::Program(_))));
+            }
+            wait_for_unlock(&original);
+            assert!(begin.elapsed() >= BOARD_SETTLES);
+            assert_eq!(std::fs::read_to_string(trace.path()).unwrap(), "serve\n");
+        }
     }
 
     fn wait_for_unlock(device: &File) {
