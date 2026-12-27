@@ -151,10 +151,14 @@ fn parse(head: &[u8]) -> Result<Option<Request>, Refusal> {
         text.transpose()
     };
     let host = header("host")?.ok_or(MALFORMED)?;
-    // A cross-site GET can arrive without Origin.
-    let cross_site =
-        header("sec-fetch-site")?.is_some_and(|site| site.eq_ignore_ascii_case("cross-site"));
-    if cross_site || !access::is_allowed(host, header("origin")?) {
+    // A cross-site GET can arrive without Origin. A person who follows a link in a chat or in
+    // a terminal of the browser comes from another site too, but opens a page of ours.
+    let is =
+        |value: Option<&str>, name| value.is_some_and(|value| value.eq_ignore_ascii_case(name));
+    let opens_page = is(header("sec-fetch-dest")?, "document")
+        && !parsed.path.unwrap_or_default().starts_with("/api/");
+    let cross_site = is(header("sec-fetch-site")?, "cross-site");
+    if (cross_site && !opens_page) || !access::is_allowed(host, header("origin")?) {
         return Err(Refusal::Status(
             403,
             "only pages from this machine may use the viewer",
@@ -236,6 +240,22 @@ mod tests {
             let header = format!("Sec-Fetch-Site: {site}\r\n");
             assert!(get(path, &header).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn a_link_on_another_site_opens_a_page_and_nothing_else() {
+        let from = |path, to| {
+            let header = format!("Sec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: {to}\r\n");
+            get(path, &header)
+        };
+        assert!(from("/", "document").unwrap().is_some());
+        assert!(from("/?open=a", "Document").unwrap().is_some());
+        assert_eq!(status(from("/api/live?client=a", "document")), 403);
+        for part in ["iframe", "image", "script", "empty"] {
+            assert_eq!(status(from("/", part)), 403, "{part}");
+        }
+        let foreign = "Origin: http://example.org\r\nSec-Fetch-Dest: document\r\n";
+        assert_eq!(status(get("/", foreign)), 403);
     }
 
     #[test]
