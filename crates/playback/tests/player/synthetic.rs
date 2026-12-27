@@ -459,22 +459,6 @@ fn text_type(bytes: usize) -> DatatypeMessage {
     }
 }
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct Text([u8; 256]);
-
-// SAFETY: the type is an array of bytes without padding, all bytes are valid, and
-// the datatype describes all of them.
-unsafe impl H5Type for Text {
-    fn hdf5_type() -> DatatypeMessage {
-        text_type(256)
-    }
-
-    fn element_size() -> usize {
-        256
-    }
-}
-
 trait Write {
     fn text(&self, name: &str, value: &str);
     fn number<T: H5Type>(&self, name: &str, value: T);
@@ -508,12 +492,20 @@ impl Write for H5Group {
     }
 
     fn texts(&self, name: &str, values: &[&str]) {
-        let texts = values.iter().map(|value| {
-            let mut text = [0; 256];
-            text[..value.len()].copy_from_slice(value.as_bytes());
-            Text(text)
-        });
-        self.column(name, &texts.collect::<Vec<_>>());
+        let size = values
+            .iter()
+            .map(|value| value.len())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let mut bytes = Vec::new();
+        for (row, value) in values.iter().enumerate() {
+            bytes.extend(value.as_bytes());
+            bytes.resize((row + 1) * size, 0);
+        }
+        let column = self.new_dataset::<u8>().datatype(text_type(size));
+        let column = column.shape([values.len() as u64]).create(name).unwrap();
+        column.write_raw_bytes(&bytes).unwrap();
     }
 
     fn dictionary<'a>(&self, name: &str, values: impl Iterator<Item = &'a str>) {
