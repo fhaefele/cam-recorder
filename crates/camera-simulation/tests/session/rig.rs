@@ -1,0 +1,485 @@
+//! A whole session: a camera process, a run directory with its log, and an operator.
+
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fs,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+use cam_recorder_camera_protocol::{OpenRequest, Opened};
+use cam_recorder_camera_simulation::{Board, Incident, Pace, PlannedFault, Script, sample};
+use cam_recorder_camera_supervisor::{
+    CameraProcess, CameraProgram, Event as CameraEvent, Limits as CameraLimits, Supervisor,
+};
+use cam_recorder_config::DeclaredSession;
+use cam_recorder_events::{
+    AcknowledgementRoute, Capacity, Event, EventBody, FrontGpio, HardwareConfiguration, Machine,
+    RouteDetails, SessionLog, SessionStart, Startup,
+};
+use cam_recorder_images::ImagePool;
+use cam_recorder_model::{CameraName, RunId};
+use cam_recorder_output::RunDirectory;
+use cam_recorder_recording::{Recording, Samples};
+use cam_recorder_requests::{
+    Input, MonotonicNanos as RequestTime, RecordingRequest, RequestSource, StopCause, StopRequest,
+};
+use cam_recorder_run_report::{Outcome as RunOutcome, RequestState, RunReport};
+use cam_recorder_session::{EventSink, Limits, Outcome, Plan, Revision, Session};
+use tempfile::TempDir;
+
+pub const PROGRAM: &str = env!("CARGO_BIN_EXE_cam-recorder-camera-simulation");
+/// No test waits that long unless it fails.
+pub const PATIENCE: Duration = Duration::from_secs(20);
+
+/// What a test can choose about its session.
+pub struct Setup {
+    pub incidents: Vec<Incident>,
+    pub faults: Vec<PlannedFault>,
+    pub front_input: Vec<(Duration, bool)>,
+    pub cameras: usize,
+    pub rate_hz: u32,
+    pub pre: u32,
+    pub post: u32,
+    pub capacity: u32,
+    pub keyboard: bool,
+    pub front: bool,
+    pub limits: Limits,
+    pub camera_limits: CameraLimits,
+    pub pulse_ms: u32,
+    /// Slots of the image pool in addition to those that the recordings need.
+    pub spare_slots: u32,
+    /// The session panics at the first event with this name.
+    pub panic_at: Option<&'static str>,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            incidents: Vec::new(),
+            faults: Vec::new(),
+            front_input: Vec::new(),
+            cameras: 2,
+            rate_hz: 200,
+            pre: 5,
+            post: 10,
+            capacity: 2,
+            keyboard: true,
+            front: false,
+            limits: Limits::default(),
+            camera_limits: CameraLimits::default(),
+            pulse_ms: 5,
+            spare_slots: 100,
+            panic_at: None,
+        }
+    }
+}
+
+/// How a session went.
+pub struct Done {
+    pub outcome: Outcome,
+    pub events: Vec<Event>,
+    pub report: RunReport,
+    pub board: Board,
+    /// Slots of the image pool that somebody still holds.
+    pub leased_slots: u32,
+    root: Option<TempDir>,
+}
+
+/// Keeps the log and tells the operator what happens.
+struct Sink<'a> {
+    /// The name of the event at which it panics once.
+    panic_at: Option<&'static str>,
+    log: &'a SessionLog,
+    copy: Sender<Event>,
+}
+
+impl EventSink for Sink<'_> {
+    fn append(&mut self, event: &Event) {
+        if self.panic_at == Some(event.body.name()) {
+            self.panic_at = None;
+            panic!("a synthetic mistake");
+        }
+        let _ = self.log.append(event);
+        let _ = self.copy.send(event.clone());
+    }
+
+    fn failure(&mut self) -> Option<String> {
+        self.log.failure().map(|failure| failure.to_string())
+    }
+}
+
+/// Somebody who watches the session and asks for things.
+pub struct Operator {
+    inputs: Sender<Input>,
+    events: Receiver<Event>,
+    seen: RefCell<Vec<Event>>,
+    pub directory: PathBuf,
+    pub camera_process: u32,
+}
+
+impl Operator {
+    pub fn press(&self) {
+        self.send(Input::Request(RecordingRequest {
+            source: RequestSource::Keyboard,
+            detected: RequestTime::now(),
+        }));
+    }
+
+    pub fn stop(&self, cause: StopCause) {
+        self.send(Input::Stop(StopRequest {
+            cause,
+            detected: RequestTime::now(),
+        }));
+    }
+
+    pub fn send(&self, input: Input) {
+        self.inputs.send(input).unwrap();
+    }
+
+    /// Waits for the next event for which this holds.
+    pub fn wait_until(&self, what: &str, is_it: impl Fn(&EventBody) -> bool) -> Event {
+        let give_up = Instant::now() + PATIENCE;
+        loop {
+            let rest = give_up.saturating_duration_since(Instant::now());
+            let Ok(event) = self.events.recv_timeout(rest) else {
+                let seen = self.seen.borrow();
+                let seen: Vec<_> = seen.iter().map(Event::to_json).collect();
+                panic!("{what} did not happen:\n{}", seen.join("\n"));
+            };
+            self.seen.borrow_mut().push(event.clone());
+            if is_it(&event.body) {
+                return event;
+            }
+        }
+    }
+
+    pub fn wait_for(&self, name: &str) -> Event {
+        self.wait_until(name, |body| body.name() == name)
+    }
+
+    pub fn wait_until_armed(&self) {
+        self.wait_until(
+            "armed",
+            |body| matches!(body, EventBody::Lifecycle(event) if event.state.as_str() == "armed"),
+        );
+    }
+
+    /// Makes a recording and waits for its result.
+    pub fn record(&self) {
+        self.wait_until_armed();
+        self.press();
+        self.wait_for("writer-complete");
+    }
+}
+
+impl Setup {
+    fn toml(&self, takes: &Path) -> String {
+        let mut text = format!(
+            "schema_version = 2\n\
+             [hardware]\nboard_serial = \"SYN-BOARD\"\nframe_rate_hz = {}\npulse_width_us = 20\n\
+             [camera]\npixel_format = \"Mono12\"\nexposure_time_us = 300\n\
+             [recording]\ndirectory = \"{}\"\npre_trigger_frames = {}\n\
+             post_trigger_frames = {}\nrecording_capacity = {}\nfilename = \"take\"\n\
+             keyboard_enabled = {}\nfront_gpio_enabled = {}\nfront_gpio_debounce_ms = 2\n\
+             acknowledgement_pulse_ms = {}\nauto_recovery = false\n",
+            self.rate_hz,
+            takes.display(),
+            self.pre,
+            self.post,
+            self.capacity,
+            self.keyboard,
+            self.front,
+            self.pulse_ms,
+        );
+        for (index, camera) in CameraName::ALL.into_iter().take(self.cameras).enumerate() {
+            text += &format!(
+                "[{camera}]\nhardware_id = \"SYN-{}\"\nroi = [16, 8, 40, {}]\n",
+                index + 1,
+                20 + index
+            );
+        }
+        text
+    }
+
+    /// Runs a session. `operate` runs beside it and has to end it.
+    pub fn run(self, operate: impl FnOnce(&Operator) + Send + 'static) -> Done {
+        let root = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        let mut done = self.run_in(&base, operate);
+        done.root = Some(root);
+        done
+    }
+
+    /// The same with files that stay in `base`.
+    pub fn run_in(self, base: &Path, operate: impl FnOnce(&Operator) + Send + 'static) -> Done {
+        let takes = base.join("takes");
+        let board = base.join("board");
+        let device = base.join("device");
+        fs::write(&device, "").unwrap();
+        let program = CameraProgram {
+            path: PROGRAM.into(),
+            arguments: vec![
+                Script {
+                    pace: Pace::RealTime,
+                    incidents: self.incidents.clone(),
+                    faults: self.faults.clone(),
+                    front_input: self.front_input.clone(),
+                    board: Some(board.to_str().unwrap().to_owned()),
+                    ..Script::default()
+                }
+                .into_argument()
+                .into(),
+            ],
+            environment: vec![],
+        };
+        let mut supervisor = Supervisor::new(program, &device, self.camera_limits.clone()).unwrap();
+        let mut process = supervisor.start().unwrap();
+
+        let declared = DeclaredSession::parse(self.toml(&takes).as_bytes()).unwrap();
+        let requested = declared.with_directory(&takes).unwrap();
+        let request = OpenRequest::from(requested.settings());
+        let opened = open(&mut process, request.clone());
+        let applied = requested.applied(&opened.applied).unwrap();
+        let window = self.capacity * (self.pre + self.post) + self.pre;
+        let slots = window + self.spare_slots;
+        let layout = request.slot_layout(&opened.applied).unwrap();
+        let pool = ImagePool::allocate(layout, slots.try_into().unwrap(), 1 << 32).unwrap();
+        process.hand_over(pool).unwrap();
+
+        let mut run = RunDirectory::create(&takes, SystemTime::now()).unwrap();
+        let directory = run.path().to_owned();
+        let log = SessionLog::start(run.create_log().unwrap()).unwrap();
+        let saved = run.save_settings(0, applied.effective_toml()).unwrap();
+        let run_id = RunId::from_bytes([7; 16]);
+        let route = route();
+        let json = |text: &str| serde_json::from_str(text).unwrap();
+        let recording = &applied.settings().recording;
+        let name = directory.to_str().unwrap().to_owned();
+        let begin = [
+            EventBody::SessionStart(SessionStart {
+                configuration_path: "/etc/synthetic.toml".into(),
+                run_directory: name.clone(),
+            }),
+            EventBody::Startup(Box::new(Startup {
+                configuration_path: "/etc/synthetic.toml".into(),
+                run_directory: name,
+                run_id: run_id.to_string(),
+                filename_template: recording.filename.as_str().into(),
+                configuration_sha256: applied.sha256().into(),
+                effective_configuration_path: saved.path.to_str().unwrap().into(),
+                camera_count: self.cameras as u64,
+                capacity: Capacity {
+                    recording_capacity: u64::from(self.capacity).try_into().unwrap(),
+                    outstanding_segments: 0,
+                },
+                frame_rate_hz: Some(applied.settings().hardware.frame_rate_hz),
+                pre_trigger_frames: self.pre.into(),
+                post_trigger_frames: self.post.into(),
+                keyboard_binding: self
+                    .keyboard
+                    .then(|| recording.keyboard_binding.as_str().into()),
+                front_gpio_enabled: self.front,
+                resolved_configuration: json(applied.canonical_json()),
+                requested_configuration: json(requested.canonical_json()),
+                requested_configuration_sha256: requested.sha256().into(),
+                machine: Machine {
+                    node: "synthetic".into(),
+                    platform: "synthetic".into(),
+                    cpu_count: None,
+                },
+            })),
+            EventBody::HardwareConfiguration(HardwareConfiguration {
+                board: Default::default(),
+                camera_ids: (1..=self.cameras)
+                    .map(|index| format!("SYN-{index}"))
+                    .collect(),
+                ports: Default::default(),
+                grab_strategy: "every-image".into(),
+                cameras: Default::default(),
+            }),
+            EventBody::AcknowledgementStartup(route.clone()),
+        ];
+
+        let (copy, events) = mpsc::channel();
+        let (inputs, received) = mpsc::channel();
+        let plan = Plan {
+            revision: Revision::new(0, requested, applied).unwrap(),
+            run_id,
+            opened,
+            route,
+            writer_threads: NonZeroUsize::new(2).unwrap(),
+            limits: self.limits.clone(),
+        };
+        let sink = Sink {
+            panic_at: self.panic_at,
+            log: &log,
+            copy,
+        };
+        let mut session = Session::new(plan, run, &process, sink).unwrap();
+        for body in begin {
+            session.announce(body);
+        }
+        let operator = Operator {
+            inputs,
+            events,
+            seen: RefCell::default(),
+            directory: directory.clone(),
+            camera_process: process.id(),
+        };
+        let operating = thread::spawn(move || {
+            operate(&operator);
+            operator
+        });
+        let ended = session.capture(process, &received);
+        let clean_up = supervisor.settle();
+        let outcome = session.finish(&ended, clean_up).outcome;
+        let operator = operating.join().unwrap();
+        let mut events = operator.seen.into_inner();
+        events.extend(operator.events.try_iter());
+        let closed = log.close(PATIENCE);
+        assert!(closed.failure.is_none(), "{:?}", closed.failure);
+        let pool = ended.process.pool.as_ref();
+        Done {
+            outcome,
+            events,
+            report: RunReport::new(&directory),
+            board: Board::read(&board).unwrap_or_default(),
+            leased_slots: pool.map_or(0, |pool| pool.usage().retained),
+            root: None,
+        }
+    }
+}
+
+fn open(process: &mut CameraProcess<'_>, request: OpenRequest) -> Opened {
+    process.open(request).unwrap();
+    let give_up = Instant::now() + PATIENCE;
+    loop {
+        match process.next(give_up).unwrap() {
+            Some(CameraEvent::Opened(opened)) => return opened.unwrap(),
+            Some(_) => {}
+            None => panic!("the cameras were not opened"),
+        }
+    }
+}
+
+fn route() -> AcknowledgementRoute {
+    AcknowledgementRoute {
+        validated: true,
+        details: RouteDetails {
+            adapter: "synthetic".into(),
+            gpio: FrontGpio {
+                signal_mode: "single-ended".into(),
+                input_bias: "pull-up".into(),
+                output_inversion: "inverted".into(),
+                front_gpi1_high: true,
+                front_gpo1_source: "GPO1".into(),
+            },
+        },
+    }
+}
+
+impl Done {
+    /// The names of all events, in their order.
+    pub fn names(&self) -> Vec<&'static str> {
+        self.events.iter().map(|event| event.body.name()).collect()
+    }
+
+    pub fn position(&self, what: &str, is_it: impl Fn(&EventBody) -> bool) -> usize {
+        let position = self.events.iter().position(|event| is_it(&event.body));
+        position.unwrap_or_else(|| panic!("no {what} in:\n{}", self.log()))
+    }
+
+    pub fn count(&self, name: &str) -> usize {
+        self.names().iter().filter(|one| **one == name).count()
+    }
+
+    pub fn log(&self) -> String {
+        let lines: Vec<_> = self.events.iter().map(Event::to_json).collect();
+        lines.join("\n")
+    }
+
+    /// Checks everything that has to hold for every session, whatever went wrong in it:
+    /// the report about the run agrees with the session, no image is wrong, no slot is lost,
+    /// and the outputs are off.
+    pub fn assert_sound(&self) {
+        let summary = &self.outcome.summary;
+        let states = [
+            (RequestState::Valid, summary.saved_valid),
+            (RequestState::Invalid, summary.saved_invalid),
+            (RequestState::Incomplete, summary.incomplete),
+            (RequestState::Failed, summary.publication_failures),
+        ];
+        for (state, count) in states {
+            let text = self.report.text();
+            assert_eq!(self.report.count(state), count, "{text}\n{}", self.log());
+        }
+        let is_good = |outcome| matches!(outcome, RunOutcome::Complete | RunOutcome::Explained);
+        let (text, outcome) = (self.report.text(), self.report.outcome());
+        assert!(is_good(outcome), "{text}\n{}", self.log());
+        for path in &self.outcome.recordings {
+            assert_images(Path::new(path));
+        }
+        let last = self.events.last().unwrap();
+        assert_eq!(last.body.name(), "shutdown-complete");
+        assert_eq!(self.leased_slots, 0);
+        assert!(self.board.is_safe(), "{:?}", self.board);
+    }
+
+    /// The frame IDs of a recording by the serial number of the camera.
+    pub fn frame_ids(&self, recording: usize) -> BTreeMap<String, Vec<u64>> {
+        let path = Path::new(&self.outcome.recordings[recording]);
+        let recording = Recording::open(path).unwrap();
+        let cameras = recording.contents().cameras.iter();
+        let ids = cameras.map(|camera| {
+            let id = camera.hardware_id.clone().unwrap();
+            (id, camera.frame_ids.clone().unwrap())
+        });
+        ids.collect()
+    }
+}
+
+/// Compares every sample of a published recording with the picture that the camera made for a
+/// pulse. The images of a valid one are those of consecutive pulses, the same for all cameras.
+pub fn assert_images(path: &Path) {
+    let recording = Recording::open(path).unwrap();
+    assert!(recording.is_published(), "{}", path.display());
+    let mut all_pulses = Vec::new();
+    for (index, camera) in recording.contents().cameras.iter().enumerate() {
+        let name: CameraName = camera.name.parse().unwrap();
+        let images = camera.stored_images.as_ref().unwrap();
+        let width = images.width as usize;
+        let format = camera.pixel_format().unwrap();
+        let mut pulses = Vec::new();
+        for image in 0..images.count {
+            let Samples::Sixteen(samples) = recording.read_image(index, image).unwrap() else {
+                panic!("another format");
+            };
+            // The picture begins with the camera and the number of the pulse.
+            let digits = samples[1..5].iter().rev();
+            let pulse = digits.fold(0, |pulse, digit| pulse << 8 | u64::from(*digit));
+            let expected =
+                (0..samples.len()).map(|at| sample(name, pulse, at % width, at / width, format));
+            assert!(
+                samples.iter().copied().eq(expected),
+                "{} {name} {pulse}",
+                path.display()
+            );
+            pulses.push(pulse);
+        }
+        all_pulses.push(pulses);
+    }
+    if recording.contents().valid() == Some(true) {
+        let first = all_pulses[0][0];
+        for pulses in all_pulses {
+            assert!(
+                pulses.iter().copied().eq((first..).take(pulses.len())),
+                "{pulses:?}"
+            );
+        }
+    }
+}

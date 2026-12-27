@@ -1,0 +1,361 @@
+//! Sessions in which cameras, the board or the camera process fail.
+
+use std::{process::Command, time::Duration};
+
+use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Step};
+use cam_recorder_camera_supervisor::Limits as CameraLimits;
+use cam_recorder_events::{EventBody, FaultEvidence};
+use cam_recorder_model::CameraName::{Camera1, Camera2};
+use cam_recorder_requests::StopCause;
+use cam_recorder_run_report::Outcome;
+use cam_recorder_session::Limits;
+
+use crate::rig::{Done, Setup};
+
+/// What `is_it` says about the faults of the log, which come before the end.
+fn has_fault(done: &Done, is_it: impl Fn(&FaultEvidence) -> bool) -> bool {
+    let mut events = done.events.iter();
+    events.any(|event| {
+        matches!(&event.body, EventBody::IntegrityFault(event) if is_it(&event.fault.evidence))
+    })
+}
+
+fn with(incidents: Vec<Incident>) -> Setup {
+    Setup {
+        incidents,
+        ..Setup::default()
+    }
+}
+
+/// A session that ends by itself, because `setup` has a fault. Somebody asks for a recording
+/// as soon as that is possible.
+fn fails(setup: Setup) -> Done {
+    let done = setup.run(|operator| {
+        operator.wait_until("armed or the end", |body| match body {
+            EventBody::Lifecycle(event) => event.state.as_str() == "armed",
+            EventBody::ShutdownRequested(_) | EventBody::AcquisitionStopped(_) => true,
+            _ => false,
+        });
+        operator.press();
+    });
+    done.assert_sound();
+    assert!(done.outcome.problem.is_some(), "{}", done.log());
+    assert_eq!(done.report.outcome(), Outcome::Explained);
+    done
+}
+
+/// Its images come without a gap, so only the comparison with the pulses finds it.
+#[test]
+fn a_camera_that_answers_every_second_pulse_ends_the_session_with_a_clear_message() {
+    for cameras in [2, 3] {
+        let done = fails(Setup {
+            cameras,
+            ..with(vec![Incident::HalfRate])
+        });
+        let problem = done.outcome.problem.as_ref().unwrap();
+        let advice = "was not ready for the trigger. Use a shorter exposure or a lower rate.";
+        assert!(problem.message.contains(advice), "{}", problem.message);
+        assert_eq!(done.outcome.summary.saved_valid, 0);
+        let is_skip = |fault: &FaultEvidence| {
+            matches!(fault, FaultEvidence::SkippedFrameTriggers(skipped)
+                if skipped.generated_frame_triggers > skipped.delivered_frames)
+        };
+        assert!(has_fault(&done, is_skip));
+    }
+}
+
+#[test]
+fn a_trigger_that_does_not_reach_a_camera_asks_for_its_cable() {
+    let done = fails(with(vec![Incident::SkippedPulse {
+        camera: Camera2,
+        pulse: 60,
+    }]));
+    let problem = done.outcome.problem.as_ref().unwrap();
+    let advice = "Check cable, connector and port of camera SYN-2.";
+    assert!(problem.message.contains(advice), "{}", problem.message);
+    assert_eq!(done.outcome.summary.saved_valid, 0);
+}
+
+#[test]
+fn nothing_is_accepted_from_cameras_that_never_deliver() {
+    for camera in [Camera1, Camera2] {
+        let done = fails(with(vec![Incident::Silent {
+            camera,
+            from_pulse: 1,
+        }]));
+        assert_eq!(done.outcome.summary.accepted(), 0);
+        let problem = done.outcome.problem.as_ref().unwrap();
+        assert!(
+            problem.message.contains(&camera.to_string()),
+            "{}",
+            problem.message
+        );
+    }
+}
+
+#[test]
+fn images_that_are_lost_or_damaged_never_give_a_valid_recording() {
+    let incidents = [
+        Incident::LostImage {
+            camera: Camera2,
+            pulse: 50,
+        },
+        Incident::CorruptImage {
+            camera: Camera1,
+            pulse: 50,
+        },
+        Incident::ShortImage {
+            camera: Camera1,
+            pulse: 50,
+        },
+        Incident::Silent {
+            camera: Camera2,
+            from_pulse: 50,
+        },
+        Incident::SkippedPulse {
+            camera: Camera1,
+            pulse: 50,
+        },
+    ];
+    for incident in incidents {
+        // The pairing has settled after about 34 groups, and the window is open for long.
+        let done = fails(Setup {
+            post: 100,
+            ..with(vec![incident])
+        });
+        assert_eq!(done.outcome.summary.accepted(), 1, "{}", done.log());
+        assert_eq!(done.outcome.summary.saved_valid, 0);
+    }
+}
+
+#[test]
+fn an_image_that_is_lost_after_the_last_pulse_is_noticed() {
+    let done = with(vec![Incident::LostAfterStop { camera: Camera1 }]).run(|operator| {
+        operator.wait_until_armed();
+        operator.press();
+        operator.wait_for("request");
+        operator.stop(StopCause::CtrlC);
+    });
+    done.assert_sound();
+    assert!(done.count("integrity-fault") > 0, "{}", done.log());
+    // The counts of the end do not fit either, but they do not say what happened.
+    let reason = "images were lost after the last one that arrived";
+    assert!(done.log().contains(reason), "{}", done.log());
+    assert!(done.outcome.problem.is_some());
+}
+
+/// #36: nobody else reports a counter that is not read any more.
+#[test]
+fn a_pulse_counter_that_cannot_be_read_ends_the_session() {
+    let limits = Limits {
+        counters: Duration::from_millis(1200),
+        ..Limits::default()
+    };
+    let hang = PlannedFault::new(Step::ReadPulseCount, Fault::Hang).after(40);
+    let setups = [
+        with(vec![Incident::NoPulseCount]),
+        Setup {
+            faults: vec![hang],
+            ..Setup::default()
+        },
+    ];
+    for setup in setups {
+        let done = fails(Setup {
+            limits: limits.clone(),
+            ..setup
+        });
+        assert_eq!(done.outcome.summary.saved_valid, 0);
+        let problem = done.outcome.problem.as_ref().unwrap();
+        // The hanging call can also hold up the other counters.
+        let is_named = problem.message.contains("could not be read for 1.2 s");
+        assert!(is_named, "{}", problem.message);
+    }
+}
+
+/// Case a of the second review of #41, for the camera process.
+#[test]
+fn a_camera_process_that_ends_or_hangs_leaves_a_fault_in_the_log_and_the_outputs_safe() {
+    let limit = Duration::from_millis(1500);
+    let take = Step::TakeImage {
+        camera: Camera1,
+        pulse: 60,
+    };
+    for fault in [Fault::Crash, Fault::Panic, Fault::Hang, Fault::HangWithLock] {
+        let done = fails(Setup {
+            post: 200,
+            faults: vec![PlannedFault::new(take, fault.clone())],
+            camera_limits: CameraLimits {
+                group: limit,
+                stop: limit,
+                acknowledgement: limit,
+                close: limit,
+                ..CameraLimits::default()
+            },
+            ..Setup::default()
+        });
+        let summary = &done.outcome.summary;
+        assert_eq!(
+            (summary.accepted(), summary.incomplete),
+            (1, 1),
+            "{fault:?}"
+        );
+        let fault = done.position("fault", |body| body.name() == "integrity-fault");
+        let end = done.position("end", |body| body.name() == "shutdown-complete");
+        assert!(fault < end);
+    }
+}
+
+#[test]
+fn a_recording_that_was_complete_before_the_camera_process_was_killed_is_kept() {
+    let done = Setup::default().run(|operator| {
+        operator.record();
+        operator.press();
+        operator.wait_for("request");
+        let id = operator.camera_process.to_string();
+        let killed = Command::new("kill").args(["-KILL", &id]).status().unwrap();
+        assert!(killed.success());
+    });
+    done.assert_sound();
+    let summary = &done.outcome.summary;
+    assert_eq!((summary.saved_valid, summary.accepted()), (1, 2));
+}
+
+/// Case a of the second review of #41, for the recorder itself.
+#[test]
+fn a_mistake_in_the_session_leaves_a_fault_in_the_log_and_the_outputs_safe() {
+    let setup = Setup {
+        panic_at: Some("capture-complete"),
+        ..Setup::default()
+    };
+    let done = setup.run(|operator| {
+        operator.wait_until_armed();
+        operator.press();
+    });
+    assert!(done.board.is_safe());
+    assert_eq!(done.leased_slots, 0);
+    let fault = done.position("fault", |body| body.name() == "integrity-fault");
+    let end = done.position("end", |body| body.name() == "shutdown-complete");
+    assert!(fault < end);
+    let problem = done.outcome.problem.unwrap();
+    assert!(
+        problem.message.contains("a synthetic mistake"),
+        "{}",
+        problem.message
+    );
+}
+
+#[test]
+fn cameras_that_cannot_be_started_end_the_session_with_the_reason() {
+    // An image without a pulse looks like the first one of this camera.
+    let stray = Incident::StrayImage {
+        camera: Camera1,
+        after: Duration::from_millis(1),
+    };
+    let done = with(vec![stray]).run(|operator| {
+        operator.wait_until("the end", |body| {
+            matches!(
+                body,
+                EventBody::ShutdownRequested(_) | EventBody::AcquisitionStopped(_)
+            )
+        });
+    });
+    done.assert_sound();
+    assert_eq!(done.outcome.summary.accepted(), 0);
+    let problem = done.outcome.problem.unwrap();
+    assert!(
+        problem.message.contains("cannot be started"),
+        "{}",
+        problem.message
+    );
+}
+
+/// They come from a bad cable, but no image is lost and no recording depends on them.
+#[test]
+fn errors_that_only_the_camera_counts_are_told_and_spoil_nothing() {
+    let done = with(vec![Incident::LinkErrors {
+        camera: Camera2,
+        per_pulse: 3,
+    }])
+    .run(|operator| {
+        operator.record();
+        operator.stop(StopCause::CtrlC);
+    });
+    done.assert_sound();
+    assert_eq!(done.outcome.problem, None);
+    let [notice] = &done.outcome.notices[..] else {
+        panic!("{:?}", done.outcome.notices);
+    };
+    assert!(notice.contains("SYN-2"), "{notice}");
+    assert_eq!(done.report.outcome(), Outcome::Complete);
+}
+
+/// Whatever goes wrong with one step of the hardware, the log and the files agree, no image is
+/// wrong, and the outputs are off in the end.
+fn assert_sound_after(fault: Fault, steps: &[Step]) {
+    let limit = Duration::from_millis(900);
+    for &step in steps {
+        let setup = Setup {
+            faults: vec![PlannedFault::new(step, fault.clone()).times(1)],
+            camera_limits: CameraLimits {
+                group: limit,
+                stop: limit,
+                acknowledgement: limit,
+                close: limit,
+                ..CameraLimits::default()
+            },
+            limits: Limits {
+                final_counts: Duration::from_millis(600),
+                ..Limits::default()
+            },
+            ..Setup::default()
+        };
+        let done = setup.run(|operator| {
+            let is_over = |body: &EventBody| {
+                matches!(
+                    body,
+                    EventBody::ShutdownRequested(_) | EventBody::AcquisitionStopped(_)
+                )
+            };
+            operator.wait_until("armed or the end", |body| match body {
+                EventBody::Lifecycle(event) => event.state.as_str() == "armed",
+                body => is_over(body),
+            });
+            operator.press();
+            operator.wait_until("a result or the end", |body| {
+                matches!(body, EventBody::WriterComplete(_)) || is_over(body)
+            });
+            operator.stop(StopCause::CtrlC);
+        });
+        done.assert_sound();
+        if fault == Fault::Hang {
+            assert!(done.outcome.problem.is_some(), "{step:?}");
+        }
+    }
+}
+
+#[test]
+fn a_step_of_the_hardware_that_fails_leaves_a_sound_session() {
+    let steps = [
+        Step::RaiseAcknowledgement,
+        Step::LowerAcknowledgement,
+        Step::StopTriggers,
+        Step::StopAcquisition,
+        Step::ReadLostImages { camera: Camera2 },
+        Step::Close,
+    ];
+    assert_sound_after(Fault::Fail("synthetic refusal".into()), &steps);
+}
+
+#[test]
+fn a_step_of_the_hardware_that_hangs_leaves_a_sound_session() {
+    let steps = [
+        Step::RaiseAcknowledgement,
+        Step::LowerAcknowledgement,
+        Step::StopTriggers,
+        Step::StopAcquisition,
+        Step::ReadCounters,
+        Step::ReadLostImages { camera: Camera2 },
+        Step::Close,
+    ];
+    assert_sound_after(Fault::Hang, &steps);
+}

@@ -198,8 +198,14 @@ dependencies = [
  "cam-recorder-events",
  "cam-recorder-images",
  "cam-recorder-model",
+ "cam-recorder-output",
+ "cam-recorder-recording",
+ "cam-recorder-requests",
+ "cam-recorder-run-report",
+ "cam-recorder-session",
  "proptest",
  "rustix",
+ "serde_json",
  "tempfile",
 ]
 
