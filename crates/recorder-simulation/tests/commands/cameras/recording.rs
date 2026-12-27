@@ -252,6 +252,26 @@ impl Rig {
 }
 
 #[test]
+fn a_stalled_status_pipe_does_not_delay_images_or_the_stop() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let (_reader, stdout) = full_pipe();
+    let mut command = start("", &rig.session);
+    rig.configure(&mut command);
+    let child = command
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&rig.session, "request");
+    signal(&child, Signal::INT);
+    assert!(end_of(child).success());
+    assert!(rig.board().is_safe());
+    check_images(one(&rig.log(), "writer-complete")["path"].as_str().unwrap());
+    assert_eq!(rig.inspect()["outcome"], "complete");
+}
+
+#[test]
 fn a_second_ctrl_c_ends_a_blocked_publication_and_names_the_recording() {
     let mut rig = Rig::recording();
     rig.trigger();
@@ -554,6 +574,28 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     let log = rig.log();
     assert_eq!(one(&log, "failure")["error_type"], "acquisition");
     assert_eq!(log.last().unwrap()["acknowledgement_output"], "low");
+}
+
+#[test]
+fn unsafe_outputs_are_reported_before_waiting_for_a_stalled_writer() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    rig.script.faults = vec![
+        PlannedFault::new(Step::Close, Fault::Crash),
+        PlannedFault::new(Step::CleanUp, Fault::Fail("cleanup failed".into())),
+    ];
+    let child = rig.stall(start("", &rig.session), "publish");
+    signal(&child, Signal::INT);
+    wait_for(&rig.session, "publication-monitor");
+    let before = rig.log();
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 3);
+    assert!(last["message"].as_str().unwrap().contains("clip-0001"));
+    assert!(
+        before
+            .iter()
+            .any(|entry| entry.to_string().contains("may still be on"))
+    );
 }
 
 #[test]

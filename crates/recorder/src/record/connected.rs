@@ -13,7 +13,8 @@ use cam_recorder_camera_protocol::{OpenRequest, Opened};
 use cam_recorder_camera_supervisor::{CameraProcess, Event, Supervisor};
 use cam_recorder_config::{KeyboardBinding, LoadedSession};
 use cam_recorder_events::{
-    CleanupFailure, CleanupStage, ErrorType, EventBody, RecordStatus, SessionStart, error_text,
+    CleanupFailure, CleanupStage, ErrorType, EventBody, Notice, RecordStatus, SessionStart,
+    error_text,
 };
 use cam_recorder_images::PageResidence;
 use cam_recorder_output::RunDirectory;
@@ -289,6 +290,10 @@ fn capture(
     };
     let ended = session.capture(process, &controls.inputs);
     let cleanup = supervisor.settle();
+    // The operator may need to switch something off even while writers are stuck.
+    if let Some(message) = cleanup.and_then(problem) {
+        session.announce(EventBody::Notice(Notice { message }));
+    }
     if let Some(keyboard) = keyboard
         && let Err(error) = keyboard.close()
     {
@@ -309,9 +314,6 @@ fn capture(
     log.end(&ended.process);
     if let Some(end) = cleanup {
         log.status.camera_output(&end.output.text);
-        if let Some(reason) = problem(end) {
-            log.notice(reason);
-        }
     }
     Ok(report)
 }
