@@ -115,6 +115,11 @@ impl Camera {
             .collect()
     }
 
+    /// Between two images, as the cameras of the recorder report it.
+    fn shortest_period_us(&self) -> f64 {
+        self.readout_us.max(self.exposure_us + 263.0)
+    }
+
     fn time_ns(&self, frame: &Frame) -> u64 {
         let delay_ns = (self.exposure_us + self.readout_us) * 1000.0;
         START_NS + frame.pulse * PERIOD_NS + delay_ns as u64 + frame.late_ns
@@ -156,6 +161,7 @@ impl Recording {
                 "pixel_format": format!("Mono{}", camera.bits),
                 "exposure_us": camera.exposure_us,
                 "sensor_readout_time_us": camera.readout_us,
+                "maximum_acquisition_rate_hz": 1e6 / camera.shortest_period_us(),
             }}))).collect::<serde_json::Map<_, _>>(),
         });
         let request = json!({
