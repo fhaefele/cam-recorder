@@ -305,6 +305,23 @@ fn a_group_after_a_fault_can_show_a_contradiction() {
     assert!(matches!(refusal, Err(NotCleared::Changed { .. })));
 }
 
+/// A number that the driver does not tell must not look like a counter that started again.
+/// The frames of the camera would then say nothing any more.
+#[test]
+fn a_frame_after_one_without_a_number_can_show_a_contradiction() {
+    let mut rig = Rig::new(1, 1, 1, 1);
+    let (slot, valid) = written(&mut rig);
+    let mut group = rig.next();
+    fail(&mut group, 0, DamageKind::Corrupt).frame_id = None;
+    assert_eq!(rig.observe_group(group).faults.len(), 1);
+    rig.delays[0].push_back(-25);
+    let faults = rig.observe().faults;
+    assert_eq!(faults.len(), 1);
+    assert!(faults[0].reason.starts_with(CONTRADICTION));
+    let refusal = rig.selector.clear_for_publication(slot, &valid);
+    assert!(matches!(refusal, Err(NotCleared::Changed { .. })));
+}
+
 /// Nobody knows which cameras its frames are from. So they neither prove the segment
 /// before it nor contradict the counts of the end.
 #[test]
@@ -497,52 +514,89 @@ fn two_counts_in_a_row_that_cannot_be_true_end_the_comparison() {
     assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
 }
 
-/// Nothing would prove the later recordings, so the session must not go on as if it did. The
-/// frames are good, and the last reading proves some of them.
-#[test]
-fn a_lost_counter_is_a_fault_and_only_a_restart_counts_again() {
-    let lose_counter = |rig: &mut Rig| {
-        rig.reads = false;
-        let count = rig.pulses() + 1000;
-        assert!(matches!(rig.try_reading(count), Err(Refused::Failed(_))));
-        let fault = rig.try_reading(count).unwrap().unwrap();
-        let lost = "imaWorx Frame Triggers can no longer be counted: pulse count rose by 1000, ";
-        assert!(fault.reason.starts_with(lost), "{fault:?}");
-        // It is reported once.
-        assert!(rig.try_reading(count).is_err());
-    };
+/// Reads two counts that cannot be true. Returns the reason of the fault.
+fn lose_counter(rig: &mut Rig) -> String {
+    rig.reads = false;
+    let count = rig.pulses() + 1000;
+    assert!(matches!(rig.try_reading(count), Err(Refused::Failed(_))));
+    let fault = rig.try_reading(count).unwrap().unwrap();
+    let lost = "imaWorx Frame Triggers can no longer be counted: pulse count rose by 1000, ";
+    assert!(fault.reason.starts_with(lost), "{fault:?}");
+    // It is reported once.
+    assert!(rig.try_reading(count).is_err());
+    fault.reason
+}
 
+/// The counter may have started again together with the generator, so what was read before
+/// says nothing about later frames, however good they look.
+#[test]
+fn a_lost_counter_ends_an_open_capture_and_keeps_what_was_proven() {
+    type Prepare = fn(&mut Rig);
+    let cases: [(bool, Prepare, State); 3] = [
+        (true, |_| {}, State::Recovering),
+        (false, |_| {}, State::Stopping),
+        (true, |rig| rig.selector.stop(), State::Stopping),
+    ];
+    for (auto_recovery, prepare, state) in cases {
+        let mut rig = match auto_recovery {
+            true => Rig::new(2, 1, 2, 2),
+            false => Rig::without_recovery(2, 1, 2, 2),
+        };
+        rig.groups(1);
+        rig.trigger();
+        rig.groups(3);
+        rig.trigger();
+        rig.groups(1);
+        prepare(&mut rig);
+        let reason = lose_counter(&mut rig);
+        assert_eq!(rig.selector.state(), state);
+        assert!(!rig.selector.is_capturing());
+        rig.groups(3);
+        assert!(!rig.end());
+        assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+        let (segment, outcome) = rig.publish();
+        assert!(matches!(outcome, SegmentOutcome::Incomplete { .. }));
+        assert_eq!(outcome.failure_cause().unwrap(), reason);
+        assert_eq!(segment.cameras()[0].frames.len(), 2);
+    }
+}
+
+/// A fault during tuning is one like any other, also after the stop command.
+#[test]
+fn a_lost_counter_during_tuning_leads_to_a_recovery_or_ends_the_session() {
+    for (auto_recovery, state) in [(true, State::Recovering), (false, State::Stopping)] {
+        for is_stopped in [false, true] {
+            let mut rig = match auto_recovery {
+                true => Rig::new(2, 1, 1, 1),
+                false => Rig::without_recovery(2, 1, 1, 1),
+            };
+            rig.selector.begin_tuning().unwrap();
+            assert_eq!(rig.selector.state(), State::Tuning);
+            if is_stopped {
+                rig.stop_generator();
+            }
+            lose_counter(&mut rig);
+            assert_eq!(rig.selector.state(), state);
+            assert!(!rig.end());
+            let restarted = rig.restart(window(1, 1));
+            assert_eq!(restarted.is_ok(), auto_recovery);
+        }
+    }
+}
+
+#[test]
+fn only_a_restart_counts_again_after_the_counter_was_lost() {
     let mut rig = Rig::new(2, 1, 2, 1);
-    rig.groups(1);
-    rig.trigger();
-    rig.groups(1);
     lose_counter(&mut rig);
-    assert_eq!(rig.selector.state(), State::Recovering);
-    rig.groups(1);
     assert!(!rig.end());
-    let outcome = rig.publish().1;
-    assert!(matches!(outcome, SegmentOutcome::Incomplete { .. }));
     rig.restart(window(1, 2)).unwrap();
     rig.reads = true;
     rig.settle();
     rig.groups(1);
-    // The slot of the last segment.
-    rig.release_published();
     let now = rig.now();
     rig.selector.reopen(now).unwrap();
     rig.trigger();
     rig.groups(2);
-    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
-
-    let mut rig = Rig::without_recovery(2, 1, 2, 1);
-    rig.groups(1);
-    rig.trigger();
-    rig.groups(1);
-    lose_counter(&mut rig);
-    assert_eq!(rig.selector.state(), State::Stopping);
-    assert!(rig.selector.is_capturing());
-    rig.groups(1);
-    assert!(!rig.end());
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
 }
 

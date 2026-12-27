@@ -2,7 +2,6 @@
 
 use crate::{
     AcquisitionStart, EndRefused, Group, NoFinalCounts, Received,
-    acquisition::Rest,
     group::{Facts, InvalidGroup, LastFrame},
 };
 use cam_recorder_events::{
@@ -255,19 +254,17 @@ impl Pairing {
     }
 
     /// Compares a reading of the pulse counter with the frames. Returns a
-    /// contradiction or the loss of the counter if it was not known before, and what the
-    /// frames after it are worth.
+    /// contradiction or the loss of the counter if it was not known before.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
         camera_ids: &[String],
-    ) -> Result<Option<(Fault, Rest)>, Refused<PulseCountError>> {
+    ) -> Result<Option<Fault>, Refused<PulseCountError>> {
         let error = match self.run_mut().read_pulses(reading) {
             Ok(counted) => {
                 self.counter = Counter::Good;
                 let (_, found) = counted.into_parts();
-                let fault = found.map(|found| self.contradiction_fault(&found, camera_ids));
-                return Ok(fault.map(|fault| (fault, Rest::Useless)));
+                return Ok(found.map(|found| self.contradiction_fault(&found, camera_ids)));
             }
             Err(Refused::Failed(error)) => error,
             Err(other) => return Err(other),
@@ -285,14 +282,12 @@ impl Pairing {
         if !is_lost || before == Counter::Lost {
             return Err(Refused::Failed(error));
         }
-        let fault = Fault {
+        Ok(Some(Fault {
             reason: format!("imaWorx Frame Triggers can no longer be counted: {error}"),
             evidence: FaultEvidence::AcquisitionError {
                 error_type: ErrorType::Hardware,
             },
-        };
-        // It says nothing against the frames, and an earlier reading may still prove them.
-        Ok(Some((fault, Rest::Fits)))
+        }))
     }
 
     /// `began` is a time before the generator is told to stop.

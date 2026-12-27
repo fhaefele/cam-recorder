@@ -138,8 +138,8 @@ impl<H> Selector<H> {
     /// leads to a recovery. Without it the session ends, but first the open
     /// capture goes on for as long as every camera delivers a frame for every
     /// group and nothing shows that they belong to different Frame Triggers. So
-    /// lost images and gaps make a segment invalid, a lost pulse counter does so unless
-    /// an earlier reading proves the segment, and everything else ends it.
+    /// lost images and gaps make a segment invalid, and everything else ends it, also a
+    /// lost pulse counter.
     ///
     /// # Panics
     ///
@@ -227,6 +227,10 @@ impl<H> Selector<H> {
     /// Pass all of them on before the end. The frames of a later one are released,
     /// but it can still show a fault or a contradiction.
     ///
+    /// While pulses run, a group has to follow every capture deadline, also if no camera has
+    /// delivered a frame. Without groups nothing tells how long a segment has waited for
+    /// its proof, and it keeps its slot without a limit.
+    ///
     /// Missing and damaged frames, gaps and wrong pairing are found here. What a
     /// group cannot show is reported with [`fault`](Self::fault). A damaged frame
     /// counts as received, so it has to be in the counts of the end too.
@@ -271,21 +275,23 @@ impl<H> Selector<H> {
     /// - Pulses and frames contradict each other. No segment of this acquisition is valid
     ///   that is not published yet.
     /// - The counter is lost, because two counts in a row cannot be true or because it was
-    ///   not read for so long that it may have wrapped unnoticed. Every later reading of
-    ///   this acquisition is an error, and what earlier ones do not prove can only end as
-    ///   invalid. The next [`restart`](Self::restart) takes a new baseline.
+    ///   not read for so long that it may have wrapped unnoticed. An open capture ends as
+    ///   incomplete, also in a session that is stopping. A finished segment that
+    ///   was proven before stays valid. Every later reading of
+    ///   this acquisition is an error, and the next [`restart`](Self::restart) takes a new
+    ///   baseline.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
     ) -> Result<Option<Fault>, Refused<PulseCountError>> {
         let pairing = &mut self.acquisition.evidence.pairing;
-        let Some((fault, rest)) = pairing.read_pulses(reading, &self.camera_ids)? else {
+        let Some(fault) = pairing.read_pulses(reading, &self.camera_ids)? else {
             return Ok(None);
         };
         let findings = Findings {
             faults: vec![fault],
             cuts: Vec::new(),
-            rest,
+            rest: Rest::Useless,
         };
         Ok(self.apply(findings).pop())
     }
@@ -604,7 +610,8 @@ impl<H> Selector<H> {
     /// A segment is invalid and stays so if nothing has proven it when a group comes
     /// more than [`PulseRun::longest_wait`](cam_recorder_timing::PulseRun::longest_wait)
     /// after its last one. Otherwise it could block the only recording slot for as long
-    /// as the pulses run. During a recovery or a stop, and always after
+    /// as the pulses run. This needs a group after every capture deadline, see
+    /// [`observe`](Self::observe). During a recovery or a stop, and always after
     /// [`stop_generator`](Self::stop_generator), it waits for the counts of the end
     /// instead. So always call [`end_acquisition`](Self::end_acquisition), also if they
     /// cannot be read.
@@ -716,15 +723,25 @@ impl<H> Selector<H> {
     /// Closes admission for camera tuning. The state is
     /// [`Draining`](State::Draining) until every accepted segment is written
     /// and then [`Tuning`](State::Tuning).
+    ///
+    /// A fault during tuning is treated like any other one, also a lost pulse counter and
+    /// also after the stop command: with recovery it interrupts tuning, and without
+    /// recovery it ends the session.
     pub fn begin_tuning(&mut self) -> Result<(), NotRecording> {
         if self.phase != Phase::Open {
             return Err(NotRecording);
         }
+        self.drain_for_tuning();
+        Ok(())
+    }
+
+    /// From here on the cameras may get other settings, so only a new start can serve
+    /// requests again.
+    fn drain_for_tuning(&mut self) {
         self.phase = Phase::Draining;
         self.acquisition.outdated = true;
         self.release_history();
         self.finish_draining();
-        Ok(())
     }
 
     fn finish_draining(&mut self) {
@@ -778,16 +795,19 @@ impl<H> Selector<H> {
 
     /// Ends a recovery or camera tuning. It needs a [`restart`](Self::restart) after the last
     /// change of a setting, and also if none has changed. Requests that were detected before
-    /// `now` are still refused. If tuning was interrupted by the recovery, it
-    /// goes on instead.
+    /// `now` are still refused.
+    ///
+    /// If tuning was interrupted by the recovery, it goes on instead. To end it, start
+    /// again and call this a second time, because the settings may change until then.
     ///
     /// If the acknowledgement output could not be switched back, only a recovery
     /// helps, because it proves again that the output is low.
     pub fn reopen(&mut self, now: HostNanos) -> Result<(), NotReady> {
-        let (phase, reason) = match self.phase {
-            Phase::Recovering { tuning: true } => (Phase::Draining, None),
-            Phase::Recovering { tuning: false } => (Phase::Open, Some(RejectionReason::NotArmed)),
-            Phase::Tuning => (Phase::Open, Some(RejectionReason::Tuning)),
+        // The answer to older requests, or nothing if tuning goes on.
+        let reason = match self.phase {
+            Phase::Recovering { tuning: true } => None,
+            Phase::Recovering { tuning: false } => Some(RejectionReason::NotArmed),
+            Phase::Tuning => Some(RejectionReason::Tuning),
             Phase::Open | Phase::Draining | Phase::Stopping => return Err(NotReady::NotClosed),
         };
         if self.deciding {
@@ -805,12 +825,12 @@ impl<H> Selector<H> {
         if !self.has_free_slot() {
             return Err(NotReady::NoFreeSlot);
         }
-        self.phase = phase;
         if let Some(reason) = reason {
+            self.phase = Phase::Open;
             self.opened = (now, reason);
+        } else {
+            self.drain_for_tuning();
         }
-        self.release_history();
-        self.finish_draining();
         Ok(())
     }
 }

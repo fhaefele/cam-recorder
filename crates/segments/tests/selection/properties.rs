@@ -363,6 +363,8 @@ impl Session {
                     self.reopened = now;
                     let state = self.rig.selector.state();
                     self.closed = matches!(state, State::Draining | State::Tuning);
+                    // The settings may change again.
+                    self.incidents().is_outdated = self.closed;
                     assert!(self.closed || self.rig.selector.is_eligible());
                 }
             }
@@ -638,7 +640,7 @@ impl Session {
         self.close(if self.auto_recovery {
             AfterFault::Recover
         } else {
-            AfterFault::FinishThenStop
+            AfterFault::Stop
         });
     }
 
