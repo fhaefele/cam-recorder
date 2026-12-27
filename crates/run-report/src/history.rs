@@ -419,13 +419,16 @@ impl History {
                 boundary_committed_ns,
             } => (segment, *boundary_committed_ns),
         };
-        let is_known = self.by_id.contains_key(&segment.event_id);
         let Some(accepted) = self.about(line, segment) else {
             return;
         };
-        if is_known {
+        if accepted.acceptance.is_some() {
             // Nothing is taken from a second acceptance.
             return accepted.disagrees(line, Conflict::RepeatedAcceptance, false);
+        }
+        // Another event about it can come first in a damaged log.
+        if accepted.recording.segment() != segment {
+            accepted.disagrees(line, Conflict::Acceptance, false);
         }
         let acceptance = Acceptance {
             source: Excerpt::new(request.source.as_str()),

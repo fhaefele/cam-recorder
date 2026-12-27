@@ -430,3 +430,21 @@ fn a_log_of_more_than_64_mib_is_read_to_its_end() {
     // Of each long text only the beginning is kept.
     assert!(report.text().len() < 400_000);
 }
+
+/// The log contradicts itself, but it still tells of the acceptance.
+#[test]
+fn an_acceptance_counts_although_another_event_comes_first() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.stop();
+    let accepted = run.events.iter().position(|one| one["event"] == "request");
+    let accepted = accepted.unwrap();
+    run.events.swap(accepted, accepted + 1);
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Unknown);
+    assert_eq!(states(&report), [("one", Contradictory)]);
+    let document = document(&report);
+    assert_eq!(document["summary"]["accepted_count"], json!(1));
+    assert_eq!(document["requests"][0]["accepted"], json!(true));
+    assert_eq!(document["requests"][0]["source"], json!("keyboard"));
+}
