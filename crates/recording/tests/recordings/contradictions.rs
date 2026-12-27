@@ -1104,6 +1104,27 @@ fn a_loss_of_one_camera_does_not_explain_a_jump_of_another_one() {
     assert!(!problems.iter().any(|p| p.contains(jump)), "{problems:#?}");
 }
 
+#[test]
+fn a_jump_is_reported_for_every_camera_that_has_one() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        for (camera, first) in [(CAMERA_1, 1000), (CAMERA_3, 2000)] {
+            let camera = root.at(camera);
+            let ids = [0, 1, 2, 3, 9].map(|step| first + step);
+            camera.at("observations").column("frame_id", &ids);
+            let stored = match first {
+                1000 => &ids[..],
+                _ => &[2000, 2001, 2002, 2009],
+            };
+            camera.frame_ids(stored, "sdk-dma-number");
+        }
+    });
+    let problems = copy.problems();
+    for camera in ["Camera_1", "Camera_3"] {
+        let jump = format!("{camera}: a jump in the frame numbers has no evidence of a loss");
+        assert!(problems.contains(&jump), "{problems:#?}");
+    }
+}
+
 /// The Python recorder writes every text with exactly as many bytes as it has.
 #[test]
 fn a_text_has_the_length_that_it_declares() {

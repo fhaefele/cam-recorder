@@ -15,6 +15,8 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# The licence of the HDF5 library is a BSD licence with other words.
+exceptions = [{ crate = "hdf5-metno-src", allow = ["HDF5"] }]
 unused-allowed-license = "allow"
 private = { ignore = false }
 
@@ -22,6 +24,12 @@ private = { ignore = false }
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+# The library of the camera vendor is used only in the camera process. A program
+# that needs it is named here as its only wrapper, and the recorder never is.
+deny = [
+    { crate = "basler-framegrabber" },
+    { crate = "basler-framegrabber-sys" },
+]
 
 [sources]
 unknown-registry = "deny"

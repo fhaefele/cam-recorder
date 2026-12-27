@@ -85,7 +85,8 @@ impl MessageReader {
 
 fn cut_off(error: io::Error) -> ReadError {
     match error.kind() {
-        ErrorKind::UnexpectedEof => ReadError::CutOff,
+        // The second one if the other side had not read everything.
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset => ReadError::CutOff,
         _ => ReadError::Io(error),
     }
 }

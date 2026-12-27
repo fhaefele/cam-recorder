@@ -142,7 +142,8 @@ fn without_chunk(bytes: &mut [u8], entries: &[usize], removed: usize) {
     let (Some(&first), Some(&last)) = (entries.first(), entries.last()) else {
         panic!("no entries");
     };
-    let end = last + ENTRY_BYTES;
+    // A key without a chunk follows the last entry.
+    let end = last + 2 * ENTRY_BYTES - 8;
     bytes.copy_within(entries[removed] + ENTRY_BYTES..end, entries[removed]);
     bytes[first - 24 + 6] -= 1;
 }
