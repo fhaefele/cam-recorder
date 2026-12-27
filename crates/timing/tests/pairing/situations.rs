@@ -1121,6 +1121,29 @@ fn a_reading_after_a_fault_proves_nothing_more() {
 }
 
 #[test]
+fn a_reading_has_to_be_passed_on_before_a_later_group_with_a_fault() {
+    let rig = without_readings(Rig::at(200.0, vec![Camera::steady(START + 9); 2]));
+    let mut groups = rig.groups();
+    groups[21][1].as_mut().unwrap().number += 1;
+    let before = |pulse: usize| Reading::at(pulse as i64 * 5 * MS - 1000);
+    for (is_late, proof) in [(false, SegmentProof::Proven), (true, SegmentProof::Refuted)] {
+        let mut run = rig.begin();
+        for group in &groups[..21] {
+            run.observe(group).unwrap();
+        }
+        run.read(&before(22), 22);
+        if !is_late {
+            run.read(&before(23), 23);
+        }
+        let _ = run.observe(&groups[21]).unwrap_err();
+        if is_late {
+            run.read(&before(23), 23);
+        }
+        assert_eq!(judge(START..21, &run), proof);
+    }
+}
+
+#[test]
 fn a_reading_after_a_fault_still_shows_a_wrong_counter() {
     let mut rig = Rig::at(200.0, vec![Camera::steady(31); 2]);
     let readings = (1..=20).map(|pulse| Reading::at(pulse * 5 * MS - 1000));

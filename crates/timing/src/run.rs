@@ -116,6 +116,9 @@ impl WrongBoundary {
 }
 
 /// A group that a [`PulseRun`] has taken.
+///
+/// Take it apart with `let ReceivedGroup { group, status, contradiction } = …`. Then the
+/// compiler warns if the contradiction is not used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct ReceivedGroup {
@@ -381,8 +384,9 @@ impl PulseRun {
     }
 
     /// Compares a reading of the pulse counter with the frames. Pass the readings in
-    /// the order in which they were taken. It does not matter whether groups that
-    /// were received later have already been observed.
+    /// the order in which they were taken, and each one before the groups that were received
+    /// after it. If such a group has shown a fault before the reading is passed on, the reading
+    /// proves nothing any more, and segments that it would have proven are refuted.
     ///
     /// Readings that began after the program told the generator to stop only follow the
     /// counter and are not compared. Readings after a fault prove nothing more, but can still
