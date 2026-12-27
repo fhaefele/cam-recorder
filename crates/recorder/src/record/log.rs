@@ -3,10 +3,10 @@
 use super::connected::{Result, resources};
 use crate::{RecordError, RecordProblem};
 use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos};
-use cam_recorder_camera_supervisor::{End, Exit};
+use cam_recorder_camera_supervisor::{End, Exit, Outputs};
 use cam_recorder_events::{
-    CleanupFailure, CleanupStage, ErrorType, Event, EventBody, HostNanos, LifecycleState,
-    LogStorage, Notice, RecordStatus, SessionFailure, SessionLog, ShutdownComplete,
+    AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, HostNanos,
+    LifecycleState, LogStorage, Notice, RecordStatus, SessionFailure, SessionLog, ShutdownComplete,
 };
 use cam_recorder_output::{Removal, RunDirectory};
 use cam_recorder_requests::Step;
@@ -143,11 +143,20 @@ impl<'a> Log<'a> {
     }
 
     /// The notices of the session are known only after it has given us its totals.
-    pub fn close(mut self, run: Option<RunDirectory>) -> Result<bool> {
-        let shutdown = self
-            .shutdown
-            .take()
-            .unwrap_or_else(ShutdownComplete::without_hardware);
+    pub fn close(mut self, run: Option<RunDirectory>, outputs: Outputs) -> Result<bool> {
+        let shutdown = self.shutdown.take().unwrap_or_else(|| {
+            let mut end = ShutdownComplete::without_hardware();
+            (end.summary, end.stopped.outstanding_segments) = self.status.counts_so_far();
+            end.stopped.acknowledgement_output = match outputs {
+                Outputs::Untouched => AcknowledgementOutput::NotOpened,
+                Outputs::Unknown => AcknowledgementOutput::Unknown,
+                Outputs::Safe => {
+                    end.stopped.frame_triggers_stopped = Some(true);
+                    AcknowledgementOutput::Low
+                }
+            };
+            end
+        });
         self.emit(EventBody::ShutdownComplete(shutdown));
         if let Some(error) = self.log.close(CLOSE).failure {
             return Err(resources(error));
@@ -177,4 +186,30 @@ impl EventSink for &mut Log<'_> {
     fn failure(&mut self) -> Option<String> {
         self.log.failure().map(|error| error.to_string())
     }
+}
+
+#[test]
+fn a_panic_before_the_summary_keeps_the_counts_of_the_recordings() {
+    use cam_recorder_events::{LogReader, StatusStream};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut log = Log::start(file.reopen().unwrap(), &mut status).unwrap();
+    let events = include_bytes!("../../../events/tests/session.jsonl");
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        for entry in LogReader::new(&events[..]) {
+            let event = entry.content.unwrap().into_event().unwrap();
+            log.write(&event);
+            if matches!(event.body, EventBody::WriterComplete(_)) {
+                panic!("after publication");
+            }
+        }
+    }));
+    assert!(result.is_err());
+    log.close(None, Outputs::Safe).unwrap();
+    let text = std::fs::read_to_string(file.path()).unwrap();
+    let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    assert_eq!(last["acknowledgement_output"], "low");
 }

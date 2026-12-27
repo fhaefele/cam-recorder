@@ -10,7 +10,7 @@ use crate::{
     hardware::{UNKNOWN_OUTPUTS, problem},
 };
 use cam_recorder_camera_protocol::{OpenRequest, Opened};
-use cam_recorder_camera_supervisor::{CameraProcess, Event, Supervisor};
+use cam_recorder_camera_supervisor::{CameraProcess, Event, Outputs, Supervisor};
 use cam_recorder_config::{KeyboardBinding, LoadedSession};
 use cam_recorder_events::{
     CleanupFailure, CleanupStage, ErrorType, EventBody, Notice, RecordStatus, SessionStart,
@@ -150,18 +150,44 @@ pub(crate) fn record(
     }));
     log.emit(space.event());
     let recovery = loaded.session.settings().recording.auto_recovery;
-    let capture = || capture(&mut supervisor, loaded, space, run, &controls, &mut log);
+    // Retain the last evidence across an unwind, even after capture and before
+    // the session has produced its summary.
+    let mut outputs = Outputs::Untouched;
+    let capture = || {
+        capture(
+            &mut supervisor,
+            loaded,
+            space,
+            run,
+            &controls,
+            &mut log,
+            &mut outputs,
+        )
+    };
     let result = catch_unwind(AssertUnwindSafe(capture)).unwrap_or_else(|panic| {
         let failure = super::panicked(&*panic);
         Err(RecordError::new(RecordProblem::Other, failure.to_string()))
     });
     let (run, mut finished) = match result {
         Err(mut error) => {
+            let mut warning = None;
             if let Some(end) = supervisor.settle() {
                 log.status.camera_output(&end.output.text);
-                if let Some(reason) = problem(end) {
-                    error.reason = format!("{reason}. {}", error.reason);
-                }
+                warning = problem(end);
+                outputs = if end.outputs_are_safe() {
+                    Outputs::Safe
+                } else {
+                    Outputs::Unknown
+                };
+            }
+            if outputs == Outputs::Unknown {
+                let message = warning.unwrap_or_else(|| UNKNOWN_OUTPUTS.into());
+                error.reason = format!("{message}. {}", error.reason);
+                log.emit(EventBody::CleanupFailure(CleanupFailure {
+                    stage: CleanupStage::HardwareClose,
+                    error_type: ErrorType::Hardware,
+                    message,
+                }));
             }
             log.failed(&error);
             (None, Err(error))
@@ -171,7 +197,7 @@ pub(crate) fn record(
             (report.run, finished)
         }
     };
-    match log.close(run) {
+    match log.close(run, outputs) {
         Ok(true) => {
             if let Ok(session) = &mut finished {
                 session.run_directory = None;
@@ -235,6 +261,7 @@ fn capture(
     run: RunDirectory,
     controls: &Controls<'_>,
     log: &mut Log<'_>,
+    outputs: &mut Outputs,
 ) -> Result<Report> {
     controls.check()?;
     let mut process = supervisor.start().map_err(hardware)?;
@@ -242,6 +269,7 @@ fn capture(
     process
         .open(OpenRequest::from(loaded.session.settings()))
         .map_err(hardware)?;
+    *outputs = Outputs::Unknown;
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
     let opened = match wait_for_cameras(&mut process, controls) {
@@ -252,7 +280,9 @@ fn capture(
             if error.problem == RecordProblem::Interrupted {
                 log.status.camera_output(&process.output().text);
             } else {
-                log.end(&process.finish());
+                let end = process.finish();
+                *outputs = end.outputs;
+                log.end(&end);
             }
             return Err(error);
         }
@@ -266,7 +296,9 @@ fn capture(
     } = match ready {
         Ok(ready) => ready,
         Err(error) => {
-            log.end(&process.finish());
+            let end = process.finish();
+            *outputs = end.outputs;
+            log.end(&end);
             return Err(error);
         }
     };
@@ -289,6 +321,7 @@ fn capture(
         }
     };
     let ended = session.capture(process, &controls.inputs);
+    *outputs = ended.process.outputs;
     let cleanup = supervisor.settle();
     // The operator may need to switch something off even while writers are stuck.
     if let Some(message) = cleanup.and_then(problem) {

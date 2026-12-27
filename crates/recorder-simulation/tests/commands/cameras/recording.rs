@@ -797,3 +797,53 @@ fn an_unresponsive_keyboard_fails_before_pulses_and_closes_the_cameras() {
     );
     assert!(rig.board().closed && !rig.board().has_begun(Step::StartTriggers));
 }
+
+#[test]
+fn an_interrupted_open_logs_the_cleanup_even_when_it_failed() {
+    for fail in [true, false] {
+        let mut rig = Rig::recording();
+        rig.script
+            .faults
+            .push(PlannedFault::new(Step::Open, Fault::Hang));
+        if fail {
+            rig.script.faults.push(PlannedFault::new(
+                Step::CleanUp,
+                Fault::Fail("cleanup failed".into()),
+            ));
+        }
+        let child = rig.start();
+        rig.wait_on_board(|board| board.has_begun(Step::Open));
+        signal(&child, Signal::INT);
+        assert_eq!(end_of(child).code(), Some(130));
+        let log = rig.log();
+        let end = one(&log, "shutdown-complete");
+        if fail {
+            assert_eq!(end["acknowledgement_output"], "unknown");
+            assert!(end["frame_triggers_stopped"].is_null());
+            assert!(
+                one(&log, "cleanup-failure")
+                    .to_string()
+                    .contains("cleanup failed")
+            );
+            assert_ne!(rig.inspect()["outcome"], "complete");
+        } else {
+            assert_eq!(end["acknowledgement_output"], "low");
+            assert_eq!(end["frame_triggers_stopped"], true);
+        }
+    }
+}
+
+#[test]
+fn a_crash_while_opening_logs_the_state_after_cleanup() {
+    let mut rig = Rig::recording();
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::Open, Fault::Crash));
+    rig.finish(rig.start(), 3);
+    let log = rig.log();
+    assert_eq!(
+        one(&log, "shutdown-complete")["acknowledgement_output"],
+        "low"
+    );
+    assert_ne!(rig.inspect()["outcome"], "complete");
+}

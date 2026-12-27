@@ -184,6 +184,18 @@ impl RecordStatus {
         }
     }
 
+    /// Counts from the events seen so far, for a session that lost its own summary.
+    /// Recordings without a result also count as publication failures.
+    pub fn counts_so_far(&self) -> (RecordingSummary, u64) {
+        let missing = self
+            .session
+            .recordings()
+            .iter()
+            .filter(|(_, result)| result.is_none())
+            .count();
+        (self.session.counts(), missing as u64)
+    }
+
     /// Reports a session that stopped without an error, and returns its outcome.
     ///
     /// The events have to prove that. It is a failure if they do not end with
