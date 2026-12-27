@@ -43,8 +43,9 @@ const NAMED_RECORDINGS: usize = 10;
 ///
 /// Whatever the outcome, stderr gets one account at the end: why the session
 /// failed, which recordings are not valid, and that a part of stdout was lost.
-/// If stderr did not take all of that, the last event for a client says so. If both are
-/// lost, only the exit code and the session log are left.
+/// If stderr did not take every message until the last event for a client, that
+/// event says so. If both are lost, only the exit code and the session log are
+/// left.
 pub struct RecordStatus {
     /// First, so that it is dropped before the stream that it needs.
     panics: Option<PanicReports>,
@@ -194,12 +195,8 @@ impl RecordStatus {
     pub fn finished(&mut self, run_directory: Option<&str>, artifact_paths: &[String]) -> Outcome {
         let summary = match self.proven_summary(run_directory, artifact_paths) {
             Ok(summary) => summary,
-            Err(reason) => {
-                return self.failed(&Failure::new(
-                    Outcome::RecordingFailed,
-                    "Recording failed",
-                    reason,
-                ));
+            Err((outcome, reason)) => {
+                return self.failed(&Failure::new(outcome, "Recording failed", reason));
             }
         };
         let outcome = Outcome::of_session(&summary);
@@ -225,10 +222,20 @@ impl RecordStatus {
         &self,
         run_directory: Option<&str>,
         artifact_paths: &[String],
-    ) -> Result<RecordingSummary, String> {
+    ) -> Result<RecordingSummary, (Outcome, String)> {
         if let Some(trouble) = self.session.reported_trouble() {
-            return Err(trouble.into());
+            return Err((trouble.outcome, trouble.reason.clone()));
         }
+        self.agreed_summary(run_directory, artifact_paths)
+            .map_err(|reason| (Outcome::RecordingFailed, reason))
+    }
+
+    /// The totals, if the events and the arguments of `finished` agree.
+    fn agreed_summary(
+        &self,
+        run_directory: Option<&str>,
+        artifact_paths: &[String],
+    ) -> Result<RecordingSummary, String> {
         let summary = match self.session.end() {
             SessionEnd::Stopped(summary) => summary,
             SessionEnd::Unknown(UnknownEnd::NoShutdown) => {

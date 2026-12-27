@@ -1,6 +1,6 @@
 use super::{
     reader::{Decoded, Entry},
-    trouble::Troubles,
+    trouble::{Trouble, Troubles},
 };
 use crate::{
     AcknowledgementPhase, ConfigurationApplied, Decision, Event, EventBody, EventId, FrameLoss,
@@ -34,9 +34,9 @@ pub enum SessionEnd {
     /// - The paths of all recordings begin with the same directory in the same
     ///   words, and no two have the same name. An incomplete recording has the
     ///   reserved path with `.incomplete` before the extension, which no
-    ///   reserved path has. A capture is not valid if it has losses, if the
-    ///   cameras have different numbers of frames, if a fault names it or if
-    ///   its acknowledgement failed.
+    ///   reserved path has. A capture is not valid if it has losses, if a
+    ///   camera has no frames or another number of them than the others, if a
+    ///   fault names it or if its acknowledgement failed.
     /// - A finished recording has the path that was reserved for it and is
     ///   valid exactly if its capture was. No event changes that verdict, or
     ///   the result of a recording that has a file.
@@ -282,7 +282,7 @@ impl Session {
     }
 
     /// See [`LogReader::reported_trouble`](super::LogReader::reported_trouble).
-    pub(crate) fn reported_trouble(&self) -> Option<&str> {
+    pub(crate) fn reported_trouble(&self) -> Option<&Trouble> {
         self.troubles.first()
     }
 
@@ -324,6 +324,8 @@ struct Run {
     acquisition: NonZeroU64,
     /// There was a `startup` in this acquisition.
     acquisition_started: bool,
+    /// From the last `startup`, if there was one.
+    cameras: Option<u64>,
     newest_revision: u64,
     rejected: u64,
     /// The directory of the recordings, exactly as the first one spells it.
@@ -337,6 +339,8 @@ struct Recording {
     segment: SegmentRef,
     /// Some event spoke against it. Then it is never called valid.
     is_doubtful: bool,
+    /// The capture is complete, with whatever frames.
+    is_captured: bool,
     /// Whether the capture was valid, as soon as that was decided.
     capture_valid: Option<bool>,
     /// The recorder can try again after a failure, so the last one counts.
@@ -373,6 +377,7 @@ impl Run {
             run_id: None,
             acquisition: NonZeroU64::MIN,
             acquisition_started: false,
+            cameras: None,
             newest_revision: 0,
             rejected: 0,
             recordings_directory: None,
@@ -431,8 +436,9 @@ impl Run {
             }
             _ => {
                 if let Some(segment) = body.segment() {
+                    let cameras = self.cameras;
                     let (recording, known) = self.recording(segment);
-                    known.and(recording.observe(body))?;
+                    known.and(recording.observe(body, cameras))?;
                 }
             }
         }
@@ -454,6 +460,7 @@ impl Run {
 
     fn start_acquisition(&mut self, startup: &Startup) -> Result<(), Conflict> {
         let is_running = mem::replace(&mut self.acquisition_started, true);
+        self.cameras = Some(startup.camera_count);
         self.has_directory(&startup.run_directory)?;
         self.contains(&startup.effective_configuration_path)?;
         agree(
@@ -593,12 +600,14 @@ impl Recording {
             number,
             segment: segment.clone(),
             is_doubtful: false,
+            is_captured: false,
             capture_valid: None,
             result: None,
         }
     }
 
-    fn observe(&mut self, body: &EventBody) -> Result<(), Conflict> {
+    /// `cameras` is their number, if it is known.
+    fn observe(&mut self, body: &EventBody, cameras: Option<u64>) -> Result<(), Conflict> {
         let reserved = self.segment.event_id.as_str();
         let is_incomplete = |path: &str| {
             let (stem, extension) = split_extension(reserved);
@@ -613,9 +622,13 @@ impl Recording {
             }
             EventBody::IntegrityFault(_) => self.refute_if(true)?,
             EventBody::CaptureComplete(capture) => {
-                let mut counts = capture.frame_counts.values();
-                let first = counts.next();
-                self.refute_if(counts.any(|count| Some(count) != first))?;
+                self.is_captured = true;
+                let counts = &capture.frame_counts;
+                let first = counts.values().next().copied().unwrap_or(0);
+                let is_whole = first > 0
+                    && counts.values().all(|&count| count == first)
+                    && cameras.is_none_or(|cameras| cameras == counts.len() as u64);
+                self.refute_if(!is_whole)?;
             }
             EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) => {
                 let without_loss = summary.losses.is_empty() && summary.losses_omitted == 0;
@@ -629,6 +642,7 @@ impl Recording {
                 if !has_path {
                     self.doubt();
                 }
+                self.is_open()?;
                 agree(has_path, Conflict::RecordingPath)?;
             }
             EventBody::WriterComplete(complete) => {
@@ -644,13 +658,15 @@ impl Recording {
                     RecordingResult::Valid
                 });
                 agree(has_path, Conflict::RecordingPath)?;
-                agree(self.capture_valid == Some(valid), Conflict::Verdict)?;
+                let is_judged = self.is_captured && self.capture_valid == Some(valid);
+                agree(is_judged, Conflict::Verdict)?;
                 settled?;
             }
             EventBody::WriterFailure(_) => self.settle(RecordingResult::Failed)?,
             EventBody::SegmentIncompleteQueued(queued) => {
                 let has_path = is_incomplete(&queued.path);
                 self.doubt();
+                self.is_open()?;
                 agree(has_path, Conflict::RecordingPath)?;
             }
             EventBody::SegmentIncomplete(incomplete) => {
@@ -683,14 +699,21 @@ impl Recording {
     }
 
     fn settle(&mut self, result: RecordingResult) -> Result<(), Conflict> {
-        let may_change = matches!(self.result, None | Some(RecordingResult::Failed));
-        if may_change || self.result == Some(result) {
+        if self.result != Some(result) {
+            self.is_open()?;
             self.result = Some(result);
-            Ok(())
-        } else {
-            self.doubt();
-            Err(Conflict::Result)
         }
+        Ok(())
+    }
+
+    /// Whether its file can still be written. After a failure it can, but an
+    /// event that wants to write a stored one speaks against it.
+    fn is_open(&mut self) -> Result<(), Conflict> {
+        if matches!(self.result, None | Some(RecordingResult::Failed)) {
+            return Ok(());
+        }
+        self.doubt();
+        Err(Conflict::Result)
     }
 }
 

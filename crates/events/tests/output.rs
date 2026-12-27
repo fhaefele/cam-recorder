@@ -1,10 +1,11 @@
 mod common;
 
 use cam_recorder_events::{
-    AcknowledgementOutput, CleanupFailure, CleanupStage, ColorChoice, Diagnostic, ErrorType, Event,
-    EventBody, EventRenderer, Failure, Fault, FaultEvidence, IntegrityFault, LogReader, Outcome,
-    RecordStatus, RecordingSummary, SegmentRef, SessionEnd, ShutdownRequested, StatusStream,
-    StopReason, Stopped, Style, Validity, deliver_failure, deliver_report, usage_error_event,
+    AcknowledgementOutput, CleanupFailure, CleanupStage, ColorChoice, Diagnostic, DrainReason,
+    ErrorType, Event, EventBody, EventRenderer, Failure, Fault, FaultEvidence, IntegrityFault,
+    LogReader, Outcome, RecordStatus, RecordingSummary, SegmentRef, SessionEnd, SessionFailure,
+    ShutdownRequested, StatusStream, StopReason, Stopped, Style, Validity, deliver_failure,
+    deliver_report, usage_error_event,
 };
 use common::{SESSION, event, events};
 use serde_json::{Value, json};
@@ -202,7 +203,12 @@ fn log_with(results: &[&str]) -> String {
             "not stored" => ("clip-000004", &["writer-failure"], "publication_failures"),
             _ => ("clip-000001", &[], "publication_failures"),
         };
-        for name in [&["request"], names].concat() {
+        lines.push(adapted(&example("request", template), template, number));
+        if names.contains(&"writer-complete") {
+            let captured = example("capture-complete", "clip-000001");
+            lines.push(adapted(&captured, "clip-000001", number));
+        }
+        for name in names {
             lines.push(adapted(&example(name, template), template, number));
         }
         summary[count] = json!(summary[count].as_u64().unwrap() + 1);
@@ -475,7 +481,7 @@ fn a_session_that_its_events_do_not_confirm_has_failed() {
             let (output, errors) = show(status, |status| {
                 show_all(status, &events);
                 let paths: Vec<_> = paths.iter().map(|&path| path.into()).collect();
-                assert_eq!(status.finished(directory, &paths), Outcome::RecordingFailed);
+                assert_eq!(status.finished(directory, &paths).exit_code(), 1);
             });
             let line = errors.lines().next().unwrap();
             assert!(line.starts_with("Recording failed: the session "), "{line}");
@@ -509,7 +515,7 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
         let trouble = reader.reported_trouble();
         assert_eq!(outcome == Outcome::Ok, trouble.is_none());
         assert!(errors.contains(trouble.unwrap_or_default()), "{errors}");
-        trouble.map(str::to_owned)
+        trouble.map(|trouble| (outcome, trouble.to_owned()))
     };
     let with = |added: &[EventBody]| {
         let mut events = session.clone();
@@ -520,9 +526,10 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
         events.splice(last..last, added);
         judge(&events, Some(RUN), &[clip(1)])
     };
-    let is_told = |trouble: Option<String>, part: &str| {
-        let trouble = trouble.expect(part);
+    let is_told = |trouble: Option<(Outcome, String)>, part: &str| {
+        let (outcome, trouble) = trouble.expect(part);
         assert!(trouble.contains(part), "{trouble}");
+        outcome
     };
 
     let body = |name: &str| event(name).body;
@@ -554,7 +561,24 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
         facts.observation_losses = losses;
         EventBody::AcquisitionStopped(facts)
     };
-    let cancelled = body("recovery-cancelled");
+    let lost = example("frame-loss", "\"phase\":\"observed\"");
+    let lost = common::events(&format!("{lost}\n")).remove(0).body;
+    let cancelled_by = |reason| {
+        let EventBody::RecoveryCancelled(mut facts) = body("recovery-cancelled") else {
+            unreachable!()
+        };
+        facts.reason = reason;
+        EventBody::RecoveryCancelled(facts)
+    };
+    let cancelled = cancelled_by(StopReason::CtrlC);
+    let started = body("recovery-started");
+    let drained = adapted(&example("publication-drained", ""), "clip-000002", 1);
+    let drained = common::events(&format!("{drained}\n")).remove(0).body;
+    let EventBody::PublicationDrained(mut facts) = drained else {
+        unreachable!()
+    };
+    facts.reason = DrainReason::WriterFailure;
+    let drained_by_failure = EventBody::PublicationDrained(facts);
     for (added, part) in [
         (&[body("failure")][..], "with an error: HDF5 publication"),
         (&[body("recovery-failed")], "with an error: acquisition"),
@@ -569,6 +593,30 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
         (&[body("recovery-started")], "did not recover"),
         (&[body("recovery-complete"), fault.clone()], "no frame"),
         (&[acquisition(&[], 2)], "frames were lost"),
+        (slice::from_ref(&lost), "a frame was lost"),
+        (&[body("recovery-complete"), lost.clone()], "a frame"),
+        // Only an operator can want the session to end like that.
+        (
+            &[started.clone(), cancelled_by(StopReason::IntegrityFault)],
+            "did not recover",
+        ),
+        (
+            &[
+                started.clone(),
+                cancelled_by(StopReason::Other("no time".into())),
+            ],
+            "did not recover",
+        ),
+        (
+            &[cancelled_by(StopReason::WriterFailure), fault.clone()],
+            "no frame",
+        ),
+        (&[cancelled.clone(), started.clone()], "did not recover"),
+        // Every step of a recovery says that one is needed.
+        (&[body("recovery-retry")], "did not recover"),
+        (&[body("recovery-acquisition-stopped")], "did not recover"),
+        (&[body("recovery-history-ready")], "did not recover"),
+        (&[drained_by_failure], "a recording could not"),
         (&[acquisition(&["no frame"], 0)], "no frame"),
         (&[stop(StopReason::WriterFailure)], "a recording could not"),
         (&[stop(StopReason::LogFailure)], "its log could not"),
@@ -580,19 +628,51 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
     for added in [
         &[cleanup(CleanupStage::TerminalRestore)][..],
         &[
+            lost.clone(),
             fault.clone(),
-            body("recovery-started"),
+            started.clone(),
             acquisition(&["no frame"], 1),
+            body("recovery-acquisition-stopped"),
+            body("recovery-retry"),
+            body("recovery-history-ready"),
             body("recovery-complete"),
             acquisition(&[], 0),
         ],
         &[fault.clone(), cancelled.clone()],
-        &[cancelled, fault],
+        &[cancelled_by(StopReason::Sigterm), lost, fault.clone()],
+        &[started.clone(), cancelled_by(StopReason::Sighup)],
+        &[started, cancelled_by(StopReason::TerminalClosed)],
+        &[cancelled, fault.clone()],
         &[stop(StopReason::CtrlC)],
         &[stop(StopReason::Other("tests are over".into()))],
         &[body("preview-failure"), body("tuning-operation-failed")],
     ] {
         assert_eq!(with(added), None);
+    }
+
+    let failure = |error_type| {
+        EventBody::Failure(SessionFailure {
+            error_type,
+            message: "it broke".into(),
+            diagnostic: None,
+        })
+    };
+    // The code is that of a session that ends with such an error.
+    for (trouble, outcome) in [
+        (fault, Outcome::AcquisitionFailed),
+        (body("recovery-failed"), Outcome::AcquisitionFailed),
+        (stop(StopReason::WriterFailure), Outcome::PublicationFailed),
+        (stop(StopReason::LogFailure), Outcome::RecordingFailed),
+        (body("failure"), Outcome::PublicationFailed),
+        (failure(ErrorType::Acquisition), Outcome::AcquisitionFailed),
+        (failure(ErrorType::Resources), Outcome::ResourcesUnavailable),
+        (failure(ErrorType::Internal), Outcome::RecordingFailed),
+        (
+            cleanup(CleanupStage::HardwareClose),
+            Outcome::RecordingFailed,
+        ),
+    ] {
+        assert_eq!(is_told(with(&[trouble]), ""), outcome);
     }
 
     let ended = |results: &[&str], output, triggers, outstanding| {
@@ -659,7 +739,7 @@ fn a_running_session_is_judged_like_its_log() {
 fn totals(events: &[Event]) -> (Value, String) {
     let (output, errors) = show(RecordStatus::json, |status| {
         show_all(status, events);
-        assert_eq!(status.finished(Some(RUN), &[]), Outcome::RecordingFailed);
+        assert_eq!(status.finished(Some(RUN), &[]).exit_code(), 1);
     });
     let last = json_lines(&output).pop().unwrap();
     (last["summary"].clone(), errors)
@@ -721,6 +801,7 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
     let other_path = changed(complete.clone(), "path", json!(clip(1)));
     let other_acquisition = changed(complete, "capture_acquisition_index", json!(2));
     let captured = about("capture-complete", "clip-000001");
+    let counted = |counts| changed(captured.clone(), "frame_counts", counts);
     let queued = about("segment-incomplete-queued", "clip-000003");
     let other_start = changed(about("writer-start", "clip-000001"), "path", json!(clip(1)));
     // Without the summary, only the acknowledgement speaks against the recording.
@@ -733,19 +814,28 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
     let after = session.len() - 1;
     let both = [after - 1, after];
     let anywhere = [after - 2, after - 1, after];
-    let cases: [(&Vec<Event>, Value, &[usize]); 14] = [
+    let cases: [(&Vec<Event>, Value, &[usize]); 18] = [
         // Two requests for one file.
         (&session, about("request", "clip-000001"), &anywhere),
         (&session, about("integrity-fault", "clip-000003"), &anywhere),
         (
             &session,
-            changed(
-                captured,
-                "frame_counts",
-                json!({"SYN-LEFT": 200, "SYN-RIGHT": 199}),
-            ),
+            counted(json!({"SYN-LEFT": 200, "SYN-RIGHT": 199})),
             &anywhere,
         ),
+        (
+            &session,
+            counted(json!({"SYN-LEFT": 0, "SYN-RIGHT": 0})),
+            &anywhere,
+        ),
+        // Every camera has frames.
+        (&session, counted(json!({"SYN-LEFT": 200})), &anywhere),
+        (
+            &session,
+            counted(json!({"SYN-LEFT": 200, "SYN-RIGHT": 200, "SYN-TOP": 200})),
+            &anywhere,
+        ),
+        (&session, counted(json!({})), &anywhere),
         (&session, queued, &anywhere),
         (&session, other_start, &anywhere),
         (&session, other_acquisition, &both),
@@ -873,7 +963,7 @@ fn stop_with(output: StatusStream) -> Duration {
     }
     // That is not one session.
     let outcome = status.finished(None, &[]);
-    assert_eq!(outcome, Outcome::RecordingFailed);
+    assert_eq!(outcome.exit_code(), 1);
     let started = Instant::now();
     status.close();
     started.elapsed()

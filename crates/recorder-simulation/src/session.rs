@@ -254,9 +254,12 @@ fn accept(
             boundary_committed_ns: now,
         },
     })))?;
+    let window = &recording.window;
+    let frames = u64::from(window.pre_trigger_frames()) + u64::from(window.post_trigger_frames());
+    let cameras = settings.cameras.keys();
     reporter.emit(EventBody::CaptureComplete(CaptureComplete {
         segment: segment.clone(),
-        frame_counts: Default::default(),
+        frame_counts: cameras.map(|name| (name.to_string(), frames)).collect(),
     }))
 }
 

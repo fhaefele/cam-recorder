@@ -202,16 +202,18 @@ impl<R: BufRead> LogReader<R> {
     ///
     /// - `failure` or `recovery-failed`
     /// - `cleanup-failure`, except for the terminal
-    /// - a fault, lost frames or a recovery without a later `recovery-complete` or
-    ///   `recovery-cancelled`
-    /// - a stop because a recording or the log could not be written
+    /// - a fault, a lost frame or a recovery, until a later `recovery-complete` or
+    ///   until the operator cancels the recovery
+    /// - a stop because a recording or the log could not be written, or an end of
+    ///   the capture for that reason
     /// - `shutdown-complete` with Frame Triggers that did not certainly stop, an
     ///   acknowledgement output that is not low, or outstanding segments. Both
     ///   states may only be unknown if no camera was opened.
     ///
     /// The recordings are not looked at. Their results are in the summary.
     pub fn reported_trouble(&self) -> Option<&str> {
-        self.session.reported_trouble()
+        let trouble = self.session.reported_trouble()?;
+        Some(&trouble.reason)
     }
 
     /// Nothing at the end of the input.

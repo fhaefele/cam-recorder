@@ -62,9 +62,12 @@ fn shutdown_cannot_erase_recorded_rejections() {
     let SessionEnd::Unknown(reason) = end_of(log) else {
         panic!("two requests were rejected")
     };
+    let line = line_of("shutdown-complete/0") + 1;
     assert_eq!(
         reason.to_string(),
-        "line 71 of the log counts 0 rejected requests, but the lines before it have 2"
+        format!(
+            "line {line} of the log counts 0 rejected requests, but the lines before it have 2"
+        )
     );
 }
 
@@ -235,7 +238,8 @@ fn a_stored_recording_cannot_get_another_verdict_or_result() {
         later["acquisition_index"] = events[last]["acquisition_index"].clone();
         match place {
             "frame-loss/0" => later["valid"] = json!(false),
-            "segment-incomplete/0" => {
+            "writer-start/0" => later["path"] = stored["path"].clone(),
+            "segment-incomplete/0" | "segment-incomplete-queued/0" => {
                 let path = stored["path"].as_str().unwrap();
                 later["path"] = path.replace(".h5", ".incomplete.h5").into();
             }
@@ -252,9 +256,30 @@ fn a_stored_recording_cannot_get_another_verdict_or_result() {
         ("frame-loss/0", "saved_invalid", Conflict::Verdict),
         ("segment-incomplete/0", "incomplete", Conflict::Result),
         ("writer-failure/0", "publication_failures", Conflict::Result),
+        // It is stored, so nothing can still be on its way.
+        (
+            "segment-incomplete-queued/0",
+            "saved_invalid",
+            Conflict::Result,
+        ),
+        ("writer-start/0", "saved_invalid", Conflict::Result),
     ] {
         let end = end_with(place, counted_as);
         assert_eq!(end, contradiction(last + 1, conflict), "{place}");
+    }
+}
+
+/// Each of them says something that a stored recording needs.
+#[test]
+fn a_stored_recording_was_captured_and_judged() {
+    let stored = line_of("writer-complete/0");
+    for missing in ["capture-complete/0", "frame-loss/0"] {
+        let mut events = example();
+        let removed = events.remove(line_of(missing));
+        assert_eq!(removed["event_id"], events[stored - 1]["event_id"]);
+        // One line less, but lines count from 1.
+        let expected = contradiction(stored, Conflict::Verdict);
+        assert_eq!(end_of_events(&events), expected, "{missing}");
     }
 }
 
@@ -550,6 +575,7 @@ impl Recorder {
                 } else {
                     json!("frames lost")
                 };
+                self.emit_for(&recording, "capture-complete", json!({}));
                 self.emit_for(
                     &recording,
                     "frame-loss",
