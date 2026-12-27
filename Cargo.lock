@@ -389,6 +389,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-session"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-camera-protocol",
+ "cam-recorder-camera-supervisor",
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-images",
+ "cam-recorder-model",
+ "cam-recorder-output",
+ "cam-recorder-recording",
+ "cam-recorder-requests",
+ "cam-recorder-run-report",
+ "cam-recorder-segments",
+ "cam-recorder-timing",
+ "cam-recorder-writer",
+ "proptest",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-session-file"
 version = "1.0.0-dev"
 dependencies = [

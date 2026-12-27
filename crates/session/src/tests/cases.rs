@@ -1,0 +1,384 @@
+//! Single cases that depend on the order of events.
+
+use std::path::Path;
+
+use cam_recorder_events::{Decision, EventBody, RejectionReason};
+use cam_recorder_run_report::Outcome as RunOutcome;
+
+use super::{
+    bench::{DiskTurn, Done, Fate, Story, play},
+    camera::Trouble,
+    random::check,
+};
+
+fn rejections(done: &Done) -> Vec<RejectionReason> {
+    let decisions = done.events.iter().filter_map(|event| match &event.body {
+        EventBody::Request(request) => Some(&request.decision),
+        _ => None,
+    });
+    let reasons = decisions.filter_map(|decision| match decision {
+        Decision::Rejected { reason, .. } => Some(reason.clone()),
+        Decision::Accepted { .. } => None,
+    });
+    reasons.collect()
+}
+
+fn time_of(done: &Done, name: &str) -> u64 {
+    let mut events = done.events.iter();
+    let event = events.find(|event| event.body.name() == name);
+    event
+        .unwrap_or_else(|| panic!("no {name}\n{}", done.log()))
+        .monotonic_ns
+        .0
+}
+
+/// The capture is too short for the running comparison, so the counts of the end show it.
+#[test]
+fn half_the_rate_is_found_after_3_and_after_7_pulses() {
+    for pulses in [3, 7] {
+        let done = play(&Story {
+            stop_ms: 12 + 5 * (pulses - 1) + 2,
+            troubles: [0, 1]
+                .map(|camera| Trouble::HalfRate { camera, pulse: 2 })
+                .into(),
+            ..Story::default()
+        });
+        let problem = done.outcome.problem.as_ref().unwrap();
+        let advice = "Use a shorter exposure or a lower rate.";
+        assert!(problem.message.contains(advice), "{}", problem.message);
+        assert_eq!(done.report.outcome(), RunOutcome::Explained);
+    }
+}
+
+#[test]
+fn counts_that_are_not_final_before_the_first_pulse_cost_one_more_start() {
+    let story = |starts| Story {
+        requests_ms: vec![900],
+        stop_ms: 1200,
+        troubles: vec![Trouble::UnsettledStart { starts }],
+        ..Story::default()
+    };
+    let done = play(&story(1));
+    assert_eq!(done.outcome.problem, None);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    assert_eq!(done.outcome.notices.len(), 1);
+    assert_eq!(done.report.outcome(), RunOutcome::Complete);
+
+    let done = play(&story(2));
+    assert!(done.outcome.problem.is_some());
+    assert_eq!(done.outcome.summary.accepted(), 0);
+}
+
+/// Case d of the second review of #41, for the name of a file.
+#[test]
+fn a_disk_that_does_not_find_a_name_prevents_no_stop() {
+    let done = play(&Story {
+        requests_ms: vec![400, 1700],
+        stop_ms: 1800,
+        disk_hangs_ms: Some(300),
+        ..Story::default()
+    });
+    let unavailable = RejectionReason::FilenameUnavailable;
+    let expected = [unavailable, RejectionReason::ShuttingDown];
+    assert_eq!(rejections(&done), expected);
+    assert_eq!(done.count("acknowledgement"), 0);
+    // The cameras are closed although the disk still hangs.
+    let stop = time_of(&done, "shutdown-requested");
+    assert!(time_of(&done, "acquisition-stopped") < stop + 50_000_000);
+}
+
+/// Case d of the second review of #41, for the publication.
+#[test]
+fn a_disk_that_does_not_finish_a_recording_prevents_no_stop() {
+    let done = play(&Story {
+        requests_ms: vec![400],
+        stop_ms: 460,
+        disk_hangs_ms: Some(445),
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.summary.publication_failures, 1);
+    assert_eq!(done.outcome.unfinished.len(), 1);
+    let stop = time_of(&done, "shutdown-requested");
+    assert!(time_of(&done, "acquisition-stopped") < stop + 50_000_000);
+    let monitored = done.events.last().unwrap();
+    assert_eq!(monitored.body.name(), "shutdown-complete");
+}
+
+#[test]
+fn a_thread_that_panics_while_it_writes_loses_only_its_own_recording() {
+    let turn = DiskTurn::PROMPT;
+    let done = play(&Story {
+        requests_ms: vec![400, 460],
+        // The name and the file of the first recording, and then those of the second one.
+        disk: vec![
+            turn,
+            DiskTurn {
+                before_ms: 90,
+                fate: Fate::Panics,
+                ..turn
+            },
+            turn,
+            turn,
+            turn,
+        ],
+        ..Story::default()
+    });
+    let summary = done.outcome.summary;
+    assert_eq!(
+        (summary.saved_valid, summary.publication_failures),
+        (1, 1),
+        "{}",
+        done.log()
+    );
+    assert_eq!(done.usage.retained, 0);
+    let told = done
+        .outcome
+        .notices
+        .iter()
+        .any(|one| one.contains("a synthetic mistake"));
+    assert!(told, "{:?}", done.outcome.notices);
+}
+
+#[test]
+fn a_log_that_cannot_be_written_ends_the_session_and_keeps_the_recording() {
+    let done = play(&Story {
+        requests_ms: vec![400],
+        stop_ms: 5000,
+        log_fails_ms: Some(410),
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    let problem = done.outcome.problem.unwrap();
+    assert!(
+        problem.message.contains("session log"),
+        "{}",
+        problem.message
+    );
+}
+
+/// The writer is slow, so the fault comes while it already has the permission to publish.
+#[test]
+fn a_fault_after_the_proof_leaves_a_recording_valid() {
+    let done = play(&Story {
+        requests_ms: vec![400],
+        stop_ms: 3000,
+        troubles: vec![Trouble::Silent {
+            camera: 0,
+            pulse: 190,
+        }],
+        disk: vec![DiskTurn {
+            before_ms: 200,
+            ..DiskTurn::PROMPT
+        }],
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    assert!(done.outcome.problem.is_some());
+    assert_eq!(done.report.outcome(), RunOutcome::Explained);
+}
+
+/// Nobody knows of a loss that the board counts before it is asked again.
+#[test]
+fn a_recording_waits_for_a_counter_report_from_after_its_last_image() {
+    let done = play(&Story {
+        requests_ms: vec![410],
+        stop_ms: 3000,
+        report_every_us: 300_000,
+        troubles: vec![Trouble::BoardLoss { camera: 1, ms: 415 }],
+        ..Story::default()
+    });
+    let summary = done.outcome.summary;
+    assert_eq!(
+        (summary.accepted(), summary.saved_valid),
+        (1, 0),
+        "{}",
+        done.log()
+    );
+    assert_eq!(done.report.outcome(), RunOutcome::Explained);
+}
+
+/// The file is written, and its writer is only slow to publish it.
+#[test]
+fn a_fault_takes_back_a_permission_that_the_writer_has_not_used() {
+    let story = |accused_ms| Story {
+        requests_ms: vec![400],
+        stop_ms: 3000,
+        report_every_us: 100_000,
+        // The name, the file, and then the publication.
+        disk: vec![
+            DiskTurn::PROMPT,
+            DiskTurn::PROMPT,
+            DiskTurn {
+                before_ms: 300,
+                ..DiskTurn::PROMPT
+            },
+        ],
+        accused_ms: Some(accused_ms),
+        ..Story::default()
+    };
+    // It has the permission from about 510 ms on, and uses it 300 ms later.
+    let done = play(&story(650));
+    let summary = done.outcome.summary;
+    assert_eq!(
+        (summary.saved_valid, summary.saved_invalid),
+        (0, 1),
+        "{}",
+        done.log()
+    );
+    assert_eq!(done.report.outcome(), RunOutcome::Explained);
+    assert_eq!(done.usage.retained, 0);
+
+    let done = play(&story(1000));
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+}
+
+/// Then nobody knows what the board has counted in the meantime.
+#[test]
+fn a_recording_is_not_valid_if_the_camera_process_ends_before_the_next_counter_report() {
+    let story = |troubles| Story {
+        requests_ms: vec![410],
+        stop_ms: 3000,
+        report_every_us: 300_000,
+        troubles,
+        ..Story::default()
+    };
+    let loss = Trouble::BoardLoss { camera: 1, ms: 415 };
+    for troubles in [
+        vec![Trouble::Dies { ms: 570 }],
+        vec![loss, Trouble::Dies { ms: 570 }],
+    ] {
+        let done = play(&story(troubles));
+        let summary = done.outcome.summary;
+        let counts = (summary.accepted(), summary.saved_valid);
+        assert_eq!(counts, (1, 0), "{}", done.log());
+        assert!(done.count("capture-complete") == 1 && done.count("integrity-fault") > 0);
+    }
+    // The report at 600 ms has come in time.
+    let done = play(&story(vec![Trouble::Dies { ms: 700 }]));
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+}
+
+/// Nobody else says that no more readings come. The camera process can hang in one.
+#[test]
+fn counters_that_are_not_read_any_more_end_the_session() {
+    for (trouble, name, saved_valid) in [
+        // The counts of the end still prove the recording.
+        (Trouble::NoPulseReadings { ms: 300 }, "the pulse counter", 1),
+        (
+            Trouble::NoReports { ms: 300 },
+            "the counters of the board",
+            0,
+        ),
+    ] {
+        let done = play(&Story {
+            requests_ms: vec![400],
+            stop_ms: 5000,
+            troubles: vec![trouble],
+            ..Story::default()
+        });
+        let summary = done.outcome.summary;
+        assert_eq!(summary.saved_valid, saved_valid, "{}", done.log());
+        let problem = done.outcome.problem.as_ref().unwrap();
+        assert!(problem.message.starts_with(name), "{}", problem.message);
+        let started = done.events[0].monotonic_ns.0;
+        assert!(time_of(&done, "shutdown-requested") < started + 1_500_000_000);
+    }
+}
+
+/// The writer has the permission, but the disk hangs before it uses it.
+#[test]
+fn no_recording_gets_its_final_name_after_the_end_of_the_session() {
+    let done = play(&Story {
+        requests_ms: vec![400],
+        stop_ms: 1000,
+        report_every_us: 100_000,
+        disk: vec![
+            DiskTurn::PROMPT,
+            DiskTurn::PROMPT,
+            DiskTurn {
+                before_ms: 300,
+                ..DiskTurn::PROMPT
+            },
+        ],
+        disk_hangs_ms: Some(650),
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.summary.publication_failures, 1);
+    assert_eq!(done.outcome.recordings, [""; 0]);
+    assert!(!Path::new(&done.accepted[0].path).exists());
+}
+
+/// Also in the last image of a window. It seems to be complete then, until the next image
+/// shows that one of its own belongs to another pulse.
+#[test]
+fn a_skipped_trigger_is_found_at_every_place_of_a_window() {
+    for request in (455..515).step_by(3) {
+        for trouble in [
+            Trouble::Skip {
+                camera: 0,
+                pulse: 101,
+            },
+            Trouble::HalfRate {
+                camera: 1,
+                pulse: 101,
+            },
+        ] {
+            let story = Story {
+                pre: 2,
+                post: 3,
+                requests_ms: vec![request],
+                troubles: vec![trouble],
+                ..Story::default()
+            };
+            let done = play(&story);
+            check(&story, &done);
+            assert!(done.outcome.problem.is_some());
+        }
+    }
+}
+
+/// Its window is full, but the acknowledgement is still high, so no writer has it yet. The log
+/// has to say that it is full before it tells of the fault, or a reader takes the recording
+/// for a spoiled one.
+#[test]
+fn a_full_recording_that_no_writer_has_yet_survives_a_fault_after_its_last_image() {
+    let mut survivors = 0;
+    for pulse in 78..86 {
+        let story = Story {
+            post: 1,
+            acknowledgement_ms: 40,
+            requests_ms: vec![400],
+            troubles: vec![Trouble::Skip { camera: 1, pulse }],
+            ..Story::default()
+        };
+        let done = play(&story);
+        check(&story, &done);
+        let position = |name: &str| {
+            let mut events = done.events.iter();
+            events.position(|event| event.body.name() == name)
+        };
+        let fault = position("integrity-fault").unwrap();
+        if done.outcome.summary.saved_valid == 1 && position("writer-start").unwrap() > fault {
+            assert!(position("capture-complete").unwrap() < fault);
+            survivors += 1;
+        }
+    }
+    assert!(
+        survivors > 0,
+        "no recording was full and waited at the fault"
+    );
+}
+
+/// No earlier image of the camera shows the gap.
+#[test]
+fn a_loss_before_the_first_image_of_a_camera_is_told() {
+    for camera in 0..2 {
+        let story = Story {
+            troubles: vec![Trouble::Lose { camera, pulse: 1 }],
+            ..Story::default()
+        };
+        let done = play(&story);
+        check(&story, &done);
+        assert_eq!(done.count("frame-loss"), 1, "{}", done.log());
+    }
+}

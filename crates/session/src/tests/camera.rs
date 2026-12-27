@@ -1,0 +1,600 @@
+//! A camera process as the session sees it: what it was asked for, and what it sends when.
+//!
+//! All times are those of the bench.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    os::unix::net::UnixStream,
+};
+
+use cam_recorder_camera_protocol::{
+    BoundaryReading, CameraCounters, CameraError, CaptureEnd, CaptureFault, CaptureStart,
+    CounterReading, CounterReport, Deliveries, FailedImage, Frame, FrameFacts, ImageStatus,
+    MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, Switched,
+};
+use cam_recorder_camera_supervisor::{Event as CameraEvent, Group};
+use cam_recorder_images::{CameraPool, ImagePool};
+use cam_recorder_model::CameraName;
+
+use crate::core::CameraOrder;
+
+pub const MS: u64 = 1_000_000;
+pub const PERIOD: u64 = 5 * MS;
+/// From a pulse until the image has arrived in the memory of the computer.
+const TRANSFER: u64 = 2_600_000;
+/// The pulse counter of the board before the first pulse. It wraps at 65,536.
+const COUNT_BEFORE: u64 = 65_500;
+/// The clock of the board is another one.
+const BOARD_CLOCK: u64 = 77_000 * MS;
+
+/// Something that goes wrong. Pulses count from 1 for each start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// The camera makes no image for a pulse, and nothing says so.
+    Skip {
+        camera: usize,
+        pulse: u64,
+    },
+    /// The driver loses an image.
+    Lose {
+        camera: usize,
+        pulse: u64,
+    },
+    Corrupt {
+        camera: usize,
+        pulse: u64,
+    },
+    /// The camera makes no image from this pulse on.
+    Silent {
+        camera: usize,
+        pulse: u64,
+    },
+    /// It answers every second pulse from this one on.
+    HalfRate {
+        camera: usize,
+        pulse: u64,
+    },
+    /// An image arrives this many microseconds later.
+    Late {
+        camera: usize,
+        pulse: u64,
+        us: u64,
+    },
+    /// A counter of the board rises, and no image tells of it.
+    BoardLoss {
+        camera: usize,
+        ms: u64,
+    },
+    NoPulseReadings {
+        ms: u64,
+    },
+    NoReports {
+        ms: u64,
+    },
+    Dies {
+        ms: u64,
+    },
+    /// The counts of the end are not final.
+    Unsettled,
+    /// The counts before the first pulse are not final, for so many starts.
+    UnsettledStart {
+        starts: u64,
+    },
+}
+
+impl Trouble {
+    /// When it can have an effect at the earliest, after the first pulse.
+    pub fn begins(self) -> Option<u64> {
+        Some(match self {
+            Self::Skip { pulse, .. }
+            | Self::Lose { pulse, .. }
+            | Self::Corrupt { pulse, .. }
+            | Self::Silent { pulse, .. }
+            | Self::HalfRate { pulse, .. } => pulse * PERIOD - PERIOD,
+            Self::Late { .. } | Self::UnsettledStart { .. } => return None,
+            Self::BoardLoss { ms, .. }
+            | Self::NoPulseReadings { ms }
+            | Self::NoReports { ms }
+            | Self::Dies { ms } => ms * MS,
+            // It only concerns what was not proven before.
+            Self::Unsettled => return None,
+        })
+    }
+}
+
+/// The bytes of an image. It begins with its camera and pulse.
+pub fn picture(camera: CameraName, pulse: u64, bytes: usize) -> Vec<u8> {
+    let head = [camera as u8].into_iter().chain(pulse.to_le_bytes());
+    let rest = (9..bytes as u64).map(|at| (pulse * 31 + at * 7 + camera as u64 * 101) as u8);
+    head.chain(rest).collect()
+}
+
+struct Image {
+    pulse: u64,
+    number: u64,
+    missing_before: u64,
+    lost: u64,
+    is_corrupt: bool,
+    transferred: u64,
+    received: u64,
+}
+
+struct Running {
+    first_pulse: u64,
+    /// Pulses that the images were made for.
+    made: u64,
+    images: Vec<VecDeque<Image>>,
+    /// Of each camera: the last number, the images that the driver lost, those that were sent.
+    numbers: Vec<u64>,
+    lost: Vec<u64>,
+    /// The lost images that the newest image has told of.
+    told: Vec<u64>,
+    sent: Vec<u64>,
+    next_reading: u64,
+    next_report: u64,
+    is_started: bool,
+    has_fault: bool,
+    /// When the pulses were stopped.
+    stopped: Option<u64>,
+}
+
+pub struct Cameras {
+    names: Vec<CameraName>,
+    pub pool: ImagePool,
+    side: CameraPool,
+    troubles: Vec<Trouble>,
+    report_every: u64,
+    group_limit: u64,
+    reading_interval: u64,
+    running: Option<Running>,
+    starts: u64,
+    /// The pulse of the first camera's image in each group that was sent.
+    pub groups: Vec<u64>,
+    /// The first pulse of the last start.
+    origin: Option<u64>,
+    pulse_low_at: Option<u64>,
+    messages: VecDeque<(u64, CameraEvent)>,
+    pub is_dead: bool,
+}
+
+impl Cameras {
+    pub fn new(
+        names: Vec<CameraName>,
+        pool: ImagePool,
+        troubles: Vec<Trouble>,
+        report_every: u64,
+    ) -> Self {
+        let (recorder, camera) = UnixStream::pair().unwrap();
+        pool.send_to(&recorder).unwrap();
+        Self {
+            side: CameraPool::receive_from(&camera).unwrap(),
+            names,
+            pool,
+            troubles,
+            report_every,
+            group_limit: 0,
+            reading_interval: 0,
+            running: None,
+            starts: 0,
+            groups: Vec::new(),
+            origin: None,
+            pulse_low_at: None,
+            messages: VecDeque::new(),
+            is_dead: false,
+        }
+    }
+
+    fn send(&mut self, at: u64, event: CameraEvent) {
+        // The messages stay in their order.
+        let last = self.messages.back().map_or(0, |(at, _)| *at);
+        self.messages.push_back((at.max(last), event));
+    }
+
+    /// What has arrived until now, one after the other.
+    pub fn next(&mut self, now: u64) -> Option<CameraEvent> {
+        self.messages
+            .pop_front_if(|(at, _)| *at <= now)
+            .map(|(_, event)| event)
+    }
+
+    pub fn has_message(&self, now: u64) -> bool {
+        self.messages.front().is_some_and(|(at, _)| *at <= now)
+    }
+
+    pub fn order(&mut self, order: CameraOrder, now: u64) -> Result<(), String> {
+        if self.is_dead {
+            return Err("the camera process has ended".into());
+        }
+        match order {
+            CameraOrder::Start(start) => self.start(start, now),
+            CameraOrder::Stop(_) => {
+                let running = self.running.as_mut().expect("nothing to stop");
+                assert!(running.stopped.is_none(), "stopped twice");
+                running.stopped = Some(now + MS / 10);
+            }
+            CameraOrder::RaiseAcknowledgement(length) => {
+                assert!(self.pulse_low_at.is_none(), "the output is still high");
+                let times = Switched {
+                    started: MonotonicNanos(now + 10_000),
+                    completed: MonotonicNanos(now + 20_000),
+                };
+                self.send(now + 30_000, CameraEvent::AcknowledgementRaised(Ok(times)));
+                self.pulse_low_at = Some(now + length.as_nanos() as u64);
+            }
+            CameraOrder::LowerAcknowledgement => {
+                self.pulse_low_at = self.pulse_low_at.map(|at| at.min(now + 50_000));
+            }
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, start: StartCapture, now: u64) {
+        assert!(self.running.is_none(), "started twice");
+        self.group_limit = start.group_limit.as_nanos() as u64;
+        self.reading_interval = start.pulse_reading_interval.as_nanos() as u64;
+        let count = self.names.len();
+        let first_pulse = now + 12 * MS;
+        self.origin = Some(first_pulse);
+        self.starts += 1;
+        self.send_report(now + MS);
+        self.running = Some(Running {
+            first_pulse,
+            made: 0,
+            images: (0..count).map(|_| VecDeque::new()).collect(),
+            numbers: vec![0; count],
+            lost: vec![0; count],
+            told: vec![0; count],
+            sent: vec![0; count],
+            next_reading: first_pulse + MS,
+            next_report: now + self.report_every,
+            is_started: false,
+            has_fault: false,
+            stopped: None,
+        });
+    }
+
+    /// Everything that happens until `now`.
+    pub fn advance(&mut self, now: u64) {
+        if self.is_dead {
+            return;
+        }
+        let dies = self.troubles.iter().find_map(|trouble| match trouble {
+            Trouble::Dies { ms } => Some(self.origin? + ms * MS),
+            _ => None,
+        });
+        let until = dies.map_or(now, |dies| dies.min(now));
+        // In steps, so that the messages are in the order of their times.
+        let mut at = until.saturating_sub(100 * MS);
+        while at < until {
+            at = (at + MS / 5).min(until);
+            self.step(at);
+        }
+        self.is_dead = dies.is_some_and(|dies| dies <= now);
+    }
+
+    fn step(&mut self, now: u64) {
+        if let Some(at) = self.pulse_low_at.take_if(|at| *at <= now) {
+            let times = Switched {
+                started: MonotonicNanos(at),
+                completed: MonotonicNanos(at + 5_000),
+            };
+            self.send(at + 10_000, CameraEvent::AcknowledgementLowered(Ok(times)));
+        }
+        let Some(mut running) = self.running.take() else {
+            return;
+        };
+        self.make_images(&mut running, now);
+        self.send_groups(&mut running, now);
+        self.read_counters(&mut running, now);
+        if !self.end(&mut running, now) {
+            self.running = Some(running);
+        }
+    }
+
+    fn make_images(&self, running: &mut Running, now: u64) {
+        loop {
+            let pulse = running.made + 1;
+            let begins = running.first_pulse + running.made * PERIOD;
+            if begins > running.stopped.unwrap_or(u64::MAX).min(now) {
+                return;
+            }
+            running.made = pulse;
+            for camera in 0..self.names.len() {
+                let of = |trouble: &&Trouble| match **trouble {
+                    Trouble::Skip {
+                        camera: c,
+                        pulse: p,
+                    }
+                    | Trouble::Lose {
+                        camera: c,
+                        pulse: p,
+                    }
+                    | Trouble::Corrupt {
+                        camera: c,
+                        pulse: p,
+                    }
+                    | Trouble::Late {
+                        camera: c,
+                        pulse: p,
+                        ..
+                    } => (c, p) == (camera, pulse),
+                    Trouble::Silent {
+                        camera: c,
+                        pulse: p,
+                    } => c == camera && p <= pulse,
+                    Trouble::HalfRate {
+                        camera: c,
+                        pulse: p,
+                    } => c == camera && p <= pulse && (pulse - p).is_multiple_of(2),
+                    _ => false,
+                };
+                let (mut is_corrupt, mut late, mut is_lost, mut is_made) = (false, 0, false, true);
+                for trouble in self.troubles.iter().filter(of) {
+                    match *trouble {
+                        Trouble::Lose { .. } => is_lost = true,
+                        Trouble::Corrupt { .. } => is_corrupt = true,
+                        Trouble::Late { us, .. } => late = us * 1000,
+                        _ => is_made = false,
+                    }
+                }
+                if !is_made {
+                    continue;
+                }
+                running.numbers[camera] += 1;
+                if is_lost {
+                    running.lost[camera] += 1;
+                    continue;
+                }
+                let queue = &mut running.images[camera];
+                let jitter = (pulse * 7919 + camera as u64 * 104_729) % 20_000;
+                let transferred = begins + TRANSFER + jitter;
+                // One after the other, also after a late one.
+                let before = queue.back().map_or(0, |image| image.received + 1000);
+                let number = running.numbers[camera];
+                let told = std::mem::replace(&mut running.told[camera], running.lost[camera]);
+                queue.push_back(Image {
+                    pulse,
+                    number,
+                    missing_before: running.lost[camera] - told,
+                    lost: running.lost[camera],
+                    is_corrupt,
+                    transferred: BOARD_CLOCK + transferred,
+                    received: (transferred + 50_000 + late).max(before),
+                });
+            }
+        }
+    }
+
+    fn send_groups(&mut self, running: &mut Running, now: u64) {
+        while !running.has_fault {
+            let first = running.images.iter().map(VecDeque::front);
+            let received = first.map(|image| image.map(|image| image.received));
+            let received: Vec<_> = received.collect();
+            let Some(complete) = received.iter().copied().collect::<Option<Vec<_>>>() else {
+                let oldest = received.iter().flatten().min();
+                // Nobody waits for the others of the last pulses.
+                if running.stopped.is_none()
+                    && let Some(oldest) = oldest
+                    && oldest + self.group_limit < now
+                {
+                    running.has_fault = true;
+                    let error = CameraError::failed("no image came in time");
+                    self.start_answered(running, now);
+                    self.send(now, CameraEvent::Fault(CaptureFault::Other(error)));
+                }
+                return;
+            };
+            let at = complete.into_iter().max().unwrap() + 100_000;
+            if at > now {
+                return;
+            }
+            self.send_group(running, at);
+        }
+    }
+
+    fn start_answered(&mut self, running: &mut Running, at: u64) {
+        if !std::mem::replace(&mut running.is_started, true) {
+            let is_final = !self.troubles.iter().any(|trouble| {
+                matches!(trouble, Trouble::UnsettledStart { starts } if self.starts <= *starts)
+            });
+            let start = CaptureStart {
+                boundaries: self.boundaries(COUNT_BEFORE, &vec![0; self.names.len()], is_final),
+                has_first_images: true,
+            };
+            self.send(at, CameraEvent::Started(Ok(start)));
+        }
+    }
+
+    /// The oldest image of each camera that has one.
+    fn send_group(&mut self, running: &mut Running, at: u64) {
+        self.side.add_grant(self.pool.grant().unwrap()).unwrap();
+        let slot = self.side.begin().unwrap();
+        let mut frames = BTreeMap::new();
+        let mut fault = None;
+        for (camera, &name) in self.names.iter().enumerate() {
+            let Some(image) = running.images[camera].pop_front() else {
+                frames.insert(name, Frame::Missing);
+                continue;
+            };
+            running.sent[camera] += 1;
+            if camera == 0 {
+                self.groups.push(image.pulse);
+            }
+            frames.insert(
+                name,
+                if image.is_corrupt {
+                    let failed = FailedImage {
+                        number: Some(image.number),
+                        status: ImageStatus::Corrupt,
+                        error_code: None,
+                        error: CameraError::failed("synthetic damage"),
+                    };
+                    fault = Some((name, failed.clone()));
+                    Frame::Failed(failed)
+                } else {
+                    let place = slot.images().find(|place| place.camera() == name).unwrap();
+                    let bytes = picture(name, image.pulse, place.shape().bytes());
+                    place.fill(&bytes).unwrap();
+                    Frame::Delivered(FrameFacts {
+                        number: image.number,
+                        transferred_ns: image.transferred,
+                        received: MonotonicNanos(image.received),
+                        missing_before: image.missing_before,
+                        lost: image.lost,
+                    })
+                },
+            );
+        }
+        let images = self.pool.accept(slot.finish()).unwrap();
+        let (finished, arrived) = (MonotonicNanos(at), MonotonicNanos(at));
+        // The answer to the start waits for the first images, and either can come first.
+        if self.report_every.is_multiple_of(2) {
+            self.start_answered(running, at);
+        }
+        self.send(
+            at,
+            CameraEvent::Group(Group {
+                images,
+                frames,
+                finished,
+                arrived,
+            }),
+        );
+        self.start_answered(running, at);
+        if let Some((camera, image)) = fault {
+            running.has_fault = true;
+            let fault = CaptureFault::Image {
+                camera,
+                image,
+                others: BTreeMap::new(),
+            };
+            self.send(at, CameraEvent::Fault(fault));
+        }
+    }
+
+    fn read_counters(&mut self, running: &mut Running, now: u64) {
+        let mut no_readings = u64::MAX;
+        let mut no_reports = u64::MAX;
+        for trouble in &self.troubles {
+            match trouble {
+                Trouble::NoPulseReadings { ms } => no_readings = running.first_pulse + ms * MS,
+                Trouble::NoReports { ms } => no_reports = running.first_pulse + ms * MS,
+                _ => {}
+            }
+        }
+        if running.stopped.is_none() && running.next_reading <= now {
+            let began = running.next_reading;
+            running.next_reading += self.reading_interval;
+            if began < no_readings {
+                let pulses = (began - running.first_pulse) / PERIOD + 1;
+                let reading = PulseReading {
+                    began: MonotonicNanos(began),
+                    ended: MonotonicNanos(began + 8_000),
+                    count: Ok((COUNT_BEFORE + pulses) % 65_536),
+                };
+                self.send(began + 20_000, CameraEvent::Pulses(reading));
+            }
+        }
+        if running.next_report <= now {
+            let at = running.next_report;
+            running.next_report += self.report_every;
+            if at < no_reports {
+                self.send_report(at);
+            }
+        }
+    }
+
+    fn send_report(&mut self, at: u64) {
+        let origin = self.origin.unwrap_or(u64::MAX);
+        let cameras = self.names.iter().enumerate().map(|(camera, &name)| {
+            let losses = self.troubles.iter().filter(|trouble| {
+                matches!(trouble, Trouble::BoardLoss { camera: of, ms }
+                    if *of == camera && origin.saturating_add(ms * MS) <= at)
+            });
+            (name, counters(losses.count() as u64, camera == 0))
+        });
+        let report = CounterReport {
+            at: MonotonicNanos(at),
+            cameras: cameras.collect(),
+        };
+        self.send(at + 200_000, CameraEvent::Counters(report));
+    }
+
+    fn boundaries(&self, pulses: u64, received: &[u64], is_complete: bool) -> QuietBoundaries {
+        let counts = received.iter().map(|&received| Deliveries {
+            received,
+            queued: Ok(0),
+        });
+        let reading = BoundaryReading {
+            pulse_count: Ok(pulses % 65_536),
+            cameras: self.names.iter().copied().zip(counts).collect(),
+        };
+        QuietBoundaries {
+            earlier: Some(reading.clone()),
+            later: reading,
+            is_complete,
+            is_none_on_its_way: true,
+        }
+    }
+
+    /// Whether the capture is over.
+    fn end(&mut self, running: &mut Running, now: u64) -> bool {
+        let Some(stopped) = running.stopped else {
+            return false;
+        };
+        let is_answered = |camera: usize| running.numbers[camera] == running.made;
+        let wait = if (0..self.names.len()).all(is_answered) {
+            2 * PERIOD
+        } else {
+            QuietBoundaries::LATEST_IMAGE.as_nanos() as u64
+        };
+        let mut images = running.images.iter().flatten();
+        let is_all_here = images.all(|image| image.received <= now);
+        if now < stopped + wait || !is_all_here {
+            return false;
+        }
+        while !running.has_fault && running.images.iter().any(|images| !images.is_empty()) {
+            self.send_group(running, now);
+        }
+        self.start_answered(running, now);
+        self.send_report(now);
+        // After a fault, images are left that nobody has sent.
+        let is_complete = running.images.iter().all(VecDeque::is_empty)
+            && !self.troubles.contains(&Trouble::Unsettled);
+        let boundaries = self.boundaries(COUNT_BEFORE + running.made, &running.sent, is_complete);
+        let lost = running.lost.iter().map(|&lost| Ok(lost));
+        let end = CaptureEnd {
+            triggers_stopped: Ok(()),
+            boundaries,
+            lost: self.names.iter().copied().zip(lost).collect(),
+            has_last_counters: true,
+            acquisition_stopped: Ok(()),
+        };
+        self.send(now + 300_000, CameraEvent::Stopped(Ok(Box::new(end))));
+        true
+    }
+}
+
+fn counters(lost: u64, is_generator: bool) -> CameraCounters {
+    let none = CounterReading::Value(0);
+    let of_generator = if is_generator {
+        none.clone()
+    } else {
+        none.clone().of_idle_generator()
+    };
+    CameraCounters {
+        packet_buffer_overflows: CounterReading::Value(lost),
+        frames_lost: none.clone(),
+        frames_corrupt: none.clone(),
+        trigger_acks_missing: none.clone(),
+        triggers_skipped: none.clone(),
+        errors_corrected: none.clone(),
+        errors_uncorrected: none.clone(),
+        crc_errors: none.clone(),
+        period_limit_exceeded: none.clone(),
+        pulses_in: none,
+        pulses_out: of_generator.clone(),
+        missed_triggers: of_generator.clone(),
+        missing_response: of_generator,
+    }
+}

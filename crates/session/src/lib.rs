@@ -1,0 +1,63 @@
+//! Owns a recording session from the start of the pulses to its last recording.
+//!
+//! Whoever starts a session opens the cameras, creates the run directory and hands both
+//! over with a [`Plan`]. From then on [`Session`] decides about everything: which requests
+//! are accepted, when the acknowledgement rises, what belongs to a recording, when it gets
+//! its final name and how the session ends. It tells all of this in the events of
+//! `cam-recorder-events`, which it gives to an [`EventSink`], and it knows neither a terminal
+//! nor a command line.
+//!
+//! ```text
+//! camera process ─┐                      ┌─> session log
+//! keys, signals ──┤                      ├─> camera process
+//! run directory ──┼─> Session ─> Core ───┼─> run directory
+//! writers ────────┘   one loop           └─> writers
+//! ```
+//!
+//! # One owner
+//!
+//! `Core` has the whole state and takes one message after the other. It has no thread, no
+//! clock and no file, and what has to be done leaves it in one queue. So a request that is
+//! accepted is in the log before the acknowledgement is ordered, and every order of messages
+//! can be tested.
+//!
+//! The loop of [`Session::capture`] takes the images, so nothing in it waits for a disk. The
+//! run directory has a thread of its own, and so has each writer.
+//!
+//! # When a recording gets its final name
+//!
+//! 1. Its images are proven to belong together, or it is known that they never will be.
+//! 2. The file is written and compared with the images.
+//! 3. The counters of the board were read once more after its last image, and nothing that is
+//!    known by then contradicts the file. Otherwise the file is changed first.
+//! 4. The writer gets a permission that can be withdrawn until it is used. So a fault that is
+//!    noticed while the disk hangs still counts.
+//!
+//! # Faults
+//!
+//! The pulses are stopped at the first fault. What was accepted and can be proven is finished,
+//! and the session ends. To start the cameras again instead is not possible yet.
+//!
+//! # What connects here later
+//!
+//! A live preview gets the groups in the loop of [`Session::capture`], before the session
+//! takes them. Camera tuning is another reason to stop the pulses and to start them again
+//! with another [`Revision`], which every recording takes from the moment of its acceptance.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+mod core;
+mod counters;
+mod files;
+mod groups;
+mod permission;
+mod plan;
+mod resources;
+mod run;
+mod writers;
+
+pub use core::{Outcome, Pauses, Problem};
+pub use plan::{Limits, Plan, PlanError, Revision};
+pub use run::{Ended, EventSink, Report, Session};
+
+#[cfg(test)]
+mod tests;

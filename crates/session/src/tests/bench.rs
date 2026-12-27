@@ -1,0 +1,641 @@
+//! A session with real images and files, in which the test decides when everything happens.
+
+use std::{
+    cell::Cell,
+    collections::{HashMap, VecDeque},
+    fs,
+    num::NonZeroUsize,
+    panic,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, SystemTime},
+};
+
+use cam_recorder_camera_protocol::{BoardFacts, CameraFacts, OpenRequest, Opened};
+use cam_recorder_config::{CameraReadback, DeclaredSession, Readback};
+use cam_recorder_events::{
+    AcknowledgementOutput, AcknowledgementRoute, Capacity, Decision, Event, EventBody, FrontGpio,
+    HardwareConfiguration, HostNanos, Machine, RouteDetails, SessionLog, SessionStart, Startup,
+    Validity, WriterFailure,
+};
+use cam_recorder_images::{ImagePool, Usage};
+use cam_recorder_model::{CameraName, RunId};
+use cam_recorder_output::RunDirectory;
+use cam_recorder_recording::{Recording, Samples};
+use cam_recorder_requests::{
+    Input, MonotonicNanos, RecordingRequest, RequestSource, StopCause, StopRequest,
+};
+use cam_recorder_run_report::RunReport;
+use cam_recorder_writer::{Publication, Written};
+
+use super::camera::{Cameras, MS, PERIOD, Trouble, picture};
+use crate::{
+    Limits, Outcome, Plan, Revision,
+    core::{Closed, Core, Effect},
+    files::{FilesAnswer, FilesOrder, follow as follow_files},
+    writers::{Followed, WriteJob, WriterAnswer, WriterOrder, follow, work, write},
+};
+
+/// How the disk treats one recording or file name.
+#[derive(Clone, Copy, Debug)]
+pub struct DiskTurn {
+    /// Until an order is followed, and from then until the session knows.
+    pub before_ms: u64,
+    pub after_ms: u64,
+    /// If it is a recording.
+    pub fate: Fate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Written,
+    /// The disk is full.
+    Fails,
+    /// The thread has a mistake and panics once the file is written.
+    Panics,
+}
+
+impl DiskTurn {
+    pub const PROMPT: Self = Self {
+        before_ms: 1,
+        after_ms: 1,
+        fate: Fate::Written,
+    };
+}
+
+/// Everything that happens in a session. Times count from its start.
+#[derive(Clone, Debug)]
+pub struct Story {
+    pub cameras: usize,
+    pub capacity: u64,
+    pub pre: u64,
+    pub post: u64,
+    /// How long the output stays high.
+    pub acknowledgement_ms: u64,
+    pub report_every_us: u64,
+    pub requests_ms: Vec<u64>,
+    pub stop_ms: u64,
+    pub troubles: Vec<Trouble>,
+    /// How long the recorder does other things before it looks at the messages again.
+    pub pauses_us: Vec<u64>,
+    pub disk: Vec<DiskTurn>,
+    /// From then on the disk answers nothing until the session is over.
+    pub disk_hangs_ms: Option<u64>,
+    pub log_fails_ms: Option<u64>,
+    /// Then a fault speaks against every recording.
+    pub accused_ms: Option<u64>,
+}
+
+impl Default for Story {
+    /// Two cameras, and nothing goes wrong. A second of pulses.
+    fn default() -> Self {
+        Self {
+            cameras: 2,
+            capacity: 2,
+            pre: 3,
+            post: 6,
+            acknowledgement_ms: 8,
+            report_every_us: 200_000,
+            requests_ms: vec![],
+            stop_ms: 1000,
+            troubles: vec![],
+            pauses_us: vec![700],
+            disk: vec![DiskTurn::PROMPT],
+            disk_hangs_ms: None,
+            log_fails_ms: None,
+            accused_ms: None,
+        }
+    }
+}
+
+impl Story {
+    fn toml(&self, takes: &Path) -> String {
+        let mut text = format!(
+            "schema_version = 2\n\
+             [hardware]\nboard_serial = \"SYN-BOARD\"\nframe_rate_hz = 200\npulse_width_us = 10\n\
+             [camera]\npixel_format = \"Mono8\"\nexposure_time_us = 1500\ngain_db = 0\n\
+             [recording]\ndirectory = \"{}\"\nfilename = \"take\"\n\
+             pre_trigger_frames = {}\npost_trigger_frames = {}\nrecording_capacity = {}\n\
+             acknowledgement_pulse_ms = {}\n",
+            takes.display(),
+            self.pre,
+            self.post,
+            self.capacity,
+            self.acknowledgement_ms,
+        );
+        for (index, camera) in CameraName::ALL.into_iter().take(self.cameras).enumerate() {
+            text += &format!("[{camera}]\nhardware_id = \"SYN-{index}\"\nroi = [16, 4, 16, 4]\n");
+        }
+        text
+    }
+}
+
+enum DiskWork {
+    Files(FilesOrder),
+    Write(Box<WriteJob>, Fate),
+    Order(u64, WriterOrder),
+}
+
+enum DiskAnswer {
+    Files(FilesAnswer),
+    Writer(u64, WriterAnswer),
+}
+
+/// An accepted recording as the bench saw it.
+#[derive(Clone, Debug)]
+pub struct Accepted {
+    pub path: String,
+    /// The pulse of the newest image that the session had when it accepted this.
+    pub boundary: u64,
+}
+
+/// A session that is over.
+pub struct Done {
+    pub outcome: Outcome,
+    pub events: Vec<Event>,
+    pub accepted: Vec<Accepted>,
+    pub report: RunReport,
+    pub usage: Usage,
+    /// Whether a fault that speaks against everything came. After it nothing was published as
+    /// valid, unless its writer had already begun.
+    pub was_accused: bool,
+    /// The camera process has ended by itself.
+    pub has_died: bool,
+    /// The disk did what it still had to do only after the session was over.
+    pub had_late_work: bool,
+    _root: tempfile::TempDir,
+}
+
+struct Bench {
+    now: u64,
+    core: Core,
+    cameras: Cameras,
+    run: RunDirectory,
+    work: VecDeque<(u64, u64, DiskWork)>,
+    answers: Vec<(u64, DiskAnswer)>,
+    written: HashMap<u64, Written>,
+    turns: Vec<DiskTurn>,
+    next_turn: usize,
+    hangs_from: u64,
+    log: SessionLog,
+    events: Vec<Event>,
+    accepted: Vec<Accepted>,
+    groups_taken: usize,
+    was_accused: bool,
+}
+
+const START: u64 = 5_000_000 * MS;
+
+pub fn play(story: &Story) -> Done {
+    let root = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(root.path()).unwrap();
+    let takes = base.join("takes");
+    let declared = DeclaredSession::parse(story.toml(&takes).as_bytes()).unwrap();
+    let requested = declared.with_directory(&takes).unwrap();
+    let settings = requested.settings();
+    let names: Vec<_> = settings.cameras.keys().copied().collect();
+    let cameras = settings.cameras.values().map(|camera| {
+        let readback = CameraReadback {
+            pixel_format: settings.pixel_format,
+            settings: camera.settings.clone(),
+        };
+        (camera.hardware_id.clone(), readback)
+    });
+    let readback = Readback {
+        frame_rate_hz: 200.0,
+        pulse_width_us: 10.0,
+        cameras: cameras.collect(),
+    };
+    let applied = requested.applied(&readback).unwrap();
+    let request = OpenRequest::from(settings);
+    let layout = request.slot_layout(&readback).unwrap();
+    // Far more than a session needs, so a group never waits for a slot.
+    let slots = u32::try_from(story.capacity * (story.pre + story.post) + 400).unwrap();
+    let pool = ImagePool::allocate(layout, slots.try_into().unwrap(), 1 << 30).unwrap();
+
+    let mut run = RunDirectory::create(&takes, SystemTime::now()).unwrap();
+    let directory = run.path().to_owned();
+    let log = SessionLog::start(run.create_log().unwrap()).unwrap();
+    let saved = run.save_settings(0, applied.effective_toml()).unwrap();
+    let run_id = RunId::from_bytes([9; 16]);
+    let begin = opening_events(story, &requested, &applied, &directory, &saved.path, run_id);
+    let EventBody::AcknowledgementStartup(route) = begin.last().unwrap().clone() else {
+        unreachable!();
+    };
+    let plan = Plan {
+        revision: Revision::new(0, requested.clone(), applied).unwrap(),
+        run_id,
+        opened: opened(&names, readback),
+        route,
+        writer_threads: NonZeroUsize::MIN,
+        limits: Limits {
+            counters: Duration::from_millis(800),
+            ..Limits::default()
+        },
+    };
+    let mut bench = Bench {
+        now: START,
+        core: Core::new(plan, pool.bytes(), std::process::id(), HostNanos(START)).unwrap(),
+        cameras: Cameras::new(
+            names,
+            pool,
+            story.troubles.clone(),
+            story.report_every_us * 1000,
+        ),
+        run,
+        work: VecDeque::new(),
+        answers: Vec::new(),
+        written: HashMap::new(),
+        turns: story.disk.clone(),
+        next_turn: 0,
+        hangs_from: story.disk_hangs_ms.map_or(u64::MAX, |ms| START + ms * MS),
+        log,
+        events: Vec::new(),
+        accepted: Vec::new(),
+        groups_taken: 0,
+        was_accused: false,
+    };
+    for body in begin {
+        bench.core.announce(body, HostNanos(START));
+    }
+    bench.core.begin(HostNanos(START));
+    bench.perform(true);
+    bench.capture(story);
+    bench.finish(directory, root)
+}
+
+impl Bench {
+    fn capture(&mut self, story: &Story) {
+        let mut inputs: Vec<_> = story.requests_ms.iter().map(|&ms| (ms, None)).collect();
+        inputs.push((story.stop_ms, Some(StopCause::CtrlC)));
+        // A session that does not end by itself is stopped at last.
+        inputs.sort_by_key(|(ms, _)| *ms);
+        let mut inputs = VecDeque::from(inputs);
+        let mut log_fails = story.log_fails_ms.map(|ms| START + ms * MS);
+        let mut accused = story.accused_ms.map(|ms| START + ms * MS);
+        let mut pauses = story.pauses_us.iter().cycle();
+        while !self.core.can_close_cameras() {
+            assert!(self.now < START + 60_000 * MS, "the session does not end");
+            self.now += pauses.next().unwrap() * 1000;
+            self.cameras.advance(self.now);
+            while let Some(event) = self.cameras.next(self.now) {
+                let is_group = matches!(event, cam_recorder_camera_supervisor::Event::Group(_));
+                self.groups_taken += usize::from(is_group);
+                self.core.camera(event, HostNanos(self.now));
+                self.perform(true);
+                // The disk answers at any moment, also between two messages.
+                self.disk_works(false);
+                self.perform(true);
+            }
+            if self.cameras.is_dead {
+                self.core
+                    .camera_failed("synthetic end", HostNanos(self.now));
+            } else {
+                self.core.caught_up(HostNanos(self.now));
+            }
+            self.perform(true);
+            while let Some((ms, cause)) =
+                inputs.pop_front_if(|(ms, _)| START + *ms * MS <= self.now)
+            {
+                let detected = MonotonicNanos(START + ms * MS);
+                let input = match cause {
+                    Some(cause) => Input::Stop(StopRequest { cause, detected }),
+                    None => Input::Request(RecordingRequest {
+                        source: RequestSource::Keyboard,
+                        detected,
+                    }),
+                };
+                self.core.input(input, HostNanos(self.now));
+                self.perform(true);
+            }
+            if log_fails.take_if(|at| *at <= self.now).is_some() {
+                self.core.log_failed("synthetic", HostNanos(self.now));
+            }
+            if accused.take_if(|at| *at <= self.now).is_some() {
+                self.was_accused = true;
+                self.core.accuse_everything(HostNanos(self.now));
+                self.perform(true);
+            }
+            self.disk_works(false);
+            self.perform(true);
+        }
+    }
+
+    fn finish(mut self, directory: PathBuf, root: tempfile::TempDir) -> Done {
+        let is_known = !self.cameras.is_dead;
+        let closed = Closed {
+            frame_triggers_stopped: is_known.then_some(true),
+            acknowledgement: if is_known {
+                AcknowledgementOutput::Low
+            } else {
+                AcknowledgementOutput::Unknown
+            },
+        };
+        self.core.cameras_closed(closed, HostNanos(self.now));
+        self.perform(false);
+        for _ in 0..20_000 {
+            if self.core.is_drained() {
+                break;
+            }
+            self.now += MS;
+            self.disk_works(false);
+            self.core.caught_up(HostNanos(self.now));
+            self.perform(false);
+        }
+        let had_late_work = !self.core.is_drained();
+        let outcome = self.core.finish(HostNanos(self.now));
+        self.perform(false);
+        // The threads of the disk wake up when nobody listens any more.
+        self.disk_works(true);
+        let closed = self.log.close(Duration::from_secs(20));
+        assert!(closed.failure.is_none(), "{:?}", closed.failure);
+        drop((self.core, self.work, self.answers, self.written));
+        Done {
+            outcome,
+            events: self.events,
+            accepted: self.accepted,
+            report: RunReport::new(&directory),
+            was_accused: self.was_accused,
+            has_died: self.cameras.is_dead,
+            usage: self.cameras.pool.usage(),
+            had_late_work,
+            _root: root,
+        }
+    }
+
+    fn perform(&mut self, are_open: bool) {
+        while let Some(effect) = self.core.next_effect() {
+            let turn = self.turns[self.next_turn % self.turns.len()];
+            let due = self.now + turn.before_ms * MS;
+            let answered = turn.after_ms * MS;
+            match effect {
+                Effect::Log(event) => self.log_event(*event),
+                Effect::Cameras(order) => {
+                    let result = if are_open {
+                        self.cameras.order(order, self.now)
+                    } else {
+                        Err("closed".to_owned())
+                    };
+                    if let Err(reason) = result {
+                        self.core.order_refused(order, reason, HostNanos(self.now));
+                    }
+                }
+                Effect::Files(order) => {
+                    self.next_turn += 1;
+                    self.work.push_back((due, answered, DiskWork::Files(order)));
+                }
+                Effect::Write(job) => {
+                    self.next_turn += 1;
+                    let work = DiskWork::Write(job, turn.fate);
+                    self.work.push_back((due, answered, work));
+                }
+                Effect::Writer(number, order) => {
+                    self.next_turn += 1;
+                    let work = DiskWork::Order(number, order);
+                    self.work.push_back((due, answered, work));
+                }
+                Effect::WriterDone(number) => {
+                    assert!(!self.written.contains_key(&number), "it still has a file");
+                }
+            }
+        }
+    }
+
+    fn log_event(&mut self, event: Event) {
+        if let EventBody::Request(request) = &event.body
+            && let Decision::Accepted { segment, .. } = &request.decision
+        {
+            let is_newest = !self.cameras.has_message(self.now);
+            assert!(
+                is_newest,
+                "an image had arrived that is not before the boundary"
+            );
+            self.accepted.push(Accepted {
+                path: segment.event_id.as_str().to_owned(),
+                boundary: self.cameras.groups[self.groups_taken - 1],
+            });
+        }
+        let _ = self.log.append(&event);
+        self.events.push(event);
+    }
+
+    /// Follows the orders whose time has come. `is_over` if nobody waits for answers.
+    fn disk_works(&mut self, is_over: bool) {
+        if self.now >= self.hangs_from && !is_over {
+            return;
+        }
+        let is_due = |due: u64| due <= self.now || is_over;
+        let (ready, waiting) = std::mem::take(&mut self.work)
+            .into_iter()
+            .partition(|(due, ..)| is_due(*due));
+        self.work = waiting;
+        let ready: VecDeque<_> = ready;
+        for (_, answered, work) in ready {
+            let answer = match work {
+                DiskWork::Files(order) => follow_files(&mut self.run, order).map(DiskAnswer::Files),
+                DiskWork::Write(job, fate) => Some(self.write(*job, fate)),
+                DiskWork::Order(number, order) => {
+                    let written = self.written.remove(&number).expect("nothing is written");
+                    let answer = match follow(written, order) {
+                        Ok(Followed::Stored(written)) => {
+                            self.written.insert(number, *written);
+                            WriterAnswer::Stored
+                        }
+                        Ok(Followed::Finished(publication)) => {
+                            assert!(!is_over, "published after the end of the session");
+                            let is_valid = matches!(
+                                &publication,
+                                Publication::Complete(event) if event.validity == Validity::Valid
+                            );
+                            assert!(!(is_valid && self.was_accused), "published after a fault");
+                            WriterAnswer::Finished(publication)
+                        }
+                        Err(failure) => WriterAnswer::Failed(failure),
+                    };
+                    Some(DiskAnswer::Writer(number, answer))
+                }
+            };
+            self.answers
+                .extend(answer.map(|answer| (self.now + answered, answer)));
+        }
+        if is_over {
+            return;
+        }
+        let (ready, waiting) = std::mem::take(&mut self.answers)
+            .into_iter()
+            .partition(|(due, _)| *due <= self.now);
+        self.answers = waiting;
+        let ready: Vec<_> = ready;
+        for (_, answer) in ready {
+            match answer {
+                DiskAnswer::Files(answer) => self.core.files(answer, HostNanos(self.now)),
+                DiskAnswer::Writer(number, answer) => {
+                    self.core.writer(number, answer, HostNanos(self.now));
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, job: WriteJob, fate: Fate) -> DiskAnswer {
+        let (number, segment) = (job.number, job.segment.identity.clone());
+        let result = match fate {
+            Fate::Written => write(job),
+            Fate::Fails => {
+                let error = "the synthetic disk is full".into();
+                Err(WriterFailure { segment, error })
+            }
+            Fate::Panics => {
+                let last = Cell::new(None);
+                let (_orders, received) = mpsc::channel();
+                work(job, &received, &|answer| match answer {
+                    WriterAnswer::Stored => panic::resume_unwind(Box::new("a synthetic mistake")),
+                    answer => last.set(Some(answer)),
+                });
+                return DiskAnswer::Writer(number, last.take().unwrap());
+            }
+        };
+        let answer = match result {
+            Ok(written) => {
+                self.written.insert(number, written);
+                WriterAnswer::Stored
+            }
+            Err(failure) => WriterAnswer::Failed(failure),
+        };
+        DiskAnswer::Writer(number, answer)
+    }
+}
+
+/// The pulses of the images of each camera. Every image has to be exactly what its camera made.
+pub fn pulses(path: &Path) -> (Option<bool>, Vec<Vec<u64>>) {
+    let recording = Recording::open(path).unwrap();
+    let cameras = recording.contents().cameras.iter().enumerate();
+    let pulses = cameras.map(|(index, camera)| {
+        let name: CameraName = camera.name.parse().unwrap();
+        let count = camera.stored_images.as_ref().unwrap().count;
+        let images = (0..count).map(|image| {
+            let Samples::Eight(bytes) = recording.read_image(index, image).unwrap() else {
+                panic!("another format");
+            };
+            let pulse = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
+            assert_eq!(
+                bytes,
+                picture(name, pulse, bytes.len()),
+                "{}",
+                path.display()
+            );
+            pulse
+        });
+        images.collect()
+    });
+    let pulses = pulses.collect();
+    (recording.contents().valid(), pulses)
+}
+
+impl Done {
+    pub fn log(&self) -> String {
+        let lines: Vec<_> = self.events.iter().map(Event::to_json).collect();
+        lines.join("\n")
+    }
+
+    pub fn count(&self, name: &str) -> usize {
+        let named = self.events.iter().filter(|event| event.body.name() == name);
+        named.count()
+    }
+
+    /// When the images of a pulse are there, from the first pulse on.
+    pub fn received(pulse: u64) -> u64 {
+        pulse * PERIOD - PERIOD + 3 * MS
+    }
+}
+
+fn opened(names: &[CameraName], applied: Readback) -> Opened {
+    let text = || "synthetic".to_owned();
+    let facts = |channel| CameraFacts {
+        model: text(),
+        connector: channel + 1,
+        channel,
+        driver_buffers: 16,
+        sensor_readout_us: 1000.0,
+        highest_acquisition_rate_hz: 390.0,
+        highest_transfer_rate_hz: 2000.0,
+        link: Ok("CXP12_X1".into()),
+    };
+    Opened {
+        board: BoardFacts {
+            serial: text(),
+            model: text(),
+            applet: text(),
+            sdk_version: text(),
+        },
+        applied,
+        cameras: names.iter().copied().zip((0..).map(facts)).collect(),
+        generator: names[0],
+        warnings: vec![],
+    }
+}
+
+fn opening_events(
+    story: &Story,
+    requested: &cam_recorder_config::RequestedSession,
+    applied: &cam_recorder_config::AppliedSession,
+    directory: &Path,
+    settings: &Path,
+    run_id: RunId,
+) -> Vec<EventBody> {
+    let text = |path: &Path| path.to_str().unwrap().to_owned();
+    let json = |text: &str| serde_json::from_str(text).unwrap();
+    vec![
+        EventBody::SessionStart(SessionStart {
+            configuration_path: "/etc/synthetic.toml".into(),
+            run_directory: text(directory),
+        }),
+        EventBody::Startup(Box::new(Startup {
+            configuration_path: "/etc/synthetic.toml".into(),
+            run_directory: text(directory),
+            run_id: run_id.to_string(),
+            filename_template: "take".into(),
+            configuration_sha256: applied.sha256().into(),
+            effective_configuration_path: text(settings),
+            camera_count: story.cameras as u64,
+            capacity: Capacity {
+                recording_capacity: story.capacity.try_into().unwrap(),
+                outstanding_segments: 0,
+            },
+            frame_rate_hz: Some(200.0),
+            pre_trigger_frames: story.pre,
+            post_trigger_frames: story.post,
+            keyboard_binding: Some("Ctrl+R".into()),
+            front_gpio_enabled: false,
+            resolved_configuration: json(applied.canonical_json()),
+            requested_configuration: json(requested.canonical_json()),
+            requested_configuration_sha256: requested.sha256().into(),
+            machine: Machine {
+                node: "synthetic".into(),
+                platform: "synthetic".into(),
+                cpu_count: None,
+            },
+        })),
+        EventBody::HardwareConfiguration(HardwareConfiguration {
+            board: Default::default(),
+            camera_ids: (0..story.cameras)
+                .map(|index| format!("SYN-{index}"))
+                .collect(),
+            ports: Default::default(),
+            grab_strategy: "every-image".into(),
+            cameras: Default::default(),
+        }),
+        EventBody::AcknowledgementStartup(AcknowledgementRoute {
+            validated: true,
+            details: RouteDetails {
+                adapter: "synthetic".into(),
+                gpio: FrontGpio {
+                    signal_mode: "single-ended".into(),
+                    input_bias: "pull-up".into(),
+                    output_inversion: "inverted".into(),
+                    front_gpi1_high: true,
+                    front_gpo1_source: "GPO1".into(),
+                },
+            },
+        }),
+    ]
+}

@@ -1,0 +1,257 @@
+//! The end of an acquisition: its last counts, and what they say about the recordings.
+
+use std::collections::BTreeMap;
+
+use cam_recorder_camera_protocol::{BoundaryReading, CameraError, CaptureEnd};
+use cam_recorder_events::{
+    AcquisitionStopped, ErrorType, EventBody, Fault, FaultEvidence, FrameIdSource, Lifecycle,
+    LifecycleState, RequestGate, SkippedFrameTriggers,
+};
+use cam_recorder_segments::NoFinalCounts;
+use cam_recorder_timing::{CaptureId, QuietBoundary};
+
+use super::{Capture, Phase, acquisition_error, lost_images};
+use crate::{
+    core::{Closed, Core, faults::Found},
+    counters::events_since,
+    resources,
+};
+
+impl Core {
+    pub(super) fn stopped(&mut self, result: Result<Box<CaptureEnd>, CameraError>) {
+        self.capture.resources = Some(resources::read(&self.processes));
+        match (self.capture.phase, result) {
+            // Somebody has stopped the session in the meantime. Nothing was accepted.
+            (Phase::Restarting, Ok(end)) if self.is_closed => {
+                self.capture.phase = Phase::Ended;
+                self.capture.queued = self.queued(&end.boundaries.later);
+                self.show_stop(&end.triggers_stopped);
+            }
+            (Phase::Restarting, Ok(end)) if end.acquisition_stopped.is_ok() => {
+                let id = CaptureId(self.capture.id.0 + 1);
+                let settings = self.plan.revision.settings();
+                self.capture = Capture::new(id, &self.cameras, settings, self.now);
+                self.start_capture();
+            }
+            (Phase::Stopping, Ok(end)) => {
+                self.capture_ended(&end);
+                if let Err(error) = &end.acquisition_stopped {
+                    // Closing the cameras is the next step anyway, and it tries this again.
+                    let notice = format!("The cameras could not be stopped as usual: {error}");
+                    self.notices.push(notice);
+                }
+                self.show_stop(&end.triggers_stopped);
+            }
+            // There was nothing to stop, because the start had failed.
+            (Phase::Stopping, Err(error)) => {
+                self.capture.early.clear();
+                self.end_acquisition(Err(error.to_string()), Vec::new());
+            }
+            (Phase::Restarting, _) => {
+                self.capture.phase = Phase::Ended;
+                self.fail(
+                    ErrorType::Hardware,
+                    "The cameras cannot be stopped to start them again.".into(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn show_stop(&mut self, triggers_stopped: &Result<(), CameraError>) {
+        let state = match triggers_stopped {
+            Ok(()) => LifecycleState::FrameTriggersStopped,
+            Err(error) => {
+                let notice = format!("The Frame Triggers could not be stopped: {error}");
+                self.notices.push(notice);
+                LifecycleState::FrameTriggerStopFailed
+            }
+        };
+        self.capture.triggers_stopped = triggers_stopped.is_ok().then_some(true);
+        self.log(EventBody::Lifecycle(Lifecycle {
+            state,
+            request_gate: Some(RequestGate::Closed),
+        }));
+    }
+
+    /// Judges what the pulses, the images and the board have counted.
+    fn capture_ended(&mut self, end: &CaptureEnd) {
+        self.capture.early.clear();
+        let mut found = Vec::new();
+        if !end.has_last_counters {
+            let reason = "the counters of the board could not be read after the last image";
+            let fault = acquisition_error(reason.into(), ErrorType::Timeout);
+            found.push(Found::from_group(fault, self.capture.counted_groups()));
+        }
+        found.extend(self.lost_after_the_last_image(end));
+        self.capture.queued = self.queued(&end.boundaries.later);
+        let counts = self.quiet_boundary(&end.boundaries);
+        if let (Ok((_, pulses)), Some(_)) = (&counts, &self.selector) {
+            found.extend(self.skipped_pulses(*pulses, end));
+        }
+        self.end_acquisition(counts.map(|(boundary, _)| boundary), found);
+    }
+
+    /// Everything that was not proven until now is decided by the counts.
+    fn end_acquisition(&mut self, counts: Result<QuietBoundary, String>, mut found: Vec<Found>) {
+        self.capture.phase = Phase::Ended;
+        let capture = self.capture.id;
+        let Some(selector) = &mut self.selector else {
+            return;
+        };
+        let counts = counts.map_err(|error| NoFinalCounts::Failed { capture, error });
+        match selector.end_acquisition(counts, self.now) {
+            Ok(fault) => found.extend(fault.map(Found::applied)),
+            // Without counts nothing can be refused.
+            Err(error) => {
+                let error = error.to_string();
+                let counts = NoFinalCounts::Failed { capture, error };
+                let _ = selector.end_acquisition(Err(counts), self.now);
+            }
+        }
+        self.found(found);
+    }
+
+    /// Images that the driver lost and that no later image has told of.
+    fn lost_after_the_last_image(&mut self, end: &CaptureEnd) -> Vec<Found> {
+        let first_group = self.received_groups();
+        let deliveries = &mut self.capture.deliveries;
+        let mut found = Vec::new();
+        for (index, name) in self.cameras.names.iter().enumerate() {
+            let Some(Ok(lost)) = end.lost.get(name) else {
+                continue;
+            };
+            let late = lost.saturating_sub(deliveries.discarded[index]);
+            if late == 0 {
+                continue;
+            }
+            deliveries.losses += late;
+            let reason = "images were lost after the last one that arrived";
+            let fault = lost_images(
+                &self.cameras.ids[index],
+                reason,
+                late,
+                deliveries.numbers[index],
+            );
+            found.push(Found::from_group(fault, first_group));
+        }
+        found
+    }
+
+    fn queued(&self, reading: &BoundaryReading) -> Result<BTreeMap<String, u64>, String> {
+        let boundary = self.boundary(reading)?;
+        let queued = boundary.cameras.iter().map(|camera| camera.queued);
+        Ok(self.cameras.by_id(queued))
+    }
+
+    /// The cameras that did not answer every pulse. The comparison of the selector finds
+    /// this too, but it does not say which one it was and what to do about it.
+    fn skipped_pulses(&self, pulses: u64, end: &CaptureEnd) -> Vec<Found> {
+        let received = &end.boundaries.later.cameras;
+        let discarded = self.capture.deliveries.discarded.iter();
+        let names = self.cameras.names.iter().zip(discarded);
+        let delivered: Vec<u64> = names
+            .map(|(name, &discarded)| {
+                let lost = end.lost.get(name).and_then(|lost| lost.as_ref().ok());
+                let received = received.get(name).map_or(0, |counts| counts.received);
+                received + lost.copied().unwrap_or(discarded)
+            })
+            .collect();
+        let most = delivered.iter().copied().max().unwrap_or(0);
+        let generated = events_since(self.capture.pulses_before, pulses, most);
+        let mut found = Vec::new();
+        for (index, delivered) in delivered.into_iter().enumerate() {
+            if delivered >= generated {
+                continue;
+            }
+            let id = &self.cameras.ids[index];
+            let advice = if self.capture.counters.misses_answers(index) {
+                format!("Check cable, connector and port of camera {id}.")
+            } else {
+                format!(
+                    "Camera {id} was not ready for the trigger. Use a shorter exposure or a \
+                     lower rate."
+                )
+            };
+            // The selector knows better which recordings this concerns.
+            found.push(Found::explained(Fault {
+                reason: format!(
+                    "camera {id} delivered {delivered} images for {generated} Frame Triggers. \
+                     {advice}"
+                ),
+                evidence: FaultEvidence::SkippedFrameTriggers(SkippedFrameTriggers {
+                    camera_id: id.clone(),
+                    generated_frame_triggers: generated,
+                    delivered_frames: delivered,
+                }),
+            }));
+        }
+        found
+    }
+
+    /// The camera process does not answer any more. What it had sent decides about the
+    /// recordings, so nothing is judged before all of it was read.
+    pub(in crate::core) fn capture_lost(&mut self, reason: &str) {
+        self.capture.lost.get_or_insert_with(|| reason.to_owned());
+    }
+
+    pub(in crate::core) fn capture_closed(&mut self, closed: Closed) {
+        let reason = self.capture.lost.clone();
+        if !self.capture.has_ended() {
+            let reason = reason.unwrap_or_else(|| "the cameras were closed too early".into());
+            // Without the start nobody knows what these belong to.
+            self.capture.early.clear();
+            let fault = acquisition_error(reason.clone(), ErrorType::Hardware);
+            let fault = Found::from_group(fault, self.capture.counted_groups());
+            self.capture.phase = Phase::Ended;
+            // The fault has to come first, because an end can prove a recording.
+            self.found(vec![fault]);
+            self.end_acquisition(Err(reason), Vec::new());
+        } else if let Some(reason) = reason {
+            self.fail(
+                ErrorType::Hardware,
+                format!("The cameras could not be closed as usual: {reason}"),
+            );
+        }
+        self.close_gate();
+        self.refuse_pending();
+        self.end_pulse();
+        self.log_acquisition_stopped(&closed);
+        self.closed = Some(closed);
+    }
+
+    fn log_acquisition_stopped(&mut self, closed: &Closed) {
+        let capture = &self.capture;
+        let transport_counters = capture.counters.last(&self.cameras);
+        let has_counters = transport_counters.is_some();
+        let resources = capture.resources.clone();
+        let ids = &self.cameras.ids;
+        let numbers = ids.iter().zip(&capture.deliveries.numbers);
+        let source = |id: &String| (id.clone(), FrameIdSource::SdkDmaNumber);
+        let stopped = AcquisitionStopped {
+            frame_triggers_stopped: capture.triggers_stopped.or(closed.frame_triggers_stopped),
+            preallocated_image_bytes: self.pool_bytes,
+            camera_timing: capture.deliveries.timings(&self.cameras),
+            capture_timeout_ms: self.cameras.deadline.as_millis() as u64,
+            frame_ids: numbers
+                .filter_map(|(id, number)| Some((id.clone(), (*number)?)))
+                .collect(),
+            frame_id_sources: ids.iter().map(source).collect(),
+            trigger_eligible: false,
+            observed_counts: self
+                .cameras
+                .by_id(capture.deliveries.counts.iter().copied()),
+            observation_losses: capture.deliveries.losses,
+            outstanding_segments: self.recordings.len() as u64,
+            transport_counters,
+            transport_counter_error: (!has_counters)
+                .then(|| "the counters of the board were not read".into()),
+            integrity_faults: self.faults.clone(),
+            preview_failure_message: None,
+            ready_frame_counts: capture.queued.clone().ok(),
+            ready_frame_count_error: capture.queued.clone().err(),
+            resources: resources.unwrap_or_else(|| resources::read(&self.processes)),
+        };
+        self.log(EventBody::AcquisitionStopped(Box::new(stopped)));
+    }
+}

@@ -1,0 +1,260 @@
+//! From a Recording Trigger Request to an accepted recording.
+
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
+
+use cam_recorder_events::{
+    BoundaryStage, BoundaryUnavailable, Decision, ErrorType, EventBody, EventId, HostNanos,
+    RejectionReason, Request, RequestRoute, RequestSource, SegmentRef,
+};
+use cam_recorder_output::SegmentReservation;
+use cam_recorder_requests::{RecordingRequest, RequestSource as Source};
+use cam_recorder_segments::{Admission, Commitment, Obstacle, Route, Ticket, TriggerRequest};
+
+use super::{Core, Effect, publication::Recording};
+use crate::files::FilesOrder;
+
+/// The one request that is being decided. It waits for its file name and for the images that
+/// were already on their way.
+pub(crate) struct Pending {
+    ticket: Ticket,
+    facts: Facts,
+    /// Of the order for its file name.
+    number: u64,
+    admitted: HostNanos,
+    name: Option<Result<SegmentReservation, String>>,
+}
+
+/// What the log repeats about a request.
+#[derive(Clone)]
+struct Facts {
+    source: RequestSource,
+    detected: HostNanos,
+    configured_input: Arc<str>,
+}
+
+impl Core {
+    pub(super) fn requested(&mut self, request: RecordingRequest) {
+        let recording = &self.plan.revision.settings().recording;
+        let (source, configured_input) = match request.source {
+            Source::Keyboard if recording.keyboard_enabled => (
+                RequestSource::Keyboard,
+                recording.keyboard_binding.as_str().into(),
+            ),
+            Source::FrontGpi0 if recording.front_gpio_enabled => (
+                RequestSource::FrontGpi0,
+                format!("{}-edge", recording.front_gpio_active_edge.name()).into(),
+            ),
+            // An input that is not enabled cannot ask for anything.
+            Source::Keyboard | Source::FrontGpi0 => return,
+        };
+        let facts = Facts {
+            source,
+            detected: HostNanos(request.detected.0),
+            configured_input,
+        };
+        let details = serde_json::to_string(&self.plan.route.details).unwrap_or_default();
+        let Some(selector) = &mut self.selector else {
+            let reason = if self.is_closed {
+                RejectionReason::ShuttingDown
+            } else {
+                RejectionReason::NotArmed
+            };
+            let decision = Decision::Rejected {
+                reason,
+                limit: None,
+                error: None,
+            };
+            self.log_decision(&facts, self.now, decision);
+            return;
+        };
+        let request = TriggerRequest {
+            source: facts.source.clone(),
+            detected_ns: facts.detected,
+            configured_input: facts.configured_input.clone(),
+            began_while_filling: self.armed_since.is_some_and(|armed| facts.detected < armed),
+            route: Some(Route {
+                validated: self.plan.route.validated,
+                details_json: details.into(),
+            }),
+        };
+        let recording = NonZeroU64::new(selector.next_recording_number());
+        match selector.request(request, self.now) {
+            Admission::Refused(decision) => self.log_decision(&facts, self.now, decision),
+            Admission::Admitted(ticket) => {
+                self.asked += 1;
+                self.pending = Some(Pending {
+                    ticket,
+                    facts,
+                    number: self.asked,
+                    admitted: self.now,
+                    name: None,
+                });
+                self.effects.push_back(Effect::Files(FilesOrder::Reserve {
+                    request: self.asked,
+                    recording: recording.unwrap_or(NonZeroU64::MIN),
+                    settings: Arc::clone(&self.plan.revision.applied),
+                    run_id: self.plan.run_id,
+                }));
+            }
+        }
+    }
+
+    pub(super) fn reserved(&mut self, request: u64, name: Result<SegmentReservation, String>) {
+        match &mut self.pending {
+            Some(pending) if pending.number == request => pending.name = Some(name),
+            // It came too late.
+            _ => self.release_name(name.ok()),
+        }
+    }
+
+    fn release_name(&mut self, name: Option<SegmentReservation>) {
+        if let Some(name) = name {
+            let order = FilesOrder::Release(name);
+            self.effects.push_back(Effect::Files(order));
+        }
+    }
+
+    /// Whether the request only waits for the images that have arrived by now.
+    pub fn waits_for_boundary(&self) -> bool {
+        let pending = self.pending.as_ref();
+        pending.is_some_and(|pending| pending.name.is_some())
+    }
+
+    /// Accepts the request if it can be. Every image that had arrived was observed, so the
+    /// newest group is the boundary.
+    pub(super) fn decide_pending(&mut self) {
+        let Some(pending) = self.pending.take_if(|pending| pending.name.is_some()) else {
+            return;
+        };
+        match pending.name {
+            Some(Ok(name)) if !self.is_closed => {
+                self.commit(pending.ticket, pending.facts, pending.admitted, name);
+            }
+            Some(Err(error)) if !self.is_closed => {
+                let obstacle = Obstacle::FilenameUnavailable(error);
+                self.refuse(pending.ticket, &pending.facts, obstacle);
+            }
+            name => {
+                self.release_name(name.and_then(Result::ok));
+                self.refuse(pending.ticket, &pending.facts, Obstacle::ShuttingDown);
+            }
+        }
+    }
+
+    fn commit(
+        &mut self,
+        ticket: Ticket,
+        facts: Facts,
+        decided_ns: HostNanos,
+        name: SegmentReservation,
+    ) {
+        let path = name.path().to_string_lossy().into_owned();
+        let boundary = self
+            .selector
+            .as_ref()
+            .and_then(|selector| selector.boundary());
+        let (Some(boundary), Ok(event_id)) = (boundary, EventId::new(path)) else {
+            self.release_name(Some(name));
+            self.boundary_unavailable(ticket, &facts, "the last images are not complete");
+            return;
+        };
+        let segment = SegmentRef {
+            event_id,
+            capture_acquisition_index: self.acquisition,
+            configuration_revision: self.plan.revision.number,
+        };
+        let commitment = Commitment {
+            boundary_group: boundary.group.clone(),
+            segment: segment.clone(),
+            decided_ns,
+            committed_ns: self.now,
+        };
+        let Some(selector) = &mut self.selector else {
+            return;
+        };
+        let number = selector.next_recording_number();
+        let Ok(decision) = selector.commit(ticket, commitment) else {
+            // The ticket is from this selector.
+            return;
+        };
+        if let Decision::Rejected { .. } = decision {
+            self.release_name(Some(name));
+            self.log_decision(&facts, self.now, decision);
+            return;
+        }
+        let record = Arc::clone(&self.plan.revision.record);
+        let recording = Recording::new(number, segment.clone(), name, record, self.now);
+        self.recordings.push(recording);
+        self.show_state();
+        self.log_decision(&facts, decided_ns, decision);
+        self.acknowledge(segment);
+    }
+
+    /// The session has begun to stop.
+    pub(super) fn refuse_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.release_name(pending.name.and_then(Result::ok));
+            self.refuse(pending.ticket, &pending.facts, Obstacle::ShuttingDown);
+        }
+    }
+
+    /// Gives up a request that has waited too long.
+    pub(super) fn expire_pending(&mut self) {
+        let limit = self.plan.revision.settings().recording.boundary_timeout_ms;
+        let limit = Duration::try_from_secs_f64(limit / 1000.0).unwrap_or(Duration::MAX);
+        let limit = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+        let now = self.now.0;
+        let is_late = |pending: &mut Pending| now.saturating_sub(pending.admitted.0) > limit;
+        let Some(pending) = self.pending.take_if(is_late) else {
+            return;
+        };
+        match pending.name {
+            Some(name) => {
+                self.release_name(name.ok());
+                let reason = "the file name and the last images were not there in time";
+                self.boundary_unavailable(pending.ticket, &pending.facts, reason);
+            }
+            None => {
+                let error = "the disk did not answer in time".into();
+                let obstacle = Obstacle::FilenameUnavailable(error);
+                self.refuse(pending.ticket, &pending.facts, obstacle);
+            }
+        }
+    }
+
+    fn boundary_unavailable(&mut self, ticket: Ticket, facts: &Facts, reason: &str) {
+        self.log(EventBody::BoundaryUnavailable(BoundaryUnavailable {
+            source: facts.source.clone(),
+            stage: BoundaryStage::DrainToStableBoundary,
+            error_type: ErrorType::Timeout,
+            message: reason.into(),
+        }));
+        self.refuse(ticket, facts, Obstacle::BoundaryUnavailable);
+    }
+
+    fn refuse(&mut self, ticket: Ticket, facts: &Facts, obstacle: Obstacle) {
+        let now = self.now;
+        let selector = self.selector.as_mut();
+        // The ticket is from this selector.
+        if let Some(Ok(decision)) = selector.map(|selector| selector.refuse(ticket, obstacle, now))
+        {
+            self.log_decision(facts, now, decision);
+        }
+    }
+
+    fn log_decision(&mut self, facts: &Facts, decided: HostNanos, decision: Decision) {
+        if let Decision::Rejected { .. } = decision {
+            self.summary.rejected += 1;
+        }
+        let capacity = self.capacity();
+        self.log(EventBody::Request(Box::new(Request {
+            source: facts.source.clone(),
+            detected_ns: facts.detected,
+            configured_input: facts.configured_input.to_string(),
+            decision_timestamp_ns: decided,
+            capacity,
+            route: RequestRoute::AsAnnounced,
+            decision,
+        })));
+    }
+}

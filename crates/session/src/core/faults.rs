@@ -1,0 +1,182 @@
+//! What a fault does to the recordings, and in which order the log tells it.
+
+use cam_recorder_events::{
+    ErrorType, EventBody, Fault, FaultEvidence, FrameLoss, IntegrityFault, ObservedLoss,
+    SegmentRef, StopReason,
+};
+use cam_recorder_segments::AfterFault;
+
+use super::{Core, Problem, publication::Stage};
+
+/// A fault and what the selector knows about it.
+pub(super) struct Found {
+    fault: Fault,
+    origin: Origin,
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    /// The selector found it itself.
+    Applied,
+    /// It has to be told. No image before this group can be affected.
+    FromGroup(u64),
+    /// It explains something that the selector finds by itself.
+    Explained,
+}
+
+impl Found {
+    pub fn applied(fault: Fault) -> Self {
+        let origin = Origin::Applied;
+        Self { fault, origin }
+    }
+
+    pub fn from_group(fault: Fault, first_group: u64) -> Self {
+        let origin = Origin::FromGroup(first_group);
+        Self { fault, origin }
+    }
+
+    pub fn explained(fault: Fault) -> Self {
+        let origin = Origin::Explained;
+        Self { fault, origin }
+    }
+}
+
+impl Core {
+    /// Ends the acquisition because of these faults.
+    ///
+    /// A reader of the log takes a fault for one that spoils every recording whose
+    /// `capture-complete` comes later. So the recordings that are not concerned get this
+    /// event first, and those that had it before are named.
+    pub(super) fn found(&mut self, found: Vec<Found>) {
+        if found.is_empty() {
+            return;
+        }
+        if let Some(selector) = &mut self.selector {
+            for Found { fault, origin } in &found {
+                if let Origin::FromGroup(first_group) = *origin {
+                    let (id, after) = (self.capture.id, AfterFault::Stop);
+                    // It has the name of this capture, so it is not refused.
+                    let _ = selector.fault(id, fault.clone(), first_group, after);
+                }
+            }
+        }
+        let spoiled = self.newly_spoiled();
+        self.log_unconcerned_captures();
+        let mut names: Vec<Option<SegmentRef>> = spoiled.into_iter().map(Some).collect();
+        for Found { mut fault, origin } in found {
+            if matches!(origin, Origin::Explained) && self.has_proven_recording() {
+                // Counts alone say that nobody knows since when images are missing, and then
+                // every recording of the acquisition is in doubt.
+                let error_type = ErrorType::Acquisition;
+                fault.evidence = FaultEvidence::AcquisitionError { error_type };
+            }
+            let is_new = !self.faults.contains(&fault);
+            if !is_new && names.is_empty() {
+                continue;
+            }
+            if names.is_empty() {
+                names.push(None);
+            }
+            for segment in names.drain(..) {
+                let fault = fault.clone();
+                let event = Box::new(IntegrityFault { segment, fault });
+                self.log(EventBody::IntegrityFault(event));
+            }
+            if is_new {
+                self.log_lost_frame(&fault);
+                self.explain(&fault, origin);
+                self.faults.push(fault);
+            }
+        }
+        self.stop(StopReason::IntegrityFault);
+    }
+
+    /// A fault that no camera process can send at present: it speaks against everything that
+    /// was ever recorded, at any time.
+    #[cfg(test)]
+    pub fn accuse_everything(&mut self, now: cam_recorder_events::HostNanos) {
+        self.advance(now);
+        let error_type = ErrorType::Acquisition;
+        let fault = Fault {
+            reason: "a synthetic fault".into(),
+            evidence: FaultEvidence::AcquisitionError { error_type },
+        };
+        self.found(vec![Found::from_group(fault, 0)]);
+        self.settle();
+    }
+
+    /// Whether the comparison with the pulses has shown that a recording is right. This only
+    /// means something once the acquisition has ended.
+    fn has_proven_recording(&self) -> bool {
+        self.summary.saved_valid > 0 || self.recordings.iter().any(|one| !one.is_spoiled)
+    }
+
+    /// The recordings against which nothing spoke before. Whoever was about to publish one of
+    /// them may not do so any more.
+    fn newly_spoiled(&mut self) -> Vec<SegmentRef> {
+        let Some(selector) = &self.selector else {
+            return Vec::new();
+        };
+        let mut spoiled = Vec::new();
+        for recording in &mut self.recordings {
+            let outcome = recording.handoff.as_ref();
+            let outcome = outcome.and_then(|id| selector.outcome_of(id));
+            let is_refuted = match &outcome {
+                Some(outcome) => !outcome.is_valid(),
+                None => selector.captured().any(|captured| {
+                    captured.recording_number == recording.number && captured.is_refuted
+                }),
+            };
+            if let (Stage::Permitted(permission), Some(outcome)) = (&recording.stage, &outcome)
+                && permission.clearance().outcome() != outcome
+            {
+                if permission.withdraw() {
+                    let permission = permission.clone();
+                    recording.stage = Stage::Withdrawn {
+                        permission,
+                        is_back: false,
+                    };
+                } else if !recording.is_spoiled {
+                    self.notices.push(format!(
+                        "{} already has its final name, but a fault that was found later speaks \
+                         against it. Do not use it as a valid recording.",
+                        recording.segment.event_id.as_str()
+                    ));
+                }
+            }
+            if is_refuted && !recording.is_spoiled {
+                recording.is_spoiled = true;
+                spoiled.push(recording.segment.clone());
+            }
+        }
+        spoiled
+    }
+
+    fn log_lost_frame(&mut self, fault: &Fault) {
+        if let FaultEvidence::FailedObservation(frame) = &fault.evidence {
+            self.log(EventBody::FrameLoss(FrameLoss::Observed(ObservedLoss {
+                camera_id: frame.camera_id.clone(),
+                frame_id: frame.frame_id,
+                timestamp_ns: None,
+                status: frame.status.clone(),
+                source: frame.source.clone(),
+                error_code: frame.error_code,
+                error_description: frame.error_description.clone(),
+            })));
+        }
+    }
+
+    /// The operator sees the first fault, unless a later one tells what to do about it.
+    fn explain(&mut self, fault: &Fault, origin: Origin) {
+        let is_advice = matches!(origin, Origin::Explained) && !self.has_advice;
+        let is_from_fault = self.faults.is_empty() || self.is_fault_shown;
+        if self.problem.is_none() || is_advice && is_from_fault {
+            self.has_advice = matches!(origin, Origin::Explained);
+            self.is_fault_shown = true;
+            self.problem = Some(Problem {
+                kind: ErrorType::Acquisition,
+                message: fault.reason.clone(),
+            });
+        }
+    }
+}
