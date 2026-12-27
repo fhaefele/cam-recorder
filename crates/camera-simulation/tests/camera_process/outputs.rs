@@ -657,6 +657,36 @@ fn closing_lowers_the_acknowledgement_whatever_the_acquisition_does() {
     }
 }
 
+#[test]
+fn closing_during_a_restart_prevents_new_frame_triggers() {
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(500));
+    let restart = PlannedFault::new(Step::StartAcquisition, slow).after(1);
+    let mut recorder = with_faults(&bench, [restart]);
+    let pool = recorder.default_capture(&request(1));
+    recorder.group(&pool);
+    let (_, end) = crate::stop(&mut recorder, &pool);
+    assert!(end.boundaries.settled());
+    recorder.grant(&pool);
+    recorder.begin_capture(START);
+
+    // Close arrives after the restart has entered the driver, before it
+    // can finish its baseline and turn on the Frame Triggers.
+    bench.wait_for_board("the second acquisition", |board| {
+        board.calls(Step::StartAcquisition) == 2
+    });
+    recorder.send(ToCameras::Close);
+    let messages = recorder.until_end();
+    assert_eq!(bench.board().calls(Step::StartTriggers), 1);
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        FromCameras::Started(2, Err(CameraError::NotPossibleNow(_)))
+    )));
+    let report = closed(&messages);
+    assert!(report.outputs_are_safe() && report.released.is_ok());
+    assert_eq!(recorder.reason(), Some(ExitReason::Finished));
+}
+
 /// The request to close overtakes a pulse that waits because lowering the one before is slow.
 #[test]
 fn a_pulse_that_waits_is_not_raised_after_the_request_to_close() {
