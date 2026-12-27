@@ -91,7 +91,7 @@ fn files_come_before_the_directory_and_nothing_is_listed_twice() {
         expected.map(|(name, state)| (name.to_owned(), state.to_owned()))
     );
     // The first one that opens is shown.
-    assert_eq!(browser.recording()["filename"], "clip10.h5");
+    assert_eq!(browser.recording()["label"], "clip10.h5");
 }
 
 /// Opening all recordings of a large directory would take long.
@@ -108,7 +108,7 @@ fn only_the_first_recordings_are_searched_for_one_that_can_be_aligned() {
             }
         }
         let browser = Browser::watching(directory.path());
-        assert_eq!(browser.recording()["filename"], selected);
+        assert_eq!(browser.recording()["label"], selected);
     }
 }
 
@@ -640,7 +640,7 @@ fn a_selection_that_fails_leaves_the_old_one() {
     let browser = Browser::of_files(&[&path("a.h5"), &path("b.h5")]);
     let bad = browser.ids("b.h5").remove(0);
     let problem = browser.select(&bad).unwrap_err();
-    assert_eq!(browser.recording()["filename"], "a.h5");
+    assert_eq!(browser.recording()["label"], "a.h5");
     let list = browser.list();
     assert_eq!(list["entries"][1]["error"], problem);
     assert_eq!(

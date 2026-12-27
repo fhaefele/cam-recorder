@@ -1,5 +1,6 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod browser;
 mod play;
 
 use cam_recorder_cli::{
