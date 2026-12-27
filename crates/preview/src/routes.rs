@@ -121,12 +121,17 @@ impl Routes {
             Some(text) => text.parse().map_err(|_| "a number is invalid"),
             None => Ok(0),
         };
+        let session = query.get("session").unwrap_or_default();
+        // Other cameras can have been there then. Only an answer tells the page
+        // that this is another session.
+        let is_earlier = !session.is_empty() && session != self.session;
+        let crop = query.get("crop").filter(|_| !is_earlier);
         let mut wish = Wish {
             seen: number("seen")?,
             version: number("version")?,
-            crop: query.get("crop").map(|text| self.crop(text)).transpose()?,
+            crop: crop.map(|text| self.crop(text)).transpose()?,
         };
-        if query.get("session") != Some(&self.session) {
+        if session != self.session {
             // The page comes from an earlier session or is new.
             (wish.seen, wish.version) = (0, 0);
         }

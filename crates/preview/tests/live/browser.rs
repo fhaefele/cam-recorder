@@ -204,6 +204,8 @@ fn a_lost_connection_claims_no_outcome_and_a_new_session_starts_afresh() {
     let port = recorder.port;
     let mut browser = open(&recorder, "?layout=large");
     wait_for_images(&mut browser);
+    // The next session does not have the part of the image that this shows.
+    browser.click("#native");
     // Requests fail from now on, as after the end of the recorder's process.
     browser
         .run("window.realFetch = fetch; window.fetch = () => Promise.reject(TypeError('gone')); 0");
