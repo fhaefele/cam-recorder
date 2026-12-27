@@ -37,6 +37,8 @@ pub(crate) struct History {
     pub(crate) revisions: BTreeMap<u64, LoggedSettings>,
     /// The serial numbers in the first settings.
     pub(crate) cameras: Vec<String>,
+    /// How many cameras the last start had.
+    camera_count: Option<u64>,
     /// The revision that each settings file must hold, by the name of the file.
     pub(crate) saved_settings: BTreeMap<String, u64>,
     pub(crate) incidents: Incidents,
@@ -73,8 +75,6 @@ pub(crate) struct LoggedRequest {
     /// The images that were captured, by serial number.
     pub(crate) frame_counts: Option<PerCamera<u64>>,
     pub(crate) steps: Steps,
-    /// The line with a fault that names exactly this recording.
-    pub(crate) named_by_fault: Option<Position>,
     pub(crate) doubt: Option<Doubt>,
     pub(crate) conflict: Option<LoggedConflict>,
 }
@@ -101,8 +101,9 @@ pub(crate) struct Acceptance {
 pub(crate) struct LoggedConflict {
     pub(crate) line: u64,
     pub(crate) conflict: Conflict,
-    /// What the line misses can have been in a damaged line.
-    pub(crate) can_be_damage: bool,
+    /// The line needs another one before it that is missing. It says nothing
+    /// that another line denies.
+    pub(crate) only_lacks_line: bool,
 }
 
 /// Settings as the session applied them.
@@ -154,8 +155,12 @@ impl LoggedRequest {
         self.conflict.get_or_insert(LoggedConflict {
             line,
             conflict,
-            can_be_damage: has_damage
-                && matches!(conflict, Conflict::NeverAccepted | Conflict::NoVerdict),
+            only_lacks_line: match conflict {
+                Conflict::NoVerdict => true,
+                // Without damage, two lines name different recordings.
+                Conflict::NeverAccepted => has_damage,
+                _ => false,
+            },
         });
     }
 }
@@ -234,6 +239,7 @@ impl History {
             sources: Tally::default(),
             revisions: BTreeMap::new(),
             cameras: Vec::new(),
+            camera_count: None,
             saved_settings: BTreeMap::new(),
             incidents: Incidents::default(),
             faults: Faults::default(),
@@ -311,6 +317,7 @@ impl History {
             EventBody::Startup(startup) => {
                 let before = self.running.replace(record.acquisition_index);
                 self.without_stop = self.without_stop.or(before);
+                self.camera_count = Some(startup.camera_count);
                 let settings = LoggedSettings {
                     line,
                     sha256: Excerpt::new(&startup.configuration_sha256),
@@ -339,7 +346,7 @@ impl History {
             EventBody::ShutdownComplete(shutdown) => self.shutdown = Some(shutdown.clone()),
             _ => {
                 if let Some(segment) = body.segment() {
-                    self.recording(at, segment, body);
+                    self.recording(line, segment, body);
                 }
             }
         }
@@ -423,8 +430,11 @@ impl History {
             return;
         };
         if accepted.acceptance.is_some() {
-            // Nothing is taken from a second acceptance.
-            return accepted.disagrees(line, Conflict::RepeatedAcceptance, false);
+            // Nothing else is taken from a second acceptance.
+            if let Err(conflict) = accepted.recording.accept_again() {
+                accepted.disagrees(line, conflict, false);
+            }
+            return;
         }
         // Another event about it can come first in a damaged log.
         if accepted.recording.segment() != segment {
@@ -442,16 +452,16 @@ impl History {
         self.held_bytes += held;
     }
 
-    fn recording(&mut self, at: Position, segment: &SegmentRef, body: &EventBody) {
-        let line = at.line;
+    fn recording(&mut self, line: u64, segment: &SegmentRef, body: &EventBody) {
         let has_damage = self.unreadable_lines > 0;
+        let cameras = self.camera_count;
         let Some(request) = self.about(line, segment) else {
             return;
         };
         if request.acceptance.is_none() {
             request.disagrees(line, Conflict::NeverAccepted, has_damage);
         }
-        if let Err(conflict) = request.recording.observe(body) {
+        if let Err(conflict) = request.recording.observe(body, cameras) {
             request.disagrees(line, conflict, has_damage);
         }
         match body {
@@ -468,10 +478,6 @@ impl History {
             }
             EventBody::CaptureComplete(complete) => {
                 request.frame_counts = plausible(&complete.frame_counts);
-            }
-            EventBody::IntegrityFault(_) => {
-                request.named_by_fault.get_or_insert(at);
-                return;
             }
             EventBody::FrameLoss(FrameLoss::SegmentSummary(_)) => {
                 let index = self.by_id[&segment.event_id];
@@ -519,7 +525,6 @@ impl History {
             cause: None,
             frame_counts: None,
             steps: Steps::default(),
-            named_by_fault: None,
             doubt: None,
             conflict: None,
         };

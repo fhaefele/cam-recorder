@@ -191,7 +191,8 @@ struct Request<'a> {
     detected_ns: Option<u64>,
     capture_acquisition_index: u64,
     configuration_revision: u64,
-    /// What the log says about the recording, whether or not it is right.
+    /// What follows from the lines about the recording. It is not `valid` if one of
+    /// them speaks against it.
     logged_result: Option<&'static str>,
     logged_cause: Option<&'a Excerpt>,
 }

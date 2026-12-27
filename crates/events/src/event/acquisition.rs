@@ -201,7 +201,10 @@ pub struct SkippedFrameTriggers {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Fields")]
 pub struct IntegrityFault {
-    /// The segment that was being captured.
+    /// The segment that was being captured. The fault speaks against its
+    /// recording, so a fault during a capture must name it: after a recovery,
+    /// nothing else would say that the recording is not valid. A fault after
+    /// the capture must name none.
     #[serde(flatten)]
     pub segment: Option<SegmentRef>,
     #[serde(flatten)]
@@ -280,7 +283,9 @@ pub struct PublicationMonitor {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stopped {
     pub acknowledgement_output: AcknowledgementOutput,
-    /// `None` if they never started or could not be stopped for certain.
+    /// `None` if no camera was opened, or if nobody knows whether they stopped.
+    /// If they never started on open cameras, it is `true` after a stop that
+    /// succeeded. A session is no success without that.
     pub frame_triggers_stopped: Option<bool>,
     pub outstanding_segments: u64,
 }

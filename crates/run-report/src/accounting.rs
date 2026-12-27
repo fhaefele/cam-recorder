@@ -391,7 +391,7 @@ impl Judge<'_> {
         };
         let (state, reason) = match &self.request.conflict {
             Some(found) if hides(found, state) => {
-                let state = if found.can_be_damage {
+                let state = if found.only_lacks_line {
                     RequestState::Unconfirmed
                 } else {
                     RequestState::Contradictory
@@ -536,10 +536,6 @@ impl Judge<'_> {
 
     /// The state if the log and the file call the recording valid.
     fn valid(&self) -> (RequestState, Option<String>) {
-        if let Some(at) = self.request.named_by_fault {
-            let reason = format!("{at} of the log tells of a fault in this recording");
-            return (RequestState::Contradictory, Some(reason));
-        }
         let segment = self.request.recording.segment();
         let everywhere = self.history.faults.doubt(segment.capture_acquisition_index);
         let doubt = everywhere.map(str::to_owned);
@@ -742,7 +738,7 @@ fn hides(found: &LoggedConflict, state: RequestState) -> bool {
             | RequestState::Unreadable
             | RequestState::Unsupported
     );
-    is_proven || !found.can_be_damage && !is_about_file
+    is_proven || !found.only_lacks_line && !is_about_file
 }
 
 fn has_unfinished_name(name: &str) -> bool {

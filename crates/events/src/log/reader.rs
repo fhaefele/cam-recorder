@@ -198,6 +198,24 @@ impl<R: BufRead> LogReader<R> {
         }
     }
 
+    /// Why the session was no success, as far as its events say so themselves:
+    ///
+    /// - `failure` or `recovery-failed`
+    /// - `cleanup-failure`, except for the terminal
+    /// - a fault, a lost frame or a recovery, until a later `recovery-complete` or
+    ///   until the operator cancels the recovery
+    /// - a stop because a recording or the log could not be written, or an end of
+    ///   the capture for that reason
+    /// - `shutdown-complete` with Frame Triggers that did not certainly stop, an
+    ///   acknowledgement output that is not low, or outstanding segments. Both
+    ///   states may only be unknown if no camera was opened.
+    ///
+    /// The recordings are not looked at. Their results are in the summary.
+    pub fn reported_trouble(&self) -> Option<&str> {
+        let trouble = self.session.reported_trouble()?;
+        Some(&trouble.reason)
+    }
+
     /// Nothing at the end of the input.
     fn read_line(&mut self) -> Result<Option<Vec<u8>>, LineProblem> {
         let remaining = self.limits.total_bytes.saturating_sub(self.bytes);
@@ -362,7 +380,7 @@ impl<R: BufRead> Iterator for LogReader<R> {
             line: self.lines,
             content,
         };
-        self.session.observe(&entry);
+        self.session.observe_entry(&entry);
         Some(entry)
     }
 }

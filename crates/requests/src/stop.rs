@@ -1,32 +1,41 @@
 use std::{
-    io::{self, IsTerminal},
-    os::fd::{AsFd, OwnedFd},
+    io, mem,
+    os::fd::{AsFd, BorrowedFd},
     sync::{
         Arc,
         atomic::AtomicBool,
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use crate::{
     Input, MonotonicNanos, StopCause, StopRequest,
     signals::{
-        Claim, Handlers, Pipe, accept_in_this_thread, forward_to_pipe, is_ignored,
-        refuse_to_suspend, restore_terminal_in_crash, watch_for_continuing,
+        Claim, Handlers, Pipe, accept_in_this_thread, forward_to_pipe, is_ignored, is_stopping,
+        note_stop, refuse_to_suspend, restore_terminal_in_crash, watch_for_continuing,
     },
-    terminal::is_closed,
+    terminal::{is_closed, is_terminal, restore_in_crash},
 };
 
 /// Turns `SIGINT`, `SIGTERM` and `SIGHUP` into [`Input::Stop`] instead of ending the
 /// process, and makes `SIGTSTP` do nothing, because a suspended recorder loses images.
 ///
+/// `SIGXFSZ` is not for a session but for the whole program, see
+/// [`refuse_too_large_files`](crate::refuse_too_large_files).
+///
 /// Keep it until everything that was recorded is on disk. Once it is dropped, these
-/// signals end or suspend the process at once. A [`Keyboard`](crate::Keyboard) keeps it
+/// signals end or suspend the process at once. A program that has told its outcome keeps it
+/// with [`keep_until_exit`](Self::keep_until_exit). A [`Keyboard`](crate::Keyboard) keeps it
 /// alive too.
 ///
-/// Install it before other threads start. They inherit that faults are not blocked, without
-/// which the terminal would not come back after one.
+/// Install it before anything that can take long, because a script that starts the recorder
+/// with `&` makes it ignore `SIGINT` until then. Nothing in here waits for a disk or a
+/// terminal. [`Step`](crate::Step) is for what does.
+///
+/// Also install it before other threads start. They inherit that faults are not blocked,
+/// without which the terminal would not come back after one.
 ///
 /// `SIGHUP` stays ignored if it was ignored when the program started, as `nohup`
 /// does.
@@ -48,6 +57,9 @@ pub(crate) struct Handling {
     _claim: Claim,
 }
 
+/// How long a program may take to end after it has told its outcome.
+const END_LIMIT: Duration = Duration::from_secs(5);
+
 static IS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 fn claim() -> io::Result<Claim> {
@@ -64,11 +76,7 @@ impl StopSignals {
         if !is_ignored(libc::SIGHUP)? {
             signals.push(libc::SIGHUP);
         }
-        let stdin = io::stdin();
-        let terminal = stdin
-            .is_terminal()
-            .then(|| stdin.as_fd().try_clone_to_owned())
-            .transpose()?;
+        let stdin = io::stdin().as_fd().try_clone_to_owned()?;
 
         let (inputs, receiver) = mpsc::channel();
         let (pipe, stop) = forward_to_pipe(&signals)?;
@@ -90,11 +98,37 @@ impl StopSignals {
                 // `SIGCONT` is for the keyboard.
                 signals.push(libc::SIGCONT);
                 accept_in_this_thread(&signals);
-                forward(pipe, terminal.as_ref(), &inputs);
+                forward(pipe, stdin.as_fd(), &inputs);
             })?;
         handling.thread = Some(thread);
         let shared = Arc::new(handling);
         Ok((Self { shared }, receiver))
+    }
+
+    /// For the last step of a program, after it has told its outcome. A signal can no longer
+    /// change the exit code.
+    ///
+    /// The program should now end with `exit_code`. Because signals cannot end it any more,
+    /// it is ended with that code if something still keeps it for 5 seconds, such as a
+    /// library that waits when it is unloaded.
+    pub fn keep_until_exit(self, exit_code: u8) {
+        let end = thread::Builder::new().name("last-chance".into());
+        let end = end.spawn(move || {
+            thread::sleep(END_LIMIT);
+            restore_in_crash();
+            // SAFETY: This runs nothing that could wait.
+            unsafe { libc::_exit(exit_code.into()) }
+        });
+        // Without that thread, the signals have to be able to end the program.
+        if end.is_ok() {
+            mem::forget(self);
+        }
+    }
+
+    /// Whether the session should end, for a reason that is in the receiver or on its way
+    /// there. A signal counts from the moment its handler has run.
+    pub fn is_stopping(&self) -> bool {
+        is_stopping()
     }
 }
 
@@ -108,8 +142,29 @@ impl Drop for Handling {
     }
 }
 
-/// Returns when the pipe is closed. The receiver may be gone, if the session has ended.
-fn forward(pipe: &Pipe, terminal: Option<&OwnedFd>, inputs: &Sender<Input>) {
+/// Sends an input and calls `note` if the session should end because of it. The receiver
+/// may be gone, if the session has ended.
+///
+/// Whoever sees a stop that has no reason yet takes it for one of the operator. So an error
+/// is sent before it is noted.
+pub(crate) fn deliver(inputs: &Sender<Input>, input: Input, note: impl FnOnce()) {
+    match input {
+        Input::Request(_) => {
+            let _ = inputs.send(input);
+        }
+        Input::Stop(_) => {
+            note();
+            let _ = inputs.send(input);
+        }
+        Input::Failed(_) => {
+            let _ = inputs.send(input);
+            note();
+        }
+    }
+}
+
+/// Returns when the pipe is closed.
+fn forward(pipe: &Pipe, stdin: BorrowedFd<'_>, inputs: &Sender<Input>) {
     let mut buffer = [0; 16];
     loop {
         let signals = match pipe.read(&mut buffer) {
@@ -117,7 +172,7 @@ fn forward(pipe: &Pipe, terminal: Option<&OwnedFd>, inputs: &Sender<Input>) {
             Ok(None) => return,
             Err(error) => {
                 let error = format!("could not receive signals: {error}");
-                let _ = inputs.send(Input::Failed(io::Error::other(error)));
+                deliver(inputs, Input::Failed(io::Error::other(error)), note_stop);
                 return;
             }
         };
@@ -127,12 +182,11 @@ fn forward(pipe: &Pipe, terminal: Option<&OwnedFd>, inputs: &Sender<Input>) {
                 libc::SIGINT => StopCause::CtrlC,
                 libc::SIGTERM => StopCause::Sigterm,
                 // The kernel and the shell send it when the window is closed.
-                _ if terminal.is_some_and(|terminal| is_closed(terminal.as_fd())) => {
-                    StopCause::TerminalClosed
-                }
+                _ if is_closed(stdin) && is_terminal(stdin) => StopCause::TerminalClosed,
                 _ => StopCause::Sighup,
             };
-            let _ = inputs.send(Input::Stop(StopRequest { cause, detected }));
+            let stop = Input::Stop(StopRequest { cause, detected });
+            deliver(inputs, stop, note_stop);
         }
     }
 }
@@ -161,9 +215,18 @@ mod tests {
     }
 
     #[test]
+    fn whoever_sees_that_a_session_failed_also_finds_the_reason() {
+        let (inputs, receiver) = mpsc::channel();
+        let mut found = None;
+        let failed = Input::Failed(io::Error::other("a synthetic fault"));
+        deliver(&inputs, failed, || found = receiver.try_recv().ok());
+        assert!(matches!(found, Some(Input::Failed(_))));
+    }
+
+    #[test]
     fn a_pipe_that_fails_is_reported() {
         let (inputs, receiver) = mpsc::channel();
-        forward(&Pipe::broken(), None, &inputs);
+        forward(&Pipe::broken(), io::stdin().as_fd(), &inputs);
         assert!(matches!(receiver.try_recv(), Ok(Input::Failed(_))));
     }
 }

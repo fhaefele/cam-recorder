@@ -340,7 +340,7 @@ fn a_result_with_another_path_still_counts_as_one() {
     let report = run.report();
     assert_eq!(states(&report), [("one", Contradictory), ("two", Invalid)]);
     let request = &document(&report)["requests"][0];
-    assert_eq!(request["logged_result"], "valid");
+    assert_eq!(request["logged_result"], "invalid");
     let reason = request["reason"].as_str().unwrap();
     assert!(reason.contains("has a path that does not fit"), "{reason}");
 }

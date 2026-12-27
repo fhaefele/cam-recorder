@@ -1,29 +1,61 @@
 //! The view of a running recording on stdout and stderr.
 
+mod panics;
 mod render;
 mod shorten;
 mod stream;
 
 pub use render::EventRenderer;
-pub use stream::StatusStream;
+pub use stream::{StatusStream, StatusTarget};
 
-use crate::{Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Style, report};
+use panics::PanicReports;
+use stream::CLOSE_TIMEOUT;
+
+use crate::{
+    Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Role, Style,
+    camera_output::{CameraLines, bounded_line, cut},
+    json,
+    log::{RecordingResult, Session, SessionEnd, UnknownEnd},
+    report,
+};
 use serde::Serialize;
+use std::fmt::Write;
+
+/// Much more than a reason needs. A longer one would not fit into the queue, and
+/// the reader would get none.
+const FAILURE_CHARS: usize = 10_000;
+
+/// How many recordings are named at the end that are not valid.
+const NAMED_RECORDINGS: usize = 10;
 
 /// Shows the events of `cam-recorder record`, either as text for people or as
 /// JSON Lines for a client.
 ///
 /// No method waits for the reader or reports a failure, because the recording
-/// must not depend on its display. See [`StatusStream`].
+/// must not depend on its display. See [`StatusStream`]. Only the last ones,
+/// [`finished`](Self::finished), [`failed`](Self::failed) and
+/// [`close`](Self::close), wait for a quarter of a second.
 ///
-/// The caller passes the events in the order of the session log.
+/// The caller passes every event of the session log, in the same order. From
+/// them this keeps its own account of the recordings, by the same rules as
+/// [`SessionEnd`], so that a session cannot call itself a success if its events
+/// say something else.
+///
+/// Whatever the outcome, stderr gets one account at the end: why the session
+/// failed, which recordings are not valid, and that a part of stdout was lost.
+/// If stderr did not take every message until the last event for a client, that
+/// event says so. If both are lost, only the exit code and the session log are
+/// left.
 pub struct RecordStatus {
+    /// First, so that it is dropped before the stream that it needs.
+    panics: Option<PanicReports>,
     form: Form,
     output: StatusStream,
     errors: StatusStream,
     error_style: Style,
-    /// The totals from the end of the session, for a final error.
-    summary: Option<RecordingSummary>,
+    session: Session,
+    /// How many events there were, which is the line of the last one in the log.
+    events: u64,
 }
 
 enum Form {
@@ -41,6 +73,10 @@ struct FinalEvent<'a> {
     event_version: u64,
     #[serde(flatten)]
     outcome: Outcome,
+    /// Only there if it is true. A panic or a failure can be missing on stderr.
+    /// Lines of the camera library do not count.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stderr_incomplete: bool,
     #[serde(flatten)]
     details: FinalDetails<'a>,
 }
@@ -59,7 +95,38 @@ enum FinalDetails<'a> {
         diagnostic: Option<&'a crate::Diagnostic>,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<RecordingSummary>,
+        /// Only for wrong arguments, which every other command reports here.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<Message>,
     },
+}
+
+#[derive(Serialize)]
+struct Message {
+    message: String,
+}
+
+/// The only line that `record --json` prints if its arguments are wrong.
+///
+/// It has the message twice: where a reader of the stream looks for it, and
+/// where the other commands have it. Nothing is recorded yet, so it may wait
+/// for its reader and is not shortened.
+pub fn usage_error_event(failure: &Failure) -> String {
+    let message = failure.to_string();
+    let mut line = json::line(&FinalEvent {
+        event: "error",
+        event_version: Event::VERSION,
+        outcome: failure.outcome,
+        stderr_incomplete: false,
+        details: FinalDetails::Error {
+            message: message.clone(),
+            diagnostic: failure.diagnostic.as_ref(),
+            summary: None,
+            error: Some(Message { message }),
+        },
+    });
+    line.push('\n');
+    line
 }
 
 impl RecordStatus {
@@ -82,18 +149,19 @@ impl RecordStatus {
 
     fn new(form: Form, output: StatusStream, errors: StatusStream, error_style: Style) -> Self {
         Self {
+            panics: None,
             form,
             output,
             errors,
             error_style,
-            summary: None,
+            session: Session::default(),
+            events: 0,
         }
     }
 
     pub fn event(&mut self, event: &Event) {
-        if let EventBody::ShutdownComplete(shutdown) = &event.body {
-            self.summary = Some(shutdown.summary);
-        }
+        self.events += 1;
+        self.session.observe(self.events, Some(event.into()));
         match &mut self.form {
             Form::Text(renderer) => {
                 if let Some(text) = renderer.render(event) {
@@ -114,70 +182,246 @@ impl RecordStatus {
 
     /// Reports a session that stopped without an error, and returns its outcome.
     ///
-    /// `artifact_paths` are the valid and invalid recordings in the order of
-    /// their acceptance. `run_directory` is `None` if the directory was removed
-    /// because nothing was requested.
-    pub fn finished(
-        &mut self,
-        summary: RecordingSummary,
-        run_directory: Option<&str>,
-        artifact_paths: &[String],
-    ) -> Outcome {
-        let outcome = Outcome::of_session(&summary);
-        match &self.form {
-            Form::Text(renderer) => {
-                let mut text = renderer.summary(&summary);
-                if run_directory.is_none() {
-                    text.push_str("\nNo run directory retained.");
-                }
-                self.output.send_text(text);
+    /// The events have to prove that. It is a failure if they do not end with
+    /// `shutdown-complete`, if they contradict each other or its totals, if they
+    /// say themselves that the session went wrong, see
+    /// [`LogReader::reported_trouble`](crate::LogReader::reported_trouble), or if
+    /// they do not agree with these arguments:
+    ///
+    /// - `artifact_paths` are the valid and invalid recordings in the order of
+    ///   their acceptance, with the same paths as in the events.
+    /// - `run_directory` is that of `session-start`, or `None` if the directory
+    ///   was removed because no request was accepted.
+    pub fn finished(&mut self, run_directory: Option<&str>, artifact_paths: &[String]) -> Outcome {
+        let summary = match self.proven_summary(run_directory, artifact_paths) {
+            Ok(summary) => summary,
+            Err((outcome, reason)) => {
+                return self.failed(&Failure::new(outcome, "Recording failed", reason));
             }
-            Form::Json { .. } => self.send_final(
-                "finished",
-                outcome,
-                FinalDetails::Finished {
-                    run_directory,
-                    artifact_paths,
-                    summary,
-                },
-                "",
-            ),
+        };
+        let outcome = Outcome::of_session(&summary);
+        if let Form::Text(renderer) = &self.form {
+            let mut text = renderer.summary(&summary);
+            if run_directory.is_none() {
+                text.push_str("\nNo run directory retained.");
+            }
+            self.output.send_text(text);
         }
+        self.name_imperfect_recordings();
+        let details = FinalDetails::Finished {
+            run_directory,
+            artifact_paths,
+            summary,
+        };
+        self.send_final("finished", outcome, details, "");
         outcome
     }
 
-    /// Reports a session that ended with an error, and returns its outcome.
-    pub fn failed(&mut self, failure: &Failure) -> Outcome {
-        let summary = self
-            .summary
-            .filter(|summary| summary.accepted() > 0 || summary.rejected > 0);
-        match (&self.form, summary) {
-            (Form::Text(renderer), Some(summary)) => {
-                self.output.send_text(renderer.summary(&summary));
+    /// The totals, or why the session did not simply stop.
+    fn proven_summary(
+        &self,
+        run_directory: Option<&str>,
+        artifact_paths: &[String],
+    ) -> Result<RecordingSummary, (Outcome, String)> {
+        if let Some(trouble) = self.session.reported_trouble() {
+            return Err((trouble.outcome, trouble.reason.clone()));
+        }
+        self.agreed_summary(run_directory, artifact_paths)
+            .map_err(|reason| (Outcome::RecordingFailed, reason))
+    }
+
+    /// The totals, if the events and the arguments of `finished` agree.
+    fn agreed_summary(
+        &self,
+        run_directory: Option<&str>,
+        artifact_paths: &[String],
+    ) -> Result<RecordingSummary, String> {
+        let summary = match self.session.end() {
+            SessionEnd::Stopped(summary) => summary,
+            SessionEnd::Unknown(UnknownEnd::NoShutdown) => {
+                return Err("the session ended without its totals".into());
             }
-            (Form::Text(_), None) => {}
-            (Form::Json { .. }, summary) => self.send_final(
-                "error",
-                failure.outcome,
-                FinalDetails::Error {
-                    message: failure.to_string(),
-                    diagnostic: failure.diagnostic.as_ref(),
-                    summary,
-                },
-                &failure.label,
-            ),
+            SessionEnd::Unknown(reason) => {
+                return Err(format!("the session contradicts itself: {reason}"));
+            }
+        };
+        let is_known = match run_directory {
+            None => summary.accepted() == 0,
+            known => known == self.session.run_directory(),
+        };
+        if !is_known {
+            return Err(match run_directory {
+                Some(named) => format!(
+                    "the session names {named} as its run directory, but its events have {}",
+                    self.session.run_directory().unwrap_or("none")
+                ),
+                None => "the session names no run directory for its recordings".into(),
+            });
+        }
+        let recordings = self.session.recordings().into_iter();
+        let mut saved = recordings
+            .filter(|(_, result)| {
+                matches!(
+                    result,
+                    Some(RecordingResult::Valid | RecordingResult::Invalid)
+                )
+            })
+            .map(|(path, _)| path);
+        let mut named = artifact_paths.iter().map(String::as_str);
+        loop {
+            match (named.next(), saved.next()) {
+                (None, None) => return Ok(summary),
+                (named, saved) if named == saved => {}
+                (named, saved) => {
+                    return Err(format!(
+                        "the session names the recording {} where its events have {}",
+                        named.unwrap_or("none"),
+                        saved.unwrap_or("none")
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Reports a session that ended with an error, and returns its outcome. A
+    /// label or reason of more than 10000 characters is cut.
+    ///
+    /// The totals are those that follow from the events. A session that has
+    /// accepted a request was not interrupted before it could do its work.
+    pub fn failed(&mut self, failure: &Failure) -> Outcome {
+        let summary = Some(self.session.counts())
+            .filter(|summary| summary.accepted() > 0 || summary.rejected > 0);
+        let late = (failure.outcome == Outcome::Interrupted
+            && summary.is_some_and(|summary| summary.accepted() > 0))
+        .then(|| {
+            Failure::new(
+                Outcome::RecordingFailed,
+                "Recording failed",
+                "the session was interrupted after it had accepted a request",
+            )
+        });
+        let failure = late.as_ref().unwrap_or(failure);
+        let failure = &Failure {
+            outcome: failure.outcome,
+            label: cut(&failure.label, FAILURE_CHARS).into_owned(),
+            reason: failure
+                .reason
+                .as_ref()
+                .map(|reason| cut(reason, FAILURE_CHARS).into_owned()),
+            diagnostic: failure.diagnostic.clone(),
+        };
+        if let (Form::Text(renderer), Some(summary)) = (&self.form, &summary) {
+            self.output.send_text(renderer.summary(summary));
         }
         self.errors
             .send_text(report::failure_line(failure, self.error_style));
+        self.name_imperfect_recordings();
+        let details = FinalDetails::Error {
+            message: failure.to_string(),
+            diagnostic: failure.diagnostic.as_ref(),
+            summary,
+            error: None,
+        };
+        self.send_final("error", failure.outcome, details, &failure.label);
         failure.outcome
     }
 
-    /// Gives the readers at most 0.25 seconds each to take the rest.
-    pub fn close(self) {
-        self.output.close();
+    /// Says on stderr which recordings are not valid, because the reader of
+    /// stdout may be gone.
+    fn name_imperfect_recordings(&self) {
+        let recordings = self.session.recordings().into_iter();
+        let imperfect: Vec<_> = recordings
+            .filter_map(|(path, result)| {
+                let problem = match result {
+                    Some(RecordingResult::Valid) => return None,
+                    Some(RecordingResult::Invalid) => "invalid",
+                    Some(RecordingResult::Incomplete) => "incomplete",
+                    Some(RecordingResult::Failed) => "not stored",
+                    None => "without a known result",
+                };
+                Some((path, problem))
+            })
+            .collect();
+        if imperfect.is_empty() {
+            return;
+        }
+        let all = self.session.counts().accepted();
+        let directory = self.session.run_directory();
+        let place = directory.map_or_else(String::new, |directory| format!(" in {directory}"));
+        let head = Failure::new(
+            Outcome::CaptureInvalid,
+            "Not every recording is valid",
+            cut(
+                &format!("{} of {all}{place}", imperfect.len()),
+                FAILURE_CHARS,
+            ),
+        );
+        let mut text = report::failure_line(&head, self.error_style);
+        for (path, problem) in imperfect.iter().take(NAMED_RECORDINGS) {
+            let name = path.rsplit_once('/').map_or(*path, |(_, name)| name);
+            let _ = write!(text, "\n  {}: {problem}", bounded_line(name));
+        }
+        if let Some(more @ 1..) = imperfect.len().checked_sub(NAMED_RECORDINGS) {
+            let _ = write!(text, "\n  and {more} more");
+        }
+        self.errors.send_text(text);
+    }
+
+    /// Shows on stderr what the camera program printed. The camera library
+    /// writes there whatever it likes, so this never reaches stdout. It is not
+    /// in the session log either, whose readers know every kind of line.
+    ///
+    /// If stderr is not read in time, these lines are left out first.
+    pub fn camera_output(&mut self, text: &str) {
+        let CameraLines { omitted, shown } = CameraLines::of(text);
+        if omitted > 0 {
+            self.errors.leave_out(omitted);
+        }
+        for line in shown {
+            self.errors.send_extra(line);
+        }
+    }
+
+    /// Reports the panics of all threads as lines on stderr, until
+    /// [`close`](Self::close).
+    ///
+    /// Rust would write them directly. If nobody reads stderr, the failed thread
+    /// then waits forever, and so does everything that waits for that thread.
+    ///
+    /// The failed thread waits at most 0.25 seconds until its line is written,
+    /// because a panic can also end the process, for example in a function that
+    /// C calls. After one wait in vain, no later panic waits.
+    ///
+    /// Such a panic, and one while another unwinds, has a limit that no hook can
+    /// change: Rust itself writes a last line to stderr before it ends the
+    /// process. If nobody reads stderr, the process hangs there until somebody
+    /// does, or until `SIGQUIT` or `SIGKILL` ends it.
+    ///
+    /// The line has the place and the message. There is no backtrace, whatever
+    /// `RUST_BACKTRACE` says.
+    pub fn report_panics(&mut self) {
+        if self.panics.is_none() {
+            self.panics = Some(PanicReports::start(self.errors.share()));
+        }
+    }
+
+    /// Gives the readers at most 0.25 seconds each to take the rest. If a part of
+    /// stdout was lost, stderr says so.
+    ///
+    /// Rust writes later panics itself again, so that none of them ends up in a
+    /// stream that is closed.
+    pub fn close(mut self) {
+        self.panics = None;
+        if let Some(loss) = self.output.close() {
+            let loss = bounded_line(&format!("The output is not complete, {loss}"));
+            self.errors
+                .send_text(self.error_style.paint(Role::Warning, &loss));
+        }
         self.errors.close();
     }
 
+    /// The last line for a client. It comes after everything on stderr, so that it
+    /// can say whether that has arrived. A person has no such line.
     fn send_final(
         &self,
         event: &'static str,
@@ -185,10 +429,14 @@ impl RecordStatus {
         details: FinalDetails,
         label: &str,
     ) {
+        if matches!(self.form, Form::Text(_)) {
+            return;
+        }
         let event = FinalEvent {
             event,
             event_version: Event::VERSION,
             outcome,
+            stderr_incomplete: !self.errors.wait(CLOSE_TIMEOUT),
             details,
         };
         self.output.send_json(&event, label);

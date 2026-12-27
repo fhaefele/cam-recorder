@@ -62,9 +62,12 @@ fn shutdown_cannot_erase_recorded_rejections() {
     let SessionEnd::Unknown(reason) = end_of(log) else {
         panic!("two requests were rejected")
     };
+    let line = line_of("shutdown-complete/0") + 1;
     assert_eq!(
         reason.to_string(),
-        "line 71 of the log counts 0 rejected requests, but the lines before it have 2"
+        format!(
+            "line {line} of the log counts 0 rejected requests, but the lines before it have 2"
+        )
     );
 }
 
@@ -235,7 +238,8 @@ fn a_stored_recording_cannot_get_another_verdict_or_result() {
         later["acquisition_index"] = events[last]["acquisition_index"].clone();
         match place {
             "frame-loss/0" => later["valid"] = json!(false),
-            "segment-incomplete/0" => {
+            "writer-start/0" => later["path"] = stored["path"].clone(),
+            "segment-incomplete/0" | "segment-incomplete-queued/0" => {
                 let path = stored["path"].as_str().unwrap();
                 later["path"] = path.replace(".h5", ".incomplete.h5").into();
             }
@@ -252,9 +256,60 @@ fn a_stored_recording_cannot_get_another_verdict_or_result() {
         ("frame-loss/0", "saved_invalid", Conflict::Verdict),
         ("segment-incomplete/0", "incomplete", Conflict::Result),
         ("writer-failure/0", "publication_failures", Conflict::Result),
+        // It is stored, so nothing can still be on its way.
+        (
+            "segment-incomplete-queued/0",
+            "saved_invalid",
+            Conflict::Result,
+        ),
+        ("writer-start/0", "saved_invalid", Conflict::Result),
     ] {
         let end = end_with(place, counted_as);
         assert_eq!(end, contradiction(last + 1, conflict), "{place}");
+    }
+}
+
+/// Each of them says something that a stored recording needs.
+#[test]
+fn a_stored_recording_was_captured_and_judged() {
+    let stored = line_of("writer-complete/0");
+    for missing in ["capture-complete/0", "frame-loss/0"] {
+        let mut events = example();
+        let removed = events.remove(line_of(missing));
+        assert_eq!(removed["event_id"], events[stored - 1]["event_id"]);
+        // One line less, but lines count from 1.
+        let expected = contradiction(stored, Conflict::NoVerdict);
+        assert_eq!(end_of_events(&events), expected, "{missing}");
+    }
+}
+
+/// Whichever of the two is right, the recording has only one number of frames.
+#[test]
+fn a_capture_cannot_be_complete_with_other_frame_counts() {
+    let captured = line_of("capture-complete/0");
+    let stored = line_of("writer-complete/0");
+    let judged = line_of("frame-loss/0");
+    assert!(captured < judged && judged < stored);
+    let whole = end_of_events(&example());
+    for place in [captured + 1, judged + 1, stored + 1] {
+        let with = |counts: Value| {
+            let mut events = example();
+            let mut second = events[captured].clone();
+            second["frame_counts"] = counts;
+            events.insert(place, second);
+            end_of_events(&events)
+        };
+        let expected = contradiction(place + 1, Conflict::FrameCounts);
+        for counts in [
+            json!({"SYN-LEFT": 199, "SYN-RIGHT": 199}),
+            json!({"SYN-LEFT": 200, "SYN-RIGHT": 199}),
+            json!({"SYN-LEFT": 200}),
+        ] {
+            assert_eq!(with(counts.clone()), expected, "{place} {counts}");
+        }
+        // The same event again says nothing new.
+        let same = with(json!({"SYN-RIGHT": 200, "SYN-LEFT": 200}));
+        assert_eq!(same, whole, "{place}");
     }
 }
 
@@ -550,6 +605,7 @@ impl Recorder {
                 } else {
                     json!("frames lost")
                 };
+                self.emit_for(&recording, "capture-complete", json!({}));
                 self.emit_for(
                     &recording,
                     "frame-loss",
@@ -797,40 +853,6 @@ proptest! {
             claimed == summary
         );
     }
-}
-
-#[test]
-fn a_recording_is_not_stored_before_its_capture_was_judged() {
-    let mut events = example();
-    events.remove(line_of("frame-loss/0"));
-    let line = line_of("writer-complete/0");
-    assert_eq!(
-        end_of_events(&events),
-        contradiction(line, Conflict::NoVerdict)
-    );
-}
-
-#[test]
-fn a_capture_with_an_integrity_fault_is_not_valid() {
-    let fault = |before| {
-        let mut events = example();
-        let segment = events[line_of("request/0")].clone();
-        let mut fault = events[line_of("integrity-fault/4")].clone();
-        assert!(fault["event_id"].is_null());
-        for key in [
-            "event_id",
-            "capture_acquisition_index",
-            "configuration_revision",
-        ] {
-            fault[key] = segment[key].clone();
-        }
-        events.insert(line_of(before), fault);
-        end_of_events(&events)
-    };
-    let verdict = contradiction(line_of("frame-loss/0") + 2, Conflict::Verdict);
-    assert_eq!(fault("frame-loss/0"), verdict);
-    // The capture was over.
-    assert!(matches!(fault("writer-start/0"), SessionEnd::Stopped(_)));
 }
 
 #[test]

@@ -786,8 +786,8 @@ fn a_recording_that_a_fault_names_is_not_valid() {
         run.stop();
         let report = run.report();
         assert_eq!(states(&report), [("one", Contradictory)]);
-        assert!(reason(&report, 0).contains("a fault in this recording"));
-        assert_eq!(report.outcome(), Outcome::Inconsistent);
+        assert!(reason(&report, 0).contains("contradicts what is known about the validity"));
+        assert_eq!(report.outcome(), Outcome::Unknown);
     }
 }
 
@@ -1361,11 +1361,25 @@ fn a_skip_is_located_although_the_interval_is_a_little_short() {
 /// recording has.
 #[test]
 fn a_missing_event_about_a_recording_raises_doubt() {
-    for (event, missing) in [
-        ("capture-complete", "how many images were captured"),
-        ("writer-start", "that writing it began"),
-        ("acknowledgement", "that its request was acknowledged"),
-        ("capacity-released", "that its slot became free again"),
+    use Outcome::{Inconsistent, Unknown};
+    for (event, missing, outcome) in [
+        ("capture-complete", "how many images were captured", Unknown),
+        (
+            "frame-loss",
+            "not every line about its capture comes before it",
+            Unknown,
+        ),
+        ("writer-start", "that writing it began", Inconsistent),
+        (
+            "acknowledgement",
+            "that its request was acknowledged",
+            Inconsistent,
+        ),
+        (
+            "capacity-released",
+            "that its slot became free again",
+            Inconsistent,
+        ),
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
@@ -1374,16 +1388,22 @@ fn a_missing_event_about_a_recording_raises_doubt() {
         let report = run.report();
         assert_eq!(states(&report), [("one", Unconfirmed)], "{event}");
         assert!(reason(&report, 0).ends_with(missing), "{event}");
-        assert_eq!(report.outcome(), Outcome::Inconsistent, "{event}");
+        assert_eq!(report.outcome(), outcome, "{event}");
     }
 }
 
 #[test]
 fn the_captured_images_are_compared_with_the_stored_ones() {
-    for counts in [
-        json!({"SYN-A": 500, "SYN-C": 400}),
-        json!({"SYN-A": 5}),
-        json!({"SYN-A": 5, "SYN-C": 5, "SYN-X": 5}),
+    let from_file = "frame_counts is";
+    let from_log = "of the log contradicts what is known about the validity";
+    for (counts, reason_start) in [
+        (json!({"SYN-A": 4, "SYN-C": 4}), from_file),
+        (json!({"SYN-A": 5, "SYN-X": 5}), from_file),
+        // No complete capture has these.
+        (json!({"SYN-A": 5, "SYN-C": 4}), from_log),
+        (json!({"SYN-A": 5}), from_log),
+        (json!({"SYN-A": 5, "SYN-C": 5, "SYN-X": 5}), from_log),
+        (json!({"SYN-A": 0, "SYN-C": 0}), from_log),
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
@@ -1393,7 +1413,7 @@ fn the_captured_images_are_compared_with_the_stored_ones() {
         capture.unwrap()["frame_counts"] = counts.clone();
         let report = run.report();
         assert_eq!(states(&report), [("one", Contradictory)], "{counts}");
-        assert!(reason(&report, 0).starts_with("frame_counts is"));
+        assert!(reason(&report, 0).contains(reason_start), "{counts}");
     }
 }
 
@@ -1457,7 +1477,7 @@ fn counts_that_no_recorder_writes_are_not_used() {
         let mut events = run.events.iter_mut();
         let capture = events.find(|one| one["event"] == "capture-complete");
         capture.unwrap()["frame_counts"] = counts;
-        assert_eq!(states(&run.report()), [("one", Unconfirmed)]);
+        assert_eq!(states(&run.report()), [("one", Contradictory)]);
     }
 }
 

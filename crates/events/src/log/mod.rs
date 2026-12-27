@@ -1,8 +1,10 @@
 mod reader;
 mod session;
+mod trouble;
 mod writer;
 
 pub use reader::{Decoded, Entry, LineProblem, LogReader, ReadLimits, Record};
+pub(crate) use session::Session;
 pub use session::{Conflict, LoggedRecording, RecordingResult, SessionEnd, UnknownEnd};
 pub use writer::{LogFailure, LogReport, LogStorage, SessionLog};
 

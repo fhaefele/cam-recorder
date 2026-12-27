@@ -70,16 +70,26 @@ impl Available {
     /// yet, use its nearest existing parent.
     pub fn measure(system: &impl System, directory: &Path) -> Result<Self, MeasureError> {
         Ok(Self {
-            memory_bytes: system
-                .available_memory_bytes()
-                .map_err(MeasureError::Memory)?,
-            disk_bytes: system
-                .free_disk_bytes(directory)
-                .map_err(|source| MeasureError::Disk {
-                    directory: directory.to_owned(),
-                    source,
-                })?,
+            memory_bytes: Self::measure_memory(system)?,
+            disk_bytes: Self::measure_disk(system, directory)?,
         })
+    }
+
+    /// The memory alone, for a report that has a use for one of the two.
+    pub fn measure_memory(system: &impl System) -> Result<u64, MeasureError> {
+        system
+            .available_memory_bytes()
+            .map_err(MeasureError::Memory)
+    }
+
+    /// The disk space alone. `directory` must exist.
+    pub fn measure_disk(system: &impl System, directory: &Path) -> Result<u64, MeasureError> {
+        system
+            .free_disk_bytes(directory)
+            .map_err(|source| MeasureError::Disk {
+                directory: directory.to_owned(),
+                source,
+            })
     }
 
     /// What the machine could provide if `pool` were freed.
