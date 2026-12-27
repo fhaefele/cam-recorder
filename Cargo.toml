@@ -35,6 +35,7 @@ cam-recorder-recording = { path = "crates/recording" }
 cam-recorder-requests = { path = "crates/requests" }
 cam-recorder-run-report = { path = "crates/run-report" }
 cam-recorder-segments = { path = "crates/segments" }
+cam-recorder-session-file = { path = "crates/session-file" }
 cam-recorder-timing = { path = "crates/timing" }
 cam-recorder-web = { path = "crates/web" }
 clap = { version = "4.6", features = ["derive", "string", "wrap_help"] }
