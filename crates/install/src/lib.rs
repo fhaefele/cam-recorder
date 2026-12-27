@@ -33,7 +33,7 @@
 //! | Which lines a startup file got | `settings.json` | They stay and are named. | Lines that a person changed stay and are named. |
 //! | Which commands there are | the links in that directory, by name and absolute target | A repair or the next installation creates them. Uninstalling says that there were none. | A name that belongs to somebody else: a change that needs it is refused, others leave it alone. |
 //! | What an interrupted installation left | names with `.new`, and permissions that nobody else gives a file | An unfinished file whose permissions were changed is one of somebody else. It stays and is named. | The same. |
-//! | What was being loaded or built | the directories `loaded` and `built` with the mark of the installer. The next change removes them. | Without the mark they are somebody else's: every change is refused. | The same. |
+//! | What was being loaded or built | the private directories `loaded` and `built` with the mark of the installer. Keep no other files there. The next change removes them. | Without the mark they are somebody else's: every change is refused. | The same. |
 //!
 //! # What is protected
 //!

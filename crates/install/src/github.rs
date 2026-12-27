@@ -24,6 +24,7 @@ use crate::{
 const REPOSITORY: &str = "fhaefele/cam-recorder";
 /// The checks that a commit on the main branch has to pass.
 const WORKFLOW: &str = "ci.yml";
+const GH_SOURCE: &str = "https://cli.github.com or name a release with update --version";
 const LARGEST_FILE: u64 = 1 << 30;
 const LONGEST_DOWNLOAD: Duration = Duration::from_secs(30 * 60);
 const JSON: &str = "application/vnd.github+json";
@@ -80,6 +81,26 @@ impl Build {
         }
     }
 
+    fn remote(&self) -> Result<&Remote, Error> {
+        let Some(file) = &self.file else {
+            return Err(online(format!(
+                "GitHub does not store {} any more. Update to a newer one instead",
+                self.name()
+            )));
+        };
+        if file.size > LARGEST_FILE {
+            return Err(online(format!("the file of {} is too large", self.name())));
+        }
+        Ok(file)
+    }
+
+    pub fn check_available(&self, computer: &Computer) -> Result<(), Error> {
+        if matches!(self.remote()?.place, Place::Artifact(_)) && !computer.has_program("gh") {
+            return Err(missing_program("gh", GH_SOURCE));
+        }
+        Ok(())
+    }
+
     /// How people call it.
     pub fn name(&self) -> String {
         let commit = &self.commit[..12];
@@ -111,7 +132,8 @@ struct RunOfFile {
 pub(crate) enum Order {
     Newer,
     Older,
-    Unrelated,
+    Diverged,
+    Unknown,
 }
 
 pub(crate) struct GitHub<'a> {
@@ -273,21 +295,14 @@ impl GitHub<'_> {
         Ok(match found.as_ref().map(|found| found.status.as_str()) {
             Some("ahead") => Order::Newer,
             Some("behind") => Order::Older,
-            _ => Order::Unrelated,
+            Some("diverged") => Order::Diverged,
+            _ => Order::Unknown,
         })
     }
 
     /// Loads the archive of a build and compares it with its checksum.
     pub fn load(&self, build: &Build, path: &Path) -> Result<(), Error> {
-        let Some(file) = &build.file else {
-            return Err(online(format!(
-                "GitHub does not store {} any more. Update to a newer one instead",
-                build.name()
-            )));
-        };
-        if file.size > LARGEST_FILE {
-            return Err(online(format!("the file of {} is too large", build.name())));
-        }
+        let file = build.remote()?;
         match &file.place {
             Place::Address(address) => self.load_address(address, path)?,
             Place::Artifact(id) => self.load_artifact(*id, path)?,
@@ -337,7 +352,7 @@ impl GitHub<'_> {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_HOST", "github.com");
         let ended = process::run_into(&mut gh, Stdio::from(file), LONGEST_DOWNLOAD)
-            .map_err(|failure| no_program("gh", "https://cli.github.com", &failure))?;
+            .map_err(|failure| no_program("gh", GH_SOURCE, &failure))?;
         // What gh says if it does not know who asks.
         const NOT_LOGGED_IN: i32 = 4;
         match ended.status.code() {
@@ -426,11 +441,17 @@ fn online(problem: impl Into<String>) -> Error {
     Error::Online(problem.into())
 }
 
+fn missing_program(name: &str, source: &str) -> Error {
+    online(format!(
+        "the program {name} is needed. Install it from {source}"
+    ))
+}
+
 fn no_program(name: &str, source: &str, failure: &Failure) -> Error {
     online(match failure {
         Failure::Late => "GitHub did not answer in time".to_owned(),
         Failure::Start(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            format!("the program {name} is needed. Install it from {source}")
+            return missing_program(name, source);
         }
         Failure::Start(error) => format!("{name} does not start: {error}"),
     })

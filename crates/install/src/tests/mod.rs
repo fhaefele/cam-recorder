@@ -231,3 +231,16 @@ fn gate_at(number: usize, event: impl Fn() -> io::Result<()> + Send + Sync + 'st
         }
     })
 }
+
+fn stop_at(stop: impl Fn(Step, &Path) -> bool + Send + Sync + 'static) -> Gate {
+    // From here no more writes are possible, as after a kill.
+    let stopped = Mutex::new(false);
+    Arc::new(move |step, path| {
+        let mut stopped = stopped.lock().unwrap();
+        *stopped |= stop(step, path);
+        if *stopped {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    })
+}

@@ -100,7 +100,7 @@ impl Commands<'_> {
     }
 
     /// Whether this installation has the name. Refuses the name of somebody else.
-    fn is_own(&self, name: &str) -> Result<bool, Error> {
+    pub fn is_own(&self, name: &str) -> Result<bool, Error> {
         match self.owner(OsStr::new(name))? {
             Owner::Nobody => Ok(false),
             Owner::ThisInstallation => Ok(true),
@@ -224,9 +224,7 @@ impl Commands<'_> {
         let own = self.path(name);
         let search = env::var_os("PATH").unwrap_or_default();
         let is_searched = env::split_paths(&search).any(|found| is_same(&found, &self.directory));
-        let first = env::split_paths(&search)
-            .map(|directory| directory.join(name))
-            .find(|path| path.is_file());
+        let first = first_program(name);
         match first {
             Some(first) if first == own => None,
             // The same directory under another name.
@@ -247,6 +245,14 @@ impl Commands<'_> {
             )),
         }
     }
+}
+
+/// The first executable the shell can find, without starting it.
+pub(crate) fn first_program(name: &str) -> Option<PathBuf> {
+    use rustix::fs::{Access, access};
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|directory| directory.join(name))
+        .find(|path| path.is_file() && access(path, Access::EXEC_OK).is_ok())
 }
 
 /// Whether two paths lead to the same directory.
