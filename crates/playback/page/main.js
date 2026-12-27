@@ -333,6 +333,42 @@ addEventListener('keydown', event => {
 const showPanel = setUpView(stage, {adjustments: $('adjust'), session: $('about')});
 setInterval(() => stage.showRates(playhead.rate, playhead.isPlaying), 200);
 
+// Only the embedded page has a running recorder. Ask independently of
+// playback so a slow frame or stalled selection cannot hide a disconnection.
+if (location.pathname === '/player') {
+  const recorder = $('recorder-status');
+  recorder.hidden = false;
+  recorder.textContent = 'Checking recorder…';
+  let session;
+  const refreshStatus = async () => {
+    try {
+      const state = await getJson('/api/state', {}, {signal: AbortSignal.timeout(1500)});
+      session ??= state.session;
+      if (state.session !== session) {
+        recorder.textContent = 'Recorder restarted. Reload the Player.';
+        return;
+      }
+      const {status} = state;
+      if (state.is_over) {
+        recorder.textContent = state.outcome?.title ?? 'Recording stopped';
+        return;
+      }
+      if (state.failure || !status) {
+        recorder.textContent = 'Recorder status unavailable';
+      } else {
+        const notes = [`Recorder · ${status.state}`];
+        if (status.in_flight || status.publishing) notes.push('Playback paused while recording');
+        if (status.warnings.length || status.omitted_warnings) notes.push('Check warnings in Live');
+        recorder.textContent = notes.join(' · ');
+      }
+    } catch {
+      recorder.textContent = 'Recorder status unavailable';
+    }
+    setTimeout(refreshStatus, 500);
+  };
+  refreshStatus();
+}
+
 // ---- Start ----
 
 for (const control of document.querySelectorAll('.transport button, #timeline, #align')) control.disabled = true;
