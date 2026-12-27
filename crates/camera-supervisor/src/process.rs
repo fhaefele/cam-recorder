@@ -13,9 +13,9 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CompletedGroup, CounterReport, ExitReason, Frame,
-    FromCameras, InputSample, MessageReader, MessageTooLong, MonotonicNanos, OpenRequest, Opened,
-    PulseReading, QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, Switched,
-    ToCameras, encode, send_all,
+    FromCameras, InputSample, LinkErrorRise, MessageReader, MessageTooLong, MonotonicNanos,
+    OpenRequest, Opened, PulseReading, QuietBoundaries, ReadError, ReleaseReport, StartCapture,
+    StopCapture, Switched, ToCameras, encode, send_all,
 };
 use cam_recorder_images::{ImageLease, ImagePool, SendError};
 use cam_recorder_model::CameraName;
@@ -54,6 +54,8 @@ pub enum Event {
     Group(Group),
     Counters(CounterReport),
     Pulses(PulseReading),
+    /// See [`FromCameras::LinkErrors`].
+    LinkErrors(BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
@@ -687,6 +689,7 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::Counters(report) => Event::Counters(report),
             FromCameras::Pulses(reading) => Event::Pulses(reading),
+            FromCameras::LinkErrors(errors) => Event::LinkErrors(errors),
             FromCameras::Input(samples) => Event::Input(samples),
             FromCameras::InputPaused { from, to } => Event::InputPaused { from, to },
             FromCameras::InputFailed(error) => Event::InputFailed(error),

@@ -776,7 +776,8 @@ impl Cameras for SimulatedCameras {
     fn link_errors(&self, camera: CameraName) -> Result<LinkErrorCounts, CameraError> {
         self.hardware.call(Step::ReadLinkErrors { camera }, || {
             let state = self.state();
-            let is_busy = |stream: &Stream| stream.held > 0 || !stream.waiting.is_empty();
+            // An image that waits in the driver has crossed the connection.
+            let is_busy = |stream: &Stream| stream.pulse < state.generator.sent;
             if state.generator.running || state.streams.values().any(is_busy) {
                 let text = "the counters of a camera are read while triggers or images come";
                 return Err(CameraError::failed(text));

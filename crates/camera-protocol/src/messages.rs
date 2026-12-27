@@ -62,7 +62,7 @@ pub enum FromCameras {
     Opened(Result<Opened, CameraError>),
     PoolTaken,
     Started(Result<QuietBoundaries, CameraError>),
-    /// The error means that there was nothing to stop.
+    /// The error means that there was nothing to stop. Otherwise [`Self::LinkErrors`] follows.
     Stopped(Result<CaptureEnd, CameraError>),
     /// The process has no access to the slots any more.
     PoolReturned(Result<(), CameraError>),
@@ -78,6 +78,16 @@ pub enum FromCameras {
     /// [it came](CaptureEnd::has_last_counters), the reports of one capture show every change.
     Counters(CounterReport),
     Pulses(PulseReading),
+    /// What each camera counted from before the first pulse until after the last image, one
+    /// entry for each of its counters. An error is a reason why nothing is known.
+    ///
+    /// It comes once after each stop and before the answer to any later request. The counts of
+    /// the stop do not wait for it, because the cameras can take long to answer. After
+    /// [`LINK_ERRORS_LIMIT`] they are not waited for any more, which is no fault.
+    ///
+    /// They are a hint at a bad cable and no fault of the recording. A link can have such
+    /// errors for each image and lose none.
+    LinkErrors(BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>),
     /// The next samples of the front input, oldest first. If a reading takes too long at a
     /// stop, the last ones are missing.
     Input(Vec<InputSample>),
@@ -342,13 +352,10 @@ pub struct CaptureEnd {
     /// running, so no other one can start, and another request to stop tries again. The
     /// counts stay the same if they were [complete](QuietBoundaries::is_complete).
     pub acquisition_stopped: Result<(), CameraError>,
-    /// What each camera counted from before the first pulse until after the last image,
-    /// one entry for each of its counters. An error is a reason why nothing is known.
-    ///
-    /// They are a hint at a bad cable and no fault of the recording. A link can have such
-    /// errors for each image and lose none.
-    pub link_errors: BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>,
 }
+
+/// How long the cameras have together to give their [link errors](FromCameras::LinkErrors).
+pub const LINK_ERRORS_LIMIT: Duration = Duration::from_secs(1);
 
 /// Errors of the connection to the board that a camera counted on its own side.
 ///
@@ -746,6 +753,7 @@ wire_enum!(FromCameras {
     14 => Fault(fault),
     15 => CleanedUp(report),
     16 => Pulses(reading),
+    17 => LinkErrors(errors),
 });
 wire_struct!(OpenRequest {
     hardware,
@@ -804,7 +812,6 @@ wire_struct!(CaptureEnd {
     lost,
     has_last_counters,
     acquisition_stopped,
-    link_errors,
 });
 wire_struct!(LinkErrorRise { counter, errors });
 wire_struct!(CompletedGroup {

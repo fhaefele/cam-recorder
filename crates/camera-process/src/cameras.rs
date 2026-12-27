@@ -123,8 +123,8 @@ pub trait Cameras: Send + Sync + Sized + 'static {
 
     /// Reads the counters for errors of the connection that the camera has itself.
     ///
-    /// This is only called while no pulses come and no image is on its way, on the thread
-    /// that starts and stops the generator. It sends commands over the connection that also
+    /// This is only called while no pulses come and no image is on its way, and pulses start
+    /// only after it has returned. It sends commands over the connection that also
     /// carries the triggers. An error means that nothing is known, and is no fault.
     fn link_errors(&self, camera: CameraName) -> Result<LinkErrorCounts, CameraError>;
 
