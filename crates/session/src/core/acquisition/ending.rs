@@ -92,7 +92,7 @@ impl Core {
         self.capture.queued = self.queued(&end.boundaries.later);
         let counts = self.quiet_boundary(&end.boundaries);
         if let (Ok((_, pulses)), Some(_)) = (&counts, &self.selector) {
-            found.extend(self.skipped_pulses(*pulses, end));
+            found.extend(self.compare_with_pulses(*pulses, end));
         }
         self.end_acquisition(counts.map(|(boundary, _)| boundary), found);
     }
@@ -131,7 +131,7 @@ impl Core {
             if unseen == 0 {
                 continue;
             }
-            deliveries.losses += unseen;
+            deliveries.losses[index] += unseen;
             let reason = if unseen > lost.saturating_sub(deliveries.discarded[index]) {
                 "the driver lost images without a gap in their numbers"
             } else {
@@ -156,7 +156,10 @@ impl Core {
 
     /// The cameras that did not answer every pulse. The comparison of the selector finds
     /// this too, but it does not say which one it was and what to do about it.
-    fn skipped_pulses(&self, pulses: u64, end: &CaptureEnd) -> Vec<Found> {
+    ///
+    /// A missing answer alone proves no loss, because the image can have come all the same. So
+    /// the notice about it waits until it is known that none of that camera is missing.
+    fn compare_with_pulses(&mut self, pulses: u64, end: &CaptureEnd) -> Vec<Found> {
         let received = &end.boundaries.later.cameras;
         let discarded = self.capture.deliveries.discarded.iter();
         let names = self.cameras.names.iter().zip(discarded);
@@ -171,11 +174,18 @@ impl Core {
         let generated = events_since(self.capture.pulses_before, pulses, most);
         let mut found = Vec::new();
         for (index, delivered) in delivered.into_iter().enumerate() {
+            let id = &self.cameras.ids[index];
+            let misses_answers = self.capture.counters.misses_answers(index);
             if delivered >= generated {
+                if misses_answers && self.capture.deliveries.losses[index] == 0 {
+                    self.notices.push(format!(
+                        "Camera {id} did not confirm every Frame Trigger, but every image of it \
+                         came. Check its cable, connector and port."
+                    ));
+                }
                 continue;
             }
-            let id = &self.cameras.ids[index];
-            let advice = if self.capture.counters.misses_answers(index) {
+            let advice = if misses_answers {
                 format!("Check cable, connector and port of camera {id}.")
             } else {
                 format!(
@@ -274,7 +284,7 @@ impl Core {
             observed_counts: self
                 .cameras
                 .by_id(capture.deliveries.counts.iter().copied()),
-            observation_losses: capture.deliveries.losses,
+            observation_losses: capture.deliveries.losses.iter().sum(),
             outstanding_segments: self.recordings.len() as u64,
             transport_counters,
             transport_counter_error: (!has_counters)

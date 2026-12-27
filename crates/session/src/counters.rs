@@ -1,6 +1,6 @@
 //! The transport counters of the board as events and faults.
 
-use std::{mem, time::Duration};
+use std::time::Duration;
 
 use cam_recorder_camera_protocol::{CameraCounters, CounterReading, CounterReport};
 use cam_recorder_events::{
@@ -55,8 +55,6 @@ pub(crate) struct CounterFindings {
     pub event: IntegrityCounters,
     /// Each with the time after which it happened.
     pub faults: Vec<(Fault, HostNanos)>,
-    /// The cameras for which the board has missed an answer for the first time.
-    pub without_answers: Vec<usize>,
 }
 
 impl Counters {
@@ -99,7 +97,6 @@ impl Counters {
         worked: Duration,
     ) -> CounterFindings {
         let mut faults = Vec::new();
-        let mut without_answers = Vec::new();
         let mut last = Vec::new();
         let missing = CameraCounters::unavailable("the camera process did not report it");
         for (index, name) in cameras.names.iter().enumerate() {
@@ -107,11 +104,8 @@ impl Counters {
             let sample = sample(counters);
             let found = self.monitor.observe(index, &sample);
             let mut rises = found.suspicions.iter();
-            if rises.any(|rise| rise.counter == TransportCounter::TriggerAckMissing)
-                && !mem::replace(&mut self.misses_answers[index], true)
-            {
-                without_answers.push(index);
-            }
+            self.misses_answers[index] |=
+                rises.any(|rise| rise.counter == TransportCounter::TriggerAckMissing);
             if let Some(fault) = found.fault {
                 let increases = fault.increases.iter();
                 let read = increases.filter_map(|rise| self.read[index][rise.counter as usize]);
@@ -149,11 +143,7 @@ impl Counters {
         self.reported = Some(HostNanos(report.at.0));
         self.reported_after = worked;
         self.last = Some(last.into_iter().map(|(values, _)| values).collect());
-        CounterFindings {
-            event,
-            faults,
-            without_answers,
-        }
+        CounterFindings { event, faults }
     }
 
     /// Every counter has shown what happened before this. It stays behind the last report if

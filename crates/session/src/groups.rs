@@ -21,8 +21,8 @@ pub(crate) struct Deliveries {
     pub numbers: Vec<Option<u64>>,
     /// Images of each camera, with those that cannot be used.
     pub counts: Vec<u64>,
-    /// Images that cannot be used or did not come.
-    pub losses: u64,
+    /// Images of each camera that cannot be used or did not come.
+    pub losses: Vec<u64>,
     /// Images that the driver lost, as the last frame of each camera tells.
     pub discarded: Vec<u64>,
     /// Those of them that a gap in the numbers of the images has shown.
@@ -40,7 +40,7 @@ impl Deliveries {
             cadences: (0..count).map(cadence).collect(),
             numbers: vec![None; count],
             counts: vec![0; count],
-            losses: 0,
+            losses: vec![0; count],
             discarded: vec![0; count],
             gaps: vec![0; count],
             times: ReceiveTimes::default(),
@@ -77,7 +77,7 @@ impl Deliveries {
             let transferred = Some(DeviceNanos(facts.transferred_ns));
             let transferred = transferred.filter(|&DeviceNanos(time)| time > 0);
             self.counts[index] += 1;
-            self.losses += facts.missing_before;
+            self.losses[index] += facts.missing_before;
             self.gaps[index] += facts.missing_before;
             self.discarded[index] = facts.lost;
             self.numbers[index] = Some(facts.number);
@@ -131,7 +131,7 @@ impl Deliveries {
 
     fn failed(&mut self, camera: usize, image: &FailedImage) -> FailedFrame {
         self.counts[camera] += 1;
-        self.losses += 1;
+        self.losses[camera] += 1;
         self.numbers[camera] = image.number.or(self.numbers[camera]);
         failed(image)
     }

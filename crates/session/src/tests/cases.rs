@@ -399,6 +399,26 @@ fn a_missing_answer_to_a_trigger_is_a_warning_if_the_image_came() {
     assert_eq!(notices.len(), 1);
 }
 
+/// Next to the fault, a notice that every image came would only confuse.
+#[test]
+fn a_missing_answer_is_no_warning_of_its_own_if_an_image_is_missing() {
+    let (camera, pulse) = (1, 90);
+    for missing in [
+        Trouble::Skip { camera, pulse },
+        Trouble::Lose { camera, pulse },
+        Trouble::Corrupt { camera, pulse },
+    ] {
+        let done = play(&Story {
+            troubles: vec![Trouble::NoAnswers { camera, ms: 300 }, missing],
+            ..Story::default()
+        });
+        assert!(done.outcome.problem.is_some());
+        let mut notices = done.outcome.notices.iter();
+        let is_told = notices.any(|notice| notice.contains("did not confirm"));
+        assert!(!is_told, "{missing:?}: {:?}", done.outcome.notices);
+    }
+}
+
 /// Everything that a decision needs comes in time, but the session comes too late to it.
 #[test]
 fn a_request_is_not_accepted_after_its_time() {
