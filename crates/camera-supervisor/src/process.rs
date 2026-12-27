@@ -204,9 +204,23 @@ pub enum Outputs {
     Unknown,
 }
 
+/// Identifies one launch even after the operating system reuses its PID.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchId(Arc<()>);
+
+impl PartialEq for LaunchId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LaunchId {}
+
 /// Everything that is left of a camera process.
 #[derive(Debug)]
 pub struct End {
+    /// The process that returned this evidence.
+    pub launch: LaunchId,
     /// Why it could not be closed as usual.
     pub failure: Option<Failure>,
     pub exit: Exit,
@@ -229,6 +243,7 @@ pub struct End {
 /// this kills the process.
 #[derive(Debug)]
 pub struct CameraProcess<'a> {
+    launch: LaunchId,
     supervisor: &'a mut Supervisor,
     /// Present until the end.
     child: Option<Child>,
@@ -296,6 +311,7 @@ impl<'a> CameraProcess<'a> {
             .name("camera messages".to_owned())
             .spawn(move || read(&source, &sender))?;
         Ok(Self {
+            launch: LaunchId::default(),
             supervisor,
             child: Some(child),
             connection,
@@ -317,6 +333,11 @@ impl<'a> CameraProcess<'a> {
             closed: None,
             is_trusted: true,
         })
+    }
+
+    /// The identity shared by this process, its end and any cleanup it needs.
+    pub fn launch(&self) -> &LaunchId {
+        &self.launch
     }
 
     pub fn id(&self) -> u32 {
@@ -896,10 +917,11 @@ impl<'a> CameraProcess<'a> {
                 pool.reclaim_granted();
             }
             if outputs == Outputs::Unknown {
-                self.supervisor.begin_clean_up();
+                self.supervisor.begin_clean_up(Some(self.launch.clone()));
             }
         }
         End {
+            launch: self.launch.clone(),
             failure: self.failure.clone(),
             exit,
             outputs,

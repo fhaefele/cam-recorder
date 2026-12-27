@@ -671,11 +671,13 @@ fn a_cleanup_that_contradicts_itself_has_not_made_the_outputs_safe() {
             reason.code()
         );
         let mut supervisor = bench.supervisor(shell(&script, &file), long_limits());
-        assert_eq!(
-            supervisor.start().unwrap().finish().outputs,
-            Outputs::Unknown
-        );
+        let process = supervisor.start().unwrap();
+        let launch = process.launch().clone();
+        let ended = process.finish();
+        assert_eq!(ended.outputs, Outputs::Unknown);
+        assert_eq!(ended.launch, launch);
         let end = supervisor.settle().unwrap();
+        assert_eq!(end.launch, Some(launch));
         assert_eq!(end.outputs_are_safe(), is_safe, "{end:?}");
     }
 }
