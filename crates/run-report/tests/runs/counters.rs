@@ -928,7 +928,8 @@ fn an_unknown_increase_still_casts_doubt_on_recordings() {
         run.stop_acquisition()["transport_counters"]["SYN-A"] = after;
         run.shut_down();
         let report = run.report();
-        assert!(!report.has_errors(), "{}", report.text());
+        assert_eq!(report.outcome(), Outcome::Doubtful, "{}", report.text());
+        assert_eq!(report.errors().len(), 1, "{}", report.text());
         assert_eq!(states(&report), [("one", Doubtful)], "{}", report.text());
         assert!(
             report
