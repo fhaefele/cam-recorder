@@ -154,7 +154,8 @@ export class Connection {
     if (!Number.isSafeInteger(state.version)) throw Error('the state has no version');
     if (state.generation !== this.generation) {
       this.seen = 0;
-      this.imageProblem = null;
+      // A stalled decoder still blocks images from the new cameras.
+      if (!this.isStuck) this.imageProblem = null;
     }
     this.generation = state.generation;
     this.changed(state);

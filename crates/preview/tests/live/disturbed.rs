@@ -435,6 +435,16 @@ fn the_last_images_are_not_live_even_when_they_arrive_with_the_outcome() {
 #[test]
 #[ignore = "needs a Chromium"]
 fn a_new_generation_clears_the_view_and_discards_late_decodes_and_answers() {
+    replace_cameras_during_decode(false);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_new_generation_keeps_the_warning_until_the_decoder_recovers() {
+    replace_cameras_during_decode(true);
+}
+
+fn replace_cameras_during_decode(wait_for_timeout: bool) {
     use crate::{
         recorder::PATIENCE,
         simulation::{Cameras, settings},
@@ -477,6 +487,10 @@ fn a_new_generation_clears_the_view_and_discards_late_decodes_and_answers() {
         &old,
         "window.stuck.length === 2",
     );
+    let warning = all_gaps_have("does not decode the images");
+    if wait_for_timeout {
+        browser.wait_for(&warning);
+    }
 
     // Same names, but a different orientation even for the image of unchanged size.
     let cameras = [(1, 64, 48, 90), (2, 32, 16, 180), (4, 32, 32, 0)];
@@ -484,6 +498,9 @@ fn a_new_generation_clears_the_view_and_discards_late_decodes_and_answers() {
     let generation = started.preview.replace(&next);
     browser.wait_for("document.querySelectorAll('.card').length === 3");
     assert_eq!(browser.run(SHOWN), json!([null, null, null]));
+    if wait_for_timeout {
+        assert_eq!(browser.run(&warning), true);
+    }
     assert_eq!(text(&mut browser, "#adjusted-camera"), "camera2");
     assert_eq!(
         browser.run("document.querySelector('#native').ariaPressed"),
@@ -528,7 +545,8 @@ fn a_new_generation_clears_the_view_and_discards_late_decodes_and_answers() {
         &mut browser,
         generation,
         &new,
-        "document.querySelectorAll('.card canvas:not([hidden])').length === 3",
+        "document.querySelectorAll('.card canvas:not([hidden])').length === 3
+         && !document.querySelector('.card .gap:not([hidden])')",
     );
     let shown = browser.run(SHOWN);
     assert_eq!(shown[0]["width"], 48);
