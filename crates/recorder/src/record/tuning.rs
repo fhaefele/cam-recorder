@@ -1,6 +1,8 @@
 //! The session owner alone runs the settings state machine. HTTP only
 //! exchanges messages and reads published snapshots.
+mod change;
 mod file;
+mod pool;
 
 use super::{
     log::Log,
@@ -13,8 +15,8 @@ use cam_recorder_events::{EventBody, HostNanos, Notice, RejectionReason, TuningO
 use cam_recorder_preview::Services;
 use cam_recorder_session::{Admission, Disposition, Ended, RestartPurpose, Session};
 use cam_recorder_tuning::{
-    Action, CameraActionId, CameraTask, LastingActionId, Limits, NotStarted, Phase, RecoveryId,
-    RunId, Trial, Tuning,
+    Action, CameraAction, CameraActionId, CameraTask, Committed, LastingActionId, Limits,
+    NotStarted, Phase, RecoveryId, RunId, Trial, Tuning,
 };
 use cam_recorder_tuning_web::{Owner, Service, connect};
 use std::{
@@ -33,6 +35,7 @@ struct Gate(Arc<Mutex<State>>);
 struct State {
     tuning: Tuning,
     restart: Option<CameraActionId>,
+    installing: Option<CameraActionId>,
 }
 
 impl Gate {
@@ -44,6 +47,23 @@ impl Gate {
 }
 
 impl Admission for Gate {
+    fn started(&mut self, purpose: RestartPurpose, number: u32) -> bool {
+        let mut state = self.state();
+        let Some(id) = state.installing.take() else {
+            return false;
+        };
+        match purpose {
+            RestartPurpose::Apply => {
+                matches!(state.tuning.committed(id, Ok(number)), Committed::InEffect)
+            }
+            RestartPurpose::Restore if state.tuning.current().number == number => {
+                state.tuning.resumed(id, Ok(()));
+                state.tuning.status().cameras == cam_recorder_tuning::CameraState::Verified
+            }
+            _ => false,
+        }
+    }
+
     fn ready(&mut self, now: HostNanos) -> bool {
         let mut state = self.state();
         state
@@ -73,6 +93,10 @@ struct Active {
     check: Preflight,
     pool: ActivePool,
     checking: Option<Change>,
+    allocator: pool::Allocator,
+    next: Option<CameraAction>,
+    refused: Option<String>,
+    spare: Option<cam_recorder_images::ImagePool>,
 }
 
 #[derive(Default)]
@@ -93,9 +117,11 @@ impl Controller {
                 .map_err(|e| e.to_string())?;
             let (routes, owner) = connect(&tuning, loaded.clone()).map_err(|e| e.to_string())?;
             let check = Preflight::new().map_err(|e| e.to_string())?;
+            let allocator = pool::Allocator::new().map_err(|e| e.to_string())?;
             let gate = Gate(Arc::new(Mutex::new(State {
                 tuning,
                 restart: Some(restart.id),
+                installing: None,
             })));
             session
                 .set_admission(gate.clone())
@@ -111,6 +137,10 @@ impl Controller {
                     resume: None,
                     lock: None,
                     checking: None,
+                    allocator,
+                    next: None,
+                    refused: None,
+                    spare: None,
                 },
                 Services::default().settings(move |request| routes.answer(request)),
             ))
@@ -153,9 +183,12 @@ impl Controller {
         let Some(active) = &mut self.0 else { return };
         active.check.cancel();
         active.checking = None;
+        active.next = None;
+        active.refused = None;
         active.lock = None;
         active.resume = None;
         let mut state = active.gate.state();
+        state.installing = None;
         if let Some(id) = state.restart.take() {
             let _ = state.tuning.restart_failed(id, reason.into());
         }
@@ -212,7 +245,7 @@ impl Active {
         {
             assert!(self.gate.state().tuning.drained(id));
         }
-        if session.disposition() == Disposition::Recording
+        if session.images_started()
             && let Some(id) = self.resume.take()
         {
             self.gate.state().tuning.resumed(id, Ok(()));
@@ -309,9 +342,19 @@ impl Active {
         change: Change,
         result: Result<cam_recorder_budget::Budget, String>,
     ) {
-        let reason = result
-            .err()
-            .unwrap_or_else(|| "Camera replacement is unavailable.".to_owned());
-        self.refuse(session, change, reason);
+        match result {
+            Err(reason) => self.refuse(session, change, reason),
+            Ok(_) if session.retire_for_tuning(RestartPurpose::Apply, change.operation.clone()) => {
+                self.next = Some(CameraAction {
+                    id: change.id,
+                    task: CameraTask::Configure(change.requested),
+                });
+            }
+            Ok(_) => self.refuse(
+                session,
+                change,
+                "The session is still finishing previous work.".into(),
+            ),
+        }
     }
 }

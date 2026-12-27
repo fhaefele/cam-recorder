@@ -38,7 +38,10 @@ fn still_unlocked(rig: &Rig, status: &Value) {
     // Make sure the new cameras really deliver before trying to record.
     let mut page = live::watch(rig);
     let (header, images) = page.images();
-    assert_eq!(header["generation"], "2");
+    // Retirement invalidates old pictures. Only a committed change also
+    // invalidates display requests made before its new settings were known.
+    let generation = if status["revision"] == 1 { "3" } else { "2" };
+    assert_eq!(header["generation"], generation);
     assert_eq!(images.len(), 2);
 }
 

@@ -141,6 +141,17 @@ impl Recovery {
                     .camera_output(&end.output.text, !end.is_complete());
             }
             let retired = session.retire(&mut ended, cleanup);
+            if let Disposition::Replacing(purpose) = session.disposition() {
+                let Ok(images) = retired else { break };
+                let Some(next) =
+                    self.replace(session, supervisor, controls, outputs, purpose, images)
+                else {
+                    break;
+                };
+                ended = next;
+                opening = Opening::Ready;
+                continue;
+            }
             let retry = match opening {
                 Opening::Deferred(error) => {
                     // Report both even if a separate cleanup made the outputs safe.
