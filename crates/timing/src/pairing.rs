@@ -136,32 +136,56 @@ impl PairingFault {
                 list(cameras)
             )
         };
-        let fixed = match &self.cause {
+        let too_late = |problem: &str, cameras: &[usize]| {
+            format!(
+                "imaWorx deliveries {problem}: frames of {} came too late for their group",
+                list(cameras)
+            )
+        };
+        match &self.cause {
             PairingFaultCause::MissingTimestamp { cameras } => {
-                return unverifiable("missing FG timestamp", cameras);
+                unverifiable("missing FG timestamp", cameras)
             }
             PairingFaultCause::ClockWentBack { cameras } => {
-                return unverifiable("FG timestamp did not advance", cameras);
+                unverifiable("FG timestamp did not advance", cameras)
             }
-            PairingFaultCause::MissingCamera { cameras } => {
-                return format!(
-                    "no frame before the capture deadline from {}",
-                    list(cameras)
-                );
+            PairingFaultCause::MissingCamera { cameras } => format!(
+                "no frame before the capture deadline from {}",
+                list(cameras)
+            ),
+            PairingFaultCause::WrongTimeBase => unverifiable(
+                "a frame arrived before its Frame Trigger",
+                self.earliest_camera().as_slice(),
+            ),
+            PairingFaultCause::DifferentFrameTriggers { cameras } => {
+                too_late("span different Frame Triggers", cameras)
             }
-            PairingFaultCause::WrongTimeBase => {
-                "imaWorx cannot verify Frame Trigger correspondence: \
-                 a frame arrived before its Frame Trigger"
-            }
-            PairingFaultCause::DifferentFrameTriggers { .. } => {
-                "imaWorx deliveries span different Frame Triggers"
-            }
-            PairingFaultCause::UnexplainedInterval => {
-                "imaWorx deliveries contain an unexplained Frame Trigger interval"
-            }
-            PairingFaultCause::DeliveryNumber { .. } => "delivery identifier is not consecutive",
+            PairingFaultCause::UnexplainedInterval => too_late(
+                "contain an unexplained Frame Trigger interval",
+                &self.late_cameras(),
+            ),
+            PairingFaultCause::DeliveryNumber { cameras } => format!(
+                "delivery identifier is not consecutive for {}",
+                list(cameras)
+            ),
+        }
+    }
+
+    fn late_cameras(&self) -> Vec<usize> {
+        let is_late = |camera: &usize| {
+            let lags = self.groups.iter().map(|group| group.frames[*camera].lag_ns);
+            let period_ns = i128::from(self.period_ns);
+            lags.flatten().any(|ns| 2 * i128::from(ns) >= period_ns)
         };
-        fixed.to_owned()
+        let cameras = 0..self.groups[0].frames.len();
+        cameras.filter(is_late).collect()
+    }
+
+    /// The one whose last frame came first, compared with the expected time.
+    fn earliest_camera(&self) -> Option<usize> {
+        let frames = self.groups.last()?.frames.iter().enumerate();
+        let lags = frames.filter_map(|(camera, frame)| Some((frame.lag_ns?, camera)));
+        lags.min().map(|(_, camera)| camera)
     }
 }
 

@@ -631,6 +631,38 @@ fn a_transfer_clock_that_starts_again_ends_the_run() {
 }
 
 #[test]
+fn the_reason_of_a_fault_names_the_cameras() {
+    let names = ["left", "right"];
+    let steady = || Camera::steady(START + 12);
+    let skipping = || steady().skipping(&[START + 5]);
+    let reason = |cameras| fault(&Rig::at(200.0, cameras)).reason(&names);
+    assert_eq!(
+        reason(vec![steady(), skipping()]),
+        "imaWorx deliveries span different Frame Triggers: \
+         frames of right came too late for their group"
+    );
+    assert_eq!(
+        reason(vec![skipping(), skipping()]),
+        "imaWorx deliveries contain an unexplained Frame Trigger interval: \
+         frames of left, right came too late for their group"
+    );
+    // Both are late from the start on, and the right one is the first on time.
+    let late = |groups| steady().delayed(0, vec![4_700_000; groups]);
+    assert_eq!(
+        reason(vec![late(START + 6), late(START + 5)]),
+        "imaWorx cannot verify Frame Trigger correspondence: \
+         a frame arrived before its Frame Trigger for right"
+    );
+    let (mut run, [left, mut right]) = settled(START);
+    right.number += 1;
+    let fault = run.observe(&[Some(left), Some(right)]).unwrap_err();
+    assert_eq!(
+        fault.reason(&names),
+        "delivery identifier is not consecutive for right"
+    );
+}
+
+#[test]
 fn a_missing_timestamp_is_never_accepted() {
     for (at, timestamp_ns) in [
         (0, None),
