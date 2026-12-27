@@ -138,8 +138,8 @@ impl<H> Selector<H> {
     /// leads to a recovery. Without it the session ends, but first the open
     /// capture goes on for as long as every camera delivers a frame for every
     /// group and nothing shows that they belong to different Frame Triggers. So
-    /// lost images and gaps make a segment invalid, a lost pulse counter does so unless
-    /// an earlier reading proves the segment, and everything else ends it.
+    /// lost images and gaps make a segment invalid, and everything else ends it, also a
+    /// lost pulse counter.
     ///
     /// # Panics
     ///
@@ -271,21 +271,23 @@ impl<H> Selector<H> {
     /// - Pulses and frames contradict each other. No segment of this acquisition is valid
     ///   that is not published yet.
     /// - The counter is lost, because two counts in a row cannot be true or because it was
-    ///   not read for so long that it may have wrapped unnoticed. Every later reading of
-    ///   this acquisition is an error, and what earlier ones do not prove can only end as
-    ///   invalid. The next [`restart`](Self::restart) takes a new baseline.
+    ///   not read for so long that it may have wrapped unnoticed. An open capture ends as
+    ///   incomplete, also in a session that is stopping. A finished segment that
+    ///   was proven before stays valid. Every later reading of
+    ///   this acquisition is an error, and the next [`restart`](Self::restart) takes a new
+    ///   baseline.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
     ) -> Result<Option<Fault>, Refused<PulseCountError>> {
         let pairing = &mut self.acquisition.evidence.pairing;
-        let Some((fault, rest)) = pairing.read_pulses(reading, &self.camera_ids)? else {
+        let Some(fault) = pairing.read_pulses(reading, &self.camera_ids)? else {
             return Ok(None);
         };
         let findings = Findings {
             faults: vec![fault],
             cuts: Vec::new(),
-            rest,
+            rest: Rest::Useless,
         };
         Ok(self.apply(findings).pop())
     }
@@ -716,6 +718,10 @@ impl<H> Selector<H> {
     /// Closes admission for camera tuning. The state is
     /// [`Draining`](State::Draining) until every accepted segment is written
     /// and then [`Tuning`](State::Tuning).
+    ///
+    /// A fault during tuning is treated like any other one, also a lost pulse counter and
+    /// also after the stop command: with recovery it interrupts tuning, and without
+    /// recovery it ends the session.
     pub fn begin_tuning(&mut self) -> Result<(), NotRecording> {
         if self.phase != Phase::Open {
             return Err(NotRecording);

@@ -640,7 +640,7 @@ impl Session {
         self.close(if self.auto_recovery {
             AfterFault::Recover
         } else {
-            AfterFault::FinishThenStop
+            AfterFault::Stop
         });
     }
 

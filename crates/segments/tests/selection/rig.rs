@@ -476,18 +476,13 @@ impl Rig {
         self.selector.acknowledged_low(low).unwrap();
     }
 
-    /// Frees the slots of published segments that were dropped.
-    pub fn release_published(&mut self) {
+    /// Accepts a request and finishes its acknowledgement.
+    pub fn trigger(&mut self) {
         for clearance in std::mem::take(&mut self.published) {
             if let Err(StillHeld(clearance)) = self.selector.release(clearance) {
                 self.published.push(clearance);
             }
         }
-    }
-
-    /// Accepts a request and finishes its acknowledgement.
-    pub fn trigger(&mut self) {
-        self.release_published();
         let request = self.key_press();
         assert_eq!(answer(&self.decide(request)), "accepted");
         self.low();
