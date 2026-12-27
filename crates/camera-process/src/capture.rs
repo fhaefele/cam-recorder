@@ -495,9 +495,7 @@ impl<C: Cameras> Context<C> {
         };
         let pulse_count = self.cameras.pulse_count();
         // Before the first pulse no image is expected.
-        let pulses = self.count_before.get().zip(pulse_count.as_ref().ok());
-        // The counter has at least 16 bits and wraps.
-        let pulses = pulses.map(|((_, before), count)| count.wrapping_sub(*before) as u16);
+        let pulses = self.pulses_until(&pulse_count);
         let mut all_answered = !is_uncertain && !self.can_have_wrapped();
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
             let delivered = delivered[&camera];
@@ -525,6 +523,24 @@ impl<C: Cameras> Context<C> {
             is_uncertain,
             has_all,
         }
+    }
+
+    /// The pulses of this capture until this reading of their counter.
+    fn pulses_until(&self, count: &Result<u64, CameraError>) -> Option<u16> {
+        let (_, before) = self.count_before.get()?;
+        // The counter has at least 16 bits and wraps.
+        Some(count.as_ref().ok()?.wrapping_sub(*before) as u16)
+    }
+
+    /// Whether about twice as many pulses were sent as the camera has made images, which are
+    /// this many with those that were taken.
+    fn are_pulses_unanswered(&self, camera: CameraName, taken: u64) -> bool {
+        // In this order, so that an image that comes in between is not missed.
+        let pulses = self.pulses_until(&self.cameras.pulse_count());
+        let waiting = self.cameras.waiting_images(camera);
+        // After its third image such a camera has had five pulses.
+        let counts = pulses.zip(waiting.ok());
+        counts.is_some_and(|(pulses, waiting)| u64::from(pulses) + 1 >= 2 * (taken + waiting))
     }
 
     /// Whether so many pulses can have come that equal numbers can differ by a whole turn of
@@ -600,7 +616,9 @@ impl<C: Cameras> Context<C> {
         }
         for (&camera, frame) in &frames {
             if let Frame::Delivered(facts) = frame
-                && let Err(error) = first.add(camera, facts)
+                && let Err(error) = first.add(camera, facts, || {
+                    self.are_pulses_unanswered(camera, facts.number)
+                })
             {
                 failures.add(error);
                 return failures.into_result().map(|()| false);
