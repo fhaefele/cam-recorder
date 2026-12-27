@@ -58,6 +58,7 @@ class LiveCard extends Card {
     this.isMissing = false;
     /** Of the image on the screen, every so many pixels. */
     this.step = null;
+    this.showsWholeImage = false;
     this.nativeSince = null;
     this.say('Waiting for images');
   }
@@ -81,12 +82,14 @@ class LiveCard extends Card {
   prepareImage(image) {
     const {taken, bitmap, region, step} = image;
     const {width, height} = this.camera;
-    const show = this.prepare(bitmap, this.isPart(image) ? {x: region.x, y: region.y, width, height} : {});
+    const partial = this.isPart(image);
+    const show = this.prepare(bitmap, partial ? {x: region.x, y: region.y, width, height} : {});
     return () => {
       Object.assign(this, {taken, step});
       // First, because the line takes room from the view.
       this.showAge(this.target, this.reason, null);
       show();
+      this.showsWholeImage = !partial;
       this.count();
     };
   }

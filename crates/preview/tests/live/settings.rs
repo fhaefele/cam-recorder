@@ -155,3 +155,49 @@ fn a_new_controller_cannot_hide_the_result_of_our_apply() {
     );
     assert_eq!(tab.run("byId('lock').disabled"), true);
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn fit_waits_for_a_whole_image_before_showing_the_region_editor() {
+    let (_recorder, mut tab) = open();
+    tab.wait_for("!byId('region').hidden");
+    tab.run(
+        "const view = document.querySelector('.card[data-selected] .view');
+        Object.assign(view.style, {flex: 'none', width: '32px', height: '32px'});
+        const corner = () => {
+            const canvas = view.querySelector('canvas');
+            const ctx = canvas.getContext('2d');
+            return ctx.getImageData(canvas.width - 8, canvas.height - 8, 8, 8).data;
+        };
+        const padded = () => corner().every((byte, i) => i % 4 === 3 || byte === 0);
+        byId('native').click();
+        view.scrollTo(0, 0)",
+    );
+    tab.wait_for(
+        "padded() && byId('region').hidden && !view.closest('.card').hasAttribute('data-stale')",
+    );
+    // Hold the first request for a whole image and force an immediate editor
+    // redraw, while the pixels of the crop are still fresh.
+    tab.run(
+        "const originalFetch = window.fetch;
+        window.fetch = async (target, options) => {
+            if (target.startsWith('/api/live?') && !target.includes('crop=')) {
+                window.fetch = originalFetch;
+                await new Promise(resolve => window.resumeFit = resolve);
+            }
+            return originalFetch(target, options);
+        };
+        byId('fit').click();
+        edit('camera1.gain_db', 4)",
+    );
+    tab.wait_for("typeof window.resumeFit === 'function'");
+    assert_eq!(
+        tab.run("padded() && byId('region').hidden && !field('camera1.gain_db').disabled
+            && !view.hasAttribute('data-native') && !view.closest('.card').hasAttribute('data-stale')"),
+        true
+    );
+    tab.run("resumeFit()");
+    tab.wait_for(
+        "!padded() && !byId('region').hidden && byId('region').hasAttribute('data-editable')",
+    );
+}

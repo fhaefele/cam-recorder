@@ -87,12 +87,12 @@ export class Region {
     this.version = status.version.number;
     this.card = card;
     this.limits = limits;
-    // At 1:1, the bitmap outside the requested crop can be entirely blank.
+    // Fit can still be showing a padded 1:1 crop while a new image arrives.
     // A changed reversal moves the sensor coordinates with the image.
     // Old pixels can no longer locate a draft in that coordinate system.
     const changed = fields.reversalChanged(applied);
     const known = limits && !changed && status.cameras.state === 'Verified' && card?.camera.name === name
-      && matches(card.camera, applied) && !card.isNative && !card.canvas.hidden
+      && matches(card.camera, applied) && !card.isNative && card.showsWholeImage && !card.canvas.hidden
       && !card.element.hasAttribute('data-stale');
     canvas.hidden = !known;
     if (!known) {
