@@ -21,6 +21,9 @@ use crate::{
     probe::{Probe, Step},
 };
 
+/// More than twice what a reader accepts besides the images and their index.
+const MAX_COPIED_BYTES: u64 = 160 << 20;
+
 /// Changes everything but the bytes in `images` with `edit`. If that fails, the
 /// file is as before, unless the disk itself fails at the end.
 pub(super) fn change(
@@ -31,13 +34,12 @@ pub(super) fn change(
 ) -> Result<(), Failure> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
     let length = file.metadata()?.len();
-    let declared = declared_end(&file)?;
-    let images = images.start.min(declared)..images.end.min(declared);
-    let parts = [0..images.start, images.end..length];
+    let end = declared_end(&file)?;
+    let parts = parts_to_copy(images, end, length)?;
 
     // It has no name, so the system frees it even if the process is killed.
     let copy = fs::File::from(memfd_create("recording", MemfdFlags::CLOEXEC)?);
-    copy.set_len(length)?;
+    copy.set_len(end)?;
     let mut before = Vec::new();
     for part in &parts {
         let bytes = read(&file, part)?;
@@ -63,14 +65,14 @@ pub(super) fn change(
         different.push((part.start + first as u64, after.split_off(first)));
     }
 
-    let added = read(&copy, &(length..new_length))?;
+    let added = read(&copy, &(end..new_length))?;
     let make_room = || {
-        file.write_all_at(&added, length)?;
+        file.write_all_at(&added, end)?;
         file.sync_data()?;
         probe.reached(Step::RoomMade)
     };
     if let Err(error) = make_room() {
-        // What is left behind the end that the file declares does no harm.
+        // What is left behind the declared end does no harm.
         let _ = file.set_len(length);
         return Err(format!("cannot make room for a change of the file: {error}").into());
     }
@@ -84,14 +86,37 @@ pub(super) fn change(
     Ok(())
 }
 
+/// Everything but the images up to the declared `end`. What is behind it was
+/// written before a failure, and nothing in the file leads there.
+///
+/// The file may be damaged. So an end that cannot be right is refused before
+/// anything is read, and the limit is the same for every number of images.
+fn parts_to_copy(images: &Range<u64>, end: u64, length: u64) -> Result<[Range<u64>; 2], Failure> {
+    // Images that were not finished have no end.
+    let is_finished = images.end != u64::MAX;
+    let least = if is_finished {
+        images.end
+    } else {
+        images.start
+    };
+    if !(least..=length).contains(&end) {
+        return Err(format!("the file has {length} bytes and says {end}").into());
+    }
+    let parts = [0..images.start, images.end.min(end)..end];
+    let bytes: u64 = parts.iter().map(|part| part.end - part.start).sum();
+    if bytes > MAX_COPIED_BYTES {
+        return Err(format!("{bytes} bytes besides the images are too many to change").into());
+    }
+    Ok(parts)
+}
+
 fn read(file: &fs::File, part: &Range<u64>) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; part.end.saturating_sub(part.start) as usize];
     file.read_exact_at(&mut bytes, part.start)?;
     Ok(bytes)
 }
 
-/// Where the file ends according to its first block. After a failure it can be
-/// longer.
+/// Where the file ends according to its first block.
 fn declared_end(file: &fs::File) -> Result<u64, Failure> {
     // The layout of version 0, which `hdf5::File::create` asks for.
     const PLACE: u64 = 40;

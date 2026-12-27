@@ -2,9 +2,14 @@
 
 use std::{
     collections::BTreeMap,
-    env, fs, io,
+    env,
+    fs::{self, File},
+    io,
     num::NonZeroUsize,
-    os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _},
+    os::unix::{
+        fs::{FileExt as _, MetadataExt as _},
+        process::ExitStatusExt as _,
+    },
     path::{Path, PathBuf},
     process::{self, Command},
     sync::{
@@ -27,6 +32,7 @@ use crate::{
     Publication,
     probe::{Place, Probe, Production, Step},
     store::write_segment_with,
+    write,
 };
 
 const PUBLISHED: &str = "take-000001.h5";
@@ -381,6 +387,64 @@ fn the_copy_for_a_change_has_no_name() {
     let publication = rig.store_with(Arc::new(looked));
     let is_complete = matches!(publication, Publication::Complete(_));
     assert!(is_complete, "{publication:?}");
+}
+
+/// A file that is marked as failed can be damaged anywhere. The memory for that
+/// must not depend on what it says or on its size.
+#[test]
+fn marking_a_large_damaged_file_needs_little_memory() {
+    const LENGTH: u64 = 2 << 30;
+    const HEAD: u64 = 65_536;
+    let test = "marking_a_large_damaged_file_needs_little_memory";
+    if env::var(CHILD).is_err() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = child(test, "", directory.path());
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let largest = getrlimit(Resource::As);
+    let limit = Rlimit {
+        current: Some(512 << 20),
+        ..largest
+    };
+    setrlimit(Resource::As, limit).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("damaged.h5");
+    let file = File::create_new(&path).unwrap();
+    file.set_len(LENGTH).unwrap();
+    for (images, end) in [
+        (HEAD..LENGTH, 0),
+        (HEAD..LENGTH, HEAD),
+        (HEAD..LENGTH, LENGTH - 1),
+        (HEAD..LENGTH, LENGTH + 1),
+        (HEAD..LENGTH, u64::MAX),
+        // The place of the images is known only in part, or not at all.
+        (HEAD..u64::MAX, HEAD - 1),
+        (HEAD..u64::MAX, LENGTH + 1),
+        (0..0, LENGTH),
+        // These are possible, but there is nothing to change.
+        (0..0, 0),
+        (0..0, HEAD),
+        (HEAD..LENGTH, LENGTH),
+        (HEAD..u64::MAX, HEAD),
+        (HEAD..u64::MAX, LENGTH),
+    ] {
+        let mut head = *b"\x89HDF\r\n\x1a\n\0\0\0\0\0\x08\x08\0\x04\0\x10\0\0\0\0\0\
+            \0\0\0\0\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0\0\0\0\0";
+        head[40..].copy_from_slice(&end.to_le_bytes());
+        file.write_all_at(&head, 0).unwrap();
+        let marked = write::mark(
+            &path,
+            &images,
+            write::CompletionState::VerificationFailed,
+            &Production,
+        );
+        assert!(marked.is_err(), "{images:?}, {end}");
+        assert_eq!(file.metadata().unwrap().len(), LENGTH);
+        let mut after = [0; 48];
+        file.read_exact_at(&mut after, 0).unwrap();
+        assert_eq!(after, head);
+    }
 }
 
 fn store_with_late_fault(
