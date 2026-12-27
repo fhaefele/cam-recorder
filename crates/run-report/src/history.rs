@@ -158,6 +158,13 @@ impl History {
         if let Some((line, conflict)) = history.verdict.contradiction() {
             history.contradicts(line, &conflict, problems);
         }
+        if let Some((revision, line)) = history.settings.never_told()
+            && history.is_whole()
+            && history.has_started()
+        {
+            let what = format!("has the settings revision {revision}, but no line tells of it");
+            history.contradicts(line, &what, problems);
+        }
         let without_stop = history.without_stop.or(history.running);
         if let (Some(index), SessionEnd::Stopped(_)) = (without_stop, history.verdict.end) {
             problems.warning(format!(
@@ -257,6 +264,9 @@ impl History {
         let meaning = Meaning::of(body, self.has_started());
         self.incidents.observe(line, record, body, meaning);
         let at = self.position(line, record);
+        if self.settings.is_tuning() {
+            self.faults.restarted(record.acquisition_index);
+        }
         self.faults(at, record, body, problems);
         let revision = record.configuration_revision;
         self.settings(line, revision, body, problems);
@@ -603,11 +613,7 @@ impl History {
 
     /// Every line has the settings revision and the cameras of the session.
     fn compare_names(&mut self, line: u64, record: &Record, problems: &mut Problems) {
-        let revision = record.configuration_revision;
-        if !self.settings.has_told(revision) && self.lines_left_out == 0 {
-            let what = format!("has the settings revision {revision}, which no line before it has");
-            self.contradicts(line, &what, problems);
-        }
+        self.settings.mention(line, record.configuration_revision);
         if let Some(camera) = self.settings.stranger(&record.fields) {
             let what = format!(
                 "names camera {}, which the settings do not have",

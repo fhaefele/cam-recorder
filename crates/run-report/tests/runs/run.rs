@@ -175,6 +175,7 @@ impl Run {
     pub fn startup(&mut self) {
         let path = format!("{RUN}/{}", self.settings_name());
         let resolved: Value = serde_json::from_str(&settings(self.revision).json).unwrap();
+        let asked: Value = serde_json::from_str(&requested(self.revision).json).unwrap();
         self.event(
             "startup",
             json!({"configuration_path": "/etc/syn.toml", "run_directory": RUN,
@@ -184,22 +185,33 @@ impl Run {
                 "recording_capacity": 2, "outstanding_segments": 0, "frame_rate_hz": 100.0,
                 "pre_trigger_frames": 2, "post_trigger_frames": 3, "keyboard_binding": "Ctrl+R",
                 "front_gpio_enabled": false, "resolved_configuration": resolved,
-                "requested_configuration": {},
+                "requested_configuration": asked,
                 "requested_configuration_sha256": requested(self.revision).sha256,
                 "machine": {"node": "syn-host", "platform": "Linux-syn", "cpu_count": 8}}),
         );
     }
 
+    /// Applies other settings, for which the cameras are started again.
     pub fn tune(&mut self) {
+        self.event(
+            "lifecycle",
+            json!({"state": "tuning-draining", "request_gate": "closed"}),
+        );
+        self.event("tuning-unlocked", json!({}));
         self.revision += 1;
         let applied = settings(self.revision);
         let resolved: Value = serde_json::from_str(&applied.json).unwrap();
+        let requested: Value = serde_json::from_str(&requested(self.revision).json).unwrap();
         let name = self.settings_name();
         self.write(&name, applied.toml.as_bytes());
         self.event(
             "configuration-applied",
             json!({"configuration_sha256": applied.sha256, "resolved_configuration": resolved,
-                "requested_configuration": {}, "snapshot": format!("{RUN}/{name}")}),
+                "requested_configuration": requested, "snapshot": format!("{RUN}/{name}")}),
+        );
+        self.event(
+            "tuning-locked",
+            json!({"recording_capacity": 2, "outstanding_segments": 0}),
         );
     }
 

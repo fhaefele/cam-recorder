@@ -1,11 +1,15 @@
 //! The settings and cameras of a session as its log tells them.
 
-use cam_recorder_events::{CameraTimings, Capacity, ConfigurationApplied, EventBody, Startup};
+use cam_recorder_events::{
+    CameraTimings, Capacity, ConfigurationApplied, EventBody, Lifecycle, LifecycleState, Startup,
+};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hash, Hasher},
 };
+
+const MAX_UNTOLD: usize = 64;
 
 /// The keys of the facts that a line has for each camera.
 const BY_CAMERA: [&str; 15] = [
@@ -36,6 +40,12 @@ pub(crate) struct LoggedSettings {
     cameras: Option<BTreeSet<String>>,
     camera_count: Option<u64>,
     revisions: BTreeMap<u64, SettingsRevision>,
+    /// Revisions that a line had before another one told their settings, with the
+    /// number of that line.
+    untold: BTreeMap<u64, u64>,
+    /// The operator tunes the cameras. The recorder tries settings then that no
+    /// line tells, and starts the cameras again without a line about it.
+    is_tuning: bool,
     held_bytes: usize,
 }
 
@@ -170,6 +180,16 @@ impl LoggedSettings {
     /// Returns whether it agrees with the lines before it.
     pub(crate) fn observe(&mut self, revision: u64, body: &EventBody) -> bool {
         match body {
+            EventBody::Lifecycle(Lifecycle {
+                state: LifecycleState::TuningDraining,
+                ..
+            })
+            | EventBody::TuningUnlocked(_)
+            | EventBody::ConfigurationApplied(_) => self.is_tuning = true,
+            EventBody::TuningLocked(_) => self.is_tuning = false,
+            _ => {}
+        }
+        match body {
             EventBody::Startup(startup) => {
                 let count = agrees(&mut self.camera_count, Some(startup.camera_count));
                 let told = SettingsRevision::of_startup(startup);
@@ -204,9 +224,24 @@ impl LoggedSettings {
         }
     }
 
-    /// Whether the settings with this revision were told, if any were.
-    pub(crate) fn has_told(&self, revision: u64) -> bool {
-        self.revisions.is_empty() || self.revisions.contains_key(&revision)
+    pub(crate) fn is_tuning(&self) -> bool {
+        self.is_tuning
+    }
+
+    /// Notes the revision of any line. While new settings are applied, a line of
+    /// another thread can come just before the one that tells them.
+    pub(crate) fn mention(&mut self, line: u64, revision: u64) {
+        if !self.revisions.contains_key(&revision) && self.untold.len() < MAX_UNTOLD {
+            self.untold.entry(revision).or_insert(line);
+        }
+    }
+
+    /// The first line with a revision whose settings are nowhere in the log.
+    pub(crate) fn never_told(&self) -> Option<(u64, u64)> {
+        let mut untold = self.untold.iter();
+        untold
+            .find(|(revision, _)| !self.revisions.contains_key(revision))
+            .map(|(&revision, &line)| (revision, line))
     }
 
     /// The first camera of a line that is not one of the session.
@@ -251,7 +286,8 @@ impl LoggedSettings {
     }
 
     fn have_the_rate(&self, revision: u64, timings: &CameraTimings) -> bool {
-        let Some(rate) = self.revision(revision).and_then(|one| one.frame_rate_hz) else {
+        let known = self.revision(revision).filter(|_| !self.is_tuning);
+        let Some(rate) = known.and_then(|one| one.frame_rate_hz) else {
             return true;
         };
         let told = timings.values().filter_map(|one| one.configured_rate_hz);

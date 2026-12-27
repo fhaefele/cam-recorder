@@ -120,8 +120,9 @@ struct Acquisition {
 #[derive(Clone, Copy, Debug, Default)]
 struct Located {
     skipped: u64,
-    frame_id: Option<u64>,
-    timestamp: Option<DeviceNanos>,
+    /// The number and the time of the last such frame, unless the cameras were
+    /// started again.
+    last: Option<(Option<u64>, Option<DeviceNanos>)>,
 }
 
 /// All faults that an event tells of.
@@ -225,6 +226,16 @@ impl Faults {
             acquisition
                 .covered
                 .extend(read.into_iter().map(|counter| (counter, count)));
+        }
+    }
+
+    /// Notes that the counters and the frame numbers can begin again.
+    pub(crate) fn restarted(&mut self, acquisition: NonZeroU64) {
+        if let Some(acquisition) = self.acquisitions.get_mut(&acquisition) {
+            acquisition.levels = Levels::default();
+            for located in acquisition.located.values_mut() {
+                located.last = None;
+            }
         }
     }
 
@@ -406,15 +417,12 @@ impl Faults {
                 return;
             };
             let located = acquisition.located.entry(camera).or_default();
-            let is_newer = located.skipped == 0
-                || is_above(frame_id, located.frame_id) && is_above(timestamp, located.timestamp);
+            let is_newer = located.last.is_none_or(|(last_id, last_timestamp)| {
+                is_above(frame_id, last_id) && is_above(timestamp, last_timestamp)
+            });
             if is_newer {
-                let skipped = located.skipped.saturating_add(more);
-                *located = Located {
-                    skipped,
-                    frame_id,
-                    timestamp,
-                };
+                located.skipped = located.skipped.saturating_add(more);
+                located.last = Some((frame_id, timestamp));
             } else {
                 let doubt = format!(
                     "{at} tells of a frame of camera {name} that is not newer than the one of an \

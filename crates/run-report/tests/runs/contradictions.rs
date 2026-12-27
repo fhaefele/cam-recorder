@@ -102,6 +102,51 @@ fn other_events_have_the_settings_of_their_revision() {
     }
 }
 
+/// The recorder starts the cameras again then, also with settings that it does
+/// not keep.
+#[test]
+fn tuning_can_change_what_no_line_tells() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    read_counters(&mut run, Value::Null, &[]);
+    run.about(
+        "one",
+        "publication-continuity",
+        handed_over(&json!(6), &json!(6)),
+    );
+    run.tune();
+    let locked = run.events.len() - 1;
+    let tried = timing(&json!({"configured_rate_hz": 33.0}));
+    run.event("camera-timing", json!({"cameras": tried}));
+    // Another thread already has the new revision.
+    run.reject("tuning");
+    let applied = run.events.len() - 4;
+    run.events.swap(locked, locked + 1);
+    let early = run.events.pop().unwrap();
+    assert_eq!(run.events[applied]["event"], "configuration-applied");
+    run.events.insert(applied, early);
+    run.record("two", End::Valid);
+    run.about(
+        "two",
+        "publication-continuity",
+        handed_over(&json!(0), &json!(0)),
+    );
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid), ("two", Valid)]);
+    assert_eq!(report.outcome(), Outcome::Complete, "{:?}", report.errors());
+
+    // The same values without tuning.
+    let is_tuning = |event: &Value| {
+        let name = event["event"].as_str().unwrap();
+        name.starts_with("tuning-") || event["state"] == "tuning-draining"
+    };
+    run.events.retain(|event| !is_tuning(event));
+    run.events
+        .retain(|event| event["event"] != "configuration-applied");
+    assert_ne!(run.report().outcome(), Outcome::Complete);
+}
+
 /// Every line is about the cameras and the settings of the session.
 #[test]
 fn no_line_names_other_cameras_or_settings() {

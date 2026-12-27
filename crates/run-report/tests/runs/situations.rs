@@ -194,7 +194,9 @@ fn the_text_tells_when_a_recording_was_requested() {
 fn the_text_tells_when_the_settings_of_the_images_change() {
     let mut run = Run::start();
     run.tune();
-    let applied = run.events.last_mut().unwrap();
+    let mut events = run.events.iter_mut();
+    let applied = events.find(|event| event["event"] == "configuration-applied");
+    let applied = applied.unwrap();
     applied["resolved_configuration"]["hardware"]["frame_rate_hz"] = json!(50.5);
     applied["resolved_configuration"]["recording"]["post_trigger_frames"] = json!(8);
     run.stop();
