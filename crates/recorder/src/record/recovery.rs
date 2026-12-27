@@ -86,7 +86,9 @@ impl Recovery {
             {
                 session.announce(failure);
             }
-            session.sink_mut().end(&ended.process, retry.is_some());
+            // The camera program can exit cleanly after reporting an open error.
+            let open_error = retry.is_some() || failed_open.is_some();
+            session.sink_mut().end(&ended.process, open_error);
             if let Some(end) = cleanup {
                 session
                     .sink_mut()

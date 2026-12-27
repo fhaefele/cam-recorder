@@ -276,7 +276,7 @@ fn stop_during_the_retry_delay_keeps_the_empty_run_without_another_open() {
     assert_eq!(rig.inspect()["outcome"], "explained");
 }
 
-fn terminal(rig: Rig, code: i32, reason: &str, attempts: usize) {
+fn terminal(rig: &Rig, code: i32, reason: &str, attempts: usize) {
     let last = rig.finish(rig.start(), code);
     assert_eq!(last["code"], reason, "{last}");
     assert_eq!(rig.board().calls(Step::Open), attempts + 1);
@@ -298,7 +298,7 @@ fn a_different_gain_within_tolerance_never_starts_pulses() {
         }],
         ..Script::default()
     });
-    terminal(rig, 3, "hardware_unavailable", 1);
+    terminal(&rig, 3, "hardware_unavailable", 1);
 }
 
 #[test]
@@ -309,10 +309,15 @@ fn the_text_of_a_missing_camera_error_does_not_allow_a_retry() {
     }
     .to_string();
     rig.reopen(Script {
-        faults: vec![PlannedFault::new(Step::Open, Fault::Fail(message))],
+        faults: vec![
+            PlannedFault::new(Step::Open, Fault::Print(50)),
+            PlannedFault::new(Step::Open, Fault::Fail(message)),
+        ],
         ..Script::default()
     });
-    terminal(rig, 1, "acquisition_failed", 1);
+    terminal(&rig, 1, "acquisition_failed", 1);
+    let errors = rig.output("stderr");
+    assert_eq!(errors.matches("Camera program: vvv").count(), 2, "{errors}");
 }
 
 #[test]
@@ -322,7 +327,7 @@ fn a_failed_camera_close_ends_recovery_before_reopening() {
         Step::Close,
         Fault::Fail("camera release failed".into()),
     ));
-    terminal(rig, 3, "hardware_unavailable", 0);
+    terminal(&rig, 3, "hardware_unavailable", 0);
 }
 
 #[test]
