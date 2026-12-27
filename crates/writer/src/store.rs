@@ -6,6 +6,7 @@ use std::{
     num::NonZeroUsize,
     ops::Range,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -249,6 +250,14 @@ enum LastStep {
     Refuse(SyncedSegment, Range<u64>),
 }
 
+/// The path and identity of the same completed recording at publication.
+/// A later reader must check the file it opened against this snapshot.
+#[derive(Debug)]
+pub struct PublishedFile {
+    pub path: PathBuf,
+    pub metadata: fs::Metadata,
+}
+
 impl Published {
     /// Waits until the name is safe on the disk and tells what became of the
     /// segment. This can be done on any thread and needs no images.
@@ -256,25 +265,38 @@ impl Published {
     /// It can still return [`Publication::Failed`], although the slot was released
     /// long ago. The error says where the file is.
     pub fn finish(self) -> Publication {
+        self.finish_with_metadata().0
+    }
+
+    /// Also returns the writer's file identity when available. A failure to
+    /// obtain it can prevent playback but never changes the publication.
+    pub fn finish_with_metadata(self) -> (Publication, Option<PublishedFile>) {
         let started = Instant::now();
         let stored = match self.file {
-            LastStep::Publish(file) => file.finish(),
-            LastStep::Keep(file) => file.into_file().keep_incomplete(),
+            LastStep::Publish(file) => file.finish_with_metadata(),
+            LastStep::Keep(file) => file.into_file().keep_incomplete().map(|path| (path, None)),
             LastStep::Refuse(file, images) => {
                 let problem = "the permission to publish was for something else";
                 let error = mark_failed(file.into_file(), &images, &problem.into());
                 let identity = self.report.segment().clone();
-                return Publication::Failed(failure(identity, &error), LinkState::No);
+                return (
+                    Publication::Failed(failure(identity, &error), LinkState::No),
+                    None,
+                );
             }
         };
-        let stored_path = match stored {
-            Ok(path) => path.to_string_lossy().into_owned(),
+        let (path, metadata) = match stored {
+            Ok(stored) => stored,
             Err(error) => {
                 let identity = self.report.segment().clone();
-                return Publication::Failed(failure(identity, &error), error.state.published);
+                return (
+                    Publication::Failed(failure(identity, &error), error.state.published),
+                    None,
+                );
             }
         };
         let _ = self.probe.reached(Step::Stored);
+        let stored_path = path.to_string_lossy().into_owned();
         let mut report = self.report;
         match &mut report {
             Publication::Complete(WriterComplete {
@@ -288,7 +310,10 @@ impl Published {
             Publication::Incomplete(SegmentIncomplete { path, .. }) => *path = stored_path,
             Publication::Failed(..) => {}
         }
-        report
+        (
+            report,
+            metadata.map(|metadata| PublishedFile { path, metadata }),
+        )
     }
 }
 
