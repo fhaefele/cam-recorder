@@ -92,18 +92,29 @@ pub(super) fn run(
     keeper: Option<&Keeper>,
 ) -> (CleanUpEnd, Option<Stuck>) {
     let deadline = Instant::now() + limits.clean_up;
-    let (mut child, socket) = match Child::start_until(program, Role::CleanUp, device, deadline) {
-        Ok(started) => started,
-        Err((error, stuck)) => {
-            let error = StartError::Program(error);
-            return (CleanUpEnd::failed(error.to_string()), stuck);
-        }
-    };
+    // No acknowledgement from the keeper is needed to make outputs safe.
+    // If the recorder dies during cleanup, the inherited writer forbids a
+    // second cleanup until this helper, too, has stopped using the board.
+    let barrier = keeper.and_then(Keeper::cleanup_barrier);
+    let (mut child, socket) =
+        match Child::start_until(program, Role::CleanUp, device, barrier, deadline) {
+            Ok(started) => started,
+            Err((error, stuck)) => {
+                let error = StartError::Program(error);
+                return (CleanUpEnd::failed(error.to_string()), stuck);
+            }
+        };
+    if let Some(keeper) = keeper
+        && let Err(error) = keeper.check_access()
+    {
+        let exit = child.kill(limits.kill);
+        return (
+            CleanUpEnd::failed(error.to_string()),
+            (exit == Exit::StillRunning).then_some(Stuck::Running(child)),
+        );
+    }
     // Another version can mean something else with the same bytes.
-    // If the keeper itself has died, this recorder is the only one that
-    // can still stop the outputs. Cleanup can never start an acquisition.
-    let keeper = keeper.filter(|keeper| !keeper.exited());
-    let greeted = child.greet(&socket, deadline, keeper).is_ok();
+    let greeted = child.greet(&socket, deadline, None).is_ok();
     let mut answer = child.report(&socket, deadline, limits.kill);
     let report = match answer.message.take() {
         Some(FromCameras::CleanedUp(report)) if greeted => Ok(report),
@@ -118,7 +129,9 @@ pub(super) fn run(
         && answer.exit != Exit::StillRunning
         && let Some(keeper) = keeper
     {
-        keeper.retired(end.is_complete());
+        // A cleanup can confirm the outputs, but the prior uncertain DMA
+        // stop still requires a full settling interval.
+        keeper.retired(false);
     }
     (
         end,

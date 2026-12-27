@@ -1050,7 +1050,7 @@ mod tests {
         let device = tempfile::NamedTempFile::new().unwrap();
         let mut supervisor = Supervisor::new(program, device.path(), Limits::default()).unwrap();
         let (child, _) =
-            Child::start(&supervisor.program, Role::Serve, &supervisor.device).unwrap();
+            Child::start(&supervisor.program, Role::Serve, &supervisor.device, None).unwrap();
         let (socket, theirs) = UnixStream::pair().unwrap();
         let mut process = CameraProcess::new(&mut supervisor, child, socket).unwrap();
 

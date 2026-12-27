@@ -132,6 +132,7 @@ impl Child {
         program: &CameraProgram,
         role: Role,
         device: &Arc<File>,
+        barrier: Option<Arc<io::PipeWriter>>,
         deadline: Instant,
     ) -> Result<(Self, UnixStream), (io::Error, Option<Stuck>)> {
         let (program, device) = (program.clone(), Arc::clone(device));
@@ -141,7 +142,7 @@ impl Child {
         let worker = thread::Builder::new()
             .name("start cameras".into())
             .spawn(move || {
-                let started = Self::start(&program, role, &device);
+                let started = Self::start(&program, role, &device, barrier);
                 if let Err(mpsc::SendError(Ok((mut child, socket)))) = send.send(started) {
                     drop(socket);
                     child.kill(LAST_ATTEMPT);
@@ -170,6 +171,7 @@ impl Child {
         program: &CameraProgram,
         role: Role,
         device: &Arc<File>,
+        barrier: Option<Arc<io::PipeWriter>>,
     ) -> io::Result<(Self, UnixStream)> {
         let (socket, theirs) = UnixStream::pair()?;
         let (reader, writer) = pipe()?;
@@ -185,6 +187,9 @@ impl Child {
         let device = Arc::clone(device);
         let prepare = move || {
             separate()?;
+            if let Some(writer) = &barrier {
+                fcntl_setfd(&**writer, FdFlags::empty())?;
+            }
             Ok(fcntl_setfd(&*device, FdFlags::empty())?)
         };
         // SAFETY: The closure only makes system calls, which are allowed between
@@ -286,6 +291,9 @@ impl Child {
             keeper
                 .watch(self.id, deadline)
                 .map_err(GreetError::Keeper)?;
+        }
+        if Instant::now() >= deadline {
+            return Err(GreetError::NoAnswer);
         }
         let mut bytes = [0; Hello::BYTES];
         // A program that ended already may still have left its version, which says
@@ -433,7 +441,7 @@ mod tests {
         };
         let device = Arc::new(File::open("/dev/null").unwrap());
         let begin = Instant::now();
-        let (mut child, _socket) = Child::start(&program, Role::Serve, &device).unwrap();
+        let (mut child, _socket) = Child::start(&program, Role::Serve, &device, None).unwrap();
         assert_eq!(child.wait(Duration::ZERO), Exit::StillRunning);
         assert_eq!(child.wait(Duration::from_millis(100)), Exit::StillRunning);
         assert!(begin.elapsed() < Duration::from_secs(10));

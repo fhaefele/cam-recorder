@@ -386,7 +386,7 @@ impl Supervisor {
         }
 
         let deadline = Instant::now() + self.limits.hello;
-        let started = Child::start_until(&self.program, role, &self.device, deadline);
+        let started = Child::start_until(&self.program, role, &self.device, None, deadline);
         let (mut child, socket) = started.map_err(|(error, stuck)| {
             if stuck.is_some() {
                 self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
@@ -874,7 +874,7 @@ mod tests {
         };
         let mut supervisor = Supervisor::new(program, device, limits).unwrap();
         let (child, input) =
-            Child::start(&supervisor.program, Role::Serve, &supervisor.device).unwrap();
+            Child::start(&supervisor.program, Role::Serve, &supervisor.device, None).unwrap();
         // Stand in for a process still in the driver after SIGKILL.
         supervisor.stuck = Some(Stuck::Running(child));
         (supervisor, input)

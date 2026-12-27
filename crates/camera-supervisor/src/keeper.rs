@@ -2,8 +2,10 @@
 //! A separate process holds the same locked file until the last camera process
 //! has actually exited and the board has had time to stop. It uses no SDK.
 //!
-//! The recorder registers each process before sending the greeting that permits
-//! camera access. A registration carries a pidfd, never a reusable process id.
+//! The recorder registers each discovery and capture process before sending
+//! the greeting that permits camera access. A registration carries a pidfd.
+//! Cleanup has a separate barrier so that it can proceed even if the keeper
+//! stops answering. Only the recorder and its cleanup processes hold writers.
 //! Only the recorder can vouch for a release. EOF, even after a clean camera
 //! exit, is no such evidence.
 
@@ -44,6 +46,7 @@ use crate::{
 };
 
 pub const ARGUMENT: &str = "--keep-camera-device";
+const BARRIER: u8 = b'B';
 const DEVICE: u8 = b'D';
 const WATCH: u8 = b'W';
 const AUTHORIZE: u8 = b'A';
@@ -56,6 +59,8 @@ pub(crate) struct Keeper {
     socket: UnixStream,
     child: process::Child,
     failed: AtomicBool,
+    retired: AtomicBool,
+    barrier: Option<Arc<io::PipeWriter>>,
     device: Arc<File>,
     path: PathBuf,
 }
@@ -64,6 +69,7 @@ impl Keeper {
     pub fn start(device: Arc<File>, path: PathBuf, limit: Duration) -> io::Result<Arc<Self>> {
         let deadline = Instant::now() + limit;
         let (socket, theirs) = UnixStream::pair()?;
+        let (reader, writer) = io::pipe()?;
         let (send, receive) = mpsc::sync_channel(0);
         // As with the camera process, even exec itself can stall. A late
         // process never receives the file or a request to protect a camera.
@@ -95,9 +101,12 @@ impl Keeper {
             socket,
             child,
             failed: AtomicBool::new(false),
+            retired: AtomicBool::new(true),
+            barrier: Some(Arc::new(writer)),
             device,
             path,
         });
+        keeper.register(BARRIER, &reader, deadline)?;
         keeper.register(DEVICE, &keeper.device, deadline)?;
         Ok(keeper)
     }
@@ -150,6 +159,7 @@ impl Keeper {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             self.send(AUTHORIZE)?;
+            self.retired.store(false, Ordering::SeqCst);
         }
         self.failed.store(false, Ordering::SeqCst);
         Ok(())
@@ -174,19 +184,14 @@ impl Keeper {
     /// The recorder has made the outputs safe or finished its cleanup
     /// attempt. Keep the lock longer if the release was uncertain.
     pub fn retired(&self, released: bool) {
+        self.retired.store(true, Ordering::SeqCst);
         if self.send(if released { RELEASED } else { SETTLE }).is_err() {
             self.failed.store(true, Ordering::SeqCst);
         }
     }
 
-    pub fn exited(&self) -> bool {
-        use rustix::process::{WaitId, WaitIdOptions, waitid};
-        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-        let pid = Pid::from_child(&self.child);
-        matches!(
-            retry_on_intr(|| waitid(WaitId::Pid(pid), options)),
-            Ok(Some(_))
-        )
+    pub fn cleanup_barrier(&self) -> Option<Arc<io::PipeWriter>> {
+        self.barrier.clone()
     }
 
     pub fn lost(&self) -> bool {
@@ -196,6 +201,13 @@ impl Keeper {
 
 impl Drop for Keeper {
     fn drop(&mut self) {
+        // The channel may be broken, but a normal end still does not
+        // require cleanup by the keeper. The pipe has no other messages.
+        if let Some(writer) = self.barrier.take()
+            && self.retired.load(Ordering::SeqCst)
+        {
+            let _ = retry_on_intr(|| rustix::io::write(&*writer, &[RELEASED]));
+        }
         let _ = self.socket.shutdown(Shutdown::Write);
         let deadline = Instant::now() + BOARD_SETTLES + Duration::from_millis(100);
         loop {
@@ -243,6 +255,12 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
     let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let parent = recorder(&socket)?;
     socket.set_read_timeout(Some(Limits::default().hello))?;
+    let (BARRIER, Some(barrier)) = receive(&socket)? else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    let mut socket = socket;
+    socket.set_write_timeout(Some(Duration::from_secs(1)))?;
+    socket.write_all(&[BARRIER])?;
     let (DEVICE, Some(fd)) = receive(&socket)? else {
         return Err(io::ErrorKind::InvalidData.into());
     };
@@ -252,9 +270,7 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
             "the recorder did not share the locked device",
         ));
     }
-    let mut socket = socket;
     socket.set_read_timeout(None)?;
-    socket.set_write_timeout(Some(Duration::from_secs(1)))?;
     socket.write_all(&[DEVICE])?;
 
     let mut pending = None;
@@ -292,9 +308,15 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
         }
     }
     if let Some(process) = watching {
+        let orphan = needs_cleanup(&barrier);
+        if orphan {
+            // The kernel closes descriptors before announcing process exit.
+            // A broken socket alone never transfers cleanup responsibility.
+            wait_for_exit(&parent);
+        }
         wait_for_exit(&process);
         settles = Instant::now() + BOARD_SETTLES;
-        if check_access(&device, &path).is_ok() {
+        if orphan && check_access(&device, &path).is_ok() {
             // Never recurse into another keeper. No acquisition is possible
             // in cleanup. A stuck cleanup still owns the locked device.
             let (end, stuck) = clean_up::run(&program, &Limits::default(), &device, None);
@@ -308,6 +330,20 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
     }
     thread::sleep(settles.saturating_duration_since(Instant::now()));
     Ok(())
+}
+
+/// EOF requires closure of *every* writer, including a cleanup helper
+/// that survived the recorder. An explicit retirement means that cleanup
+/// has already been handled even if the recorder itself is still alive.
+fn needs_cleanup(barrier: &OwnedFd) -> bool {
+    loop {
+        let mut message = [0];
+        match retry_on_intr(|| rustix::io::read(barrier, &mut message)) {
+            Ok(0) => return true,
+            Ok(1) if message == [RELEASED] => return false,
+            _ => thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 fn same_file(a: fs::Metadata, b: fs::Metadata) -> bool {
@@ -424,6 +460,8 @@ mod tests {
             socket,
             child: Command::new("true").spawn().unwrap(),
             failed: AtomicBool::new(false),
+            retired: AtomicBool::new(true),
+            barrier: None,
             device,
             path: path.clone(),
         };
@@ -447,6 +485,8 @@ mod tests {
             socket,
             child,
             failed: AtomicBool::new(false),
+            retired: AtomicBool::new(true),
+            barrier: None,
             device: Arc::new(tempfile::tempfile().unwrap()),
             path: PathBuf::new(),
         };
@@ -456,7 +496,7 @@ mod tests {
             ..CameraProgram::default()
         };
         let device = Arc::new(tempfile::tempfile().unwrap());
-        let (child, input) = Child::start(&camera, Role::Serve, &device).unwrap();
+        let (child, input) = Child::start(&camera, Role::Serve, &device, None).unwrap();
         let (request, camera_end) = UnixStream::pair().unwrap();
         let deadline = Instant::now() + Duration::from_millis(100);
         assert!(matches!(
@@ -475,5 +515,78 @@ mod tests {
         ));
         assert!(!ready(&camera_end));
         drop(input);
+    }
+
+    #[test]
+    fn a_cleanup_can_reach_the_board_even_when_the_keeper_cannot_answer() {
+        for disconnect in [true, false] {
+            let device = tempfile::NamedTempFile::new().unwrap();
+            let trace = tempfile::NamedTempFile::new().unwrap();
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let (hold, release) = io::pipe().unwrap();
+            let child = Command::new("/bin/sh")
+                .args(["-c", "read line"])
+                .stdin(hold)
+                .spawn()
+                .unwrap();
+            let (reader, writer) = io::pipe().unwrap();
+            let mut keeper = Keeper {
+                socket,
+                child,
+                failed: AtomicBool::new(false),
+                retired: AtomicBool::new(false),
+                barrier: Some(Arc::new(writer)),
+                device: Arc::new(device.reopen().unwrap()),
+                path: device.path().to_owned(),
+            };
+            keeper.device.try_lock().unwrap();
+            if disconnect {
+                peer.shutdown(Shutdown::Both).unwrap();
+            }
+            assert!(keeper.child.try_wait().unwrap().is_none());
+            let cleaner = CameraProgram {
+                path: "/bin/sh".into(),
+                arguments: ["-c", r#"dd bs=1 count=1 of="$TRACE" 2>/dev/null"#]
+                    .map(Into::into)
+                    .into(),
+                environment: vec![("TRACE".into(), trace.path().into())],
+                ..CameraProgram::default()
+            };
+            let limits = Limits {
+                clean_up: Duration::from_secs(2),
+                ..Limits::default()
+            };
+            // Only reception of a greeting allows a cleanup to use the board.
+            // This fake does not report success.
+            let (end, stuck) = clean_up::run(&cleaner, &limits, &keeper.device, Some(&keeper));
+            assert!(!end.is_complete() && stuck.is_none());
+            assert_eq!(trace.as_file().metadata().unwrap().len(), 1);
+            assert!(keeper.child.try_wait().unwrap().is_none());
+            drop(release);
+            drop(reader);
+            drop(keeper);
+        }
+    }
+
+    #[test]
+    fn a_cleanup_inherits_the_barrier_until_its_actual_exit() {
+        let (reader, writer) = io::pipe().unwrap();
+        let barrier = OwnedFd::from(reader);
+        let program = CameraProgram {
+            path: "/bin/sh".into(),
+            arguments: ["-c", "read line"].map(Into::into).into(),
+            ..CameraProgram::default()
+        };
+        let device = Arc::new(tempfile::tempfile().unwrap());
+        let (mut child, input) =
+            Child::start(&program, Role::CleanUp, &device, Some(Arc::new(writer))).unwrap();
+        assert!(!ready(&barrier));
+        drop(input);
+        assert_ne!(
+            child.wait(Duration::from_secs(5)),
+            crate::Exit::StillRunning
+        );
+        assert!(ready(&barrier));
+        assert!(needs_cleanup(&barrier));
     }
 }
