@@ -1046,12 +1046,13 @@ fn no_command_of_the_acknowledgement_ends_before_it_starts() {
 /// Python adds a text to a dictionary when a row needs it for the first time.
 #[test]
 fn codes_of_a_dictionary_are_in_the_order_of_their_first_use() {
-    let cases: [([u32; 5], &[&str], bool); 5] = [
+    let cases: [([u32; 5], &[&str], bool); 6] = [
         ([0, 1, 0, 1, 2], &["a", "b", "c"], true),
         ([1, 0, 0, 1, 1], &["a", "b"], false),
         ([0, 0, 2, 1, 1], &["a", "b", "c"], false),
         ([0, 0, 0, 0, 0], &["a", "b"], false),
         ([0, 0, 0, 1, 0], &["a"], false),
+        ([0, 0, 2, 0, 0], &["a", "b"], false),
     ];
     for (codes, texts, is_sound) in cases {
         let copy = Copy::of("valid.h5").edit(|root| {
