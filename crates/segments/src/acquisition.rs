@@ -52,6 +52,9 @@ pub(crate) struct Acquisition<H> {
     /// A fault ended the use of its frames. They are still counted and judged,
     /// because that can prove the groups before the fault.
     pub failed: bool,
+    /// Camera tuning has begun since the start, so the cameras may have other settings by
+    /// now.
+    pub outdated: bool,
     received_groups: u64,
     /// By camera.
     last_frames: Vec<LastFrame>,
@@ -110,6 +113,7 @@ impl<H> Acquisition<H> {
         Ok(Self {
             window: start.window,
             failed: false,
+            outdated: false,
             received_groups: 0,
             last_frames: vec![LastFrame::default(); cameras],
             boundary: None,
@@ -129,6 +133,11 @@ impl<H> Acquisition<H> {
     /// Whether its frames can become part of a segment.
     pub fn is_usable(&self) -> bool {
         !self.failed && !self.evidence.pairing.has_ended()
+    }
+
+    /// Whether its frames can become part of a segment that does not exist yet.
+    pub fn serves_new_segments(&self) -> bool {
+        !self.failed && !self.outdated && self.evidence.pairing.is_running()
     }
 
     /// Counts, names and judges the next group. Returns what speaks against it.
@@ -269,7 +278,7 @@ impl<H> Acquisition<H> {
 
     /// Whether the next group can hold Trigger Frames.
     pub fn is_ready(&self) -> bool {
-        self.is_usable()
+        self.serves_new_segments()
             && self.received_groups >= self.evidence.pairing.first_recordable_group()
             && self.history.len() == self.window.pre_trigger_frames() as usize
     }

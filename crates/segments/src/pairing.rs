@@ -327,6 +327,11 @@ impl Pairing {
         Ok(found.map(|found| self.contradiction_fault(&found, camera_ids)))
     }
 
+    /// Whether the generator was not told to stop yet.
+    pub const fn is_running(&self) -> bool {
+        matches!(self.run, Some(Run::Running(_)))
+    }
+
     pub fn has_ended(&self) -> bool {
         self.counts_failed.is_some() || self.run().audit().is_some()
     }
@@ -355,8 +360,7 @@ impl Pairing {
     /// may prove it. Without pulses only the counts of the end can come, whenever that is.
     pub fn has_waited_too_long(&self, last_received: HostNanos) -> bool {
         let waited = self.last_received.0.saturating_sub(last_received.0);
-        matches!(self.run, Some(Run::Running(_)))
-            && Duration::from_nanos(waited) > self.longest_wait
+        self.is_running() && Duration::from_nanos(waited) > self.longest_wait
     }
 
     /// Everything that speaks against the pairing of these groups, or nothing

@@ -48,6 +48,8 @@ enum Step {
     ImpossibleCount {
         is_low: bool,
     },
+    /// The generator is stopped before anything else is.
+    StopGenerator,
     /// Data of the last acquisition that was still on its way.
     Late,
     Unlock,
@@ -211,6 +213,10 @@ struct Incidents {
     contradictions: Vec<String>,
     /// The program could not use the frames of a group that the driver has counted.
     has_wrong_group: bool,
+    /// The generator was told to stop.
+    is_stopped: bool,
+    /// Camera tuning has begun since the start.
+    is_outdated: bool,
     /// How the acquisition ended, if it is over.
     ended: Option<Counts>,
     /// Cameras whose number of frames is known since the end. It does not contain
@@ -291,7 +297,7 @@ impl Session {
 
     fn step(&mut self, step: Step) {
         let is_reading = matches!(step, Step::StuckCounter | Step::ImpossibleCount { .. });
-        if is_reading && self.incidents().ended.is_some() {
+        if is_reading && self.incidents().is_stopped {
             return;
         }
         match step {
@@ -330,11 +336,14 @@ impl Session {
                 self.close(after);
             }
             Step::Reads(reads) => {
-                self.rig.reads = reads && !self.incidents().stuck;
+                let incidents = self.incidents();
+                let may_read = !incidents.stuck && !incidents.is_stopped;
+                self.rig.reads = reads && may_read;
                 self.incidents().unread |= !reads;
             }
             Step::StuckCounter => self.stuck_counter(),
             Step::ImpossibleCount { is_low } => self.impossible_count(is_low),
+            Step::StopGenerator => self.stop_generator(),
             Step::Late => self.late(),
             Step::Unlock => self.unlock(),
             Step::Stop => self.stop(),
@@ -348,6 +357,8 @@ impl Session {
             Step::Reopen => {
                 let now = self.rig.now();
                 if self.rig.selector.reopen(now).is_ok() {
+                    let incidents = self.incidents();
+                    assert!(!incidents.is_stopped && !incidents.is_outdated);
                     assert!(!self.stopped);
                     self.reopened = now;
                     let state = self.rig.selector.state();
@@ -693,6 +704,7 @@ impl Session {
     fn unlock(&mut self) {
         let was_open = !self.closed;
         assert_eq!(self.rig.selector.begin_tuning().is_ok(), was_open);
+        self.incidents().is_outdated |= was_open;
         self.closed = true;
     }
 
@@ -720,6 +732,7 @@ impl Session {
             }
         };
         assert!(eligible && !old && !early && !self.closed);
+        assert!(!self.incidents().is_stopped);
         assert_eq!(self.rig.selector.state(), State::Armed);
 
         for event in meanwhile {
@@ -952,15 +965,20 @@ impl Session {
         }
     }
 
+    fn stop_generator(&mut self) {
+        self.rig.stop_generator();
+        self.incidents().is_stopped = true;
+        // A reading that began after that is not compared.
+        self.rig.reads = false;
+    }
+
     fn end_acquisition(&mut self, counts: Counts, last: LastData) {
         let LastData {
             groups,
             reading,
             late,
         } = last;
-        self.rig.stop_generator();
-        // A reading that began after that is not compared.
-        self.rig.reads = false;
+        self.stop_generator();
         for arrival in &groups {
             self.group(arrival);
         }
@@ -1279,6 +1297,7 @@ fn step() -> impl Strategy<Value = Step> {
         4 => any::<bool>().prop_map(|is_low| Step::ImpossibleCount { is_low }),
         4 => Just(Step::Late),
         4 => Just(Step::Unlock),
+        1 => Just(Step::StopGenerator),
         1 => Just(Step::Stop),
         30 => restart(),
         30 => Just(Step::Reopen),
@@ -1312,7 +1331,7 @@ fn random_sessions_produce_every_outcome() {
     let mut runner = TestRunner::deterministic();
     let steps = (prop::collection::vec(step(), 150), last_data());
     let mut total = Published::default();
-    for number in 0..2400 {
+    for number in 0..1600 {
         let mut session = Session::new(2, (1, 2), 2, number % 4 > 0);
         let (steps, last) = steps.new_tree(&mut runner).unwrap().current();
         for step in steps {

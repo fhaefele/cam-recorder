@@ -19,7 +19,8 @@ use std::{collections::VecDeque, num::NonZeroU64, sync::Arc};
 /// the acknowledgement output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
-    /// The pairing check is settling or the pre-trigger window is not full yet.
+    /// The pairing check is settling, the pre-trigger window is not full yet, or the pulses
+    /// were stopped.
     Filling,
     Armed,
     /// The post-trigger window of a segment is being filled.
@@ -293,16 +294,20 @@ impl<H> Selector<H> {
     /// the clock directly before this call.
     ///
     /// Groups and readings from before the command can still follow. Later readings
-    /// are not compared, because no pulse comes any more.
+    /// are not compared, because no pulse comes any more. No new request is accepted before
+    /// the next start.
     pub fn stop_generator<T>(&mut self, began: HostNanos, command: impl FnOnce() -> T) -> T {
         self.acquisition.evidence.pairing.stop_generator(began);
+        self.release_history();
         command()
     }
 
     /// Without this, images would be held for a segment that cannot come.
     fn needs_history(&self) -> bool {
         match self.phase {
-            Phase::Open | Phase::Tuning | Phase::Recovering { .. } => self.acquisition.is_usable(),
+            Phase::Open | Phase::Tuning | Phase::Recovering { .. } => {
+                self.acquisition.serves_new_segments()
+            }
             Phase::Draining | Phase::Stopping => false,
         }
     }
@@ -716,6 +721,7 @@ impl<H> Selector<H> {
             return Err(NotRecording);
         }
         self.phase = Phase::Draining;
+        self.acquisition.outdated = true;
         self.release_history();
         self.finish_draining();
         Ok(())
@@ -770,7 +776,8 @@ impl<H> Selector<H> {
         Ok(())
     }
 
-    /// Ends a recovery or camera tuning. Requests that were detected before
+    /// Ends a recovery or camera tuning. It needs a [`restart`](Self::restart) after the last
+    /// change of a setting, and also if none has changed. Requests that were detected before
     /// `now` are still refused. If tuning was interrupted by the recovery, it
     /// goes on instead.
     ///
@@ -785,6 +792,9 @@ impl<H> Selector<H> {
         };
         if self.deciding {
             return Err(NotReady::RequestPending);
+        }
+        if !self.acquisition.serves_new_segments() {
+            return Err(NotReady::NotRestarted);
         }
         if self.output != Output::Ready {
             return Err(NotReady::OutputNotLow);
