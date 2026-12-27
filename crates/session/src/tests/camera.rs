@@ -11,7 +11,8 @@ use std::{
 use cam_recorder_camera_protocol::{
     BoundaryReading, CameraCounters, CameraError, CaptureEnd, CaptureFault, CaptureStart,
     CounterReading, CounterReport, Deliveries, FailedImage, Frame, FrameFacts, ImageStatus,
-    InputSample, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, Switched,
+    InputSample, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, SwitchError,
+    Switched,
 };
 use cam_recorder_camera_supervisor::{Event as CameraEvent, Group};
 use cam_recorder_images::{CameraPool, ImagePool};
@@ -117,12 +118,18 @@ pub enum Trouble {
     NoPulseReadings {
         ms: u64,
     },
+    /// Every message takes this long to reach the recorder.
+    SlowMessages {
+        ms: u64,
+    },
     NoReports {
         ms: u64,
     },
     Dies {
         ms: u64,
     },
+    RaiseFails,
+    LowerFails,
     /// The counts of the end are not final.
     Unsettled,
     /// They have one image of each camera less than came, which cannot be.
@@ -150,9 +157,12 @@ impl Trouble {
             | Self::UnsettledStart { .. }
             | Self::NoInput { .. }
             | Self::SlowCopy { .. }
+            | Self::SlowMessages { .. }
             | Self::Alternating { .. }
             | Self::Away { .. }
             | Self::NoResponse { .. }
+            | Self::RaiseFails
+            | Self::LowerFails
             | Self::NoBoundary => return None,
             Self::BoardLoss { ms, .. }
             | Self::Unreadable { ms, .. }
@@ -167,10 +177,19 @@ impl Trouble {
 }
 
 /// The bytes of an image. It begins with its camera and pulse.
-pub fn picture(camera: CameraName, pulse: u64, bytes: usize) -> Vec<u8> {
-    let head = [camera as u8].into_iter().chain(pulse.to_le_bytes());
-    let rest = (9..bytes as u64).map(|at| (pulse * 31 + at * 7 + camera as u64 * 101) as u8);
+pub fn picture(acquisition: u64, camera: CameraName, pulse: u64, bytes: usize) -> Vec<u8> {
+    let head = [camera as u8]
+        .into_iter()
+        .chain(pulse.to_le_bytes())
+        .chain(acquisition.to_le_bytes());
+    let rest = (17..bytes as u64).map(|at| (pulse * 31 + at * 7 + camera as u64 * 101) as u8);
     head.chain(rest).collect()
+}
+
+/// The transfer time on the board clock, which keeps running across acquisitions.
+pub fn transfer_time(first_pulse: u64, camera: usize, pulse: u64) -> u64 {
+    let jitter = (pulse * 7919 + camera as u64 * 104_729) % 20_000;
+    BOARD_CLOCK + first_pulse + (pulse - 1) * PERIOD + TRANSFER + jitter
 }
 
 /// How long the camera process waited for an image.
@@ -226,6 +245,7 @@ impl Running {
 }
 
 pub struct Cameras {
+    pub acquisition: u64,
     names: Vec<CameraName>,
     pub pool: ImagePool,
     side: CameraPool,
@@ -234,7 +254,7 @@ pub struct Cameras {
     group_limit: u64,
     reading_interval: u64,
     running: Option<Running>,
-    starts: u64,
+    pub starts: u64,
     /// The pulse of the first camera's image in each group that was sent, and when the last
     /// image of the group was received.
     pub groups: Vec<(u64, u64)>,
@@ -251,6 +271,7 @@ pub struct Cameras {
 
 impl Cameras {
     pub fn new(
+        acquisition: u64,
         names: Vec<CameraName>,
         pool: ImagePool,
         troubles: Vec<Trouble>,
@@ -259,6 +280,7 @@ impl Cameras {
         let (recorder, camera) = UnixStream::pair().unwrap();
         pool.send_to(&recorder).unwrap();
         Self {
+            acquisition,
             side: CameraPool::receive_from(&camera).unwrap(),
             names,
             pool,
@@ -290,11 +312,19 @@ impl Cameras {
         })
     }
 
-    fn send(&mut self, at: u64, event: CameraEvent) {
-        let at = self.back(at).unwrap_or(at);
+    fn send(&mut self, at: u64, mut event: CameraEvent) {
+        let delay = self.troubles.iter().find_map(|trouble| match trouble {
+            Trouble::SlowMessages { ms } => Some(ms * MS),
+            _ => None,
+        });
+        let at = self.back(at).unwrap_or(at) + delay.unwrap_or(0);
         // The messages stay in their order.
         let last = self.messages.back().map_or(0, |(at, _)| *at);
-        self.messages.push_back((at.max(last), event));
+        let arrived = at.max(last);
+        if let CameraEvent::Group(group) = &mut event {
+            group.arrived = MonotonicNanos(arrived);
+        }
+        self.messages.push_back((arrived, event));
     }
 
     /// What has arrived until now, one after the other.
@@ -315,6 +345,11 @@ impl Cameras {
         match order {
             CameraOrder::Start(start) => self.start(start, now),
             CameraOrder::Stop(_) => {
+                if self.running.take_if(|run| now < run.first_pulse).is_some() {
+                    let error =
+                        CameraError::NotPossibleNow("stopped before the first pulse".into());
+                    self.send(now, CameraEvent::Started(Err(error)));
+                }
                 let Some(running) = self.running.as_mut() else {
                     // The start failed before the stop reached the camera process.
                     assert!(
@@ -336,9 +371,17 @@ impl Cameras {
                     started: MonotonicNanos(now + 10_000),
                     completed: MonotonicNanos(now + 20_000),
                 };
+                let result = if self.troubles.contains(&Trouble::RaiseFails) {
+                    Err(SwitchError {
+                        error: CameraError::failed("cannot raise"),
+                        timing: Some(times),
+                    })
+                } else {
+                    Ok(times)
+                };
+                self.send(now + 30_000, CameraEvent::AcknowledgementRaised(result));
                 self.pulse_low_at =
                     Some(times.completed.0.saturating_add(length.as_nanos() as u64));
-                self.send(now + 30_000, CameraEvent::AcknowledgementRaised(Ok(times)));
             }
             CameraOrder::FindBoundary(request) => {
                 if let Some(running) = &mut self.running {
@@ -419,7 +462,15 @@ impl Cameras {
                 started: MonotonicNanos(at),
                 completed: MonotonicNanos(at + 5_000),
             };
-            self.send(at + 10_000, CameraEvent::AcknowledgementLowered(Ok(times)));
+            let result = if self.troubles.contains(&Trouble::LowerFails) {
+                Err(SwitchError {
+                    error: CameraError::failed("cannot lower"),
+                    timing: Some(times),
+                })
+            } else {
+                Ok(times)
+            };
+            self.send(at + 10_000, CameraEvent::AcknowledgementLowered(result));
         }
         let Some(mut running) = self.running.take() else {
             return;
@@ -499,8 +550,7 @@ impl Cameras {
                     continue;
                 }
                 let queue = &mut running.images[camera];
-                let jitter = (pulse * 7919 + camera as u64 * 104_729) % 20_000;
-                let transferred = begins + TRANSFER + jitter;
+                let transferred = transfer_time(running.first_pulse, camera, pulse);
                 // One after the other, also after a late one.
                 let before = queue.back().map_or(0, |image| image.received + 1000);
                 let number = running.numbers[camera];
@@ -511,8 +561,8 @@ impl Cameras {
                     missing_before: running.lost[camera] - told,
                     lost: running.lost[camera],
                     is_corrupt,
-                    transferred: BOARD_CLOCK + transferred,
-                    received: (transferred + 50_000 + late).max(before),
+                    transferred,
+                    received: (transferred - BOARD_CLOCK + 50_000 + late).max(before),
                 });
             }
         }
@@ -610,7 +660,7 @@ impl Cameras {
                     Frame::Failed(failed)
                 } else {
                     let place = slot.images().find(|place| place.camera() == name).unwrap();
-                    let bytes = picture(name, image.pulse, place.shape().bytes());
+                    let bytes = picture(self.acquisition, name, image.pulse, place.shape().bytes());
                     place.fill(&bytes).unwrap();
                     Frame::Delivered(FrameFacts {
                         number: image.number,
@@ -642,7 +692,6 @@ impl Cameras {
         }
         let images = self.pool.accept(slot.finish()).unwrap();
         let finished = MonotonicNanos(at);
-        let arrived = MonotonicNanos(self.back(at).unwrap_or(at));
         // The answer to the start waits for the first images, and either can come first.
         if self.report_every.is_multiple_of(2) {
             self.start_answered(running, at);
@@ -653,7 +702,7 @@ impl Cameras {
                 images,
                 frames,
                 finished,
-                arrived,
+                arrived: finished,
             }),
         );
         self.start_answered(running, at);

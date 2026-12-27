@@ -6,7 +6,8 @@ use cam_recorder_events::{
 };
 use cam_recorder_segments::AfterFault;
 
-use super::{Core, Problem, publication::Stage};
+use super::{Core, Disposition, Problem, publication::Stage};
+use cam_recorder_camera_supervisor::{Failure, Operation};
 
 /// A fault and what the selector knows about it.
 pub(super) struct Found {
@@ -38,6 +39,37 @@ impl Found {
     pub fn explained(fault: Fault) -> Self {
         let origin = Origin::Explained;
         Self { fault, origin }
+    }
+}
+
+pub(crate) fn lost_delivery(failure: &Failure) -> bool {
+    matches!(
+        failure,
+        Failure::Ended | Failure::NotReading | Failure::TimedOut(Operation::DeliverGroup)
+    )
+}
+
+fn recoverable(evidence: &FaultEvidence, origin: Origin) -> bool {
+    use FaultEvidence::*;
+    match evidence {
+        FailedObservation(_)
+        | DeliveryIdDiscontinuity(_)
+        | FrameTriggerCorrespondence(_)
+        | SkippedFrameTriggers(_)
+        | Transport(_) => true,
+        MissingGroupMember { expected, observed } => {
+            observed.len() < expected.len()
+                && observed
+                    .iter()
+                    .enumerate()
+                    .all(|(i, id)| expected.contains(id) && !observed[..i].contains(id))
+        }
+        AcquisitionError { error_type } => match error_type {
+            ErrorType::Timeout | ErrorType::Hardware => true,
+            ErrorType::Acquisition => matches!(origin, Origin::Explained),
+            _ => false,
+        },
+        InvalidObservation {} | Other { .. } => false,
     }
 }
 
@@ -86,19 +118,38 @@ impl Core {
     /// `capture-complete` comes later. So the recordings that are not concerned get this
     /// event first, and those that had it before are named.
     pub(super) fn found(&mut self, found: Vec<Found>) {
+        self.found_with_losses(found, Vec::new());
+    }
+
+    fn apply_faults(&mut self, found: Vec<Found>) -> Option<AfterFault> {
         if found.is_empty() {
-            return;
+            return None;
         }
+        let first = self.faults.is_empty();
+        let after = if self.can_recover()
+            && found
+                .iter()
+                .all(|one| recoverable(&one.fault.evidence, one.origin))
+        {
+            self.disposition = Disposition::Recovering;
+            self.ready_since = None;
+            AfterFault::Recover
+        } else {
+            self.close_gate();
+            AfterFault::Stop
+        };
         if let Some(selector) = &mut self.selector {
             for Found { fault, origin } in &found {
                 if let Origin::FromGroup(first_group) = *origin {
-                    let (id, after) = (self.capture.id, AfterFault::Stop);
+                    let id = self.capture.id;
                     // It has the name of this capture, so it is not refused.
                     let _ = selector.fault(id, fault.clone(), first_group, after);
                 }
             }
         }
         let spoiled = self.newly_spoiled();
+        self.refuse_pending();
+        self.stop_pulses();
         self.log_unconcerned_captures();
         let mut names: Vec<Option<SegmentRef>> = spoiled.into_iter().map(Some).collect();
         for Found { mut fault, origin } in found {
@@ -126,7 +177,7 @@ impl Core {
                 self.faults.push(fault);
             }
         }
-        self.stop(StopReason::IntegrityFault);
+        first.then_some(after)
     }
 
     /// The selector says nothing about the images that come after the first fault. They are
@@ -142,12 +193,18 @@ impl Core {
             })
         };
         let untold: Vec<_> = losses.into_iter().filter(|loss| !is_told(loss)).collect();
-        self.found(found);
+        let first = self.apply_faults(found);
         if !untold.is_empty() {
             self.log_unconcerned_captures();
         }
         for loss in untold {
             self.log(EventBody::FrameLoss(FrameLoss::Observed(loss)));
+        }
+        if let Some(after) = first {
+            self.request_shutdown(StopReason::IntegrityFault);
+            if after == AfterFault::Recover {
+                self.start_recovery(self.faults[0].clone());
+            }
         }
     }
 
@@ -168,7 +225,10 @@ impl Core {
     /// Whether the comparison with the pulses has shown that a recording is right. This only
     /// means something once the acquisition has ended.
     fn has_proven_recording(&self) -> bool {
-        !self.kept.is_empty() || self.recordings.iter().any(|one| !one.is_spoiled)
+        !self.kept.is_empty()
+            || self.recordings.iter().any(|one| {
+                one.segment.capture_acquisition_index == self.acquisition && !one.is_spoiled
+            })
     }
 
     /// The recordings against which nothing spoke before. Whoever was about to publish one of
@@ -181,8 +241,11 @@ impl Core {
         let mut spoiled = Vec::new();
         let mut reclassified = 0;
         for recording in &mut self.recordings {
+            if recording.segment.capture_acquisition_index != self.acquisition {
+                continue;
+            }
             let outcome = recording.handoff.as_ref();
-            let outcome = outcome.and_then(|id| selector.outcome_of(id));
+            let outcome = outcome.and_then(|(id, _)| selector.outcome_of(id));
             let mut is_final =
                 matches!(recording.stage, Stage::Published(_)) && recording.may_have_final_name();
             let is_refuted = match &outcome {
@@ -210,7 +273,7 @@ impl Core {
                 recording.is_spoiled = true;
                 spoiled.push(recording.segment.clone());
                 if is_final {
-                    self.notices
+                    self.invalidated
                         .push(too_late(&recording.segment, recording.is_published()));
                 }
             }
@@ -220,7 +283,8 @@ impl Core {
             let is_refuted = outcome.is_some_and(|outcome| !outcome.is_valid());
             if is_refuted {
                 reclassified += u64::from(kept.credited);
-                self.notices.push(too_late(&kept.segment, kept.credited));
+                self.invalidated
+                    .push(too_late(&kept.segment, kept.credited));
                 spoiled.push(kept.segment.clone());
             }
             !is_refuted
@@ -246,15 +310,123 @@ impl Core {
 
     /// The operator sees the first fault, unless a later one tells what to do about it.
     fn explain(&mut self, fault: &Fault, origin: Origin) {
-        let is_advice = matches!(origin, Origin::Explained) && !self.has_advice;
-        let is_from_fault = self.faults.is_empty() || self.is_fault_shown;
-        if self.problem.is_none() || is_advice && is_from_fault {
-            self.has_advice = matches!(origin, Origin::Explained);
-            self.is_fault_shown = true;
+        // The last counts can still invalidate a recording after cancellation.
+        // Another recoverable fault does not turn that stop into a failed session.
+        if self.disposition == Disposition::Recovering
+            || self.recovery_cancelled && recoverable(&fault.evidence, origin)
+        {
+            if matches!(origin, Origin::Explained) {
+                self.acquisition_notice(told(fault));
+            }
+            return;
+        }
+        let is_advice = matches!(origin, Origin::Explained);
+        if self.problem.is_none() || is_advice && self.fault_needs_advice {
+            self.fault_needs_advice = !is_advice;
             self.problem = Some(Problem {
                 kind: ErrorType::Acquisition,
                 message: told(fault),
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_recorder_camera_supervisor::{Failure, Operation};
+    use cam_recorder_events::{
+        CorrespondenceFault, FrameIdSource, FrameSource, FrameStatus, TransportFault,
+    };
+
+    #[test]
+    fn only_known_acquisition_faults_allow_recovery() {
+        use FaultEvidence::*;
+        let frame = cam_recorder_events::ObservationFault {
+            camera_id: "A".into(),
+            previous_frame_id: None,
+            frame_id: None,
+            source: FrameSource::FramegrabberSdk,
+            frame_id_source: FrameIdSource::SdkDmaNumber,
+            status: FrameStatus::Dropped,
+            error_code: None,
+            error_description: None,
+        };
+        let missing = |observed| MissingGroupMember {
+            expected: vec!["A".into(), "B".into()],
+            observed,
+        };
+        let error = |error_type| AcquisitionError { error_type };
+        let cases = [
+            (FailedObservation(frame.clone()), true),
+            (DeliveryIdDiscontinuity(frame), true),
+            (
+                FrameTriggerCorrespondence(CorrespondenceFault {
+                    frame_period_ns: 1,
+                    frame_ids: Default::default(),
+                    frame_intervals_ns: Default::default(),
+                    frame_timestamps_ns: Default::default(),
+                }),
+                true,
+            ),
+            (
+                SkippedFrameTriggers(cam_recorder_events::SkippedFrameTriggers {
+                    camera_id: "A".into(),
+                    generated_frame_triggers: 2,
+                    delivered_frames: 1,
+                }),
+                true,
+            ),
+            (
+                Transport(Box::new(TransportFault {
+                    camera_id: "A".into(),
+                    increments: Default::default(),
+                    before: Default::default(),
+                    after: Default::default(),
+                })),
+                true,
+            ),
+            (missing(vec!["A".into()]), true),
+            (missing(vec!["C".into()]), false),
+            (error(ErrorType::Timeout), true),
+            (error(ErrorType::Hardware), true),
+            (error(ErrorType::Acquisition), false),
+            (error(ErrorType::Io), false),
+            (InvalidObservation {}, false),
+            (
+                Other {
+                    kind: "new".into(),
+                    facts: Default::default(),
+                },
+                false,
+            ),
+        ];
+        for (evidence, expected) in cases {
+            assert_eq!(
+                recoverable(&evidence, Origin::Applied),
+                expected,
+                "{evidence:?}"
+            );
+        }
+        assert!(recoverable(
+            &error(ErrorType::Acquisition),
+            Origin::Explained
+        ));
+    }
+
+    #[test]
+    fn only_failure_of_running_delivery_can_be_retried() {
+        for (failure, retry) in [
+            (Failure::Ended, true),
+            (Failure::NotReading, true),
+            (Failure::TimedOut(Operation::DeliverGroup), true),
+            (Failure::TimedOut(Operation::Start), false),
+            (Failure::TimedOut(Operation::Stop), false),
+            (Failure::TimedOut(Operation::LowerAcknowledgement), false),
+            (Failure::TimedOut(Operation::RaiseAcknowledgement), false),
+            (Failure::WrongMessage(String::new()), false),
+        ] {
+            assert_eq!(lost_delivery(&failure), retry);
         }
     }
 }

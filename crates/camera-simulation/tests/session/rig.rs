@@ -559,3 +559,180 @@ pub fn assert_images(path: &Path) {
         }
     }
 }
+
+enum Attempt {
+    ChangedExport,
+    ChangedConnector,
+    ChangedGain,
+    Cancelled,
+    Unannounced,
+    StaleOpening,
+    StaleTerminal,
+}
+
+#[test]
+fn the_plan_and_each_restart_must_match_their_own_process() {
+    replacement(Attempt::ChangedGain);
+    replacement(Attempt::ChangedExport);
+    replacement(Attempt::ChangedConnector);
+}
+
+#[test]
+fn cancelling_during_an_open_prevents_restart_without_a_hardware_error() {
+    replacement(Attempt::Cancelled);
+}
+
+#[test]
+fn a_replacement_must_be_announced_before_restart() {
+    replacement(Attempt::Unannounced);
+}
+
+#[test]
+fn an_earlier_release_cannot_retire_a_live_replacement() {
+    replacement(Attempt::StaleOpening);
+    replacement(Attempt::StaleTerminal);
+}
+
+fn replacement(attempt: Attempt) {
+    let setup = Setup {
+        auto_recovery: true,
+        incidents: vec![Incident::LostImage {
+            camera: CameraName::Camera2,
+            pulse: 50,
+        }],
+        ..Setup::default()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let takes = fs::canonicalize(root.path()).unwrap().join("takes");
+    let mut supervisor = setup.supervisor(root.path());
+    let mut process = supervisor.start().unwrap();
+    let declared = DeclaredSession::parse(setup.toml(&takes).as_bytes()).unwrap();
+    let requested = declared.with_directory(&takes).unwrap();
+    let mut request = OpenRequest::from(requested.settings());
+    let opened = open(&mut process, request.clone());
+    let applied = requested.applied(&opened.applied).unwrap();
+    let layout = request.slot_layout(&opened.applied).unwrap();
+    let pool = ImagePool::allocate(layout, 100_u32.try_into().unwrap(), 1 << 32).unwrap();
+    process.hand_over(pool).unwrap();
+    let mut run = RunDirectory::create(&takes, SystemTime::now()).unwrap();
+    let log = SessionLog::start(run.create_log().unwrap()).unwrap();
+    let plan = Plan {
+        revision: Revision::new(0, requested, applied).unwrap(),
+        run_id: RunId::from_bytes([7; 16]),
+        opened: opened.clone(),
+        route: route(),
+        writer_threads: NonZeroUsize::MIN,
+        limits: setup.limits,
+    };
+    if matches!(attempt, Attempt::ChangedGain) {
+        let other = RunDirectory::create(&root.path().join("other"), SystemTime::now()).unwrap();
+        let mut stale = plan.clone();
+        stale.opened.board.serial.push('0');
+        assert!(matches!(
+            Session::new(stale, other, &process, &log),
+            Err(PlanError::ChangedHardware)
+        ));
+    }
+
+    let (copy, events) = mpsc::channel();
+    let sink = Sink {
+        panic_at: None,
+        full_at: None,
+        is_full: false,
+        log: &log,
+        copy,
+    };
+    let mut session = Session::new(plan, run, &process, sink).unwrap();
+    session.enable_recovery();
+    let (sender, inputs) = mpsc::channel();
+    let mut ended = session.capture(process, &inputs);
+    let _pool = session
+        .retire(&mut ended, supervisor.settle())
+        .unwrap()
+        .unwrap();
+    let mut replacement = supervisor.start().unwrap();
+    if !matches!(attempt, Attempt::Unannounced) {
+        session.opening(&replacement).unwrap();
+    }
+    if matches!(attempt, Attempt::ChangedGain) {
+        let camera = request.cameras.values_mut().next().unwrap();
+        camera.settings.gain_db += 1.0;
+    }
+    if matches!(attempt, Attempt::ChangedExport) {
+        request.hardware.frame_trigger_output_enabled =
+            !request.hardware.frame_trigger_output_enabled;
+    }
+    if matches!(attempt, Attempt::ChangedConnector) {
+        request.front_gpio_board_index += 1;
+    }
+    let actual = open(&mut replacement, request);
+    if matches!(attempt, Attempt::StaleTerminal) {
+        session.restart(&actual, &replacement, &route()).unwrap();
+    }
+    if matches!(attempt, Attempt::Cancelled | Attempt::StaleTerminal) {
+        sender
+            .send(Input::Stop(StopRequest {
+                cause: StopCause::CtrlC,
+                detected: RequestTime::now(),
+            }))
+            .unwrap();
+        assert_eq!(
+            session.service(&inputs),
+            cam_recorder_session::Disposition::Stopping
+        );
+    }
+    if matches!(attempt, Attempt::StaleOpening | Attempt::StaleTerminal) {
+        // The original process released the board successfully and gave back its
+        // pool. Neither fact proves that the new process has closed the cameras.
+        assert!(session.retire(&mut ended, None).is_err());
+        let report = session.finish(&ended, None);
+        let problem = report.outcome.problem.unwrap();
+        assert_eq!(problem.kind, cam_recorder_events::ErrorType::Hardware);
+        let EventBody::ShutdownComplete(end) = events.try_iter().last().unwrap().body else {
+            panic!("missing shutdown");
+        };
+        assert_eq!(
+            end.stopped.acknowledgement_output,
+            cam_recorder_events::AcknowledgementOutput::Unknown
+        );
+        assert_eq!(end.stopped.frame_triggers_stopped, None);
+        replacement.finish();
+        assert!(log.close(PATIENCE).failure.is_none());
+        return;
+    }
+    let refused = session
+        .restart(&opened, &replacement, &route())
+        .unwrap_err();
+    match attempt {
+        Attempt::ChangedExport | Attempt::ChangedConnector => {
+            assert_eq!(actual, opened);
+            assert!(matches!(refused, PlanError::ChangedHardware));
+            let board = Board::read(&root.path().join(BOARD)).unwrap();
+            assert!(!board.pulses_running);
+            assert_eq!(
+                board.log.iter().filter(|line| *line == "pulses on").count(),
+                1
+            );
+        }
+        Attempt::ChangedGain => {
+            assert_ne!(actual.applied, opened.applied);
+            assert!(matches!(refused, PlanError::OtherSettings));
+        }
+        Attempt::StaleOpening | Attempt::StaleTerminal => unreachable!(),
+        Attempt::Cancelled | Attempt::Unannounced => {
+            assert_eq!(actual, opened);
+            assert!(matches!(refused, PlanError::NotRecovering));
+        }
+    }
+    let mut ended = cam_recorder_session::Ended {
+        process: replacement.finish(),
+    };
+    let retired = session.retire(&mut ended, supervisor.settle());
+    assert_eq!(retired.is_err(), matches!(attempt, Attempt::Unannounced));
+    let report = session.finish_retired();
+    assert_eq!(
+        report.outcome.problem.is_none(),
+        matches!(attempt, Attempt::Cancelled)
+    );
+    assert!(log.close(PATIENCE).failure.is_none());
+}

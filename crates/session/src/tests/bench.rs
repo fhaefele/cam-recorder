@@ -12,6 +12,7 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{BoardFacts, CameraFacts, OpenRequest, Opened};
+use cam_recorder_camera_supervisor::LaunchId;
 use cam_recorder_config::{CameraReadback, DeclaredSession, Readback, RequestedSession};
 use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, Decision, Event, EventBody, FrontGpio,
@@ -28,7 +29,7 @@ use cam_recorder_requests::{
 use cam_recorder_run_report::RunReport;
 use cam_recorder_writer::{Publication, Written};
 
-use super::camera::{Cameras, MS, PERIOD, Trouble, picture, waited};
+use super::camera::{Cameras, MS, PERIOD, Trouble, picture, transfer_time, waited};
 use crate::{
     Limits, Outcome, Plan, Revision,
     core::{Closed, Core, Effect},
@@ -84,6 +85,8 @@ pub struct Story {
     pub keys_ms: Vec<u64>,
     pub stop_ms: u64,
     pub troubles: Vec<Trouble>,
+    pub replacements: Vec<Vec<Trouble>>,
+    pub retries: usize,
     /// How long the recorder does other things before it looks at the messages again.
     /// So long the session needs between the last message and its decisions.
     pub late_us: u64,
@@ -95,7 +98,7 @@ pub struct Story {
     /// From then on the disk answers nothing until the session is over.
     pub disk_hangs_ms: Option<u64>,
     pub log_fails_ms: Option<u64>,
-    /// Then a fault speaks against every recording.
+    /// Then a fault speaks against every recording of the current acquisition.
     pub accused_ms: Option<u64>,
 }
 
@@ -115,6 +118,8 @@ impl Default for Story {
             keys_ms: vec![0],
             stop_ms: 1000,
             troubles: vec![],
+            replacements: vec![],
+            retries: 0,
             late_us: 0,
             busy_ms: 0,
             boundary_timeout_ms: 1000,
@@ -167,6 +172,8 @@ enum DiskAnswer {
 /// An accepted recording as the bench saw it.
 #[derive(Clone, Debug)]
 pub struct Accepted {
+    pub acquisition: u64,
+    first_pulse: u64,
     pub path: String,
     /// The pulse of the newest image that the session had when it accepted this.
     pub boundary: u64,
@@ -181,13 +188,13 @@ pub struct Done {
     pub accepted: Vec<Accepted>,
     pub report: RunReport,
     pub usage: Usage,
-    /// Whether a fault that speaks against everything came. After it nothing was published as
-    /// valid, unless its writer had already begun.
+    /// Whether a fault spoke against all recordings of the current acquisition.
     pub was_accused: bool,
     /// The camera process has ended by itself.
     pub has_died: bool,
     /// The first pulse of the last start.
     pub first_pulse: Option<u64>,
+    pub starts: u64,
     /// The disk did what it still had to do only after the session was over.
     pub had_late_work: bool,
     _root: tempfile::TempDir,
@@ -225,6 +232,7 @@ struct Bench {
 const START: u64 = 5_000_000 * MS;
 /// How long the session waits for a missing reading.
 pub const LIMIT_MS: u64 = 800;
+pub const WRITER_WAIT_MS: u64 = 2_000;
 
 /// What was asked for, and what the cameras have reported.
 pub fn settings(story: &Story, takes: &Path) -> (RequestedSession, Readback) {
@@ -251,6 +259,12 @@ pub fn play(story: &Story) -> Done {
 }
 
 pub fn play_with_inputs(story: &Story, with_signals: bool) -> Done {
+    let (bench, root) = captured(story, !story.replacements.is_empty(), with_signals);
+    let directory = bench.run.path().to_owned();
+    bench.finish(directory, root)
+}
+
+fn captured(story: &Story, managed: bool, with_signals: bool) -> (Bench, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(root.path()).unwrap();
     let takes = base.join("takes");
@@ -280,13 +294,21 @@ pub fn play_with_inputs(story: &Story, with_signals: bool) -> Done {
         writer_threads: NonZeroUsize::MIN,
         limits: Limits {
             counters: Duration::from_millis(LIMIT_MS),
+            writers: Duration::from_millis(WRITER_WAIT_MS),
             ..Limits::default()
         },
     };
     let mut bench = Bench {
         now: START,
-        core: Core::new(plan, pool.bytes(), std::process::id(), HostNanos(START)).unwrap(),
+        core: Core::new(
+            plan.clone(),
+            pool.bytes(),
+            std::process::id(),
+            HostNanos(START),
+        )
+        .unwrap(),
         cameras: Cameras::new(
+            1,
             names,
             pool,
             story.troubles.clone(),
@@ -311,17 +333,24 @@ pub fn play_with_inputs(story: &Story, with_signals: bool) -> Done {
         watches_inputs: !story.front,
         was_accused: false,
     };
-    for body in begin {
-        bench.core.announce(body, HostNanos(START));
+    bench.core.managed = managed;
+    for body in &begin {
+        bench.core.announce(body.clone(), HostNanos(START));
     }
     bench.core.caught_up(HostNanos(START), true);
     bench.perform(true);
-    bench.capture(story, with_signals);
-    bench.finish(directory, root)
+    (bench.capture(story, &plan, &begin, with_signals), root)
 }
 
 impl Bench {
-    fn capture(&mut self, story: &Story, with_signals: bool) {
+    fn capture(
+        mut self,
+        story: &Story,
+        plan: &Plan,
+        begin: &[EventBody],
+        with_signals: bool,
+    ) -> Self {
+        let mut replacements = story.replacements.iter();
         let (sender, queue) = mpsc::channel();
         let stopping = Cell::new(false);
         let stopped = || stopping.get();
@@ -356,7 +385,8 @@ impl Bench {
             let idle = !self.cameras.is_dead && self.now >= caught_up + story.busy_ms * MS;
             if self.cameras.is_dead {
                 self.core
-                    .camera_failed("synthetic end", HostNanos(self.now));
+                    .camera_failed("synthetic end", true, HostNanos(self.now));
+                assert!(!self.core.is_deciding(), "lost process left a live ticket");
             } else if idle {
                 caught_up = self.now;
                 self.now += story.late_us * 1000;
@@ -390,7 +420,63 @@ impl Bench {
             }
             self.disk_works(false);
             self.perform(true);
+            if self.core.can_close_cameras()
+                && self.core.disposition == crate::Disposition::Recovering
+                && let Some(troubles) = replacements.next()
+            {
+                let now = HostNanos(self.now);
+                self.core.cameras_closed(
+                    Closed {
+                        frame_triggers_stopped: Some(true),
+                        acknowledgement: AcknowledgementOutput::Low,
+                    },
+                    now,
+                );
+                self.perform(false);
+                assert_eq!(self.core.disposition, crate::Disposition::Recovering);
+                for _ in 0..story.retries {
+                    self.core.opening().unwrap();
+                    self.core
+                        .opening_closed(self.core.closed.clone().unwrap(), now);
+                    self.core.retry("camera missing".into(), now);
+                    self.core.service(now);
+                    self.perform(false);
+                }
+                self.core.opening().unwrap();
+                let request = OpenRequest::from(plan.revision.settings());
+                self.core
+                    .restart(
+                        &plan.opened,
+                        std::process::id(),
+                        Some(&request),
+                        &plan.route,
+                        now,
+                    )
+                    .unwrap();
+                let names = plan.opened.cameras.keys().copied().collect();
+                let pool = self.cameras.pool;
+                pool.reclaim_granted();
+                self.cameras = Cameras::new(
+                    self.cameras.acquisition + 1,
+                    names,
+                    pool,
+                    troubles.clone(),
+                    story.report_every_us * 1000,
+                );
+                self.last_boundary = None;
+                self.groups_taken = 0;
+                self.watches_inputs = !story.front;
+                for mut body in begin.iter().skip(1).cloned() {
+                    if let EventBody::Startup(startup) = &mut body {
+                        startup.capacity = self.core.capacity();
+                    }
+                    self.core.announce(body, now);
+                }
+                controls.take(&mut self.core, true, || now);
+                self.perform(true);
+            }
         }
+        self
     }
 
     fn finish(mut self, directory: PathBuf, root: tempfile::TempDir) -> Done {
@@ -406,12 +492,12 @@ impl Bench {
         self.core.cameras_closed(closed, HostNanos(self.now));
         self.perform(false);
         for _ in 0..20_000 {
-            if self.core.is_drained() {
+            if self.core.is_drained() || self.core.writer_time_left(HostNanos(self.now)).is_none() {
                 break;
             }
             self.now += MS;
             self.disk_works(false);
-            self.core.caught_up(HostNanos(self.now), true);
+            self.core.service(HostNanos(self.now));
             self.perform(false);
         }
         let had_late_work = !self.core.is_drained();
@@ -431,6 +517,7 @@ impl Bench {
             was_accused: self.was_accused,
             has_died: self.cameras.is_dead,
             first_pulse: self.cameras.origin,
+            starts: self.cameras.starts,
             usage: self.cameras.pool.usage(),
             had_late_work,
             _root: root,
@@ -496,9 +583,13 @@ impl Bench {
             );
             // The history begins again after each window, and has to be complete before the
             // request begins.
-            let first = match self.last_boundary {
+            let first = match self.last_boundary.filter(|_| self.window.pre > 0) {
                 Some(boundary) => boundary + 1 + self.window.post as usize,
-                None => self.cameras.first_group,
+                None => {
+                    let rate = cam_recorder_timing::FrameRate::from_hz(200.0).unwrap();
+                    self.cameras.first_group
+                        + cam_recorder_timing::PulseRun::settling_groups(rate) as usize
+                }
             };
             let (_, is_full) = self.cameras.groups[first + self.window.pre as usize - 1];
             assert!(
@@ -506,9 +597,16 @@ impl Bench {
                 "the request began while the history was collected"
             );
             self.last_boundary = Some(self.groups_taken - 1);
+            assert_eq!(
+                segment.capture_acquisition_index.get(),
+                self.cameras.acquisition
+            );
             self.accepted.push(Accepted {
+                acquisition: self.cameras.acquisition,
+                first_pulse: self.cameras.origin.unwrap(),
                 path: segment.event_id.as_str().to_owned(),
-                boundary: self.cameras.groups[self.groups_taken - 1].0,
+                // Camera zero may already have skipped a pulse without detection.
+                boundary: (self.groups_taken - self.cameras.first_group) as u64,
                 group_waiting: self.cameras.keeps_group_from(event.monotonic_ns.0),
             });
         }
@@ -540,11 +638,17 @@ impl Bench {
                         }
                         Ok(Followed::Finished(publication)) => {
                             assert!(!is_over, "published after the end of the session");
-                            let is_valid = matches!(
-                                &publication,
-                                Publication::Complete(event) if event.validity == Validity::Valid
-                            );
-                            assert!(!(is_valid && self.was_accused), "published after a fault");
+                            if self.was_accused
+                                && let Publication::Complete(event) = &publication
+                                && event.segment.capture_acquisition_index.get()
+                                    == self.cameras.acquisition
+                            {
+                                assert_ne!(
+                                    event.validity,
+                                    Validity::Valid,
+                                    "published after a fault"
+                                );
+                            }
                             let publication = match (publication, fate) {
                                 (Publication::Complete(event), Fate::SyncFails) => {
                                     let failure = WriterFailure {
@@ -625,24 +729,34 @@ impl Bench {
 }
 
 /// The pulses of the images of each camera. Every image has to be exactly what its camera made.
-pub fn pulses(path: &Path) -> (Option<bool>, Vec<Vec<u64>>) {
+pub fn pulses(path: &Path, accepted: &Accepted) -> (Option<bool>, Vec<Vec<u64>>) {
     let recording = Recording::open(path).unwrap();
     let cameras = recording.contents().cameras.iter().enumerate();
     let pulses = cameras.map(|(index, camera)| {
         let name: CameraName = camera.name.parse().unwrap();
-        let count = camera.stored_images.as_ref().unwrap().count;
-        let images = (0..count).map(|image| {
+        let frames = recording
+            .observed_frames(index, cam_recorder_timing::TRANSFER_CLOCK)
+            .unwrap();
+        let images = frames.into_iter().filter_map(|frame| {
+            let image = frame.image?;
             let Samples::Eight(bytes) = recording.read_image(index, image).unwrap() else {
                 panic!("another format");
             };
             let pulse = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
             assert_eq!(
                 bytes,
-                picture(name, pulse, bytes.len()),
+                picture(accepted.acquisition, name, pulse, bytes.len()),
                 "{}",
                 path.display()
             );
-            pulse
+            let expected = transfer_time(accepted.first_pulse, index, pulse);
+            assert_eq!(
+                frame.device_timestamp_ns,
+                Some(expected),
+                "{}",
+                path.display()
+            );
+            Some(pulse)
         });
         images.collect()
     });
@@ -757,4 +871,397 @@ fn opening_events(
             },
         }),
     ]
+}
+
+fn safely_ended(pool: Option<ImagePool>) -> crate::Ended {
+    use cam_recorder_camera_protocol::{ExitReason, ReleaseReport};
+    use cam_recorder_camera_supervisor::{End, Exit, Outputs};
+
+    crate::Ended {
+        process: End {
+            launch: LaunchId::default(),
+            failure: None,
+            exit: Exit::Reason(ExitReason::Finished),
+            outputs: if pool.is_some() {
+                Outputs::Safe
+            } else {
+                Outputs::Untouched
+            },
+            release: pool.as_ref().map(|_| ReleaseReport {
+                triggers_stopped: Ok(()),
+                acknowledgement_low: Ok(()),
+                released: Ok(()),
+            }),
+            events: vec![],
+            pool,
+            output: Default::default(),
+        },
+    }
+}
+
+fn assert_shutdown(log: SessionLog, report: crate::Report, output: AcknowledgementOutput) {
+    assert!(log.close(Duration::from_secs(20)).failure.is_none());
+    let log = fs::read_to_string(report.run.unwrap().path().join("runtime.jsonl")).unwrap();
+    let mut reader = cam_recorder_events::LogReader::new(log.as_bytes());
+    let events: Vec<_> = reader
+        .by_ref()
+        .map(|line| line.content.unwrap().into_event().unwrap().body)
+        .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|body| matches!(body, EventBody::AcquisitionStopped(_)))
+            .count(),
+        1
+    );
+    let Some(EventBody::ShutdownComplete(end)) = events.last() else {
+        unreachable!()
+    };
+    assert_eq!(end.stopped.acknowledgement_output, output);
+    assert_eq!(
+        end.stopped.frame_triggers_stopped,
+        (output == AcknowledgementOutput::Low).then_some(true)
+    );
+    assert_eq!(reader.conflict(), None);
+}
+
+#[test]
+fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
+    use crate::{Disposition, Session};
+
+    let (mut bench, _root) = captured(
+        &Story {
+            requests_ms: vec![300],
+            disk_hangs_ms: Some(320),
+            troubles: vec![Trouble::Lose {
+                camera: 1,
+                pulse: 120,
+            }],
+            ..Story::default()
+        },
+        true,
+        false,
+    );
+    // Switch from simulated time to the host clock without expiring the writer.
+    bench.core.plan.limits.writers = Duration::from_nanos(u64::MAX);
+    let pool = bench.cameras.pool;
+    let id = pool.id();
+    let mut ended = safely_ended(Some(pool));
+    let mut session = Session::with_core(
+        bench.core,
+        bench.run,
+        ended.process.launch.clone(),
+        Some(id),
+        &bench.log,
+    )
+    .unwrap();
+    let pool = session.retire(&mut ended, None).unwrap().unwrap();
+    assert_eq!(pool.id(), id);
+    assert!(pool.usage().retained > 0);
+    let mut ended = safely_ended(None);
+    session.opening_for(ended.process.launch.clone()).unwrap();
+    assert!(session.retire(&mut ended, None).unwrap().is_none());
+    session.retry("camera missing".into());
+    assert_eq!(session.disposition(), Disposition::Recovering);
+    let (sender, inputs) = mpsc::channel();
+    sender
+        .send(Input::Stop(StopRequest {
+            cause: StopCause::CtrlC,
+            detected: MonotonicNanos::now(),
+        }))
+        .unwrap();
+    assert_eq!(session.service(&inputs), Disposition::Stopping);
+    let report = session.finish_retired_until(|_, count| {
+        assert_eq!(count, 1);
+        true
+    });
+    assert_eq!(report.outcome.unfinished.len(), 1);
+    assert!(
+        report
+            .outcome
+            .problem
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("operator")
+    );
+    assert_shutdown(bench.log, report, AcknowledgementOutput::Low);
+}
+
+#[test]
+fn finishing_never_replays_a_retirement_or_infers_one_from_an_earlier_shutdown() {
+    for retired in [false, true] {
+        let (bench, _root) = captured(&Story::default(), true, false);
+        let mut ended = safely_ended(Some(bench.cameras.pool));
+        let mut session = crate::Session::with_core(
+            bench.core,
+            bench.run,
+            ended.process.launch.clone(),
+            None,
+            &bench.log,
+        )
+        .unwrap();
+        if retired {
+            assert!(session.retire(&mut ended, None).unwrap().is_none());
+            // Stale arguments to the old finish method must not replace the real shutdown.
+            ended.process.outputs = cam_recorder_camera_supervisor::Outputs::Unknown;
+        }
+        let report = session.finish(&ended, None);
+        assert_eq!(report.outcome.problem.is_none(), retired);
+        let output = if retired {
+            AcknowledgementOutput::Low
+        } else {
+            AcknowledgementOutput::Unknown
+        };
+        assert_shutdown(bench.log, report, output);
+    }
+}
+
+#[test]
+fn an_unretired_open_cannot_reuse_the_last_safe_outputs() {
+    for duplicate in [false, true] {
+        let (bench, _root) = captured(
+            &Story {
+                troubles: vec![Trouble::Lose {
+                    camera: 1,
+                    pulse: 120,
+                }],
+                ..Story::default()
+            },
+            true,
+            false,
+        );
+        let pool = bench.cameras.pool;
+        let id = pool.id();
+        let mut ended = safely_ended(Some(pool));
+        let mut session = crate::Session::with_core(
+            bench.core,
+            bench.run,
+            ended.process.launch.clone(),
+            Some(id),
+            &bench.log,
+        )
+        .unwrap();
+        let _pool = session.retire(&mut ended, None).unwrap().unwrap();
+        session.opening_for(LaunchId::default()).unwrap();
+        if duplicate {
+            assert!(session.opening_for(LaunchId::default()).is_err());
+        }
+        let report = session.finish_retired();
+        let problem = report.outcome.problem.as_ref().unwrap();
+        assert_eq!(problem.kind, cam_recorder_events::ErrorType::Hardware);
+        assert!(problem.message.contains("outputs"));
+        assert_shutdown(bench.log, report, AcknowledgementOutput::Unknown);
+    }
+}
+
+fn dies_while_high() -> Story {
+    Story {
+        acknowledgement_ms: 80,
+        requests_ms: vec![300, 800],
+        report_every_us: 20_000,
+        troubles: vec![Trouble::Dies { ms: 350 }],
+        ..Story::default()
+    }
+}
+
+#[test]
+fn cleanup_allows_a_new_acquisition_but_cannot_prove_the_interrupted_pulse() {
+    use cam_recorder_events::AcknowledgementPhase;
+    use cam_recorder_run_report::RequestState;
+
+    for (post, expected) in [(1, RequestState::Invalid), (24, RequestState::Incomplete)] {
+        let done = play(&Story {
+            post,
+            replacements: vec![vec![]],
+            ..dies_while_high()
+        });
+        assert_eq!(done.outcome.problem, None, "{}", done.log());
+        assert_eq!(done.count("recovery-complete"), 1);
+        assert_eq!(done.usage.retained, 0);
+        assert_eq!(done.report.count(expected), 1, "{}", done.report.text());
+        assert_eq!(done.report.count(RequestState::Valid), 1);
+        assert_eq!(done.accepted[1].acquisition, 2);
+
+        let first = done
+            .events
+            .iter()
+            .filter(|event| event.acquisition_index.get() == 1);
+        let pulse: Vec<_> = first
+            .filter_map(|event| match &event.body {
+                EventBody::Acknowledgement(ack) => Some(ack),
+                _ => None,
+            })
+            .collect();
+        let [raised, failed, end] = pulse.as_slice() else {
+            panic!("{}", done.log());
+        };
+        assert_eq!(raised.phase, AcknowledgementPhase::CommandIssued);
+        assert!(raised.high_started_ns.0 > 0 && raised.failure.is_none());
+        assert_eq!(failed.phase, AcknowledgementPhase::LowFailed);
+        assert_eq!(end.phase, AcknowledgementPhase::Completed);
+        assert!(end.repeated_failure);
+        assert_eq!(end.failure, failed.failure);
+        let reason = end.failure.as_deref().unwrap();
+        assert!(reason.contains("before reporting low"));
+        for event in [failed, end] {
+            assert_eq!(event.high_completed_ns, raised.high_completed_ns);
+            assert_eq!((event.low_started_ns, event.low_completed_ns), (None, None));
+        }
+
+        let mut path = PathBuf::from(&done.accepted[0].path);
+        if expected == RequestState::Incomplete {
+            path.set_extension("incomplete.h5");
+        }
+        let recording = Recording::open(&path).unwrap();
+        let attributes = &recording.contents().trigger.as_ref().unwrap().attributes;
+        assert_eq!(attributes.text("acknowledgement_failure"), Some(reason));
+        assert_eq!(
+            attributes.integer("acknowledgement_low_started_ns"),
+            Some(0)
+        );
+        assert_eq!(
+            attributes.integer("acknowledgement_low_completed_ns"),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn explicit_acknowledgement_errors_end_a_managed_session() {
+    for (trouble, message) in [
+        (Trouble::RaiseFails, "cannot raise"),
+        (Trouble::LowerFails, "cannot lower"),
+    ] {
+        let done = play(&Story {
+            requests_ms: vec![300, 800],
+            troubles: vec![trouble],
+            replacements: vec![vec![]],
+            ..Story::default()
+        });
+        assert_eq!(done.count("startup"), 1);
+        assert_eq!(done.accepted.len(), 1);
+        assert_eq!(done.outcome.summary.saved_valid, 0);
+        let pulse = done
+            .events
+            .iter()
+            .find_map(|event| match &event.body {
+                EventBody::Acknowledgement(pulse)
+                    if pulse.phase == cam_recorder_events::AcknowledgementPhase::Completed =>
+                {
+                    Some(pulse)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(pulse.high_completed_ns.0 - pulse.high_started_ns.0, 10_000);
+        assert_eq!(
+            pulse.low_completed_ns.unwrap().0 - pulse.low_started_ns.unwrap().0,
+            5_000
+        );
+        assert!(done.outcome.problem.unwrap().message.contains(message));
+    }
+}
+
+#[test]
+fn retiring_a_process_lost_while_high_requires_safe_cleanup_and_exit() {
+    use crate::{Disposition, Ended, Session};
+    use cam_recorder_camera_protocol::{CameraError, ExitReason, ReleaseReport};
+    use cam_recorder_camera_supervisor::{CleanUpEnd, End, Exit, Failure, Outputs};
+
+    let safe = ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Ok(()),
+    };
+    let mut triggers = safe.clone();
+    triggers.triggers_stopped = Err(CameraError::failed("still running"));
+    let mut output = safe.clone();
+    output.acknowledgement_low = Err(CameraError::failed("still high"));
+    let mut release = safe.clone();
+    release.released = Err(CameraError::failed("still held"));
+    let died = Exit::Signal(9);
+    for (exit, report, recover) in [
+        (died, Some(safe.clone()), true),
+        (died, None, false),
+        (died, Some(triggers), false),
+        (died, Some(output), false),
+        (died, Some(release), false),
+        (Exit::Reason(ExitReason::WrongMessage), Some(safe), false),
+    ] {
+        let (mut bench, _root) = captured(&dies_while_high(), true, false);
+        assert_eq!(bench.core.disposition, Disposition::Recovering);
+        // The simulated clock can be far behind the host clock used by Session.
+        bench.core.plan.limits.writers = Duration::from_nanos(u64::MAX);
+        let pool = bench.cameras.pool;
+        pool.reclaim_granted();
+        let id = pool.id();
+        let launch = LaunchId::default();
+        let mut session =
+            Session::with_core(bench.core, bench.run, launch.clone(), Some(id), &bench.log)
+                .unwrap();
+        let mut ended = Ended {
+            process: End {
+                launch: launch.clone(),
+                failure: Some(Failure::Ended),
+                exit,
+                outputs: Outputs::Unknown,
+                release: None,
+                events: vec![],
+                pool: Some(pool),
+                output: Default::default(),
+            },
+        };
+        let cleanup = report.map(|report| CleanUpEnd {
+            launch: Some(launch),
+            report: Ok(report),
+            output: Default::default(),
+        });
+        let result = session.retire(&mut ended, cleanup.as_ref());
+        if recover {
+            assert_eq!(result.unwrap().unwrap().id(), id);
+            assert_eq!(session.disposition(), Disposition::Recovering);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(session.disposition(), Disposition::Stopping);
+        }
+        let report = session.finish_retired();
+        assert_eq!(report.outcome.summary.saved_invalid, 1);
+        assert!(bench.log.close(Duration::from_secs(20)).failure.is_none());
+    }
+}
+
+#[test]
+fn finishing_rejects_stale_release_or_cleanup() {
+    use cam_recorder_camera_supervisor::{CleanUpEnd, Outputs};
+
+    for (managed, stale_cleanup) in [(false, false), (false, true), (true, true)] {
+        let (bench, _root) = captured(&Story::default(), managed, false);
+        let mut ended = safely_ended(Some(bench.cameras.pool));
+        let stale = LaunchId::default();
+        let expected = if stale_cleanup {
+            ended.process.launch.clone()
+        } else {
+            stale.clone()
+        };
+        let cleanup = stale_cleanup.then(|| {
+            ended.process.outputs = Outputs::Unknown;
+            CleanUpEnd {
+                launch: Some(stale),
+                report: Ok(ended.process.release.take().unwrap()),
+                output: Default::default(),
+            }
+        });
+        let mut session =
+            crate::Session::with_core(bench.core, bench.run, expected, None, &bench.log).unwrap();
+        if managed {
+            assert!(session.retire(&mut ended, cleanup.as_ref()).is_err());
+        }
+        let report = session.finish(&ended, cleanup.as_ref());
+        assert_eq!(
+            report.outcome.problem.as_ref().unwrap().kind,
+            cam_recorder_events::ErrorType::Hardware
+        );
+        assert_shutdown(bench.log, report, AcknowledgementOutput::Unknown);
+    }
 }

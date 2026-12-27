@@ -55,10 +55,12 @@ impl Core {
         };
         let details = serde_json::to_string(&self.plan.route.details).unwrap_or_default();
         // Without the front input the session is not armed, also not for a key.
-        let is_watching = self.capture.watches_input();
+        let is_watching = !self.gate_closed() && self.capture.watches_input();
         let Some(selector) = self.selector.as_mut().filter(|_| is_watching) else {
-            let reason = if self.is_closed {
+            let reason = if self.is_stopping() {
                 RejectionReason::ShuttingDown
+            } else if self.waiting_for_slot() {
+                RejectionReason::WriterBusy
             } else {
                 RejectionReason::NotArmed
             };
@@ -146,10 +148,10 @@ impl Core {
             return;
         };
         match pending.name {
-            Some(Ok(name)) if !self.is_closed => {
+            Some(Ok(name)) if !self.gate_closed() => {
                 self.commit(pending.ticket, pending.facts, pending.admitted, name);
             }
-            Some(Err(error)) if !self.is_closed => {
+            Some(Err(error)) if !self.gate_closed() => {
                 let obstacle = Obstacle::FilenameUnavailable(error);
                 self.refuse(pending.ticket, &pending.facts, obstacle);
             }

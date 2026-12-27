@@ -264,7 +264,9 @@ fn a_slow_reading_of_the_front_input_says_nothing_after_its_capture() {
         ..START
     };
     let pool = recorder.capture(&request(2), 6, start);
-    bench.wait_for_board("the reading", |board| board.has_begun(step));
+    bench.wait_for_board("the reading", |board| {
+        board.pulses_running && board.has_begun(step)
+    });
     recorder.send(ToCameras::Stop(SHORT_STOP));
     // Fails with a sample, which cannot come before the call has returned.
     stopped(&mut recorder, &pool);
@@ -661,6 +663,7 @@ fn the_errors_that_a_camera_counts_are_given_for_each_capture() {
     let pool = recorder.capture(&request(2), 6, START);
     let mut before = FIRST_PULSE_COUNT as u16;
     for _ in 0..2 {
+        recorder.group(&pool);
         let (_, end) = stop(&mut recorder, &pool);
         // Otherwise no trigger would have crossed the bad connection.
         let count = end.boundaries.later.pulse_count.clone().unwrap() as u16;
@@ -685,6 +688,7 @@ fn unknown_errors_of_a_connection_are_no_fault() {
         ..Script::default()
     });
     let pool = recorder.default_capture(&request(2));
+    recorder.group(&pool);
     let (_, end) = stop(&mut recorder, &pool);
     let unknown = Err(CameraError::Failed("no answer".to_owned()));
     let errors = link_errors(&mut recorder);

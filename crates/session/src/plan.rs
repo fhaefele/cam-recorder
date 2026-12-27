@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
-use cam_recorder_camera_protocol::Opened;
+use cam_recorder_camera_protocol::{OpenRequest, Opened};
 use cam_recorder_config::{AppliedSession, RequestedSession, Settings};
 use cam_recorder_events::AcknowledgementRoute;
 use cam_recorder_model::{CameraName, RunId};
@@ -45,19 +45,21 @@ impl Revision {
         reported.is_ok_and(|reported| reported == *self.applied)
     }
 
-    /// Whether the images of each camera come from the one that these settings give its name.
-    /// `requested` has the hardware IDs with which the cameras were opened.
-    ///
-    /// What the cameras have reported does not show an exchange of two cameras with equal
-    /// settings, because it only has their hardware IDs.
-    pub(crate) fn check_names(
-        &self,
-        requested: Option<&BTreeMap<CameraName, String>>,
-    ) -> Result<(), PlanError> {
+    /// Also compare settings the camera readback does not contain, such as
+    /// trigger export and the front connector selected for acknowledgement.
+    pub(crate) fn check_request(&self, request: Option<&OpenRequest>) -> Result<(), PlanError> {
+        let request = request.ok_or(PlanError::OtherSettings)?;
+        let requested = &request.cameras;
+        if let Some(extra) = requested
+            .keys()
+            .find(|name| !self.settings().cameras.contains_key(name))
+        {
+            return Err(PlanError::OtherCameras(*extra));
+        }
         let cameras = self.settings().cameras.iter();
         for (name, camera) in cameras {
-            let requested = requested.and_then(|cameras| cameras.get(name));
-            let requested = requested.ok_or(PlanError::OtherCameras(*name))?;
+            let camera_request = requested.get(name).ok_or(PlanError::OtherCameras(*name))?;
+            let requested = &camera_request.hardware_id;
             if *requested != camera.hardware_id {
                 return Err(PlanError::OtherHardware {
                     camera: *name,
@@ -65,6 +67,9 @@ impl Revision {
                     planned: camera.hardware_id.clone(),
                 });
             }
+        }
+        if *request != OpenRequest::from(self.requested.settings()) {
+            return Err(PlanError::ChangedHardware);
         }
         Ok(())
     }
@@ -137,6 +142,31 @@ pub(crate) struct Cameras {
 }
 
 impl Cameras {
+    pub fn reopened(revision: &Revision, first: &Opened, next: &Opened) -> Result<Self, PlanError> {
+        if first.board != next.board
+            || first.generator != next.generator
+            || first.cameras.len() != next.cameras.len()
+            || next.cameras.len() != revision.settings().cameras.len()
+            || first.applied.cameras.keys().ne(next.applied.cameras.keys())
+        {
+            return Err(PlanError::ChangedHardware);
+        }
+        for (name, old) in &first.cameras {
+            let new = next
+                .cameras
+                .get(name)
+                .ok_or(PlanError::OtherCameras(*name))?;
+            if old.model != new.model
+                || old.connector != new.connector
+                || old.channel != new.channel
+                || old.driver_buffers != new.driver_buffers
+            {
+                return Err(PlanError::ChangedHardware);
+            }
+        }
+        Self::new(revision, next)
+    }
+
     pub fn new(revision: &Revision, opened: &Opened) -> Result<Self, PlanError> {
         let settings = revision.settings();
         let rate = FrameRate::from_hz(settings.hardware.frame_rate_hz)?;
@@ -191,6 +221,8 @@ impl Cameras {
 #[derive(Debug)]
 pub enum PlanError {
     Timing(InvalidTiming),
+    ChangedHardware,
+    NotRecovering,
     /// The settings and the open cameras do not both have this one.
     OtherCameras(CameraName),
     /// The images of this camera would be stored under the hardware ID of another one.
@@ -208,6 +240,10 @@ pub enum PlanError {
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ChangedHardware => {
+                f.write_str("the board, camera group or acknowledgement route changed")
+            }
+            Self::NotRecovering => f.write_str("the session cannot start another acquisition"),
             Self::Timing(error) => error.fmt(f),
             Self::OtherCameras(camera) => {
                 write!(f, "{camera} is not both in the settings and open")

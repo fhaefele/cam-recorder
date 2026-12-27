@@ -545,14 +545,10 @@ fn cameras_that_cannot_be_started_end_the_session_with_the_reason() {
             after: Duration::from_millis(1),
         };
         let done = with(base, vec![stray]).run(|operator| {
-            operator.wait_until("the end", |body| {
-                matches!(
-                    body,
-                    EventBody::ShutdownRequested(_) | EventBody::AcquisitionStopped(_)
-                )
-            });
+            operator.wait_for("shutdown-requested");
         });
         done.assert_sound();
+        assert_eq!(done.count("shutdown-requested"), 1);
         assert_eq!(done.outcome.summary.accepted(), 0);
         let problem = done.outcome.problem.unwrap();
         assert!(
@@ -627,6 +623,7 @@ fn assert_sound_after(base: &Setup, fault: &Fault, steps: &[Step]) {
         });
         done.assert_sound();
         if *fault == Fault::Hang {
+            assert_eq!(done.count("shutdown-requested"), 1, "{step:?}");
             assert!(done.outcome.problem.is_some(), "{step:?}");
         }
     }
