@@ -73,13 +73,39 @@ fn check_run(log: &[Value]) {
     assert_eq!(log[boundary]["next_acquisition_index"], 2);
 }
 
-#[test]
-fn live_follows_the_gate_and_new_images_across_a_replacement() {
+fn live_with_fault(pulse: u64) -> Rig {
     let mut rig = live::configured("port = 0");
     rig.script.incidents.push(Incident::CorruptImage {
         camera: CameraName::ALL[0],
-        pulse: 300,
+        pulse,
     });
+    rig
+}
+
+#[test]
+fn live_reports_the_failure_to_recover_and_its_cause() {
+    let mut rig = live_with_fault(80);
+    let cause = "could not reopen the camera";
+    rig.reopen(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Fail(cause.into()))],
+        ..Script::default()
+    });
+    let child = rig.start();
+    let mut page = live::watch(&rig);
+    while page.state["is_over"] != true {
+        page.ask();
+    }
+    let last = rig.finish(child, 1);
+    assert_eq!(last["code"], "acquisition_failed");
+    assert_eq!(one(&rig.log(), "recovery-failed")["message"], cause);
+    let outcome = &page.state["outcome"];
+    assert_eq!(outcome["title"], "Acquisition recovery failed");
+    assert_eq!(outcome["cause"], cause);
+}
+
+#[test]
+fn live_follows_the_gate_and_new_images_across_a_replacement() {
+    let mut rig = live_with_fault(300);
     rig.reopen(Script {
         pace: Pace::RealTime,
         faults: vec![PlannedFault::new(
@@ -276,7 +302,7 @@ fn stop_during_the_retry_delay_keeps_the_empty_run_without_another_open() {
     assert_eq!(rig.inspect()["outcome"], "explained");
 }
 
-fn terminal(rig: Rig, code: i32, reason: &str, attempts: usize) {
+fn terminal(rig: &Rig, code: i32, reason: &str, attempts: usize) {
     let last = rig.finish(rig.start(), code);
     assert_eq!(last["code"], reason, "{last}");
     assert_eq!(rig.board().calls(Step::Open), attempts + 1);
@@ -291,6 +317,7 @@ fn terminal(rig: Rig, code: i32, reason: &str, attempts: usize) {
 fn a_different_gain_within_tolerance_never_starts_pulses() {
     let mut rig = Rig::damaged_image();
     rig.reopen(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Print(50))],
         different_settings: vec![DifferentSetting {
             camera: CameraName::ALL[0],
             setting: Setting::Gain,
@@ -298,7 +325,9 @@ fn a_different_gain_within_tolerance_never_starts_pulses() {
         }],
         ..Script::default()
     });
-    terminal(rig, 3, "hardware_unavailable", 1);
+    terminal(&rig, 3, "hardware_unavailable", 1);
+    let errors = rig.output("stderr");
+    assert_eq!(errors.matches("Camera program: vvv").count(), 2, "{errors}");
 }
 
 #[test]
@@ -309,10 +338,15 @@ fn the_text_of_a_missing_camera_error_does_not_allow_a_retry() {
     }
     .to_string();
     rig.reopen(Script {
-        faults: vec![PlannedFault::new(Step::Open, Fault::Fail(message))],
+        faults: vec![
+            PlannedFault::new(Step::Open, Fault::Print(50)),
+            PlannedFault::new(Step::Open, Fault::Fail(message)),
+        ],
         ..Script::default()
     });
-    terminal(rig, 1, "acquisition_failed", 1);
+    terminal(&rig, 1, "acquisition_failed", 1);
+    let errors = rig.output("stderr");
+    assert_eq!(errors.matches("Camera program: vvv").count(), 2, "{errors}");
 }
 
 #[test]
@@ -322,7 +356,30 @@ fn a_failed_camera_close_ends_recovery_before_reopening() {
         Step::Close,
         Fault::Fail("camera release failed".into()),
     ));
-    terminal(rig, 3, "hardware_unavailable", 0);
+    terminal(&rig, 3, "hardware_unavailable", 0);
+}
+
+#[test]
+fn an_unsafe_close_preserves_the_missing_camera_reason_without_retrying() {
+    let mut rig = Rig::damaged_image();
+    let missing = vec!["synthetic-1".into()];
+    rig.reopen(Script {
+        absent: missing.clone(),
+        faults: vec![PlannedFault::new(
+            Step::MakeSafe,
+            Fault::Fail("could not stop outputs".into()),
+        )],
+        ..Script::default()
+    });
+    terminal(&rig, 3, "hardware_unavailable", 1);
+    let reason = CameraError::CamerasMissing { missing }.to_string();
+    let log = rig.log();
+    assert!(
+        events(&log, "notice")
+            .iter()
+            .any(|e| e["message"] == reason),
+        "{log:?}"
+    );
 }
 
 #[test]

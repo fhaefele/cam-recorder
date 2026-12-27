@@ -59,6 +59,17 @@ fn continuing(session: &mut Recording<'_, '_>, controls: &Controls<'_>) -> bool 
     }
 }
 
+/// The camera program can finish cleanly even when opening failed.
+enum Opening {
+    Ready,
+    Cancelled,
+    Retry(String),
+    /// An ordinary acquisition error must not mask a failed release.
+    Deferred(String),
+    /// The session already knows about this failure.
+    Failed,
+}
+
 impl Recovery {
     pub fn run(
         &mut self,
@@ -71,8 +82,7 @@ impl Recovery {
         // A missing camera leaves the pool here. A completed acquisition
         // returns it only after the previous process has stopped using it.
         let mut pool = None;
-        let mut retry = None;
-        let mut failed_open = None;
+        let mut opening = Opening::Ready;
         let mut schedule = Schedule::default();
         loop {
             *outputs = ended.process.outputs;
@@ -86,7 +96,8 @@ impl Recovery {
             {
                 session.announce(failure);
             }
-            session.sink_mut().end(&ended.process, retry.is_some());
+            let open_error = !matches!(opening, Opening::Ready | Opening::Cancelled);
+            session.sink_mut().end(&ended.process, open_error);
             if let Some(end) = cleanup {
                 session
                     .sink_mut()
@@ -94,18 +105,25 @@ impl Recovery {
                     .camera_output(&end.output.text, !end.is_complete());
             }
             let retired = session.retire(&mut ended, cleanup);
-            // A failed release takes precedence over an ordinary open error.
-            // Report both even if a separate cleanup made the outputs safe.
-            if let Some(error) = failed_open.take() {
-                fail(session, ErrorType::Acquisition, error);
-                break;
-            }
-            let Ok(returned) = retired else {
-                break;
+            let retry = match opening {
+                Opening::Deferred(error) => {
+                    // Report both even if a separate cleanup made the outputs safe.
+                    fail(session, ErrorType::Acquisition, error);
+                    break;
+                }
+                Opening::Retry(reason) => Some(reason),
+                _ => None,
             };
-            if !continuing(session, controls) {
-                break;
-            }
+            let returned = match retired {
+                Ok(images) if continuing(session, controls) => images,
+                _ => {
+                    // There will be no retry event to carry the open error.
+                    if let Some(message) = retry {
+                        session.announce(EventBody::Notice(Notice { message }));
+                    }
+                    break;
+                }
+            };
             let Some(images) = returned.or(pool.take()) else {
                 fail(
                     session,
@@ -114,7 +132,7 @@ impl Recovery {
                 );
                 break;
             };
-            let Some(fault) = schedule.wait(&self.budget, session, controls, retry.take()) else {
+            let Some(fault) = schedule.wait(&self.budget, session, controls, retry) else {
                 break;
             };
             if let Err(error) = supervisor.recheck() {
@@ -133,19 +151,22 @@ impl Recovery {
             };
             let request = OpenRequest::from(self.loaded.session.settings());
             *outputs = Outputs::Unknown;
-            if !continuing(session, controls)
-                || !self.budget.start(fault, now())
-                || session.opening(&process).is_err()
-            {
+            if !continuing(session, controls) {
+                opening = Opening::Cancelled;
                 ended = session.close_before_open(process);
-                // Even when the budget expired, settle this process before
-                // reporting an ordinary acquisition failure.
-                if session.disposition() == Disposition::Recovering {
-                    failed_open = Some(EXHAUSTED.to_owned());
-                }
+                continue;
+            }
+            if !self.budget.start(fault, now()) || session.opening(&process).is_err() {
+                ended = session.close_before_open(process);
+                opening = if session.disposition() == Disposition::Recovering {
+                    Opening::Deferred(EXHAUSTED.to_owned())
+                } else {
+                    Opening::Failed
+                };
                 continue;
             }
             if let Err(error) = process.open(request) {
+                opening = Opening::Failed;
                 fail(session, ErrorType::Hardware, error);
                 ended = Ended {
                     process: process.finish(),
@@ -153,29 +174,28 @@ impl Recovery {
                 continue;
             }
             let opened = match wait_for_open(session, controls, &mut process) {
-                None => {
+                Err(reason) => {
+                    opening = reason;
                     ended = Ended {
                         process: process.abort(),
                     };
                     continue;
                 }
-                Some(Err(error)) => {
-                    if matches!(error, CameraError::CamerasMissing { .. }) {
-                        retry = Some(error.to_string());
-                        pool = Some(images);
-                    } else if matches!(error, CameraError::Failed(_)) {
-                        failed_open = Some(error.to_string());
-                    } else {
-                        fail(session, ErrorType::Hardware, error);
-                    }
-                    ended = Ended {
-                        process: process.finish(),
-                    };
-                    continue;
-                }
-                Some(Ok(opened)) => opened,
+                Ok(reply) => reply,
             };
-            if !self.prepare(session, controls, &mut process, opened, images) {
+            opening = match opened {
+                Err(error @ CameraError::CamerasMissing { .. }) => {
+                    pool = Some(images);
+                    Opening::Retry(error.to_string())
+                }
+                Err(error @ CameraError::Failed(_)) => Opening::Deferred(error.to_string()),
+                Err(error) => {
+                    fail(session, ErrorType::Hardware, error);
+                    Opening::Failed
+                }
+                Ok(opened) => self.prepare(session, controls, &mut process, opened, images),
+            };
+            if !matches!(opening, Opening::Ready) {
                 ended = Ended {
                     process: process.finish(),
                 };
@@ -192,11 +212,11 @@ impl Recovery {
         process: &mut CameraProcess<'_>,
         opened: Opened,
         images: ImagePool,
-    ) -> bool {
+    ) -> Opening {
         // Drain writer answers before taking the capacity snapshot. No other
         // service turn may release a slot before this startup is logged.
         if !continuing(session, controls) {
-            return false;
+            return Opening::Cancelled;
         }
         let verified = startup::read_back(&self.loaded, &opened, &images).and_then(|applied| {
             self.facts
@@ -206,11 +226,11 @@ impl Recovery {
             Ok(result) => result,
             Err(error) => {
                 fail(session, ErrorType::Hardware, error.reason);
-                return false;
+                return Opening::Failed;
             }
         };
         if session.restart(&opened, process, &route).is_err() {
-            return false;
+            return Opening::Failed;
         }
         for event in events {
             session.announce(event);
@@ -219,13 +239,13 @@ impl Recovery {
             session.announce(EventBody::Notice(Notice { message }));
         }
         if !continuing(session, controls) {
-            return false;
+            return Opening::Cancelled;
         }
         if let Err(error) = process.hand_over(images) {
             fail(session, ErrorType::Hardware, error);
-            return false;
+            return Opening::Failed;
         }
-        true
+        Opening::Ready
     }
 }
 
@@ -292,16 +312,16 @@ fn wait_for_open(
     session: &mut Recording<'_, '_>,
     controls: &Controls<'_>,
     process: &mut CameraProcess<'_>,
-) -> Option<Result<Opened, CameraError>> {
+) -> Result<Result<Opened, CameraError>, Opening> {
     while continuing(session, controls) {
         match process.next(Instant::now() + TURN) {
-            Ok(Some(Event::Opened(reply))) => return Some(reply),
+            Ok(Some(Event::Opened(reply))) => return Ok(reply),
             Ok(_) => {}
             Err(error) => {
                 fail(session, ErrorType::Hardware, error);
-                break;
+                return Err(Opening::Failed);
             }
         }
     }
-    None
+    Err(Opening::Cancelled)
 }
