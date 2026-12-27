@@ -28,7 +28,7 @@ use cam_recorder_requests::{
 use cam_recorder_run_report::RunReport;
 use cam_recorder_writer::{Publication, Written};
 
-use super::camera::{Cameras, MS, PERIOD, Trouble, picture, waited};
+use super::camera::{Cameras, MS, PERIOD, Trouble, picture, transfer_time, waited};
 use crate::{
     Limits, Outcome, Plan, Revision,
     core::{Closed, Core, Effect},
@@ -96,7 +96,7 @@ pub struct Story {
     /// From then on the disk answers nothing until the session is over.
     pub disk_hangs_ms: Option<u64>,
     pub log_fails_ms: Option<u64>,
-    /// Then a fault speaks against every recording.
+    /// Then a fault speaks against every recording of the current acquisition.
     pub accused_ms: Option<u64>,
 }
 
@@ -171,6 +171,7 @@ enum DiskAnswer {
 #[derive(Clone, Debug)]
 pub struct Accepted {
     pub acquisition: u64,
+    first_pulse: u64,
     pub path: String,
     /// The pulse of the newest image that the session had when it accepted this.
     pub boundary: u64,
@@ -183,8 +184,7 @@ pub struct Done {
     pub accepted: Vec<Accepted>,
     pub report: RunReport,
     pub usage: Usage,
-    /// Whether a fault that speaks against everything came. After it nothing was published as
-    /// valid, unless its writer had already begun.
+    /// Whether a fault spoke against all recordings of the current acquisition.
     pub was_accused: bool,
     /// The camera process has ended by itself.
     pub has_died: bool,
@@ -584,6 +584,7 @@ impl Bench {
             );
             self.accepted.push(Accepted {
                 acquisition: self.cameras.acquisition,
+                first_pulse: self.cameras.origin.unwrap(),
                 path: segment.event_id.as_str().to_owned(),
                 // Camera zero may already have skipped a pulse without detection.
                 boundary: (self.groups_taken - self.cameras.first_group) as u64,
@@ -617,11 +618,17 @@ impl Bench {
                         }
                         Ok(Followed::Finished(publication)) => {
                             assert!(!is_over, "published after the end of the session");
-                            let is_valid = matches!(
-                                &publication,
-                                Publication::Complete(event) if event.validity == Validity::Valid
-                            );
-                            assert!(!(is_valid && self.was_accused), "published after a fault");
+                            if self.was_accused
+                                && let Publication::Complete(event) = &publication
+                                && event.segment.capture_acquisition_index.get()
+                                    == self.cameras.acquisition
+                            {
+                                assert_ne!(
+                                    event.validity,
+                                    Validity::Valid,
+                                    "published after a fault"
+                                );
+                            }
                             let publication = match (publication, fate) {
                                 (Publication::Complete(event), Fate::SyncFails) => {
                                     let failure = WriterFailure {
@@ -702,24 +709,34 @@ impl Bench {
 }
 
 /// The pulses of the images of each camera. Every image has to be exactly what its camera made.
-pub fn pulses(path: &Path, acquisition: u64) -> (Option<bool>, Vec<Vec<u64>>) {
+pub fn pulses(path: &Path, accepted: &Accepted) -> (Option<bool>, Vec<Vec<u64>>) {
     let recording = Recording::open(path).unwrap();
     let cameras = recording.contents().cameras.iter().enumerate();
     let pulses = cameras.map(|(index, camera)| {
         let name: CameraName = camera.name.parse().unwrap();
-        let count = camera.stored_images.as_ref().unwrap().count;
-        let images = (0..count).map(|image| {
+        let frames = recording
+            .observed_frames(index, cam_recorder_timing::TRANSFER_CLOCK)
+            .unwrap();
+        let images = frames.into_iter().filter_map(|frame| {
+            let image = frame.image?;
             let Samples::Eight(bytes) = recording.read_image(index, image).unwrap() else {
                 panic!("another format");
             };
             let pulse = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
             assert_eq!(
                 bytes,
-                picture(acquisition, name, pulse, bytes.len()),
+                picture(accepted.acquisition, name, pulse, bytes.len()),
                 "{}",
                 path.display()
             );
-            pulse
+            let expected = transfer_time(accepted.first_pulse, index, pulse);
+            assert_eq!(
+                frame.device_timestamp_ns,
+                Some(expected),
+                "{}",
+                path.display()
+            );
+            Some(pulse)
         });
         images.collect()
     });

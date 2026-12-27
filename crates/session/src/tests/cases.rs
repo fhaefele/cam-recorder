@@ -1152,7 +1152,7 @@ fn no_replacement_image_completes_an_interrupted_recording() {
         assert_eq!(done.outcome.summary.saved_valid, u64::from(auto_recovery));
         assert_eq!(done.outcome.problem.is_none(), auto_recovery);
         let path = done.accepted[0].path.replace(".h5", ".incomplete.h5");
-        let (_, images) = super::bench::pulses(Path::new(&path), 1);
+        let (_, images) = super::bench::pulses(Path::new(&path), &done.accepted[0]);
         for camera in images {
             assert_eq!(camera.last(), Some(&94));
         }
@@ -1524,7 +1524,7 @@ fn the_next_cameras_cannot_prove_a_window_after_process_loss() {
     assert_eq!(done.report.count(RequestState::Invalid), 1, "{text}");
     for accepted in &done.accepted {
         let path = Path::new(&accepted.path);
-        let (valid, _) = super::bench::pulses(path, accepted.acquisition);
+        let (valid, _) = super::bench::pulses(path, accepted);
         assert_eq!(valid, Some(accepted.acquisition == 2));
     }
 }

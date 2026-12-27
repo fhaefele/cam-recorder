@@ -180,6 +180,12 @@ pub fn picture(acquisition: u64, camera: CameraName, pulse: u64, bytes: usize) -
     head.chain(rest).collect()
 }
 
+/// The transfer time on the board clock, which keeps running across acquisitions.
+pub fn transfer_time(first_pulse: u64, camera: usize, pulse: u64) -> u64 {
+    let jitter = (pulse * 7919 + camera as u64 * 104_729) % 20_000;
+    BOARD_CLOCK + first_pulse + (pulse - 1) * PERIOD + TRANSFER + jitter
+}
+
 /// How long the camera process waited for an image.
 pub fn waited(camera: usize, pulse: u64) -> Duration {
     Duration::from_nanos(10_000 * camera as u64 + pulse)
@@ -503,8 +509,7 @@ impl Cameras {
                     continue;
                 }
                 let queue = &mut running.images[camera];
-                let jitter = (pulse * 7919 + camera as u64 * 104_729) % 20_000;
-                let transferred = begins + TRANSFER + jitter;
+                let transferred = transfer_time(running.first_pulse, camera, pulse);
                 // One after the other, also after a late one.
                 let before = queue.back().map_or(0, |image| image.received + 1000);
                 let number = running.numbers[camera];
@@ -515,8 +520,8 @@ impl Cameras {
                     missing_before: running.lost[camera] - told,
                     lost: running.lost[camera],
                     is_corrupt,
-                    transferred: BOARD_CLOCK + transferred,
-                    received: (transferred + 50_000 + late).max(before),
+                    transferred,
+                    received: (transferred - BOARD_CLOCK + 50_000 + late).max(before),
                 });
             }
         }

@@ -209,7 +209,7 @@ pub fn check(story: &Story, done: &Done) {
         if !path.exists() {
             continue;
         }
-        let (is_valid, pulses) = pulses(path, accepted.acquisition);
+        let (is_valid, pulses) = pulses(path, accepted);
         if is_valid != Some(true) {
             continue;
         }
@@ -410,6 +410,114 @@ fn replacements() -> impl Strategy<Value = Story> {
     )
 }
 
+/// A writer can finish during a later acquisition. Even then every event must
+/// refer to the acquisition that accepted the request.
+fn check_recovery(story: &Story, done: &Done) {
+    let summary = done.outcome.summary;
+    assert_eq!(summary.accepted(), done.accepted.len() as u64);
+    assert_eq!(done.usage.retained, 0);
+    assert_eq!(done.count("shutdown-complete"), 1);
+    let last = done.events.last().unwrap();
+    let EventBody::ShutdownComplete(end) = &last.body else {
+        panic!("no shutdown summary");
+    };
+    assert_eq!(end.summary, summary);
+    assert_eq!(
+        end.stopped.outstanding_segments,
+        done.outcome.unfinished.len() as u64
+    );
+    let elapsed = last.monotonic_ns.0 - done.events[0].monotonic_ns.0;
+    // Allow a recorder pause, the remaining frames, final counts and writer
+    // turns. Only a hung disk can consume the bench's full 20 s drain wait.
+    let drain = if done.had_late_work { 20_000 } else { 0 };
+    assert!(elapsed <= (story.stop_ms + 6_000 + drain) * MS, "{story:?}");
+
+    for event in &done.events {
+        if let Some(segment) = event.body.segment() {
+            let accepted = done
+                .accepted
+                .iter()
+                .find(|one| one.path == segment.event_id.as_str())
+                .unwrap();
+            assert_eq!(
+                segment.capture_acquisition_index.get(),
+                accepted.acquisition
+            );
+            assert!(event.acquisition_index.get() >= accepted.acquisition);
+        }
+    }
+    assert_eq!(done.had_late_work, story.disk_hangs_ms.is_some());
+    if done.had_late_work {
+        assert!(done.outcome.problem.is_some());
+        assert_eq!(done.outcome.unfinished.len(), 1);
+        return;
+    }
+    assert!(done.outcome.unfinished.is_empty());
+    assert_eq!(done.count("capacity-released"), done.accepted.len());
+    use RequestState::{Contradictory, Failed, Incomplete, Invalid, Unconfirmed, Valid};
+    let count = |state| done.report.count(state);
+    let states = [
+        (count(Valid), summary.saved_valid),
+        (count(Invalid) + count(Contradictory), summary.saved_invalid),
+        (count(Incomplete), summary.incomplete),
+        (
+            count(Failed) + count(Unconfirmed),
+            summary.publication_failures,
+        ),
+    ];
+    for (reported, expected) in states {
+        assert_eq!(reported, expected, "{summary:?}\n{}", done.report.text());
+    }
+}
+
+fn check_images(story: &Story, done: &Done) {
+    for accepted in &done.accepted {
+        let mut path = Path::new(&accepted.path).to_owned();
+        let complete = path.exists();
+        if !complete {
+            path.set_extension("incomplete.h5");
+        }
+        let (_, images) = pulses(&path, accepted);
+        assert_eq!(images.len(), story.cameras);
+        let first = accepted.boundary + 1 - story.pre;
+        for camera in images {
+            let length = camera.len() as u64;
+            assert!(length <= story.pre + story.post);
+            if complete {
+                assert_eq!(length, story.pre + story.post);
+            }
+            assert_eq!(
+                camera,
+                (first..first + length).collect::<Vec<_>>(),
+                "{accepted:?}"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AfterDeath {
+    Camera(Trouble),
+    Writer(Fate),
+    Hang,
+    Log,
+    Refute,
+}
+
+fn after_death() -> impl Strategy<Value = AfterDeath> {
+    prop_oneof![
+        9 => trouble().prop_map(AfterDeath::Camera),
+        1 => Just(AfterDeath::Camera(Trouble::ImageUncounted)),
+        1 => Just(AfterDeath::Writer(Fate::Written)),
+        1 => Just(AfterDeath::Writer(Fate::Fails)),
+        1 => Just(AfterDeath::Writer(Fate::Panics)),
+        1 => Just(AfterDeath::Writer(Fate::SyncFails)),
+        1 => Just(AfterDeath::Hang),
+        2 => Just(AfterDeath::Log),
+        1 => Just(AfterDeath::Refute),
+    ]
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
 
@@ -417,26 +525,98 @@ proptest! {
     fn every_image_belongs_to_its_acquisition_camera_and_pulse(story in replacements()) {
         let done = play(&story);
         assert_eq!(done.outcome.problem, None, "{story:?}");
-        assert_eq!(done.usage.retained, 0);
         assert_eq!(done.count("startup"), story.replacements.len() + 1, "{}", done.report.text());
         assert_eq!(done.report.outcome(), RunOutcome::Explained, "{}", done.report.text());
-        for accepted in &done.accepted {
-            let mut path = Path::new(&accepted.path).to_owned();
-            let complete = path.exists();
-            if !complete {
-                path.set_extension("incomplete.h5");
+        check_recovery(&story, &done);
+        check_images(&story, &done);
+    }
+
+    #[test]
+    fn replacement_evidence_cannot_change_an_old_recording(
+        next in after_death(), request in 300..370u64, death in 620..720u64,
+        delay in 700..800u64, fault in 40..200u64, pre in 0..8u64, post in 1..16u64,
+        retries in 0..3usize, front in any::<bool>(),
+    ) {
+        // The first window is full when the process dies. Normally no pulse
+        // reading has proved it. In the converse case the old proof is good
+        // and a later accusation must stop at the acquisition boundary.
+        let mut story = Story {
+            pre, post, front, retries,
+            requests_ms: vec![request, death + 950],
+            stop_ms: death + 1_300,
+            report_every_us: 100_000,
+            troubles: vec![Trouble::Dies { ms: death }],
+            replacements: vec![vec![]],
+            ..Story::default()
+        };
+        if !matches!(next, AfterDeath::Refute) {
+            story.troubles.push(Trouble::NoPulseReadings { ms: 0 });
+        }
+        let at = Some(death + fault);
+        let mut turn = DiskTurn::PROMPT;
+        match next {
+            AfterDeath::Camera(trouble) => {
+                story.replacements.insert(0, vec![trouble]);
+                story.requests_ms.extend([death + 390, death + 1_650, death + 2_400]);
+                story.stop_ms = death + 3_300;
             }
-            let (_, images) = pulses(&path, accepted.acquisition);
-            assert_eq!(images.len(), story.cameras);
-            let first = accepted.boundary + 1 - story.pre;
-            for camera in images {
-                let length = camera.len() as u64;
-                assert!(length <= story.pre + story.post);
-                if complete {
-                    assert_eq!(length, story.pre + story.post);
-                }
-                assert_eq!(camera, (first..first + length).collect::<Vec<_>>(), "{accepted:?}");
+            AfterDeath::Writer(fate) => turn.fate = fate,
+            AfterDeath::Log => story.log_fails_ms = at,
+            AfterDeath::Hang => story.disk_hangs_ms = at,
+            AfterDeath::Refute => story.accused_ms = at,
+        }
+        // Reservation, delayed write and publication. The delay carries the
+        // old recording past the restart and any injected output failure.
+        story.disk = vec![turn; 3 * story.requests_ms.len()];
+        story.disk[1].before_ms = delay;
+        let done = play(&story);
+        check_recovery(&story, &done);
+        assert!(done.count("startup") >= 2, "{}", done.report.text());
+        assert_eq!(done.accepted[0].acquisition, 1);
+        let summary = done.outcome.summary;
+        let old = &done.report.requests()[0];
+        assert_eq!(old.event_id, done.accepted[0].path);
+        if !done.had_late_work {
+            let result = done.events.iter().find(|event| {
+                matches!(&event.body, EventBody::WriterComplete(_) | EventBody::WriterFailure(_))
+                    && event.body.segment().unwrap().event_id.as_str() == old.event_id
+            }).unwrap();
+            assert!(result.acquisition_index.get() > 1);
+        }
+        match next {
+            AfterDeath::Hang => {
+                assert_eq!(summary.publication_failures, 1);
+                assert_eq!(done.outcome.unfinished[0], old.event_id.replace(".h5", ".incomplete.h5"));
             }
+            AfterDeath::Writer(Fate::Fails | Fate::Panics) => {
+                assert_eq!(old.state, RequestState::Failed);
+                assert!(!Path::new(&old.event_id).exists());
+            }
+            AfterDeath::Writer(Fate::SyncFails) => {
+                assert_eq!(old.state, RequestState::Unconfirmed);
+                assert!(Path::new(&old.event_id).exists());
+            }
+            AfterDeath::Refute => {
+                assert!(done.was_accused && done.outcome.problem.is_some());
+                assert_eq!(old.state, RequestState::Valid);
+            }
+            AfterDeath::Log => {
+                assert!(done.outcome.problem.as_ref().unwrap().message.contains("session log"));
+                assert_eq!(old.state, RequestState::Invalid);
+            }
+            AfterDeath::Writer(Fate::Written) => {
+                assert_eq!(old.state, RequestState::Invalid);
+                assert_eq!(summary.saved_valid, 1);
+                assert_eq!(done.outcome.problem, None);
+            }
+            AfterDeath::Camera(_) => {
+                assert_eq!(old.state, RequestState::Invalid, "{}", done.report.text());
+            }
+        }
+        // Only a full disk prevented the write. A panicking or hung writer
+        // leaves the images under the temporary name.
+        if !matches!(next, AfterDeath::Writer(Fate::Fails)) {
+            check_images(&story, &done);
         }
     }
 }
