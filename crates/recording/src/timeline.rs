@@ -176,6 +176,9 @@ fn check_camera_order(camera: &Camera, is_valid: bool, evidence: Option<&[Object
         Some(ids) if source != PYLON_IMAGE_NUMBER => ids,
         _ => return Ok(()),
     };
+    // The recorder looks for gaps between all frames with a number.
+    let observed = Some(&camera.observations.frame_ids).filter(|observed| !observed.is_empty());
+    let observed = observed.unwrap_or(ids);
     counter.check_range(ids)?;
     if is_valid {
         return counter.check_sequence(ids);
@@ -183,7 +186,7 @@ fn check_camera_order(camera: &Camera, is_valid: bool, evidence: Option<&[Object
     let evidence = evidence.filter(|_| counter.evidence_source.is_some());
     // Without its counters, the recorder did not look for gaps.
     if let (Some(evidence), Some(_)) = (evidence, &camera.accounting)
-        && !explains_jumps(evidence, camera, ids, &counter)
+        && !explains_jumps(evidence, camera, observed, &counter)
     {
         return Err("a jump in the frame numbers has no evidence of a loss".into());
     }
@@ -432,6 +435,10 @@ fn place_camera<'a>(
         .any(|position| !(first..=last).contains(position));
     if lost.len() as i128 != without_image || outside {
         return Err("missing positions lack complete placement evidence".into());
+    }
+    let mut observed = camera.observations.frame_ids.windows(2);
+    if !observed.all(|ids| counter.step(ids[0], ids[1]).is_some()) {
+        return Err("the frames did not arrive in the order of their frame identifiers".into());
     }
     Ok(Placed {
         // Every position is within `MAX_POSITIONS`.

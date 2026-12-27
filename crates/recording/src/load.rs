@@ -648,6 +648,7 @@ impl Loader<'_> {
             device_clock_sources: count_texts(device_clocks),
             with_device_timestamp,
             with_raw_ticks,
+            frame_ids: known_ids(own_ids, available),
             last_before_trigger,
         }
     }
@@ -802,6 +803,15 @@ impl Camera {
 fn orientation(settings: &serde_json::Value) -> Option<Orientation> {
     let degrees = settings.get("orientation_degrees")?.as_i64()?;
     degrees.try_into().ok()
+}
+
+fn known_ids(ids: Option<Vec<u64>>, available: Option<Vec<bool>>) -> Vec<u64> {
+    let rows = ids
+        .into_iter()
+        .flatten()
+        .zip(available.into_iter().flatten());
+    rows.filter_map(|(id, available)| available.then_some(id))
+        .collect()
 }
 
 fn omitted(attributes: &Attributes, rows: Option<u64>) -> Option<Omitted> {

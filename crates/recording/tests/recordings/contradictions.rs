@@ -490,6 +490,47 @@ fn counters_that_contradict_the_losses_leave_the_positions_unknown() {
     assert_eq!(copy.open().findings().errors().next(), None);
 }
 
+/// The frame after the lost one has the number before it. Images, observations,
+/// evidence and descriptions agree about that.
+#[test]
+fn a_loss_has_its_position_between_the_frames_around_it() {
+    let copy = Copy::of("dropped-frame.h5");
+    let sound = copy.open();
+    assert_eq!(
+        sound.contents().cameras[1].frame_ids,
+        Some(vec![2000, 2001, 2002, 2004])
+    );
+    assert!(matches!(sound.playback(), Playback::Ready(_)));
+    let copy = copy.patch(|bytes| {
+        for text in ["frame_id=2003", "\"frame_id\": 2003"] {
+            let part = |part: &[u8]| part == text.as_bytes();
+            let at = bytes.windows(text.len()).position(part).unwrap();
+            bytes[at + text.len() - 1] = b'4';
+        }
+        let numbers = |ids: &[u64]| ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        for (old, new) in [
+            // Those of the images.
+            ([2001, 2002, 2004], [2001, 2002, 2003]),
+            ([2002, 2003, 2004], [2002, 2004, 2003]),
+        ] {
+            let [old, new]: [Vec<u8>; 2] = [numbers(&old), numbers(&new)];
+            let at = bytes.windows(24).position(|part| part == old).unwrap();
+            bytes[at..][..24].copy_from_slice(&new);
+        }
+    });
+    let problem = "the frames did not arrive in the order of their frame identifiers";
+    let recording = copy.open();
+    assert_eq!(
+        recording.playback(),
+        &Playback::PositionsUnknown(problem.into())
+    );
+    let errors: Vec<_> = recording.findings().errors().map(|e| &e.problem).collect();
+    assert_eq!(
+        errors,
+        ["a jump in the frame numbers has no evidence of a loss"]
+    );
+}
+
 #[test]
 fn no_counter_is_negative_even_after_a_loss() {
     let copy = Copy::of("dropped-frame.h5").edit(|root| {
