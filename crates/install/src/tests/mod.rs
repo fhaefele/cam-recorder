@@ -3,7 +3,7 @@ use std::{
     fs, io,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
 };
 
@@ -27,6 +27,10 @@ mod releases;
 mod running;
 mod server;
 mod shells;
+#[path = "../../tests/support/write.rs"]
+mod write;
+
+use write::write_program;
 
 const OLD: &str = "1.0.0";
 const NEW: &str = "1.1.0";
@@ -109,7 +113,7 @@ impl Scene {
         let directory = self.path(&format!("releases/{version}"));
         fs::create_dir_all(&directory).unwrap();
         for name in names {
-            write_program(&directory.join(name), &version_script(name, version));
+            write_program(&directory.join(name), version_script(name, version));
         }
         write_manifest(&directory, version, names);
         directory
@@ -130,10 +134,9 @@ impl Scene {
 
     /// The first line that the operator gets from a command.
     fn runs(&self, name: &str) -> String {
-        let output = Command::new(self.path("bin").join(name))
-            .arg("--version")
-            .output()
-            .unwrap_or_else(|error| panic!("{name} does not start: {error}"));
+        let mut command = Command::new(self.path("bin").join(name));
+        command.arg("--version").stdout(Stdio::piped());
+        let output = start(&mut command).wait_with_output().unwrap();
         let output = String::from_utf8(output.stdout).unwrap();
         output.lines().next().unwrap_or_default().to_owned()
     }
@@ -154,6 +157,18 @@ impl Scene {
     }
 }
 
+/// Starts a program that the installer has just written in this process, see
+/// [`write_program`].
+fn start(command: &mut Command) -> Child {
+    loop {
+        match command.spawn() {
+            Ok(child) => return child,
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {}
+            Err(error) => panic!("{command:?} does not start: {error}"),
+        }
+    }
+}
+
 fn version_script(name: &str, version: &str) -> String {
     let commit = commit(version);
     format!("#!/bin/sh\necho '{name} {version}'\necho 'commit {commit}'\n")
@@ -162,11 +177,6 @@ fn version_script(name: &str, version: &str) -> String {
 /// An invented commit for each version.
 fn commit(version: &str) -> String {
     sha256(version.as_bytes())[..40].to_owned()
-}
-
-fn write_program(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn write_manifest(directory: &Path, version: &str, names: &[&str]) -> Manifest {

@@ -54,13 +54,7 @@ impl Recorder {
         if is_hidden {
             command.env(HIDDEN, "");
         }
-        let mut recorder = loop {
-            match command.spawn() {
-                Ok(child) => break Self(child),
-                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {}
-                Err(error) => panic!("{error}"),
-            }
-        };
+        let mut recorder = Self(super::start(&mut command));
         while !ready.exists() {
             assert!(recorder.0.try_wait().unwrap().is_none(), "it ended");
             thread::sleep(Duration::from_millis(5));

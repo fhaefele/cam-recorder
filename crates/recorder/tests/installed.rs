@@ -46,6 +46,7 @@ fn release(directory: &Path) -> PathBuf {
     let release = directory.join("release");
     fs::create_dir(&release).unwrap();
     let program = release.join("cam-recorder");
+    // It is not started, only its copies are.
     fs::copy(env!("CARGO_BIN_EXE_cam-recorder"), &program).unwrap();
     let files = [("cam-recorder".to_owned(), FileRecord::of(&program).unwrap())];
     let version = env!("CARGO_PKG_VERSION");

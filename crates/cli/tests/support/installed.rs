@@ -17,7 +17,10 @@ pub fn keeps_its_version(program: &str) {
     fs::create_dir_all(&version).unwrap();
     fs::write(home.path().join("lock"), "").unwrap();
     let copy = version.join(Path::new(program).file_name().unwrap());
-    fs::copy(program, &copy).unwrap();
+    // Not here, because a process that another test starts at the same moment would have
+    // the new file open for writing, and then the system does not start it.
+    let done = Command::new("cp").arg(program).arg(&copy).status().unwrap();
+    assert!(done.success());
 
     let (output, input) = std::io::pipe().unwrap();
     // The code for a shell does not fit in, so the program waits for its reader.

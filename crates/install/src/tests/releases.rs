@@ -351,7 +351,7 @@ fn a_camera_program_must_fit_the_recorder() {
     refuse(&with(scene.path("nowhere")), "cannot be read");
     let other = scene.camera_program(NEW, "5.12");
     let script = fs::read_to_string(&other).unwrap();
-    write_program(&other, &script.replace(&commit(NEW), &commit("other")));
+    write_program(&other, script.replace(&commit(NEW), &commit("other")));
     refuse(&with(other), "it was built from commit");
 
     let viewer = scene.release_with("2.0.0", &["cam-recorder-viewer"]);
@@ -375,7 +375,7 @@ fn a_camera_program_that_needs_files_beside_it_is_refused() {
     let program = scene.camera_program(NEW, "5.11");
     let script = fs::read_to_string(&program).unwrap();
     let needs = "#!/bin/sh\n. \"$(dirname \"$0\")/beside\" || exit 1\n";
-    write_program(&program, &script.replacen("#!/bin/sh\n", needs, 1));
+    write_program(&program, script.replacen("#!/bin/sh\n", needs, 1));
     fs::write(program.with_file_name("beside"), "").unwrap();
     let options = Options {
         cameras: Cameras::Ready(program),

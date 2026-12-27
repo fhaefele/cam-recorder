@@ -421,7 +421,7 @@ fn a_relative_link_belongs_to_somebody_else() {
     symlink(target, &link).unwrap();
     let program = scene.path("bin").join(target);
     fs::create_dir_all(program.parent().unwrap()).unwrap();
-    write_program(&program, &version_script("cam-recorder", "9.9.9"));
+    write_program(&program, version_script("cam-recorder", "9.9.9"));
     let output = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",

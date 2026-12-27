@@ -11,6 +11,11 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "support/write.rs"]
+mod write;
+
+use write::write_program;
+
 const INSTALLER: &str = env!("CARGO_BIN_EXE_cam-recorder-install");
 const PACKAGER: &str = env!("CARGO_BIN_EXE_cam-recorder-package");
 
@@ -62,9 +67,7 @@ fn installer_from(directory: &Path, commit: &str) -> PathBuf {
         .join(format!("built-from-{commit}"))
         .join(Path::new(INSTALLER).file_name().unwrap());
     fs::create_dir_all(program.parent().unwrap()).unwrap();
-    // The permissions of the program itself.
-    fs::copy(INSTALLER, &program).unwrap();
-    fs::write(&program, content).unwrap();
+    write_program(&program, content);
     program
 }
 
@@ -86,8 +89,9 @@ fn programs_of_another_commit_are_not_packed() {
 /// A copy of the installer with something at its end.
 fn with_addition(directory: &Path, addition: &str) -> PathBuf {
     let program = installer_from(directory, "0");
-    let mut file = fs::OpenOptions::new().append(true).open(&program).unwrap();
-    file.write_all(addition.as_bytes()).unwrap();
+    let mut content = fs::read(&program).unwrap();
+    content.extend(addition.as_bytes());
+    write_program(&program, content);
     program
 }
 
@@ -115,7 +119,7 @@ fn nothing_of_the_vendor_gets_into_an_archive() {
         let program = directory.path().join(name);
         let mut content = fs::read(INSTALLER).unwrap();
         content.extend(addition);
-        fs::write(&program, content).unwrap();
+        write_program(&program, content);
         let error = error(&package(&output, "a", &[&program]));
         assert!(error.contains(problem), "{error}");
     };
@@ -200,7 +204,6 @@ fn installing_is_refused_with_a_way_out() {
 #[cfg(target_os = "linux")]
 mod installed {
     use std::{
-        os::unix::fs::PermissionsExt,
         thread,
         time::{Duration, Instant},
     };
@@ -269,11 +272,9 @@ mod installed {
         }
 
         fn gh(&self, script: &str) {
-            use std::os::unix::fs::PermissionsExt;
             let gh = self.path("tools/gh");
             fs::create_dir_all(gh.parent().unwrap()).unwrap();
-            fs::write(&gh, script).unwrap();
-            fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+            write_program(&gh, script);
         }
 
         /// Runs the script from its standard input, as after a download.
@@ -610,8 +611,7 @@ mod installed {
                  exec sleep 600\n",
                 "a".repeat(40)
             );
-            fs::write(&program, script).unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            write_program(&program, script);
             let done = package(directory.path(), "a", &[&program]);
             assert!(done.status.success(), "{done:?}");
             let archive = String::from_utf8(done.stdout).unwrap();

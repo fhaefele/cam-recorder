@@ -147,7 +147,7 @@ fn a_version_that_is_gone_is_not_active_before_its_check() {
         marker.display(),
         program.display()
     );
-    write_program(&program, &script.replacen("#!/bin/sh\n", &needs, 1));
+    write_program(&program, script.replacen("#!/bin/sh\n", &needs, 1));
     fs::write(&marker, "").unwrap();
     let options = Options {
         cameras: Cameras::Ready(program),
