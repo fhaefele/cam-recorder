@@ -44,6 +44,7 @@ mod loader;
 mod recording;
 pub mod report;
 mod session_file;
+pub mod stored_text;
 mod timeline;
 mod value;
 
