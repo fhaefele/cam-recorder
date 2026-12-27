@@ -705,7 +705,29 @@ fn a_lost_frame_affects_every_recording_that_is_judged_after_it() {
     );
     run.record("one", End::Valid);
     run.stop();
-    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful)]);
+    let text = report.text();
+    assert!(text.contains("and the link of camera SYN-A\n"), "{text}");
+}
+
+/// The summary of an episode can be about any acquisition before it.
+#[test]
+fn a_camera_that_only_a_summary_blames_is_named_too() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.recover();
+    run.event(
+        "recovery-complete",
+        json!({"fault": transport(2), "episode_attempts": 1, "elapsed_ns": 5,
+            "pre_trigger_frames": 2, "outstanding_segments": 0, "trigger_gate_open": true,
+            "trigger_eligible": true}),
+    );
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful)]);
+    let text = report.text();
+    assert!(text.contains("and the link of camera SYN-A\n"), "{text}");
 }
 
 #[test]
@@ -1028,6 +1050,12 @@ fn a_session_without_readings_of_all_cameras_is_not_complete() {
         let index = last(&run);
         run.events.remove(index);
     }
+    // The reading can still come if the log goes on.
+    let end = run.events.pop().unwrap();
+    let warnings = run.report().warnings().to_vec();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].starts_with("The log has no end."));
+    run.events.push(end);
     let report = run.report();
     assert_eq!(report.outcome(), Outcome::Explained);
     assert_eq!(

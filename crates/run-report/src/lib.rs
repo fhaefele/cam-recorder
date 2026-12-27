@@ -807,6 +807,35 @@ mod tests {
         assert_eq!(kept + left_out, all.0);
     }
 
+    /// Its file can be among those that were not listed.
+    #[test]
+    fn a_failed_recording_is_only_an_error_if_all_files_are_known() {
+        let failed = concat!(
+            r#"{"event":"writer-failure","event_version":2,"monotonic_ns":8,"#,
+            r#""acquisition_index":1,"configuration_revision":0,"#,
+            r#""event_id":"/data/syn/1.h5","capture_acquisition_index":1,"error":"disk full"}"#
+        );
+        let start = SESSION.lines().next().unwrap().to_owned();
+        let log = [start, accepted(1), failed.into()].join("\n") + "\n";
+        let run = run();
+        fs::write(run.path().join(LOG_NAME), log).unwrap();
+        for (entries, sentence, is_error) in [
+            (2, "1.h5: failed - disk full; nothing of it is left", true),
+            (
+                1,
+                "1.h5: failed - disk full; not all files of the directory are known",
+                false,
+            ),
+        ] {
+            let limits = Limits { entries, ..LIMITS };
+            let report = RunReport::with(run.path(), limits, |_| ());
+            assert_eq!(report.requests()[0].state, RequestState::Failed);
+            let has = |all: &[String]| all.iter().any(|one| one == sentence);
+            assert_eq!(has(report.errors()), is_error, "{:?}", report.errors());
+            assert_eq!(has(report.warnings()), !is_error);
+        }
+    }
+
     /// The log itself is whole here, so only what was left out is not known.
     #[test]
     fn settings_beyond_the_limit_make_the_outcome_unknown() {
