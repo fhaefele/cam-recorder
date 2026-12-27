@@ -17,9 +17,16 @@
 //! to 32 MiB. Text of variable length is refused. Only regular files are
 //! opened, and never another one that a file refers to.
 //!
+//! Values are only read if they have a form that a recorder writes: numbers with
+//! the low byte first, texts without zeros, and settings that a camera can have.
+//! No two of them share a part of the file, except for the columns that a
+//! recorder stores once for the images and the observations. Damage that would
+//! turn one sound value into another one mostly breaks one of these rules.
+//!
 //! [`Recording::open`] finds every chunk of every image, so an image that was
 //! never written or that the file has twice shows there. Checksums and samples
-//! are only checked when an image is read.
+//! are only checked when an image is read. After any change of the file, neither
+//! images nor the session file are returned until it is opened again.
 
 mod budget;
 mod consistency;
@@ -27,6 +34,7 @@ mod container;
 mod contents;
 mod evidence;
 mod file;
+mod file_state;
 mod findings;
 mod images;
 mod json;

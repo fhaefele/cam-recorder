@@ -260,11 +260,7 @@ fn damage_beside_the_images_is_an_error_but_leaves_them_playable() {
 #[test]
 fn unexplained_losses_leave_the_positions_unknown() {
     let copy = Copy::of("dropped-frame.h5").edit(|root| {
-        let recording = root.at(RECORDING);
-        recording.delete_link("losses").unwrap();
-        // Any other text will do.
-        let cameras = "/Video/recording/recording_trigger/boundary_camera_id";
-        recording.link("losses", cameras).unwrap();
+        root.at(RECORDING).texts("losses", &["something else"]);
     });
     let recording = copy.open();
     let problem = "unexplained or contradictory recording losses";
@@ -476,7 +472,7 @@ fn an_unknown_member_makes_the_list_of_cameras_incomplete() {
 #[test]
 fn the_images_of_all_cameras_together_are_limited() {
     let copy = Copy::of("valid.h5").edit(|root| {
-        let mut layout = Images::new([1, 4096, 6000], [1, 4096, 6000], false);
+        let mut layout = Images::new([1, 4096, 6000], [1, 4096, 6000], 1);
         layout.filters.remove(0);
         let images = root.at(CAMERA_1).images(&layout);
         images.write_raw_bytes(&vec![0; 4096 * 6000]).unwrap();
@@ -851,11 +847,9 @@ fn a_boundary_is_not_compared_with_a_frame_whose_number_is_unknown() {
 /// The other camera lost a frame, and only a known counter tells where.
 #[test]
 fn an_undeclared_source_of_frame_ids_gives_no_positions_after_a_loss() {
-    let copy = Copy::of("dropped-frame.h5").patch(|bytes| {
-        let source = b"sdk-dma-number";
-        let mut parts = bytes.windows(source.len());
-        let position = parts.position(|part| part == source).unwrap();
-        bytes[position..position + source.len()].copy_from_slice(b"unknown\0\0\0\0\0\0\0");
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let ids = [1000, 1001, 1002, 1003, 1004];
+        root.at(CAMERA_1).frame_ids(&ids, "unknown");
     });
     let problem = "camera1: unknown frame identifier provenance";
     let playback = Playback::PositionsUnknown(problem.into());
@@ -913,4 +907,196 @@ fn the_session_file_has_the_applied_settings() {
         let expected = (vec![format!("{place}: {problem}")], Err(refusal));
         assert_eq!(with(text), expected, "{text}");
     }
+}
+
+/// The other camera lost a frame, which says nothing about this one.
+#[test]
+fn a_loss_of_one_camera_does_not_explain_a_jump_of_another_one() {
+    let with_last = |camera: &str, columns: [&[u64]; 2]| {
+        let copy = Copy::of("dropped-frame.h5").edit(|root| {
+            let camera = root.at(camera);
+            camera.at("observations").column("frame_id", columns[0]);
+            camera.frame_ids(columns[1], "sdk-dma-number");
+        });
+        copy.problems()
+    };
+    let jump = "a jump in the frame numbers has no evidence of a loss";
+    let ids = [1000, 1001, 1002, 1003, 1005];
+    let problems = with_last(CAMERA_1, [&ids; 2]);
+    assert!(
+        problems.contains(&format!("Camera_1: {jump}")),
+        "{problems:#?}"
+    );
+
+    // Its own loss explains one jump and not the other.
+    let (seen, stored) = ([2000, 2001, 2002, 2003, 2005], [2000, 2001, 2002, 2005]);
+    let problems = with_last(CAMERA_3, [&seen, &stored]);
+    assert!(
+        problems.contains(&format!("Camera_3: {jump}")),
+        "{problems:#?}"
+    );
+    let (seen, stored) = ([2000, 2001, 2002, 2003, 2004], [2000, 2001, 2002, 2004]);
+    let problems = with_last(CAMERA_3, [&seen, &stored]);
+    assert!(!problems.iter().any(|p| p.contains(jump)), "{problems:#?}");
+}
+
+/// The Python recorder writes every text with exactly as many bytes as it has.
+#[test]
+fn a_text_has_the_length_that_it_declares() {
+    let zeros = |text: &str, from: usize, to: usize| {
+        Copy::of("valid.h5").patch(|bytes| {
+            let mut parts = bytes.windows(text.len());
+            let start = parts.position(|part| part == text.as_bytes()).unwrap();
+            bytes[start + from..start + to].fill(0);
+        })
+    };
+    let session = "schema_version = 2\n# måling\n[camera1]\nhardware_id = \"SYN-A\"\n";
+    for (from, to) in [
+        (19, session.len()),
+        (session.len() - 1, session.len()),
+        (20, 21),
+    ] {
+        let copy = zeros(session, from, to);
+        let error = copy.open().effective_toml().unwrap_err();
+        let problem = "a text has zeros where its characters should be";
+        let expected = format!("invalid embedded effective-session.toml: {problem}");
+        assert_eq!(error, expected);
+        let place = "/Video/recording/configuration/effective-session.toml";
+        assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
+    }
+    for text in [
+        "/synthetic/clip.h5",
+        "Ctrl+R",
+        "front-gpi0",
+        "writer_busy",
+        "host-monotonic",
+    ] {
+        for (from, to) in [(0, text.len()), (text.len() - 1, text.len()), (1, 2)] {
+            let copy = zeros(text, from, to);
+            assert!(!copy.problems().is_empty(), "{text} {from}..{to}");
+        }
+    }
+}
+
+#[test]
+fn settings_are_in_the_ranges_of_the_recorder() {
+    let cases = [
+        ("exposure_time_us", 0.0, "positive"),
+        ("exposure_time_us", -1000.0, "positive"),
+        (
+            "exposure_time_us",
+            10_000.5,
+            "at most the time between two frames",
+        ),
+        ("gamma", -1.0, "positive"),
+        ("gamma", 0.0, "positive"),
+        ("gain_db", -0.5, "at least 0"),
+    ];
+    for (name, value, range) in cases {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let settings = root.at(CAMERA_1).at("settings");
+            settings.set_attr_numeric(name, &value).unwrap();
+        });
+        let problem = format!("Camera_1: settings/{name} must be {range}");
+        let problems = copy.problems();
+        assert!(problems.contains(&problem), "{problems:#?}");
+    }
+    let sound = Copy::of("valid.h5").edit(|root| {
+        let settings = root.at(CAMERA_1).at("settings");
+        for (name, value) in [
+            ("exposure_time_us", 10_000.0),
+            ("gain_db", 0.0),
+            ("black_level", -2.0),
+        ] {
+            settings.set_attr_numeric(name, &value).unwrap();
+        }
+    });
+    assert_eq!(sound.problems(), [""; 0]);
+    let copy = Copy::of("bare.h5").edit(|root| {
+        let settings = root.at(CAMERA_1).at("settings");
+        settings
+            .set_attr_numeric("reverse_vertical", &1_i64)
+            .unwrap();
+    });
+    let problem = "Camera_1: settings/reverse_vertical must be a Boolean";
+    assert_eq!(copy.problems(), [problem]);
+    for roi in [[-16_i64, 8, 3, 2], [16, -8, 3, 2]] {
+        let copy = Copy::of("bare.h5").edit(|root| {
+            let settings = root.at(CAMERA_1).at("settings");
+            settings.set_attr_array_numeric("roi", &roi).unwrap();
+        });
+        let problem = "Camera_1: settings/roi must start inside the sensor";
+        assert_eq!(copy.problems(), [problem]);
+    }
+}
+
+#[test]
+fn no_command_of_the_acknowledgement_ends_before_it_starts() {
+    for level in ["high", "low"] {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let started = format!("acknowledgement_{level}_started_ns");
+            root.at(TRIGGER).number(&started, 7_015_000_107);
+        });
+        let place = "/Video/recording/recording_trigger";
+        let problem = format!("acknowledgement_{level}_completed_ns is before its start");
+        assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
+    }
+    // Python writes this if the pulse still lasts when the file is written.
+    let copy = Copy::of("valid.h5").edit(|root| {
+        root.at(TRIGGER)
+            .number("acknowledgement_low_completed_ns", 0);
+    });
+    assert_eq!(copy.problems(), [""; 0]);
+}
+
+/// Python adds a text to a dictionary when a row needs it for the first time.
+#[test]
+fn codes_of_a_dictionary_are_in_the_order_of_their_first_use() {
+    let cases: [([u32; 5], &[&str], bool); 6] = [
+        ([0, 1, 0, 1, 2], &["a", "b", "c"], true),
+        ([1, 0, 0, 1, 1], &["a", "b"], false),
+        ([0, 0, 2, 1, 1], &["a", "b", "c"], false),
+        ([0, 0, 0, 0, 0], &["a", "b"], false),
+        ([0, 0, 0, 1, 0], &["a"], false),
+        ([0, 0, 2, 0, 0], &["a", "b"], false),
+    ];
+    for (codes, texts, is_sound) in cases {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let observations = root.at(CAMERA_1).at("observations");
+            observations.dictionary("clock_source", &codes, texts);
+        });
+        let problem = "/Video/Camera_1/observations/clock_source: \
+                       clock_source: invalid dictionary code";
+        let problems = copy.problems();
+        assert_eq!(problems, if is_sound { vec![] } else { vec![problem] });
+    }
+}
+
+/// Nothing in a recording depends on these, so they are only wrong by themselves.
+#[test]
+fn statistics_are_no_negative_numbers() {
+    let cases = [
+        ("stall_count", -1.0),
+        ("interval_stddev_ns", -0.5),
+        ("segment_rate_hz", -99.5),
+    ];
+    for (name, value) in cases {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let timing = root.at(CAMERA_1).at("timing");
+            timing.set_attr_numeric(name, &value).unwrap();
+        });
+        let problem = format!("Camera_1: timing/{name} must be a nonnegative number");
+        assert_eq!(copy.problems(), [problem]);
+        assert!(matches!(copy.open().playback(), Playback::Ready(_)));
+    }
+    let copy = Copy::of("valid.h5").edit(|root| {
+        root.at(CONFIGURATION).number("configuration_revision", -1);
+        // Python stores this for a rate that it could not measure.
+        let timing = root.at(CAMERA_1).at("timing");
+        timing
+            .set_attr_numeric("observed_rate_hz", &f64::NAN)
+            .unwrap();
+    });
+    let problem = "configuration: configuration_revision must be a nonnegative integer";
+    assert_eq!(copy.problems(), [problem]);
 }

@@ -4,8 +4,8 @@
 //! headers of version 1, and no checksums over them. Newer files have link
 //! messages and headers of version 2.
 
-use super::{Result, Unreadable};
-use crate::{budget::MetadataUse, file::PinnedFile};
+use super::{Allocated, Result, Unreadable};
+use crate::budget::MetadataUse;
 use rust_hdf5::{
     DatatypeMessage, Filter,
     format::{
@@ -24,7 +24,7 @@ use rust_hdf5::{
         symbol_table::SymbolTableNode,
     },
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range};
 
 /// Every recorder writes addresses and lengths of eight bytes.
 pub(super) const SIZES: FormatContext = FormatContext {
@@ -38,9 +38,12 @@ const CUT: &str = "a block of the HDF5 structure is cut off";
 
 /// Reads blocks after it has charged them to the budget.
 pub(super) struct Reader<'a> {
-    pub(super) file: &'a PinnedFile,
+    pub(super) file: Allocated,
     pub(super) used: &'a mut MetadataUse,
     pub(super) group_blocks: Option<GroupBlocks>,
+    /// Where the blocks of the objects are that were read, except for those that
+    /// the library asked for. They have checksums.
+    pub(super) blocks: Vec<Range<u64>>,
 }
 
 /// The sizes of the blocks in the indexes of groups, which the file declares
@@ -141,16 +144,30 @@ impl BlockReader for Reader<'_> {
     }
 }
 
-impl Reader<'_> {
-    fn exactly(&mut self, address: u64, bytes: u64) -> Result<Vec<u8>> {
+impl<'a> Reader<'a> {
+    pub(super) fn new(file: Allocated, used: &'a mut MetadataUse) -> Self {
+        Self {
+            file,
+            used,
+            group_blocks: None,
+            blocks: Vec::new(),
+        }
+    }
+
+    fn read(&mut self, address: u64, bytes: u64) -> Result<Vec<u8>> {
         self.used.reserve(bytes)?;
         Ok(self.file.read(address, bytes)?)
     }
 
+    fn exactly(&mut self, address: u64, bytes: u64) -> Result<Vec<u8>> {
+        self.blocks.push(self.file.part(address, bytes)?);
+        self.read(address, bytes)
+    }
+
     /// Reads less at the end of the file.
     fn up_to(&mut self, address: u64, bytes: u64) -> Result<Vec<u8>> {
-        let rest = self.file.bytes().saturating_sub(address);
-        self.exactly(address, bytes.min(rest))
+        let rest = self.file.end().saturating_sub(address);
+        self.read(address, bytes.min(rest))
     }
 
     /// Reads a block whose length shows at its start.
@@ -165,15 +182,16 @@ impl Reader<'_> {
         if length > block.len() as u64 {
             return self.exactly(address, length);
         }
+        self.blocks.push(self.file.part(address, length)?);
         block.truncate(length as usize);
         Ok(block)
     }
 
     /// The address of the root group. Looks at the header of the file, which the
-    /// indexes of all groups depend on.
+    /// indexes of all groups depend on and which says where the file ends.
     pub(super) fn root(&mut self) -> Result<u64> {
         let block = self.up_to(0, 128)?;
-        let (sizes, base, end, root) = match detect_superblock_version(&block)? {
+        let (bytes, sizes, base, end, root) = match detect_superblock_version(&block)? {
             0 | 1 => {
                 let block = SuperblockV0V1::decode(&block)?;
                 let [node, leaf] = [block.btree_internal_k, block.sym_leaf_k].map(u64::from);
@@ -182,6 +200,7 @@ impl Reader<'_> {
                     leaf: 8 + 2 * leaf * 40,
                 });
                 (
+                    96,
                     [block.sizeof_offsets, block.sizeof_lengths],
                     block.base_address,
                     block.end_of_file_address,
@@ -191,6 +210,7 @@ impl Reader<'_> {
             _ => {
                 let block = SuperblockV2V3::decode(&block)?;
                 (
+                    48,
                     [block.sizeof_offsets, block.sizeof_lengths],
                     block.base_address,
                     block.end_of_file_address,
@@ -201,11 +221,8 @@ impl Reader<'_> {
         if sizes != [8, 8] || base != 0 {
             return Err("an unusual form of HDF5".into());
         }
-        if end > self.file.bytes() {
-            return Err(Unreadable(format!(
-                "the file was cut off, it should have {end} bytes"
-            )));
-        }
+        self.file = self.file.clone().until(end)?;
+        self.blocks.push(self.file.part(0, bytes)?);
         Ok(root)
     }
 

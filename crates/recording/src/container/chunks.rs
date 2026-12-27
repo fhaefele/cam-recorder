@@ -1,10 +1,9 @@
 //! Finding the chunks of a dataset.
 
 use super::{
-    Result, product,
+    Allocated, Result, product,
     structure::{SIZES, TreeKind, TreeNode, u32_at},
 };
-use crate::file::PinnedFile;
 use rust_hdf5::format::{
     UNDEF_ADDR,
     chunk_index::fixed_array::{
@@ -35,14 +34,13 @@ pub(crate) struct Chunk {
 
 impl Chunk {
     /// Fails unless the chunk is inside the file and has all of its filters.
-    fn new(file: &PinnedFile, address: u64, bytes: u64, skipped_filters: u32) -> Result<Self> {
+    fn new(file: &Allocated, address: u64, bytes: u64, skipped_filters: u32) -> Result<Self> {
         if skipped_filters != 0 {
             return Err("a chunk was stored without all of its filters".into());
         }
-        let end = address.checked_add(bytes);
-        let is_inside = end.is_some_and(|end| end <= file.bytes());
+        file.part(address, bytes).map_err(|_| DAMAGED)?;
         let bytes = u32::try_from(bytes).ok().and_then(NonZeroU32::new);
-        let bytes = bytes.filter(|_| is_inside).ok_or(DAMAGED)?;
+        let bytes = bytes.ok_or(DAMAGED)?;
         Ok(Self { address, bytes })
     }
 
@@ -118,7 +116,7 @@ impl Index {
     /// list turns out to be damaged at its end.
     pub(super) fn list(
         &self,
-        file: &PinnedFile,
+        file: &Allocated,
         shape: &[u64],
         chunk: &[u64],
         left: &mut u64,
@@ -173,7 +171,7 @@ impl Grid<'_> {
     }
 }
 
-fn walk_tree(file: &PinnedFile, root: u64, grid: &Grid) -> Result<Vec<Option<Chunk>>> {
+fn walk_tree(file: &Allocated, root: u64, grid: &Grid) -> Result<Vec<Option<Chunk>>> {
     // A key has the stored size, the skipped filters, and an offset for every
     // dimension and one inside the element.
     let key_bytes = 8 * (grid.shape.len() as u64 + 2);
@@ -181,7 +179,7 @@ fn walk_tree(file: &PinnedFile, root: u64, grid: &Grid) -> Result<Vec<Option<Chu
     let mut chunks = Vec::new();
     let mut pending = vec![(root, None)];
     while let Some((address, level)) = pending.pop() {
-        let rest = file.bytes().saturating_sub(address);
+        let rest = file.end().saturating_sub(address);
         let mut block = file.read(address, usual_bytes.min(rest))?;
         let bytes = TreeNode::bytes(&block, key_bytes)?;
         if bytes > block.len() as u64 {
@@ -217,7 +215,7 @@ fn walk_tree(file: &PinnedFile, root: u64, grid: &Grid) -> Result<Vec<Option<Chu
     Ok(chunks)
 }
 
-fn read_array(file: &PinnedFile, address: u64, total: u64) -> Result<Vec<Option<Chunk>>> {
+fn read_array(file: &Allocated, address: u64, total: u64) -> Result<Vec<Option<Chunk>>> {
     const FILTERED: u8 = 1;
     let header = file.read(address, FixedArrayHeader::disk_size(&SIZES) as u64)?;
     let header = FixedArrayHeader::decode(&header, &SIZES)?;
@@ -272,7 +270,7 @@ fn read_array(file: &PinnedFile, address: u64, total: u64) -> Result<Vec<Option<
 }
 
 fn add_all(
-    file: &PinnedFile,
+    file: &Allocated,
     elements: Vec<FixedArrayFilteredChunkElement>,
     chunks: &mut Vec<Option<Chunk>>,
 ) -> Result<()> {

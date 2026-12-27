@@ -139,7 +139,7 @@ fn text_shows_the_values_of_every_camera_and_of_the_configuration() {
             timing.set_attr_numeric(name, &rate).unwrap();
         }
         let observations = camera.at("observations");
-        let sources = ["exposure-start", "", "unused"];
+        let sources = ["exposure-start", ""];
         observations.dictionary("device_clock_source", &[0, 1, 1, 0, 0], &sources);
         observations.dictionary("clock_source", &[0; 5], &["host-\u{202e}boot"]);
         let has_ticks = [true, false, true, true, false].map(HBool::from);
@@ -185,17 +185,8 @@ fn text_says_what_is_not_in_the_file() {
         let camera = root.at(CAMERA_1);
         camera.delete_link("accounting").unwrap();
         camera.delete_link("frame_id").unwrap();
-        let ids = root.at(CAMERA_3).dataset_writer("frame_id").unwrap();
-        ids.set_attr_typed(
-            "source",
-            rust_hdf5::DatatypeMessage::FixedString {
-                size: 20,
-                padding: 1,
-                charset: 1,
-            },
-            b"another\ncounter\0\0\0\0\0".to_vec(),
-        )
-        .unwrap();
+        let ids = [2000, 2001, 2002, 2003, 2004];
+        root.at(CAMERA_3).frame_ids(&ids, "another\ncounter");
     });
     assert_lines(
         &copy,
@@ -368,7 +359,7 @@ fn the_report_names_the_file_that_was_read() {
 #[test]
 fn json_describes_how_images_are_stored() {
     let change = |root: &H5Group| {
-        let mut layout = Images::new([5, 5, 7], [2, 3, 4], false);
+        let mut layout = Images::new([5, 5, 7], [2, 3, 4], 1);
         layout.filters.remove(0);
         root.at(CAMERA_1).images(&layout);
     };
@@ -378,4 +369,104 @@ fn json_describes_how_images_are_stored() {
         json!({"chunks": [2, 3, 4], "compression": null, "compression_opts": null,
                "shuffle": false, "fletcher32": true})
     );
+}
+
+/// Programs differ in which of two values they take.
+#[test]
+fn json_has_every_name_once() {
+    let original = json(&fixture("valid.h5"));
+    let copy = Copy::of("valid.h5").edit(|root| {
+        for (group, report) in [
+            (RECORDING, &original["recording"]),
+            (CONFIGURATION, &original["configuration"]),
+            (TRIGGER, &original["trigger"]),
+            (CAMERA_3, &original["cameras"][1]),
+        ] {
+            let group = root.at(group);
+            let stored = group.attr_names().unwrap();
+            let names = report.as_object().unwrap().keys();
+            for name in names.filter(|name| !stored.contains(name)) {
+                group.number(name, 99);
+            }
+        }
+        root.at(RECORDING).number("applied_configuration", 98);
+    });
+    let names = Names::of(&Report::new(&copy.path).json(&json!({})));
+    assert_eq!(names.repeated, [""; 0]);
+    let report = json(&copy.path);
+    assert_eq!(report["recording"]["trigger_frame_index"], 2);
+    assert_eq!(report["recording"]["applied_configuration"], 98);
+    assert_eq!(report["cameras"][1]["available_frames"], 5);
+    assert_eq!(report["cameras"][1]["group"], "Camera_3");
+}
+
+/// Finds names that an object has twice, which a [`Value`] cannot show.
+#[derive(Default)]
+struct Names {
+    repeated: Vec<String>,
+}
+
+impl Names {
+    fn of(json: &str) -> Self {
+        let mut names = Self::default();
+        let mut parser = serde_json::Deserializer::from_str(json);
+        serde::de::DeserializeSeed::deserialize(&mut names, &mut parser).unwrap();
+        names
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for &mut Names {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, parser: D) -> Result<(), D::Error> {
+        parser.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for &mut Names {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(name) = map.next_key::<String>()? {
+            map.next_value_seed(&mut *self)?;
+            if !seen.insert(name.clone()) {
+                self.repeated.push(name);
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut values: A) -> Result<(), A::Error> {
+        while values.next_element_seed(&mut *self)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
 }

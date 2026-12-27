@@ -229,3 +229,50 @@ fn a_change_that_keeps_the_size_is_noticed() {
     file.set_modified(std::time::UNIX_EPOCH).unwrap();
     assert!(recording.read_image(0, 0).is_err());
 }
+
+/// The first and the third image have the same stored size.
+#[cfg(unix)]
+#[test]
+fn a_change_is_noticed_even_if_the_time_of_the_file_was_set_back() {
+    let copy = Copy::of("valid.h5");
+    let recording = copy.open();
+    let modified = std::fs::metadata(&copy.path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&copy.path).unwrap();
+    let [first, third] = [0, 2].map(|image| crate::images::first_camera_chunk(&bytes, image));
+    assert_eq!(first.len(), third.len());
+    bytes.copy_within(third, first.start);
+    std::fs::write(&copy.path, bytes).unwrap();
+    let file = std::fs::File::options().write(true).open(&copy.path);
+    file.unwrap().set_modified(modified).unwrap();
+
+    let changed = "the recording, its name or its permissions changed after it was opened, \
+                   open it again";
+    let error = recording.read_image(0, 0).unwrap_err();
+    assert_eq!(error.to_string(), changed);
+    assert_eq!(recording.effective_toml().unwrap_err(), changed);
+}
+
+/// Its checksum does not match any more, but that is not the reason.
+#[test]
+fn an_image_that_was_overwritten_is_called_changed() {
+    let copy = Copy::of("valid.h5");
+    let recording = copy.open();
+    let bytes = std::fs::metadata(&copy.path).unwrap().len();
+    std::fs::write(&copy.path, vec![0; bytes as usize + 1]).unwrap();
+    let error = recording.read_image(0, 0).unwrap_err();
+    let problem = "the recording changed after it was opened, open it again";
+    assert_eq!(error.to_string(), problem);
+}
+
+/// This happens to whoever opens a recording at the moment of its publication.
+#[cfg(unix)]
+#[test]
+fn a_new_name_counts_as_a_change_and_the_message_says_so() {
+    let copy = Copy::named("valid.h5", "clip.incomplete.h5");
+    let recording = copy.open();
+    std::fs::rename(&copy.path, copy.path.with_file_name("clip.h5")).unwrap();
+    let error = recording.read_image(0, 0).unwrap_err();
+    let problem = "the recording, its name or its permissions changed after it was opened, \
+                   open it again";
+    assert_eq!(error.to_string(), problem);
+}

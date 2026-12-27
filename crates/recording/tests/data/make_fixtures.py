@@ -29,6 +29,10 @@ CAMERAS = (
     (1, "SYN-A", 8, 5, 7, 0, 1000),
     (3, "SYN-C", 12, 300, 4, 270, 2000),
 )
+DARK_CAMERAS = (
+    (1, "SYN-A", 12, 2, 3, 0, 41),
+    (2, "SYN-B", 12, 2, 3, 0, 91),
+)
 
 
 def text(value):
@@ -51,6 +55,11 @@ def dictionary(group, name, values):
 def pixels(camera, frame, rows, columns, bits):
     row, column = np.mgrid[:rows, :columns]
     return ((1 + camera) * 616 + frame * 131 + row * 17 + column * 3) % (1 << bits)
+
+
+def dark(camera, frame, rows, columns, bits):
+    """So low that the bytes of a sample in the other order also make 12 bits."""
+    return pixels(camera, frame, rows, columns, bits) % 15 + 1
 
 
 def configuration(pre, post):
@@ -79,11 +88,14 @@ def full_header(parent, name):
     return h5py.Group(h5py.h5g.create(parent.id, name.encode(), gcpl=properties))
 
 
-def write(path, pre=2, post=3, kept=5, dropped=None, libver="earliest", ordered=False):
+def write(path, pre=2, post=3, kept=5, dropped=None, libver="earliest", ordered=False, bare=False):
     """`dropped` is the camera index and position of a frame that the transport reported as lost.
 
     The Python recorder writes the earliest version of HDF5. The latest one stores groups, headers and the
-    index of the chunks in another way. `ordered` files also store in which order everything was created."""
+    index of the chunks in another way. `ordered` files also store in which order everything was created.
+    A `bare` recording has dark images and nothing that says anything about them a second time: no
+    observations, trigger, applied settings or counters."""
+    cameras, sample = (DARK_CAMERAS, dark) if bare else (CAMERAS, pixels)
     h5py.get_config().track_order = ordered
     complete = kept == pre + post
     with h5py.File(path, "w", libver=libver) as file:
@@ -115,29 +127,30 @@ def write(path, pre=2, post=3, kept=5, dropped=None, libver="earliest", ordered=
         settings.attrs["fps"] = float(RATE_HZ)
         settings.attrs["pre_trigger_frames"] = pre
         settings.attrs["post_trigger_frames"] = post
-        settings.attrs["configuration_revision"] = 6
-        applied = configuration(pre, post)
-        for prefix, value in (("resolved", applied), ("requested", applied.replace("100.0", "100.5"))):
-            digest = "configuration_sha256" if prefix == "resolved" else "requested_configuration_sha256"
-            settings.attrs[f"{prefix}_configuration_json"] = text(value)
-            settings.attrs[digest] = text(hashlib.sha256(value.encode()).hexdigest())
-        settings["effective-session.toml"] = text('schema_version = 2\n# måling\n[camera1]\nhardware_id = "SYN-A"\n')
+        if not bare:
+            settings.attrs["configuration_revision"] = 6
+            applied = configuration(pre, post)
+            for prefix, value in (("resolved", applied), ("requested", applied.replace("100.0", "100.5"))):
+                digest = "configuration_sha256" if prefix == "resolved" else "requested_configuration_sha256"
+                settings.attrs[f"{prefix}_configuration_json"] = text(value)
+                settings.attrs[digest] = text(hashlib.sha256(value.encode()).hexdigest())
+            settings["effective-session.toml"] = text('schema_version = 2\n# måling\n[camera1]\nhardware_id = "SYN-A"\n')
 
-        trigger = recording.create_group("recording_trigger")
-        for name, value in {
-            "event_id": "/synthetic/clip.h5", "request_source": "keyboard", "configured_input": "Ctrl+R",
-            "decision": "accepted", "acknowledgement_route_startup_json": '{"line":"GPO1"}',
-            "acknowledgement_failure": "",
-        }.items():
-            trigger.attrs[name] = text(value)
-        trigger.attrs["acknowledgement_route_startup_validated"] = True
-        for index, name in enumerate((
-            "request_detected_ns", "decision_timestamp_ns", "boundary_committed_ns", "acknowledgement_high_started_ns",
-            "acknowledgement_high_completed_ns", "acknowledgement_low_started_ns", "acknowledgement_low_completed_ns",
-        )):
-            trigger.attrs[name] = 7_015_000_100 + index
-        trigger["boundary_camera_id"] = texts([camera[1] for camera in CAMERAS])
-        trigger["boundary_frame_id"] = np.array([camera[6] + pre - 1 for camera in CAMERAS], "<u8")
+            trigger = recording.create_group("recording_trigger")
+            for name, value in {
+                "event_id": "/synthetic/clip.h5", "request_source": "keyboard", "configured_input": "Ctrl+R",
+                "decision": "accepted", "acknowledgement_route_startup_json": '{"line":"GPO1"}',
+                "acknowledgement_failure": "",
+            }.items():
+                trigger.attrs[name] = text(value)
+            trigger.attrs["acknowledgement_route_startup_validated"] = True
+            for index, name in enumerate((
+                "request_detected_ns", "decision_timestamp_ns", "boundary_committed_ns", "acknowledgement_high_started_ns",
+                "acknowledgement_high_completed_ns", "acknowledgement_low_started_ns", "acknowledgement_low_completed_ns",
+            )):
+                trigger.attrs[name] = 7_015_000_100 + index
+            trigger["boundary_camera_id"] = texts([camera[1] for camera in CAMERAS])
+            trigger["boundary_frame_id"] = np.array([camera[6] + pre - 1 for camera in CAMERAS], "<u8")
 
         rejected = recording.create_group("rejected_triggers")
         rejected.attrs["omitted_count"] = 0
@@ -150,10 +163,11 @@ def write(path, pre=2, post=3, kept=5, dropped=None, libver="earliest", ordered=
         dictionary(rejected, "acknowledgement_route_startup_json", ['{"line":"GPO1"}', ""])
         rejected["acknowledgement_route_startup_validated"] = np.array([True, False])
 
-        for index, (slot, identity, bits, rows, columns, _, first) in enumerate(CAMERAS):
+        for index, (slot, identity, bits, rows, columns, _, first) in enumerate(cameras):
             create_group = full_header if ordered else h5py.Group.create_group
             camera = create_group(video, f"Camera_{slot}")
             camera.attrs["id"] = text(identity)
+            observed, source = (0, "unknown") if bare else (kept, "sdk-dma-number")
             accepted = np.array([dropped != (index, position) for position in range(kept)], bool)
             stored = np.flatnonzero(accepted)
             images = camera.create_dataset(
@@ -161,7 +175,7 @@ def write(path, pre=2, post=3, kept=5, dropped=None, libver="earliest", ordered=
                 compression="gzip", compression_opts=4, shuffle=True, fletcher32=True,
             )
             for row, frame in enumerate(stored):
-                images[row] = pixels(index, frame, rows, columns, bits)
+                images[row] = sample(index, frame, rows, columns, bits)
 
             attributes = camera.create_group("settings").attrs
             attributes["roi"] = np.array([16, 8, columns, rows], "<i8")
@@ -176,47 +190,48 @@ def write(path, pre=2, post=3, kept=5, dropped=None, libver="earliest", ordered=
             attributes = camera.create_group("timing").attrs
             for name in ("frame_id_gaps", "nonmonotonic_timestamps", "drift_ns", "stall_count"):
                 attributes[name] = 0
-            attributes["observed_frames"] = kept
+            attributes["observed_frames"] = observed
             attributes["longest_interval_ns"] = PERIOD_NS
             attributes["clock_source"] = text("sdk-dma-transfer")
             for name, value in (("configured_rate_hz", 100.0), ("interval_stddev_ns", 0.0), ("drift_ppm", 0.0)):
                 attributes[name] = value
             attributes["sustained_drift"] = False
 
-            attributes = camera.create_group("accounting").attrs
-            attributes["source"] = text("framegrabber_sdk")
-            for name, value in {
-                "accepted_frames": len(stored), "transport_events": kept - len(stored),
-                "camera_dropped_frame_count": kept - len(stored), "camera_frame_corrupt_count": 0,
-                "incomplete_frame_count": 0, "expected_input_pulses": kept, "generated_camera_triggers": kept,
-                "trigger_count_tolerance": 0,
-            }.items():
-                attributes[name] = value
+            if not bare:
+                attributes = camera.create_group("accounting").attrs
+                attributes["source"] = text("framegrabber_sdk")
+                for name, value in {
+                    "accepted_frames": len(stored), "transport_events": kept - len(stored),
+                    "camera_dropped_frame_count": kept - len(stored), "camera_frame_corrupt_count": 0,
+                    "incomplete_frame_count": 0, "expected_input_pulses": kept, "generated_camera_triggers": kept,
+                    "trigger_count_tolerance": 0,
+                }.items():
+                    attributes[name] = value
 
             seen = camera.create_group("observations")
             received = 7_000_000_000 + np.arange(kept, dtype="<i8") * PERIOD_NS + index * 300
             ticks = received.astype("<u8") + 40
-            seen["frame_id"] = first + np.arange(kept, dtype="<u8")
-            seen["frame_id"].attrs["source"] = text("sdk-dma-number")
-            seen["frame_id_available"] = np.ones(kept, bool)
-            seen["timestamp_ns"] = received
-            seen["received_timestamp_ns"] = received + 5
-            seen["device_timestamp_ns"] = ticks
-            seen["device_timestamp_available"] = np.ones(kept, bool)
-            seen["raw_ticks"] = ticks
-            seen["raw_ticks_available"] = np.ones(kept, bool)
-            seen["tick_frequency_hz"] = np.full(kept, 1e9, "<f8")
-            dictionary(seen, "status", ["accepted" if good else "dropped" for good in accepted])
-            dictionary(seen, "source", ["framegrabber_sdk"] * kept)
-            dictionary(seen, "clock_source", ["host-monotonic"] * kept)
-            dictionary(seen, "device_clock_source", ["sdk-dma-transfer"] * kept)
-            dictionary(seen, "device_clock_reason", ["synthetic"] * kept)
-            if accepted.all():
+            seen["frame_id"] = first + np.arange(observed, dtype="<u8")
+            seen["frame_id"].attrs["source"] = text(source)
+            seen["frame_id_available"] = np.ones(observed, bool)
+            seen["timestamp_ns"] = received[:observed]
+            seen["received_timestamp_ns"] = received[:observed] + 5
+            seen["device_timestamp_ns"] = ticks[:observed]
+            seen["device_timestamp_available"] = np.ones(observed, bool)
+            seen["raw_ticks"] = ticks[:observed]
+            seen["raw_ticks_available"] = np.ones(observed, bool)
+            seen["tick_frequency_hz"] = np.full(observed, 1e9, "<f8")
+            dictionary(seen, "status", ["accepted" if good else "dropped" for good in accepted[:observed]])
+            dictionary(seen, "source", ["framegrabber_sdk"] * observed)
+            dictionary(seen, "clock_source", ["host-monotonic"] * observed)
+            dictionary(seen, "device_clock_source", ["sdk-dma-transfer"] * observed)
+            dictionary(seen, "device_clock_reason", ["synthetic"] * observed)
+            if accepted.all() and observed:
                 camera["frame_id"] = seen["frame_id"]
                 camera["timestamp_ns"] = seen["timestamp_ns"]
             else:
-                camera["frame_id"] = seen["frame_id"][accepted]
-                camera["frame_id"].attrs["source"] = text("sdk-dma-number")
+                camera["frame_id"] = first + stored.astype("<u8")
+                camera["frame_id"].attrs["source"] = text(source)
                 camera["timestamp_ns"] = received[accepted]
 
 
@@ -227,3 +242,4 @@ if __name__ == "__main__":
     write(here / "valid-ordered.h5", libver="latest", ordered=True)
     write(here / "dropped-frame.h5", dropped=(1, 3))
     write(here / "unfinished.incomplete.h5", kept=3)
+    write(here / "bare.h5", pre=1, post=2, kept=3, bare=True)

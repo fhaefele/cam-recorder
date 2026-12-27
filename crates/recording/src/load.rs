@@ -52,6 +52,12 @@ impl Loader<'_> {
             let problem = "the index of this group has more entries than it says";
             self.findings.add(Impact::Evidence, group, problem);
         }
+        for (one, other) in self.container.same_objects(VIDEO) {
+            if !layout::is_shared(one, other) {
+                let problem = format!("is the same HDF5 object as {one}");
+                self.findings.add(Impact::Images, other, problem);
+            }
+        }
         if let Some(recording) = self.group(VIDEO, "recording", Some(Impact::Images)) {
             contents.recording = self.known_group(&recording, &layout::RECORDING);
             contents.configuration = self.configuration(&recording);
@@ -67,6 +73,12 @@ impl Loader<'_> {
             self.findings
                 .add(Impact::Images, "configuration/fps", problem);
         }
+        let revision = consistency::revision(&contents.configuration.attributes);
+        self.note(
+            Impact::Evidence,
+            "configuration",
+            revision.map_err(Unreadable::from),
+        );
         for name in consistency::applied_window(&contents.configuration) {
             let place = format!("configuration/{name}");
             let problem = "contradicts the applied configuration";
@@ -284,6 +296,9 @@ impl Loader<'_> {
 
     fn trigger(&mut self, group: &str) -> Trigger {
         let attributes = self.known_group(group, &layout::TRIGGER);
+        for problem in consistency::acknowledgement(&attributes) {
+            self.findings.add(Impact::Evidence, group, problem);
+        }
         let [names, ids] = ["boundary_camera_id", "boundary_frame_id"];
         let cameras = self.texts(group, names);
         let boundary_cameras = self.note(Impact::Evidence, &format!("{group}/{names}"), cameras);
@@ -356,10 +371,8 @@ impl Loader<'_> {
             let problem = "one image of every camera takes more than 64 MiB";
             self.findings.add(Impact::Images, VIDEO, problem);
         }
-        if !images::are_separate(found()) {
-            let problem = "two images share a part of the file";
-            self.findings.add(Impact::Images, VIDEO, problem);
-        }
+        let result = images::check_separate(found(), self.container.parts());
+        self.note(Impact::Images, VIDEO, result);
         contents.camera_list_complete = complete;
         images
     }
@@ -659,9 +672,13 @@ impl Loader<'_> {
                 let result = consistency::settings(camera, images).map_err(Unreadable::from);
                 self.note(Impact::Images, &camera.group, result);
             }
-            for problem in consistency::numbers(settings) {
+            let rate = contents.configuration.frame_rate();
+            for problem in consistency::ranges(settings, rate) {
                 self.findings.add(Impact::Images, &camera.group, problem);
             }
+        }
+        for problem in camera.timing.iter().flat_map(consistency::statistics) {
+            self.findings.add(Impact::Evidence, &camera.group, problem);
         }
         for problem in consistency::repeated(camera, &contents.configuration) {
             self.findings.add(Impact::Evidence, &camera.group, problem);
@@ -685,11 +702,9 @@ impl Loader<'_> {
         }
     }
 
-    /// A lost frame makes a recording invalid.
     fn check_order(&mut self, contents: &Contents) {
-        let lost_nothing = contents.valid() == Some(true);
         for camera in &contents.cameras {
-            let result = timeline::check_order(camera, lost_nothing).map_err(Unreadable);
+            let result = timeline::check_order(camera, contents).map_err(Unreadable);
             self.note(Impact::Evidence, &camera.group, result);
         }
     }
@@ -779,18 +794,13 @@ fn hexadecimal(bytes: &[u8]) -> String {
 
 /// The name that readers of the JSON report know from Python.
 fn sample_type(element: &Element) -> String {
-    use crate::container::ByteOrder::Big;
-    let (kind, short, bytes, order) = match element {
-        Element::Unsigned { bytes, order } => ("uint", 'u', bytes, order),
-        Element::Signed { bytes, order } => ("int", 'i', bytes, order),
-        Element::Float { bytes, order } => ("float", 'f', bytes, order),
+    let (kind, bytes) = match element {
+        Element::Unsigned { bytes } => ("uint", bytes),
+        Element::Signed { bytes } => ("int", bytes),
+        Element::Float { bytes } => ("float", bytes),
         Element::Boolean => return "bool".into(),
-        Element::Text { bytes, .. } => return format!("|S{bytes}"),
+        Element::Text { bytes } => return format!("|S{bytes}"),
         Element::Unsupported(what) => return what.clone(),
     };
-    if *order == Big && *bytes > 1 {
-        format!(">{short}{bytes}")
-    } else {
-        format!("{kind}{}", 8 * bytes)
-    }
+    format!("{kind}{}", 8 * bytes)
 }
