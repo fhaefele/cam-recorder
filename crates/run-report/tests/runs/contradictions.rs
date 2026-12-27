@@ -680,3 +680,33 @@ fn an_increment_only_explains_a_rise_of_the_same_size() {
         assert!(report.has_errors(), "{before} {increment}");
     }
 }
+
+/// A wrong period turns a usual interval into a skipped Frame Trigger, which
+/// would explain a missing one.
+#[test]
+fn the_period_of_a_fault_is_that_of_the_applied_rate() {
+    for (period, is_same) in [
+        (10_000_000, true),
+        (10_000_001, true),
+        (9_999_998, true),
+        (10_000_010, false),
+        (5_000_000, false),
+        (20_000_000, false),
+        (0, false),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let mut fault = correspondence(41);
+        fault["frame_period_ns"] = json!(period);
+        run.event("integrity-fault", fault);
+        skipped(&mut run, if is_same { "SYN-C" } else { "SYN-A" }, 1);
+        run.stop();
+        let report = run.report();
+        if is_same {
+            assert_eq!(states(&report), [("one", Valid)], "{period}");
+            assert!(!report.has_errors(), "{period}");
+        } else {
+            assert_contradicts(&report, Doubtful, &period);
+        }
+    }
+}

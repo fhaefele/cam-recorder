@@ -1,7 +1,7 @@
 //! The settings and cameras of a session as its log tells them.
 
 use cam_recorder_events::{
-    CameraTimings, Capacity, ConfigurationApplied, Decision, EventBody, Startup,
+    CameraTimings, Capacity, ConfigurationApplied, Decision, EventBody, FaultEvidence, Startup,
 };
 use serde_json::{Map, Value};
 use std::{
@@ -204,6 +204,12 @@ impl LoggedSettings {
             EventBody::SegmentIncomplete(incomplete) => {
                 self.have_the_rate(revision, &incomplete.camera_timing)
             }
+            EventBody::IntegrityFault(event) => match &event.fault.evidence {
+                FaultEvidence::FrameTriggerCorrespondence(fault) => {
+                    self.has_the_period(revision, fault.frame_period_ns)
+                }
+                _ => true,
+            },
             EventBody::Request(request) => self.is_the_capacity(revision, &request.capacity),
             EventBody::TuningLocked(capacity) => self.is_the_capacity(revision, capacity),
             EventBody::CapacityReleased(released) => {
@@ -263,13 +269,27 @@ impl LoggedSettings {
         agree == [true; 2]
     }
 
-    fn have_the_rate(&self, revision: u64, timings: &CameraTimings) -> bool {
+    /// Nothing while the cameras can have another rate that no line tells.
+    fn rate(&self, revision: u64) -> Option<f64> {
         let known = self.revision(revision).filter(|_| !self.is_tuning);
-        let Some(rate) = known.and_then(|one| one.frame_rate_hz) else {
-            return true;
-        };
-        let told = timings.values().filter_map(|one| one.configured_rate_hz);
-        told.into_iter().all(|told| told == rate)
+        known?.frame_rate_hz
+    }
+
+    fn have_the_rate(&self, revision: u64, timings: &CameraTimings) -> bool {
+        let rate = self.rate(revision);
+        let mut told = timings.values().filter_map(|one| one.configured_rate_hz);
+        rate.is_none_or(|rate| told.all(|told| told == rate))
+    }
+
+    /// The recorder calculates the time between two Frame Triggers from the rate
+    /// that it read back. It rounds the time, and takes a rate for the requested
+    /// one if the two differ by less than 0.1 ppm or 10 µHz.
+    fn has_the_period(&self, revision: u64, told_ns: u64) -> bool {
+        self.rate(revision).is_none_or(|rate| {
+            let period_ns = 1e9 / rate;
+            let tolerance = f64::max(1e-7, 1e-5 / rate);
+            (told_ns as f64 - period_ns).abs() <= 1.0 + tolerance * period_ns
+        })
     }
 
     fn is_the_capacity(&self, revision: u64, told: &Capacity) -> bool {
