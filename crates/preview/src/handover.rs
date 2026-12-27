@@ -200,9 +200,13 @@ impl Drop for Borrowed<'_> {
     }
 }
 
+/// Average at least half a second and two intervals. Allow a second
+/// between groups plus some jitter, so a 1 Hz camera can still be measured.
+const MIN_SPAN: Duration = Duration::from_millis(500);
+const MAX_INTERVAL: Duration = Duration::from_millis(1250);
+
 /// Completed camera groups per second, measured between copy timestamps.
-/// Use half-second windows to smooth jitter. At least two intervals must
-/// fit in a second. Only the identity of the last group survives an offer.
+/// Only the identity of the last group survives an offer.
 struct Capture {
     generation: Generation,
     last: LeaseIdentity,
@@ -293,15 +297,26 @@ impl Feed {
             if identity == window.last || since <= window.latest {
                 return None;
             }
-            let span = since - window.start;
-            if span <= Duration::from_secs(1) {
+            let gap = since - window.latest;
+            if gap <= MAX_INTERVAL {
+                // A slow group can be on time. If the gap instead spans more
+                // than two expected periods or follows a burst, discard the
+                // faster samples and start with just this interval.
+                if gap >= MIN_SPAN
+                    && (window.intervals > 1
+                        || window
+                            .rate
+                            .is_some_and(|rate| gap.as_secs_f64() * rate > 2.0))
+                {
+                    window.start = window.latest;
+                    window.intervals = 0;
+                    window.rate = None;
+                }
                 window.last = identity;
                 window.latest = since;
                 window.intervals += 1;
-                if window.intervals == 1 && span > Duration::from_millis(500) {
-                    // A long gap cannot carry the previous, possibly much faster rate.
-                    window.rate = None;
-                } else if window.intervals >= 2 && span >= Duration::from_millis(500) {
+                let span = since - window.start;
+                if window.intervals >= 2 && span >= MIN_SPAN {
                     window.rate = Some(window.intervals as f64 / span.as_secs_f64());
                     window.start = since;
                     window.intervals = 0;
@@ -479,15 +494,48 @@ mod tests {
         assert_eq!(offer(first, fresh(), 750), None);
         assert_eq!(offer(first, fresh(), 1000), Some(2.0));
         assert_eq!(offer(first, fresh(), 900), None);
-        assert_eq!(offer(first, fresh(), 1800), None);
-        assert_eq!(offer(first, fresh(), 2100), None);
-        assert_eq!(offer(first, fresh(), 2400), None);
-        assert_eq!(offer(first, fresh(), 2600), Some(4.0));
+        assert_eq!(offer(first, fresh(), 2300), None);
+        assert_eq!(offer(first, fresh(), 2600), None);
+        assert_eq!(offer(first, fresh(), 2800), Some(4.0));
         let next = Generation(2);
         handover.switch_to(next);
-        assert_eq!(offer(next, fresh(), 2700), None);
-        assert_eq!(offer(next, fresh(), 3400), None);
-        assert_eq!(offer(next, fresh(), 4100), None);
+        assert_eq!(offer(next, fresh(), 2900), None);
+        assert_eq!(offer(next, fresh(), 3600), None);
+        assert_eq!(offer(next, fresh(), 4300), Some(2.0 / 1.4));
+    }
+
+    #[test]
+    fn capture_rate_follows_slow_groups_and_forgets_fast_ones_after_a_stall() {
+        let source = cameras(1);
+        let (mut feed, _handover) = channel(Duration::ZERO);
+        let start = Instant::now();
+        let mut sample = |ms| {
+            let group = source.group(|_, _, _| 7).unwrap();
+            feed.measure(
+                Generation::INITIAL,
+                &group,
+                start + Duration::from_millis(ms),
+            )
+        };
+        // A 2 Hz source with jitter can take more than a second for two intervals.
+        assert_eq!(sample(0), None);
+        assert_eq!(sample(510), None);
+        assert_eq!(sample(1020), Some(2.0 / 1.02));
+        assert_eq!(sample(1540), Some(2.0 / 1.02));
+        assert_eq!(sample(2020), Some(2.0));
+        // A stall ends the previous measurement. Jitter at 1 Hz still fits.
+        assert_eq!(sample(4020), None);
+        assert_eq!(sample(5100), None);
+        assert_eq!(sample(6020), Some(1.0));
+        for n in 1..50 {
+            let _ = sample(6020 + n * 10);
+        }
+        assert_eq!(sample(6520), Some(100.0));
+        assert_eq!(sample(6530), Some(100.0));
+        assert_eq!(sample(6540), Some(100.0));
+        assert_eq!(sample(7240), None);
+        assert_eq!(sample(7940), Some(2.0 / 1.4));
+        assert_eq!(sample(8640), Some(2.0 / 1.4));
     }
 
     #[test]
