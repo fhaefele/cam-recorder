@@ -3,7 +3,25 @@
 use cam_recorder_config::{Actual, ConfigError, LoadProblem, LoadedSession, load};
 use cam_recorder_events::{Diagnostic, Failure, Outcome, Scalar, error_text};
 use num_bigint::BigInt;
+use serde::Serialize;
 use std::path::Path;
+
+/// A failure in a JSON document that has more to say.
+#[derive(Serialize)]
+pub(crate) struct Message<'a> {
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<&'a Diagnostic>,
+}
+
+impl<'a> Message<'a> {
+    pub fn of(failure: &'a Failure) -> Self {
+        Self {
+            message: failure.to_string(),
+            diagnostic: failure.diagnostic.as_ref(),
+        }
+    }
+}
 
 /// Its timing limits can be broken, see [`broken_timing`].
 pub(crate) fn load_session(path: &Path) -> Result<LoadedSession, Failure> {

@@ -106,6 +106,19 @@ fn an_installed_recorder_looks_after_itself() {
     // It does not count itself as a program that runs.
     assert!(!state.contains("running: "), "{state}");
 
+    // It says how to get cameras, and uses no program that is not its own.
+    let mut list = in_home(&command, &home);
+    let list = list
+        .arg("list")
+        .env("CAM_RECORDER_CAMERA_PROGRAM", "/usr/bin/true");
+    let output = list.output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("`cam-recorder self update --cameras`"),
+        "{error}"
+    );
+
     // The shells find it and know its own commands.
     for (shell, question) in [
         ("bash", "complete -p cam-recorder; type -P cam-recorder"),

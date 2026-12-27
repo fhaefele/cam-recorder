@@ -3,7 +3,7 @@
 //! [`run`] reads the arguments, does everything that needs no camera, and prints
 //! the results. The work with cameras is behind the trait [`Cameras`], so that
 //! the commands, their output and their exit codes work the same for real and
-//! for simulated cameras.
+//! for simulated cameras. [`ConnectedCameras`] are the real ones.
 //!
 //! | Command | Without cameras | With [`Cameras`] |
 //! | --- | --- | --- |
@@ -16,13 +16,17 @@
 
 mod cameras;
 mod check;
+mod hardware;
 mod inventory;
 mod list;
 mod record;
 mod session;
 
-pub use cameras::{Cameras, Controls, DiscoveryError, FinishedSession, RecordError, RecordProblem};
+pub use cameras::{
+    Cameras, Controls, DiscoveryError, FinishedSession, RecordError, RecordProblem, Searched,
+};
 pub use check::{Comparison, HardwareFindings, required_comparisons};
+pub use hardware::ConnectedCameras;
 pub use inventory::{
     Board, Camera, Capabilities, FrameTriggerCapabilities, GpioRouting, Inventory, NumericRange,
 };
