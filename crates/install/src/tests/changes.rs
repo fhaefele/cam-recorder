@@ -366,3 +366,30 @@ fn a_link_in_the_place_of_a_version_is_not_used() {
     scene.assert_runs(OLD);
     assert_eq!(installation.status().unwrap().active.unwrap().name, real);
 }
+
+#[test]
+fn a_missing_lock_does_not_turn_an_installed_recorder_into_a_development_one() {
+    let scene = Scene::with_old();
+    fs::remove_file(scene.root().join("lock")).unwrap();
+    let error = InstalledVersion::in_directory(&scene.active()).unwrap_err();
+    assert!(matches!(error, Error::Damaged { .. }), "{error}");
+    assert!(error.to_string().contains("lock"), "{error}");
+}
+
+#[test]
+fn status_reports_a_lost_lock_without_recreating_it() {
+    let scene = Scene::with_old();
+    let lock = scene.root().join("lock");
+    fs::remove_file(&lock).unwrap();
+    let version = scene.installation().status().unwrap().active.unwrap();
+    let error = version.manifest.unwrap_err();
+    assert!(matches!(error, Error::Damaged { .. }), "{error}");
+    let plan = scene.installation().plan_repair().unwrap();
+    assert!(!lock.exists());
+    let change = scene.installation().repair().unwrap();
+    for notes in [plan, change.notes] {
+        assert!(notes.iter().any(|note| note.contains("lock")), "{notes:?}");
+    }
+    assert!(lock.exists());
+    scene.assert_runs(OLD);
+}
