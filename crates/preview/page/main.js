@@ -14,6 +14,9 @@ const $ = id => document.getElementById(id);
 /** What the recorder said last, or `null`. */
 let state = null;
 
+const bandwidth = $('low-bandwidth');
+let encodingVersion = 0;
+let changingBandwidth = false;
 const stage = new LiveStage($('stage'));
 const warnings = new WarningsPanel({
   list: $('warning-list'), none: $('no-warnings'), omitted: $('omitted-warnings'), badge: $('warning-count'),
@@ -38,32 +41,65 @@ const connection = new Connection({
       display.clear();
     }
     state = newState;
+    applyEncoding(state);
+    bandwidth.disabled = changingBandwidth || state.is_over || Boolean(state.failure);
     display.update(state.display, state.version);
     warnings.update(state.status?.warnings ?? [], state.status?.omitted_warnings ?? 0);
     showState();
   },
   draw(images, displayVersion) {
-    if (!stage.draw(images)) return;
+    if (displayVersion < encodingVersion || !stage.draw(images)) return;
     display.drawn(displayVersion);
     const selected = images.find(({name}) => name === stage.selected);
     if (!selected || selected.histogram) display.showHistogram(selected?.histogram ?? null);
   },
 });
 
-async function sendDisplay(camera, settings) {
+// Both the POST and the Live stream can bring the new mode first. A group
+// already decoding in another turn must never replace it with an older one.
+function applyEncoding({encoding_version: version, low_bandwidth: enabled}) {
+  if (version <= encodingVersion) return;
+  encodingVersion = version;
+  bandwidth.checked = enabled;
+  $('bandwidth-status').hidden = !enabled;
+  stage.discard();
+  display.showHistogram(null);
+}
+
+bandwidth.addEventListener('change', async () => {
+  changingBandwidth = bandwidth.disabled = true;
+  $('bandwidth-problem').textContent = '';
+  try {
+    await sendChange('bandwidth', {revision: encodingVersion, enabled: bandwidth.checked});
+  } catch (error) {
+    $('bandwidth-problem').textContent = `The change was not accepted: ${error.message}`;
+  } finally {
+    bandwidth.checked = !$('bandwidth-status').hidden;
+    changingBandwidth = false;
+    bandwidth.disabled = state.is_over || Boolean(state.failure);
+  }
+});
+
+function sendDisplay(camera, settings) {
+  return sendChange('display', {camera, settings: JSON.stringify(settings)});
+}
+
+async function sendChange(path, change) {
   const {session, generation} = connection;
-  const fields = new URLSearchParams({session, generation, camera, settings: JSON.stringify(settings)});
+  const fields = new URLSearchParams({session, generation, ...change});
   const options = {method: 'POST', signal: AbortSignal.timeout(5000)};
   let response;
   let answer;
   try {
-    response = await fetch(`/api/display?${fields}`, options);
+    response = await fetch(`/api/${path}?${fields}`, options);
     answer = await response.json();
   } catch {
     throw Error('the recorder does not answer');
   }
   if (!response.ok) throw Error(answer.error);
-  if (!Number.isSafeInteger(answer.version)) throw Error('the answer is incomplete');
+  if (!Number.isSafeInteger(answer.version) || !Number.isSafeInteger(answer.encoding_version)
+      || typeof answer.low_bandwidth !== 'boolean') throw Error('the answer is incomplete');
+  applyEncoding(answer);
   return answer.version;
 }
 

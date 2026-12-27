@@ -102,8 +102,8 @@ impl ImageThread {
             let patch = excerpts.focus.copy(selection, group.images(), since);
             drop(group);
             let sample = patch.map(Pending::measure);
-            let (display_version, settings) = self.board.settings();
-            match self.pictures(&excerpts, &settings) {
+            let (display_version, low_bandwidth, settings) = self.board.settings();
+            match self.pictures(&excerpts, &settings, low_bandwidth) {
                 Some((cameras, crops)) => self.board.publish_measured(
                     Frame {
                         generation,
@@ -129,6 +129,7 @@ impl ImageThread {
         &self,
         excerpts: &Excerpts,
         settings: &BTreeMap<CameraName, Display>,
+        low_bandwidth: bool,
     ) -> Option<Pictures> {
         let make = |camera: &CameraName, excerpt: &Excerpt| {
             let pixels = excerpt.pixels() as f64;
@@ -142,7 +143,7 @@ impl ImageThread {
                 step,
                 histogram,
                 file,
-            } = excerpt.picture(&settings);
+            } = excerpt.picture(&settings, low_bandwidth);
             let file = Arc::new(self.memory.count(file));
             Some(Sent {
                 region,
@@ -307,7 +308,11 @@ mod tests {
             .unwrap();
         assert_eq!(excerpts.cameras.len(), 1);
         images.board.end(End::Session(None));
-        assert!(images.pictures(&excerpts, &BTreeMap::new()).is_none());
+        assert!(
+            images
+                .pictures(&excerpts, &BTreeMap::new(), false)
+                .is_none()
+        );
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! From a camera image to a file for the browser.
 
-use cam_recorder_display::{Image, Reduction, Samples, Settings, png};
+use cam_recorder_display::{Image, Reduction, Samples, Settings, grayscale, png};
 use cam_recorder_images as images;
 use cam_recorder_model::PixelFormat;
+use jpeg_encoder::{ColorType, Encoder};
 use serde::Serialize;
 
 /// A part of a camera image in sensor pixels, as it is stored and not turned.
@@ -87,7 +88,7 @@ impl Excerpt {
         self.samples.len()
     }
 
-    pub(crate) fn picture(&self, settings: &Settings) -> Picture {
+    pub(crate) fn picture(&self, settings: &Settings, low_bandwidth: bool) -> Picture {
         let region = self.region;
         let image = Image {
             width: region.width.div_ceil(self.step),
@@ -98,12 +99,38 @@ impl Excerpt {
         for &sample in &self.samples {
             histogram[usize::from(sample)] += 1;
         }
+        let lossless = || png(&image, settings, Reduction::None);
+        let file = if low_bandwidth && self.step > 1 && !settings.has_overlay() {
+            self.jpeg(image.width, image.height, settings)
+                .unwrap_or_else(lossless)
+        } else {
+            lossless()
+        };
         Picture {
             region,
             step: self.step,
             histogram,
-            file: png(&image, settings, Reduction::None),
+            file,
         }
+    }
+
+    // Encode only our private display copy, after returning the camera lease.
+    // Even a very narrow image with many padded blocks must fit the file allowance.
+    fn jpeg(&self, width: usize, height: usize, settings: &Settings) -> Option<Vec<u8>> {
+        let samples = grayscale(&self.samples, width, height, settings);
+        let mut file = vec![0; self.pixels() * 2 + 4096];
+        let mut output = &mut file[..];
+        Encoder::new(&mut output, 80)
+            .encode(
+                &samples,
+                width.try_into().ok()?,
+                height.try_into().ok()?,
+                ColorType::Luma,
+            )
+            .ok()?;
+        let remaining = output.len();
+        file.truncate(file.len() - remaining);
+        Some(file)
     }
 }
 

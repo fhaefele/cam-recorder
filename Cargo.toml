@@ -49,6 +49,7 @@ ctrlc = { version = "3.5", features = ["termination"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 # Builds the HDF5 C library, which needs cmake and a C compiler.
 hdf5-metno-sys = { version = "=0.12.8", default-features = false, features = ["static", "zlib"] }
+jpeg-encoder = "0.7.1"
 httparse = "1.10"
 libc = "0.2"
 libdeflater = "1.27"

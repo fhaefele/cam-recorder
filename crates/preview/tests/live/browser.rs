@@ -325,6 +325,63 @@ fn display_settings_of_one_page_appear_on_the_other() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_late_jpeg_cannot_return_after_another_viewer_turns_bandwidth_saving_off() {
+    let cameras = [(1, 320, 128, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono8,
+        "port = 0\nmax_width = 160",
+        still,
+    );
+    let mut first = open(&recorder, "?panel=adjustments");
+    let mut second = open(&recorder, "");
+    wait_for_images(&mut first);
+    wait_for_images(&mut second);
+    let original = second.run(SHOWN);
+    first.click("#low-bandwidth");
+    for browser in [&mut first, &mut second] {
+        browser.wait_for(
+            "document.querySelector('#low-bandwidth').checked &&
+                         !document.querySelector('#bandwidth-status').hidden",
+        );
+        wait_for_images(browser);
+    }
+    assert_ne!(second.run(SHOWN), original);
+    second.run(
+        "{
+        const decode = window.createImageBitmap;
+        window.createImageBitmap = async (...inputs) => {
+          const bitmap = await decode(...inputs);
+          if (inputs[0].type === 'image/jpeg') {
+            window.late = bitmap;
+            const close = bitmap.close;
+            bitmap.close = () => { window.finished = true; close.call(bitmap); };
+            await new Promise(resolve => window.resume = resolve);
+          }
+          return bitmap;
+        };
+        const draw = CanvasRenderingContext2D.prototype.drawImage;
+        CanvasRenderingContext2D.prototype.drawImage = function(image, ...args) {
+          if (image === window.late) window.drewLate = true;
+          return draw.call(this, image, ...args);
+        };
+    } 0",
+    );
+    second.wait_for("Boolean(window.resume)");
+    first.click("#low-bandwidth");
+    second.wait_for(
+        "document.querySelector('#bandwidth-status').hidden &&
+                     !document.querySelector('#low-bandwidth').checked",
+    );
+    second.run("window.resume(); 0");
+    second.wait_for("Boolean(window.finished)");
+    wait_for_images(&mut second);
+    assert_eq!(second.run("Boolean(window.drewLate)"), false);
+    assert_eq!(second.run(SHOWN), original);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn warnings_are_listed_and_counted() {
     let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
     let mut recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);

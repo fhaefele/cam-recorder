@@ -43,6 +43,17 @@ export class LiveStage extends Stage {
     for (const card of this.cards) card.showAge(target, reason, problem);
   }
 
+  /** Clear all pictures together when their encoding has changed. */
+  discard() {
+    for (const card of this.cards) {
+      card.hideImage();
+      card.times = [];
+      card.taken = card.step = null;
+      card.isMissing = false;
+      card.showAge(card.target, card.reason, null);
+    }
+  }
+
   /** The part of the selected camera that is visible at 1:1, or `null`. */
   part() {
     const card = this.selectedCard;

@@ -92,9 +92,20 @@ pub(crate) struct PageState {
     pub(crate) status: Option<Arc<Status>>,
     /// As the browser keeps them. They hold for all pages.
     pub(crate) display: BTreeMap<CameraName, Map<String, Value>>,
+    pub(crate) low_bandwidth: bool,
+    /// Frames encoded before this version may no longer be shown.
+    pub(crate) encoding_version: u64,
     pub(crate) focus: Selection,
     pub(crate) end: Option<End>,
     settings: BTreeMap<CameraName, Settings>,
+}
+
+/// A display POST and a Live answer can arrive in either order.
+#[derive(serde::Serialize)]
+pub(crate) struct DisplayChange {
+    version: u64,
+    low_bandwidth: bool,
+    encoding_version: u64,
 }
 
 /// Why there are no more images.
@@ -163,6 +174,8 @@ impl Board {
                     version: 1,
                     status: None,
                     display: BTreeMap::new(),
+                    low_bandwidth: false,
+                    encoding_version: 1,
                     focus: Selection::default(),
                     end: None,
                     settings: BTreeMap::new(),
@@ -240,10 +253,14 @@ impl Board {
         ))
     }
 
-    /// The display settings, and the version of the state that they are from.
-    pub(crate) fn settings(&self) -> (u64, BTreeMap<CameraName, Settings>) {
+    /// Take the encoding mode and all camera adjustments from the same version.
+    pub(crate) fn settings(&self) -> (u64, bool, BTreeMap<CameraName, Settings>) {
         let state = self.lock();
-        (state.page.version, state.page.settings.clone())
+        (
+            state.page.version,
+            state.page.low_bandwidth,
+            state.page.settings.clone(),
+        )
     }
 
     #[cfg(test)]
@@ -253,7 +270,10 @@ impl Board {
 
     pub(crate) fn publish_measured(&self, frame: Frame, sample: Option<Sample>) {
         let mut state = self.lock();
-        if frame.generation != state.page.generation || state.is_stopping() {
+        if frame.generation != state.page.generation
+            || frame.display_version < state.page.encoding_version
+            || state.is_stopping()
+        {
             return;
         }
         let now = Instant::now();
@@ -337,7 +357,7 @@ impl Board {
         camera: CameraName,
         fields: Map<String, Value>,
         settings: Settings,
-    ) -> Result<u64, &'static str> {
+    ) -> Result<DisplayChange, &'static str> {
         let mut state = self.lock();
         if generation != state.page.generation {
             return Err("the cameras have changed");
@@ -346,12 +366,51 @@ impl Board {
             return Err("unknown camera");
         }
         state.page.display.insert(camera, fields);
-        state.page.settings.insert(camera, settings);
+        let previous = state
+            .page
+            .settings
+            .insert(camera, settings)
+            .unwrap_or_default();
+        let change = state.page.low_bandwidth && previous.has_overlay() != settings.has_overlay();
+        Ok(self.display_changed(state, change))
+    }
+
+    pub(crate) fn set_bandwidth(
+        &self,
+        generation: Generation,
+        revision: u64,
+        enabled: bool,
+    ) -> Result<DisplayChange, &'static str> {
+        let mut state = self.lock();
+        if state.is_stopping() {
+            return Err("the preview has stopped");
+        }
+        if generation != state.page.generation || revision != state.page.encoding_version {
+            return Err("the cameras or display mode have changed");
+        }
+        let change = state.page.low_bandwidth != enabled;
+        state.page.low_bandwidth = enabled;
+        Ok(self.display_changed(state, change))
+    }
+
+    fn display_changed(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        encoding_changed: bool,
+    ) -> DisplayChange {
         state.page.version += 1;
-        let version = state.page.version;
+        if encoding_changed {
+            state.page.encoding_version = state.page.version;
+            state.frame = None;
+        }
+        let accepted = DisplayChange {
+            version: state.page.version,
+            low_bandwidth: state.page.low_bandwidth,
+            encoding_version: state.page.encoding_version,
+        };
         drop(state);
         self.changed.notify_all();
-        Ok(version)
+        accepted
     }
 
     /// There is one shared measurement. A delayed request from another tab
@@ -593,6 +652,42 @@ mod tests {
             cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
             crops,
         }
+    }
+
+    #[test]
+    fn changing_bandwidth_discards_published_and_in_flight_images() {
+        let board = Board::new(status::channel().1, Configuration::default());
+        let initial = Generation::INITIAL;
+        board.publish(frame(vec![]));
+        assert!(board.lock().frame.is_some());
+        let jpeg = board.set_bandwidth(initial, 1, true).unwrap();
+        assert!(board.lock().frame.is_none());
+        let encoding = Frame {
+            display_version: jpeg.version,
+            ..frame(vec![])
+        };
+        let png = board
+            .set_bandwidth(initial, jpeg.encoding_version, false)
+            .unwrap();
+        board.publish(encoding);
+        board.publish(frame(vec![])); // The original PNG is obsolete too.
+        assert!(board.lock().frame.is_none());
+        board.publish(Frame {
+            display_version: png.version,
+            ..frame(vec![])
+        });
+        assert!(board.lock().frame.is_some());
+        let next = board.replace(Configuration::default());
+        assert!(
+            board
+                .set_bandwidth(initial, png.encoding_version, true)
+                .is_err()
+        );
+        assert!(
+            board
+                .set_bandwidth(next, png.encoding_version, true)
+                .is_ok()
+        );
     }
 
     #[test]
