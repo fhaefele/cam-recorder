@@ -9,7 +9,7 @@ use cam_recorder_camera_process::{ENDING_LIMIT, SWITCH_OFF_LIMIT};
 use cam_recorder_camera_protocol::{
     CameraError, ExitReason, FromCameras, ReleaseReport, ToCameras,
 };
-use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
+use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 
 use crate::{
@@ -368,4 +368,35 @@ fn switching_off_that_hangs_ends_the_process_whoever_asked_for_it() {
     recorder.open(&request(2));
     recorder.raise_acknowledgement(Duration::from_millis(5));
     end(&bench, recorder);
+}
+
+/// It must not stay high because of a call that has nothing to do with it.
+#[test]
+fn closing_lowers_the_acknowledgement_whatever_the_acquisition_does() {
+    let hang = || [PlannedFault::new(Step::StopAcquisition, Fault::Hang)];
+    let hangs = |board: &Board| board.has_begun(Step::StopAcquisition);
+    // The call that hangs belongs to the close, or to a stop from before.
+    for stop_first in [false, true] {
+        let bench = Bench::new();
+        let mut recorder = with_faults(&bench, hang());
+        let _pool = recorder.default_capture(&request(2));
+        while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+        recorder.raise_acknowledgement(FOREVER);
+        bench.wait_for_board("a high output", |board| board.acknowledgement_high);
+        if stop_first {
+            recorder.send(ToCameras::Stop(STOP));
+            bench.wait_for_board("the stop", hangs);
+        }
+        let begin = Instant::now();
+        recorder.send(ToCameras::Close);
+        bench.wait_for_board("a low output", |board| !board.acknowledgement_high);
+        // The process lowers it as well when it gives up, but that takes far longer.
+        assert!(begin.elapsed() < Duration::from_secs(3));
+        bench.wait_for_board("the call that hangs", hangs);
+        // Nothing raises it again.
+        recorder.raise_acknowledgement(FOREVER);
+        thread::sleep(Duration::from_millis(250));
+        assert!(!bench.board().acknowledgement_high);
+        assert!(recorder.process.try_wait().unwrap().is_none());
+    }
 }

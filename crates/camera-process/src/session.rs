@@ -109,9 +109,13 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
             Ok(Some(ToCameras::Start(request))) => Work::Start(request),
             Ok(Some(ToCameras::Stop(request))) => Work::Stop(request),
             Ok(Some(ToCameras::ReturnPool)) => Work::ReturnPool,
-            Ok(Some(ToCameras::Close)) => Work::Close,
+            Ok(Some(ToCameras::Close)) => {
+                // At once, whatever the main thread still has to do before.
+                let _ = shared.acknowledgement.send(Command::End);
+                Work::Close
+            }
             Ok(Some(ToCameras::PulseAcknowledgement { length })) => {
-                // Its thread ends only after a request to close.
+                // Its thread ends only after a request to close, and then no pulse follows.
                 let _ = shared.acknowledgement.send(Command::Pulse(length));
                 continue;
             }
@@ -355,13 +359,14 @@ impl<D: CameraDriver> Session<D> {
             State::Open(open) => open,
         };
         let outputs = &self.shared.outputs;
+        // First, because everything else can take long. A request to close has done this
+        // already.
+        let _ = self.shared.acknowledgement.send(Command::End);
         if let Some(capture) = &open.capture {
             capture.expect_images(false);
         }
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
         let acquisition = open.end_capture();
-        // Ends its thread, which can still raise the output until then.
-        let _ = self.shared.acknowledgement.send(Command::End);
         if let Some(thread) = self.acknowledgement.take() {
             let _ = thread.join();
         }
