@@ -31,7 +31,7 @@ const stage = new PlayerStage($('stage'), () => {
   // Images that are on their way can have the details already. If they fail, only
   // what is on the screen counts.
   const given = playhead.isLoading || change !== null ? requested : stage.shownReductions;
-  if (given && stage.reductions().some((needed, camera) => needed < given[camera])) refresh();
+  if (needsDetail(given)) refresh();
 });
 const playhead = new Playhead({
   draw: (frame, {order}) => stage.draw(frame, order),
@@ -69,6 +69,10 @@ function showLabel(label) {
   $('file').textContent = label ?? 'unknown';
 }
 
+function needsDetail(given) {
+  return given && stage.reductions().some((needed, camera) => needed < given[camera]);
+}
+
 /** Shows the same position with other adjustments or in another size. */
 function refresh() {
   if (change === null) {
@@ -87,6 +91,7 @@ function source(order) {
     order,
     count: positions.position_count,
     first,
+    needsDetail: () => needsDetail(stage.shownReductions),
     load(position, signal) {
       const reductions = requested = stage.reductions();
       const settings = JSON.stringify(adjustments());
