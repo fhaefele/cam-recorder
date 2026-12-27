@@ -3,6 +3,8 @@
 use crate::routes::Routes;
 use cam_recorder_web::{Request, Response};
 
+pub(crate) type Presentation = dyn Fn(&str, &str, Option<&str>, Option<&str>) -> bool + Send + Sync;
+
 type Handler = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
 
 /// Optional parts of the recorder's web server. The default serves Live alone.
@@ -11,6 +13,7 @@ pub struct Services {
     player: Option<Handler>,
     pub(crate) player_id: Option<String>,
     settings: Option<Handler>,
+    pub(crate) presentation: Option<Box<Presentation>>,
 }
 
 impl Services {
@@ -51,6 +54,20 @@ impl Services {
         }
         check(false)?;
         Ok(None)
+    }
+
+    /// Share the Live viewport across pages. Check every presentation edit
+    /// against the current controller, using the client, run, lease and
+    /// unclaimed epoch. Exactly one of the last two is present.
+    ///
+    /// The check runs under the preview board lock. It must not block or
+    /// call back into the preview.
+    pub fn presentation(
+        mut self,
+        allow: impl Fn(&str, &str, Option<&str>, Option<&str>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.presentation = Some(Box::new(allow));
+        self
     }
 
     /// The settings panel belongs to Live. Its handler answers only its own requests.
@@ -102,6 +119,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn live() -> (Started, Routes) {
+        live_with(None)
+    }
+
+    fn live_with(presentation: Option<Box<Presentation>>) -> (Started, Routes) {
         let cameras = [(1, 16, 8, 0), (2, 16, 8, 0)];
         let settings = settings(&cameras, PixelFormat::Mono8, 200, "max_width = 16");
         let ready = PreviewReady {
@@ -109,7 +130,7 @@ mod tests {
             run_directory: "/run".into(),
             ssh_forwarding: None,
         };
-        Preview::start_live(&settings, ready).unwrap()
+        Preview::start_live(&settings, ready, presentation).unwrap()
     }
 
     fn get(path: &str) -> Request {
@@ -220,6 +241,182 @@ mod tests {
         serde_json::from_slice(&rest[..u32::from_be_bytes(*length) as usize]).unwrap()
     }
 
+    fn controlled() -> (Services, Started, Routes) {
+        let mut services = Services::default().presentation(|client, run, lease, epoch| {
+            run == "run"
+                && ((client == "owner" && lease == Some("current"))
+                    || (client == "visitor" && epoch == Some("7")))
+        });
+        let (started, live) = live_with(services.presentation.take());
+        (services, started, live)
+    }
+
+    fn state(services: &Services, live: &Routes) -> Value {
+        let response = services.answer(live, &get("/api/state"));
+        serde_json::from_slice(&response.body()).unwrap()
+    }
+
+    #[test]
+    fn presentation_requires_current_authority_for_all_four_edits() {
+        let (services, _started, live) = controlled();
+        let initial = state(&services, &live);
+        let session = initial["session"].as_str().unwrap();
+        let owner = [("client", "owner"), ("run", "run"), ("lease", "current")];
+        let visitor = [
+            ("client", "visitor"),
+            ("run", "run"),
+            ("unclaimed_epoch", "7"),
+        ];
+        let identity = [("generation", "1"), ("session", session)];
+        for (path, fields) in [
+            (
+                "/api/display",
+                vec![("camera", "camera1"), ("settings", r#"{"edges":true}"#)],
+            ),
+            (
+                "/api/bandwidth",
+                vec![("revision", "1"), ("enabled", "true")],
+            ),
+            (
+                "/api/focus",
+                vec![
+                    ("revision", "0"),
+                    ("camera", "camera1"),
+                    ("enabled", "true"),
+                    ("region", "0,0,16,8"),
+                    ("reset", "true"),
+                ],
+            ),
+            (
+                "/api/viewport",
+                vec![
+                    ("revision", "1"),
+                    ("camera", "camera2"),
+                    ("mode", "fit"),
+                    ("scale", "1"),
+                ],
+            ),
+        ] {
+            let post = |target: &[(&str, &str)], credentials: &[(&str, &str)]| {
+                let request = Request {
+                    method: Method::Post,
+                    query: fields
+                        .iter()
+                        .chain(target)
+                        .chain(credentials)
+                        .copied()
+                        .collect(),
+                    ..get(path)
+                };
+                services.answer(&live, &request).status()
+            };
+            let before = state(&services, &live);
+            assert_eq!(post(&identity[1..], &owner), 422, "{path}");
+            assert_eq!(post(&identity[..1], &owner), 422, "{path}");
+            assert_eq!(
+                post(&[("generation", "2"), ("session", session)], &owner),
+                422,
+                "{path}"
+            );
+            assert_eq!(post(&identity, &owner[..2]), 422, "{path}");
+            let mut denied = owner;
+            denied[2].1 = "stale";
+            assert_eq!(post(&identity, &denied), 422, "{path}");
+            assert_eq!(
+                post(&identity, &[owner[0], owner[1], owner[2], visitor[2]]),
+                422,
+                "{path}"
+            );
+            assert_eq!(state(&services, &live), before, "{path}");
+            let allowed = if path == "/api/focus" {
+                &visitor
+            } else {
+                &owner
+            };
+            assert_eq!(post(&identity, allowed), 200, "{path}");
+        }
+    }
+
+    #[test]
+    fn viewport_follows_the_selected_stored_pixels_across_pages_until_restart() {
+        let (services, mut started, live) = controlled();
+        let first = state(&services, &live);
+        let session = first["session"].as_str().unwrap();
+        let initial =
+            json!({"revision":1, "camera":"camera1", "mode":"fit", "scale":1.0, "region":null});
+        assert_eq!(first["viewport"], initial);
+        let post = |scale, region| {
+            let request = Request {
+                method: Method::Post,
+                query: [
+                    ("session", session),
+                    ("generation", "1"),
+                    ("client", "owner"),
+                    ("run", "run"),
+                    ("lease", "current"),
+                    ("revision", "1"),
+                    ("camera", "camera2"),
+                    ("mode", "native"),
+                    ("scale", scale),
+                    ("region", region),
+                ]
+                .into_iter()
+                .collect(),
+                ..get("/api/viewport")
+            };
+            services.answer(&live, &request)
+        };
+        let crop = "4,2,8,4";
+        for scale in ["0", "0.5", "17", "NaN", "inf"] {
+            assert_eq!(post(scale, crop).status(), 422);
+        }
+        assert_eq!(post("1", "4,2,13,4").status(), 422);
+        let answer: Value = serde_json::from_str(&text(post("2", crop))).unwrap();
+        let selected = json!({"revision":2,"camera":"camera2","mode":"native","scale":2.0,
+            "region":{"x":4,"y":2,"width":8,"height":4}});
+        assert_eq!(answer["viewport"], selected);
+        assert_eq!(post("1", crop).status(), 422);
+        let current = state(&services, &live);
+        assert_eq!(current["viewport"], selected);
+        assert_eq!(current["version"], answer["version"]);
+
+        let cameras = [(1, 16, 8, 0), (2, 16, 8, 0)];
+        let settings = settings(&cameras, PixelFormat::Mono8, 200, "max_width = 16");
+        let source = Cameras::new(&settings, 1);
+        let group = source.group(|_, x, _| x as u16).unwrap();
+        for (client, wish) in [("owner", "camera1:0,0,4,4"), ("reader", "invalid")] {
+            let request = Request {
+                query: [
+                    ("session", session),
+                    ("generation", "1"),
+                    ("client", client),
+                    ("crop", wish),
+                ]
+                .into_iter()
+                .collect(),
+                ..get("/api/live")
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                started.feed.offer(&group);
+                let packet = header(&services.answer(&live, &request));
+                assert_eq!(packet["viewport"], selected);
+                assert_eq!(packet["state"]["viewport"], selected);
+                if packet["number"].is_number() {
+                    assert_eq!(packet["cameras"][0]["region"]["width"], 16);
+                    assert_eq!(packet["cameras"][1]["region"], selected["region"]);
+                    assert_eq!(packet["cameras"][1]["step"], 1);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "missing images: {packet}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        started.preview.restart();
+        assert_eq!(post("2", crop).status(), 422);
+        assert_eq!(state(&services, &live)["viewport"], initial);
+    }
+
     #[test]
     fn one_session_replaces_its_cameras_and_shows_only_new_pixels() {
         let (mut started, live) = live();
@@ -227,6 +424,8 @@ mod tests {
         let answer = |request| services.answer(&live, &request);
         let state = || serde_json::from_slice::<Value>(&answer(get("/api/state")).body()).unwrap();
         let first = state();
+        assert!(first.get("viewport").is_none());
+        assert_eq!(answer(get("/api/viewport")).status(), 404);
         let session = first["session"].as_str().unwrap();
         let display = |generation| Request {
             method: Method::Post,
