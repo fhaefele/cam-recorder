@@ -176,6 +176,7 @@ fn check_camera_order(camera: &Camera, is_valid: bool, evidence: Option<&[Object
         Some(ids) if source != PYLON_IMAGE_NUMBER => ids,
         _ => return Ok(()),
     };
+    counter.check_range(ids)?;
     if is_valid {
         return counter.check_sequence(ids);
     }
@@ -322,10 +323,16 @@ impl Counter {
         !self.wraps || i128::from(id) < CXP_TAGS
     }
 
-    fn check_sequence(&self, ids: &[u64]) -> Result<()> {
-        if !ids.iter().all(|&id| self.has(id)) {
-            return Err("CXP source tag outside 16-bit range".into());
+    fn check_range(&self, ids: &[u64]) -> Result<()> {
+        if ids.iter().all(|&id| self.has(id)) {
+            Ok(())
+        } else {
+            Err("CXP source tag outside 16-bit range".into())
         }
+    }
+
+    fn check_sequence(&self, ids: &[u64]) -> Result<()> {
+        self.check_range(ids)?;
         let consecutive = |pair: &[u64]| self.step(pair[0], pair[1]) == Some(1);
         if !ids.windows(2).all(consecutive) {
             return Err("frame identifier sequence contradicts ordinal positions".into());
@@ -369,9 +376,8 @@ fn place_camera<'a>(
     evidence: impl Iterator<Item = &'a Object>,
 ) -> Result<Placed> {
     let ids = frame_ids(camera)?;
-    if !counter.has(counter.boundary) || !ids.iter().all(|&id| counter.has(id)) {
-        return Err("CXP source tag outside 16-bit range".into());
-    }
+    counter.check_range(&[counter.boundary])?;
+    counter.check_range(ids)?;
     let images: Vec<_> = ids.iter().map(|&id| counter.position(id)).collect();
     if images.iter().any(|position| position.abs() > MAX_POSITIONS) {
         return Err("frame gap exceeds bounded timeline".into());
@@ -641,6 +647,17 @@ mod tests {
         ] {
             let result = check(CXP_SOURCE_TAG, &[65534, 1], evidence);
             assert_eq!(result, Err(JUMP.into()));
+        }
+    }
+
+    /// The next tag after 501 is 502, and this has the same lower 16 bits.
+    #[test]
+    fn no_source_tag_has_more_than_16_bits_whatever_was_lost() {
+        let ids = [501, 65536 + 502];
+        for (valid, evidence) in [(true, json!([])), (false, json!([lost(1, 1502)]))] {
+            let contents = recording(CXP_SOURCE_TAG, valid, &[&ids], evidence);
+            let problem = "CXP source tag outside 16-bit range";
+            assert_eq!(first_order(&contents), Err(problem.into()));
         }
     }
 
