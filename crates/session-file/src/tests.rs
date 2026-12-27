@@ -1224,6 +1224,47 @@ fn every_message_says_what_happened_and_what_to_do() {
 }
 
 #[test]
+fn a_full_disk_names_the_session_path_and_leaves_the_original_intact() {
+    let rig = Rig::new(SESSION);
+    let link = rig.root.join("current.toml");
+    symlink("session.toml", &link).unwrap();
+    let file = SessionFile::read(&link).unwrap();
+    let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+    let full = || std::io::Error::from_raw_os_error(libc::ENOSPC);
+
+    // A filesystem can run out of space flushing data or replacing the name.
+    for on_rename in [false, true] {
+        let error = file
+            .save_with(
+                &applied,
+                at(),
+                |new| {
+                    if on_rename {
+                        new.sync_all()
+                    } else {
+                        Err(full())
+                    }
+                },
+                || assert!(on_rename),
+                |_, _| Err(full()),
+            )
+            .unwrap_err();
+        assert!(matches!(error.problem, SaveProblem::Write(_)), "{error:?}");
+        assert!(error.problem.is_file_as_known());
+        let message = error.to_string();
+        assert!(
+            message.starts_with(&format!("{}: ", link.display())),
+            "{message}"
+        );
+        assert!(message.contains(&full().to_string()), "{message}");
+        assert!(!message.contains(".session.toml."), "{message}");
+        assert_eq!(rig.content(), SESSION);
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("session.toml"));
+        assert_eq!(names(&rig.root), ["current.toml", "session.toml"]);
+    }
+}
+
+#[test]
 fn a_directory_without_the_right_to_write_is_named_without_a_temporary_file() {
     let rig = Rig::new(SESSION);
     let file = rig.file();
