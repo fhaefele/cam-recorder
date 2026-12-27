@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cam_recorder_config::{DeclaredSession, LoadError, Session};
+use cam_recorder_config::{LoadError, Session};
 use cam_recorder_model::CameraName;
 
 use crate::{SaveProblem, SessionFile, save::other_file};
@@ -86,16 +86,9 @@ impl SessionFile {
         if let Err(SaveProblem::OtherFile(now)) = self.check_path() {
             return Err(other_file(now));
         }
-        let mut now = Self::read(&self.loaded.opened).map_err(ReloadError::Load)?;
+        let now: Self = self.loaded.load_again().map_err(ReloadError::Load)?.into();
         if now.path() != self.path() {
             return Err(other_file(Some(now.loaded.path)));
-        }
-        let declared = |file: &Self| DeclaredSession::parse(&file.loaded.source).ok();
-        if let (Some(before), Some(after)) = (declared(self), declared(&now))
-            && before.directory() == after.directory()
-            && let Ok(session) = after.with_directory(self.session().directory())
-        {
-            now.loaded.session = session;
         }
         match fixed_changes(self.path(), self.session(), now.session()) {
             None => Ok(now),

@@ -111,7 +111,9 @@ fn full_disk() {
     let result = file.save(&applied, SystemTime::now());
     setrlimit(Resource::Fsize, before).unwrap();
 
-    let problem = result.unwrap_err().problem;
+    let error = result.unwrap_err();
+    assert!(!error.to_string().contains(".session.toml."), "{error}");
+    let problem = error.problem;
     assert!(matches!(problem, SaveProblem::Write(_)), "{problem:?}");
     assert_eq!(fs::read_to_string(&path).unwrap(), SESSION);
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);

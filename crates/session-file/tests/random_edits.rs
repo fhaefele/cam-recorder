@@ -9,7 +9,7 @@ use cam_recorder_config::{AppliedSession, TunedValues};
 use cam_recorder_model::PixelFormat;
 use cam_recorder_session_file::SessionFile;
 use proptest::{prelude::*, sample::select};
-use support::applied;
+use support::{applied, applied_with_pulse};
 
 /// The layout of one table.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -281,6 +281,79 @@ proptest! {
             }
             file = next;
         }
+    }
+}
+
+/// A time in us close to the period of one of these rates.
+fn close_to_a_period(rates: [f64; 2], random: u8) -> f64 {
+    let period = 1e6 / rates[usize::from(random % 2)];
+    match random / 2 % 4 {
+        0 => period,
+        1 => period.next_down(),
+        2 => period.next_up(),
+        _ => period / 2.0,
+    }
+}
+
+proptest! {
+    /// The board reports a rate that is almost the one in the file, and all times are
+    /// close to their limit.
+    #[test]
+    fn a_saved_file_breaks_no_limit_that_the_cameras_met(
+        rate in prop_oneof![1.0..900.0_f64, (1..900_u32).prop_map(f64::from)],
+        noise in prop_oneof![-0.99e-9..0.99e-9_f64, -1e-15..1e-15_f64, 1.01e-9..2e-9_f64],
+        exposures in any::<[u8; 2]>(),
+        pulse in any::<u8>(),
+        old_exposures in any::<bool>(),
+    ) {
+        let reported = rate * (1.0 + noise);
+        let rates = [rate, reported];
+        let times = exposures.map(|random| close_to_a_period(rates, random));
+        let old = if old_exposures { times } else { [2000.0, 2000.0] };
+        let text = format!(
+            "schema_version = 2\n[hardware]\nboard_serial = \"b\"\nframe_rate_hz = {rate:?}\n\
+             pulse_width_us = 4\n[recording]\ndirectory = \"data\"\n\
+             pre_trigger_frames = \"0.5 s\"\npost_trigger_frames = 7\n\
+             [camera]\nroi = [0, 0, 128, 64]\n\
+             [camera1]\nhardware_id = \"cam-1\"\nexposure_time_us = {:?}\n\
+             [camera2]\nhardware_id = \"cam-2\"\nexposure_time_us = {:?}\n",
+            old[0], old[1],
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.toml");
+        fs::write(&path, &text).unwrap();
+        let file = SessionFile::read(&path).unwrap();
+        let pulse = close_to_a_period(rates, pulse);
+        let applied = applied_with_pulse(file.session(), pulse, |values| {
+            values.frame_rate_hz = reported;
+            for (camera, time) in values.cameras.values_mut().zip(times) {
+                camera.exposure_time_us = time;
+            }
+        });
+
+        let saved = file.save(&applied, SystemTime::now()).unwrap().file;
+        let read = SessionFile::read(&path).unwrap();
+        prop_assert_eq!(&read, &saved);
+        prop_assert!(read.has(&applied));
+        let broken = |settings: &cam_recorder_config::Settings| -> Vec<String> {
+            let errors = settings.timing_errors();
+            errors.iter().map(|error| error.field().to_owned()).collect()
+        };
+        let allowed = broken(applied.settings());
+        let found = broken(read.session().settings());
+        prop_assert!(found.iter().all(|field| allowed.contains(field)), "{:?}", found);
+
+        // The rate is written only if it is needed.
+        let mut with_old_rate = applied.settings().clone();
+        with_old_rate.hardware.frame_rate_hz = rate;
+        let is_kept = read.session().settings().hardware.frame_rate_hz == rate;
+        if noise < 1e-9 && broken(&with_old_rate).iter().all(|field| allowed.contains(field)) {
+            prop_assert!(is_kept);
+        } else {
+            prop_assert_eq!(is_kept, rate == reported);
+        }
+        let window = read.session().settings().recording.window;
+        prop_assert_eq!(window, applied.settings().recording.window);
     }
 }
 

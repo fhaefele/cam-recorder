@@ -48,11 +48,26 @@ pub struct LoadedSession {
 /// undone again within the load. The other replaces a directory by one with a
 /// hard link to the same file, and then the result equals a load just before it.
 pub fn load(path: &Path) -> Result<LoadedSession, LoadError> {
-    load_then(path, || ())
+    load_then(path, None, || ())
+}
+
+impl LoadedSession {
+    /// Reads the file again while the session runs.
+    ///
+    /// The session keeps the recording directory that it found at the start, unless the
+    /// file names another one now. Links in its path are not followed again, so they can
+    /// lead elsewhere or be broken.
+    pub fn load_again(&self) -> Result<Self, LoadError> {
+        load_then(&self.opened, Some(self), || ())
+    }
 }
 
 /// Loads a session and runs `before_check` just before the check for changes.
-fn load_then(path: &Path, before_check: impl FnOnce()) -> Result<LoadedSession, LoadError> {
+fn load_then(
+    path: &Path,
+    running: Option<&LoadedSession>,
+    before_check: impl FnOnce(),
+) -> Result<LoadedSession, LoadError> {
     let fail = |path: &Path, problem| LoadError {
         path: path.to_owned(),
         problem,
@@ -62,7 +77,7 @@ fn load_then(path: &Path, before_check: impl FnOnce()) -> Result<LoadedSession, 
         .map_err(|error| fail(path, error.into()))?;
     let opened = path::absolute(path).map_err(|error| fail(path, error.into()))?;
     let (file, before) = open_regular(&resolved).map_err(|problem| fail(&resolved, problem))?;
-    let loaded = read_session(&resolved, opened, file, &before);
+    let loaded = read_session(&resolved, opened, file, &before, running);
     before_check();
     // This comes last and also decides about errors, because a file in the
     // middle of an edit can have any mistake.
@@ -81,6 +96,7 @@ fn read_session(
     opened: PathBuf,
     file: File,
     before: &Metadata,
+    running: Option<&LoadedSession>,
 ) -> Result<LoadedSession, LoadProblem> {
     let mut source = Vec::new();
     file.take(MAX_DOCUMENT_BYTES as u64 + 1)
@@ -90,9 +106,19 @@ fn read_session(
         parse::check_size(size.max(source.len()))?;
     }
     let declared = DeclaredSession::parse(&source)?;
-    let base = path.parent().unwrap_or(Path::new("/"));
-    let directory = real_path(&base.join(declared.directory()))
-        .map_err(|error| ConfigError::new("recording.directory", error))?;
+    let found_before = running.filter(|running| {
+        let before = DeclaredSession::parse(&running.source);
+        running.path == path
+            && before.is_ok_and(|before| before.directory() == declared.directory())
+    });
+    let directory = match found_before {
+        Some(running) => running.session.directory().to_owned(),
+        None => {
+            let base = path.parent().unwrap_or(Path::new("/"));
+            real_path(&base.join(declared.directory()))
+                .map_err(|error| ConfigError::new("recording.directory", error))?
+        }
+    };
     Ok(LoadedSession {
         path: path.to_owned(),
         opened,
@@ -308,7 +334,7 @@ mod tests {
 
     /// Loads through the link while `change` happens before the final check.
     fn load_during(files: &Files, change: impl FnOnce(&Files)) -> Result<PathBuf, LoadProblem> {
-        load_then(&files.current, || change(files))
+        load_then(&files.current, None, || change(files))
             .map(|loaded| loaded.session.directory().to_owned())
             .map_err(|error| error.problem)
     }

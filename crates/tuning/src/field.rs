@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, fmt, str::FromStr};
 
-use cam_recorder_config::{Session, TunedValues, is_same_frame_rate};
+use cam_recorder_config::{Session, TunedValues};
 use cam_recorder_model::CameraName;
 
 /// One tunable setting. Its text is the key in the session file, such as
@@ -112,13 +112,12 @@ impl FromStr for Field {
 }
 
 /// The settings that differ between two states of one session. The noise of a frame
-/// rate that was read back is no difference.
+/// rate that was read back is no difference, unless it decides about a timing limit.
 ///
 /// A changed [`Field::PixelFormat`] concerns every camera. The orientation and the
 /// frames of a recording change nothing in a camera.
 pub fn changes(before: &Session, after: &Session) -> BTreeSet<Field> {
-    let rate = |session: &Session| session.settings().hardware.frame_rate_hz;
-    let is_same_rate = is_same_frame_rate(rate(before), rate(after));
+    let is_same_rate = after.can_have_frame_rate(before.settings().hardware.frame_rate_hz);
     let (before, after) = (before.tables(), after.tables());
     Field::all()
         .filter(|field| {

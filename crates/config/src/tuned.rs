@@ -96,7 +96,10 @@ impl Session {
             parse::checked_frame_rate("hardware.frame_rate_hz", &rate),
             &mut errors,
         );
-        keep(&mut settings.recording.window, window(values), &mut errors);
+        match window(values) {
+            Ok(window) => settings.recording.window = window,
+            Err(found) => errors.extend(found),
+        }
 
         for (name, camera) in &mut settings.cameras {
             let tuned = &values.cameras[name];
@@ -157,15 +160,17 @@ fn keep<T>(setting: &mut T, checked: Result<T, ConfigError>, errors: &mut Vec<Co
     }
 }
 
-fn window(values: &TunedValues) -> Result<SegmentWindow, ConfigError> {
+fn window(values: &TunedValues) -> Result<SegmentWindow, Vec<ConfigError>> {
     let frames = |key: &str, frames, least| {
         IntegerLimits::at_least(least, "frames")
             .check(&format!("recording.{key}"), &integer(frames))
     };
-    parse::checked_window(
-        frames("pre_trigger_frames", values.pre_trigger_frames, 0)?,
-        frames("post_trigger_frames", values.post_trigger_frames, 1)?,
-    )
+    let pre = frames("pre_trigger_frames", values.pre_trigger_frames, 0);
+    let post = frames("post_trigger_frames", values.post_trigger_frames, 1);
+    match (pre, post) {
+        (Ok(pre), Ok(post)) => parse::checked_window(pre, post).map_err(|error| vec![error]),
+        (pre, post) => Err(pre.err().into_iter().chain(post.err()).collect()),
+    }
 }
 
 fn orientation(path: &str, degrees: f64) -> Result<Orientation, ConfigError> {

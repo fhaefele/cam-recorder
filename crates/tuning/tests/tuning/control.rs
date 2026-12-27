@@ -829,6 +829,17 @@ fn the_noise_of_the_board_is_no_change() {
     // Such as after a reload, or in the list of rounded values.
     assert!(changes(&requested, &tuning.current().applied).is_empty());
     assert!(!status.has_unsaved_changes && !status.has_unapplied_changes);
+
+    // An exposure of 10000 us fits only into the period of the slower rate.
+    let with_rate = |rate| {
+        let values = changed(|values| {
+            values.frame_rate_hz = rate;
+            camera(values, Camera2).exposure_time_us = 10_000.0;
+        });
+        session().with_tuned_values(&values).unwrap()
+    };
+    let found = changes(&with_rate(100.0), &with_rate(99.999_999_95));
+    assert_eq!(found, [Field::FrameRate].into());
 }
 
 fn send_claim(

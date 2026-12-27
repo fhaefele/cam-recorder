@@ -12,9 +12,10 @@
 //! them share goes to `[camera]`, any other one to its camera. So a line of a camera
 //! whose own value is the same can move, too.
 //!
-//! Comments, order, units and line breaks stay. Where a value moved away from a
-//! comment, a comment with the old line stays. The comment of a common value also stays
-//! with the old line if a camera keeps that value.
+//! Comments, order and line breaks stay, and so does the unit of a value that does not
+//! change. Where a value moved away from a comment, a comment with the old line stays.
+//! The comment of a common value also stays with the old line if a camera keeps that
+//! value.
 //!
 //! A window that is written as a duration becomes a number of frames if the frame rate
 //! changes, because it would mean another number then.
@@ -28,6 +29,10 @@
 //! be written, and one whose owner, rights or attributes the new file could not have.
 //! The file is replaced in one step after the new one was written, synced and read
 //! again. So there is always a complete file, also after a crash or on a full disk.
+//!
+//! A network file system can replace the file and still report an error. Then the save
+//! looks at the file: with the new content it is saved, with the old one it is not. If
+//! it has neither, the operator is told to look at it.
 //!
 //! # Links
 //!
@@ -58,9 +63,14 @@
 //!   by another program between these two steps, which follow each other at once, is
 //!   lost. The same holds for an editor that opened the file before the save and writes
 //!   into it afterwards: it writes into the old file, which has no name any more.
-//! - If the program is killed while it saves, the unfinished new file can stay next to
-//!   the session file, as `.session.toml.XXXXXX.tmp` for `session.toml`. Nothing reads
-//!   or removes it, and it can be deleted when no recorder is saving.
+//! - If the program is killed while it saves, or if the directory is renamed or loses its
+//!   rights at that moment, the unfinished new file can stay next to the session file,
+//!   as `.session.toml.XXXXXX.tmp` for `session.toml`. Nothing reads or removes it, and
+//!   it can be deleted when no recorder is saving.
+//! - The value of a camera that is written in braces stays there, also if it is the
+//!   common one now. A later edit of the common value does not reach this camera.
+//! - A comment inside of a common value is lost with that value if the value is none
+//!   that a camera could have. Such a value is allowed while no camera uses it.
 //! - A file with several names (hard links) gets its new content only under the name
 //!   that the session was read from.
 //! - An attribute that the file system does not list is not noticed.
