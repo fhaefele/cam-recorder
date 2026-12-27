@@ -1333,17 +1333,26 @@ fn the_group_with_a_fault_and_later_ones_still_show_a_contradiction() {
         .unwrap();
     ns.0 -= 500_000;
     let mut run = rig.begin();
-    for group in &groups[..=30] {
-        let _ = run.observe(group);
+    for group in &groups[..30] {
+        run.observe(group).unwrap();
     }
+    let fault = run.observe(&groups[30]).unwrap_err();
+    let missing = PairingFaultCause::MissingTimestamp { cameras: vec![1] };
+    assert_eq!(fault.cause, missing);
+    let _ = run.observe(&groups[31]);
+    // It is returned once, together with the fault, and kept.
+    let [early] = run.contradictions() else {
+        panic!("{:?}", run.contradictions());
+    };
     assert!(matches!(
-        run.contradictions(),
-        [Contradiction::FrameBeforePulse {
+        early,
+        Contradiction::FrameBeforePulse {
             camera: 0,
             group: 30,
             ..
-        }]
+        }
     ));
+    assert_eq!(run.contradiction(), Some(early));
 }
 
 /// Reads just before every pulse and once this long after the pulse that would have

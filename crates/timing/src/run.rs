@@ -140,6 +140,9 @@ pub struct ReceivedGroup {
 impl ReceivedGroup {
     /// The name of the group for [judging](PulseRun::judge) a segment with it, what the
     /// timestamps show, and a contradiction if this group is the first to show it.
+    ///
+    /// Look at the contradiction before you leave because of a fault. One group can show both,
+    /// and later calls do not return it again. [`PulseRun::contradiction`] keeps it.
     #[must_use = "a contradiction is only returned once"]
     pub fn into_parts(
         self,
