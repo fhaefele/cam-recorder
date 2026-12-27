@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use cam_recorder_budget::Budget;
 use cam_recorder_camera_protocol::{
     CaptureFault, FailedImage, FromCameras, ImageStatus, OpenRequest, Opened, RequestedCamera,
-    ToCameras,
 };
 use cam_recorder_camera_simulation::{Incident, Script, TRANSFER_ERROR};
 use cam_recorder_config::{DeclaredSession, Settings};
@@ -110,10 +109,10 @@ fn the_messages_have_what_the_budget_and_an_event_of_a_fault_need() {
     let pool = pool(request.slot_layout(&opened.applied).unwrap(), 6);
     recorder.hand_over(&pool);
     recorder.grant(&pool);
-    recorder.send(ToCameras::Start(START));
+    recorder.begin_capture(START);
     take_seven(&mut recorder, &pool);
     recorder.group(&pool);
-    let FromCameras::Fault(fault) = recorder.next() else {
+    let FromCameras::Fault(_, fault) = recorder.next() else {
         panic!("no fault");
     };
     let expected = ObservationFault {

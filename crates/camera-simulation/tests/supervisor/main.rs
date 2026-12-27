@@ -1471,15 +1471,19 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
             3 => FromCameras::AcknowledgementRaised(Err(switch_failure())),
             4 => FromCameras::AcknowledgementLowered(Err(switch_failure())),
             5 => FromCameras::Closed(Some(report.clone())),
-            6 => FromCameras::Counters(CounterReport {
-                at: time,
-                cameras: [].into(),
-            }),
+            6 => FromCameras::Counters(
+                1,
+                CounterReport {
+                    at: time,
+                    cameras: [].into(),
+                },
+            ),
             7 => FromCameras::InputPaused {
+                capture: 1,
                 from: time,
                 to: time,
             },
-            8 => FromCameras::Fault(failed().into()),
+            8 => FromCameras::Fault(1, failed().into()),
             _ => FromCameras::CleanedUp(report.clone()),
         };
         encode(message).unwrap()

@@ -107,7 +107,7 @@ fn only_the_answer_to_a_search_is_one() {
     let answer = bench.path("answer");
     let mut bytes = Hello::of_this_process().into_bytes().to_vec();
     let error = CameraError::Failed("nobody asked".to_owned());
-    bytes.extend(encode(FromCameras::InputFailed(error)).unwrap());
+    bytes.extend(encode(FromCameras::InputFailed(1, error)).unwrap());
     std::fs::write(&answer, bytes).unwrap();
     // It cannot be asked for a cleanup either.
     let program = shell("cat \"$0\" >&0", &answer);

@@ -10,9 +10,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    BoardFacts, BoundaryReading, CameraError, CaptureEnd, CaptureStart, CompletedGroup, Frame,
-    FrameFacts, FromCameras, Hello, MessageReader, MonotonicNanos, OpenRequest, Opened,
-    QuietBoundaries, ReleaseReport, ToCameras, encode, send_all,
+    BoardFacts, BoundaryReading, CameraError, CaptureEnd, CaptureStart, CompletedGroup,
+    CounterReport, Frame, FrameFacts, FromCameras, Hello, MessageReader, MonotonicNanos,
+    OpenRequest, Opened, QuietBoundaries, ReleaseReport, ToCameras, encode, send_all,
 };
 use cam_recorder_camera_supervisor::{CameraProgram, Event, Exit, Failure, Limits, Outputs};
 use cam_recorder_config::{CameraReadback, Readback};
@@ -179,7 +179,7 @@ fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &
     }
 
     if case != "before a start" {
-        assert!(matches!(next(), ToCameras::Start(_)));
+        assert!(matches!(next(), ToCameras::Start(1, _)));
     }
     let slot = pool.begin().unwrap();
     for image in slot.images().filter(|image| image.camera() == Camera1) {
@@ -196,30 +196,68 @@ fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &
     });
     let second = match case {
         "delivered" => Some((Camera2, delivered.clone())),
-        "missing" | "before a start" | "after the stop" => Some((Camera2, Frame::Missing)),
+        "missing"
+        | "before a start"
+        | "after the stop"
+        | "before the second answer"
+        | "after the second answer" => Some((Camera2, Frame::Missing)),
         "unknown" => Some((Camera3, Frame::Missing)),
         _ => None,
     };
-    let group = FromCameras::Group(CompletedGroup {
-        slot: slot.finish(),
-        frames: [(Camera1, delivered)].into_iter().chain(second).collect(),
-        finished: MonotonicNanos::now(),
-    });
-    if case == "after the stop" {
-        let started = FromCameras::Started(Ok(CaptureStart {
-            boundaries: boundaries(),
-            has_first_images: true,
-        }));
-        send_all(socket, &encode(started).unwrap()).unwrap();
+    let group = FromCameras::Group(
+        1,
+        CompletedGroup {
+            slot: slot.finish(),
+            frames: [(Camera1, delivered)].into_iter().chain(second).collect(),
+            finished: MonotonicNanos::now(),
+        },
+    );
+    let restart = matches!(
+        case,
+        "before the second answer" | "after the second answer" | "old counters"
+    );
+    if case == "after the stop" || restart {
+        let started = |id| {
+            FromCameras::Started(
+                id,
+                Ok(CaptureStart {
+                    boundaries: boundaries(),
+                    has_first_images: true,
+                }),
+            )
+        };
+        let send = |message| send_all(socket, &encode(message).unwrap()).unwrap();
+        send(started(1));
         assert!(matches!(next(), ToCameras::Stop(_)));
-        let stopped = FromCameras::Stopped(Ok(CaptureEnd {
-            triggers_stopped: Ok(()),
-            boundaries: boundaries(),
-            lost: BTreeMap::new(),
-            has_last_counters: true,
-            acquisition_stopped: Ok(()),
-        }));
-        send_all(socket, &encode(stopped).unwrap()).unwrap();
+        let stopped = FromCameras::Stopped(
+            1,
+            Ok(CaptureEnd {
+                triggers_stopped: Ok(()),
+                boundaries: boundaries(),
+                lost: BTreeMap::new(),
+                has_last_counters: true,
+                acquisition_stopped: Ok(()),
+            }),
+        );
+        send(stopped);
+        if restart {
+            // The grant is still valid, but the image was taken during capture 1.
+            assert!(matches!(next(), ToCameras::Start(2, _)));
+        }
+        // Late link errors of the first capture are legitimate even after that request.
+        send(FromCameras::LinkErrors(1, BTreeMap::new()));
+        if case == "after the second answer" {
+            send(started(2));
+        }
+        if case == "old counters" {
+            return send(FromCameras::Counters(
+                1,
+                CounterReport {
+                    at: MonotonicNanos::now(),
+                    cameras: BTreeMap::new(),
+                },
+            ));
+        }
     }
     send_all(socket, &encode(group).unwrap()).unwrap();
 }
@@ -310,25 +348,47 @@ fn frames_that_do_not_fit_the_images_are_a_wrong_message() {
 #[test]
 fn a_group_outside_of_a_capture_is_a_wrong_message() {
     let bench = Bench::new();
-    for case in ["before a start", "after the stop"] {
+    for case in [
+        "before a start",
+        "after the stop",
+        "before the second answer",
+        "after the second answer",
+        "old counters",
+    ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
         process.hand_over(pool(layout(), 2)).unwrap();
-        if case == "after the stop" {
+        if case != "before a start" {
             process.start_capture(START).unwrap();
             let started = next(&mut process).unwrap();
             assert!(matches!(started, Event::Started(Ok(_))));
             process.stop_capture(STOP).unwrap();
             let stopped = next(&mut process).unwrap();
             assert!(matches!(stopped, Event::Stopped(Ok(_))));
-            // The group arrives before the next request.
-            thread::sleep(Duration::from_millis(300));
+            if case == "after the stop" {
+                // The group arrives before the next request.
+                thread::sleep(Duration::from_millis(300));
+            }
             process.start_capture(START).unwrap();
+            let links = process
+                .next(Instant::now() + Duration::from_secs(5))
+                .unwrap();
+            assert!(
+                matches!(links, Some(Event::LinkErrors(_))),
+                "{case}: {links:?}"
+            );
+            if case == "after the second answer" {
+                assert!(matches!(next(&mut process), Ok(Event::Started(Ok(_)))));
+            }
         }
         let result = next(&mut process);
         let is_wrong =
             matches!(&result, Err(Failure::WrongMessage(text)) if text.contains("outside"));
         assert!(is_wrong, "{case}: {result:?}");
+        let end = process.finish();
+        assert_eq!(end.outputs, Outputs::Unknown);
+        assert!(end.events.is_empty());
+        assert_eq!(end.pool.unwrap().usage().free, 2);
     }
 }
 

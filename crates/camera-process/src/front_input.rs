@@ -17,10 +17,14 @@ const REPORTED_PAUSE: Duration = Duration::from_millis(10);
 /// sample of every level.
 pub fn watch(
     cameras: &impl Cameras,
+    capture: u64,
     stopped: impl Fn() -> bool,
     mut report: impl FnMut(FromCameras),
 ) {
-    let mut thinning = Thinning::default();
+    let mut thinning = Thinning {
+        capture,
+        ..Thinning::default()
+    };
     while !stopped() {
         let began = MonotonicNanos::now();
         match cameras.front_input() {
@@ -34,7 +38,7 @@ pub fn watch(
             }
             Err(error) => {
                 thinning.finish(&mut report);
-                return report(FromCameras::InputFailed(error));
+                return report(FromCameras::InputFailed(capture, error));
             }
         }
         thread::sleep(READ_INTERVAL);
@@ -68,6 +72,7 @@ impl Reading {
 /// does not add any.
 #[derive(Debug, Default)]
 struct Thinning {
+    capture: u64,
     last: Option<InputSample>,
     /// The latest sample that was not left out.
     kept: Option<InputSample>,
@@ -86,6 +91,7 @@ impl Thinning {
             if sample.at.since(last.at) >= REPORTED_PAUSE {
                 self.finish(&mut report);
                 report(FromCameras::InputPaused {
+                    capture: self.capture,
                     from: last.at,
                     to: sample.at,
                 });
@@ -113,7 +119,10 @@ impl Thinning {
 
     fn send(&mut self, now: MonotonicNanos, mut report: impl FnMut(FromCameras)) {
         if !self.batch.is_empty() {
-            report(FromCameras::Input(std::mem::take(&mut self.batch)));
+            report(FromCameras::Input(
+                self.capture,
+                std::mem::take(&mut self.batch),
+            ));
             self.sent_at = Some(now);
         }
     }
@@ -149,12 +158,12 @@ mod tests {
         let mut reports = Vec::new();
         let mut report = |message| {
             reports.push(match message {
-                FromCameras::Input(samples) => {
+                FromCameras::Input(_, samples) => {
                     let samples = samples.iter();
                     let samples = samples.map(|sample| (sample.at.0 / 1000, sample.high.into()));
                     Samples(samples.collect())
                 }
-                FromCameras::InputPaused { from, to } => Pause(from.0 / 1000, to.0 / 1000),
+                FromCameras::InputPaused { from, to, .. } => Pause(from.0 / 1000, to.0 / 1000),
                 other => panic!("unexpected {other:?}"),
             });
         };
