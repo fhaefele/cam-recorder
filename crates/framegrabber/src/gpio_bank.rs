@@ -40,7 +40,7 @@ const LIMITS: Limits = Limits {
     pause_after_crash: Duration::from_millis(100),
     pause: Duration::from_secs(1),
 };
-/// How long [`read`] can take.
+/// How long [`read`] may take when the board is opened for a recording.
 pub const LONGEST_READ: Duration = LIMITS.all;
 
 /// How the inputs and outputs of the front connector work.
@@ -70,8 +70,8 @@ impl fmt::Display for GpioBank {
     }
 }
 
-/// Reads the settings and changes nothing.
-pub fn read(board_index: u64) -> Result<GpioBank, CameraError> {
+/// Reads the settings within the time `longest` and changes nothing.
+pub fn read(board_index: u64, longest: Duration) -> Result<GpioBank, CameraError> {
     let path = find().ok_or_else(|| {
         CameraError::failed("cannot read the front GPIO settings: no gpioTool installation found")
     })?;
@@ -83,7 +83,11 @@ pub fn read(board_index: u64) -> Result<GpioBank, CameraError> {
         }
         command
     };
-    read_with(command, LIMITS).map_err(|error| {
+    let limits = Limits {
+        all: longest,
+        ..LIMITS
+    };
+    read_with(command, limits).map_err(|error| {
         let path = path.display();
         CameraError::failed(format_args!(
             "cannot read the front GPIO settings with {path}: {error}"

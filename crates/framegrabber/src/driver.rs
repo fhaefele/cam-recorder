@@ -1,6 +1,6 @@
 //! Opening the board, setting everything up, and giving it back.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use basler_framegrabber::{
     Camera, Error, OpenFailure as NotOpened, OutputState,
@@ -10,7 +10,7 @@ use basler_framegrabber::{
         SENSOR_READOUT_TIME, TRIGGER_STATE, TriggerState,
     },
 };
-use cam_recorder_camera_process::{CameraDriver, OpenFailure};
+use cam_recorder_camera_process::{CameraDriver, OpenFailure, SHORT_RUN_LIMIT};
 use cam_recorder_camera_protocol::{
     CameraError, CameraFacts, CameraLimits, Discovery, OpenRequest, Opened, ReleaseReport,
     RequestedCamera, driver_buffers,
@@ -30,6 +30,9 @@ use crate::{
 
 /// The part of an opening that the library does. With two cameras it takes about 2 s.
 const BOARD_AND_CAMERAS: Duration = Duration::from_secs(10);
+/// What a search or a cleanup keeps of its time to give the board back and to report. Without
+/// that the process would end itself, and the cameras that it has found would be lost.
+const GIVING_BACK: Duration = Duration::from_secs(2);
 const CAMERA_MODEL: &str = "a2A2448-210cm";
 /// The board that the library opens, as the number for the vendor's tool. A cleanup and a
 /// discovery have no settings that could name it.
@@ -71,8 +74,9 @@ impl<I: Installation> CameraDriver for Driver<I> {
         // the cameras.
         let index = request.front_gpio_board_index;
         let opened = self.installation.open(Some(&board), &serials);
-        let grabber = opened.map_err(|failure| self.not_opened(failure, index))?;
-        let bank = self.check_bank(index);
+        let grabber =
+            opened.map_err(|failure| self.not_opened(failure, index, gpio_bank::LONGEST_READ))?;
+        let bank = self.check_bank(index, gpio_bank::LONGEST_READ);
         let channels = Channels::new(&grabber, request);
         match self.set_up(&grabber, &channels, request, &bank) {
             Ok((opened, generator)) => {
@@ -89,16 +93,19 @@ impl<I: Installation> CameraDriver for Driver<I> {
     fn discover(self) -> Discovery {
         // Not knowing it is no reason to hide the cameras.
         let connection = self.installation.connection().ok();
+        let begin = Instant::now();
         match self.installation.open(None, &[]) {
             Ok(grabber) => {
-                let bank = self.check_bank(OPENED_BOARD);
+                // First, because the tool for the bank can take long.
+                let found = Ok(discovery::inventory(&grabber, connection));
+                let bank = self.check_bank(OPENED_BOARD, time_for_bank(begin));
                 Discovery {
-                    found: Ok(discovery::inventory(&grabber, connection)),
+                    found,
                     released: Some(give_back(grabber, &Channels::default(), bank)),
                 }
             }
             Err(failure) => {
-                let failure = self.not_opened(failure, OPENED_BOARD);
+                let failure = self.not_opened(failure, OPENED_BOARD, time_for_bank(begin));
                 Discovery {
                     found: Err(failure.error),
                     released: failure.released.map(|report| *report),
@@ -108,13 +115,14 @@ impl<I: Installation> CameraDriver for Driver<I> {
     }
 
     fn clean_up(self) -> ReleaseReport {
+        let begin = Instant::now();
         match self.installation.open(None, &[]) {
             Ok(grabber) => {
-                let bank = self.check_bank(OPENED_BOARD);
+                let bank = self.check_bank(OPENED_BOARD, time_for_bank(begin));
                 give_back(grabber, &Channels::default(), bank)
             }
             Err(failure) => {
-                let failure = self.not_opened(failure, OPENED_BOARD);
+                let failure = self.not_opened(failure, OPENED_BOARD, time_for_bank(begin));
                 let unknown = || Err(failure.error.clone());
                 failure.released.map_or_else(
                     || ReleaseReport {
@@ -229,8 +237,8 @@ impl<I: Installation> Driver<I> {
     }
 
     /// Fails unless an output that is set to ground is known to be low.
-    fn check_bank(&self, board_index: u64) -> Result<(), CameraError> {
-        let bank = self.installation.front_gpio_bank(board_index)?;
+    fn check_bank(&self, board_index: u64, longest: Duration) -> Result<(), CameraError> {
+        let bank = self.installation.front_gpio_bank(board_index, longest)?;
         if bank != GpioBank::REQUIRED {
             return Err(CameraError::failed(format_args!(
                 "front GPIO bank 0 must be configured {}; persistent gpioTool settings are {bank}",
@@ -241,17 +249,22 @@ impl<I: Installation> Driver<I> {
     }
 
     /// The library has given back what it could.
-    fn not_opened(&self, failure: NotOpened, board_index: u64) -> OpenFailure {
+    fn not_opened(&self, failure: NotOpened, board_index: u64, longest: Duration) -> OpenFailure {
         let mut failure = not_opened(failure);
         if let Some(report) = &mut failure.released
             && report.outputs_are_safe()
         {
-            let bank = self.check_bank(board_index);
+            let bank = self.check_bank(board_index, longest);
             report.triggers_stopped = bank.clone();
             report.acknowledgement_low = bank;
         }
         failure
     }
+}
+
+/// What is left for it in a search or a cleanup that began then.
+fn time_for_bank(begin: Instant) -> Duration {
+    (SHORT_RUN_LIMIT - GIVING_BACK).saturating_sub(begin.elapsed())
 }
 
 fn check_reference(grabber: &impl FrameGrabber, channels: &Channels) -> Result<(), CameraError> {

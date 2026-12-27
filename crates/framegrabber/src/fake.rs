@@ -5,7 +5,8 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     sync::{Arc, Mutex, MutexGuard},
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 use basler_framegrabber::{
@@ -42,6 +43,9 @@ pub struct State {
     pub cameras: Vec<Camera>,
     pub clock_hz: u64,
     pub bank: GpioBank,
+    /// The time that the last reading of it was given.
+    pub longest_bank_read: Duration,
+    pub opening_takes: Duration,
     /// `None` if the kernel does not tell it.
     pub connection: Option<BoardConnection>,
     pub open_error: Option<(Error, OutputState)>,
@@ -165,6 +169,8 @@ impl Fake {
             cameras: cameras.collect(),
             clock_hz: 1_000_000_000,
             bank: GpioBank::REQUIRED,
+            longest_bank_read: Duration::ZERO,
+            opening_takes: Duration::ZERO,
             connection: Some(BoardConnection {
                 current: PCIE_3_X8,
                 highest: PCIE_3_X8,
@@ -325,6 +331,7 @@ impl Installation for Fake {
     ) -> std::result::Result<Self, OpenFailure> {
         self.call(format!("open {board_serial:?} {cameras:?}"));
         let mut state = self.state();
+        thread::sleep(state.opening_takes);
         if let Some((error, outputs)) = state.open_error.clone() {
             return Err(OpenFailure { error, outputs });
         }
@@ -332,7 +339,12 @@ impl Installation for Fake {
         Ok(self.clone())
     }
 
-    fn front_gpio_bank(&self, board_index: u64) -> std::result::Result<GpioBank, CameraError> {
+    fn front_gpio_bank(
+        &self,
+        board_index: u64,
+        longest: Duration,
+    ) -> std::result::Result<GpioBank, CameraError> {
+        self.state().longest_bank_read = longest;
         match self.call(format!("front GPIO bank {board_index}")) {
             None => Ok(self.state().bank),
             Some(_) => Err(CameraError::failed("no GPIO bank")),

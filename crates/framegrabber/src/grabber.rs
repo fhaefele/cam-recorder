@@ -1,6 +1,9 @@
 //! What this program needs from the frame grabber. Tests put a fake in its place.
 
-use std::{io, time::Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use basler_framegrabber::{
     APPLET, Board, Camera, Count, Counter, Error, Frame, Image, OpenFailure, Parameter, Result,
@@ -27,8 +30,12 @@ pub trait Installation: Send + 'static {
     ) -> std::result::Result<Self::Grabber, OpenFailure>;
 
     /// The electrical settings of the front connector. The board keeps them, and only
-    /// a tool of the vendor can read them.
-    fn front_gpio_bank(&self, board_index: u64) -> std::result::Result<GpioBank, CameraError>;
+    /// a tool of the vendor can read them. After `longest` they are unknown.
+    fn front_gpio_bank(
+        &self,
+        board_index: u64,
+        longest: Duration,
+    ) -> std::result::Result<GpioBank, CameraError>;
 
     /// How the board is connected to the computer.
     fn connection(&self) -> io::Result<BoardConnection>;
@@ -92,8 +99,12 @@ impl Installation for InstalledBoard {
         Board::open(board_serial, cameras)
     }
 
-    fn front_gpio_bank(&self, board_index: u64) -> std::result::Result<GpioBank, CameraError> {
-        gpio_bank::read(board_index)
+    fn front_gpio_bank(
+        &self,
+        board_index: u64,
+        longest: Duration,
+    ) -> std::result::Result<GpioBank, CameraError> {
+        gpio_bank::read(board_index, longest)
     }
 
     fn connection(&self) -> io::Result<BoardConnection> {

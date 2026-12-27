@@ -1,12 +1,17 @@
 //! The program against a frame grabber without hardware.
 
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use basler_framegrabber::{
     Count, Counter, Error, Frame, OutputState, Value,
     parameter::{self as p, FrontOutput, Reading, TriggerState},
 };
-use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, OpenFailure};
+use cam_recorder_camera_process::{
+    CameraDriver, Cameras, CapturedImage, OpenFailure, SHORT_RUN_LIMIT,
+};
 use cam_recorder_camera_protocol::{
     BoardConnection, CameraCounters, CameraError, CameraState, CounterReading, CurrentSettings,
     Fact, ImageStatus, OpenRequest, Opened, PciLink, ReleaseReport, RequestedCamera, SettingRange,
@@ -742,6 +747,42 @@ fn a_cleanup_tries_every_step_and_reports_each() {
             number == 6,
         ];
         assert_eq!(failed, expected, "{}", calls[number]);
+    }
+}
+
+/// Both end themselves after [`SHORT_RUN_LIMIT`], whatever they have found until then. The
+/// tool that reads the bank can take longer.
+#[test]
+fn a_slow_reading_of_the_bank_leaves_a_search_and_a_cleanup_time_to_report() {
+    let works: [fn(Driver<Fake>); 2] = [
+        |driver| drop(driver.discover()),
+        |driver| drop(driver.clean_up()),
+    ];
+    for work in works {
+        for is_found in [true, false] {
+            let fake = installed();
+            let opening = Duration::from_millis(50);
+            fake.state().opening_takes = opening;
+            if !is_found {
+                let error = Error::AmbiguousCameras;
+                fake.state().open_error = Some((error, OutputState::Grounded));
+            }
+            work(Driver::new(fake.clone()));
+            let state = fake.state();
+            let longest = state.longest_bank_read;
+            assert!(longest > Duration::from_secs(2));
+            assert!(longest + opening + Duration::from_secs(1) < SHORT_RUN_LIMIT);
+            // All cameras are known before.
+            let bank = state
+                .calls
+                .iter()
+                .position(|call| call == "front GPIO bank 0");
+            let last_read = state
+                .calls
+                .iter()
+                .rposition(|call| call.starts_with("read"));
+            assert!(bank > last_read);
+        }
     }
 }
 
