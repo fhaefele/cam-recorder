@@ -73,8 +73,10 @@ impl Channels {
                  cameras. Run `cam-recorder self update --cameras` to build it with the SDK",
             ),
             Error::UnsupportedSdk { version } => CameraError::failed(format_args!(
-                "unsupported Framegrabber SDK {version}. Please install Framegrabber SDK 5.11 \
-                 and run `cam-recorder self update --cameras` to rebuild the camera program"
+                "unsupported Framegrabber SDK {version}. Please install Framegrabber SDK 5.11. \
+                 The updater uses the newest SDK by default, so remove any newer SDK or set \
+                 BASLER_FG_SDK_DIR to the absolute path of the 5.11 directory. Then run \
+                 `cam-recorder self update --cameras` to rebuild the camera program"
             )),
             Error::UnsupportedBoard { model } => CameraError::failed(format_args!(
                 "unsupported frame grabber {model}. Please use an imaWorx CXP-12 Quad"
