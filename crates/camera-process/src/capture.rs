@@ -778,6 +778,7 @@ impl<C: Cameras> Context<C> {
         let began = Instant::now();
         let mut deadline = None;
         for &camera in &self.names {
+            let asked = MonotonicNanos::now();
             let image = loop {
                 if self.ending() {
                     group.has_ended = true;
@@ -820,7 +821,8 @@ impl<C: Cameras> Context<C> {
             deadline = deadline.or_else(|| Some(Instant::now() + limit));
             let frame = match image {
                 Ok(Some((received, image))) => {
-                    let facts = image.facts().received_at(received);
+                    let waited = Duration::from_nanos(received.0.saturating_sub(asked.0));
+                    let facts = image.facts().received_at(received, waited);
                     group.images.insert(camera, image);
                     Frame::Delivered(facts)
                 }

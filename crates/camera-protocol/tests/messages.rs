@@ -123,6 +123,7 @@ fn from_cameras() -> Vec<FromCameras> {
         number: 5,
         transferred_ns: 6,
         received: MonotonicNanos(7),
+        waited: Duration::from_nanos(23),
         missing_before: 8,
         lost: 9,
     };
@@ -431,7 +432,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (13, 9_209_639_318_188_974_064, 16_503_622_539_034_495_611),
+        (13, 14_648_523_920_933_115_976, 1_780_839_984_262_061_836),
         "{structure}"
     );
 }

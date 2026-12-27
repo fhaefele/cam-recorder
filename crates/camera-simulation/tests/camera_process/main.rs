@@ -644,6 +644,37 @@ fn lost_images_are_counted_when_nobody_takes_them() {
     assert!(lost.number > 30);
 }
 
+/// The wait for a camera begins when the image of the one before is there.
+#[test]
+fn an_image_tells_how_long_the_process_waited_for_it() {
+    let late = Duration::from_millis(8);
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: vec![Incident::LateImage {
+            camera: Camera2,
+            pulse: 12,
+            by: late,
+        }],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    let mut before = recorder.group(&pool).0;
+    let mut longest = Duration::ZERO;
+    for _ in 0..15 {
+        let (group, _) = recorder.group(&pool);
+        let images = [Camera1, Camera2].map(|camera| facts(&group.frames[&camera]));
+        for (image, camera) in images.iter().zip([Camera1, Camera2]) {
+            let last = facts(&before.frames[&camera]).received.0;
+            assert!(image.waited <= Duration::from_nanos(image.received.0 - last));
+        }
+        let between = images[1].received.0 - images[0].received.0;
+        assert!(images[1].waited <= Duration::from_nanos(between));
+        longest = longest.max(images[1].waited);
+        before = group;
+    }
+    assert!(longest >= late / 2, "{longest:?}");
+}
+
 /// The driver has several groups when the request comes, and a slot is free only later. An
 /// answer between two of them would leave images from before the request for after it.
 #[test]

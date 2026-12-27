@@ -17,8 +17,6 @@ use crate::plan::Cameras;
 /// What the images of an acquisition were like until now.
 pub(crate) struct Deliveries {
     cadences: Vec<CameraCadence>,
-    /// When each camera delivered last.
-    received: Vec<Option<HostNanos>>,
     /// The last known number of each camera.
     pub numbers: Vec<Option<u64>>,
     /// Images of each camera, with those that cannot be used.
@@ -38,7 +36,6 @@ impl Deliveries {
         let cadence = |_| CameraCadence::new(cameras.rate, cameras.deadline);
         Self {
             cadences: (0..count).map(cadence).collect(),
-            received: vec![None; count],
             numbers: vec![None; count],
             counts: vec![0; count],
             losses: 0,
@@ -81,7 +78,6 @@ impl Deliveries {
             self.discarded[index] = facts.lost;
             self.numbers[index] = Some(facts.number);
             self.cadences[index].observe(facts.number, transferred, received);
-            let before = self.received[index].replace(received);
             newest = newest.max(Some(received));
             let frame = match group.images.camera_image(name) {
                 Some(image) => Ok(GoodFrame {
@@ -90,8 +86,8 @@ impl Deliveries {
                     received_ns: received,
                     image: CapturedImage {
                         image,
-                        acquisition_latency_ns: before
-                            .map_or(0, |before| received.0.saturating_sub(before.0)),
+                        acquisition_latency_ns: u64::try_from(facts.waited.as_nanos())
+                            .unwrap_or(u64::MAX),
                     },
                 }),
                 None => Err(FailedFrame {

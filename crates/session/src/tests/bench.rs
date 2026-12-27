@@ -28,7 +28,7 @@ use cam_recorder_requests::{
 use cam_recorder_run_report::RunReport;
 use cam_recorder_writer::{Publication, Written};
 
-use super::camera::{Cameras, MS, PERIOD, Trouble, picture};
+use super::camera::{Cameras, MS, PERIOD, Trouble, picture, waited};
 use crate::{
     Limits, Outcome, Plan, Revision,
     core::{Closed, Core, Effect},
@@ -484,6 +484,15 @@ impl Bench {
     }
 
     fn write(&mut self, job: WriteJob, fate: Fate) -> DiskAnswer {
+        for (index, camera) in job.segment.cameras().iter().enumerate() {
+            for frame in camera.frames.iter().flatten() {
+                let mut row = vec![0; frame.image.image.shape().row_bytes()];
+                frame.image.image.image().copy_rows(0..1, &mut row);
+                let pulse = row[1..9].try_into().unwrap();
+                let expected = waited(index, u64::from_le_bytes(pulse)).as_nanos();
+                assert_eq!(u128::from(frame.image.acquisition_latency_ns), expected);
+            }
+        }
         let (number, segment) = (job.number, job.segment.identity.clone());
         let result = match fate {
             Fate::Written => write(job),

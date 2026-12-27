@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     os::unix::net::UnixStream,
+    time::Duration,
 };
 
 use cam_recorder_camera_protocol::{
@@ -118,6 +119,11 @@ pub fn picture(camera: CameraName, pulse: u64, bytes: usize) -> Vec<u8> {
     let head = [camera as u8].into_iter().chain(pulse.to_le_bytes());
     let rest = (9..bytes as u64).map(|at| (pulse * 31 + at * 7 + camera as u64 * 101) as u8);
     head.chain(rest).collect()
+}
+
+/// How long the camera process waited for an image.
+pub fn waited(camera: usize, pulse: u64) -> Duration {
+    Duration::from_nanos(10_000 * camera as u64 + pulse)
 }
 
 struct Image {
@@ -504,6 +510,7 @@ impl Cameras {
                         number: image.number,
                         transferred_ns: image.transferred,
                         received: MonotonicNanos(image.received),
+                        waited: waited(camera, image.pulse),
                         missing_before: image.missing_before,
                         lost: image.lost,
                     })

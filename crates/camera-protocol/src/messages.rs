@@ -530,6 +530,10 @@ pub struct FrameFacts {
     /// This can be long after the transfer. If the group before had to wait for a slot, it is
     /// later by that time. So a late image alone does not show an unanswered pulse.
     pub received: MonotonicNanos,
+    /// How long the camera process waited for this image. It waits for one camera after the
+    /// other, so this does not contain the time for the others. It is short if the image was
+    /// there already.
+    pub waited: Duration,
     /// Images between the previous frame and this one that were not delivered.
     pub missing_before: u64,
     /// Images since the start that the driver discarded because all buffers were
@@ -897,6 +901,7 @@ wire_struct!(FrameFacts {
     number,
     transferred_ns,
     received,
+    waited,
     missing_before,
     lost,
 });
