@@ -222,3 +222,16 @@ fn a_slow_camera_connection_warns_even_when_the_rate_fits() {
         assert!(notes[0].contains(part), "{notes:?}");
     }
 }
+
+#[test]
+fn the_highest_rate_shown_is_never_below_a_rate_that_passed() {
+    let mut settings = session();
+    let found = inventory();
+    for (hz, fits) in [(212.611, true), (212.612, false)] {
+        settings.hardware.frame_rate_hz = hz;
+        let rate = comparison(&settings, &found, "camera1.data_rate_hz");
+        assert_eq!(rate.passed, fits);
+        let maximum = rate.actual["maximum"].as_f64().unwrap();
+        assert_eq!(maximum >= hz, fits, "{rate:?}");
+    }
+}

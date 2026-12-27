@@ -445,8 +445,13 @@ fn in_range(
 impl Comparison {
     /// Of a frame rate with the highest possible one.
     fn rate(name: &str, rate_hz: f64, highest_hz: f64) -> Self {
-        // Never more than possible.
-        let highest_hz = (highest_hz * 100.0).floor() / 100.0;
+        // Round down unless that would contradict a successful comparison.
+        let rounded = (highest_hz * 100.0).floor() / 100.0;
+        let highest_hz = if rounded < rate_hz && rate_hz <= highest_hz {
+            rate_hz
+        } else {
+            rounded
+        };
         Self {
             unit: Some("Hz"),
             ..Self::new(name, rate_hz, json!({"maximum": highest_hz}), true)
