@@ -153,6 +153,7 @@ dependencies = [
  "clap",
  "libc",
  "num-bigint",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
