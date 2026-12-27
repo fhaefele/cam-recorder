@@ -91,6 +91,8 @@ pub enum Incident {
     /// The camera counts this many errors of its connection for each pulse, and loses
     /// nothing.
     LinkErrors { camera: CameraName, per_pulse: u64 },
+    /// Reading the counter of the pulses takes so long while they come.
+    SlowPulseCount { by: Duration },
 }
 
 /// A call of the recorder's side to the cameras.
@@ -230,6 +232,7 @@ wire_enum!(Incident {
     10 => CorruptImage { camera, pulse },
     11 => NoPulseCount,
     12 => LinkErrors { camera, per_pulse },
+    13 => SlowPulseCount { by },
 });
 wire_enum!(Step {
     1 => Open,
