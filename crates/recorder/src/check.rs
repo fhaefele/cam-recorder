@@ -134,9 +134,11 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
         };
         Ok((report.outcome(), text, report.problem()))
     });
-    if arguments.verbose || !matches!(checked, Ok((Outcome::Ok, ..))) {
-        console::show_camera_output(&camera_output);
-    }
+    console::show_camera_output(
+        &camera_output,
+        arguments.verbose,
+        !matches!(checked, Ok((Outcome::Ok, ..))),
+    );
     match checked {
         Ok((outcome, text, None)) => console::report(outcome, &text),
         Ok((_, text, Some(failure))) => {

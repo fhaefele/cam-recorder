@@ -17,13 +17,18 @@ fn what_the_camera_library_prints_is_never_on_stdout() {
                 let output = run(scenario, &arguments);
                 let shown = format!("{scenario} {arguments:?}");
                 assert!(!text(&output.stdout).contains("NOTICE"), "{shown}");
-                let vendor_lines = "Camera program: NOTICE\\u{1b}[2J board 0 opened\n\
-                     Camera program: {\"event\": \"finished\"}\n";
-                let is_shown = text(&output.stderr).contains(vendor_lines);
-                // A successful report needs no explanation.
-                let expected =
-                    command == "record" || scenario == "no-driver" || form == ["--verbose"];
-                assert_eq!(is_shown, expected, "{shown}");
+                let errors = text(&output.stderr);
+                let verbose = form == ["--verbose"];
+                assert_eq!(
+                    errors.contains("Camera program: NOTICE"),
+                    verbose,
+                    "{shown}"
+                );
+                assert_eq!(
+                    errors.contains("Camera program: {"),
+                    verbose || scenario == "no-driver",
+                    "{shown}"
+                );
             }
         }
     }

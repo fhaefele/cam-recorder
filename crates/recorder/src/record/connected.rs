@@ -109,7 +109,10 @@ fn search(
             .ok_or_else(|| RecordError::new(RecordProblem::Interrupted, UNKNOWN_OUTPUTS))?,
     };
     let (supervisor, searched, output) = result?;
-    status.camera_output(&output);
+    status.camera_output(
+        &output,
+        searched.found.is_err() || searched.outputs.is_some(),
+    );
     let found = controls
         .check()
         .and_then(|()| searched.found.map_err(RecordError::from));
@@ -171,7 +174,7 @@ pub(crate) fn record(
         Err(mut error) => {
             let mut warning = None;
             if let Some(end) = supervisor.settle() {
-                log.status.camera_output(&end.output.text);
+                log.status.camera_output(&end.output.text, true);
                 warning = problem(end);
                 outputs = if end.outputs_are_safe() {
                     Outputs::Safe
@@ -281,11 +284,11 @@ fn capture(
             // An unanswered open can wait for the full driver timeout. Dropping
             // the process kills it and the supervisor starts a cleanup instead.
             if error.problem == RecordProblem::Interrupted {
-                log.status.camera_output(&process.output().text);
+                log.status.camera_output(&process.output().text, false);
             } else {
                 let end = process.finish();
                 *outputs = end.outputs;
-                log.end(&end);
+                log.end(&end, true);
             }
             return Err(error);
         }
@@ -301,7 +304,7 @@ fn capture(
         Err(error) => {
             let end = process.finish();
             *outputs = end.outputs;
-            log.end(&end);
+            log.end(&end, error.problem != RecordProblem::Interrupted);
             return Err(error);
         }
     };
@@ -344,9 +347,10 @@ fn capture(
             message: error_text(&error),
         }));
     }
-    log.end(&ended.process);
+    log.end(&ended.process, report.outcome.problem.is_some());
     if let Some(end) = cleanup {
-        log.status.camera_output(&end.output.text);
+        log.status
+            .camera_output(&end.output.text, !end.outputs_are_safe());
     }
     Ok(report)
 }

@@ -1311,7 +1311,7 @@ fn what_the_camera_program_prints_stays_out_of_the_event_stream() {
     let printed = "NOTICE\tboard 0\n{\"event\":\"finished\"}\n";
     for status in [RecordStatus::json, text_status] {
         let (output, errors) = show(status, |status| {
-            status.camera_output(printed);
+            status.camera_output(printed, true);
             show_all(status, &session_with(&[]));
             status.finished(Some(RUN), &[]);
         });
@@ -1320,10 +1320,7 @@ fn what_the_camera_program_prints_stays_out_of_the_event_stream() {
             usize::from(output.starts_with('{'))
         );
         assert!(!output.contains("NOTICE"));
-        assert_eq!(
-            errors,
-            "Camera program: NOTICE\\tboard 0\nCamera program: {\"event\":\"finished\"}\n"
-        );
+        assert_eq!(errors, "Camera program: {\"event\":\"finished\"}\n");
     }
 }
 
@@ -1358,7 +1355,7 @@ fn wrong_arguments_of_a_recording_are_a_final_event() {
 fn fail_after(status: &mut RecordStatus, lines: usize) {
     for number in 1..=lines {
         // Together they do not fit into a pipe.
-        status.camera_output(&format!("line {number} {}", "x".repeat(100)));
+        status.camera_output(&format!("line {number} {}", "x".repeat(100)), true);
     }
     let failure = Failure::new(Outcome::AcquisitionFailed, "Recording failed", "no cameras");
     status.failed(&failure);
@@ -1456,7 +1453,7 @@ fn camera_lines_leave_room_for_the_events_in_a_common_pipe() {
             .map(|end| StatusStream::new(File::from(std::os::fd::OwnedFd::from(end))));
         let mut status = RecordStatus::json(output, errors);
         for number in 0..5000 {
-            status.camera_output(&format!("line {number} {}", "x".repeat(100)));
+            status.camera_output(&format!("line {number} {}", "x".repeat(100)), true);
         }
         // Longer than the first line without room waits.
         std::thread::sleep(Duration::from_millis(300));
@@ -1484,7 +1481,7 @@ fn a_line_of_any_length_neither_delays_the_recording_nor_hides_the_failure() {
     let long = "\u{1b}".repeat(40_000_000);
     let (_, errors) = show(text_status, |status| {
         let started = std::time::Instant::now();
-        status.camera_output(&long);
+        status.camera_output(&long, true);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         let failure = Failure::new(Outcome::AcquisitionFailed, "Recording failed", "no cameras");
         status.failed(&failure);
@@ -1654,7 +1651,7 @@ fn the_last_event_says_that_stderr_was_lost() {
         // Only lines of the camera library are missing.
         let (text, output) = read_stream();
         let mut status = RecordStatus::json(output, StatusStream::new(full()));
-        status.camera_output("board 0 opened\n");
+        status.camera_output("board 0 opened\n", true);
         show_all(&mut status, &session_with(&["valid"]));
         status.finished(Some(RUN), &[clip(1)]);
         status.close();

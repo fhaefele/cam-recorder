@@ -413,8 +413,9 @@ impl RecordStatus {
     /// in the session log either, whose readers know every kind of line.
     ///
     /// If stderr is not read in time, these lines are left out first.
-    pub fn camera_output(&mut self, text: &str) {
-        let CameraLines { omitted, shown } = CameraLines::of(text);
+    pub fn camera_output(&mut self, text: &str, failed: bool) {
+        let verbose = matches!(&self.form, Form::Text(renderer) if renderer.verbose);
+        let CameraLines { omitted, shown } = CameraLines::of(text, verbose, failed);
         if omitted > 0 {
             self.errors.leave_out(omitted);
         }

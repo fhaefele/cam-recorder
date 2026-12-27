@@ -104,8 +104,12 @@ impl<'a> Log<'a> {
         self.status.event(event);
     }
 
-    pub fn end(&mut self, end: &End) {
-        self.status.camera_output(&end.output.text);
+    pub fn end(&mut self, end: &End, failed: bool) {
+        let failed = failed
+            || end.failure.is_some()
+            || end.exit != Exit::Reason(ExitReason::Finished)
+            || end.release.as_ref().is_some_and(|r| r.released.is_err());
+        self.status.camera_output(&end.output.text, failed);
         if let Some(release) = &end.release
             && let Err(error) = &release.released
         {

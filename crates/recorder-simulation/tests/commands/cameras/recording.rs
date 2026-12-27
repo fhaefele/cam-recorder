@@ -865,3 +865,32 @@ fn a_crash_while_opening_logs_the_state_after_cleanup() {
     );
     assert_ne!(rig.inspect()["outcome"], "complete");
 }
+
+#[test]
+fn the_camera_program_only_explains_the_step_that_failed() {
+    for fail in [false, true] {
+        let mut rig = Rig::recording();
+        rig.script.faults = vec![
+            PlannedFault::new(Step::Discover, Fault::Print(50)),
+            PlannedFault::new(Step::Open, Fault::Print(50)),
+        ];
+        if fail {
+            rig.script
+                .faults
+                .push(PlannedFault::new(Step::Open, Fault::Crash));
+        }
+        let child = rig.start();
+        if !fail {
+            wait_for(&rig.session, "trigger-eligibility");
+            signal(&child, Signal::INT);
+        }
+        rig.finish(child, if fail { 3 } else { 0 });
+        let errors = rig.output("stderr");
+        // Each process writes a line on stdout and one on stderr.
+        assert_eq!(
+            errors.matches("Camera program: vvv").count(),
+            if fail { 2 } else { 0 },
+            "{errors}"
+        );
+    }
+}
