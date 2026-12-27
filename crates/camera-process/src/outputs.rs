@@ -12,7 +12,7 @@ use cam_recorder_camera_protocol::{
 use crate::{
     Cameras,
     alarm::{Alarm, exit},
-    switch::{Lowering, Switch},
+    switch::Switch,
 };
 
 /// How often an output is switched off before the process gives up and ends.
@@ -61,35 +61,27 @@ struct State {
 #[derive(Debug, Default)]
 struct Line {
     switch: Switch,
-    /// Since when somebody wants it to be off, while it is not known to be.
-    wanted_off: Option<Instant>,
+    /// When each attempt to switch it off began that has not ended. One that succeeds says
+    /// nothing about a thread that hangs in another one.
+    attempts: Vec<Instant>,
 }
 
 impl Line {
-    /// It was read back as off.
-    fn set_off(&mut self) {
-        self.switch.set_off();
-        self.wanted_off = None;
+    fn begin_attempt(&mut self) -> Instant {
+        let began = Instant::now();
+        self.attempts.push(began);
+        began
     }
 
-    fn want_off(&mut self) {
-        if !self.switch.is_off() {
-            self.wanted_off.get_or_insert_with(Instant::now);
+    fn end_attempt(&mut self, began: Instant) {
+        if let Some(index) = self.attempts.iter().position(|&other| other == began) {
+            self.attempts.swap_remove(index);
         }
-    }
-
-    /// See [`Switch::lowered`].
-    fn lowered(&mut self, lowering: Lowering) -> bool {
-        let counts = self.switch.lowered(lowering);
-        if self.switch.is_off() {
-            self.wanted_off = None;
-        }
-        counts
     }
 
     fn is_overdue(&self) -> bool {
-        self.wanted_off
-            .is_some_and(|since| since.elapsed() > SWITCH_OFF_LIMIT)
+        let is_overdue = |began: &Instant| began.elapsed() > SWITCH_OFF_LIMIT;
+        self.attempts.iter().any(is_overdue)
     }
 }
 
@@ -141,8 +133,8 @@ impl State {
 
     /// Both were read back by the driver.
     fn set_both_off(&mut self) {
-        self.pulses.set_off();
-        self.acknowledgement.set_off();
+        self.pulses.switch.set_off();
+        self.acknowledgement.switch.set_off();
     }
 
     fn cameras(&self) -> Result<Arc<dyn Switches>, CameraError> {
@@ -257,7 +249,13 @@ impl Outputs {
     /// Switches an output off and reads that back. If this fails again and again or takes
     /// too long, the process ends.
     pub fn turn_off(&self, output: Output) -> Result<Switched, CameraError> {
-        self.state().line(output).want_off();
+        let began = self.state().line(output).begin_attempt();
+        let result = self.try_until_off(output);
+        self.state().line(output).end_attempt(began);
+        result
+    }
+
+    fn try_until_off(&self, output: Output) -> Result<Switched, CameraError> {
         let started = MonotonicNanos::now();
         let mut attempt = 1;
         loop {
@@ -282,7 +280,7 @@ impl Outputs {
             (state.cameras()?, state.line(output).switch.begin_lowering())
         };
         cameras.switch(output, false)?;
-        if self.state().line(output).lowered(lowering) {
+        if self.state().line(output).switch.lowered(lowering) {
             Ok(())
         } else {
             Err(CameraError::failed(
@@ -291,7 +289,8 @@ impl Outputs {
         }
     }
 
-    /// Whether an output should be off for too long already. Never blocks for long.
+    /// Whether a thread tries to switch an output off for too long already. Never blocks for
+    /// long.
     pub fn is_overdue(&self) -> bool {
         let state = self.state();
         state.pulses.is_overdue() || state.acknowledgement.is_overdue()

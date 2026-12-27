@@ -7,9 +7,10 @@ use std::{
 
 use cam_recorder_camera_process::{ENDING_LIMIT, SWITCH_OFF_LIMIT};
 use cam_recorder_camera_protocol::{
-    CameraError, ExitReason, FromCameras, ReleaseReport, ToCameras,
+    CameraError, ExitReason, FromCameras, ReleaseReport, StopCapture, ToCameras,
 };
 use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Script, Step};
+use cam_recorder_images::ImagePool;
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 
 use crate::{
@@ -329,6 +330,22 @@ fn every_pulse_is_lowered_once_and_by_its_own_end() {
     assert_eq!(acknowledgements, ["raised", "lowered"].repeat(3));
 }
 
+/// Without more slots the fault does not come before the start is answered.
+fn fault_after_the_start(recorder: &mut Recorder, pool: &ImagePool) {
+    let mut has_started = false;
+    loop {
+        match recorder.next() {
+            FromCameras::Fault(_) => return,
+            FromCameras::Started(Ok(_)) => has_started = true,
+            FromCameras::Group(group) => drop(accept(pool, group)),
+            other => panic!("unexpected {other:?}"),
+        }
+        if has_started {
+            recorder.grant(pool);
+        }
+    }
+}
+
 /// The recorder is healthy and in no hurry, so nothing else would ever end this.
 #[test]
 fn switching_off_that_hangs_ends_the_process_whoever_asked_for_it() {
@@ -354,19 +371,7 @@ fn switching_off_that_hangs_ends_the_process_whoever_asked_for_it() {
         ..bench.script()
     });
     let pool = recorder.capture(&request(2), 7, START);
-    // Without more slots the fault does not come before the start is answered.
-    let mut has_started = false;
-    loop {
-        match recorder.next() {
-            FromCameras::Fault(_) => break,
-            FromCameras::Started(Ok(_)) => has_started = true,
-            FromCameras::Group(group) => drop(accept(&pool, group)),
-            other => panic!("unexpected {other:?}"),
-        }
-        if has_started {
-            recorder.grant(&pool);
-        }
-    }
+    fault_after_the_start(&mut recorder, &pool);
     assert!(bench.board().pulses_running);
     end(&bench, recorder);
 
@@ -376,6 +381,37 @@ fn switching_off_that_hangs_ends_the_process_whoever_asked_for_it() {
     recorder.open(&request(2));
     recorder.raise_acknowledgement(Duration::from_millis(5));
     end(&bench, recorder);
+}
+
+/// The call that hangs keeps its thread, and with it the capture, although the output is off.
+#[test]
+fn a_switch_off_that_succeeds_does_not_hide_one_that_hangs() {
+    let bench = Bench::new();
+    let hang = PlannedFault::new(Step::StopTriggers, Fault::Hang).times(1);
+    let mut recorder = Recorder::start(Script {
+        faults: vec![hang],
+        incidents: vec![Incident::CorruptImage {
+            camera: Camera2,
+            pulse: 15,
+        }],
+        ..bench.script()
+    });
+    let pool = recorder.capture(&request(2), 7, START);
+    fault_after_the_start(&mut recorder, &pool);
+    bench.wait_for_board("the call that hangs", |board| {
+        board.has_begun(Step::StopTriggers)
+    });
+    recorder.send(ToCameras::Stop(StopCapture {
+        limit: Duration::from_millis(30),
+    }));
+    recorder.send(ToCameras::Close);
+    bench.wait_for_board("the end of the pulses", |board| !board.pulses_running);
+    let begin = Instant::now();
+    while recorder.receive_if_any().is_some() {
+        let limit = SWITCH_OFF_LIMIT + ENDING_LIMIT + Duration::from_secs(5);
+        assert!(begin.elapsed() < limit, "the process goes on");
+    }
+    assert_eq!(recorder.reason(), Some(ExitReason::Hung));
 }
 
 /// It must not stay high because of a call that has nothing to do with it.
