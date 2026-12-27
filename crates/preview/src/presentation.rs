@@ -62,7 +62,7 @@ impl Viewport {
         if self.revision >= (1 << 53) - 1 {
             return Err("the viewport revision is exhausted");
         }
-        if !(1.0..=16.0).contains(&self.scale) || (self.region.is_none() && self.scale != 1.0) {
+        if !(0.125..=16.0).contains(&self.scale) || (self.region.is_none() && self.scale != 1.0) {
             return Err("invalid viewport scale");
         }
         if let Some(crop) = self.crop() {

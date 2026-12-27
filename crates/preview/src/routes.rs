@@ -13,7 +13,7 @@
 //! When the state includes a viewport, every POST here requires `client`,
 //! `run` and either `lease` or `unclaimed_epoch`. Each Live header includes
 //! the viewport used for that answer. Its mode is `fit` (scale 1) or
-//! `native` (scale 1 through 16). Only native takes a `region`, supplied
+//! `native` (scale 0.125 through 16). Only native takes a `region`, supplied
 //! as `x,y,width,height` in stored pixels. Live ignores per-page crops then.
 //!
 //! # Images
