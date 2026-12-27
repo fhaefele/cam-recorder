@@ -756,6 +756,38 @@ fn cameras_that_answer_every_second_pulse_are_an_error_of_the_start() {
     }
 }
 
+/// The first intervals are as long as those of a camera that answers only every second pulse.
+#[test]
+fn late_images_of_the_first_pulses_are_no_error_of_the_start() {
+    let late = [(2, 3), (3, 6), (4, 3)];
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: late
+            .map(|(pulse, ms)| Incident::LateImage {
+                camera: Camera1,
+                pulse,
+                by: Duration::from_millis(ms),
+            })
+            .into(),
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    let mut groups = 0;
+    let mut is_started = false;
+    while !is_started || groups < 5 {
+        match recorder.next() {
+            FromCameras::Group(group) => {
+                groups += 1;
+                drop(accept(&pool, group));
+                recorder.grant(&pool);
+            }
+            FromCameras::Started(Ok(_)) => is_started = true,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(stop(&mut recorder, &pool).1.boundaries.settled());
+}
+
 /// Not even a slow capture goes on with such cameras.
 #[test]
 fn cameras_that_answer_every_second_slow_pulse_are_a_fault() {
