@@ -791,7 +791,9 @@ mod tests {
             |run| fs::write(run.join(LOG_NAME), SESSION.repeat(2)).unwrap(),
             |run| fs::remove_file(run.join(LOG_NAME)).unwrap(),
             |run| {
-                fs::write(run.join("new"), SESSION).unwrap();
+                // Windows can give a file of the same size the same time as well.
+                let length = if cfg!(unix) { 1 } else { 2 };
+                fs::write(run.join("new"), SESSION.repeat(length)).unwrap();
                 fs::rename(run.join("new"), run.join(LOG_NAME)).unwrap();
             },
         ];
