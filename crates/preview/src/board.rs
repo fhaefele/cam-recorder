@@ -359,6 +359,9 @@ impl Board {
         settings: Settings,
     ) -> Result<DisplayChange, &'static str> {
         let mut state = self.lock();
+        if state.page.end.is_some() {
+            return Err("the preview has stopped");
+        }
         if generation != state.page.generation {
             return Err("the cameras have changed");
         }
@@ -660,16 +663,42 @@ mod tests {
     }
 
     #[test]
-    fn bandwidth_changes_are_refused_after_failure_or_shutdown() {
+    fn bandwidth_and_overlay_changes_are_refused_after_failure_or_shutdown() {
         for end in [
             End::Failed("image thread failed".into()),
             End::Session(None),
         ] {
-            let board = Board::new(status::channel().1, Configuration::default());
+            let settings = focus_settings();
+            let config = Configuration::new(&settings, &settings.preview);
+            let board = Board::new(status::channel().1, config);
+            let initial = Generation::INITIAL;
+            let jpeg = board.set_bandwidth(initial, 1, true).unwrap();
+            board.publish(Frame {
+                display_version: jpeg.version,
+                ..frame(vec![])
+            });
             board.end(end);
             let before = board.settings();
-            assert!(board.set_bandwidth(Generation::INITIAL, 1, true).is_err());
+            let last = board.lock().frame.clone().unwrap();
+            assert!(
+                board
+                    .set_bandwidth(initial, jpeg.encoding_version, false)
+                    .is_err()
+            );
+            for overlay in [r#"{"clipping":true}"#, r#"{"edges":true}"#] {
+                let fields = serde_json::from_str(overlay).unwrap();
+                let settings = Settings::from_json(overlay).unwrap();
+                assert!(
+                    board
+                        .set_display(initial, CameraName::Camera1, fields, settings)
+                        .is_err()
+                );
+            }
             assert_eq!(board.settings(), before);
+            let state = board.lock();
+            assert!(state.page.display.is_empty());
+            assert_eq!(state.page.encoding_version, jpeg.encoding_version);
+            assert!(Arc::ptr_eq(&last, state.frame.as_ref().unwrap()));
         }
     }
 
