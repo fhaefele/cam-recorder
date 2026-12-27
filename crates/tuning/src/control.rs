@@ -701,6 +701,12 @@ impl Tuning {
                 // The operator may have changed the draft since then.
                 match kind {
                     FileKind::Reload if !is_overdue => self.take_over_saved(),
+                    // The work ended without a result, or another program changed the file.
+                    FileKind::Save if !self.saved.has_same_settings(&self.current.applied) => {
+                        OperationState::Failed(
+                            "the session file does not have the applied settings".into(),
+                        )
+                    }
                     _ => OperationState::Complete,
                 }
             }

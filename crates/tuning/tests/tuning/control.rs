@@ -855,6 +855,35 @@ fn a_save_that_the_disk_did_not_confirm_is_shown_until_it_does() {
     assert_eq!(rig.tuning.status().file, FileState::Known);
 }
 
+#[test]
+fn a_save_after_which_the_file_has_other_settings_has_failed() {
+    let mut rig = rig_with_change();
+    rig.apply();
+    let save = rig.begin_lasting(Request::Save);
+    // The work ended without a result, and the file was read again.
+    let content = FileContent {
+        settings: session(),
+        not_synced: Some("no result".into()),
+    };
+    rig.tuning.file_done(save.id, Ok(content));
+    let status = rig.tuning.status();
+    let reason = "the session file does not have the applied settings".to_owned();
+    assert_eq!(
+        status.operation.unwrap().state,
+        OperationState::Failed(reason)
+    );
+    assert_eq!(status.file, FileState::NotSynced("no result".into()));
+    assert!(status.has_unsaved_changes);
+    // The next one works.
+    let save = rig.begin_lasting(Request::Save);
+    let content = changed(|values| values.frame_rate_hz = 80.0);
+    let content = session().with_tuned_values(&content).unwrap();
+    rig.tuning.file_done(save.id, in_file(content));
+    let status = rig.tuning.status();
+    assert_eq!(status.operation.unwrap().state, OperationState::Complete);
+    assert!(!status.has_unsaved_changes);
+}
+
 /// The file had 100 Hz, and a save of 80 Hz ended like this. Then 100 Hz are applied again.
 fn after_a_save_that_ended_with(problem: FileProblem) -> Rig {
     let mut rig = rig_with_change();
