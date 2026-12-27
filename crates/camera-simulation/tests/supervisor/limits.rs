@@ -345,3 +345,37 @@ fn a_hang_is_noticed_however_rarely_the_recorder_looks() {
         test.join().unwrap();
     }
 }
+
+/// Its times are not those of the capture that has to stop.
+#[test]
+fn a_refused_start_does_not_make_a_stop_longer() {
+    let bench = Bench::new();
+    let limits = Limits {
+        stop: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::StopAcquisition, Fault::Hang)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    let long = StartCapture {
+        quiet: Duration::from_secs(60),
+        ..START
+    };
+    process.start_capture(long).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Err(_))) {}
+    let limit = Duration::from_millis(100);
+    process.stop_capture(StopCapture { limit }).unwrap();
+    let begin = Instant::now();
+    let failure = loop {
+        if let Err(failure) = next(&mut process) {
+            break failure;
+        }
+    };
+    assert_eq!(failure, Failure::TimedOut(Operation::Stop));
+    assert!(begin.elapsed() < Duration::from_secs(6));
+}

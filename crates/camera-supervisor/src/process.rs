@@ -233,7 +233,7 @@ pub struct CameraProcess<'a> {
     /// The times of the capture that was started last.
     running: CaptureTimes,
     /// The times in a request to start that has no answer yet.
-    requested: CaptureTimes,
+    requested: Option<CaptureTimes>,
     /// The last message, once it has arrived.
     closed: Option<Option<ReleaseReport>>,
     /// Whether the process has broken no rule. Otherwise nothing that it says about the
@@ -284,7 +284,7 @@ impl<'a> CameraProcess<'a> {
             failure: None,
             open_requested: false,
             running: CaptureTimes::default(),
-            requested: CaptureTimes::default(),
+            requested: None,
             closed: None,
             is_trusted: true,
         })
@@ -358,7 +358,7 @@ impl<'a> CameraProcess<'a> {
         // Before the first message of the capture can arrive.
         self.arrivals.starting();
         self.request(Operation::Start, limit, ToCameras::Start(capture))?;
-        self.requested = requested;
+        self.requested = Some(requested);
         Ok(())
     }
 
@@ -366,7 +366,8 @@ impl<'a> CameraProcess<'a> {
     pub fn stop_capture(&mut self, stop: StopCapture) -> Result<(), RequestError> {
         // The last pair of readings can begin at the end of the limit.
         // The answer to a start can still be on its way.
-        let quiet = self.running.quiet.max(self.requested.quiet);
+        let requested = self.requested.unwrap_or_default();
+        let quiet = self.running.quiet.max(requested.quiet);
         let own = stop.limit.saturating_add(quiet);
         let limit = self.supervisor.limits.stop.saturating_add(own);
         self.request(Operation::Stop, limit, ToCameras::Stop(stop))?;
@@ -591,9 +592,10 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::Started(result) => {
                 self.answered(Operation::Start, arrived)?;
+                let requested = self.requested.take().unwrap_or_default();
                 // An error can also mean that an earlier capture goes on.
                 if result.is_ok() {
-                    self.running = self.requested;
+                    self.running = requested;
                     let is_ending = [Operation::Stop, Operation::Close]
                         .iter()
                         .any(|&operation| self.expected.has(operation));
