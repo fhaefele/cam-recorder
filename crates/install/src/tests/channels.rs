@@ -969,6 +969,19 @@ fn a_repair_checks_a_kept_camera_program_before_starting_it() {
     );
     installation.repair().unwrap_err();
     assert!(!started.exists());
+
+    let _recorder = running::Recorder::start(&scene.active(), false);
+    for result in [
+        installation.plan_repair().map(drop),
+        installation
+            .plan_update(Some(OLD.to_owned()), &Options::default())
+            .map(drop),
+        installation
+            .install_loaded(&scene.release(OLD), &from(Channel::Stable))
+            .map(drop),
+    ] {
+        assert!(matches!(result, Err(Error::Running { .. })), "{result:?}");
+    }
 }
 
 #[test]

@@ -62,7 +62,7 @@ impl Installation {
                     plan.extend(note.map(|note| format!("go on, although {note}")));
                 }
                 let is_kept = self.kept_camera_program(before, &build, options)?.is_some();
-                plan.extend(self.plan_version(&settings, options, before, is_kept));
+                plan.extend(self.plan_version(&settings, options, before, is_kept)?);
                 // Until the build is loaded we only know the commands it must keep.
                 let commands = self.commands(&settings);
                 if let Some(path) = build.local_path() {
@@ -127,7 +127,7 @@ impl Installation {
             &manifest.commit[..12]
         ));
         plan.extend(plan_commands(&commands, manifest)?);
-        plan.extend(self.plan_version(&settings, options, before, false));
+        plan.extend(self.plan_version(&settings, options, before, false)?);
         plan.extend(self.plan_settings(saved.as_ref(), &settings, options));
         Ok(plan)
     }
@@ -139,16 +139,17 @@ impl Installation {
         options: &Options,
         before: Option<&str>,
         is_camera_program_kept: bool,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, Error> {
         let mut plan = Vec::new();
         let is_given = is_camera_program_kept || matches!(options.cameras, Cameras::Ready(_));
         if settings.cameras && !is_given {
+            self.versions().check_nothing_runs()?;
             plan.push("build the camera program, which can take some minutes".to_owned());
         }
         if let Some(before) = before {
             plan.push(format!("remove version {before} when no program uses it"));
         }
-        plan
+        Ok(plan)
     }
 
     /// What changes besides the version and the commands.
@@ -207,7 +208,7 @@ impl Installation {
             Err(problem) => {
                 let (build, options) = self.replacement(&name, &settings)?;
                 plan.push(format!("install {} again, because {problem}", build.name()));
-                plan.extend(self.plan_version(&settings, &options, None, false));
+                plan.extend(self.plan_version(&settings, &options, None, false)?);
             }
         }
         for block in &settings.shells {
