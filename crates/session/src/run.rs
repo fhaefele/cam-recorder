@@ -312,6 +312,14 @@ impl<S: EventSink> Session<S> {
                 Effect::Cameras(_) if self.core.camera_lost() => {}
                 Effect::Cameras(order) => {
                     let result = match &mut process {
+                        // The request and pulse were queued together. A failed
+                        // log must prevent the rise but never a stop or a fall.
+                        Some(_)
+                            if self.has_log_failed
+                                && matches!(order, CameraOrder::RaiseAcknowledgement(_)) =>
+                        {
+                            Err("the session log cannot record the request".to_owned())
+                        }
                         Some(process) => send(process, order),
                         None => Err("the cameras are closed".to_owned()),
                     };
@@ -424,7 +432,9 @@ impl<S: EventSink> Session<S> {
         self.finish_until(ended, clean_up, |_, _| false)
     }
 
-    /// Like [finish](Self::finish), but lets the caller end a stalled writer wait.
+    /// Like [`finish`](Self::finish), but lets the caller end a stalled writer wait.
+    /// The callback gets the event sink and the number still awaiting a result.
+    /// Only the session can withdraw publication permissions and count the unfinished files.
     pub fn finish_until(
         mut self,
         ended: &Ended,

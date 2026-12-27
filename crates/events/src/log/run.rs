@@ -58,7 +58,7 @@ use std::{
 /// because another thread reports it, but not others.
 ///
 /// `resource-preflight`, `preview-ready` (with the run directory of the others),
-/// `preview-failure`, `trigger-eligibility`, `boundary-unavailable`,
+/// `preview-failure`, `notice`, `trigger-eligibility`, `boundary-unavailable`,
 /// `publication-monitor`, `shutdown-requested` for another reason, `lifecycle`,
 /// all other events of tuning and everything that this version does not know
 /// are allowed anywhere. The most that they prove is that cameras were used.
@@ -372,6 +372,7 @@ impl Run {
             }
             EventBody::ResourcePreflight(_)
             | EventBody::PreviewFailure(_)
+            | EventBody::Notice(_)
             | EventBody::BoundaryUnavailable(_)
             | EventBody::PublicationMonitor(_)
             | EventBody::TuningLocked(_)

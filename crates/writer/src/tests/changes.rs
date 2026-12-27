@@ -33,7 +33,7 @@ fn assert_send<T: Send>(_: &T) {}
 #[track_caller]
 fn failure(publication: Publication) -> String {
     match publication {
-        Publication::Failed(failure) => failure.error,
+        Publication::Failed(failure, _) => failure.error,
         other => panic!("{other:?}"),
     }
 }
@@ -425,6 +425,27 @@ fn a_clearance_counts_only_for_its_outcome() {
     let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
     failure(written.publish(&clearance).finish());
     assert_failed(&rig, INCOMPLETE);
+}
+
+#[test]
+fn a_failure_after_linking_preserves_the_publication_state() {
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = rig.record();
+    let (slot, written) = rig.write(reservation, handoff);
+    let clearance = rig
+        .selector
+        .clear_for_publication(slot, written.outcome())
+        .unwrap();
+    let published = written.publish(&clearance);
+    // Replacing the temporary name makes its removal fail after the link succeeded.
+    fs::rename(rig.path(INCOMPLETE), rig.path("moved")).unwrap();
+    fs::write(rig.path(INCOMPLETE), b"another file").unwrap();
+    assert!(matches!(
+        published.finish(),
+        Publication::Failed(_, cam_recorder_output::Published::Yes)
+    ));
+    assert!(rig.path("take-000001.h5").exists());
+    assert_eq!(fs::read(rig.path(INCOMPLETE)).unwrap(), b"another file");
 }
 
 /// The slot is free although the disk has not confirmed the name yet.

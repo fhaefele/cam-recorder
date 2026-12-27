@@ -698,6 +698,7 @@ mod tests {
             "shutdown-requested" | "publication-drained" | "tuning-roi-suggestion" => &["/reason"],
             "boundary-unavailable"
             | "preview-failure"
+            | "notice"
             | "tuning-operation-failed"
             | "failure"
             | "cleanup-failure"

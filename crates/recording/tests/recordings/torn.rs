@@ -1,0 +1,334 @@
+//! An interruption between writes of the chunk index.
+
+use crate::{
+    edit::{CAMERA_1, Copy, Edit, Images},
+    images::{
+        ENTRY_BYTES, first_camera_chunk, first_camera_entries, first_camera_samples,
+        second_camera_entries, without_chunk,
+    },
+    reading::{first_camera, second_camera},
+};
+use cam_recorder_recording::{OpenError, Playback, Recording, report::Report};
+use std::fs;
+
+fn unfinished() -> Copy {
+    Copy::named("valid.h5", "take.incomplete.h5")
+}
+
+fn strict_readers(copy: &Copy) -> [Result<Recording, OpenError>; 2] {
+    let published = copy.path.with_file_name("take.h5");
+    fs::copy(&copy.path, &published).unwrap();
+    [
+        Recording::open_intact(&copy.path),
+        Recording::open(&published),
+    ]
+}
+
+#[test]
+fn an_absent_entry_does_not_say_whether_the_image_was_written() {
+    let copy = unfinished().patch(|bytes| {
+        let entries = first_camera_entries(bytes);
+        without_chunk(bytes, &entries, 4);
+    });
+    let text = Report::new(&copy.path).text();
+    let error = copy.open().read_image(0, 4).unwrap_err().to_string();
+    assert!(
+        error.contains("stored image 4") && error.contains("index"),
+        "{error}"
+    );
+    assert!(text.contains(&error) && !text.contains("never written"));
+}
+
+#[test]
+fn uncompressed_data_cannot_be_distinguished_from_a_hole_or_old_data() {
+    let copy = unfinished().edit(|root| {
+        let layout = Images::new([5, 5, 7], [1, 5, 7], 1);
+        let mut samples = first_camera_samples();
+        // An unwritten chunk would have the same bytes, checksum included.
+        samples[..35].fill(0);
+        root.at(CAMERA_1)
+            .images(&layout)
+            .write_raw_bytes(&samples)
+            .unwrap();
+    });
+    let recording = copy.open();
+    for row in 0..5 {
+        let error = recording.read_image(0, row).unwrap_err().to_string();
+        assert!(error.contains("uncompressed"), "{error}");
+        assert_eq!(
+            recording.read_image(1, row).unwrap(),
+            second_camera(row as usize)
+        );
+    }
+    assert!(Report::new(&copy.path).text().contains("uncompressed"));
+    for result in strict_readers(&copy) {
+        assert_eq!(result.unwrap().read_image(0, 1).unwrap(), first_camera(1));
+    }
+}
+
+#[test]
+fn a_cut_inside_the_last_chunk_costs_only_its_image() {
+    let copy = unfinished().patch(|bytes| {
+        bytes.pop();
+    });
+    let recording = copy.open();
+    assert_eq!(recording.read_image(1, 3).unwrap(), second_camera(3));
+    assert!(recording.read_image(1, 4).is_err());
+    let text = Report::new(&copy.path).text();
+    assert!(text.contains("stored image 4, counted from 0"));
+    assert!(text.contains("cut off"));
+    for result in strict_readers(&copy) {
+        assert!(result.err().unwrap().to_string().contains("cut off"));
+    }
+}
+
+#[test]
+fn a_leaf_with_a_zero_tail_keeps_its_complete_entries() {
+    let copy = unfinished().patch(|bytes| {
+        let entries = second_camera_entries(bytes);
+        let end = entries[9] + ENTRY_BYTES + 40;
+        bytes[entries[6] + 16..end].fill(0);
+    });
+    let recording = copy.open();
+    for row in 0..5 {
+        assert_eq!(
+            recording.read_image(1, row).ok(),
+            (row < 3).then(|| second_camera(row as usize))
+        );
+    }
+    assert!(Report::new(&copy.path).text().contains("stored images 3-4"));
+    for result in strict_readers(&copy) {
+        assert!(matches!(
+            result.unwrap().playback_including_unfinished(),
+            Playback::Refused(_)
+        ));
+    }
+}
+
+const PAGE: usize = 4096;
+const HEADER: usize = 24;
+const KEY: usize = ENTRY_BYTES - 8;
+
+/// Split the second camera's leaf into two at a frame boundary. Each
+/// leaf straddles a page. The old root had only the first image.
+fn split_root(source: &[u8], before_boundary: usize) -> (Vec<u8>, Vec<u8>) {
+    let entries = second_camera_entries(source);
+    assert_eq!(entries.len(), 8);
+    let first = entries[0];
+    let root = first - HEADER;
+    let end = first + 8 * ENTRY_BYTES + KEY;
+    let mut before = source.to_vec();
+    let next = entries[2] + KEY;
+    let data = u64::from_le_bytes(source[next..next + 8].try_into().unwrap());
+    before.truncate(data as usize);
+    before[40..48].copy_from_slice(&data.to_le_bytes());
+    before[root + 6] = 2;
+    before[entries[2]..end].fill(0);
+    before[entries[2] + 8] = 1;
+
+    let mut after = source.to_vec();
+    after[root + 5] = 1;
+    after[root + 6] = 2;
+    after[first..end].fill(0);
+    for (i, start) in [entries[0], entries[4]].into_iter().enumerate() {
+        let boundary = after.len().next_multiple_of(PAGE) + PAGE;
+        let leaf = boundary - HEADER - before_boundary;
+        after.resize(leaf, 0);
+        after.extend_from_slice(&source[root..first]);
+        after[leaf + 6] = 4;
+        after.extend_from_slice(&source[start..start + 4 * ENTRY_BYTES + KEY]);
+        after.resize(leaf + HEADER + 64 * ENTRY_BYTES + KEY, 0);
+        let entry = entries[i];
+        after[entry..entry + KEY].copy_from_slice(&source[start..start + KEY]);
+        after[entry + KEY..entry + ENTRY_BYTES].copy_from_slice(&(leaf as u64).to_le_bytes());
+    }
+    after[entries[2]..entries[2] + KEY].copy_from_slice(&source[end - KEY..end]);
+    let length = after.len() as u64;
+    after[40..48].copy_from_slice(&length.to_le_bytes());
+    (before, after)
+}
+
+#[test]
+fn the_leaf_positions_survive_a_missing_closing_key_above_them() {
+    let copy = Copy::named("dropped-frame.h5", "take.incomplete.h5").patch(|bytes| {
+        let closing = second_camera_entries(bytes)[2];
+        *bytes = split_root(bytes, 2 * ENTRY_BYTES).1;
+        bytes[closing..closing + KEY].fill(0);
+    });
+    let recording = copy.open();
+    assert_eq!(recording.read_image(1, 3).unwrap(), second_camera(4));
+    assert!(
+        Report::new(&copy.path)
+            .text()
+            .contains("index of the chunks is damaged")
+    );
+    assert!(
+        Recording::open_intact(&copy.path)
+            .unwrap()
+            .read_image(1, 3)
+            .is_err()
+    );
+}
+
+#[test]
+fn interrupted_index_updates_never_move_or_change_an_image() {
+    use proptest::{prelude::Rng, test_runner::TestRunner};
+    let copy = Copy::named("dropped-frame.h5", "take.incomplete.h5");
+    let source = copy.open();
+    let Playback::Ready(expected) = source.playback_including_unfinished().clone() else {
+        panic!("no timeline")
+    };
+    let ids = source
+        .contents()
+        .cameras
+        .iter()
+        .map(|camera| camera.frame_ids.clone())
+        .collect::<Vec<_>>();
+    let observations =
+        [0, 1].map(|camera| source.observed_frames(camera, "sdk-dma-transfer").unwrap());
+    drop(source);
+    let file = fs::read(&copy.path).unwrap();
+    let (mut before, after) = split_root(&file, 2 * ENTRY_BYTES);
+    for (state, last) in [(&before, 0), (&after, 3)] {
+        fs::write(&copy.path, state).unwrap();
+        let recording = Recording::open_intact(&copy.path).unwrap();
+        assert!(recording.read_image(1, last).is_ok());
+        assert!(recording.read_image(1, last + 1).is_err());
+    }
+    let old_len = before.len();
+    // Vary where the write can stop, including inside keys and addresses.
+    let updates = (0..ENTRY_BYTES)
+        .map(|i| split_root(&file, 2 * ENTRY_BYTES - i).1)
+        .collect::<Vec<_>>();
+    before.resize(updates.iter().map(Vec::len).max().unwrap(), 0);
+
+    let mut runner = TestRunner::deterministic();
+    let cases = runner.config().cases.max(512);
+    let random = runner.rng();
+    let mut recovered = 0;
+    for case in 0..cases {
+        let unit = [512, PAGE][case as usize % 2];
+        let mut bytes = updates[random.next_u64() as usize % updates.len()].clone();
+        for (page, old) in bytes.chunks_mut(unit).zip(before.chunks(unit)) {
+            if random.next_u64().is_multiple_of(3) {
+                page.copy_from_slice(&old[..page.len()]);
+            }
+        }
+        if case % 4 >= 2 {
+            bytes.truncate(old_len + random.next_u64() as usize % (bytes.len() - old_len));
+        }
+        fs::write(&copy.path, bytes).unwrap();
+        let recording = copy.open();
+        // An old pointer under a new root can make two indexes overlap.
+        let playable = match recording.playback_including_unfinished() {
+            Playback::Ready(timeline) => {
+                assert_eq!(timeline, &expected, "case {case}");
+                true
+            }
+            Playback::Refused(_) => false,
+            other => panic!("case {case}: {other:?}"),
+        };
+        for (camera, frames) in observations.iter().enumerate() {
+            assert_eq!(
+                recording
+                    .observed_frames(camera, "sdk-dma-transfer")
+                    .unwrap(),
+                *frames
+            );
+            assert_eq!(recording.contents().cameras[camera].frame_ids, ids[camera]);
+            for (position, frame) in frames.iter().enumerate() {
+                let Some(row) = frame.image else { continue };
+                let image = recording.read_image(camera, row);
+                if !playable {
+                    assert!(image.is_err());
+                } else if camera == 0 {
+                    assert_eq!(image.unwrap(), first_camera(position));
+                } else if let Ok(image) = image {
+                    assert_eq!(image, second_camera(position), "case {case} row {row}");
+                    recovered += usize::from(row > 0);
+                }
+            }
+        }
+    }
+    assert!(recovered > 0);
+    eprintln!("{cases} states, {recovered} images beyond the old index");
+}
+
+#[test]
+fn a_cut_through_a_leaf_does_not_supply_the_rest_of_an_address() {
+    let copy = Copy::named("dropped-frame.h5", "take.incomplete.h5").patch(|bytes| {
+        let pointer = second_camera_entries(bytes)[1] + KEY;
+        *bytes = split_root(bytes, 2 * ENTRY_BYTES).1;
+        let leaf = u64::from_le_bytes(bytes[pointer..pointer + 8].try_into().unwrap());
+        // All significant address bytes are there, but not the whole field.
+        bytes.truncate(leaf as usize + HEADER + 4 * ENTRY_BYTES - 1);
+    });
+    let recording = copy.open();
+    assert_eq!(recording.read_image(1, 2).unwrap(), second_camera(2));
+    assert!(recording.read_image(1, 3).is_err());
+    assert!(Report::new(&copy.path).text().contains("stored image 3,"));
+}
+
+#[test]
+fn a_fixed_array_also_names_the_image_that_was_cut_off() {
+    use rust_hdf5::format::checksum::checksum_metadata;
+    let copy = Copy::named("valid-latest.h5", "take.incomplete.h5").patch(|bytes| {
+        // Put the first camera's last chunk at EOF. The array and the
+        // superblock of this HDF5 version each have a checksum.
+        let array = bytes.windows(4).position(|part| part == b"FADB").unwrap();
+        let entry = array + 14 + 4 * 20;
+        let address = u64::from_le_bytes(bytes[entry..entry + 8].try_into().unwrap()) as usize;
+        let size = u64::from_le_bytes(bytes[entry + 8..entry + 16].try_into().unwrap()) as usize;
+        let tail = bytes.len() as u64;
+        bytes.extend_from_within(address..address + size);
+        bytes[entry..entry + 8].copy_from_slice(&tail.to_le_bytes());
+        let end = bytes.len() as u64;
+        bytes[28..36].copy_from_slice(&end.to_le_bytes());
+        for range in [array..entry + 20, 0..44] {
+            let at = range.end;
+            let sum = checksum_metadata(&bytes[range]);
+            bytes[at..at + 4].copy_from_slice(&sum.to_le_bytes());
+        }
+    });
+    assert_eq!(copy.open().read_image(0, 4).unwrap(), first_camera(4));
+    let copy = copy.patch(|bytes| {
+        bytes.pop();
+    });
+    let recording = copy.open();
+    assert_eq!(recording.read_image(0, 3).unwrap(), first_camera(3));
+    assert!(recording.read_image(0, 4).is_err());
+    assert!(Report::new(&copy.path).text().contains("stored image 4,"));
+}
+
+#[test]
+fn the_low_bytes_of_a_torn_address_can_point_at_another_valid_image() {
+    let mut boundary = 0;
+    let copy = unfinished().patch(|bytes| {
+        let entries = first_camera_entries(bytes);
+        let root = entries[0] - HEADER;
+        let old = (root as u64).to_le_bytes();
+        let pointer = bytes.windows(8).position(|part| part == old).unwrap();
+        // Images 0 and 2 have equal compressed sizes. Put image 2 exactly
+        // 64 KiB after image 0, whose index entry did not reach disk.
+        let zero = first_camera_chunk(bytes, 0);
+        let two = first_camera_chunk(bytes, 2);
+        assert_eq!(zero.len(), two.len());
+        let moved = zero.start + 65536;
+        bytes.resize(moved, 0);
+        bytes.extend_from_within(two);
+        bytes[entries[2] + KEY..entries[3]].copy_from_slice(&(moved as u64).to_le_bytes());
+        without_chunk(bytes, &entries, 0);
+        boundary = bytes.len().next_multiple_of(PAGE) + PAGE;
+        let leaf = boundary - HEADER - ENTRY_BYTES - KEY - 2;
+        bytes.resize(leaf, 0);
+        bytes.extend_from_within(root..root + HEADER + 64 * ENTRY_BYTES + KEY);
+        bytes[pointer..pointer + 8].copy_from_slice(&(leaf as u64).to_le_bytes());
+        let length = bytes.len() as u64;
+        bytes[40..48].copy_from_slice(&length.to_le_bytes());
+    });
+    assert_eq!(copy.open().read_image(0, 2).unwrap(), first_camera(2));
+    let copy = copy.patch(|bytes| bytes[boundary..].fill(0));
+    let recording = copy.open();
+    assert_eq!(recording.read_image(0, 1).unwrap(), first_camera(1));
+    assert!(recording.read_image(0, 2).is_err());
+}

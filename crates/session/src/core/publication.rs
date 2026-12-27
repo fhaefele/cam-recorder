@@ -8,7 +8,7 @@ use cam_recorder_events::{
     PublicationDrained, SegmentIncompleteQueued, SegmentLosses, SegmentRef, StopReason, Validity,
     WriterFailure, WriterStart,
 };
-use cam_recorder_output::SegmentReservation;
+use cam_recorder_output::{Published, SegmentReservation};
 use cam_recorder_segments::{
     CapturedSegment, HandoffId, Loss, NotCleared, NotReleased, SegmentOutcome, Selector, Slot,
     State,
@@ -36,6 +36,8 @@ pub(crate) struct Recording {
     record: Arc<SessionRecord>,
     is_capture_logged: bool,
     published: bool,
+    /// A failed publication can still leave a complete file under its final name.
+    failed_after_link_attempt: bool,
 }
 
 /// Where a recording is, and who has its slot.
@@ -66,10 +68,12 @@ pub(crate) struct PublishedHandoff {
     facts: HandoffFacts,
 }
 
-/// A valid recording that has its final name. A fault can still show that it is wrong.
+/// A recording that may be visible as valid. A fault can still show that it is wrong.
 pub(crate) struct KeptRecording {
     pub segment: SegmentRef,
     pub handoff: HandoffId,
+    /// Only successful publications count towards the number saved.
+    pub credited: bool,
 }
 
 impl Recording {
@@ -91,6 +95,7 @@ impl Recording {
             record,
             is_capture_logged: false,
             published: false,
+            failed_after_link_attempt: false,
         }
     }
 
@@ -104,6 +109,10 @@ impl Recording {
 
     pub fn is_published(&self) -> bool {
         self.published
+    }
+
+    pub fn may_have_final_name(&self) -> bool {
+        self.is_published() || self.failed_after_link_attempt
     }
 
     /// The temporary path of a recording that has no result at the end of the session. If its
@@ -225,11 +234,12 @@ impl Core {
             (WriterAnswer::Failed(failure), stage) => {
                 recording.stage = match stage {
                     Stage::Writing(slot, _) | Stage::Stored(slot, _) => Stage::Failed(slot),
-                    Stage::Permitted(permission) | Stage::Withdrawn { permission, .. } => {
-                        // Nobody else may use it now.
-                        permission.withdraw();
+                    Stage::Permitted(permission) => {
+                        // A panic after taking permission can leave the final name visible.
+                        recording.failed_after_link_attempt = !permission.withdraw();
                         Stage::Published(permission)
                     }
+                    Stage::Withdrawn { permission, .. } => Stage::Published(permission),
                     other => other,
                 };
                 self.writer_failed(failure);
@@ -241,17 +251,23 @@ impl Core {
 
     fn published(&mut self, index: usize, outcome: &SegmentOutcome, publication: Publication) {
         match publication {
-            Publication::Failed(failure) => self.writer_failed(failure),
+            Publication::Failed(failure, state) => {
+                self.recordings[index].failed_after_link_attempt = state != Published::No;
+                self.writer_failed(failure);
+            }
             Publication::Incomplete(event) => {
                 self.summary.incomplete += 1;
                 self.log(EventBody::SegmentIncomplete(event));
             }
             Publication::Complete(event) => {
-                match event.validity {
-                    Validity::Valid => self.summary.saved_valid += 1,
-                    Validity::Invalid { .. } => self.summary.saved_invalid += 1,
-                }
                 let recording = &mut self.recordings[index];
+                // The writer reports what it stored. A fault may have arrived since then.
+                recording.is_spoiled |= event.validity != Validity::Valid;
+                if recording.is_spoiled {
+                    self.summary.saved_invalid += 1;
+                } else {
+                    self.summary.saved_valid += 1;
+                }
                 recording.published = true;
                 self.stored.push((recording.number, event.path.clone()));
                 let segment = recording.segment.clone();
@@ -350,7 +366,7 @@ impl Core {
         let recording = &mut self.recordings[index];
         let slot = match recording.take_stage() {
             Stage::Published(permission) => match Permission::into_clearance(permission) {
-                Ok(clearance) if recording.is_published() && !recording.is_spoiled => {
+                Ok(clearance) if recording.may_have_final_name() && !recording.is_spoiled => {
                     return match selector.release(clearance) {
                         Ok(()) => {
                             if recording.segment.capture_acquisition_index == self.acquisition
@@ -359,6 +375,7 @@ impl Core {
                                 self.kept.push(KeptRecording {
                                     segment: recording.segment.clone(),
                                     handoff: handoff.clone(),
+                                    credited: recording.is_published(),
                                 });
                             }
                             true

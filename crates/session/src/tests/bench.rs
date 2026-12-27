@@ -53,6 +53,8 @@ pub enum Fate {
     Fails,
     /// The thread has a mistake and panics once the file is written.
     Panics,
+    /// The final name is visible but the disk cannot confirm it.
+    SyncFails,
 }
 
 impl DiskTurn {
@@ -157,7 +159,7 @@ impl Story {
 enum DiskWork {
     Files(FilesOrder),
     Write(Box<WriteJob>, Fate),
-    Order(u64, WriterOrder),
+    Order(u64, WriterOrder, Fate),
 }
 
 enum DiskAnswer {
@@ -529,7 +531,7 @@ impl Bench {
                 }
                 Effect::Writer(number, order) => {
                     self.next_turn += 1;
-                    let work = DiskWork::Order(number, order);
+                    let work = DiskWork::Order(number, order, turn.fate);
                     self.work.push_back((due, answered, work));
                 }
                 Effect::WriterDone(number) => {
@@ -604,7 +606,7 @@ impl Bench {
             let answer = match work {
                 DiskWork::Files(order) => follow_files(&mut self.run, order).map(DiskAnswer::Files),
                 DiskWork::Write(job, fate) => Some(self.write(*job, fate)),
-                DiskWork::Order(number, order) => {
+                DiskWork::Order(number, order, fate) => {
                     let written = self.written.remove(&number).expect("nothing is written");
                     let answer = match follow(written, order) {
                         Ok(Followed::Stored(written)) => {
@@ -618,6 +620,19 @@ impl Bench {
                                 Publication::Complete(event) if event.validity == Validity::Valid
                             );
                             assert!(!(is_valid && self.was_accused), "published after a fault");
+                            let publication = match (publication, fate) {
+                                (Publication::Complete(event), Fate::SyncFails) => {
+                                    let failure = WriterFailure {
+                                        segment: event.segment,
+                                        error: "the directory could not be synced".into(),
+                                    };
+                                    Publication::Failed(
+                                        failure,
+                                        cam_recorder_output::Published::Yes,
+                                    )
+                                }
+                                (publication, _) => publication,
+                            };
                             WriterAnswer::Finished(publication)
                         }
                         Err(failure) => WriterAnswer::Failed(failure),
@@ -658,7 +673,7 @@ impl Bench {
         }
         let (number, segment) = (job.number, job.segment.identity.clone());
         let result = match fate {
-            Fate::Written => write(job),
+            Fate::Written | Fate::SyncFails => write(job),
             Fate::Fails => {
                 let error = "the synthetic disk is full".into();
                 Err(WriterFailure { segment, error })

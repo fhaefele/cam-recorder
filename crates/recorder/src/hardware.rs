@@ -31,7 +31,7 @@ pub(crate) fn unknown_outputs() -> String {
 }
 
 /// Cameras behind the camera program, which runs in processes of its own.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ConnectedCameras {
     /// `None` is what belongs to this recorder.
     chosen: Option<(CameraProgram, PathBuf)>,
@@ -73,6 +73,13 @@ impl ConnectedCameras {
                 };
             }
         };
+        Self::discover(&mut supervisor, camera_output)
+    }
+
+    pub(crate) fn discover(
+        supervisor: &mut Supervisor,
+        camera_output: &mut String,
+    ) -> Searched<protocol::Inventory> {
         let search = supervisor.discover();
         camera_output.push_str(&search.output.text);
         let outputs = match supervisor.settle() {
@@ -129,7 +136,7 @@ fn own_program() -> Result<CameraProgram, String> {
 }
 
 /// Which outputs a cleanup could not make safe.
-fn problem(end: &CleanUpEnd) -> Option<String> {
+pub(crate) fn problem(end: &CleanUpEnd) -> Option<String> {
     let problem = match &end.report {
         Ok(report) => {
             let outputs = [
@@ -176,10 +183,10 @@ impl Cameras for ConnectedCameras {
 
     fn record(
         &mut self,
-        _: LoadedSession,
-        _: Controls<'_>,
-        _: &mut RecordStatus,
+        session: LoadedSession,
+        controls: Controls<'_>,
+        status: &mut RecordStatus,
     ) -> Result<FinishedSession, RecordError> {
-        Err(DiscoveryError::Failed("this version cannot use cameras yet".into()).into())
+        crate::record::connected(self, session, controls, status)
     }
 }

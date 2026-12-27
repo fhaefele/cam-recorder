@@ -2,7 +2,7 @@ use super::shorten::shorten;
 use crate::{
     camera_output::left_out,
     json,
-    queue::{Limits, LineQueue, Sink},
+    queue::{Limits, LineQueue, OnWritten, Sink},
     report::write,
 };
 use serde::Serialize;
@@ -124,7 +124,12 @@ impl StatusStream {
     /// Sends an event as one line, shortened if it is too long for the stream or
     /// for what is left of the room for waiting lines. `label` is empty or the
     /// first part of its `message`, as for [`shorten`].
-    pub(super) fn send_json(&self, event: &impl Serialize, label: &str) {
+    pub(super) fn send_json(
+        &self,
+        event: &impl Serialize,
+        label: &str,
+        written: Option<OnWritten>,
+    ) {
         let Ok(lines) = &self.lines else {
             return;
         };
@@ -134,19 +139,24 @@ impl StatusStream {
         let limit = self.line_limit.unwrap_or(usize::MAX).min(room);
         // The line end is written too. Without room for an outcome, the whole line
         // ends the stream, so that `close` tells of the loss.
-        self.send_text(if line.len() < limit || room < LEAST_ROOM {
-            line
+        if line.len() < limit || room < LEAST_ROOM {
+            self.send_text_with(line, written);
         } else {
-            shorten(&json::fields(event), label, limit.saturating_sub(1))
-        });
+            let short = shorten(&json::fields(event), label, limit.saturating_sub(1));
+            self.send_text(short);
+        }
     }
 
     /// Sends one or more lines without the last line end.
-    pub(super) fn send_text(&self, mut text: String) {
+    pub(super) fn send_text(&self, text: String) {
+        self.send_text_with(text, None);
+    }
+
+    pub(super) fn send_text_with(&self, mut text: String, written: Option<OnWritten>) {
         text.push('\n');
         if let Ok(lines) = &self.lines {
             // The session goes on without a reader. `close` reports it.
-            let _ = lines.offer(text.into_bytes());
+            let _ = lines.offer_with(text.into_bytes(), written);
         }
     }
 
@@ -337,7 +347,7 @@ mod tests {
             let summary = json!({"accepted": 8192, "saved_valid": 8192});
             let event = json!({"event": "finished", "event_version": 2, "code": "ok",
                 "severity": "info", "exit_code": 0, "artifact_paths": paths, "summary": summary});
-            stream.send_json(&event, "");
+            stream.send_json(&event, "", None);
             // A slow disk is not what is tested here.
             assert!(stream.wait(Duration::from_secs(60)));
             assert_eq!(stream.close(), None);
@@ -363,7 +373,7 @@ mod tests {
         stream.send_text("y".repeat(MAX_WAITING_BYTES - 101));
         let event = json!({"event": "finished", "event_version": 2, "command_version": 1,
             "code": "ok", "severity": "info", "exit_code": 0, "run_directory": "/data/run"});
-        stream.send_json(&event, "");
+        stream.send_json(&event, "", None);
         let reading = thread::spawn(move || {
             let mut text = String::new();
             reader.read_to_string(&mut text).unwrap();

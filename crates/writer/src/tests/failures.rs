@@ -80,7 +80,7 @@ impl<F: Fn() -> io::Result<()> + Send + Sync> Probe for At<F> {
 
 fn failure(publication: Publication) -> String {
     match publication {
-        Publication::Failed(failure) => failure.error,
+        Publication::Failed(failure, _) => failure.error,
         other => panic!("stored in spite of the failure: {other:?}"),
     }
 }
