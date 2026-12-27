@@ -227,6 +227,7 @@ struct Bench {
 const START: u64 = 5_000_000 * MS;
 /// How long the session waits for a missing reading.
 pub const LIMIT_MS: u64 = 800;
+pub const WRITER_WAIT_MS: u64 = 2_000;
 
 /// What was asked for, and what the cameras have reported.
 pub fn settings(story: &Story, takes: &Path) -> (RequestedSession, Readback) {
@@ -284,7 +285,7 @@ fn captured(story: &Story, managed: bool) -> (Bench, tempfile::TempDir) {
         writer_threads: NonZeroUsize::MIN,
         limits: Limits {
             counters: Duration::from_millis(LIMIT_MS),
-            writers: Duration::from_secs(2),
+            writers: Duration::from_millis(WRITER_WAIT_MS),
             ..Limits::default()
         },
     };

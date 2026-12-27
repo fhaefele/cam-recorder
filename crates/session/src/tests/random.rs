@@ -7,7 +7,7 @@ use cam_recorder_run_report::{Outcome as RunOutcome, RequestState};
 use proptest::{collection::vec, prelude::*};
 
 use super::{
-    bench::{DiskTurn, Done, Fate, LIMIT_MS, Story, play, pulses},
+    bench::{DiskTurn, Done, Fate, LIMIT_MS, Story, WRITER_WAIT_MS, play, pulses},
     camera::{MS, Trouble},
 };
 
@@ -428,8 +428,12 @@ fn check_recovery(story: &Story, done: &Done) {
     );
     let elapsed = last.monotonic_ns.0 - done.events[0].monotonic_ns.0;
     // Allow a recorder pause, the remaining frames, final counts and writer
-    // turns. Only a hung disk can consume the bench's full 20 s drain wait.
-    let drain = if done.had_late_work { 20_000 } else { 0 };
+    // turns. A hung disk also consumes the writer wait after the cameras close.
+    let drain = if done.had_late_work {
+        WRITER_WAIT_MS
+    } else {
+        0
+    };
     assert!(elapsed <= (story.stop_ms + 6_000 + drain) * MS, "{story:?}");
 
     for event in &done.events {
