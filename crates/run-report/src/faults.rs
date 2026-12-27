@@ -244,8 +244,8 @@ impl Faults {
                 && let Some(acquisition) = self.acquisition(record.acquisition_index)
             {
                 let level = acquisition.levels.entry((camera, counter)).or_default();
-                level.read = level.read.max(time);
-                acquisition.reading = acquisition.reading.max(time);
+                level.read = time;
+                acquisition.reading = time;
             }
         }
     }

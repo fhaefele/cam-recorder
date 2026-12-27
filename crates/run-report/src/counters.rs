@@ -380,9 +380,9 @@ mod tests {
     #[test]
     fn a_value_from_before_a_new_start_is_compared_with_the_ones_before_it() {
         let counter = Counter::named(OVERFLOWS).unwrap();
-        for [first, second] in [[4, 0], [0, 4]] {
+        for [first, second] in [[9, 0], [0, 9]] {
             let mut level = level();
-            for (value, time) in [(first, 5), (second, 15), (9, 25)] {
+            for (value, time) in [(first, 5), (second, 15), (2, 25)] {
                 assert_eq!(level.take(counter, value, between(time, time + 1)), None);
                 level.restart(HostNanos(time + 5));
             }

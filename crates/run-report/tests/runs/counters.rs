@@ -549,7 +549,9 @@ fn an_accepted_request_ends_the_tuning_too() {
             run.record(name, End::Valid);
             handed_over(&mut run, name, &json!(count), &json!(count));
         }
-        run.stop();
+        let stopped = run.stop_acquisition();
+        stopped["transport_counters"]["SYN-C"]["overflow_count"] = json!(last);
+        run.shut_down();
         assert_eq!(states(&run.report())[1], ("two", state), "{last}");
     }
 }
@@ -584,7 +586,7 @@ fn a_fault_before_the_end_of_a_capture_counts_wherever_its_line_is() {
 /// The fault tells of another counter, or of another camera.
 #[test]
 fn only_its_own_increment_explains_a_rise() {
-    for camera in CAMERAS {
+    for (camera, other) in CAMERAS.iter().zip([Value::Null, json!(0)]) {
         let mut run = Run::start();
         run.record("one", End::Valid);
         handed_over(&mut run, "one", &json!(7), &json!(7));
@@ -596,12 +598,17 @@ fn only_its_own_increment_explains_a_rise() {
         fault["after"]["overflow_count"] = json!(8);
         fault["before"]["camera_frame_lost_count"] = Value::Null;
         fault["after"]["camera_frame_lost_count"] = json!(5);
+        if !other.is_null() {
+            fault["increments"]["camera_frame_lost_count"] = other;
+        }
         run.event("integrity-fault", fault);
         run.stop();
         let report = run.report();
         assert_eq!(states(&report), [("one", Doubtful), ("two", Doubtful)]);
         let sentence = format!("the value 5 for camera_frame_lost_count of camera {camera}");
         assert!(report.warnings().iter().any(|one| one.contains(&sentence)));
+        let advice = format!("and the link of camera {camera}");
+        assert!(report.text().contains(&advice), "{}", report.text());
     }
 }
 
@@ -640,6 +647,22 @@ fn only_two_counters_can_fall() {
                 report.warnings()
             );
         }
+    }
+}
+
+#[test]
+fn an_absent_camera_explains_only_its_own_gap() {
+    for (observed, state) in [("SYN-A", Valid), ("SYN-C", Doubtful)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let absent = json!({"kind": "missing-group-member", "reason": "synthetic",
+            "expected": CAMERAS, "observed": [observed]});
+        run.event("integrity-fault", absent);
+        let timing = doubts::timing(&json!({"frame_id_gaps": 1, "observed_frames": 900}));
+        let stopped = run.stop_acquisition();
+        stopped["camera_timing"] = json!({"SYN-C": timing["SYN-A"]});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{observed}");
     }
 }
 
@@ -802,4 +825,82 @@ fn a_later_reading_does_not_hide_which_recording_ended_first() {
             report.warnings()
         );
     }
+}
+
+/// The cameras are started again for each of the settings that somebody tries.
+#[test]
+fn counters_can_begin_again_from_the_start_of_the_tuning() {
+    for (is_tuning, state) in [(true, Valid), (false, Doubtful)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        handed_over(&mut run, "one", &json!(5), &json!(5));
+        if is_tuning {
+            run.event("tuning-unlocked", json!({}));
+        }
+        run.reject("rejected-not-armed");
+        let stopped = run.stop_acquisition();
+        stopped["transport_counters"]["SYN-C"]["overflow_count"] = json!(0);
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)]);
+    }
+}
+
+/// The recording that a fault spoils does not tell when the counters were read.
+#[test]
+fn the_values_of_a_fault_are_from_its_own_time() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    handed_over(&mut run, "one", &json!(5), &json!(5));
+    run.tune();
+    run.read_counters();
+    run.accept("two");
+    let mut fault = doubts::transport(1);
+    fault["camera_id"] = json!("SYN-C");
+    run.about("two", "integrity-fault", fault);
+    run.finish("two", End::Invalid);
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report)[0], ("one", Valid), "{}", report.text());
+}
+
+/// A value after the hand-over is newer than the recording, and can be newer
+/// than the last known one.
+#[test]
+fn a_rise_until_a_late_hand_over_is_noticed() {
+    for (after, state) in [(1, Valid), (3, Doubtful)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.wait(10);
+        run.read_counters();
+        run.record("two", End::Valid);
+        for (name, after) in [("two", Value::Null), ("one", json!(after))] {
+            let mut facts = doubts::handed_over(&json!(0), &json!(0));
+            let violations = |facts: &mut Value, key: &str, value| {
+                facts[key]["SYN-C"]["period_limit_violations"] = value;
+            };
+            violations(&mut facts, "transport_counters_before", json!(1));
+            if after.is_null() {
+                facts["transport_counters_after"] = Value::Null;
+            } else {
+                violations(&mut facts, "transport_counters_after", after);
+            }
+            run.about(name, "publication-continuity", facts);
+        }
+        run.stop();
+        assert_eq!(states(&run.report())[1], ("two", state));
+    }
+}
+
+/// Another version of the recorder can have more counters.
+#[test]
+fn a_rise_of_an_unknown_counter_concerns_every_recording_before_it() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.wait(10);
+    run.read_counters();
+    let mut fault = doubts::transport(0);
+    fault["increments"] = json!({"synthetic_count": 1});
+    run.event("integrity-fault", fault);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Doubtful)]);
 }
