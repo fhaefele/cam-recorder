@@ -143,7 +143,7 @@ pub(crate) fn readout_times_us(path: &Path, contents: &Contents) -> Result<Vec<f
             if !is_confirmed(hardware, time)? && configured.has_other_readout(hardware) {
                 return Err("the sensor readout time differs from that of an equal camera".into());
             }
-            if period_us.is_some_and(|period| time > period) {
+            if period_us.is_some_and(|period| time > period + ROUNDING_US) {
                 return Err("the sensor readout time is longer than the period".into());
             }
             match configured.contradiction(id, settings) {
@@ -243,7 +243,7 @@ fn readout_time_us(hardware: &Value, settings: &Attributes) -> Result<f64, Strin
 
 /// Compares the readout time with the maximum rate of the camera, which depends
 /// either on it or on the exposure, whatever takes longer. Fails if neither
-/// explains the rate. Says whether it was the readout time.
+/// explains the rate. Says whether only the readout time does.
 fn is_confirmed(hardware: &Value, readout_us: f64) -> Result<bool, String> {
     let maximum_hz = hardware["maximum_acquisition_rate_hz"].as_f64();
     let maximum_hz = maximum_hz.filter(|rate| rate.is_finite() && *rate > 0.0);
@@ -251,11 +251,11 @@ fn is_confirmed(hardware: &Value, readout_us: f64) -> Result<bool, String> {
         / maximum_hz.ok_or(
             "the session log has no maximum rate that the sensor readout time can be compared with",
         )?;
-    if (shortest_us - readout_us).abs() <= ROUNDING_US {
-        return Ok(true);
-    }
     let exposure_us = hardware["exposure_us"].as_f64();
     let is_exposure = exposure_us.is_some_and(|time| PAUSE_US.contains(&(shortest_us - time)));
+    if (shortest_us - readout_us).abs() <= ROUNDING_US {
+        return Ok(!is_exposure);
+    }
     if is_exposure && readout_us < shortest_us {
         return Ok(false);
     }
