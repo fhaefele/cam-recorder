@@ -295,13 +295,21 @@ mod installed {
         fn build(&self, commit: &str) {
             let build = archive(self.directory.path(), commit);
             let script = format!(
-                "#!/bin/sh\ncase $* in\n'auth token') ;;\n*/runs\\?*) echo 7 ;;\n\
-                 */runs/7/artifacts*) echo '8 sha256:{}' ;;\n\
-                 */artifacts/8/zip) cat '{}' ;;\n*) exit 1 ;;\nesac\n",
+                "#!/bin/sh\ncase $* in\n'auth token'*) echo secret ;;\n*/runs\\?*) echo 7 ;;\n\
+                 */runs/7/artifacts*) echo '8 sha256:{}' ;;\n*) exit 1 ;;\nesac\n",
                 &checksum(&build)[..64],
-                build.display()
             );
             self.gh(&script);
+            // GitHub itself is never asked. It gives the file to users that it knows.
+            let script = format!(
+                "#!/bin/sh\ncase $* in\n\
+                 *https://api.github.com/repos/fhaefele/cam-recorder/actions/artifacts/8/zip*)\n\
+                 [ \"$(cat)\" = 'Authorization: Bearer secret' ] || exit 22\n\
+                 while [ \"$1\" != -o ]; do shift; done\ncp '{}' \"$2\" ;;\n\
+                 *https://*) exit 6 ;;\n*) exec /usr/bin/curl \"$@\" ;;\nesac\n",
+                build.display()
+            );
+            write_program(&self.path("tools/curl"), script);
         }
 
         fn gh(&self, script: &str) {
@@ -316,9 +324,21 @@ mod installed {
         }
 
         fn run_script(&self, shell: &str, script: fs::File, arguments: &[&str]) -> Output {
+            let place = format!("file://{}", self.directory.path().display());
+            self.run_from(&place, shell, script, arguments)
+        }
+
+        fn run_from(
+            &self,
+            github: &str,
+            shell: &str,
+            script: fs::File,
+            arguments: &[&str],
+        ) -> Output {
             let tools = format!("{}:/usr/bin:/bin", self.path("tools").display());
-            Command::new(shell)
-                .args(["-s", "--", "--non-interactive"])
+            // A script that waits for ever fails.
+            Command::new("/usr/bin/timeout")
+                .args(["100", shell, "-s", "--", "--non-interactive"])
                 .args(arguments)
                 .stdin(script)
                 .env_clear()
@@ -326,10 +346,7 @@ mod installed {
                 .env("TMPDIR", self.directory.path().join("home"))
                 .env("PATH", tools)
                 .env("CAM_RECORDER_GITHUB_API", &self.api)
-                .env(
-                    "CAM_RECORDER_GITHUB",
-                    format!("file://{}", self.directory.path().display()),
-                )
+                .env("CAM_RECORDER_GITHUB", github)
                 .output()
                 .unwrap()
         }
@@ -497,6 +514,33 @@ mod installed {
         let file = "fhaefele/cam-recorder/releases/latest/download/";
         fs::write(computer.path(file).join(FILE), "damaged").unwrap();
         refused(&[], "right checksum");
+    }
+
+    /// The script waits a minute. Here, each of its minutes takes a second.
+    #[test]
+    fn the_script_does_not_wait_for_ever() {
+        let computer = NewComputer::new();
+        // It gets connections, but nobody answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", silent.local_addr().unwrap());
+        computer.gh("#!/bin/sh\n[ \"$1\" = auth ] || exec sleep 1000\n");
+        for tool in ["curl", "timeout"] {
+            let script = format!(
+                "#!/bin/sh\nfor word do\nshift\n[ \"$word\" != 60 ] || word=1\n\
+                 set -- \"$@\" \"$word\"\ndone\nexec /usr/bin/{tool} \"$@\"\n"
+            );
+            write_program(&computer.path("tools").join(tool), script);
+        }
+        for (channel, problem) in [
+            ("stable", "it cannot be reached"),
+            ("main", "GitHub cannot be asked"),
+        ] {
+            let script = fs::File::open(SCRIPT).unwrap();
+            let done = computer.run_from(&address, "sh", script, &["--channel", channel]);
+            let error = error(&done);
+            assert!(error.contains(problem), "{error}");
+            assert!(computer.names_in_home().is_empty());
+        }
     }
 
     #[test]
