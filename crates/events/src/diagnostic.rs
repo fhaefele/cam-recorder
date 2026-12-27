@@ -8,7 +8,6 @@ const MAX_ENTRIES: usize = 16;
 const MAX_FAULT_ENTRIES: usize = 96 - MAX_ENTRIES;
 const MAX_NESTING: usize = 3;
 const MAX_KEY_CHARS: usize = 128;
-const MAX_TEXT_CHARS: usize = 256;
 const MAX_CAUSE_CHARS: usize = 4096;
 
 /// Facts about a failure for programs, next to its message for people.
@@ -32,6 +31,9 @@ pub enum Scalar {
 }
 
 impl Diagnostic {
+    /// Longer text is cut.
+    pub const MAX_TEXT_CHARS: usize = 256;
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -88,7 +90,7 @@ fn bounded(key: &str, value: Value, depth: usize, remaining: &mut usize) -> Valu
             let limit = if is_cause {
                 MAX_CAUSE_CHARS
             } else {
-                MAX_TEXT_CHARS
+                Diagnostic::MAX_TEXT_CHARS
             };
             text.chars().take(limit).collect::<String>().into()
         }

@@ -46,7 +46,7 @@ impl Request {
             ToCameras::PulseAcknowledgement { .. } => Some(Self::PulseAcknowledgement),
             ToCameras::Close => Some(Self::Close),
             // The thread that reads them is done with them before the next one.
-            ToCameras::TakePool
+            ToCameras::TakePool { .. }
             | ToCameras::Grants(_)
             | ToCameras::LowerAcknowledgement
             | ToCameras::Alive { .. } => None,
@@ -58,7 +58,7 @@ impl Request {
             FromCameras::Opened(_) => Some(Self::Open),
             FromCameras::Started(_) => Some(Self::Start),
             FromCameras::Stopped(_) => Some(Self::Stop),
-            FromCameras::PoolReturned(_) => Some(Self::ReturnPool),
+            FromCameras::PoolReturned { .. } => Some(Self::ReturnPool),
             FromCameras::AcknowledgementRaised(_) => Some(Self::PulseAcknowledgement),
             _ => None,
         }
@@ -153,7 +153,7 @@ mod tests {
         (1..=seconds).find(|&second| {
             let now = begin + second * SECOND;
             if second.is_multiple_of(sending) {
-                contact.sending(&FromCameras::PoolTaken, now);
+                contact.sending(&FromCameras::PoolTaken { handover: 1 }, now);
             }
             let alive = ToCameras::Alive { read: read(second) };
             assert_eq!(contact.received(&alive, now), Ok(false));
@@ -200,7 +200,7 @@ mod tests {
         let now = Instant::now();
         let mut contact = Contact::new(now);
         for _ in 0..3 {
-            contact.sending(&FromCameras::PoolTaken, now);
+            contact.sending(&FromCameras::PoolTaken { handover: 1 }, now);
         }
         let mut alive = |read| contact.received(&ToCameras::Alive { read }, now);
         assert!(alive(4).is_err());

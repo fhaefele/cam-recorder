@@ -79,7 +79,10 @@ mod tests {
         for (messages, may_run) in [
             (vec![], true),
             (vec![started()], true),
-            (vec![started(), FromCameras::PoolTaken], true),
+            (
+                vec![started(), FromCameras::PoolTaken { handover: 1 }],
+                true,
+            ),
             (vec![started(), stopped(Err(failed()))], true),
             (vec![started(), stopped(Ok(()))], false),
             (vec![started(), FromCameras::Fault(failed().into())], false),

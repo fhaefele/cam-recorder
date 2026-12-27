@@ -1,50 +1,43 @@
-use super::reader::{Decoded, Entry, Record};
-use crate::{
-    AcknowledgementPhase, ConfigurationApplied, Decision, EventBody, EventId, FrameLoss, HostNanos,
-    PreviewReady, RecordingSummary, SegmentRef, SessionStart, Startup, Validity,
+use super::{
+    RecordingResult,
+    reader::{Decoded, Entry, Record},
+    run::Run,
+    trouble::Trouble,
 };
-use std::{collections::HashMap, fmt, num::NonZeroU64, path::Path};
+use crate::{Event, EventBody, HostNanos, RecordingSummary};
+use std::{fmt, num::NonZeroU64};
 
 /// How a session ended, as far as its log can prove.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionEnd {
-    /// The log has one whole session and nothing in it disagrees with the
-    /// summary:
+    /// The log has one whole session, and the summary has the counts that follow
+    /// from its events:
     ///
     /// - `session-start` is the first line and `shutdown-complete` the last.
-    ///   Every line between them is intact and there is no second start.
-    /// - Every event that names the run directory, the configuration file or
-    ///   the run identifier names the same one. The recordings and the files
-    ///   with the applied settings are in the run directory.
-    /// - Every event has the index of the acquisition that was running, from 1
-    ///   and one higher after every `recovery-restarting`. An acquisition has
-    ///   at most one `startup`, and it comes before the first request.
-    /// - No event is older than the start of the session, and none has a later
-    ///   settings revision than `shutdown-complete`.
-    /// - Every recording was accepted once, before any other event about it.
-    ///   Those events repeat its acquisition index and settings revision.
-    /// - The paths of all recordings begin with the same directory in the same
-    ///   words, and no two have the same name. An incomplete recording has the
-    ///   reserved path with `.incomplete` before the extension, which no
-    ///   reserved path has. A capture is not valid if it has losses or if its
-    ///   acknowledgement failed.
-    /// - A finished recording has the path that was reserved for it and is
-    ///   valid exactly if its capture was. No event changes that verdict, or
-    ///   the result of a recording that has a file.
-    /// - The summary has the counts that follow from the events. An accepted
-    ///   recording without a result counts as a publication failure.
+    ///   Every line between them is intact.
+    /// - No event contradicts another, comes before one that is its cause, or is
+    ///   of another run, of another acquisition or of other settings.
+    ///   [`Decoded::Unknown`] events are only intact, because a later version can
+    ///   add some.
+    /// - A valid recording was accepted while the cameras ran, captured with all
+    ///   cameras of the settings and all frames of the window that applied to
+    ///   it, acknowledged, judged to be without loss and stored under the path
+    ///   that was reserved for it. Its request is the first of these events and
+    ///   its result the last. The others come once each, in any order.
+    /// - The session stopped its cameras before it ended, if an event says that it
+    ///   used any.
+    /// - A recording that has no known file at its path counts as a publication
+    ///   failure.
     ///
-    /// [`Decoded::Unknown`] events are intact, because a later version can add
-    /// some.
+    /// An event that is damaged and still plausible stays unnoticed if nothing
+    /// follows from it, such as a time or a counter for the operator.
     ///
-    /// Only what can change the outcome or the counts is compared. Other facts
-    /// can contradict each other, such as the hashes of applied settings.
+    /// See [what a recorder has to write](crate#what-a-recorder-has-to-write).
     ///
-    /// Damage that leaves a plausible and consistent log cannot be found. A
-    /// changed value that no other event repeats, such as a frame count or the
-    /// text of a fault, stays unnoticed. So does an event that is missing or
-    /// has another name if no other one depends on it. A `failure` is such an
-    /// event, so this outcome does not prove that a session had no error.
+    /// The session can say itself that something went wrong, or fail to prove
+    /// that its cameras stopped, see
+    /// [`LogReader::reported_trouble`](super::LogReader::reported_trouble).
+    /// Only without that is it a success.
     Stopped(RecordingSummary),
     Unknown(UnknownEnd),
 }
@@ -105,15 +98,17 @@ pub enum Conflict {
     ConfigurationPath,
     RunId,
     Acquisition,
-    RepeatedStartup,
-    RequestBeforeStartup,
     Revision,
+    /// The settings cannot be read, contradict each other or have other cameras.
+    Settings,
+    /// The session or the recording was in a state in which this event cannot
+    /// come, or not with these facts.
+    Place,
     RepeatedAcceptance,
     NeverAccepted,
     Acceptance,
     RecordingPath,
     Verdict,
-    Result,
     /// The summary has another count than the events.
     Count {
         /// What is counted, in the singular.
@@ -132,9 +127,9 @@ impl fmt::Display for Conflict {
             Self::ConfigurationPath => "names another configuration file than the lines before it",
             Self::RunId => "has another run_id than the lines before it",
             Self::Acquisition => "has another acquisition index than the lines before it lead to",
-            Self::RepeatedStartup => "starts an acquisition that was already running",
-            Self::RequestBeforeStartup => "has a request from before the acquisition started",
-            Self::Revision => "ends the session with older settings than a line before it has",
+            Self::Revision => "has other settings than the lines before it lead to",
+            Self::Settings => "has settings that do not fit together or to the cameras before",
+            Self::Place => "does not fit to what the lines before it tell",
             Self::RepeatedAcceptance => "accepts a recording that was already accepted",
             Self::NeverAccepted => "is about a recording that no line before it accepted",
             Self::Acceptance => {
@@ -142,7 +137,6 @@ impl fmt::Display for Conflict {
             }
             Self::RecordingPath => "has a path that does not fit the accepted request",
             Self::Verdict => "contradicts what is known about the validity of the recording",
-            Self::Result => "changes the result of a recording that was already stored",
             Self::Count {
                 what,
                 summary,
@@ -158,361 +152,144 @@ impl fmt::Display for Conflict {
     }
 }
 
-/// Judges from the lines of a log how its session ended.
-///
-/// The recorder writes many facts more than once. The end of a session is known
-/// only if all of them agree, so that no single line has to be trusted.
-#[derive(Default)]
-pub(super) struct Session(State);
-
-#[derive(Default)]
-enum State {
-    #[default]
-    Empty,
-    Running(Box<Run>),
-    /// The last line was `shutdown-complete` and agrees with the others.
-    Stopped(RecordingSummary),
-    Unclear(UnknownEnd),
+/// What a line says that every event has, and its own facts unless this version
+/// does not know the event.
+#[derive(Clone, Copy)]
+pub(crate) struct Facts<'a> {
+    pub monotonic_ns: HostNanos,
+    pub acquisition_index: NonZeroU64,
+    pub configuration_revision: u64,
+    pub body: Option<&'a EventBody>,
 }
 
-impl Session {
-    pub(super) fn observe(&mut self, entry: &Entry) {
-        let line = entry.line;
-        let contradiction = |conflict| UnknownEnd::Contradiction { line, conflict };
-        let intact = match &entry.content {
-            Ok(record) if !matches!(record.body, Decoded::Invalid(_)) => Some(record),
-            _ => None,
-        };
-        let next = match (&mut self.0, intact) {
-            (State::Unclear(_), _) => return,
-            (State::Stopped(_), _) => Err(UnknownEnd::LinesAfterShutdown),
-            (_, None) => Err(UnknownEnd::Unreadable { line }),
-            (State::Empty, Some(record)) => match &record.body {
-                Decoded::Event(EventBody::SessionStart(start)) => Run::new(record, start)
-                    .map(|run| State::Running(Box::new(run)))
-                    .map_err(contradiction),
-                _ => Err(UnknownEnd::NoStart),
-            },
-            (State::Running(run), Some(record)) => match &record.body {
-                Decoded::Event(EventBody::SessionStart(_)) => Err(UnknownEnd::SeveralStarts),
-                _ => match run.observe(record) {
-                    Ok(None) => return,
-                    Ok(Some(summary)) => Ok(State::Stopped(summary)),
-                    Err(conflict) => Err(contradiction(conflict)),
-                },
-            },
-        };
-        self.0 = next.unwrap_or_else(State::Unclear);
-    }
-
-    /// The judgement if no line follows.
-    pub(super) fn end(&self) -> SessionEnd {
-        match self.0 {
-            State::Empty | State::Running(_) => SessionEnd::Unknown(UnknownEnd::NoShutdown),
-            State::Stopped(summary) => SessionEnd::Stopped(summary),
-            State::Unclear(reason) => SessionEnd::Unknown(reason),
-        }
-    }
-}
-
-/// What the lines so far say about a running session. It is not larger than
-/// the lines themselves.
-struct Run {
-    started_ns: HostNanos,
-    configuration_path: String,
-    run_directory: String,
-    /// From the first `startup`.
-    run_id: Option<String>,
-    acquisition: NonZeroU64,
-    /// There was a `startup` in this acquisition.
-    acquisition_started: bool,
-    newest_revision: u64,
-    rejected: u64,
-    /// The directory of the recordings, exactly as the first one spells it.
-    recordings_directory: Option<String>,
-    accepted: HashMap<EventId, Recording>,
-}
-
-struct Recording {
-    segment: SegmentRef,
-    acknowledgement_failed: bool,
-    /// Whether the capture was valid, as soon as that was decided.
-    capture_valid: Option<bool>,
-    /// The recorder can try again after a failure, so the last one counts.
-    result: Option<RecordingResult>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum RecordingResult {
-    Valid,
-    Invalid,
-    Incomplete,
-    Failed,
-}
-
-fn agree(same: bool, conflict: Conflict) -> Result<(), Conflict> {
+pub(super) fn agree(same: bool, conflict: Conflict) -> Result<(), Conflict> {
     if same { Ok(()) } else { Err(conflict) }
 }
 
-impl Run {
-    fn new(record: &Record, start: &SessionStart) -> Result<Self, Conflict> {
-        let mut run = Self {
-            started_ns: record.monotonic_ns,
-            configuration_path: start.configuration_path.clone(),
-            run_directory: start.run_directory.clone(),
-            run_id: None,
-            acquisition: NonZeroU64::MIN,
-            acquisition_started: false,
-            newest_revision: 0,
-            rejected: 0,
-            recordings_directory: None,
-            accepted: HashMap::new(),
+impl<'a> Facts<'a> {
+    /// Nothing if the line is damaged.
+    fn of(entry: &'a Entry) -> Option<Self> {
+        let record = entry.content.as_ref().ok()?;
+        let body = match &record.body {
+            Decoded::Event(body) => Some(body),
+            Decoded::Unknown => None,
+            Decoded::Invalid(_) => return None,
         };
-        run.follow(record)?;
-        Ok(run)
-    }
-
-    /// Takes the facts of an intact line, or tells what they contradict.
-    /// Returns the confirmed summary of the last event.
-    fn observe(&mut self, record: &Record) -> Result<Option<RecordingSummary>, Conflict> {
-        self.follow(record)?;
-        let Decoded::Event(body) = &record.body else {
-            return Ok(None);
-        };
-        match body {
-            EventBody::Startup(startup) => self.start_acquisition(startup)?,
-            EventBody::PreviewReady(PreviewReady { run_directory, .. }) => {
-                self.has_directory(run_directory)?;
-            }
-            EventBody::ConfigurationApplied(ConfigurationApplied { snapshot, .. }) => {
-                self.contains(snapshot)?;
-            }
-            EventBody::RecoveryRestarting(restart) => {
-                let next = self.acquisition.checked_add(1);
-                agree(
-                    next == Some(restart.next_acquisition_index),
-                    Conflict::Acquisition,
-                )?;
-                self.acquisition = restart.next_acquisition_index;
-                self.acquisition_started = false;
-            }
-            EventBody::Request(request) => {
-                agree(self.acquisition_started, Conflict::RequestBeforeStartup)?;
-                match &request.decision {
-                    Decision::Accepted { segment, .. } => self.accept(segment)?,
-                    Decision::Rejected { .. } => self.rejected += 1,
-                }
-            }
-            EventBody::ShutdownComplete(shutdown) => {
-                agree(
-                    record.configuration_revision == self.newest_revision,
-                    Conflict::Revision,
-                )?;
-                self.confirm(&shutdown.summary)?;
-                return Ok(Some(shutdown.summary));
-            }
-            _ => {
-                if let Some(segment) = body.segment() {
-                    self.recording(segment)?.observe(body)?;
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// The facts that every event has, also one of a later version.
-    fn follow(&mut self, record: &Record) -> Result<(), Conflict> {
-        agree(
-            record.monotonic_ns >= self.started_ns,
-            Conflict::OlderThanStart,
-        )?;
-        agree(
-            record.acquisition_index == self.acquisition,
-            Conflict::Acquisition,
-        )?;
-        self.newest_revision = self.newest_revision.max(record.configuration_revision);
-        Ok(())
-    }
-
-    fn start_acquisition(&mut self, startup: &Startup) -> Result<(), Conflict> {
-        self.has_directory(&startup.run_directory)?;
-        self.contains(&startup.effective_configuration_path)?;
-        agree(
-            startup.configuration_path == self.configuration_path,
-            Conflict::ConfigurationPath,
-        )?;
-        let run_id = self.run_id.get_or_insert_with(|| startup.run_id.clone());
-        agree(*run_id == startup.run_id, Conflict::RunId)?;
-        agree(!self.acquisition_started, Conflict::RepeatedStartup)?;
-        self.acquisition_started = true;
-        Ok(())
-    }
-
-    fn has_directory(&self, run_directory: &str) -> Result<(), Conflict> {
-        agree(run_directory == self.run_directory, Conflict::RunDirectory)
-    }
-
-    /// Whether a file is in the run directory. Only the last part of the
-    /// directory is compared, because the path before it can lead through
-    /// symbolic links that are resolved in one event and not in the other.
-    fn contains(&self, file: &str) -> Result<(), Conflict> {
-        let directory = Path::new(file).parent().and_then(Path::file_name);
-        let run_directory = Path::new(&self.run_directory).file_name();
-        agree(directory == run_directory, Conflict::RunDirectory)
-    }
-
-    fn accept(&mut self, segment: &SegmentRef) -> Result<(), Conflict> {
-        self.contains(segment.event_id.as_str())?;
-        // The same directory in the same words and a name of its own mean a file
-        // of its own. An incomplete recording has a name that no other can have.
-        let (directory, name) = split(segment.event_id.as_str());
-        let first = self
-            .recordings_directory
-            .get_or_insert_with(|| directory.to_owned());
-        agree(first == directory, Conflict::RunDirectory)?;
-        let is_usual = matches!(split_extension(name), (stem, ".h5") if !stem.is_empty())
-            && !name.contains(INCOMPLETE)
-            && !name.contains('\0');
-        agree(is_usual, Conflict::RecordingPath)?;
-        agree(
-            segment.capture_acquisition_index == self.acquisition,
-            Conflict::Acquisition,
-        )?;
-        let recording = Recording {
-            segment: segment.clone(),
-            acknowledgement_failed: false,
-            capture_valid: None,
-            result: None,
-        };
-        let before = self.accepted.insert(segment.event_id.clone(), recording);
-        agree(before.is_none(), Conflict::RepeatedAcceptance)
-    }
-
-    /// The accepted recording that another event is about.
-    fn recording(&mut self, segment: &SegmentRef) -> Result<&mut Recording, Conflict> {
-        let recording = self
-            .accepted
-            .get_mut(&segment.event_id)
-            .ok_or(Conflict::NeverAccepted)?;
-        agree(recording.segment == *segment, Conflict::Acceptance)?;
-        Ok(recording)
-    }
-
-    fn confirm(&self, summary: &RecordingSummary) -> Result<(), Conflict> {
-        let results = |result: Option<RecordingResult>| {
-            let same = self.accepted.values().filter(|one| one.result == result);
-            same.count() as u64
-        };
-        let without_file = results(Some(RecordingResult::Failed)) + results(None);
-        for (what, summary, events) in [
-            (
-                "valid recording",
-                summary.saved_valid,
-                results(Some(RecordingResult::Valid)),
-            ),
-            (
-                "invalid recording",
-                summary.saved_invalid,
-                results(Some(RecordingResult::Invalid)),
-            ),
-            (
-                "incomplete recording",
-                summary.incomplete,
-                results(Some(RecordingResult::Incomplete)),
-            ),
-            (
-                "publication failure",
-                summary.publication_failures,
-                without_file,
-            ),
-            ("rejected request", summary.rejected, self.rejected),
-        ] {
-            agree(
-                summary == events,
-                Conflict::Count {
-                    what,
-                    summary,
-                    events,
-                },
-            )?;
-        }
-        Ok(())
+        Some(Self {
+            monotonic_ns: record.monotonic_ns,
+            acquisition_index: record.acquisition_index,
+            configuration_revision: record.configuration_revision,
+            body,
+        })
     }
 }
 
-impl Recording {
-    fn observe(&mut self, body: &EventBody) -> Result<(), Conflict> {
-        let reserved = self.segment.event_id.as_str();
-        let is_incomplete = |path: &str| {
-            let (stem, extension) = split_extension(reserved);
-            path == format!("{stem}{INCOMPLETE}{extension}")
+/// Judges from the events of a session how it ended, for the reader of a log and
+/// for the command that shows the session.
+#[derive(Default)]
+pub(crate) struct Session {
+    run: Option<Box<Run>>,
+    /// The first reason why the end is unknown.
+    problem: Option<UnknownEnd>,
+    /// The event with which it came up, if this version knows it.
+    problem_event: Option<&'static str>,
+}
+
+impl Session {
+    /// Takes the next event as the log tells it. Some values mean something else there,
+    /// for example a time of 0, and the verdict must not depend on who reads them.
+    pub(crate) fn observe_event(&mut self, line: u64, event: &Event) {
+        let content = Record::written(event);
+        self.observe_entry(&Entry { line, content });
+    }
+
+    pub(super) fn observe_entry(&mut self, entry: &Entry) {
+        self.observe(entry.line, Facts::of(entry));
+    }
+
+    /// Takes the next event, or nothing for a damaged line. The session is also
+    /// followed after a problem, as far as possible.
+    fn observe(&mut self, line: u64, facts: Option<Facts>) {
+        let is_over = self.summary().is_some();
+        let taken = match facts {
+            Some(facts) => self.take(line, facts),
+            None => Err(UnknownEnd::Unreadable { line }),
         };
-        match body {
-            EventBody::Acknowledgement(acknowledgement) => {
-                self.acknowledgement_failed |= acknowledgement.failure.is_some()
-                    || acknowledgement.repeated_failure
-                    || acknowledgement.phase == AcknowledgementPhase::LowFailed;
-                self.verdict_is_possible()?;
-            }
-            EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) => {
-                let verdict = self.capture_valid.get_or_insert(summary.valid);
-                agree(*verdict == summary.valid, Conflict::Verdict)?;
-                let without_loss = summary.losses.is_empty() && summary.losses_omitted == 0;
-                agree(without_loss || !summary.valid, Conflict::Verdict)?;
-                self.acknowledgement_failed |= summary.repeated_failure;
-                self.verdict_is_possible()?;
-            }
-            EventBody::WriterStart(start) => {
-                agree(start.path == reserved, Conflict::RecordingPath)?;
-            }
-            EventBody::WriterComplete(complete) => {
-                agree(complete.path == reserved, Conflict::RecordingPath)?;
-                let valid = complete.validity == Validity::Valid;
-                agree(self.capture_valid == Some(valid), Conflict::Verdict)?;
-                self.settle(if valid {
-                    RecordingResult::Valid
-                } else {
-                    RecordingResult::Invalid
-                })?;
-            }
-            EventBody::WriterFailure(_) => self.settle(RecordingResult::Failed)?,
-            EventBody::SegmentIncompleteQueued(queued) => {
-                agree(is_incomplete(&queued.path), Conflict::RecordingPath)?;
-            }
-            EventBody::SegmentIncomplete(incomplete) => {
-                agree(is_incomplete(&incomplete.path), Conflict::RecordingPath)?;
-                self.settle(RecordingResult::Incomplete)?;
-            }
-            _ => {}
+        let judged = if is_over {
+            Err(UnknownEnd::LinesAfterShutdown)
+        } else {
+            taken
+        };
+        if let (Err(problem), None) = (judged, self.problem) {
+            self.problem = Some(problem);
+            self.problem_event = facts.and_then(|facts| Some(facts.body?.name()));
         }
-        Ok(())
     }
 
-    fn verdict_is_possible(&self) -> Result<(), Conflict> {
-        let impossible = self.acknowledgement_failed && self.capture_valid == Some(true);
-        agree(!impossible, Conflict::Verdict)
+    fn take(&mut self, line: u64, facts: Facts) -> Result<(), UnknownEnd> {
+        let judged = match (&mut self.run, facts.body) {
+            (None, Some(EventBody::SessionStart(start))) => self
+                .run
+                .insert(Box::new(Run::new(facts, start)))
+                .follow(facts),
+            (None, _) => {
+                // What follows counts all the same.
+                let run = self.run.insert(Box::new(Run::without_start(facts)));
+                let _ = run.observe(facts);
+                return Err(UnknownEnd::NoStart);
+            }
+            (Some(_), Some(EventBody::SessionStart(_))) => return Err(UnknownEnd::SeveralStarts),
+            (Some(run), _) => run.observe(facts),
+        };
+        judged.map_err(|conflict| UnknownEnd::Contradiction { line, conflict })
     }
 
-    fn settle(&mut self, result: RecordingResult) -> Result<(), Conflict> {
-        let may_change = matches!(self.result, None | Some(RecordingResult::Failed));
-        agree(may_change || self.result == Some(result), Conflict::Result)?;
-        self.result = Some(result);
-        Ok(())
+    fn summary(&self) -> Option<RecordingSummary> {
+        self.run.as_ref()?.summary
     }
-}
 
-/// Comes before the extension of an unfinished recording.
-const INCOMPLETE: &str = ".incomplete";
+    /// The judgement if no line follows.
+    pub(crate) fn end(&self) -> SessionEnd {
+        match (self.problem, self.summary()) {
+            (Some(reason), _) => SessionEnd::Unknown(reason),
+            (None, Some(summary)) => SessionEnd::Stopped(summary),
+            (None, None) => SessionEnd::Unknown(UnknownEnd::NoShutdown),
+        }
+    }
 
-/// The directory and the name in a path of the recorder. The text counts, not
-/// where it leads, because two spellings can lead to one file.
-fn split(path: &str) -> (&str, &str) {
-    path.rsplit_once('/').unwrap_or(("", path))
-}
+    /// The event that contradicts the others.
+    pub(crate) fn problem_event(&self) -> Option<&'static str> {
+        self.problem_event
+    }
 
-/// Divides before the last dot of the name.
-fn split_extension(path: &str) -> (&str, &str) {
-    let name = path.len() - split(path).1.len();
-    let dot = path[name..].rfind('.').map_or(path.len(), |dot| name + dot);
-    path.split_at(dot)
+    /// See [`LogReader::reported_trouble`](super::LogReader::reported_trouble).
+    pub(crate) fn reported_trouble(&self) -> Option<&Trouble> {
+        self.run.as_ref()?.troubles.first()
+    }
+
+    /// Nothing if no `session-start` told it.
+    pub(crate) fn run_directory(&self) -> Option<&str> {
+        let run = self.run.as_ref()?;
+        (!run.run_directory.is_empty()).then_some(&*run.run_directory)
+    }
+
+    /// What the events say about every accepted recording, in the order of the
+    /// acceptance.
+    pub(crate) fn recordings(&self) -> Vec<(&str, Option<RecordingResult>)> {
+        let accepted = self.run.iter().flat_map(|run| run.accepted.values());
+        let mut recordings: Vec<_> = accepted.collect();
+        recordings.sort_unstable_by_key(|recording| recording.number);
+        let known = recordings.into_iter();
+        known
+            .map(|recording| (recording.segment.event_id.as_str(), recording.result))
+            .collect()
+    }
+
+    /// The counts that follow from the events, whatever a summary says.
+    pub(crate) fn counts(&self) -> RecordingSummary {
+        self.run
+            .as_ref()
+            .map(|run| run.counts())
+            .unwrap_or_default()
+    }
 }

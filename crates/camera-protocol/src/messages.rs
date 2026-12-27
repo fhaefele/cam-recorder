@@ -18,7 +18,11 @@ pub enum ToCameras {
     /// The bytes of [`ImagePool::send_to`](cam_recorder_images::ImagePool::send_to)
     /// follow directly. Answered by [`FromCameras::PoolTaken`]. The process must
     /// not have a pool.
-    TakePool,
+    TakePool {
+        /// The recorder gives each handover another number. The answers repeat it, so that
+        /// none can be taken for that of another handover.
+        handover: u64,
+    },
     /// Slots that may be filled. Those that arrive while the process has no pool
     /// are discarded.
     Grants(Vec<Grant>),
@@ -60,12 +64,18 @@ pub enum ToCameras {
 #[derive(Debug, PartialEq)]
 pub enum FromCameras {
     Opened(Result<Opened, CameraError>),
-    PoolTaken,
+    PoolTaken {
+        handover: u64,
+    },
     Started(Result<QuietBoundaries, CameraError>),
     /// The error means that there was nothing to stop.
     Stopped(Result<CaptureEnd, CameraError>),
-    /// The process has no access to the slots any more.
-    PoolReturned(Result<(), CameraError>),
+    /// The process has no access to the slots any more, unless this is an error.
+    PoolReturned {
+        /// That of the pool which it had, or `None` if it had none.
+        handover: Option<u64>,
+        result: Result<(), CameraError>,
+    },
     AcknowledgementRaised(Result<Switched, CameraError>),
     AcknowledgementLowered(Result<Switched, CameraError>),
     /// The last message. A request that has no answer until then gets none any more. `None`
@@ -254,7 +264,9 @@ pub struct QuietBoundaries {
     pub is_complete: bool,
     /// Whether each camera has as many images as pulses were counted since the start, with
     /// those that cannot be used and those that the driver lost, or
-    /// [`Self::LATEST_IMAGE`] has passed since the pulses were stopped.
+    /// [`Self::LATEST_IMAGE`] had passed since the pulses were stopped when the reading began.
+    /// Only the time counts if 65,536 pulses can have come, because the counter wraps then
+    /// and equal numbers prove nothing.
     pub is_none_on_its_way: bool,
 }
 
@@ -263,7 +275,7 @@ impl QuietBoundaries {
     /// some milliseconds.
     ///
     /// A [limit](StopCapture::limit) that is shorter cannot give settled counts if a camera
-    /// has skipped a pulse.
+    /// has skipped a pulse, or after about 65,000 pulses.
     pub const LATEST_IMAGE: Duration = Duration::from_millis(500);
 
     /// Whether the readings are complete and equal, no image waits, and none is on its way.
@@ -669,7 +681,7 @@ impl Error for CameraError {}
 
 wire_enum!(ToCameras {
     1 => Open(request),
-    2 => TakePool,
+    2 => TakePool { handover },
     3 => Grants(grants),
     4 => Start(capture),
     5 => Stop(capture),
@@ -681,10 +693,10 @@ wire_enum!(ToCameras {
 });
 wire_enum!(FromCameras {
     1 => Opened(result),
-    2 => PoolTaken,
+    2 => PoolTaken { handover },
     3 => Started(result),
     4 => Stopped(result),
-    5 => PoolReturned(result),
+    5 => PoolReturned { handover, result },
     6 => AcknowledgementRaised(result),
     7 => AcknowledgementLowered(result),
     8 => Closed(report),

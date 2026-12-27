@@ -90,6 +90,9 @@ pub struct Pipe {
 
 static PIPE: OnceLock<Pipe> = OnceLock::new();
 
+/// Whether the session should end. A handler sets it, so it does not depend on any thread.
+static IS_STOPPING: AtomicBool = AtomicBool::new(false);
+
 /// Whether the process has continued, perhaps after somebody else used the terminal.
 static HAS_CONTINUED: AtomicBool = AtomicBool::new(false);
 
@@ -114,6 +117,7 @@ impl Pipe {
             rustix::io::read(&pipe.reader, &mut [0; 64])?;
         }
         pipe.is_closing.store(false, Ordering::Release);
+        IS_STOPPING.store(false, Ordering::Release);
         Ok(pipe)
     }
 
@@ -152,12 +156,22 @@ impl Pipe {
     }
 }
 
-/// Sends `signals` to the pipe.
+/// Notes that the session should end, before its input is on the way.
+pub fn note_stop() {
+    IS_STOPPING.store(true, Ordering::Release);
+}
+
+pub fn is_stopping() -> bool {
+    IS_STOPPING.load(Ordering::Acquire)
+}
+
+/// Sends `signals` to the pipe. They all mean a stop.
 pub fn forward_to_pipe(signals: &[c_int]) -> io::Result<(&'static Pipe, Handlers)> {
     extern "C" fn forward(signal: c_int) {
         if let Some(pipe) = PIPE.get()
             && pipe.process == getpid()
         {
+            note_stop();
             // rustix calls the kernel directly and leaves `errno` alone.
             let _ = rustix::io::write(&pipe.writer, &[signal as u8]);
         }
@@ -209,10 +223,10 @@ pub fn refuse_to_suspend() -> io::Result<Handlers> {
 /// without running destructors.
 ///
 /// Signals that somebody ignores or handles stay as they are. The other deadly signals
-/// are `SIGKILL`, those of [`StopSignals`](crate::StopSignals), and 32 and 33, which the
-/// C library keeps for itself.
+/// are `SIGKILL`, those of [`StopSignals`](crate::StopSignals), `SIGXFSZ`, which is not for a
+/// session but for the whole program, and 32 and 33, which the C library keeps for itself.
 pub fn restore_terminal_in_crash() -> io::Result<Handlers> {
-    const SIGNALS: [c_int; 19] = [
+    const SIGNALS: [c_int; 18] = [
         libc::SIGABRT,
         libc::SIGALRM,
         libc::SIGBUS,
@@ -231,7 +245,6 @@ pub fn restore_terminal_in_crash() -> io::Result<Handlers> {
         libc::SIGUSR2,
         libc::SIGVTALRM,
         libc::SIGXCPU,
-        libc::SIGXFSZ,
     ];
     // Nothing calls a handler for a fault or an abort while its signal is blocked, as a parent
     // process can leave it. Threads that start later inherit this.

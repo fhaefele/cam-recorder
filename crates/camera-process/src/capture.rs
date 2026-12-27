@@ -29,6 +29,9 @@ use crate::{
 
 /// How often a thread that waits for the next group looks whether it should stop.
 const CHECK_INTERVAL: Duration = Duration::from_millis(5);
+/// The counter wraps after 65,536 pulses. The rest is for the time between the first pulse and
+/// the note of it.
+const PULSES_WITHOUT_WRAP: f64 = 65_000.0;
 const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a start waits at most until the first pulses are answered. At a rate
 /// that needs longer, a camera that skips pulses is a fault instead.
@@ -79,17 +82,18 @@ struct Context<C: Cameras> {
     /// Time between two readings of the counts.
     quiet: Duration,
     ending: AtomicBool,
-    frame_rate_hz: f64,
     /// Whether all cameras have answered the first pulses one by one.
     confirmed: AtomicBool,
     phase: Mutex<Phase>,
     sent: Mutex<Sent>,
-    /// Counts how often the capture thread began to wait with nothing in hand.
-    waits: AtomicU64,
+    /// How many calls that wait for an image have returned. What they brought is counted
+    /// already then.
+    calls: AtomicU64,
     /// Since when images have to come, while pulses do.
     pulses_since: Mutex<Option<Instant>>,
-    /// The count of the pulses before the first one of this capture.
-    count_before: OnceLock<u64>,
+    frame_rate_hz: f64,
+    /// When the pulses of this capture began, and their count before the first one.
+    count_before: OnceLock<(Instant, u64)>,
 }
 
 /// What the recorder has been told.
@@ -130,11 +134,15 @@ impl Delivered {
 /// One reading of all counts.
 #[derive(Debug)]
 struct Counts {
+    /// Before the first camera was asked. An image that came later can be missing here.
+    began: Instant,
     reading: BoundaryReading,
     /// Whether each camera has made as many images as pulses came.
     all_answered: bool,
     /// See [`Sent::is_uncertain`].
     is_uncertain: bool,
+    /// Whether every image that the driver had given away is in the reading.
+    has_all: bool,
 }
 
 /// Who hears about an error of the capture thread.
@@ -173,10 +181,10 @@ impl<C: Cameras> Capture<C> {
             names,
             quiet: request.quiet,
             ending: AtomicBool::new(false),
-            frame_rate_hz,
             confirmed: AtomicBool::new(false),
-            waits: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
             pulses_since: Mutex::new(None),
+            frame_rate_hz,
             count_before: OnceLock::new(),
         });
         let mut capture = Self {
@@ -235,12 +243,8 @@ impl<C: Cameras> Capture<C> {
     pub fn boundaries(&self, limit: Duration) -> QuietBoundaries {
         let stopped = Instant::now();
         let give_up = stopped + limit;
-        let mut earlier = self.context.read_counts(false);
+        let mut earlier = self.read_counts();
         loop {
-            // An image that was just taken is in no count for a moment. If the
-            // capture thread begins to wait between the readings, it was not
-            // stuck in this moment during both.
-            let waits = self.context.waits.load(SeqCst);
             if !self.context.sleep(self.context.quiet) {
                 return QuietBoundaries {
                     earlier: None,
@@ -249,13 +253,12 @@ impl<C: Cameras> Capture<C> {
                     is_none_on_its_way: false,
                 };
             }
-            let counted = self.context.waits.load(SeqCst) != waits || self.has_delivered();
-            let later = self.context.read_counts(false);
+            let later = self.read_counts();
             let boundaries = QuietBoundaries {
                 earlier: Some(earlier.reading),
                 is_none_on_its_way: later.is_none_on_its_way(stopped),
                 later: later.reading.clone(),
-                is_complete: counted && !later.is_uncertain,
+                is_complete: later.has_all && !later.is_uncertain,
             };
             // Uncertain counts never settle, however long this waits.
             let is_over = later.is_uncertain && boundaries.is_none_on_its_way;
@@ -264,6 +267,20 @@ impl<C: Cameras> Capture<C> {
             }
             earlier = later;
         }
+    }
+
+    fn read_counts(&self) -> Counts {
+        self.context.read_counts(false, || self.has_call_returned())
+    }
+
+    /// Waits until the call that was looking for an image has returned, but not for long.
+    ///
+    /// Until then it can have an image that is neither in the driver nor in a count.
+    fn has_call_returned(&self) -> bool {
+        let calls = self.context.calls.load(SeqCst);
+        wait_until(Instant::now() + self.context.quiet, || {
+            self.context.calls.load(SeqCst) != calls || self.has_delivered()
+        })
     }
 
     /// Reads the counts for the last time, once no more images come or `limit` has
@@ -283,14 +300,14 @@ impl<C: Cameras> Capture<C> {
         let least = Instant::now() + ENDING_TIME;
         let has_ended = wait_until(give_up.max(least), || self.has_delivered());
         self.wait_for_observers(least);
-        let later = self.context.read_counts(true);
+        let later = self.context.read_counts(true, || has_ended);
         let lost = self.context.names.iter();
         let last = LastCounts {
             boundaries: QuietBoundaries {
                 earlier: quiet.earlier,
                 is_none_on_its_way: later.is_none_on_its_way(stopped),
                 later: later.reading,
-                is_complete: has_ended && !later.is_uncertain,
+                is_complete: later.has_all && !later.is_uncertain,
             },
             // Last, because the driver can still lose an image of the last pulses.
             lost: lost
@@ -326,7 +343,7 @@ impl<C: Cameras> Capture<C> {
     pub fn expect_images(&self, before: &QuietBoundaries) {
         if let Ok(count) = before.later.pulse_count {
             // Only the first start of a capture counts.
-            let _ = self.context.count_before.set(count);
+            let _ = self.context.count_before.set((Instant::now(), count));
         }
         *self.context.pulses_since() = Some(Instant::now());
     }
@@ -403,7 +420,8 @@ impl Counts {
     /// Whether no image can come any more after the pulses have `stopped`. Nothing shows an
     /// image that is being transferred, so a missing one has some time to come.
     fn is_none_on_its_way(&self, stopped: Instant) -> bool {
-        self.all_answered || stopped.elapsed() >= QuietBoundaries::LATEST_IMAGE
+        let waited = self.began.saturating_duration_since(stopped);
+        self.all_answered || waited >= QuietBoundaries::LATEST_IMAGE
     }
 }
 
@@ -460,13 +478,16 @@ impl<C: Cameras> Context<C> {
         self.sent.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// After the last reading nothing of this capture is sent any more.
-    fn read_counts(&self, is_last: bool) -> Counts {
+    /// After the last reading nothing of this capture is sent any more. `has_all` is asked
+    /// after the driver, see [`Counts::has_all`].
+    fn read_counts(&self, is_last: bool, has_all: impl FnOnce() -> bool) -> Counts {
         // Images only move from the driver to this process, so reading in this
         // order can count one twice but cannot leave one out.
+        let began = Instant::now();
         let cameras = self.names.iter();
         let waiting = cameras.map(|&camera| (camera, self.cameras.waiting_images(camera)));
         let waiting: Vec<_> = waiting.collect();
+        let has_all = has_all();
         let (delivered, is_uncertain) = {
             let mut sent = self.sent();
             sent.is_final |= is_last;
@@ -476,8 +497,8 @@ impl<C: Cameras> Context<C> {
         // Before the first pulse no image is expected.
         let pulses = self.count_before.get().zip(pulse_count.as_ref().ok());
         // The counter has at least 16 bits and wraps.
-        let pulses = pulses.map(|(before, count)| count.wrapping_sub(*before) as u16);
-        let mut all_answered = !is_uncertain;
+        let pulses = pulses.map(|((_, before), count)| count.wrapping_sub(*before) as u16);
+        let mut all_answered = !is_uncertain && !self.can_have_wrapped();
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
             let delivered = delivered[&camera];
             let queued = waiting.map(|waiting| waiting + delivered.in_hand);
@@ -498,10 +519,21 @@ impl<C: Cameras> Context<C> {
             pulse_count,
         };
         Counts {
+            began,
             reading,
             all_answered,
             is_uncertain,
+            has_all,
         }
+    }
+
+    /// Whether so many pulses can have come that equal numbers can differ by a whole turn of
+    /// the counter.
+    fn can_have_wrapped(&self) -> bool {
+        let began = self.count_before.get();
+        began.is_some_and(|(began, _)| {
+            began.elapsed().as_secs_f64() * self.frame_rate_hz >= PULSES_WITHOUT_WRAP
+        })
     }
 
     fn deliver_groups(&self, pool: &CameraPool, group_limit: Duration) {
@@ -533,9 +565,9 @@ impl<C: Cameras> Context<C> {
         // The last counts have an image of the fault only if the fault is not sent, so
         // no reading may come in between.
         let mut sent = self.sent();
+        sent.is_uncertain |= fault.images().any(|(_, image)| image.number.is_none());
         if !sent.is_final {
-            for (camera, image) in fault.images() {
-                sent.is_uncertain |= image.number.is_none();
+            for (camera, _) in fault.images() {
                 let images = sent.images.entry(camera).or_default();
                 images.in_hand = 0;
                 images.reported += 1;
@@ -649,14 +681,20 @@ impl<C: Cameras> Context<C> {
                     group.has_ended = true;
                     return Ok(group);
                 }
-                if group.frames.is_empty() {
-                    self.waits.fetch_add(1, SeqCst);
-                }
                 let now = Instant::now();
                 let wait_until = deadline.map_or(now + CHECK_INTERVAL, |deadline: Instant| {
                     deadline.min(now + CHECK_INTERVAL)
                 });
                 let image = self.cameras.wait_image(camera, wait_until);
+                let image = match image {
+                    Ok(None) => Ok(None),
+                    Ok(Some(image)) => Ok(Some((self.take_in_hand(camera), image))),
+                    Err(error) => {
+                        self.take_in_hand(camera);
+                        Err(error)
+                    }
+                };
+                self.calls.fetch_add(1, SeqCst);
                 if !matches!(image, Ok(None)) || deadline.is_some_and(|deadline| now >= deadline) {
                     break image;
                 }
@@ -676,8 +714,7 @@ impl<C: Cameras> Context<C> {
             };
             deadline = deadline.or_else(|| Some(Instant::now() + limit));
             let frame = match image {
-                Ok(Some(image)) => {
-                    let received = self.take_in_hand(camera);
+                Ok(Some((received, image))) => {
                     let facts = image.facts().received_at(received);
                     group.images.insert(camera, image);
                     Frame::Delivered(facts)
@@ -691,7 +728,6 @@ impl<C: Cameras> Context<C> {
                     Frame::Missing
                 }
                 Err(image) => {
-                    self.take_in_hand(camera);
                     group.failures.images.insert(camera, image.clone());
                     Frame::Failed(image)
                 }
