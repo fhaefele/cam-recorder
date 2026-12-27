@@ -538,6 +538,10 @@ impl Acquisition {
     /// Those from this place on. They need no further doubt.
     fn take_judged(&mut self, from: usize, doubt: Doubt) -> Vec<(usize, Doubt)> {
         let from = from.min(self.judged.len());
+        // Others can take their places, and no reading was after those.
+        for covered in self.covered.values_mut() {
+            *covered = from.min(*covered);
+        }
         let taken = self.judged.drain(from..);
         taken.map(|(recording, _)| (recording, doubt)).collect()
     }
@@ -569,6 +573,7 @@ pub(crate) fn late_cameras(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cam_recorder_events::Decoded;
 
     /// The settings of the session are missing if there are so many.
     #[test]
@@ -600,6 +605,33 @@ mod tests {
         assert!(!(1..=4096).any(&mut judge));
         assert!(!judge(4096));
         assert!(judge(4097));
+    }
+
+    #[test]
+    fn a_reading_does_not_spare_a_recording_that_takes_the_place_of_another() {
+        let first = NonZeroU64::MIN;
+        let line = |time| Record {
+            name: String::new(),
+            monotonic_ns: HostNanos(time),
+            acquisition_index: first,
+            configuration_revision: 0,
+            body: Decoded::Unknown,
+            fields: serde_json::Map::new(),
+        };
+        let reading = serde_json::json!({"error": null, "unavailable": {"SYN-A": []},
+            "unavailable_reasons": {}, "raw_diagnostics": {}});
+        let reading = serde_json::from_value(reading).unwrap();
+        let at = Position {
+            line: 9,
+            time: None,
+        };
+        let mut faults = Faults::default();
+        faults.judged(0, first, HostNanos(10));
+        faults.read(&line(20), &reading);
+        assert_eq!(faults.happened(at, &line(5)), [(0, Doubt::Earlier(at))]);
+        faults.judged(1, first, HostNanos(30));
+        let rose = faults.rose(at, &line(40), "SYN-A", ["overflow_count"]);
+        assert_eq!(rose, [(1, Doubt::BeforeReading(at))]);
     }
 
     #[test]
