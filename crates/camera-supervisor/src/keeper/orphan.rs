@@ -27,9 +27,17 @@ pub(super) struct Camera {
 }
 
 impl Camera {
-    pub fn registered(fd: OwnedFd, program: &Path, recorder: &OwnedFd) -> Self {
-        let identity = Identity::verify(&fd, program).filter(|_| !ready(recorder));
-        Self { fd, identity }
+    pub fn capture(fd: OwnedFd, program: &Path, recorder: &OwnedFd) -> Option<Self> {
+        let identity = Identity::verify(&fd, program).filter(|_| !ready(recorder))?;
+        Some(Self {
+            fd,
+            identity: Some(identity),
+        })
+    }
+
+    /// A search cannot start a transfer and has no capture alarm.
+    pub fn discovery(fd: OwnedFd) -> Self {
+        Self { fd, identity: None }
     }
 
     /// The recorder is dead and no existing cleanup is running. Give the

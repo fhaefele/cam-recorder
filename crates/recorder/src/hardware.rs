@@ -54,10 +54,33 @@ impl ConnectedCameras {
     }
 
     fn program(&self) -> Result<(CameraProgram, PathBuf), String> {
-        match &self.chosen {
-            Some(chosen) => Ok(chosen.clone()),
-            None => Ok((own_program()?, BOARD.into())),
+        let (mut program, board) = match &self.chosen {
+            Some(chosen) => chosen.clone(),
+            None => (own_program()?, BOARD.into()),
+        };
+        // Command searches PATH for a bare name. Resolve it in both
+        // processes so the keeper verifies the image the recorder starts.
+        if !program.path.as_os_str().as_encoded_bytes().contains(&b'/') {
+            use std::os::unix::fs::PermissionsExt;
+            let path = program
+                .environment
+                .iter()
+                .rev()
+                .find(|(name, _)| name == "PATH")
+                .map(|(_, value)| value.clone())
+                .or_else(|| env::var_os("PATH"))
+                .ok_or("cannot locate the camera program without PATH")?;
+            program.path = env::split_paths(&path)
+                .map(|directory| directory.join(&program.path))
+                .find(|candidate| {
+                    candidate
+                        .metadata()
+                        .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+                })
+                .and_then(|candidate| std::path::absolute(candidate).ok())
+                .ok_or("cannot find an executable camera program on PATH")?;
         }
+        Ok((program, board))
     }
 
     /// Dispatch the private device holder before parsing recorder arguments.

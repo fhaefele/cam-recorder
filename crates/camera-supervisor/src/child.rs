@@ -121,6 +121,7 @@ fn spawn_timeout() -> io::Error {
 pub struct Child {
     process: std::process::Child,
     id: Pid,
+    role: Role,
     output: OutputReader,
     exit: Option<Exit>,
 }
@@ -204,6 +205,7 @@ impl Child {
         drop(command);
         let child = Self {
             id: Pid::from_child(&process),
+            role,
             process,
             output,
             exit: None,
@@ -289,7 +291,7 @@ impl Child {
     ) -> Result<(), GreetError> {
         if let Some(keeper) = keeper {
             keeper
-                .watch(self.id, deadline)
+                .watch(self.id, self.role, deadline)
                 .map_err(GreetError::Keeper)?;
         }
         if Instant::now() >= deadline {

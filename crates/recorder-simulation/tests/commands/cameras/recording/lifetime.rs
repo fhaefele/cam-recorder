@@ -199,3 +199,45 @@ fn the_keeper_resumes_a_stopped_simulated_camera_after_recorder_death() {
         "{board:?}"
     );
 }
+
+#[test]
+fn the_keeper_and_recorder_resolve_the_same_camera_program_on_path() {
+    let mut rig = Rig::recording();
+    let executable = PathBuf::from(CAMERAS);
+    rig.program = executable.file_name().unwrap().to_str().unwrap().to_owned();
+    let paths = std::env::var_os("PATH").unwrap();
+    let search = std::iter::once(executable.parent().unwrap().to_path_buf())
+        .chain(std::env::split_paths(&paths));
+    let mut command = start("", &rig.session);
+    command.env("PATH", std::env::join_paths(search).unwrap());
+    rig.configure(&mut command);
+    let child = rig.spawn(command);
+    wait_for(&rig.session, "trigger-eligibility");
+    signal(&child, Signal::INT);
+    rig.finish(child, 0);
+    assert!(rig.board().has_begun(Step::StartTriggers));
+}
+
+#[test]
+fn a_different_executable_cannot_receive_a_capture_greeting() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::recording();
+    let wrapper = rig.session.directory.path().join("wrapper");
+    fs::write(&wrapper, "#!/bin/sh\nexec \"$SIMULATED_CAMERAS\" \"$@\"\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    rig.program = wrapper.to_str().unwrap().to_owned();
+    let mut command = start("", &rig.session);
+    rig.configure(&mut command);
+    command.env("SIMULATED_CAMERAS", CAMERAS);
+    let last = rig.finish(rig.spawn(command), 3);
+    assert!(
+        last["message"]
+            .as_str()
+            .unwrap()
+            .contains("verify the identity"),
+        "{last}"
+    );
+    let board = rig.board();
+    assert!(board.has_begun(Step::Discover));
+    assert!(!board.has_begun(Step::Open));
+}

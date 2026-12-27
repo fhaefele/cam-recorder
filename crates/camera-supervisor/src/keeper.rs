@@ -51,6 +51,8 @@ pub const ARGUMENT: &str = "--keep-camera-device";
 const BARRIER: u8 = b'B';
 const DEVICE: u8 = b'D';
 const WATCH: u8 = b'W';
+const DISCOVER: u8 = b'F';
+const UNVERIFIED: u8 = b'X';
 const AUTHORIZE: u8 = b'A';
 const SETTLE: u8 = b'S';
 const RELEASED: u8 = b'R';
@@ -113,9 +115,20 @@ impl Keeper {
         Ok(keeper)
     }
 
-    pub fn watch(&self, child: Pid, deadline: Instant) -> io::Result<()> {
+    pub fn watch(
+        &self,
+        child: Pid,
+        role: cam_recorder_camera_protocol::Role,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        use cam_recorder_camera_protocol::Role;
+        let message = match role {
+            Role::Serve => WATCH,
+            Role::Discover => DISCOVER,
+            Role::CleanUp => return Err(io::ErrorKind::InvalidInput.into()),
+        };
         // The child has not been reaped. Its pid still belongs to it.
-        self.register(WATCH, &pidfd_open(child, PidfdFlags::empty())?, deadline)
+        self.register(message, &pidfd_open(child, PidfdFlags::empty())?, deadline)
     }
 
     fn register(&self, what: u8, file: &impl AsFd, deadline: Instant) -> io::Result<()> {
@@ -146,6 +159,11 @@ impl Keeper {
             deadline,
         }
         .read_exact(&mut reply)?;
+        if reply == [UNVERIFIED] {
+            return Err(io::Error::other(
+                "cannot verify the identity of the camera process",
+            ));
+        }
         if reply != [what] || Instant::now() >= deadline {
             return Err(io::Error::other(
                 "the device keeper did not confirm protection",
@@ -153,7 +171,7 @@ impl Keeper {
         }
         // Until this byte arrives even a confirmed registration requires
         // no orphan cleanup. A timed-out handshake never permits a greeting.
-        if what == WATCH {
+        if matches!(what, WATCH | DISCOVER) {
             // Starting the keeper and the helper can both take time. A
             // program ignoring our lock may have opened the board meanwhile.
             self.check_access()?;
@@ -287,9 +305,19 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
             break;
         }
         match message {
-            (WATCH, Some(process)) if pending.is_none() => {
-                pending = Some(orphan::Camera::registered(process, &program.path, &parent));
-                if socket.write_all(&[WATCH]).is_err() {
+            (role @ (WATCH | DISCOVER), Some(process)) if pending.is_none() => {
+                let camera = if role == WATCH {
+                    let Some(camera) = orphan::Camera::capture(process, &program.path, &parent)
+                    else {
+                        let _ = socket.write_all(&[UNVERIFIED]);
+                        break;
+                    };
+                    camera
+                } else {
+                    orphan::Camera::discovery(process)
+                };
+                pending = Some(camera);
+                if socket.write_all(&[role]).is_err() {
                     break;
                 }
             }
@@ -473,6 +501,7 @@ mod tests {
         peer.write_all(&[WATCH]).unwrap();
         let result = keeper.watch(
             rustix::process::getpid(),
+            Role::Serve,
             Instant::now() + Duration::from_secs(2),
         );
         assert!(result.is_err());
