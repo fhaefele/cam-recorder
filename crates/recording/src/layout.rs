@@ -12,6 +12,8 @@ pub const MAX_GROUP_BYTES: u64 = 2 * MAX_IMAGE_BYTES;
 /// with 2048 lines have 3.2 million. A list of them needs 64 MiB, whether they
 /// were written or not.
 pub const MAX_CHUNKS: u64 = 4 << 20;
+/// The recorder counts them for the frame ID and the time of each stored image.
+pub const EVIDENCE_BYTES_PER_IMAGE: u64 = 16;
 /// The longest hardware identity of a camera, in characters.
 pub const MAX_ID_CHARACTERS: usize = 512;
 

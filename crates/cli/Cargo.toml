@@ -10,7 +10,9 @@ publish.workspace = true
 
 [dependencies]
 cam-recorder-events.workspace = true
+cam-recorder-install.workspace = true
 cam-recorder-recording.workspace = true
+cam-recorder-run-report.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 

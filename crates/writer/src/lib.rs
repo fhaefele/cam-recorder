@@ -105,7 +105,6 @@ mod input;
 mod losses;
 mod probe;
 mod store;
-mod text;
 mod timing;
 mod verify;
 mod write;

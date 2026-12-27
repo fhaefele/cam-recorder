@@ -19,7 +19,7 @@ pub enum Outcome {
     InspectionFailed,
     /// No recording can be played.
     PlaybackFailed,
-    /// The programs could not be updated and are unchanged.
+    /// The programs could not be updated as wanted. The message says what was changed.
     UpdateFailed,
     /// Too little memory or disk space, or an output that is not writable.
     ResourcesUnavailable,

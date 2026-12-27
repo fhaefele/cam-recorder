@@ -14,14 +14,16 @@ use cam_recorder_events::{
     EventBody, SegmentIncomplete, SegmentRef, Validity, WriterComplete, WriterFailure,
 };
 use cam_recorder_output::{NamedSegment, SegmentFile, SegmentReservation, SyncedSegment};
-use cam_recorder_recording::CompletionState;
+use cam_recorder_recording::{
+    CompletionState,
+    stored_text::{MAX_ATTRIBUTE_BYTES, storable_cause},
+};
 use cam_recorder_segments::{Clearance, Segment, SegmentOutcome};
 
 use crate::{
     CapturedImage, Failure, SessionRecord,
     content::{CameraContent, Content},
     probe::{Probe, Production, Step},
-    text::{MAX_ATTRIBUTE_BYTES, storable_cause},
     verify::verify,
     write,
 };

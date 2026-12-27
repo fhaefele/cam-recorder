@@ -351,7 +351,7 @@ fn a_file_that_replaced_one_of_a_version_stays() {
 fn foreign_files_with_the_names_of_the_installer_stop_every_change() {
     for name in [
         "current.new",
-        "settings.json.new",
+        "settings.json.cam-recorder-new",
         "settings.json",
         "lock",
         "versions",
@@ -421,7 +421,7 @@ fn a_relative_link_belongs_to_somebody_else() {
     symlink(target, &link).unwrap();
     let program = scene.path("bin").join(target);
     fs::create_dir_all(program.parent().unwrap()).unwrap();
-    write_program(&program, &version_script("cam-recorder", "9.9.9"));
+    write_program(&program, version_script("cam-recorder", "9.9.9"));
     let output = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
@@ -563,4 +563,29 @@ fn another_link_to_the_active_version_costs_no_version() {
             .unwrap();
         scene.assert_runs(NEW);
     }
+}
+
+/// The name that the file has until it is complete can get another content.
+#[test]
+fn settings_that_somebody_exchanges_before_they_are_in_place_are_not_used() {
+    let scene = Scene::new();
+    let path = scene.root().join("settings.json");
+    let new = Disk::unfinished(&path);
+    let is_it = {
+        let path = path.clone();
+        move |step, found: &Path| step == Step::Rename && found == path
+    };
+    let gate = gate_when(is_it, {
+        let new = new.clone();
+        move || fs::write(&new, "precious")
+    });
+    let error = Scene::with_gate(scene.home.path(), gate)
+        .install(&scene.release(NEW), &Options::default())
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Unexpected(found) if *found == new),
+        "{error}"
+    );
+    assert!(!path.exists());
+    assert_eq!(fs::read(&new).unwrap(), b"precious");
 }

@@ -3,12 +3,12 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CaptureFault,
-    CaptureStart, CompletedGroup, CounterReading, CounterReport, Deliveries, ExitReason,
-    FailedImage, Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample,
-    MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened, PulseReading,
-    QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema, StartCapture,
-    StopCapture, Switched, ToCameras, VERSION, Wire, WrongHello, encode,
+    BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,
+    CaptureFault, CaptureStart, CompletedGroup, CounterReading, CounterReport, Deliveries,
+    ExitReason, FailedImage, Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input,
+    InputSample, LinkErrorRise, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest,
+    Opened, PulseReading, QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema,
+    StartCapture, StopCapture, Switched, ToCameras, VERSION, Wire, WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
@@ -125,6 +125,12 @@ fn from_cameras() -> Vec<FromCameras> {
     };
     vec![
         FromCameras::Opened(Ok(Opened {
+            board: BoardFacts {
+                serial: "board".to_owned(),
+                model: "synthetic board".to_owned(),
+                applet: "synthetic applet".to_owned(),
+                sdk_version: "1.2".to_owned(),
+            },
             applied: Readback {
                 frame_rate_hz: 199.5,
                 pulse_width_us: 40.0,
@@ -141,10 +147,12 @@ fn from_cameras() -> Vec<FromCameras> {
                 CameraFacts {
                     model: "synthetic".to_owned(),
                     connector: 3,
+                    channel: 1,
                     sensor_readout_us: 1100.0,
                     driver_buffers: 12,
                     highest_acquisition_rate_hz: 220.5,
                     highest_transfer_rate_hz: 213.5,
+                    link: Ok("CXP12_X1".to_owned()),
                 },
             )]),
             generator: CameraName::Camera2,
@@ -165,6 +173,25 @@ fn from_cameras() -> Vec<FromCameras> {
             has_last_counters: true,
             acquisition_stopped: Ok(()),
         })),
+        FromCameras::LinkErrors(
+            [
+                (
+                    CameraName::Camera1,
+                    Ok(vec![
+                        LinkErrorRise {
+                            counter: "SyntheticErrors".to_owned(),
+                            errors: Ok(91),
+                        },
+                        LinkErrorRise {
+                            counter: "OtherErrors".to_owned(),
+                            errors: Err(error()),
+                        },
+                    ]),
+                ),
+                (CameraName::Camera2, Err(error())),
+            ]
+            .into(),
+        ),
         FromCameras::PoolReturned {
             handover: Some(33),
             result: Err(CameraError::NotPossibleNow("capturing".to_owned())),
@@ -312,7 +339,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (9, 129_210_543_265_133_241, 12_001_539_876_636_167_309),
+        (10, 17_276_060_978_017_822_917, 11_067_652_017_617_890_689),
         "{structure}"
     );
 }
@@ -362,8 +389,8 @@ fn only_the_same_version_is_accepted() {
     };
     assert_eq!(Hello::from_bytes(&hello.into_bytes()), Ok(hello));
     // Written out, because later versions have to understand it.
-    let next = b"CRCAMERA\x03\0\0\0\x04\x03\x02\x01";
-    assert_eq!(Hello::from_bytes(next), Err(WrongHello::OtherVersion(3)));
+    let later = b"CRCAMERA\xff\0\0\0\x04\x03\x02\x01";
+    assert_eq!(Hello::from_bytes(later), Err(WrongHello::OtherVersion(255)));
     assert_eq!(
         Hello::from_bytes(b"/bin/sh: 1: not "),
         Err(WrongHello::NotThisProtocol)

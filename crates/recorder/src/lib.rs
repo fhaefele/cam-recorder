@@ -27,13 +27,16 @@ pub use inventory::{
     Board, Camera, Capabilities, FrameTriggerCapabilities, GpioRouting, Inventory, NumericRange,
 };
 
-use cam_recorder_cli::{SharedCommand, parse, refuse_too_large_files, update};
+use cam_recorder_cli::{
+    SharedCommand, UpdateArguments, keep_version_in_use, parse, refuse_too_large_files, update,
+    version,
+};
 use clap::{Parser, Subcommand};
 use std::{ffi::OsString, process::ExitCode};
 
 /// Find, check and record synchronised cameras, and inspect their recordings
 #[derive(Parser)]
-#[command(name = "cam-recorder", version, after_long_help = EXAMPLES)]
+#[command(name = "cam-recorder", version = version(), after_long_help = EXAMPLES)]
 struct Program {
     #[command(subcommand)]
     command: Command,
@@ -44,7 +47,8 @@ Examples:
   cam-recorder list
   cam-recorder check --config session.toml
   cam-recorder record --config session.toml
-  cam-recorder inspect recording.h5 --json";
+  cam-recorder inspect recording.h5 --json
+  cam-recorder inspect session-directory/";
 
 #[derive(Subcommand)]
 enum Command {
@@ -55,7 +59,7 @@ enum Command {
     Shared(SharedCommand),
     /// Short for `self update`
     #[command(hide = true)]
-    Update,
+    Update(UpdateArguments),
 }
 
 /// Runs the command that the arguments ask for, without the name of the program
@@ -67,13 +71,14 @@ enum Command {
 pub fn run(arguments: &[OsString], cameras: &mut impl Cameras) -> ExitCode {
     // Every command writes something.
     refuse_too_large_files();
+    keep_version_in_use();
     match parse::<Program>(arguments) {
         Ok(Program { command }) => match command {
             Command::List(arguments) => list::run(&arguments, cameras),
             Command::Check(arguments) => check::run(&arguments, cameras),
             Command::Record(arguments) => record::run(&arguments, cameras),
             Command::Shared(command) => command.run::<Program>(),
-            Command::Update => update::<Program>(),
+            Command::Update(arguments) => update::<Program>(arguments),
         },
         Err(exit_code) => exit_code,
     }

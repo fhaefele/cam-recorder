@@ -689,11 +689,20 @@ fn a_recording_directory_is_absolute_and_has_one_spelling() {
         "/a/b/..",
         "/a//b",
         "//a",
+        "",
+        "C:/a",
+        r"C:\a",
     ] {
         let error = parse(TWO_CAMERAS)
             .unwrap()
             .with_directory(Path::new(directory))
             .unwrap_err();
         assert_eq!(error.field(), "recording.directory");
+    }
+    // Also where these are no absolute paths.
+    for directory in ["/", "/a", "/a b/..c/d."] {
+        let session = parse(TWO_CAMERAS).unwrap();
+        let session = session.with_directory(Path::new(directory)).unwrap();
+        assert_eq!(session.directory(), Path::new(directory));
     }
 }

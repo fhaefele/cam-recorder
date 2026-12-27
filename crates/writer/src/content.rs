@@ -4,19 +4,13 @@ use cam_recorder_config::Camera;
 use cam_recorder_events::FrameTiming;
 use cam_recorder_images::{Image, ImageShape};
 use cam_recorder_model::CameraName;
+use cam_recorder_recording::{
+    layout::EVIDENCE_BYTES_PER_IMAGE,
+    stored_text::{MAX_ATTRIBUTE_BYTES, MAX_CAUSE_BYTES, storable, storable_cause},
+};
 use cam_recorder_segments::{CameraFrames, Received, Segment, SegmentOutcome};
 
-use crate::{
-    CapturedImage, Failure, SessionRecord,
-    losses::Losses,
-    text::{MAX_ATTRIBUTE_BYTES, storable, storable_cause},
-    timing::frame_timing,
-};
-
-/// The library moves this text when it changes the completion state. A longer one
-/// could reach into another page, and [such a change](crate::write::mark) is
-/// refused.
-pub(crate) const MAX_CAUSE_BYTES: usize = 500;
+use crate::{CapturedImage, Failure, SessionRecord, losses::Losses, timing::frame_timing};
 
 /// Everything that the recording of a segment has to say.
 ///
@@ -155,10 +149,11 @@ impl<'a> Content<'a> {
         !matches!(self.outcome, SegmentOutcome::Incomplete { .. })
     }
 
-    /// The images and 16 bytes for the evidence of each.
+    /// The images and the evidence of each.
     pub fn uncompressed_bytes(&self) -> u64 {
         let bytes = |camera: &CameraContent| {
-            camera.stored_frames().count() as u64 * (camera.shape.bytes() as u64 + 16)
+            let bytes = camera.shape.bytes() as u64 + EVIDENCE_BYTES_PER_IMAGE;
+            camera.stored_frames().count() as u64 * bytes
         };
         self.cameras.iter().map(bytes).sum()
     }

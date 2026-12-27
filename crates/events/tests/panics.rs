@@ -3,11 +3,10 @@
 mod common;
 
 use cam_recorder_events::{Outcome, RecordStatus, StatusStream};
-use common::{RUN, Recorder, events};
+use common::{RUN, Recorder, events, pipe, read_stream};
 use serde_json::{Value, json};
 use std::{
-    fs::File,
-    io::{BufRead, BufReader, Read, Seek},
+    io::{BufRead, BufReader},
     panic,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread,
@@ -18,10 +17,7 @@ use std::{
 static BEFORE: AtomicU64 = AtomicU64::new(0);
 
 /// How many panics the lines stand for.
-fn told(mut errors: File) -> u64 {
-    let mut text = String::new();
-    errors.rewind().unwrap();
-    errors.read_to_string(&mut text).unwrap();
+fn told(text: &str) -> u64 {
     let count = |line: &str| match line.split_once(" more internal error") {
         Some((count, _)) => count.parse().unwrap(),
         None => {
@@ -46,14 +42,8 @@ fn told_to_the_client() {
     let unused = json!({"acknowledgement_output": "not-opened", "frame_triggers_stopped": null});
     let session = events(&Recorder::new().end(unused).log());
     for panics_after in [0, 1] {
-        let (reader, writer) = std::io::pipe().unwrap();
-        #[cfg(unix)]
-        let writer = std::os::fd::OwnedFd::from(writer);
-        #[cfg(windows)]
-        let writer = std::os::windows::io::OwnedHandle::from(writer);
-        let errors = StatusStream::new(File::from(writer));
-        let output = tempfile::tempfile().unwrap();
-        let stream = StatusStream::new(output.try_clone().unwrap());
+        let (reader, errors) = pipe();
+        let (text, stream) = read_stream();
         let mut status = RecordStatus::json(stream, errors);
         status.report_panics();
         let fail = || panic::catch_unwind(|| panic!("a synthetic fault")).unwrap_err();
@@ -75,10 +65,7 @@ fn told_to_the_client() {
         let outcome = status.finished(Some(RUN), &[]);
         status.close();
         assert_eq!(outcome, Outcome::Ok);
-        let mut text = String::new();
-        let mut output = output;
-        output.rewind().unwrap();
-        output.read_to_string(&mut text).unwrap();
+        let text = text.join().unwrap();
         let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
         assert_eq!(last["event"], "finished");
         assert_eq!(
@@ -95,8 +82,7 @@ fn told_until_the_end() {
     }));
     for _ in 0..20 {
         BEFORE.store(0, Ordering::Relaxed);
-        let errors = tempfile::tempfile().unwrap();
-        let stream = StatusStream::new(errors.try_clone().unwrap());
+        let (errors, stream) = read_stream();
         let mut status = RecordStatus::json(StatusStream::disabled(), stream);
         status.report_panics();
         let (is_over, all) = (AtomicBool::new(false), AtomicU64::new(0));
@@ -118,7 +104,7 @@ fn told_until_the_end() {
             }
             is_over.store(true, Ordering::Relaxed);
         });
-        let told = told(errors);
+        let told = told(&errors.join().unwrap());
         assert!(told >= 100);
         assert_eq!(told + BEFORE.load(Ordering::Relaxed), all.into_inner());
     }

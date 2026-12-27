@@ -1,6 +1,6 @@
 use super::{
-    MAX_LINE_BYTES,
-    session::{Session, SessionEnd, UnknownEnd},
+    MAX_LINE_BYTES, RecordingResult,
+    session::{Conflict, Session, SessionEnd, UnknownEnd},
 };
 use crate::{
     Event, EventBody, HostNanos,
@@ -40,14 +40,14 @@ pub struct LogReader<R> {
     position: Position,
     version: LogVersion,
     session: Session,
+    /// The session has too many recordings and is not followed any more.
+    is_full: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Position {
     Reading,
     End,
-    /// The input ended inside a line.
-    Truncated,
     /// Reading was given up before the end of the input.
     Abandoned,
 }
@@ -75,19 +75,24 @@ impl LogVersion {
     }
 }
 
-/// Bounds the memory and the time for reading a log.
+/// Bounds the memory for reading a log, and its length if that is wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadLimits {
     /// Including the line end.
     pub line_bytes: u64,
+    /// No limit by default, because the recorder has none either.
     pub total_bytes: u64,
+    /// About how much is remembered of all recordings together. By default, it is
+    /// enough for more than 100,000.
+    pub session_bytes: usize,
 }
 
 impl Default for ReadLimits {
     fn default() -> Self {
         Self {
             line_bytes: MAX_LINE_BYTES as u64,
-            total_bytes: 64 * 1024 * 1024,
+            total_bytes: u64::MAX,
+            session_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -187,15 +192,29 @@ impl<R: BufRead> LogReader<R> {
             position: Position::Reading,
             version: LogVersion::NoEvent,
             session: Session::default(),
+            is_full: false,
         }
     }
 
     pub fn session_end(&self) -> SessionEnd {
         match self.position {
             Position::Reading | Position::Abandoned => SessionEnd::Unknown(UnknownEnd::NotRead),
-            Position::Truncated => SessionEnd::Unknown(UnknownEnd::Truncated),
+            Position::End if self.is_full => SessionEnd::Unknown(UnknownEnd::TooManyRecordings),
             Position::End => self.session.end(),
         }
+    }
+
+    /// What the line that was read last says against the lines before it, also if
+    /// it is not the first such line. [`session_end`](Self::session_end) only names
+    /// the first one.
+    pub fn conflict(&self) -> Option<Conflict> {
+        self.session.conflict().filter(|_| !self.is_full)
+    }
+
+    /// Every recording that the lines so far are about, by its reserved path, and
+    /// what they prove about it. Nothing if they tell no result.
+    pub fn recordings(&self) -> Vec<(&str, Option<RecordingResult>)> {
+        self.session.recordings()
     }
 
     /// Why the session was no success, as far as its events say so themselves:
@@ -366,7 +385,7 @@ impl<R: BufRead> Iterator for LogReader<R> {
             Ok(Some(line)) => self.parse(&line),
             Err(problem) => {
                 match problem {
-                    LineProblem::Truncated => self.position = Position::Truncated,
+                    LineProblem::Truncated => self.position = Position::End,
                     LineProblem::LogTooLong { .. } | LineProblem::Read(_) => {
                         self.position = Position::Abandoned;
                     }
@@ -387,7 +406,10 @@ impl<R: BufRead> Iterator for LogReader<R> {
             line: self.lines,
             content,
         };
-        self.session.observe_entry(&entry);
+        self.is_full |= self.session.held_bytes() > self.limits.session_bytes;
+        if !self.is_full {
+            self.session.observe_entry(&entry);
+        }
         Some(entry)
     }
 }

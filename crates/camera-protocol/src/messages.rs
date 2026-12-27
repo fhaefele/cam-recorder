@@ -69,7 +69,7 @@ pub enum FromCameras {
         handover: u64,
     },
     Started(Result<CaptureStart, CameraError>),
-    /// The error means that there was nothing to stop.
+    /// The error means that there was nothing to stop. Otherwise [`Self::LinkErrors`] follows.
     Stopped(Result<CaptureEnd, CameraError>),
     /// The process has no access to the slots any more, unless this is an error.
     PoolReturned {
@@ -89,6 +89,17 @@ pub enum FromCameras {
     /// [it came](CaptureEnd::has_last_counters), the reports of one capture show every change.
     Counters(CounterReport),
     Pulses(PulseReading),
+    /// What each camera counted from before the first pulse until after the last image, one
+    /// entry for each of its counters. An error is a reason why nothing is known.
+    ///
+    /// It comes once after each stop and before the answer to a later request to start, to
+    /// return the image slots or to close. An acknowledgement and new image slots do not wait
+    /// for it. Neither do the counts of the stop, because the cameras can take long to answer.
+    /// After [`LINK_ERRORS_LIMIT`] they are not waited for any more, which is no fault.
+    ///
+    /// They are a hint at a bad cable and no fault of the recording. A link can have such
+    /// errors for each image and lose none.
+    LinkErrors(BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>),
     /// The next samples of the front input, oldest first. If a reading takes too long at a
     /// stop, the last ones are missing.
     Input(Vec<InputSample>),
@@ -166,6 +177,7 @@ impl OpenRequest {
 /// and all of this was read back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Opened {
+    pub board: BoardFacts,
     pub applied: Readback,
     pub cameras: BTreeMap<CameraName, CameraFacts>,
     /// The camera whose channel generates the Frame Triggers for all.
@@ -174,11 +186,23 @@ pub struct Opened {
     pub warnings: Vec<String>,
 }
 
+/// The board and what runs on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardFacts {
+    /// Without a prefix, in small letters.
+    pub serial: String,
+    pub model: String,
+    pub applet: String,
+    pub sdk_version: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraFacts {
     pub model: String,
     /// The connector on the board, from 1.
     pub connector: u8,
+    /// The DMA channel, from 0. It does not depend on the connector.
+    pub channel: u8,
     /// Images that the driver keeps until this process takes them. With each other
     /// one it loses an image.
     pub driver_buffers: u32,
@@ -188,6 +212,9 @@ pub struct CameraFacts {
     pub highest_acquisition_rate_hz: f64,
     /// The highest rate that the connection to the board allows with them.
     pub highest_transfer_rate_hz: f64,
+    /// Speed and number of the links in use, in the words of the camera, such as
+    /// `CXP12_X1`.
+    pub link: Result<String, CameraError>,
 }
 
 impl Opened {
@@ -352,6 +379,22 @@ pub struct CaptureEnd {
     /// running, so no other one can start, and another request to stop tries again. The
     /// counts stay the same if they were [complete](QuietBoundaries::is_complete).
     pub acquisition_stopped: Result<(), CameraError>,
+}
+
+/// How long the cameras have together to give their [link errors](FromCameras::LinkErrors).
+pub const LINK_ERRORS_LIMIT: Duration = Duration::from_secs(1);
+
+/// Errors of the connection to the board that a camera counted on its own side.
+///
+/// The board only counts errors in what it receives. A trigger that is damaged on its way
+/// to the camera can show here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkErrorRise {
+    /// The vendor's name for the counter.
+    pub counter: String,
+    /// If this is an error, the counters may have begun anew, and the numbers of the
+    /// others are not certain either.
+    pub errors: Result<u64, CameraError>,
 }
 
 /// One image of each camera in the order of their arrival.
@@ -522,9 +565,20 @@ pub struct CameraCounters {
     pub packet_buffer_overflows: CounterReading,
     pub frames_lost: CounterReading,
     pub frames_corrupt: CounterReading,
-    /// Trigger packets that the camera did not confirm. It may have skipped the pulse
-    /// then, and its frame numbers do not show that.
+    /// Trigger packets that the camera did not confirm. It probably got no trigger then and
+    /// skipped the pulse, and its frame numbers do not show that. Only the number of its
+    /// images proves it.
     pub trigger_acks_missing: CounterReading,
+    /// Triggers that the board did not send, because it was still sending the one before.
+    pub triggers_skipped: CounterReading,
+    /// Errors in the header or trailer of packets from the camera that the board
+    /// corrected. Like the next two this says nothing about packets to the camera, see
+    /// [`LinkErrorRise`] for those.
+    pub errors_corrected: CounterReading,
+    /// Such errors that it could not correct.
+    pub errors_uncorrected: CounterReading,
+    /// Packets from the camera with a wrong checksum.
+    pub crc_errors: CounterReading,
     pub period_limit_exceeded: CounterReading,
     pub pulses_in: CounterReading,
     pub pulses_out: CounterReading,
@@ -541,6 +595,10 @@ impl CameraCounters {
             frames_lost: reading.clone(),
             frames_corrupt: reading.clone(),
             trigger_acks_missing: reading.clone(),
+            triggers_skipped: reading.clone(),
+            errors_corrected: reading.clone(),
+            errors_uncorrected: reading.clone(),
+            crc_errors: reading.clone(),
             period_limit_exceeded: reading.clone(),
             pulses_in: reading.clone(),
             pulses_out: reading.clone(),
@@ -619,7 +677,7 @@ pub struct Switched {
 /// The result of each step that makes the hardware safe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseReport {
-    /// The generator is stopped, which was read back.
+    /// The generator is stopped and the output for its pulses is low, which was read back.
     pub triggers_stopped: Result<(), CameraError>,
     /// The acknowledgement is low, which was read back.
     pub acknowledgement_low: Result<(), CameraError>,
@@ -628,7 +686,7 @@ pub struct ReleaseReport {
 }
 
 impl ReleaseReport {
-    /// Whether pulses and acknowledgement are known to be off.
+    /// Whether the pulses, their exported output and the acknowledgement are known to be off.
     pub fn outputs_are_safe(&self) -> bool {
         self.triggers_stopped.is_ok() && self.acknowledgement_low.is_ok()
     }
@@ -722,6 +780,7 @@ wire_enum!(FromCameras {
     14 => Fault(fault),
     15 => CleanedUp(report),
     16 => Pulses(reading),
+    17 => LinkErrors(errors),
 });
 wire_struct!(OpenRequest {
     hardware,
@@ -733,7 +792,14 @@ wire_struct!(RequestedCamera {
     hardware_id,
     settings,
 });
+wire_struct!(BoardFacts {
+    serial,
+    model,
+    applet,
+    sdk_version,
+});
 wire_struct!(Opened {
+    board,
     applied,
     cameras,
     generator,
@@ -742,10 +808,12 @@ wire_struct!(Opened {
 wire_struct!(CameraFacts {
     model,
     connector,
+    channel,
     driver_buffers,
     sensor_readout_us,
     highest_acquisition_rate_hz,
     highest_transfer_rate_hz,
+    link,
 });
 wire_struct!(StartCapture {
     group_limit,
@@ -776,6 +844,7 @@ wire_struct!(CaptureEnd {
     has_last_counters,
     acquisition_stopped,
 });
+wire_struct!(LinkErrorRise { counter, errors });
 wire_struct!(CompletedGroup {
     slot,
     frames,
@@ -819,6 +888,10 @@ wire_struct!(CameraCounters {
     frames_lost,
     frames_corrupt,
     trigger_acks_missing,
+    triggers_skipped,
+    errors_corrected,
+    errors_uncorrected,
+    crc_errors,
     period_limit_exceeded,
     pulses_in,
     pulses_out,
