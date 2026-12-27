@@ -274,13 +274,23 @@ fn a_directory_for_the_commands_that_is_gone() {
         .install(&scene.release(OLD), &commands_in(old.clone()))
         .unwrap();
     fs::rename(scene.path("disk"), scene.path("away")).unwrap();
-    let before = state(&scene);
-    let error = installation
-        .install(&scene.release(NEW), &default())
-        .unwrap_err();
-    assert!(matches!(&error, Error::MissingCommandDirectory(path) if *path == old));
-    assert!(error.to_string().contains("--command-directory"), "{error}");
-    assert_eq!(state(&scene), before);
+    let current = scene.root().join("current");
+    let target = fs::read_link(&current).unwrap();
+    // The complete version still shows that there were commands.
+    for is_active in [true, false] {
+        if !is_active {
+            fs::remove_file(&current).unwrap();
+        }
+        let before = state(&scene);
+        let error = installation
+            .install(&scene.release(NEW), &default())
+            .unwrap_err();
+        assert!(matches!(&error, Error::MissingCommandDirectory(path) if *path == old));
+        assert!(error.to_string().contains("--command-directory"), "{error}");
+        assert_eq!(state(&scene), before);
+        assert!(!scene.path("disk").exists());
+    }
+    symlink(target, &current).unwrap();
 
     // As the message says.
     let had_none = format!("{} had no command", old.display());
@@ -348,6 +358,27 @@ fn a_directory_for_the_commands_that_cannot_be_read() {
             fs::set_permissions(scene.path("disk"), fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
+}
+
+/// Its names can be read, but not what they are.
+#[test]
+fn a_directory_whose_commands_cannot_be_examined() {
+    let scene = Scene::with_old();
+    let bin = scene.path("bin");
+    let set_mode = |mode| fs::set_permissions(&bin, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o400);
+    let installation = scene.installation();
+    let update = installation.install(&scene.release(NEW), &default());
+    let status = installation.status();
+    let change = installation.uninstall();
+    set_mode(0o755);
+    let notes = change.unwrap().notes;
+    assert!(matches!(update, Err(Error::MissingCommandDirectory(_))));
+    assert!(status.unwrap().problem.is_some());
+    assert_eq!(names(&bin).len(), 2);
+    let unread = format!("{} cannot be read", bin.display());
+    assert!(notes.iter().any(|note| note.contains(&unread)), "{notes:?}");
+    assert!(!notes.iter().any(|note| note.contains("had no command")));
 }
 
 #[test]
@@ -523,7 +554,49 @@ fn missing_commands() {
     told(installation.uninstall(), &had_none);
 }
 
+/// Then the settings are the only ones that still know them.
+#[test]
+fn commands_that_a_failed_installation_cannot_remove() {
+    let scene = Scene::new();
+    let command = scene.path("own/cam-recorder");
+    let gate: Gate = Arc::new({
+        let command = command.clone();
+        move |step, path: &Path| {
+            let is_switch = step == Step::Rename && path.ends_with("current");
+            if is_switch || step == Step::Remove && path == command {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
+    });
+    let options = commands_in(scene.path("own"));
+    let error = Scene::with_gate(scene.home.path(), gate)
+        .install(&scene.release(NEW), &options)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(names(&scene.path("own")), ["cam-recorder"]);
+    let named = format!("{} could not be removed", command.display());
+    assert!(error.contains(&named), "{error}");
+    let installation = scene.installation();
+    assert_eq!(installation.uninstall().unwrap().notes, [""; 0]);
+    assert!(names(&scene.path("own")).is_empty());
+    assert!(!scene.root().exists());
+}
+
 // What an installer left that was ended early: the names and permissions.
+
+#[test]
+fn unfinished_settings_are_removed_by_the_next_installation() {
+    let scene = Scene::with_old();
+    let settings = scene.root().join("settings.json");
+    let unfinished = scene.root().join("settings.json.new");
+    fs::copy(settings, &unfinished).unwrap();
+    scene
+        .installation()
+        .install(&scene.release(NEW), &default())
+        .unwrap();
+    assert!(!unfinished.exists());
+}
 
 /// The file is not finished before it is compared, so it is known afterwards.
 #[test]

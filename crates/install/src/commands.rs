@@ -145,34 +145,48 @@ impl Commands<'_> {
     }
 
     /// Removes commands that were created for a change that failed with an error.
-    /// Adds to the error which of them belong to somebody else by now.
+    /// Adds to the error which of them are still there.
     pub fn take_back(&self, created: &[PathBuf], error: Error) -> Error {
-        let mut paths = Vec::new();
-        for path in created {
-            // One that cannot be removed is less important than the first error.
-            if let Ok(false) = self.disk.remove(path, |path| self.is_link_of_this(path)) {
-                paths.push(path.clone());
-            }
-        }
-        if paths.is_empty() {
+        if created.is_empty() {
             return error;
         }
-        Error::TakenOver {
-            paths,
+        let (mut replaced, mut left) = (Vec::new(), Vec::new());
+        for path in created {
+            match self.disk.remove(path, |path| self.is_link_of_this(path)) {
+                Ok(true) => {}
+                Ok(false) => replaced.push(path.clone()),
+                Err(_) => left.push(path.clone()),
+            }
+        }
+        // Before the settings go, which know where these commands were. The first
+        // error is more important than one here.
+        let _ = self.disk.sync_directory(&self.directory);
+        if replaced.is_empty() && left.is_empty() {
+            return error;
+        }
+        Error::NotTakenBack {
+            replaced,
+            left,
             source: Box::new(error),
         }
     }
 
     /// Whether this installer created a command, by its name and where it leads.
     fn is_link_of_this(&self, path: &Path) -> bool {
-        path.file_name().is_some_and(|name| {
-            name.to_str()
-                .is_some_and(|name| is_program(name) && name != CAMERA_PROGRAM)
-                && matches!(self.owner(name), Ok(Owner::ThisInstallation))
-        })
+        self.find_link_of_this(path).unwrap_or(false)
     }
 
-    /// The commands of this installation that exist.
+    /// The same, but fails if that cannot be known.
+    fn find_link_of_this(&self, path: &Path) -> Result<bool, Error> {
+        let name = path.file_name().unwrap_or_default();
+        let is_command = name
+            .to_str()
+            .is_some_and(|name| is_program(name) && name != CAMERA_PROGRAM);
+        Ok(is_command && self.owner(name)? == Owner::ThisInstallation)
+    }
+
+    /// The commands of this installation that exist. Fails if they cannot be told
+    /// from others.
     pub fn own(&self) -> Result<Vec<PathBuf>, Error> {
         let read = |source| Error::disk("read", &self.directory, source);
         let entries = match fs::read_dir(&self.directory) {
@@ -183,7 +197,7 @@ impl Commands<'_> {
         let mut own = Vec::new();
         for entry in entries {
             let path = entry.map_err(read)?.path();
-            if self.is_link_of_this(&path) {
+            if self.find_link_of_this(&path)? {
                 own.push(path);
             }
         }
@@ -243,8 +257,12 @@ pub(crate) fn is_same(one: &Path, other: &Path) -> bool {
             .is_ok_and(|one| other.canonicalize().is_ok_and(|other| one == other))
 }
 
-/// The installation that a link with this target leads to, if it is one.
+/// The installation that a link with this target leads to, if it is one. No
+/// installer creates a relative link.
 fn root_of<'t>(target: &'t Path, name: &OsStr) -> Option<&'t Path> {
+    if !target.is_absolute() {
+        return None;
+    }
     let current = target.parent()?;
     let is_command = target.file_name() == Some(name) && current.file_name()? == "current";
     let root = current.parent()?;

@@ -466,3 +466,48 @@ fn a_failed_attempt_after_an_interrupted_one_leaves_no_commands() {
     assert_eq!(names(&scene.path("own")), [""; 0]);
     assert!(!scene.root().exists());
 }
+
+/// Otherwise the next installation would take the directory for one that is on a
+/// disk that is not mounted.
+#[test]
+fn a_directory_for_the_commands_exists_before_a_version_is_complete() {
+    let scene = scene_before("first");
+    let steps = steps_of(&scene, "first");
+    let position = |wanted: &dyn Fn(&(Step, PathBuf)) -> bool| steps.iter().position(wanted);
+    let bin = (Step::CreateDirectory, scene.path("bin"));
+    let created = position(&|step| *step == bin).unwrap();
+    let versions = scene.root().join("versions");
+    let is_complete =
+        |(step, path): &(Step, PathBuf)| *step == Step::Rename && path.parent() == Some(&versions);
+    assert!(created < position(&is_complete).unwrap());
+}
+
+/// Otherwise a power failure could bring back commands that nobody knows.
+#[test]
+fn commands_of_a_failed_installation_are_gone_for_good_before_the_settings() {
+    let scene = scene_before("first");
+    let steps = Arc::new(Mutex::new(Steps::new()));
+    let gate: Gate = Arc::new({
+        let steps = steps.clone();
+        move |step, path: &Path| {
+            steps.lock().unwrap().push((step, path.to_owned()));
+            if step == Step::Rename && path.ends_with("current") {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
+    });
+    let home = scene.home.path();
+    make("first", &Scene::with_gate(home, gate), home).unwrap_err();
+    let steps = steps.lock().unwrap();
+    let last = |step, path: &Path| {
+        steps
+            .iter()
+            .rposition(|found| *found == (step, path.into()))
+    };
+    let bin = scene.path("bin");
+    let removed = last(Step::Remove, &bin.join("cam-recorder-viewer")).unwrap();
+    let synced = last(Step::SyncDirectory, &bin).unwrap();
+    let settings = last(Step::Remove, &scene.root().join("settings.json")).unwrap();
+    assert!(removed < synced && synced < settings);
+}

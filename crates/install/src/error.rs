@@ -7,8 +7,8 @@ use crate::Owner;
 
 /// Why the installation was not changed as wanted.
 ///
-/// Except for [`Error::Incomplete`], the active version and the commands are
-/// the same as before.
+/// Except for [`Error::Incomplete`], the active version is the same as before, and
+/// so are the commands, unless [`Error::NotTakenBack`] names one.
 #[derive(Debug)]
 pub enum Error {
     /// Another process changes the same installation.
@@ -44,10 +44,12 @@ pub enum Error {
         /// one can be chosen.
         is_installed: bool,
     },
-    /// Somebody else replaced commands that were created for a change, which
-    /// then failed.
-    TakenOver {
-        paths: Vec<PathBuf>,
+    /// Commands that were created for a change are still there after it failed.
+    NotTakenBack {
+        /// Belong to somebody else by now.
+        replaced: Vec<PathBuf>,
+        /// Could not be removed.
+        left: Vec<PathBuf>,
         source: Box<Error>,
     },
     /// The installed files were changed or are lost.
@@ -163,9 +165,21 @@ impl fmt::Display for Error {
                 };
                 write!(f, "{} belongs to {owner}. {next}", path.display())
             }
-            Self::TakenOver { paths, source } => {
+            Self::NotTakenBack {
+                replaced,
+                left,
+                source,
+            } => {
                 write!(f, "{source}")?;
-                paths.iter().try_for_each(|path| {
+                for path in left {
+                    write!(
+                        f,
+                        ". The new command {} could not be removed. Delete it if the next \
+                         installation does not work either",
+                        path.display()
+                    )?;
+                }
+                replaced.iter().try_for_each(|path| {
                     write!(
                         f,
                         ". Somebody else has replaced {} since, so it stays as it is",
@@ -242,7 +256,7 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Disk { source, .. } => Some(source),
-            Self::Incomplete { source, .. } | Self::TakenOver { source, .. } => Some(source),
+            Self::Incomplete { source, .. } | Self::NotTakenBack { source, .. } => Some(source),
             _ => None,
         }
     }
