@@ -88,6 +88,8 @@ pub enum Incident {
     CorruptImage { camera: CameraName, pulse: u64 },
     /// The counter of the pulses cannot be read while they come.
     NoPulseCount,
+    /// Reading the counter of the pulses takes so long while they come.
+    SlowPulseCount { by: Duration },
 }
 
 /// A call of the recorder's side to the cameras.
@@ -223,6 +225,7 @@ wire_enum!(Incident {
     9 => ShortImage { camera, pulse },
     10 => CorruptImage { camera, pulse },
     11 => NoPulseCount,
+    12 => SlowPulseCount { by },
 });
 wire_enum!(Step {
     1 => Open,
