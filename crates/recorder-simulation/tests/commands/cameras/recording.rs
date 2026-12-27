@@ -1,5 +1,7 @@
 //! The record command with a separate camera process and real recording files.
 
+mod lifetime;
+
 use super::*;
 use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, sample};
 use cam_recorder_model::CameraName;
