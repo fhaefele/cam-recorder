@@ -213,3 +213,37 @@ fn a_refused_readback_restores_the_original_settings_without_arming() {
         1
     );
 }
+
+#[test]
+fn a_failed_restore_reports_the_storage_error_and_stops() {
+    let mut rig = candidate(3.0);
+    rig.reopen(Script {
+        pace: Pace::RealTime,
+        ..Script::default()
+    });
+    let (_screen, _terminal, mut child, _) = rig.armed_keyboard(None);
+    let _tab = apply(&rig);
+    rig.wait_for_event(&mut child, "tuning-operation-failed", 1);
+
+    // Keep the open log writable but make the space check fail when
+    // Restore requests its pool. The previous Apply was already refused.
+    let directory = rig.session.directory.path().join("recordings");
+    let moved = directory.with_file_name("offline");
+    fs::rename(&directory, &moved).unwrap();
+    let last = rig.finish(child, 3);
+    fs::rename(&moved, &directory).unwrap();
+    assert!(
+        last["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot measure free disk space"),
+        "{last}"
+    );
+    let board = rig.board();
+    assert_eq!(board.calls(Step::Open), 3);
+    assert_eq!(board.calls(Step::StartTriggers), 1);
+    assert_eq!(board.calls(Step::RaiseAcknowledgement), 0);
+    let log = rig.log();
+    assert!(events(&log, "configuration-applied").is_empty());
+    assert_eq!(events(&log, "startup").len(), 1);
+}

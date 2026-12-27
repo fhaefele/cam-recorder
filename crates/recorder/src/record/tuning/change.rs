@@ -122,7 +122,7 @@ impl Recovery {
                     && process.refusal().is_none();
                 match failure {
                     Failure::Unsafe(reason) => fail(attempt.session, reason),
-                    Failure::Refused(reason) if purpose == RestartPurpose::Apply => {
+                    Failure::Refused(reason) if attempt.purpose == RestartPurpose::Apply => {
                         attempt.active.refused = Some(reason);
                     }
                     Failure::Refused(reason) => fail(attempt.session, reason),
@@ -316,8 +316,15 @@ impl Attempt<'_, '_, '_, '_> {
         };
         self.active.gate.state().installing = Some(action.id);
         let result = self.stage(process, &opened, requested, &applied, facts);
-        if applying && let Err(Failure::Refused(reason)) = &result {
-            self.rollback(reason)?;
+        match &result {
+            Err(Failure::Refused(reason)) if applying => self.rollback(reason)?,
+            Err(Failure::Refused(reason) | Failure::Unsafe(reason)) if !applying => {
+                let mut state = self.active.gate.state();
+                if let Some(id) = state.installing.take() {
+                    state.tuning.resumed(id, Err(reason.clone()));
+                }
+            }
+            _ => {}
         }
         result
     }
