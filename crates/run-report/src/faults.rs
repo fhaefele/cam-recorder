@@ -308,6 +308,11 @@ impl Faults {
     /// tells that the session stops for it.
     pub(crate) fn finish(&mut self) {
         for acquisition in self.acquisitions.values_mut() {
+            if !acquisition.gaps_explained() {
+                acquisition.everywhere.get_or_insert_with(|| {
+                    "the camera timing counts gaps in the frame IDs, but no line tells of the lost frames".into()
+                });
+            }
             if let Some(at) = acquisition.stopped.filter(|_| !acquisition.has_fault) {
                 acquisition.everywhere.get_or_insert(hidden(at));
             }
@@ -431,7 +436,7 @@ impl Faults {
     /// of one of each camera whose frame numbers have a gap.
     pub(crate) fn tell_losses(&mut self, acquisition: NonZeroU64, losses: u64) -> bool {
         self.acquisition(acquisition).is_none_or(|acquisition| {
-            (losses == 0 || acquisition.has_loss) && acquisition.gappy.is_subset(&acquisition.lossy)
+            (losses == 0 || acquisition.has_loss) && acquisition.gaps_explained()
         })
     }
 
@@ -596,6 +601,10 @@ impl Faults {
 }
 
 impl Acquisition {
+    fn gaps_explained(&self) -> bool {
+        self.gappy.is_subset(&self.lossy)
+    }
+
     /// Notes that a counter rose at some time after the `last` one when it was
     /// the same.
     fn rose(
