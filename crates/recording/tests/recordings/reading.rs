@@ -308,3 +308,25 @@ fn a_new_name_counts_as_a_change_and_the_message_says_so() {
                    open it again";
     assert_eq!(error.to_string(), problem);
 }
+
+/// Only its content can prove that it is the same recording.
+#[cfg(unix)]
+#[test]
+fn an_open_recording_can_be_read_again_after_its_file_was_renamed_and_deleted() {
+    let copy = Copy::of("valid.h5");
+    let recording = copy.open();
+    assert!(recording.is_untouched());
+    let renamed = copy.path.with_file_name("renamed.h5");
+    std::fs::rename(&copy.path, &renamed).unwrap();
+    assert!(!recording.is_untouched());
+    let again = recording.open_again().unwrap();
+    assert!(again.is_untouched());
+    let [before, now] = [&recording, &again].map(Recording::file_state);
+    assert!(now.seems_renamed_from(&before) && !now.seems_renamed_from(&now));
+
+    std::fs::remove_file(&renamed).unwrap();
+    assert!(!again.is_untouched());
+    let again = again.open_again().unwrap();
+    assert_eq!(again.contents(), recording.contents());
+    assert_eq!(again.read_image(0, 1).unwrap(), first_camera(1));
+}

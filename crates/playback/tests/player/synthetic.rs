@@ -27,6 +27,8 @@ pub struct Camera {
     pub first_id: u64,
     /// Samples that no compression makes smaller.
     pub is_noise: bool,
+    /// More than one image is read and decoded as a whole.
+    pub images_per_chunk: usize,
     pub frames: Vec<Frame>,
 }
 
@@ -78,6 +80,7 @@ impl Camera {
             readout_us: 2000.0,
             first_id: u64::from(slot) * 1000,
             is_noise: false,
+            images_per_chunk: 1,
             frames: pulses.into_iter().map(frame).collect(),
         }
     }
@@ -422,10 +425,14 @@ impl Recording {
         convert: impl Fn(u16) -> T,
     ) {
         let (width, height) = (camera.width as u64, camera.height as u64);
+        let rows = match camera.images_per_chunk {
+            1 => height.min(256),
+            _ => height,
+        };
         let images = group
             .new_dataset::<T>()
             .shape([stored.len() as u64, height, width])
-            .chunk(&[1, height.min(256), width])
+            .chunk(&[camera.images_per_chunk as u64, rows, width])
             .filter_pipeline(checksums())
             .create("images")
             .unwrap();
