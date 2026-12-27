@@ -317,6 +317,7 @@ fn terminal(rig: &Rig, code: i32, reason: &str, attempts: usize) {
 fn a_different_gain_within_tolerance_never_starts_pulses() {
     let mut rig = Rig::damaged_image();
     rig.reopen(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Print(50))],
         different_settings: vec![DifferentSetting {
             camera: CameraName::ALL[0],
             setting: Setting::Gain,
@@ -325,6 +326,8 @@ fn a_different_gain_within_tolerance_never_starts_pulses() {
         ..Script::default()
     });
     terminal(&rig, 3, "hardware_unavailable", 1);
+    let errors = rig.output("stderr");
+    assert_eq!(errors.matches("Camera program: vvv").count(), 2, "{errors}");
 }
 
 #[test]
