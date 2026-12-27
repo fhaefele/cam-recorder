@@ -204,9 +204,23 @@ pub enum Outputs {
     Unknown,
 }
 
+/// Identifies one launch even after the operating system reuses its PID.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchId(Arc<()>);
+
+impl PartialEq for LaunchId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LaunchId {}
+
 /// Everything that is left of a camera process.
 #[derive(Debug)]
 pub struct End {
+    /// The process that returned this evidence.
+    pub launch: LaunchId,
     /// Why it could not be closed as usual.
     pub failure: Option<Failure>,
     pub exit: Exit,
@@ -229,6 +243,7 @@ pub struct End {
 /// this kills the process.
 #[derive(Debug)]
 pub struct CameraProcess<'a> {
+    launch: LaunchId,
     supervisor: &'a mut Supervisor,
     /// Present until the end.
     child: Option<Child>,
@@ -245,8 +260,8 @@ pub struct CameraProcess<'a> {
     is_ending: bool,
     expected: Expectations,
     failure: Option<Failure>,
-    /// The hardware ID of each camera in the request to open them.
-    requested_cameras: Option<BTreeMap<CameraName, String>>,
+    /// The actual request, including output settings absent from the readback.
+    open_request: Option<OpenRequest>,
     opened: Option<Opened>,
     /// From the answer to a start until the answer to its stop.
     is_capturing: bool,
@@ -296,6 +311,7 @@ impl<'a> CameraProcess<'a> {
             .name("camera messages".to_owned())
             .spawn(move || read(&source, &sender))?;
         Ok(Self {
+            launch: LaunchId::default(),
             supervisor,
             child: Some(child),
             connection,
@@ -307,7 +323,7 @@ impl<'a> CameraProcess<'a> {
             is_ending: false,
             expected: Expectations::default(),
             failure: None,
-            requested_cameras: None,
+            open_request: None,
             opened: None,
             is_capturing: false,
             running: CaptureTimes::default(),
@@ -319,6 +335,11 @@ impl<'a> CameraProcess<'a> {
         })
     }
 
+    /// The identity shared by this process, its end and any cleanup it needs.
+    pub fn launch(&self) -> &LaunchId {
+        &self.launch
+    }
+
     pub fn id(&self) -> u32 {
         self.child.as_ref().map_or(0, Child::id)
     }
@@ -326,22 +347,19 @@ impl<'a> CameraProcess<'a> {
     /// Asks for the cameras with these settings. A process does this once, and
     /// [`Event::Opened`] is the answer.
     pub fn open(&mut self, request: OpenRequest) -> Result<(), RequestError> {
-        if self.requested_cameras.is_some() {
+        if self.open_request.is_some() {
             return Err(RequestError::AskedBefore);
         }
         let limit = self.supervisor.limits.open;
-        let cameras = request.cameras.iter();
-        let cameras = cameras.map(|(&name, camera)| (name, camera.hardware_id.clone()));
-        let cameras = cameras.collect();
-        self.request(Operation::Open, limit, ToCameras::Open(request))?;
-        self.requested_cameras = Some(cameras);
+        self.request(Operation::Open, limit, ToCameras::Open(request.clone()))?;
+        self.open_request = Some(request);
         Ok(())
     }
 
-    /// The hardware ID of each camera that this process was asked for. It names its images
-    /// accordingly, so nobody may give a camera another name later.
-    pub fn requested_cameras(&self) -> Option<&BTreeMap<CameraName, String>> {
-        self.requested_cameras.as_ref()
+    /// The request sent to this process. The readback alone cannot identify
+    /// the routing of the front outputs or a swap of equally configured cameras.
+    pub fn open_request(&self) -> Option<&OpenRequest> {
+        self.open_request.as_ref()
     }
 
     /// The successful open response from this process, once received.
@@ -872,7 +890,7 @@ impl<'a> CameraProcess<'a> {
             _ if exit == Exit::Reason(ExitReason::OutputsUnknown) => Outputs::Unknown,
             Some(None) => Outputs::Untouched,
             Some(Some(report)) if report.outputs_are_safe() => Outputs::Safe,
-            None if self.requested_cameras.is_none() && is_trusted => Outputs::Untouched,
+            None if self.open_request.is_none() && is_trusted => Outputs::Untouched,
             Some(Some(_)) | None => Outputs::Unknown,
         };
         let given_back = match &release {
@@ -896,10 +914,11 @@ impl<'a> CameraProcess<'a> {
                 pool.reclaim_granted();
             }
             if outputs == Outputs::Unknown {
-                self.supervisor.begin_clean_up();
+                self.supervisor.begin_clean_up(Some(self.launch.clone()));
             }
         }
         End {
+            launch: self.launch.clone(),
             failure: self.failure.clone(),
             exit,
             outputs,

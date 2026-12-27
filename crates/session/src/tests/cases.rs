@@ -6,8 +6,8 @@ use cam_recorder_events::{Decision, ErrorType, EventBody, Outcome, RejectionReas
 use cam_recorder_run_report::{Outcome as RunOutcome, RequestState};
 
 use super::{
-    bench::{DiskTurn, Done, Fate, Story, opened, play, play_with_inputs, settings},
-    camera::Trouble,
+    bench::{DiskTurn, Done, Fate, LIMIT_MS, Story, opened, play, play_with_inputs, settings},
+    camera::{MS, Trouble},
     random::check,
 };
 use crate::plan::{Cameras, PlanError, Revision};
@@ -71,7 +71,7 @@ fn counts_that_are_not_final_before_the_first_pulse_cost_one_more_start() {
 
     // A stop can cancel startup before the generator runs, or arrive on the
     // same turn as a failed baseline and prevent the retry.
-    for (starts, stop_ms) in [(0, 5), (1, 5), (1, 12)] {
+    for (starts, stop_ms) in [(0, 5), (1, 1), (1, 5), (1, 12)] {
         for replacements in [vec![], vec![vec![]]] {
             let done = play_with_inputs(
                 &Story {
@@ -81,12 +81,41 @@ fn counts_that_are_not_final_before_the_first_pulse_cost_one_more_start() {
                 },
                 true,
             );
+            assert_eq!(done.starts, 1);
+            assert_eq!(done.report.outcome(), RunOutcome::Explained);
             assert_eq!(done.outcome.problem, None);
             assert!(done.outcome.notices.is_empty());
             assert_eq!(done.count("notice"), 0);
             assert_eq!(done.outcome.summary.accepted(), 0);
         }
     }
+}
+
+#[test]
+fn a_pending_filename_closes_eligibility_until_the_request_expires() {
+    let done = play(&Story {
+        requests_ms: vec![400, 500],
+        boundary_timeout_ms: 300,
+        disk_hangs_ms: Some(300),
+        stop_ms: 1000,
+        ..Story::default()
+    });
+    assert_eq!(
+        rejections(&done),
+        [
+            RejectionReason::BoundaryProcessing,
+            RejectionReason::FilenameUnavailable,
+        ]
+    );
+    let changes = done.events.iter().filter_map(|event| match &event.body {
+        EventBody::TriggerEligibility(state) => Some(if state.eligible { "ready" } else { "busy" }),
+        EventBody::Request(_) => Some("refused"),
+        _ => None,
+    });
+    assert_eq!(
+        changes.collect::<Vec<_>>(),
+        ["ready", "busy", "refused", "refused", "ready", "busy"]
+    );
 }
 
 /// Case d of the second review of #41, for the name of a file.
@@ -1536,6 +1565,28 @@ fn recovery_waits_for_each_counter_even_when_they_take_turns() {
 
 #[test]
 fn a_counter_that_never_covers_the_new_history_forces_another_recovery() {
+    check_missing_reading(vec![Trouble::Unreadable {
+        camera: 1,
+        ms: 100,
+        until_ms: 3000,
+    }]);
+}
+
+#[test]
+fn late_groups_cannot_excuse_missing_pulse_readings_during_recovery() {
+    let done = check_missing_reading(vec![
+        Trouble::SlowMessages { ms: 6 },
+        Trouble::NoPulseReadings { ms: 0 },
+    ]);
+    let fault = done.events.iter().find(|event| matches!(&event.body,
+        EventBody::RecoveryStarted(start) if start.fault.reason.starts_with("the pulse counter")
+    )).unwrap();
+    let elapsed = fault.monotonic_ns.0 - time_of(&done, "recovery-history-ready");
+    let limit = LIMIT_MS * MS;
+    assert!((limit..limit + 10 * MS).contains(&elapsed), "{elapsed}");
+}
+
+fn check_missing_reading(troubles: Vec<Trouble>) -> Done {
     let done = play(&Story {
         requests_ms: vec![1000, 1700],
         stop_ms: 2100,
@@ -1543,14 +1594,7 @@ fn a_counter_that_never_covers_the_new_history_forces_another_recovery() {
             camera: 1,
             pulse: 70,
         }],
-        replacements: vec![
-            vec![Trouble::Unreadable {
-                camera: 1,
-                ms: 100,
-                until_ms: 3000,
-            }],
-            vec![],
-        ],
+        replacements: vec![troubles, vec![]],
         ..Story::default()
     });
     assert_eq!(done.outcome.problem, None, "{}", done.log());
@@ -1559,6 +1603,7 @@ fn a_counter_that_never_covers_the_new_history_forces_another_recovery() {
     assert_eq!(done.count("recovery-complete"), 1);
     assert_eq!(done.outcome.summary.saved_valid, 1);
     assert_eq!(done.accepted[0].acquisition, 3);
+    done
 }
 
 #[test]

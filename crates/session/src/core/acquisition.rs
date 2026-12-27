@@ -46,13 +46,26 @@ enum Phase {
     Ended,
 }
 
+/// The first full history after a restart. Readings must cover its last image.
+struct History {
+    received: HostNanos,
+    /// Camera work at that point, including groups delayed in transit.
+    worked: Duration,
+}
+
+impl History {
+    fn awaits_pulses(&self, last: Option<HostNanos>) -> bool {
+        last <= Some(self.received)
+    }
+}
+
 pub(crate) struct Capture {
     pub id: CaptureId,
     phase: Phase,
     /// Until Started, the selector may still hold the previous comparison.
     selecting: bool,
     retried: bool,
-    history_at: Option<HostNanos>,
+    history: Option<History>,
     last_pulses: Option<HostNanos>,
     pub deliveries: Deliveries,
     pub counters: Counters,
@@ -171,7 +184,7 @@ impl Capture {
             phase: Phase::Waiting,
             selecting: false,
             retried: false,
-            history_at: None,
+            history: None,
             last_pulses: None,
             deliveries: Deliveries::new(cameras),
             counters: Counters::new(cameras),
@@ -260,17 +273,20 @@ impl Core {
     pub(super) fn waiting_for_slot(&self) -> bool {
         let capacity = self.capacity();
         self.filling()
-            && self.capture.history_at.is_some()
+            && self.capture.history.is_some()
             && capacity.outstanding_segments == capacity.recording_capacity.get()
     }
 
     pub(super) fn note_history(&mut self) {
         if self.filling()
             && self.capture.selecting
-            && self.capture.history_at.is_none()
+            && self.capture.history.is_none()
             && self.selector.as_ref().is_some_and(Selector::history_ready)
         {
-            self.capture.history_at = Some(self.capture.deliveries.last_received);
+            self.capture.history = Some(History {
+                received: self.capture.deliveries.last_received,
+                worked: self.capture.watch.worked,
+            });
             self.history_ready();
         }
     }
@@ -279,14 +295,14 @@ impl Core {
     /// history, but each counter only has to pass its first full boundary.
     /// They can do so in different reports. Each has its own timeout.
     pub(super) fn reopen(&mut self) {
-        let Some(at) = self.capture.history_at else {
+        let Some(history) = &self.capture.history else {
             return;
         };
         if !self.filling()
             || !self.capture.watches_input()
             || !self.pulse.is_idle()
-            || self.capture.last_pulses <= Some(at)
-            || self.capture.counters.counted_until() <= Some(at)
+            || history.awaits_pulses(self.capture.last_pulses)
+            || self.capture.counters.counted_until() <= Some(history.received)
         {
             return;
         }
@@ -669,10 +685,15 @@ impl Core {
             self.fail(ErrorType::Timeout, reason);
             return;
         }
+        // The camera process may skip readings while messages are delayed.
+        // Recovery still needs one after history filled, even if every group is late.
+        let missing_proof = self.capture.history.as_ref().is_some_and(|history| {
+            history.awaits_pulses(self.capture.last_pulses) && is_overdue(history.worked)
+        });
         let overdue = self.capture.counters.overdue(&self.cameras, is_overdue);
         let (what, first_group) = if let Some(what) = overdue {
             (what, self.capture.counted_groups())
-        } else if is_overdue(watch.pulses) {
+        } else if missing_proof || is_overdue(watch.pulses) {
             // What it has not proven yet is not valid anyway.
             ("the pulse counter".into(), self.received_groups())
         } else {

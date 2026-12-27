@@ -323,9 +323,9 @@ fn an_error_at_a_start_is_an_answer_and_the_session_goes_on() {
     let mut supervisor = bench.supervisor(simulated(script), long_limits());
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 4, START).unwrap();
-    let asked = process.requested_cameras().cloned();
+    let asked = process.open_request().cloned();
     assert_eq!(process.open(request(1)), Err(RequestError::AskedBefore));
-    assert_eq!(process.requested_cameras(), asked.as_ref());
+    assert_eq!(process.open_request(), asked.as_ref());
     for _ in 0..2 {
         let event = next(&mut process).unwrap();
         let Event::Started(Err(CameraError::Failed(text))) = event else {
@@ -671,11 +671,13 @@ fn a_cleanup_that_contradicts_itself_has_not_made_the_outputs_safe() {
             reason.code()
         );
         let mut supervisor = bench.supervisor(shell(&script, &file), long_limits());
-        assert_eq!(
-            supervisor.start().unwrap().finish().outputs,
-            Outputs::Unknown
-        );
+        let process = supervisor.start().unwrap();
+        let launch = process.launch().clone();
+        let ended = process.finish();
+        assert_eq!(ended.outputs, Outputs::Unknown);
+        assert_eq!(ended.launch, launch);
         let end = supervisor.settle().unwrap();
+        assert_eq!(end.launch, Some(launch));
         assert_eq!(end.outputs_are_safe(), is_safe, "{end:?}");
     }
 }

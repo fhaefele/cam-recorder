@@ -306,7 +306,7 @@ impl Core {
         &mut self,
         opened: &Opened,
         process: u32,
-        names: Option<&std::collections::BTreeMap<cam_recorder_model::CameraName, String>>,
+        request: Option<&cam_recorder_camera_protocol::OpenRequest>,
         route: &cam_recorder_events::AcknowledgementRoute,
         now: HostNanos,
     ) -> Result<(), PlanError> {
@@ -317,7 +317,7 @@ impl Core {
         if !route.validated || route != &self.plan.route {
             return Err(PlanError::ChangedHardware);
         }
-        self.plan.revision.check_names(names)?;
+        self.plan.revision.check_request(request)?;
         self.cameras = Cameras::reopened(&self.plan.revision, &self.plan.opened, opened)?;
         self.processes[1] = process;
         let id = CaptureId(self.capture.id.0 + 1);
@@ -755,7 +755,7 @@ impl Core {
         let selector = self.selector.as_ref();
         let is_ready = !self.gate_closed() && self.capture.watches_input();
         let eligible = is_ready && selector.is_some_and(Selector::is_eligible);
-        if has_input && self.pending.is_none() && eligible != self.eligible {
+        if has_input && eligible != self.eligible {
             self.eligible = eligible;
             let outstanding_segments = self.capacity().outstanding_segments;
             self.log(EventBody::TriggerEligibility(TriggerEligibility {
