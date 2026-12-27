@@ -46,9 +46,10 @@ export class Playhead {
   }
 
   /** Starts with a source. `frame` is a frame of it that is loaded already. */
-  open(source, frame = null) {
+  open(source, {position = 0, frame = null} = {}) {
     this.close();
     this.source = source;
+    this.wanted = this.clamp(position);
     if (frame) {
       this.wanted = this.requested = frame.position;
       this.commit(frame, this.look);

@@ -7,13 +7,15 @@ const isUsable = ({state}) => state === 'pending' || state === 'ready';
 
 export class Collection {
   /**
-   * `open(recording)` shows a recording that the viewer has opened, and
-   * `rename(label)` tells it from others that have appeared since.
+   * `open(recording, isSameFile)` shows a recording that the viewer has opened,
+   * and `rename(label)` tells it from others that have appeared since.
    */
   constructor({previous, next, list, error, watch}, {open, rename}) {
     Object.assign(this, {previous, next, list, error, watch, open, rename});
     this.id = null;
     this.selected = null;
+    /** Tells whether an entry is the file of the selected one with a new name. */
+    this.fileKey = null;
     this.entries = [];
     this.isOpening = false;
     /** They are not opened again without being asked for. */
@@ -41,7 +43,7 @@ export class Collection {
     return others.find(isUsable) ?? null;
   }
 
-  async select(id) {
+  async select(id, isSameFile = false) {
     if (this.isOpening) return;
     this.isOpening = true;
     let isOpen = false;
@@ -49,8 +51,9 @@ export class Collection {
     try {
       const recording = await getJson('/api/selection', {id, collection_id: this.id}, {method: 'POST'});
       this.selected = recording.recording_id;
+      this.fileKey = this.entries.find(({id}) => id === this.selected)?.file_key ?? null;
       this.error.textContent = '';
-      this.open(recording);
+      this.open(recording, isSameFile);
       isOpen = true;
     } catch (problem) {
       this.refused.add(id);
@@ -90,7 +93,15 @@ export class Collection {
     if (this.watch.textContent !== text) this.watch.textContent = text;
     this.arrange();
     const open = entries.find(({id}) => id === this.selected);
-    if (open) this.rename(open.label);
+    if (open) {
+      this.rename(open.label);
+      this.fileKey = open.file_key;
+    }
+    if (this.selected !== null && this.fileKey && (!open || open.state === 'gone')) {
+      const again = entries.find(entry => entry.file_key === this.fileKey && entry !== open
+        && isUsable(entry) && !this.refused.has(entry.id));
+      if (again) this.select(again.id, true);
+    }
     const first = entries.find(({id, state}) => state === 'ready' && !this.refused.has(id));
     if (this.selected === null && first) this.select(first.id);
   }
