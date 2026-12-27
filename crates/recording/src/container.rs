@@ -37,7 +37,7 @@ use std::{
 };
 use structure::{GroupBlocks, Link, Object, Origin, Reader};
 
-pub(crate) use chunks::{Chunk, Index, MAX_CHUNKS};
+pub(crate) use chunks::{Chunk, Index, Listed, MAX_CHUNKS};
 
 /// Members of all groups together. The recorder writes about 40 per camera.
 const MAX_MEMBERS: usize = 4096;
@@ -358,6 +358,7 @@ pub(crate) struct Container {
     /// The blocks of the root group and the header of the file.
     root_blocks: Vec<Range<u64>>,
     group_blocks: Option<GroupBlocks>,
+    chunk_node_children: Option<u64>,
     nodes: BTreeMap<String, Node>,
     /// Without the chunks and their indexes.
     extents: Extents,
@@ -377,6 +378,7 @@ impl Container {
             root: root.links,
             root_blocks: reader.blocks,
             group_blocks: reader.group_blocks,
+            chunk_node_children: reader.chunk_node_children,
             file: reader.file,
             nodes: BTreeMap::new(),
             extents: Extents::default(),
@@ -545,8 +547,13 @@ impl Container {
     /// Whether two groups have the same column under a name. HDF5 can link an
     /// object from several groups.
     pub(crate) fn is_same_data(&self, group: &str, other: &str, name: &str) -> bool {
-        let address = |group| Some(self.nodes.get(&format!("{group}/{name}"))?.address);
+        let address = |group| self.address(&format!("{group}/{name}"));
         address(group) == address(other)
+    }
+
+    /// Where an object starts, which all of its names have in common.
+    pub(crate) fn address(&self, path: &str) -> Option<u64> {
+        Some(self.nodes.get(path)?.address)
     }
 
     pub(crate) fn contains(&self, path: &str) -> bool {
@@ -594,11 +601,12 @@ impl Container {
     }
 
     /// Finds every chunk of a dataset. See [`Index::list`].
-    pub(crate) fn chunks(&self, dataset: &Dataset, left: &mut u64) -> Result<Vec<Option<Chunk>>> {
+    pub(crate) fn chunks(&self, dataset: &Dataset, left: &mut u64) -> Result<Listed> {
         let Storage::Chunked { shape, index, .. } = &dataset.storage else {
             return Err("the values are not stored in chunks".into());
         };
-        index.list(&self.file, &dataset.shape, shape, left)
+        let children = self.chunk_node_children;
+        index.list(&self.file, children, &dataset.shape, shape, left)
     }
 
     pub(crate) fn read_chunk(&self, chunk: Chunk) -> Result<Vec<u8>> {
@@ -862,7 +870,7 @@ mod tests {
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
                 let mut left = 2 * u64::from(rows);
-                let chunks = container.chunks(dataset, &mut left).unwrap();
+                let Listed { chunks, index } = container.chunks(dataset, &mut left).unwrap();
                 assert_eq!((chunks.len(), left), (2 * usize::from(rows), 0));
                 for (row, pair) in chunks.as_chunks::<2>().0.iter().enumerate() {
                     // Four bytes of checksum follow the values.
@@ -870,6 +878,11 @@ mod tests {
                     assert_eq!(read(pair[0])[..3], [row as u8, 1, 2]);
                     assert_eq!(read(pair[1])[..2], [3, 4]);
                 }
+                assert!(!index.is_empty());
+                let chunks = chunks.iter().copied().flatten().map(Chunk::range);
+                let mut used: Vec<_> = chunks.chain(index).chain(container.parts()).collect();
+                used.sort_by_key(|part| part.start);
+                assert!(used.windows(2).all(|pair| pair[0].end <= pair[1].start));
                 let too_many = container.chunks(dataset, &mut (2 * u64::from(rows) - 1));
                 let problem = "the images have too many chunks";
                 assert_eq!(too_many.unwrap_err().0, problem);
@@ -900,9 +913,9 @@ mod tests {
                 };
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
-                let chunks = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
-                assert_eq!(chunks.len() as u64, rows);
-                for (row, chunk) in (0..rows).zip(chunks) {
+                let listed = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
+                assert_eq!(listed.chunks.len() as u64, rows);
+                for (row, chunk) in (0..rows).zip(listed.chunks) {
                     let first = chunk.map(|chunk| container.read_chunk(chunk).unwrap()[0]);
                     let expected = (!missing.contains(&row)).then_some(row as u8);
                     assert_eq!(first, expected, "{version:?} {rows} {row}");
@@ -923,7 +936,7 @@ mod tests {
             let dataset = container.dataset("/values").unwrap();
             let chunks = container.chunks(dataset, &mut { MAX_CHUNKS });
             if [LibverBound::Earliest, LibverBound::V18].contains(&version) {
-                assert_eq!(chunks.unwrap().len(), 2);
+                assert_eq!(chunks.unwrap().chunks.len(), 2);
             } else {
                 let problem = "a maxshape larger than the images is not supported \
                                in this HDF5 version";

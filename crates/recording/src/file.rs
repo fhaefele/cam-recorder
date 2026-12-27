@@ -19,6 +19,8 @@ pub(crate) struct PinnedFile {
 }
 
 impl PinnedFile {
+    /// Fails if the last part of the path is a link. Somebody made it after the
+    /// links were followed, and it can lead to a file with another name.
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         // The first look keeps devices and pipes from being opened at all.
         require_regular(&std::fs::metadata(path)?)?;
@@ -79,6 +81,11 @@ impl PinnedFile {
     }
 }
 
+fn replaced_by_link() -> io::Error {
+    let problem = "the recording was replaced by a link while it was opened, open it again";
+    io::Error::new(io::ErrorKind::InvalidInput, problem)
+}
+
 fn require_regular(metadata: &Metadata) -> io::Result<()> {
     let problem = if metadata.is_file() {
         return Ok(());
@@ -92,14 +99,21 @@ fn require_regular(metadata: &Metadata) -> io::Result<()> {
 
 #[cfg(unix)]
 mod system {
-    use super::{File, Path, io};
-    use rustix::fs::{Mode, OFlags};
+    use super::{File, Path, io, replaced_by_link};
+    use rustix::{
+        fs::{Mode, OFlags},
+        io::Errno,
+    };
     use std::os::unix::fs::FileExt;
 
     /// A pipe that took the name after the first look does not block the open.
     pub(super) fn open(path: &Path) -> io::Result<File> {
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-        Ok(rustix::fs::open(path, flags, Mode::empty())?.into())
+        match rustix::fs::open(path, flags | OFlags::NOFOLLOW, Mode::empty()) {
+            Ok(file) => Ok(file.into()),
+            Err(Errno::LOOP) => Err(replaced_by_link()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(super) fn read_exact_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
@@ -109,7 +123,7 @@ mod system {
 
 #[cfg(windows)]
 mod system {
-    use super::{File, Path, io};
+    use super::{File, Path, io, replaced_by_link};
     use std::{
         os::windows::fs::FileExt,
         path::{Component, Prefix},
@@ -122,7 +136,11 @@ mod system {
                 "a recording must be a regular file",
             ));
         }
-        File::open(path)
+        let file = File::open(path)?;
+        if std::fs::symlink_metadata(path)?.is_symlink() {
+            return Err(replaced_by_link());
+        }
+        Ok(file)
     }
 
     /// Names such as `NUL` and `\\.\pipe\x` lead to devices.

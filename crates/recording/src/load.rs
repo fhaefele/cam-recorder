@@ -37,6 +37,8 @@ pub(crate) fn load(
 /// The columns of the images that the observations have too.
 struct ImageColumns {
     frame_ids: Option<Vec<u64>>,
+    /// The counter that the frame IDs come from.
+    frame_id_source: Option<String>,
     times: Option<Vec<i64>>,
 }
 
@@ -50,8 +52,10 @@ impl Loader<'_> {
             let problem = "the index of this group has more entries than it says";
             self.findings.add(Impact::Evidence, group, problem);
         }
+        let mut disputed = HashSet::new();
         for (one, other) in self.container.same_objects(VIDEO) {
             if !layout::is_shared(one, other) {
+                disputed.extend(self.container.address(one));
                 let problem = format!("is the same HDF5 object as {one}");
                 self.findings.add(Impact::Images, other, problem);
             }
@@ -86,12 +90,25 @@ impl Loader<'_> {
             self.findings.add(Impact::Images, "recording", problem);
         }
         let images = self.cameras(&mut contents);
+        self.withhold_frame_ids(&mut contents.cameras, &disputed);
         for problem in consistency::evidence(&contents) {
             self.findings.add(Impact::Evidence, "recording", problem);
         }
         self.check_boundaries(&contents);
         self.check_order(&contents);
         (contents, images)
+    }
+
+    /// Nobody knows which camera a column belongs to if several have it.
+    fn withhold_frame_ids(&self, cameras: &mut [Camera], disputed: &HashSet<u64>) {
+        for camera in cameras {
+            let column = format!("{VIDEO}/{}/frame_id", camera.group);
+            let address = self.container.address(&column);
+            if address.is_some_and(|address| disputed.contains(&address)) {
+                camera.frame_ids = None;
+                camera.observations.last_before_trigger = None;
+            }
+        }
     }
 
     fn required_texts(&mut self, group: &str, name: &str) -> Option<Vec<String>> {
@@ -147,13 +164,13 @@ impl Loader<'_> {
             return Configuration::default();
         };
         let mut attributes = self.known_group(&group, &layout::CONFIGURATION);
-        let applied = self.stored_json(
+        let (applied, applied_is_damaged) = self.stored_json(
             &mut attributes,
             "resolved_configuration_json",
             "configuration_sha256",
             Impact::Images,
         );
-        let requested = self.stored_json(
+        let (requested, _) = self.stored_json(
             &mut attributes,
             "requested_configuration_json",
             "requested_configuration_sha256",
@@ -173,6 +190,7 @@ impl Loader<'_> {
         Configuration {
             attributes,
             applied,
+            applied_is_damaged,
             requested,
             has_effective_toml: Some(has_toml),
             session_file,
@@ -189,35 +207,38 @@ impl Loader<'_> {
         Ok(text)
     }
 
+    /// The second part says whether the text or its digest is damaged.
     fn stored_json(
         &mut self,
         attributes: &mut Attributes,
         name: &str,
         digest_name: &str,
         impact: Impact,
-    ) -> StoredJson {
+    ) -> (StoredJson, bool) {
         let place = format!("configuration/{name}");
         let text = match attributes.remove(name) {
             Some(Some(Value::Text(text))) => text,
             Some(_) => {
                 self.findings.add(impact, &place, "expected readable text");
-                return StoredJson::Unreadable;
+                return (StoredJson::Unreadable, false);
             }
             None => {
                 if attributes.contains(digest_name) {
                     let problem = format!("missing, but the file has {digest_name}");
                     self.findings.add(impact, &place, problem);
                 }
-                return StoredJson::Missing;
+                return (StoredJson::Missing, false);
             }
         };
+        let mut is_damaged = false;
         match attributes.get(digest_name) {
             None => {
                 let problem = format!("Cannot verify {name} without {digest_name}");
                 self.findings.add(Impact::Note, "", problem);
             }
             Some(digest) => {
-                if *digest != Value::Text(hexadecimal(&Sha256::digest(&text))) {
+                is_damaged = *digest != Value::Text(hexadecimal(&Sha256::digest(&text)));
+                if is_damaged {
                     let problem = format!("does not match {digest_name}");
                     self.findings.add(Impact::Evidence, &place, problem);
                 }
@@ -230,10 +251,11 @@ impl Loader<'_> {
                 Err("unsupported resolved configuration schema".into())
             }
         });
-        match self.note(impact, &place, object) {
+        let stored = match self.note(impact, &place, object) {
             Some(object) => StoredJson::Object(object),
             None => StoredJson::Unreadable,
-        }
+        };
+        (stored, is_damaged)
     }
 
     /// The readable entries and the number of the others.
@@ -396,16 +418,16 @@ impl Loader<'_> {
         let columns = layout::CAMERA.columns;
         self.rows(Impact::Images, &group, columns, ("image row count", count));
         let column = ("frame_id", Column::U64);
-        let columns = ImageColumns {
+        let mut columns = ImageColumns {
+            frame_id_source: None,
             frame_ids: self.values(Impact::Images, &group, column, Self::unsigned),
             times: self.times(&group),
         };
-        let mut frame_id_source = None;
         let path = format!("{group}/frame_id");
         if self.container.dataset(&path).is_some() {
             let attributes = self.attributes(&path, &[]);
-            frame_id_source = attributes.text("source").map(str::to_owned);
-            if frame_id_source.is_none() {
+            columns.frame_id_source = attributes.text("source").map(str::to_owned);
+            if columns.frame_id_source.is_none() {
                 let problem = "missing required attribute source";
                 self.findings.add(Impact::Images, &path, problem);
             }
@@ -427,7 +449,7 @@ impl Loader<'_> {
             orientation: None,
             stored_orientation: None,
             stored_images,
-            frame_id_source,
+            frame_id_source: columns.frame_id_source,
             settings,
             timing,
             accounting,
@@ -435,7 +457,7 @@ impl Loader<'_> {
             hardware_id,
             frame_ids: columns.frame_ids,
         };
-        self.apply_configuration(&mut camera, &contents.configuration.applied);
+        self.apply_configuration(&mut camera, &contents.configuration);
         (camera, images)
     }
 
@@ -571,6 +593,9 @@ impl Loader<'_> {
             self.note(Impact::Evidence, &place, result.map_err(Unreadable::from));
         }
         let column = ("frame_id", Column::U64);
+        if !has_shared_ids {
+            self.check_source(&format!("{group}/frame_id"), images);
+        }
         let own_ids = (!has_shared_ids)
             .then(|| self.values(Impact::Images, &group, column, Self::unsigned))
             .flatten();
@@ -626,7 +651,23 @@ impl Loader<'_> {
             device_clock_sources: count_texts(device_clocks),
             with_device_timestamp,
             with_raw_ticks,
+            frame_ids: known_ids(own_ids, available),
             last_before_trigger,
+        }
+    }
+
+    /// Both columns of a camera have the numbers of the same counter.
+    fn check_source(&mut self, frame_ids: &str, images: &ImageColumns) {
+        if self.container.dataset(frame_ids).is_none() {
+            return;
+        }
+        let attributes = self.attributes(frame_ids, &[]);
+        let (own, of_images) = (attributes.get("source"), &images.frame_id_source);
+        if let (Some(own), Some(of_images)) = (own, of_images)
+            && *own != Value::Text(of_images.clone())
+        {
+            let problem = "source contradicts that of the images";
+            self.findings.add(Impact::Evidence, frame_ids, problem);
         }
     }
 
@@ -642,8 +683,8 @@ impl Loader<'_> {
         Some(times)
     }
 
-    fn apply_configuration(&mut self, camera: &mut Camera, applied: &StoredJson) {
-        let applied = match applied {
+    fn apply_configuration(&mut self, camera: &mut Camera, configuration: &Configuration) {
+        let applied = match &configuration.applied {
             StoredJson::Object(applied) => applied,
             StoredJson::Missing => {
                 camera.orientation = Some(Orientation::Deg0);
@@ -651,16 +692,25 @@ impl Loader<'_> {
             }
             StoredJson::Unreadable => return,
         };
-        let Some((name, details)) = consistency::applied_camera(applied, camera) else {
+        let Some((name, details)) = consistency::configured_camera(applied, camera) else {
             return;
         };
         camera.name.clone_from(name);
         camera.stored_orientation = details.get("orientation_degrees").cloned();
-        let degrees = camera.stored_orientation.as_ref().and_then(|d| d.as_i64());
-        camera.orientation = degrees.and_then(|degrees| degrees.try_into().ok());
+        camera.orientation = orientation(details);
         if camera.orientation.is_none() {
             let problem = "unsupported Camera Orientation";
             self.findings.add(Impact::Images, &camera.group, problem);
+        } else if configuration.applied_is_damaged {
+            // The damage can be in the orientation, unless it stands elsewhere too.
+            let requested = configuration.requested.object();
+            let requested = requested.and_then(|r| consistency::configured_camera(r, camera));
+            if requested.and_then(|(_, details)| orientation(details)) != camera.orientation {
+                camera.orientation = None;
+                let problem = "the Camera Orientation is uncertain, because the applied \
+                               configuration is damaged and the requested one differs";
+                self.findings.add(Impact::Images, &camera.group, problem);
+            }
         }
     }
 
@@ -676,6 +726,12 @@ impl Loader<'_> {
             }
         }
         for problem in camera.timing.iter().flat_map(consistency::statistics) {
+            self.findings.add(Impact::Evidence, &camera.group, problem);
+        }
+        // Those of a valid recording must have certain values.
+        let counters = camera.accounting.as_ref();
+        let counters = counters.filter(|_| contents.valid() != Some(true));
+        for problem in counters.into_iter().flat_map(consistency::counts) {
             self.findings.add(Impact::Evidence, &camera.group, problem);
         }
         for problem in consistency::repeated(camera, &contents.configuration) {
@@ -760,6 +816,20 @@ impl Camera {
             self.stored_images.as_ref()?.count,
         ))
     }
+}
+
+fn orientation(settings: &serde_json::Value) -> Option<Orientation> {
+    let degrees = settings.get("orientation_degrees")?.as_i64()?;
+    degrees.try_into().ok()
+}
+
+fn known_ids(ids: Option<Vec<u64>>, available: Option<Vec<bool>>) -> Vec<u64> {
+    let rows = ids
+        .into_iter()
+        .flatten()
+        .zip(available.into_iter().flatten());
+    rows.filter_map(|(id, available)| available.then_some(id))
+        .collect()
 }
 
 fn omitted(attributes: &Attributes, rows: Option<u64>) -> Option<Omitted> {

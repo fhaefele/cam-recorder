@@ -68,6 +68,8 @@ pub struct Configuration {
     pub attributes: Attributes,
     /// The settings that the cameras confirmed.
     pub applied: StoredJson,
+    /// They do not match their digest.
+    pub(crate) applied_is_damaged: bool,
     /// The settings that the operator asked for.
     pub requested: StoredJson,
     /// `None` if the whole configuration is missing.
@@ -208,6 +210,9 @@ pub struct Observations {
     pub device_clock_sources: Option<Counts>,
     pub with_device_timestamp: Option<u64>,
     pub with_raw_ticks: Option<u64>,
+    /// The known IDs of all frames in the order in which they arrived. Empty if
+    /// the images have the same column or the IDs cannot be read.
+    pub(crate) frame_ids: Vec<u64>,
     /// The ID of the last frame that was counted before the trigger.
     pub(crate) last_before_trigger: Option<u64>,
 }

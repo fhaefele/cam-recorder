@@ -132,6 +132,19 @@ fn two_groups_do_not_have_the_same_members() {
 }
 
 #[test]
+fn a_column_does_not_lie_in_an_index_of_images() {
+    let received = numbers([0, 1, 2, 3, 4].map(|frame| 7_000_000_005 + frame * 10_000_000));
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let of_received = address_of(bytes, &received);
+        let after_last_image = first_camera_entries(bytes)[4] + 48;
+        let address = (after_last_image as u64 + 40).to_le_bytes();
+        bytes[of_received..][..8].copy_from_slice(&address);
+    });
+    let problem = "/Video: an index of images shares a part of the file with something else";
+    is_refused(&copy, problem);
+}
+
+#[test]
 fn an_image_does_not_lie_in_the_values_of_a_column() {
     let received = numbers([0, 1, 2, 3, 4].map(|frame| 7_000_000_005 + frame * 10_000_000));
     let copy = Copy::of("valid.h5").patch(|bytes| {
@@ -157,6 +170,22 @@ fn a_part_of_a_camera_does_not_belong_to_another_one() {
         &copy,
         &format!("/Video/Camera_2/settings: {same} /Video/Camera_1/settings"),
     );
+    // Both cameras of the first file have frame numbers of their own, and those of
+    // the second one share them with their observations.
+    for name in ["bare.h5", "valid.h5"] {
+        let copy = Copy::of(name).edit(|root| {
+            let other = root.at("Video").group_names().unwrap();
+            let other = other.iter().rfind(|name| name.starts_with("Camera_"));
+            let camera = root.at("Video").at(other.unwrap());
+            camera.delete_link("frame_id").unwrap();
+            camera.link("frame_id", "/Video/Camera_1/frame_id").unwrap();
+        });
+        let recording = copy.open();
+        assert!(matches!(recording.playback(), Playback::Refused(_)));
+        for camera in &recording.contents().cameras {
+            assert_eq!(camera.frame_ids, None, "{name} {}", camera.group);
+        }
+    }
     let copy = Copy::of("valid.h5").edit(|root| {
         let camera = root.at(CAMERA_3).at("observations");
         camera.delete_link("received_timestamp_ns").unwrap();
