@@ -13,7 +13,7 @@ use cam_recorder_camera_supervisor::{Event as CameraEvent, Group};
 use cam_recorder_config::Settings;
 use cam_recorder_events::{
     ErrorType, EventBody, Fault, FaultEvidence, FrameIdSource, FrameSource, FrameStatus, HostNanos,
-    ObservationFault, ProcessResources, StopReason,
+    LINK_ERROR_RISE_PREFIX, ObservationFault, PerCamera, ProcessResources, StopReason,
 };
 use cam_recorder_model::CameraName;
 use cam_recorder_requests::{FrontInput, MonotonicNanos as RequestNanos};
@@ -56,6 +56,9 @@ pub(crate) struct Capture {
     last_pulses: Option<HostNanos>,
     pub deliveries: Deliveries,
     pub counters: Counters,
+    /// Camera-side rises for the stop event, separate from the board readings
+    /// that can still be handed to writers.
+    link_rises: PerCamera<BTreeMap<String, Option<i64>>>,
     /// What arrived before the counts from before the first pulse, in this order.
     early: Vec<CameraEvent>,
     front_input: FrontInput,
@@ -172,6 +175,7 @@ impl Capture {
             last_pulses: None,
             deliveries: Deliveries::new(cameras),
             counters: Counters::new(cameras),
+            link_rises: BTreeMap::new(),
             early: Vec::new(),
             front_input: FrontInput::new(
                 recording.front_gpio_active_edge,
@@ -725,12 +729,20 @@ impl Core {
             let Some(Ok(rises)) = errors.get(&self.cameras.names[index]) else {
                 continue;
             };
-            let count: u64 = rises
-                .iter()
-                .filter_map(|rise| rise.errors.as_ref().ok())
-                .sum();
+            let id = &self.cameras.ids[index];
+            let mut count = 0_u128;
+            for rise in rises {
+                let Ok(errors) = rise.errors else {
+                    continue;
+                };
+                count += u128::from(errors);
+                if let Ok(value) = i64::try_from(errors) {
+                    let key = format!("{LINK_ERROR_RISE_PREFIX}{}", rise.counter);
+                    let values = self.capture.link_rises.entry(id.clone()).or_default();
+                    values.insert(key, Some(value));
+                }
+            }
             if count > 0 {
-                let id = &self.cameras.ids[index];
                 self.acquisition_notice(format!(
                     "Camera {id} counted {count} errors on its connection. Check its cable, \
                      connector and port."
