@@ -151,7 +151,10 @@ fn parse(head: &[u8]) -> Result<Option<Request>, Refusal> {
         text.transpose()
     };
     let host = header("host")?.ok_or(MALFORMED)?;
-    if !access::is_allowed(host, header("origin")?) {
+    // A cross-site GET can arrive without Origin.
+    let cross_site =
+        header("sec-fetch-site")?.is_some_and(|site| site.eq_ignore_ascii_case("cross-site"));
+    if cross_site || !access::is_allowed(host, header("origin")?) {
         return Err(Refusal::Status(
             403,
             "only pages from this machine may use the viewer",
@@ -217,6 +220,21 @@ mod tests {
         assert_eq!(request.query.get("other"), None);
         for query in ["a=%4", "a=%zz", "a=%ff", "a=1&a=2", "a&b&c&d&e&f&g&h&i"] {
             assert_eq!(status(get(&format!("/?{query}"), "")), 400, "{query}");
+        }
+    }
+
+    #[test]
+    fn cross_site_requests_are_refused_even_without_an_origin() {
+        let path = "/api/live?client=a";
+        for site in ["cross-site", "Cross-Site"] {
+            let header = format!("sec-fetch-site: {site}\r\n");
+            assert_eq!(status(get(path, &header)), 403);
+        }
+        let repeated = "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n";
+        assert_eq!(status(get(path, repeated)), 400);
+        for site in ["same-origin", "same-site", "none"] {
+            let header = format!("Sec-Fetch-Site: {site}\r\n");
+            assert!(get(path, &header).unwrap().is_some());
         }
     }
 
