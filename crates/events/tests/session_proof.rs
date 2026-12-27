@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 /// These events only inform the operator. Nothing follows from them, so they can
 /// be missing, come more than once and say anything. Only the first three may not
-/// come after the cameras have stopped.
+/// come after the cameras have stopped, and the last one only during a recovery.
 const INFORMATION: &[&str] = &[
     // What the cameras and the computer can do and measure.
     "front-gpio-startup",
@@ -304,7 +304,13 @@ const CAUSES: &[(&[&str], &[&str])] = &[
         &["segment-incomplete"],
     ),
     (
-        &["camera-timing", "integrity-counters", "front-gpio-startup"],
+        &[
+            "camera-timing",
+            "integrity-counters",
+            "front-gpio-startup",
+            "hardware-configuration",
+            "acknowledgement-startup",
+        ],
         &["acquisition-stopped"],
     ),
     (
@@ -339,6 +345,7 @@ fn sound_sessions() -> [(&'static str, Recorder); 5] {
     let mut settings = Recorder::new();
     settings.open();
     settings.apply_settings([20, 30]);
+    settings.reject();
     settings.accept();
 
     let mut cancelled = Recorder::new();
@@ -869,6 +876,123 @@ fn the_documentation_warns_of_what_goes_unnoticed() {
             assert_eq!(judge(right), None, "{right:?}: {warning}");
         }
     }
+}
+
+/// Sessions that look whole and are not, each with the reason. Both verdicts have
+/// to say so.
+#[test]
+fn a_session_that_lacks_a_proof_is_no_success() {
+    let opened = || {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        recorder
+    };
+    let set = |mut recorder: Recorder, name: &str, key: &str, value: Value| {
+        let place = recorder.place(name);
+        recorder.events[place][key] = value;
+        recorder
+    };
+    let unused = || json!({"acknowledgement_output": "not-opened", "frame_triggers_stopped": null});
+    let by_fault = || json!({"reason": "acquisition-integrity-fault"});
+
+    let twice = json!(["SYN-LEFT", "SYN-LEFT"]);
+    let mut same_camera = set(opened(), "hardware-configuration", "camera_ids", twice);
+    same_camera.accept();
+
+    let mut recovered = opened();
+    recovered.fail();
+    recovered.emit("recovery-cancelled", by_fault());
+    recovered.restart();
+    recovered.open();
+
+    let mut cancelled = opened();
+    cancelled.fail();
+    cancelled.emit("recovery-cancelled", by_fault());
+    cancelled.emit("recovery-cancelled", json!({}));
+
+    let only = |name: &str, facts: Value| {
+        let mut recorder = Recorder::new();
+        recorder.emit(name, facts);
+        recorder.end(unused())
+    };
+    let mut cancelled_loss = Recorder::new();
+    cancelled_loss.emit("frame-loss", json!({"phase": "observed"}));
+    cancelled_loss.emit("recovery-started", json!({}));
+    cancelled_loss.emit("recovery-cancelled", json!({}));
+
+    let mut retry = opened();
+    retry.emit("recovery-retry", json!({}));
+    let mut late_retry = opened();
+    late_retry.recover();
+    late_retry.emit("recovery-retry", json!({}));
+
+    let mut less_history = opened();
+    less_history.fail();
+    less_history.restart();
+    less_history.emit_startup();
+    less_history.emit_settings([0, 200]);
+    let history = less_history.history();
+    less_history.emit("recovery-history-ready", history.clone());
+    less_history.emit("recovery-complete", history);
+    less_history.accept();
+
+    let window = |window| {
+        let mut recorder = opened();
+        recorder.emit_settings(window);
+        recorder.accept();
+        recorder
+    };
+
+    let mut rejected = opened();
+    rejected.reject();
+    let rejected = set(rejected, "request", "configuration_revision", json!(1));
+
+    for (reason, session) in [
+        ("one camera twice", same_camera.stop()),
+        ("a fault ended the recovery", recovered.stop()),
+        (
+            "a fault and the operator ended it",
+            cancelled.end(json!({})),
+        ),
+        ("read back", only("hardware-configuration", json!({}))),
+        ("a route", only("acknowledgement-startup", json!({}))),
+        (
+            "ready",
+            only("lifecycle", json!({"state": "hardware-ready"})),
+        ),
+        ("armed", only("lifecycle", json!({"state": "armed"}))),
+        (
+            "eligible",
+            only("trigger-eligibility", json!({"eligible": true})),
+        ),
+        ("a frame", cancelled_loss.end(unused())),
+        ("a retry without a recovery", retry.stop()),
+        ("a retry after its recovery", late_retry.stop()),
+        ("less history", less_history.stop()),
+        ("no frame after the trigger", window([200, 0]).stop()),
+        ("too many frames", window([0, 100_001]).stop()),
+        ("later settings", rejected.stop()),
+    ] {
+        assert_eq!(judge_log(&session.events), None, "{reason}");
+        let events: Vec<_> = session.events.iter().filter_map(read).collect();
+        assert_eq!(judge(&events), None, "{reason}, live");
+    }
+    assert_eq!(
+        judge_log(&window([0, 100_000]).stop().events),
+        Some(Outcome::Ok)
+    );
+}
+
+/// The hardware can list its cameras in any order.
+#[test]
+fn the_order_of_the_cameras_does_not_matter() {
+    let mut recorder = Recorder::new();
+    let turned = json!({"camera_ids": ["SYN-RIGHT", "SYN-LEFT"]});
+    recorder.emit("hardware-configuration", json!({}));
+    recorder.emit("hardware-configuration", turned.clone());
+    recorder.emit_startup();
+    recorder.emit("hardware-configuration", turned);
+    assert_eq!(judge_log(&recorder.stop().events), Some(Outcome::Ok));
 }
 
 /// These events were not read from a log, where the same value can mean something

@@ -554,26 +554,26 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
         // Only an operator can want the session to end like that.
         (
             &[cancelled_by(StopReason::IntegrityFault)],
-            "did not recover",
+            "gave up its recovery",
         ),
         (
             &[cancelled_by(StopReason::Other("no time".into()))],
-            "did not recover",
+            "gave up its recovery",
         ),
         (
             &[started.clone(), cancelled_by(StopReason::IntegrityFault)],
-            "did not recover",
+            "gave up its recovery",
         ),
         (
             &[
                 started.clone(),
                 cancelled_by(StopReason::Other("no time".into())),
             ],
-            "did not recover",
+            "gave up its recovery",
         ),
         (
             &[cancelled_by(StopReason::IntegrityFault), fault.clone()],
-            "did not recover",
+            "gave up its recovery",
         ),
         // After that, no step of a recovery can come.
         (&[cancelled.clone(), started.clone()], "did not recover"),
@@ -753,6 +753,45 @@ fn totals(events: &[Event]) -> (Value, String) {
     });
     let last = json_lines(&output).pop().unwrap();
     (last["summary"].clone(), errors)
+}
+
+/// Nobody knows then which cameras are in the files. It does not matter whether the
+/// writer has finished already, but another acquisition is not concerned.
+#[test]
+fn a_recording_from_other_cameras_than_configured_is_not_proven_valid() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    let mut places = Vec::new();
+    for acquisition in 1..=2 {
+        if acquisition == 2 {
+            recorder.recover();
+        }
+        recorder.accept();
+        recorder.capture(true);
+        recorder.finish(None);
+        // Before and after everything about the recording.
+        places.push([recorder.place("startup"), recorder.events.len()]);
+    }
+    let session = recorder.stop().events;
+    let hardware = session
+        .iter()
+        .find(|event| event["event"] == "hardware-configuration");
+    for (acquisition, places) in (1..).zip(places) {
+        for place in places {
+            let mut other = hardware.unwrap().clone();
+            other["camera_ids"] = json!(["SYN-LEFT", "SYN-TOP"]);
+            other["acquisition_index"] = json!(acquisition);
+            let mut session = session.clone();
+            session.insert(place, other);
+            let (summary, errors) = totals(&events(&common::text(&session)));
+            assert_eq!(summary["saved_valid"], 1, "{acquisition} {place}");
+            assert_eq!(summary["saved_invalid"], 1);
+            for number in 1..=2 {
+                let problem = format!("clip-{number:06}.h5: not proven valid");
+                assert_eq!(errors.contains(&problem), number == acquisition, "{errors}");
+            }
+        }
+    }
 }
 
 #[test]

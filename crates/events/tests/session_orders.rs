@@ -60,12 +60,23 @@ const FAULTS: &[&str] = &[
 const NEEDS_CAMERAS: &[&str] = &[
     "front-gpio-startup",
     "startup",
+    "hardware-configuration",
+    "acknowledgement-startup",
     "camera-timing",
     "integrity-counters",
     "configuration-applied",
     "request accepted",
     "recovery-history-ready",
     "recovery-complete",
+];
+
+/// What the hardware is and does.
+const MEASURES: &[&str] = &[
+    "front-gpio-startup",
+    "hardware-configuration",
+    "acknowledgement-startup",
+    "camera-timing",
+    "integrity-counters",
 ];
 
 const STEPS: &[&str] = &[
@@ -173,6 +184,11 @@ const RULES: &[Rule] = &[
     },
     // The sessions keep it.
     Rule {
+        number: 3,
+        text: "`hardware-configuration` has exactly the cameras of the settings.",
+        orders: None,
+    },
+    Rule {
         number: 5,
         text: "It repeats the faults of its acquisition.",
         orders: None,
@@ -277,12 +293,21 @@ const RULES: &[Rule] = &[
     },
     Rule {
         number: 13,
-        text: "`recovery-retry` comes after the `front-gpio-startup` of the attempt that it ends.",
+        text: "`recovery-retry` comes after the `front-gpio-startup` of the attempt that it ends,",
         orders: Some(|first, second| {
             first.is(&["front-gpio-startup"])
                 && second.is(&["recovery-retry"])
                 && are_together(first, second)
                 && first.attempt == second.attempt
+        }),
+    },
+    Rule {
+        number: 13,
+        text: "and before the `recovery-complete` or `recovery-cancelled` of its recovery.",
+        orders: Some(|first, second| {
+            first.is(&["recovery-retry"])
+                && second.is(&["recovery-complete", "recovery-cancelled"])
+                && first.acquisition <= second.acquisition
         }),
     },
     Rule {
@@ -321,13 +346,13 @@ const UNNOTICED: &[Unnoticed] = &[
     // They count for the other acquisition, which has open cameras too.
     Unnoticed {
         rule: "and after the `recovery-restarting` that begins the acquisition:",
-        early: &["front-gpio-startup", "camera-timing", "integrity-counters"],
+        early: MEASURES,
         late: &["recovery-restarting"],
     },
     Unnoticed {
         rule: "What needs the cameras of an acquisition comes before it,",
         early: &["acquisition-stopped"],
-        late: &["front-gpio-startup", "camera-timing", "integrity-counters"],
+        late: MEASURES,
     },
     // It spoils the next acquisition instead, which has a fault of its own or is
     // given up. The one before had another fault.
@@ -361,9 +386,15 @@ const UNNOTICED: &[Unnoticed] = &[
     },
     // The cameras open after it, or in another attempt.
     Unnoticed {
-        rule: "`recovery-retry` comes after the `front-gpio-startup` of the attempt that it ends.",
+        rule: "`recovery-retry` comes after the `front-gpio-startup` of the attempt that it ends,",
         early: &["recovery-retry"],
         late: &["front-gpio-startup"],
+    },
+    // It counts for the next recovery, which has an end too.
+    Unnoticed {
+        rule: "and before the `recovery-complete` or `recovery-cancelled` of its recovery.",
+        early: &["recovery-complete"],
+        late: &["recovery-retry"],
     },
 ];
 
@@ -822,12 +853,19 @@ fn a_broken_rule_is_noticed_or_listed() {
     let mut unlisted = BTreeSet::new();
     let mut listed = BTreeSet::new();
     let mut needed = BTreeSet::new();
-    for seed in 1..200 {
+    for seed in 1..600 {
         let mut story = Story::new(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
         let truth = story.unfold();
         let orders = story.orders();
-        for _ in 0..40 {
-            let (rule, first, second) = orders[story.chance.pick(orders.len())];
+        for attempt in 0..40 {
+            let mut due = orders.clone();
+            if attempt % 2 == 0 {
+                // Some rules order far fewer events than others.
+                let rules: BTreeSet<_> = orders.iter().map(|order| order.0).collect();
+                let rule = rules.iter().nth(story.chance.pick(rules.len()));
+                due.retain(|order| Some(&order.0) == rule);
+            }
+            let (rule, first, second) = due[story.chance.pick(due.len())];
             let is_other = |order: &&(usize, usize, usize)| (order.1, order.2) != (first, second);
             let mut broken: Vec<_> = orders.iter().filter(is_other).copied().collect();
             broken.push((rule, second, first));

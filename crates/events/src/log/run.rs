@@ -11,6 +11,7 @@ use crate::{
     PerCamera, RecordingSummary, SegmentRef, SessionStart, ShutdownComplete, Startup, StopReason,
     Stopped,
 };
+use cam_recorder_model::SegmentWindow;
 use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, hash_map::Entry as Slot},
@@ -27,38 +28,39 @@ use std::{
 /// | Event | Needs | What it has to say | After it |
 /// |---|---|---|---|
 /// | `session-start` | the first line | | |
-/// | `front-gpio-startup`, `camera-timing`, `integrity-counters` | cameras not `Stopped` | | cameras `Opening`, if they were `Unopened` |
+/// | `front-gpio-startup`, `acknowledgement-startup`, `camera-timing`, `integrity-counters` | cameras not `Stopped` | the route validated | cameras `Opening`, if they were `Unopened` |
+/// | `hardware-configuration` | cameras not `Stopped` | exactly the cameras of the settings, also if those come later | the same |
 /// | `startup` | cameras `Unopened` or `Opening` | the same run and the same settings as before; cameras and windows that agree with them | cameras `Running` |
-/// | `hardware-configuration` | | the cameras of the settings, also if those come later | |
-/// | `acknowledgement-startup` | | validated | |
-/// | `configuration-applied` | cameras `Running` | a later revision, the same cameras | |
+/// | `configuration-applied` | cameras `Running`, after a recovery also its `recovery-complete` | a later revision, the same cameras | |
 /// | `request` accepted | cameras `Running` | the running acquisition and settings, a new file in the directory of the others | |
-/// | `integrity-fault`, `frame-loss` observed, `shutdown-requested` for a fault | cameras not `Stopped` | | recovery `Fault` |
+/// | `integrity-fault`, `frame-loss` observed, `shutdown-requested` for a fault | cameras not `Stopped` | | recovery `Fault`, cameras `Opening`, if they were `Unopened` |
 /// | `acquisition-stopped` | | the Frame Triggers stopped, no new fault | cameras `Stopped` |
 /// | `recovery-started` | recovery `Fault` | | recovery `Started` |
 /// | `recovery-acquisition-stopped` | recovery `Started`, cameras `Stopped` | output low, Frame Triggers stopped | recovery `Closed` |
 /// | `recovery-restarting` | recovery `Closed` | the next acquisition | recovery `Restarting`, cameras `Unopened` |
-/// | `recovery-retry` | | | cameras `Unopened`, if they were `Opening` |
+/// | `recovery-retry` | a recovery that has started and not ended | | cameras `Unopened`, if they were `Opening` |
 /// | `recovery-history-ready` | recovery `Restarting` or `Fault`, cameras `Running` | the pre-trigger frames of the settings | recovery `Ready`, but a new fault stays |
 /// | `recovery-complete` | recovery `Ready` or `Fault`, cameras `Running` | the same | no recovery, but a new fault stays |
 /// | `recovery-cancelled` | a recovery that has started | a reason of the operator | recovery `Cancelled`, which no fault changes |
 /// | `recovery-cancelled` | recovery `Fault` | a reason of the operator | the fault stays |
+/// | `recovery-cancelled` | | another reason | the session has failed, whatever follows |
 /// | `shutdown-complete` | cameras `Unopened` or `Stopped`, recovery none or `Cancelled` | output low and Frame Triggers stopped, or not opened if no event says that a camera was; no outstanding segments; the counts of the events | the last line |
 ///
 /// The events of an accepted recording have their own table, see [`Recording`].
 /// A fault makes every recording of its acquisition doubtful that is accepted
 /// after it or whose `capture-complete` is still missing, also if it names
-/// another one.
+/// another one. Hardware or a `startup` that contradicts the settings leaves no
+/// recording of its acquisition proven, whenever it comes.
 ///
 /// Every event also needs the running acquisition, the running settings and a
 /// time after the start. A rejected request can have older settings, because
-/// another thread reports it.
+/// another thread reports it, but not later ones.
 ///
 /// `resource-preflight`, `preview-ready` (with the run directory of the others),
 /// `preview-failure`, `trigger-eligibility`, `boundary-unavailable`,
 /// `publication-monitor`, `shutdown-requested` for another reason, `lifecycle`,
 /// all other events of tuning and everything that this version does not know
-/// prove nothing. They are allowed anywhere.
+/// are allowed anywhere. The most that they prove is that cameras were used.
 ///
 /// `failure`, `recovery-failed`, `cleanup-failure` except for the terminal and
 /// everything that says that the hardware, a recording or the log could not be
@@ -77,11 +79,15 @@ pub(super) struct Run {
     recovery: Recovery,
     /// The operator can cancel a recovery only after it has started.
     is_recovering: bool,
+    /// The cameras started again, and the recovery is not complete yet.
+    is_restarting: bool,
     /// The running acquisition has lost a frame or the like.
     is_faulty: bool,
+    /// Something contradicts the cameras or the settings of the running acquisition.
+    is_disputed: bool,
     /// Of the last `startup` or change of settings.
     settings: Option<Settings>,
-    /// What the hardware says before the first `startup`.
+    /// The cameras that the hardware has before the first `startup`, sorted.
     hardware: Option<Vec<String>>,
     rejected: u64,
     /// The directory of the recordings, exactly as the first one spells it.
@@ -122,25 +128,27 @@ struct Settings {
 }
 
 impl Settings {
-    /// From a configuration in its canonical form.
+    /// From a configuration in its canonical form. Nothing if no recording can have
+    /// these settings.
     fn read(configuration: &Map<String, Value>) -> Option<Self> {
         let window = configuration.get("recording")?;
-        let number = |key| window.get(key)?.as_u64();
-        let pre_trigger_frames = number("pre_trigger_frames")?;
-        let length = pre_trigger_frames.checked_add(number("post_trigger_frames")?)?;
+        let number = |key| u32::try_from(window.get(key)?.as_u64()?).ok();
+        let [before, after] = ["pre_trigger_frames", "post_trigger_frames"].map(number);
+        let window = SegmentWindow::new(before?, after?).ok()?;
         let cameras = configuration
             .values()
             .filter_map(|section| section.get("hardware_id")?.as_str());
+        let length = window.total_frames().into();
         let frames: PerCamera<_> = cameras.map(|id| (id.to_owned(), length)).collect();
-        (length > 0 && !frames.is_empty()).then_some(Self {
-            pre_trigger_frames,
+        (!frames.is_empty()).then_some(Self {
+            pre_trigger_frames: window.pre_trigger_frames().into(),
             frames,
         })
     }
 
-    fn has_cameras<'a>(&self, ids: impl ExactSizeIterator<Item = &'a String>) -> bool {
-        let count = ids.len();
-        count == self.frames.len() && ids.into_iter().all(|id| self.frames.contains_key(id))
+    /// Whether these are its cameras, each of them once. They have to be sorted.
+    fn has_cameras<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> bool {
+        self.frames.keys().eq(ids)
     }
 }
 
@@ -170,7 +178,9 @@ impl Run {
             has_used_cameras: false,
             recovery: Recovery::None,
             is_recovering: false,
+            is_restarting: false,
             is_faulty: false,
+            is_disputed: false,
             settings: None,
             hardware: None,
             rejected: 0,
@@ -202,7 +212,8 @@ impl Run {
             Conflict::Acquisition,
         )?;
         let is_current = match facts.body {
-            None | Some(EventBody::ConfigurationApplied(_) | EventBody::Request(_)) => true,
+            None | Some(EventBody::ConfigurationApplied(_)) => true,
+            Some(EventBody::Request(_)) => facts.configuration_revision <= self.revision,
             // It has the settings of its recording.
             Some(body) if body.segment().is_some() => true,
             Some(_) => facts.configuration_revision == self.revision,
@@ -215,22 +226,20 @@ impl Run {
             EventBody::Startup(startup) => self.open(startup),
             EventBody::FrontGpioStartup(_)
             | EventBody::CameraTiming(_)
-            | EventBody::IntegrityCounters(_) => {
-                self.has_used_cameras = true;
-                if self.cameras == Cameras::Unopened {
-                    self.cameras = Cameras::Opening;
-                }
-                fits(self.cameras != Cameras::Stopped)
-            }
+            | EventBody::IntegrityCounters(_) => self.use_cameras(),
             EventBody::HardwareConfiguration(hardware) => {
-                let ids = &hardware.camera_ids;
+                let used = self.use_cameras();
+                let mut ids = hardware.camera_ids.clone();
+                ids.sort_unstable();
                 let is_same = match &self.settings {
-                    Some(settings) => settings.has_cameras(ids.iter()),
-                    None => self.hardware.get_or_insert_with(|| ids.clone()) == ids,
+                    Some(settings) => settings.has_cameras(&ids),
+                    None => *self.hardware.get_or_insert_with(|| ids.clone()) == ids,
                 };
-                agree(is_same, Conflict::Settings)
+                self.compare_hardware(is_same).and(used)
             }
-            EventBody::AcknowledgementStartup(route) => fits(route.validated),
+            EventBody::AcknowledgementStartup(route) => {
+                self.use_cameras().and(fits(route.validated))
+            }
             EventBody::PreviewReady(preview) => self.has_directory(&preview.run_directory),
             EventBody::Lifecycle(lifecycle) => self.pass(lifecycle),
             EventBody::ConfigurationApplied(applied) => {
@@ -266,7 +275,9 @@ impl Run {
                 let next = self.acquisition.checked_add(1);
                 self.acquisition = restart.next_acquisition_index;
                 self.cameras = Cameras::Unopened;
+                self.is_restarting = true;
                 self.is_faulty = false;
+                self.is_disputed = false;
                 let is_due = self.recovery == Recovery::Closed;
                 let recovered = self.recover(is_due, Recovery::Restarting, ENDLESS);
                 agree(next == Some(self.acquisition), Conflict::Acquisition)?;
@@ -276,7 +287,8 @@ impl Run {
                 if self.cameras == Cameras::Opening {
                     self.cameras = Cameras::Unopened;
                 }
-                Ok(())
+                // Only the end of its recovery tells whether a later attempt worked.
+                fits(self.is_recovering)
             }
             EventBody::RecoveryHistoryReady(ready) => {
                 let has_history = self.has_history(ready.pre_trigger_frames);
@@ -290,6 +302,7 @@ impl Run {
             EventBody::RecoveryComplete(complete) => {
                 fits(self.has_history(complete.pre_trigger_frames))?;
                 self.is_recovering = false;
+                self.is_restarting = false;
                 if self.recovery == Recovery::Fault {
                     return Ok(());
                 }
@@ -300,8 +313,10 @@ impl Run {
             }
             EventBody::RecoveryCancelled(cancelled) => {
                 if !is_from_operator(&cancelled.reason) {
+                    let fault = &cancelled.episode.fault.reason;
                     self.troubles.stop_with(&cancelled.reason);
-                    return self.fail(&cancelled.episode.fault.reason);
+                    self.troubles.give_up_with(fault);
+                    return self.fail(fault);
                 }
                 if !self.is_recovering {
                     // Nothing shows that the fault was over.
@@ -340,9 +355,12 @@ impl Run {
                 Ok(())
             }
             EventBody::ShutdownComplete(shutdown) => self.end(shutdown),
+            EventBody::TriggerEligibility(trigger) => {
+                self.has_used_cameras |= trigger.eligible;
+                Ok(())
+            }
             EventBody::ResourcePreflight(_)
             | EventBody::PreviewFailure(_)
-            | EventBody::TriggerEligibility(_)
             | EventBody::BoundaryUnavailable(_)
             | EventBody::PublicationMonitor(_)
             | EventBody::TuningLocked(_)
@@ -382,6 +400,13 @@ impl Run {
                     .all(|&frames| Some(frames) == length)
                 && settings.frames.len() as u64 == startup.camera_count
         });
+        let hardware = self.hardware.take();
+        let is_same = self.settings.as_ref().is_some_and(|settings| {
+            before.is_none_or(|before| before == *settings)
+                && hardware.is_none_or(|ids| settings.has_cameras(&ids))
+        });
+        // Also if something else is wrong.
+        let compared = self.compare_hardware(is_same);
         self.has_directory(&startup.run_directory)?;
         self.contains(&startup.effective_configuration_path)?;
         agree(
@@ -391,11 +416,27 @@ impl Run {
         let run_id = self.run_id.get_or_insert_with(|| startup.run_id.clone());
         agree(*run_id == startup.run_id, Conflict::RunId)?;
         fits(is_due)?;
-        let hardware = self.hardware.as_ref();
-        let is_same = self.settings.as_ref().is_some_and(|settings| {
-            before.is_none_or(|before| before == *settings)
-                && hardware.is_none_or(|ids| settings.has_cameras(ids.iter()))
-        });
+        compared
+    }
+
+    /// The hardware is in use.
+    fn use_cameras(&mut self) -> Result<(), Conflict> {
+        self.has_used_cameras = true;
+        if self.cameras == Cameras::Unopened {
+            self.cameras = Cameras::Opening;
+        }
+        fits(self.cameras != Cameras::Stopped)
+    }
+
+    /// If its cameras are in doubt, so is every recording of the acquisition.
+    fn compare_hardware(&mut self, is_same: bool) -> Result<(), Conflict> {
+        if !is_same {
+            self.is_disputed = true;
+            let captures = self.accepted.values_mut();
+            captures
+                .filter(|recording| recording.is_of(self.acquisition))
+                .for_each(Recording::dispute);
+        }
         agree(is_same, Conflict::Settings)
     }
 
@@ -408,8 +449,12 @@ impl Run {
                 self.has_used_cameras = true;
                 self.troubles.shut_down_with(RUNNING.into());
             }
-            // They tell what the operator can do.
-            _ => {}
+            LifecycleState::HardwareReady
+            | LifecycleState::Armed
+            | LifecycleState::CapturingPost
+            | LifecycleState::WriterBusy => self.has_used_cameras = true,
+            // The cameras can still be closed.
+            LifecycleState::Arming | LifecycleState::TuningDraining | LifecycleState::Other(_) => {}
         }
         Ok(())
     }
@@ -421,7 +466,8 @@ impl Run {
     ) -> Result<(), Conflict> {
         let is_newer = revision > self.revision;
         self.revision = revision;
-        let is_due = self.cameras == Cameras::Running;
+        // A recovery needs the history of the settings before.
+        let is_due = self.cameras == Cameras::Running && !self.is_restarting;
         let before = self.settings.take();
         let settings = Settings::read(&applied.resolved_configuration);
         self.settings = settings.filter(|settings| {
@@ -442,7 +488,7 @@ impl Run {
 
     /// A fault comes from running cameras.
     fn lose(&mut self, reason: &str) -> Result<(), Conflict> {
-        let is_due = fits(self.cameras != Cameras::Stopped);
+        let is_due = self.use_cameras();
         self.fail(reason).and(is_due)
     }
 
@@ -534,7 +580,7 @@ impl Run {
                 slot.insert(Recording::new(number, segment, expected))
             }
         };
-        if possible.is_err() {
+        if possible.is_err() || self.is_disputed {
             recording.dispute();
         }
         if self.is_faulty {

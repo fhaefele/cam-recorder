@@ -86,11 +86,13 @@ impl Recording {
         }
     }
 
+    pub fn is_of(&self, acquisition: NonZeroU64) -> bool {
+        self.segment.capture_acquisition_index == acquisition
+    }
+
     /// Whether the cameras of this acquisition still work for it.
     pub fn is_captured_in(&self, acquisition: NonZeroU64) -> bool {
-        self.segment.capture_acquisition_index == acquisition
-            && !self.known[Fact::Captured as usize]
-            && self.result.is_none()
+        self.is_of(acquisition) && !self.known[Fact::Captured as usize] && self.result.is_none()
     }
 
     pub fn doubt(&mut self) -> Result<(), Conflict> {
