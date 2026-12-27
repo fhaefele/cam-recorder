@@ -391,10 +391,14 @@ impl<'a> CameraProcess<'a> {
     }
 
     /// Asks for the pool while no capture runs. Answered by
-    /// [`Event::PoolReturned`].
+    /// [`Event::PoolReturned`]. An earlier stop must have its answer.
     pub fn request_pool(&mut self) -> Result<(), RequestError> {
         if self.pool.is_none() {
             return Err(RequestError::NoPool);
+        }
+        // The process gets no more slots after this, and the last images may still need some.
+        if self.expected.has(Operation::Stop) {
+            return Err(RequestError::NotAnsweredYet(Operation::Stop));
         }
         let limit = self.supervisor.limits.pool;
         self.request(Operation::ReturnPool, limit, ToCameras::ReturnPool)

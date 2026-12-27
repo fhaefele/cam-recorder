@@ -842,6 +842,9 @@ fn ending_during_a_stop_still_gets_all_groups() {
     capture(&mut process, &request(2), 6, START).unwrap();
     let held: Vec<_> = (0..6).map(|_| group(&mut process).unwrap()).collect();
     process.stop_capture(STOP).unwrap();
+    // It would get no more slots then.
+    let refused = Err(RequestError::NotAnsweredYet(Operation::Stop));
+    assert_eq!(process.request_pool(), refused);
     // The process has asked for a slot in vain by now.
     std::thread::sleep(Duration::from_millis(50));
     drop(held);
