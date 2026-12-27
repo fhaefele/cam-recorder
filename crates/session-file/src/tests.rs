@@ -664,6 +664,35 @@ fn a_link_to_the_recording_directory_can_lead_elsewhere_after_the_start() {
 }
 
 #[test]
+fn a_reload_does_not_follow_the_link_to_the_recording_directory_again() {
+    let rig = Rig::new(SESSION);
+    let link = rig.root.join("recordings");
+    symlink("first", &link).unwrap();
+    let file = rig.file();
+    fs::remove_file(&link).unwrap();
+    symlink("recordings", &link).unwrap();
+    assert!(SessionFile::read(&rig.path).is_err());
+
+    fs::write(&rig.path, SESSION.replace("6 dB", "3 dB")).unwrap();
+    let reloaded = file.reload().unwrap();
+    assert_eq!(reloaded.session().directory(), rig.root.join("first"));
+    let gain_db = reloaded.session().tuned_values().cameras[&Camera1].gain_db;
+    assert_eq!(gain_db, 3.0);
+    // It also works again and after a save.
+    let applied = applied(reloaded.session(), |values| gain(values, Camera2, 4.5));
+    let saved = save(&reloaded.reload().unwrap(), &applied).file;
+    let reloaded = saved.reload().unwrap();
+    assert_eq!(reloaded.session().directory(), rig.root.join("first"));
+
+    // Another name for the directory is followed, and here it leads nowhere.
+    let other = SESSION.replace("\"recordings\"", "\"recordings/new\"");
+    fs::write(&rig.path, other).unwrap();
+    let error = file.reload().unwrap_err();
+    assert!(matches!(error, ReloadError::Load(_)), "{error:?}");
+    assert!(error.to_string().contains("recording.directory"), "{error}");
+}
+
+#[test]
 fn a_file_that_is_gone_does_not_come_back() {
     let problem = refused(|rig| fs::remove_file(&rig.path).unwrap());
     assert!(matches!(problem, SaveProblem::Gone), "{problem:?}");
