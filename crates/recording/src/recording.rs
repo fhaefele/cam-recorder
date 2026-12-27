@@ -152,6 +152,15 @@ impl Recording {
         Self::open_resolved(path, &resolved)
     }
 
+    /// Like [`open`](Self::open), but refuses a damaged index of images also in an
+    /// unfinished recording. For the writer, whose file must still open after it got
+    /// its final name.
+    pub fn open_intact(path: &Path) -> Result<Self, OpenError> {
+        let resolved = path.canonicalize().map_err(OpenError::from)?;
+        let (file, name) = pin(path, &resolved)?;
+        Self::of_file(file, name, false)
+    }
+
     /// Like [`open`](Self::open), but fails if the path is a link.
     pub fn open_no_link(path: &Path) -> Result<Self, OpenError> {
         Self::open_resolved(path, path)
@@ -162,24 +171,14 @@ impl Recording {
     /// name of another one, because nobody follows it again, and a new link in the
     /// place of the file is refused.
     pub(crate) fn open_resolved(path: &Path, resolved: &Path) -> Result<Self, OpenError> {
-        let file = PinnedFile::open(resolved)?;
-        let name = if resolved
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().ends_with(b".incomplete.h5"))
-        {
-            Name::Temporary
-        } else if [path, resolved].into_iter().any(has_unfinished_name) {
-            Name::Unpublished
-        } else {
-            Name::Final
-        };
-        Self::of_file(Arc::new(file), name)
+        let (file, name) = pin(path, resolved)?;
+        Self::of_file(file, name, name == Name::Temporary)
     }
 
     /// Fails if the file changes meanwhile, because the parts that were read can
     /// then belong to different recordings.
-    fn of_file(file: Arc<PinnedFile>, name: Name) -> Result<Self, OpenError> {
-        let loaded = on_large_stack(|| read(&file, name == Name::Temporary));
+    fn of_file(file: Arc<PinnedFile>, name: Name, recover: bool) -> Result<Self, OpenError> {
+        let loaded = on_large_stack(|| read(&file, recover));
         // A change can also be the reason of an error.
         let unchanged = file.require_unchanged();
         let unchanged = unchanged.map_err(|change| OpenProblem::Unreadable(change.into()));
@@ -319,7 +318,8 @@ impl Recording {
     /// Reads the open file as it is now, wherever it was moved to and even if it
     /// was deleted.
     pub fn open_again(&self) -> Result<Self, OpenError> {
-        Self::of_file(Arc::new(self.file.again()?), self.name)
+        let recover = self.name == Name::Temporary;
+        Self::of_file(Arc::new(self.file.again()?), self.name, recover)
     }
 
     /// The exact session file with which the recording can be repeated. Fails if
@@ -386,6 +386,21 @@ fn on_large_stack<T: Send>(
             Err(error) => Err(OpenProblem::File(error)),
         }
     })
+}
+
+fn pin(path: &Path, resolved: &Path) -> Result<(Arc<PinnedFile>, Name), OpenError> {
+    let file = PinnedFile::open(resolved)?;
+    let name = if resolved
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".incomplete.h5"))
+    {
+        Name::Temporary
+    } else if [path, resolved].into_iter().any(has_unfinished_name) {
+        Name::Unpublished
+    } else {
+        Name::Final
+    };
+    Ok((Arc::new(file), name))
 }
 
 fn read(file: &Arc<PinnedFile>, recover: bool) -> Result<Loaded, OpenProblem> {
@@ -468,14 +483,14 @@ mod tests {
         writer.set_modified(std::time::UNIX_EPOCH).unwrap();
         let bytes = file.bytes();
         let change = "the recording changed after it was opened, open it again";
-        let error = Recording::of_file(file, Name::Final).err().unwrap();
+        let error = Recording::of_file(file, Name::Final, false).err().unwrap();
         assert_eq!(error.to_string(), change);
         assert_eq!(error.file_bytes, Some(bytes));
 
         // What is wrong with the new content is not the reason.
         let file = Arc::new(PinnedFile::open(&path).unwrap());
         std::fs::write(&path, vec![0; bytes as usize + 1]).unwrap();
-        let error = Recording::of_file(file, Name::Final).err().unwrap();
+        let error = Recording::of_file(file, Name::Final, false).err().unwrap();
         assert_eq!(error.to_string(), change);
     }
 
