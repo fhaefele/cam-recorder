@@ -22,10 +22,10 @@ use std::{
 use crate::{
     Error,
     disk::{Disk, HeldLock, PLAIN},
-    manifest::{MANIFEST, Manifest, is_lower_hex, is_program, version_name},
+    manifest::{MANIFEST, Manifest, is_lower_hex, is_program, is_version, version_name},
     ownership::{
-        exists, is_directory, is_file_with, is_incomplete, is_link_to, open_directory, read_text,
-        record_of,
+        LONGEST_TEXT, exists, is_directory, is_file_with, is_incomplete, is_link_to,
+        open_directory, read_text, record_of,
     },
     running,
 };
@@ -110,6 +110,15 @@ impl Versions<'_> {
     pub fn stage(&self, manifest: &Manifest) -> Result<PathBuf, Error> {
         let bytes = manifest.to_bytes();
         let name = format!("{}{UNFINISHED}", version_name(manifest, &bytes));
+        // The one of the release can have been shorter, without the line breaks.
+        if bytes.len() as u64 > LONGEST_TEXT {
+            let problem = io::Error::other("it is too long");
+            return Err(Error::disk(
+                "write",
+                self.path(&name).join(MANIFEST),
+                problem,
+            ));
+        }
         self.disk.create_directories(&self.directory())?;
         // Something of somebody else or a program that hangs can have kept the
         // directory of an earlier attempt.
@@ -135,9 +144,14 @@ impl Versions<'_> {
             .rsplit_once(UNFINISHED)
             .map_or(&*name, |(name, _)| name);
         // A damaged version may be the active one, so it stays where it is.
+        let current = self.current()?;
         for name in with_counts(name) {
             let path = self.path(&name);
             if !exists(&path) {
+                // It would be active at once, before its last check.
+                if current.as_ref() == Some(&name) {
+                    continue;
+                }
                 self.disk.rename(staged, &path)?;
             } else if self.verify(&name).is_err() {
                 continue;
@@ -173,7 +187,8 @@ impl Versions<'_> {
         Ok(manifest)
     }
 
-    /// Makes a version the active one.
+    /// Makes a version the active one. Only without an error, nothing needs the
+    /// version before any more.
     pub fn activate(&self, name: &str) -> Result<(), Error> {
         let target = Path::new(VERSIONS).join(name);
         self.disk.replace_link(
@@ -186,7 +201,16 @@ impl Versions<'_> {
             error.after(format!(
                 "{name} is active, which may be undone by a power failure"
             ))
-        })
+        })?;
+        if self
+            .current()
+            .is_ok_and(|current| current.as_deref() == Some(name))
+        {
+            Ok(())
+        } else {
+            let error = Error::Unexpected(self.current_link());
+            Err(error.after(format!("{name} was made active")))
+        }
     }
 
     /// Removes every version that is neither active nor used by a running
@@ -439,10 +463,7 @@ pub(crate) fn is_version_name(name: &str, rest: impl Fn(&str) -> bool) -> bool {
         return false;
     };
     let (checksum, end) = end.split_at_checked(12).unwrap_or((end, ""));
-    digits(checksum)
-        && digits(commit)
-        && version.starts_with(|c: char| c.is_ascii_digit())
-        && rest(end)
+    digits(checksum) && digits(commit) && is_version(version) && rest(end)
 }
 
 /// The version and the first digits of the commit in the name of a version, which

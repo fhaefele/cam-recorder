@@ -43,7 +43,7 @@ impl<'a> Release<'a> {
             let mut unpacked = source.unpack()?;
             let mut archive = tar::Archive::new(&mut unpacked);
             let mut entries = source.entries(&mut archive)?;
-            source.first_file(&mut entries, &mut None)?
+            source.first_file(&mut entries, &mut Top::default())?
         } else if kind.is_dir() {
             source.manifest(source.open(MANIFEST)?)?
         } else {
@@ -101,7 +101,7 @@ impl<'a> Release<'a> {
         let mut unpacked = source.unpack()?;
         let mut archive = tar::Archive::new(&mut unpacked);
         let mut entries = source.entries(&mut archive)?;
-        let mut top = None;
+        let mut top = Top::default();
         if source.first_file(&mut entries, &mut top)? != self.manifest {
             return Err(source.refuse("changed while it was read"));
         }
@@ -129,6 +129,14 @@ impl<'a> Release<'a> {
         }
         source.check_end(unpacked)
     }
+}
+
+/// The one directory of an archive.
+#[derive(Default)]
+struct Top {
+    name: Option<String>,
+    /// Whether the archive has an entry for it, and not only for its files.
+    is_listed: bool,
 }
 
 type Unpacked = GzDecoder<BufReader<File>>;
@@ -206,7 +214,7 @@ impl Source<'_> {
     fn first_file<R: Read>(
         &self,
         entries: &mut tar::Entries<'_, R>,
-        top: &mut Option<String>,
+        top: &mut Top,
     ) -> Result<Manifest, Error> {
         for entry in entries {
             let entry = entry.map_err(|error| self.unreadable(&error))?;
@@ -225,16 +233,23 @@ impl Source<'_> {
     fn file_name<R: Read>(
         &self,
         entry: &tar::Entry<'_, R>,
-        top: &mut Option<String>,
+        top: &mut Top,
     ) -> Result<Option<String>, Error> {
         let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
         let kind = entry.header().entry_type();
         let mut is_top = |name: &str| {
-            !matches!(name, "" | "." | "..") && *top.get_or_insert_with(|| name.to_owned()) == name
+            !matches!(name, "" | "." | "..")
+                && *top.name.get_or_insert_with(|| name.to_owned()) == name
         };
         let mut parts = path.split('/');
         match (parts.next(), parts.next(), parts.next()) {
-            (Some(top), None | Some(""), None) if kind.is_dir() && is_top(top) => Ok(None),
+            // Nobody would look at its content or at a second one.
+            (Some(name), None | Some(""), None)
+                if kind.is_dir() && is_top(name) && entry.size() == 0 && !top.is_listed =>
+            {
+                top.is_listed = true;
+                Ok(None)
+            }
             (Some(top), Some(name), None) if kind.is_file() && is_top(top) => {
                 Ok(Some(name.to_owned()))
             }

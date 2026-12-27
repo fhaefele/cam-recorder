@@ -25,12 +25,12 @@
 //! | Fact | Where it is | If it is missing | If it is wrong |
 //! |---|---|---|---|
 //! | Which files a version has | its `manifest.json`, whose checksum is in the name of the directory | The files are nobody's. An update works, says that it could not compare the versions, and names the directory, which stays. | The same. |
-//! | Which version is active | `current` | The commands do nothing. The next installation makes its version active, and a repair the installed one if there is only one. Until then all complete versions stay, and the new one must have what they have. | A link or file of somebody else: every change is refused. A version that is gone: an update works and says that it could not compare. |
-//! | Where the commands are | `settings.json` | Every change is refused until an installation names the directory. | Unreadable: the same, after moving it away. A directory that is gone or cannot be read: an update is refused until another one is named, but the usual one is created again. A directory without commands of this installation: installing and uninstalling name it. |
+//! | Which version is active | `current` | The commands do nothing. The next installation makes its version active, and a repair the installed one if there is only one. Until then all complete versions stay, and the new one must have what they have. | A link or file of somebody else: every change is refused. A version that is gone: an update works and says that it could not compare. The same release gets another directory, so that the link does not lead to it before it is checked. |
+//! | Where the commands are | `settings.json`. A first installation that failed keeps it as long as a command is left. | Every change is refused until an installation names the directory. | Unreadable: the same, after moving it away. A directory that is gone, or whose commands cannot be examined: an update is refused until another one is named, but the usual one is created again if it is gone. A directory without commands of this installation: installing and uninstalling name it. |
 //! | Which channel updates come from | `settings.json` | An update asks for it. | Another one is chosen with `--channel`. |
 //! | Whether the computer has cameras | `settings.json` | The camera program of the installed version shows it. | It is chosen again with `--cameras` or `--no-cameras`. |
 //! | Which lines a startup file got | `settings.json` | They stay and are named. | Lines that a person changed stay and are named. |
-//! | Which commands there are | the links in that directory, by name and target | A repair creates them. Uninstalling says that there were none. | A name that belongs to somebody else: a change that needs it is refused, others leave it alone. |
+//! | Which commands there are | the links in that directory, by name and absolute target | A repair or the next installation creates them. Uninstalling says that there were none. | A name that belongs to somebody else: a change that needs it is refused, others leave it alone. |
 //! | What an interrupted installation left | names with `.new`, and permissions that nobody else gives a file | An unfinished file whose permissions were changed is one of somebody else. It stays and is named. | The same. |
 //!
 //! # What is protected
@@ -70,6 +70,9 @@
 //! - Linux hides what a program with special rights runs. Only the installer calls
 //!   [`keep_version_in_use`] so far, so an update can delete the version of another
 //!   program that runs with such rights.
+//! - A program that Linux hides waits for the lock of its version while an installer
+//!   looks at that. If the installer then deletes the version before the program has
+//!   the lock, the program loses its files.
 //! - On a network file system, the lock of a version only works within one computer.
 //!   An update can delete a version that a program on another computer uses.
 //! - A program that somebody else puts in the place of a file between the last look

@@ -1,5 +1,7 @@
 //! Commands and files that belong to somebody else.
 
+use std::env;
+
 use super::*;
 
 #[test]
@@ -244,10 +246,12 @@ fn a_replaced_link_to_the_version_stops_every_change() {
     let before = (targets(), scene.versions());
     let elsewhere = scene.path("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
+    // No version has a name with more than one part.
+    let nested = PathBuf::from("versions/1/subdir-aaaaaaaaaaaa-bbbbbbbbbbbb");
     fs::remove_file(&current).unwrap();
-    for is_link in [false, true] {
-        if is_link {
-            symlink(&elsewhere, &current).unwrap();
+    for target in [None, Some(elsewhere), Some(nested)] {
+        if let Some(target) = &target {
+            symlink(target, &current).unwrap();
         } else {
             put(&scene, &current);
         }
@@ -260,8 +264,8 @@ fn a_replaced_link_to_the_version_stops_every_change() {
             assert!(matches!(&error, Error::Unexpected(path) if *path == current));
             assert!(error.to_string().contains("Move it away"), "{error}");
             assert_eq!((targets(), scene.versions()), before);
-            if is_link {
-                assert_eq!(fs::read_link(&current).unwrap(), elsewhere);
+            if let Some(target) = &target {
+                assert_eq!(fs::read_link(&current).unwrap(), *target);
             } else {
                 assert_precious(std::slice::from_ref(&current));
             }
@@ -385,6 +389,53 @@ fn foreign_files_with_the_names_of_the_installer_stop_every_change() {
     }
 }
 
+/// Only a file that is not in place yet can be incomplete.
+#[test]
+fn settings_of_somebody_else_stay_whatever_their_permissions_are() {
+    let scene = Scene::new();
+    fs::create_dir_all(scene.root()).unwrap();
+    let foreign = scene.root().join("settings.json");
+    put(&scene, &foreign);
+    fs::set_permissions(&foreign, fs::Permissions::from_mode(0o200)).unwrap();
+    scene
+        .installation()
+        .install(&scene.release(NEW), &Options::default())
+        .unwrap_err();
+    fs::set_permissions(&foreign, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_precious(&[foreign]);
+}
+
+/// Linux follows it from the directory of the link, and not from that in which the
+/// installer was started.
+#[test]
+fn a_relative_link_belongs_to_somebody_else() {
+    const HOME: &str = "CAM_RECORDER_RELATIVE_HOME";
+    if let Some(home) = env::var_os(HOME) {
+        Scene::at(Path::new(&home)).uninstall().unwrap();
+        return;
+    }
+    let scene = Scene::with_old();
+    let link = scene.path("bin/cam-recorder");
+    let target = Path::new("cam-recorder-install/current/cam-recorder");
+    fs::remove_file(&link).unwrap();
+    symlink(target, &link).unwrap();
+    let program = scene.path("bin").join(target);
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    write_program(&program, &version_script("cam-recorder", "9.9.9"));
+    let output = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::owners::a_relative_link_belongs_to_somebody_else",
+        ])
+        .env(HOME, scene.home.path())
+        .current_dir(scene.path("data"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!scene.root().exists());
+    assert_eq!(scene.runs("cam-recorder"), "cam-recorder 9.9.9");
+}
+
 /// The remedy of a first installation is refused later.
 #[test]
 fn the_remedy_for_a_foreign_command_works_for_an_update() {
@@ -466,5 +517,50 @@ fn what_is_replaced_at_the_last_moment_stays() {
         };
         let found = fs::read_to_string(&path).ok();
         assert_eq!(found.as_deref(), Some("precious"), "{shown}: {result:?}");
+    }
+}
+
+/// Nothing is cleaned up before the link leads to the new version.
+#[test]
+fn another_link_to_the_active_version_costs_no_version() {
+    let missing = "versions/9.9.9-aaaaaaaaaaaa-bbbbbbbbbbbb";
+    for is_before in [true, false] {
+        let scene = Scene::with_old();
+        let old = scene.active();
+        let current = scene.root().join("current");
+        let is_switched = Mutex::new(false);
+        let gate: Gate = Arc::new({
+            let (current, new) = (current.clone(), scene.root().join("current.new"));
+            move |step, path: &Path| {
+                let mut is_switched = is_switched.lock().unwrap();
+                let is_switch = step == Step::Rename && path == current;
+                let is_after = *is_switched && step == Step::SyncDirectory;
+                *is_switched = is_switch;
+                let link = match is_before {
+                    true if is_switch => &new,
+                    false if is_after => &current,
+                    _ => return Ok(()),
+                };
+                fs::remove_file(link)?;
+                symlink(missing, link)
+            }
+        });
+        let result = Scene::with_gate(scene.home.path(), gate)
+            .install(&scene.release(NEW), &Options::default());
+        let error = result.unwrap_err();
+        assert!(old.join("cam-recorder").exists(), "{error}");
+        if is_before {
+            assert!(matches!(error, Error::Unexpected(_)), "{error}");
+            scene.assert_runs(OLD);
+            assert_eq!(scene.versions().len(), 1);
+        } else {
+            assert!(matches!(error, Error::Incomplete { .. }), "{error}");
+            assert_eq!(scene.versions().len(), 2);
+        }
+        let installation = scene.installation();
+        installation
+            .install(&scene.release(NEW), &Options::default())
+            .unwrap();
+        scene.assert_runs(NEW);
     }
 }

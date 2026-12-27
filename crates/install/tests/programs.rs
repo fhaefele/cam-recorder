@@ -469,6 +469,56 @@ mod installed {
         }
     }
 
+    /// The packager refuses such a program, so the archive is changed afterwards.
+    #[test]
+    fn the_check_of_an_archive_searches_both_for_the_camera_sdk() {
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/check-archive.sh"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let good = archive(directory.path(), "a");
+        let run = |command: &mut Command| {
+            let output = command.current_dir(&directory).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        run(Command::new("tar").arg("-xzf").arg(&good));
+        let top = good.file_name().unwrap().to_str().unwrap();
+        let top = directory.path().join(top.strip_suffix(".tar.gz").unwrap());
+        let program = top.join("cam-recorder-install");
+        let before = checksum_and_size(&program);
+        let mut file = fs::OpenOptions::new().append(true).open(&program).unwrap();
+        file.write_all(b"FGLIB5.dll\0").unwrap();
+        drop(file);
+        let after = checksum_and_size(&program);
+        let manifest = fs::read_to_string(top.join("manifest.json")).unwrap();
+        let manifest = manifest
+            .replace(&before.0, &after.0)
+            .replace(&before.1, &after.1);
+        fs::write(top.join("manifest.json"), manifest).unwrap();
+        let bad = directory.path().join("bad.tar.gz");
+        let name = top.file_name().unwrap();
+        run(Command::new("tar").arg("-czf").arg(&bad).arg(name));
+        for archives in [[&good, &bad], [&bad, &good]] {
+            let output = Command::new("sh")
+                .arg(script)
+                .args(archives)
+                .env("HOME", "/nowhere")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains("use the camera SDK"), "{error}");
+        }
+    }
+
+    fn checksum_and_size(path: &Path) -> (String, String) {
+        let output = Command::new("sha256sum").arg(path).output().unwrap();
+        let checksum = text(&output)[..64].to_owned();
+        (checksum, path.metadata().unwrap().len().to_string())
+    }
+
     /// Ctrl+C reaches only the installer, and nothing can react to a kill.
     #[test]
     fn a_program_that_hangs_ends_with_the_installer() {

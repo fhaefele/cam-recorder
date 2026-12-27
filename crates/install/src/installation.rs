@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    fs::{self, File, TryLockError},
+    fs::{File, TryLockError},
     io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -279,16 +279,16 @@ impl Installation {
     /// The settings, if commands can be created in their directory.
     fn usable_settings(&self) -> Result<Settings, Error> {
         let settings = self.settings()?;
-        let is_usable = match fs::read_dir(&settings.commands) {
-            Ok(_) => true,
-            // Another one than the usual one can be on a disk that is not mounted.
-            // Without an active version, it may never have been created.
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                settings.commands == self.default_commands
-                    || !exists(&self.versions().current_link())
-            }
+        let is_usable = if self.commands(&settings).own().is_err() {
             // Before the first installation, the usual error says more.
-            Err(_) => !exists(&self.root.join(SETTINGS)),
+            !exists(&self.root.join(SETTINGS))
+        } else {
+            let versions = self.versions();
+            // Another one than the usual one can be on a disk that is not mounted.
+            // It is created before a version is complete.
+            settings.commands.is_dir()
+                || settings.commands == self.default_commands
+                || !exists(&versions.current_link()) && versions.complete()?.is_empty()
         };
         if is_usable {
             Ok(settings)
@@ -434,9 +434,11 @@ impl Installation {
                 !is_unfinished_version(name) && existing.contains(&name.into())
             });
             let _ = match saved {
-                // A new version that a program holds stays, and needs them.
+                // A new version that a program holds stays, and needs them. So do
+                // new commands that could not be removed.
                 None if !was_installed
-                    && !versions.complete().is_ok_and(|names| names.is_empty()) =>
+                    && (!versions.complete().is_ok_and(|names| names.is_empty())
+                        || self.knows_commands()) =>
                 {
                     Ok(())
                 }
@@ -448,6 +450,12 @@ impl Installation {
             };
         }
         result
+    }
+
+    /// Whether the settings lead to commands of this installation.
+    fn knows_commands(&self) -> bool {
+        Settings::read(&self.root.join(SETTINGS))
+            .is_ok_and(|saved| saved.is_some_and(|saved| self.commands(&saved).is_used))
     }
 
     /// Whether nothing here says that there is an installation.
@@ -467,8 +475,7 @@ impl Installation {
             .and_then(|active| self.installed(active.as_deref()))
             .is_ok_and(|installed| !installed.is_empty());
         let expected = saved.unwrap_or(settings);
-        (is_installed && !self.commands(expected).is_used)
-            .then(|| no_commands_in(&expected.commands))
+        (is_installed && !self.commands(expected).is_used).then(|| self.no_commands_in(expected))
     }
 
     fn install_found(
@@ -731,6 +738,7 @@ impl Installation {
         // What an interrupted installation left could fill the disk. Whatever stays
         // is looked at again at the end, and is no reason to refuse a release.
         let _ = versions.prune_except(|name| !is_unfinished_version(name));
+        let _ = Settings::remove_unfinished(&self.disk, &self.root.join(SETTINGS));
         let staged = versions.stage(&manifest)?;
         release.copy(&self.disk, &staged)?;
         for name in manifest.commands() {
@@ -741,8 +749,9 @@ impl Installation {
         {
             self.copy_camera_program(program, record, &staged)?;
         }
-        // Before a version is complete, so that one without settings shows that they
+        // Both before a version is complete, so that one without them shows that they
         // were lost.
+        self.disk.create_directories(&settings.commands)?;
         if saved.as_ref() != Some(&settings) {
             settings.write(&self.disk, &self.root.join(SETTINGS))?;
         }
@@ -1071,7 +1080,7 @@ impl Installation {
             return Err(partly(Error::NotRemoved(notes)));
         }
         if was_installed && !commands.is_used {
-            notes.push(no_commands_in(&settings.commands));
+            notes.push(self.no_commands_in(&settings));
         }
         let is_used = |(_, why): &(String, Removal)| matches!(why, Removal::InUse(_));
         if left.iter().any(is_used) {
@@ -1102,11 +1111,13 @@ impl Installation {
         settings.shells.iter().try_for_each(Block::check)?;
         let mut notes = Vec::new();
         if !self.installed(active.as_deref())?.is_empty() && !self.commands(&settings).is_used {
-            notes.push(no_commands_in(&settings.commands));
+            notes.push(self.no_commands_in(&settings));
         }
         let mut plan: Vec<_> = self
             .commands(&settings)
-            .own()?
+            // One that cannot be read is named below.
+            .own()
+            .unwrap_or_default()
             .iter()
             .map(|path| format!("remove {}", path.display()))
             .collect();
@@ -1204,6 +1215,21 @@ impl Installation {
 
     fn not_installed(&self) -> Error {
         Error::NotInstalled(self.root.clone())
+    }
+
+    /// The commands are nowhere else remembered, so a person has to look.
+    fn no_commands_in(&self, settings: &Settings) -> String {
+        let directory = settings.commands.display();
+        match self.commands(settings).own() {
+            Err(error) => format!(
+                "{directory} cannot be read: {error}. If commands of this installation are in \
+                 there, delete them"
+            ),
+            Ok(_) => format!(
+                "{directory} had no command of this installation. If there are some in another \
+                 directory, delete them there"
+            ),
+        }
     }
 
     /// The directory with everything but the commands.
@@ -1363,24 +1389,6 @@ fn check_recorder(manifest: &Manifest) -> Result<(), String> {
     } else {
         Err(format!("the release has no {RECORDER}, which would use it"))
     }
-}
-
-/// The commands are nowhere else remembered, so a person has to look.
-fn no_commands_in(directory: &Path) -> String {
-    if let Err(error) = fs::read_dir(directory)
-        && error.kind() != ErrorKind::NotFound
-    {
-        return format!(
-            "{} cannot be read: {error}. If commands of this installation are in there, delete \
-             them",
-            directory.display()
-        );
-    }
-    format!(
-        "{} had no command of this installation. If there are some in another directory, delete \
-         them there",
-        directory.display()
-    )
 }
 
 /// The names, or the first of them if they are many.
