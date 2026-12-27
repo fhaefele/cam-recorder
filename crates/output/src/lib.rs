@@ -6,9 +6,11 @@
 //! - [`RunDirectory`] is the new directory of one run with its log and settings.
 //! - [`SegmentReservation`] holds the name of a segment before its Recording
 //!   Trigger is accepted. [`SegmentFile`] is its open file, which gets its final
-//!   name in one step after it was verified.
+//!   name in one step after it was verified. That step can be separated from the
+//!   ones that wait for the data, see [`SyncedSegment`].
 //!
-//! All functions wait for the disk.
+//! All functions wait for the disk, but giving a synced recording its final name
+//! does not wait for its data.
 //!
 //! # What is protected
 //!
@@ -72,6 +74,9 @@ pub use probe::{OutputAccess, OutputError, ProbeError, check_output};
 pub use run::{
     KeptReason, MovedError, Removal, RemovalError, RunDirectory, RunFileError, SavedSettings,
 };
-pub use segment::{CreateError, PublishError, ReserveError, SegmentFile, SegmentReservation};
+pub use segment::{
+    CreateError, NamedSegment, PublishError, ReserveError, SegmentFile, SegmentReservation,
+    SyncedSegment,
+};
 pub use staged::PublishStep;
 pub use state::{DataLocation, Durability, FileState, Published};

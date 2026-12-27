@@ -98,6 +98,8 @@ fn estimates_agree_with_the_previous_recorder() {
         assert_eq!(budget.peak_memory_bytes, peak + two_groups);
         assert_eq!(budget.disk_artifact_bytes, artifact);
         assert_eq!(budget.disk_total_bytes, disk);
+        let capacity = u128::from(settings.recording.recording_capacity);
+        assert_eq!(budget.recording_file_bytes * capacity, disk);
     };
     agrees(
         &small,
@@ -256,7 +258,7 @@ impl BusySession {
 
     /// Takes the next group from the SDK, but only if there is a slot for it.
     fn capture(&mut self) -> Result<(), BeginError> {
-        let mut slot = self.camera_side.begin()?;
+        let slot = self.camera_side.begin()?;
         for image in slot.images() {
             let samples = vec![self.next_group; image.shape().bytes()];
             image.fill(&samples).unwrap();

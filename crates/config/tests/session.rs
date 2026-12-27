@@ -526,26 +526,35 @@ fn an_unusable_readback_gives_no_applied_session() {
 
 #[test]
 fn exposures_and_pulse_end_before_the_next_trigger() {
-    let timing = |edits: &[(&str, &str)]| accepted(edits).settings().check_timing();
+    let timing = |edits: &[(&str, &str)]| accepted(edits).settings().timing_errors();
     // The period at 125 Hz is 8 ms.
-    assert_eq!(timing(&[("camera2.exposure_time_us", "7999.9")]), Ok(()));
-    let error = timing(&[("camera2.exposure_time_us", r#""8 ms""#)]).unwrap_err();
+    assert_eq!(timing(&[("camera2.exposure_time_us", "7999.9")]), []);
+    let errors = timing(&[("camera2.exposure_time_us", r#""8 ms""#)]);
+    assert_eq!(errors.len(), 1);
     assert_eq!(
-        error.diagnostic_json().as_deref(),
+        errors[0].diagnostic_json().as_deref(),
         Some(
             r#"{"field":"camera2.exposure_time_us","actual":8000.0,"unit":"us","exclusive_maximum":8000.0}"#
         )
     );
-    let error = timing(&[("hardware.pulse_width_us", "9000")]).unwrap_err();
-    assert_eq!(error.field(), "hardware.pulse_width_us");
+    let errors = timing(&[
+        ("camera2.exposure_time_us", "8001"),
+        ("hardware.pulse_width_us", "9000"),
+    ]);
+    let fields: Vec<_> = errors.iter().map(|error| error.field()).collect();
+    assert_eq!(
+        fields,
+        ["camera2.exposure_time_us", "hardware.pulse_width_us"]
+    );
 
     // An inherited exposure is named after each camera that uses it.
     let session = accepted(&[
         ("camera.exposure_time_us", "8500"),
         ("camera1.exposure_time_us", "2000"),
     ]);
-    let error = session.settings().check_timing().unwrap_err();
-    assert_eq!(error.field(), "camera2.exposure_time_us");
+    let errors = session.settings().timing_errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].field(), "camera2.exposure_time_us");
 }
 
 /// Earlier releases accept such a value and store its hash. Only settings that
