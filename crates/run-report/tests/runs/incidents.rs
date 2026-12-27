@@ -264,6 +264,38 @@ fn the_list_stays_short_however_many_cameras_a_log_names() {
     assert_eq!(shown + omitted.sum::<u64>(), 3000);
 }
 
+/// Such a log is damaged, but its report still has to fit into memory.
+#[test]
+fn the_list_stays_small_however_long_the_names_of_cameras_are() {
+    let mut run = Run::start();
+    let long = "ü".repeat(1500);
+    let mut skip = |group: u64, reason: u64| {
+        let late = (0..20).map(|camera| (format!("{group}-{camera}-{long}"), json!(20_000_000)));
+        let mut fault = correspondence(group);
+        fault["frame_intervals_ns"] = late.collect::<serde_json::Map<_, _>>().into();
+        fault["reason"] = json!(reason.to_string());
+        run.event("integrity-fault", fault);
+    };
+    for group in 0..70 {
+        skip(group, 0);
+    }
+    for reason in 1..40 {
+        skip(1, reason);
+    }
+    let report = run.report();
+    let kept = of(&report, "integrity-fault");
+    assert_eq!(kept.len(), 70 + 31);
+    let omitted: Vec<_> = report.incidents().omitted().collect();
+    assert_eq!(omitted.len(), 1);
+    let kept = kept.into_iter().map(|one| &one.cameras);
+    for cameras in kept.chain([&omitted[0].cameras]) {
+        assert_eq!(cameras.len(), 16);
+        let bytes: usize = cameras.iter().map(String::len).sum();
+        assert!(bytes <= 16 * 512, "{bytes}");
+        assert!(cameras.iter().all(|camera| camera.ends_with("ü…")));
+    }
+}
+
 /// The same words about another recording or camera are another problem.
 #[test]
 fn the_recording_and_the_camera_separate_problems() {

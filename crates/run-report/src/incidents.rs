@@ -3,6 +3,7 @@
 use crate::{
     faults::late_cameras,
     harmless::Meaning,
+    history::MAX_ID_BYTES,
     problems::{plural, shortened},
     tally::Tally,
     timing::Irregularity,
@@ -345,12 +346,26 @@ impl Incident {
     fn shortened(self) -> Self {
         Self {
             kind: self.kind.map(shortened),
-            cameras: self.cameras.into_iter().take(16).map(shortened).collect(),
+            cameras: self
+                .cameras
+                .into_iter()
+                .take(16)
+                .map(shortened_id)
+                .collect(),
             recording: self.recording.map(shortened),
             description: shortened(self.description),
             ..self
         }
     }
+}
+
+/// Many problems are kept, and each can name many cameras.
+fn shortened_id(mut camera: String) -> String {
+    if camera.len() > MAX_ID_BYTES {
+        camera.truncate(camera.floor_char_boundary(MAX_ID_BYTES - '…'.len_utf8()));
+        camera.push('…');
+    }
+    camera
 }
 
 /// The kinds of faults that [`Described::of`] knows.
