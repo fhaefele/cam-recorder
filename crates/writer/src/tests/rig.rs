@@ -178,9 +178,6 @@ pub struct Rig {
     pub queued: u32,
     /// Of the writer.
     pub threads: NonZeroUsize,
-    /// The next group is received at the same time as the one before it.
-    pub is_clock_stuck: bool,
-    received: u64,
     _directory: tempfile::TempDir,
 }
 
@@ -237,8 +234,6 @@ impl Rig {
             clock: HOST_START_NS,
             queued: 0,
             threads: NonZeroUsize::new(8).unwrap(),
-            is_clock_stuck: false,
-            received: 0,
             setup,
             _directory: directory,
         }
@@ -274,10 +269,7 @@ impl Rig {
         let elapsed = self.pulses * PERIOD_NS;
         self.pulses += 1;
         self.clock = self.clock.max(HOST_START_NS + elapsed + FRAME_NS);
-        if !self.is_clock_stuck {
-            self.received = self.now().0;
-        }
-        let received = self.received;
+        let received = self.now().0;
         let cameras = self.setup.cameras.iter().zip(0..);
         let frames = cameras.map(|(&(camera, ..), place)| {
             let expected = first_frame_id(camera).cast_signed() + index;

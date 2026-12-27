@@ -1,8 +1,8 @@
 use crate::{
     Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
-    EndRefused, Group, Handoff, NoAcknowledgementExpected, NoFinalCounts, NotCleared, NotReady,
-    NotRecording, Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome, Slot,
-    StillHeld, Ticket, TriggerRequest,
+    EndRefused, Group, Handoff, HandoffId, NoAcknowledgementExpected, NoFinalCounts, NotCleared,
+    NotReady, NotRecording, Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome,
+    Slot, StillHeld, Ticket, TriggerRequest,
     acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
     publication::{Outstanding, Standing},
@@ -12,7 +12,7 @@ use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, 
 use cam_recorder_timing::{
     CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused, WrongBoundary,
 };
-use std::{collections::VecDeque, num::NonZeroU64, sync::Arc};
+use std::{collections::VecDeque, num::NonZeroU64};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -235,7 +235,7 @@ impl<H> Selector<H> {
     /// group cannot show is reported with [`fault`](Self::fault). A damaged frame
     /// counts as received, so it has to be in the counts of the end too.
     ///
-    /// A group with another number of cameras, or with a frame that seems to be older
+    /// A group with another number of cameras, or with a frame that was not received later
     /// than the one before it, ends the session. Once a fault or the end has stopped the
     /// use of the frames, such a group is not reported any more and a recovery goes on.
     ///
@@ -276,8 +276,8 @@ impl<H> Selector<H> {
     ///   that is not published yet.
     /// - The counter is lost, because two counts in a row cannot be true or because it was
     ///   not read for so long that it may have wrapped unnoticed. An open capture ends as
-    ///   incomplete, also in a session that is stopping. A finished segment that
-    ///   was proven before stays valid. Every later reading of
+    ///   incomplete, also in a session that is stopping. A finished segment stays valid if
+    ///   it was proven before, otherwise it can only end as invalid. Every later reading of
     ///   this acquisition is an error, and the next [`restart`](Self::restart) takes a new
     ///   baseline.
     pub fn read_pulses(
@@ -525,7 +525,9 @@ impl<H> Selector<H> {
     /// No unpublished segment with `first_group` or a later one is valid. For a
     /// counter that is read from time to time this is the number of
     /// [received groups](Self::received_groups) at the previous reading, and 0 if
-    /// nothing is known. An unfinished segment keeps its frames.
+    /// nothing is known. If the last reading of such a counter is missing, report that in the
+    /// same way before the segments are published, also after the end of the acquisition:
+    /// nobody knows what it would have shown. An unfinished segment keeps its frames.
     ///
     /// A fault of another acquisition changes nothing.
     pub fn fault(
@@ -574,28 +576,34 @@ impl<H> Selector<H> {
     /// driver, also a [failed](crate::FailedFrame) one. If a frame that was observed is not in
     /// them, they contradict the frames, and no segment that is not published yet is valid.
     ///
+    /// Two equal readings are not enough. Pass counts only if whoever read them says that no
+    /// frame is on its way and that every frame is in them. Otherwise, and always after a
+    /// failed frame without a number, pass [`NoFinalCounts::Failed`]. Wrong counts that happen
+    /// to agree would prove a wrong segment.
+    ///
     /// Counts of another acquisition or of other cameras change nothing, and the
     /// acquisition has not ended.
     ///
-    /// Returns a fault if these counts are the first to show that pulses and frames
-    /// contradict each other. It also casts doubt on segments of this acquisition that
-    /// are already published, unless they were compared while the pulses ran and
-    /// frames are only missing. A late group can then still show a second one that
-    /// refutes every segment.
-    #[must_use = "a contradiction has to be reported"]
+    /// Returns a fault if these counts are the first to show that the counter is lost or that
+    /// pulses and frames contradict each other. A loss does not concern segments that were
+    /// proven before. A contradiction is returned instead of a loss. It also casts doubt on
+    /// segments of this acquisition that are already published, unless they were compared
+    /// while the pulses ran and frames are only missing. A late group can then still show a
+    /// second one that refutes every segment.
+    #[must_use = "a fault has to be reported"]
     pub fn end_acquisition(
         &mut self,
         end: Result<QuietBoundary, NoFinalCounts>,
         read: HostNanos,
     ) -> Result<Option<Fault>, EndRefused> {
         let pairing = &mut self.acquisition.evidence.pairing;
-        let contradiction = pairing.end(end, read, &self.camera_ids)?;
+        let fault = pairing.end(end, read, &self.camera_ids)?;
         if let Some(mut capture) = self.capture.take() {
             capture.end("acquisition stopped before the segment was complete");
             self.captured.push_back(capture);
         }
         self.release_history();
-        Ok(contradiction)
+        Ok(fault)
     }
 
     fn release_history(&mut self) {
@@ -635,13 +643,16 @@ impl<H> Selector<H> {
         let (segment, claim) =
             oldest.split(acknowledgement, &self.camera_ids, rejections, objections);
         let provisional_outcome = evidence.judge(&claim, &self.camera_ids);
+        let id = segment.handoff_id();
         self.handed_over.push(Outstanding {
-            recording_number,
+            id: id.clone(),
             standing: Standing::Current(claim),
-            in_use: Arc::downgrade(&segment.in_use),
         });
         Ok(Handoff {
-            slot: Slot { recording_number },
+            slot: Slot {
+                recording_number,
+                id,
+            },
             segment,
             provisional_outcome,
         })
@@ -664,9 +675,8 @@ impl<H> Selector<H> {
         slot: Slot,
         written: &SegmentOutcome,
     ) -> Result<Clearance, NotCleared> {
-        let number = slot.recording_number;
         let mut segments = self.handed_over.iter();
-        let Some(segment) = segments.find(|segment| segment.recording_number == number) else {
+        let Some(segment) = segments.find(|segment| segment.id == slot.id) else {
             return Err(NotCleared::Unknown(slot));
         };
         let outcome = match &segment.standing {
@@ -683,7 +693,7 @@ impl<H> Selector<H> {
     /// The segment is published and reported. Its slot is free once the
     /// [`Segment`](crate::Segment) with its images is dropped, so do that before.
     pub fn release(&mut self, clearance: Clearance) -> Result<(), StillHeld<Clearance>> {
-        if self.free(clearance.recording_number()) {
+        if self.free(clearance.handoff_id()) {
             Ok(())
         } else {
             Err(StillHeld(clearance))
@@ -693,23 +703,24 @@ impl<H> Selector<H> {
     /// Like [`release`](Self::release) for a segment that is not published, for
     /// example because it could not be written.
     pub fn abandon(&mut self, slot: Slot) -> Result<(), StillHeld<Slot>> {
-        if self.free(slot.recording_number) {
+        if self.free(&slot.id) {
             Ok(())
         } else {
             Err(StillHeld(slot))
         }
     }
 
-    /// Returns false while the images of the segment are held.
-    fn free(&mut self, recording_number: u64) -> bool {
-        let is_held = |segment: &Outstanding| {
-            segment.recording_number == recording_number && segment.in_use.strong_count() > 0
+    /// Returns false while the images of the segment are held, and for a segment of another
+    /// selector.
+    fn free(&mut self, id: &HandoffId) -> bool {
+        let mut segments = self.handed_over.iter();
+        let Some(index) = segments.position(|segment| segment.id == *id) else {
+            return false;
         };
-        if self.handed_over.iter().any(is_held) {
+        if id.0.strong_count() > 0 {
             return false;
         }
-        self.handed_over
-            .retain(|segment| segment.recording_number != recording_number);
+        self.handed_over.remove(index);
         self.finish_draining();
         true
     }

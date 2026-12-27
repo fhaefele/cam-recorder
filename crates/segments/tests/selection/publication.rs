@@ -39,6 +39,45 @@ fn an_audit_refutes_a_segment_that_is_being_written() {
     assert_eq!(rig.selector.capacity().outstanding_segments, 0);
 }
 
+/// The recordings of every session are counted from 1.
+#[test]
+fn a_clearance_counts_for_one_segment_and_not_for_its_number() {
+    let mut rigs = [(); 2].map(|()| Rig::new(2, 1, 1, 2));
+    let handoffs = rigs.each_mut().map(|rig| {
+        rig.groups(1);
+        rig.trigger();
+        rig.groups(1);
+        rig.hand_over().unwrap()
+    });
+    let [first, second] = &mut rigs;
+    let [ours, theirs] = handoffs;
+    let (id, other_id) = (ours.segment.handoff_id(), theirs.segment.handoff_id());
+    assert_ne!(id, other_id);
+    let valid = SegmentOutcome::Valid;
+
+    // The other session knows a recording with this number, but not this one.
+    let refusal = second.selector.clear_for_publication(ours.slot, &valid);
+    let NotCleared::Unknown(slot) = refusal.unwrap_err() else {
+        panic!("the segment is not one of this session");
+    };
+    let clearance = first.selector.clear_for_publication(slot, &valid).unwrap();
+    assert_eq!(clearance.recording_number(), theirs.slot.recording_number());
+
+    // It outlives the segment, as the writer needs it to.
+    drop(ours.segment);
+    assert_eq!(*clearance.handoff_id(), id);
+    assert_ne!(*clearance.handoff_id(), other_id);
+
+    // Neither does it free a slot of the other session.
+    drop(theirs.segment);
+    let StillHeld(clearance) = second.selector.release(clearance).unwrap_err();
+    assert_eq!(second.selector.capacity().outstanding_segments, 1);
+    first.selector.release(clearance).unwrap();
+    assert_eq!(first.selector.capacity().outstanding_segments, 0);
+    second.selector.abandon(theirs.slot).unwrap();
+    assert_eq!(second.selector.capacity().outstanding_segments, 0);
+}
+
 /// The pool has room for one window per slot, so a slot with images is in use.
 #[test]
 fn a_slot_is_free_only_without_its_images() {
@@ -561,6 +600,41 @@ fn a_lost_counter_ends_an_open_capture_and_keeps_what_was_proven() {
     }
 }
 
+/// The frame is so late that only the next group shows its pulse. After the loss it does not.
+#[test]
+fn a_finished_segment_that_was_not_proven_before_the_loss_ends_as_invalid() {
+    for is_lost in [false, true] {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        rig.groups(1);
+        rig.trigger();
+        rig.delays[0].push_back(99);
+        rig.groups(1);
+        if is_lost {
+            lose_counter(&mut rig);
+        }
+        rig.groups(3);
+        if is_lost {
+            assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+            assert!(!rig.end());
+        }
+        assert_eq!(rig.publish().1.is_valid(), !is_lost);
+    }
+}
+
+/// The first count that cannot be true comes while pulses run, the second one at the end.
+#[test]
+fn a_counter_that_is_lost_at_the_end_is_reported_once() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    let (slot, valid) = written(&mut rig);
+    let pulses = rig.pulses();
+    assert!(rig.try_reading(pulses + 1000).is_err());
+    let fault = rig.end_showing(pulses + 1000, pulses).unwrap();
+    assert!(fault.reason.contains("can no longer be counted"));
+    assert!(rig.try_reading(pulses).is_err());
+    let clearance = rig.selector.clear_for_publication(slot, &valid);
+    assert_eq!(clearance.unwrap().outcome(), &SegmentOutcome::Valid);
+}
+
 /// A fault during tuning is one like any other, also after the stop command.
 #[test]
 fn a_lost_counter_during_tuning_leads_to_a_recovery_or_ends_the_session() {
@@ -677,6 +751,25 @@ fn a_failed_frame_without_a_receive_time_delays_the_proof_by_a_group() {
         }
         assert_eq!(proven_after, if has_receive_time { 1 } else { 2 });
     }
+}
+
+/// The transport counters are read from time to time, and their last reading did not come. It
+/// could have shown a fault in every group since the one before.
+#[test]
+fn a_missing_last_reading_speaks_against_the_groups_since_the_one_before() {
+    let mut rig = Rig::new(2, 1, 1, 2);
+    let (slot, valid) = written(&mut rig);
+    let groups_at_last_reading = rig.selector.received_groups();
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    rig.selector.stop();
+    assert!(!rig.end());
+    rig.fault("no last reading", groups_at_last_reading, AfterFault::Stop);
+    assert!(rig.selector.clear_for_publication(slot, &valid).is_ok());
+    let outcome = rig.publish().1;
+    assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+    assert!(outcome.failure_cause().unwrap().contains("no last reading"));
 }
 
 /// The driver has counted a damaged image like every other one. If the program leaves it

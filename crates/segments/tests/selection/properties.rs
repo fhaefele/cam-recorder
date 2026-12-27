@@ -124,7 +124,8 @@ enum Incident {
     },
     /// The camera delivers nothing before the deadline.
     Silence,
-    /// The frame seems to have been received before the last one of the camera.
+    /// The frame seems to have been received before the last one of the camera or together
+    /// with it.
     OldReceiveTime {
         is_far: bool,
     },
@@ -456,7 +457,7 @@ impl Session {
                 if comes_with_next(index) {
                     frame.received_ns = later(frame.received_ns, Duration::from_millis(20));
                 }
-                frame.received_ns.0 = frame.received_ns.0.max(incidents.received[camera]);
+                frame.received_ns.0 = frame.received_ns.0.max(incidents.received[camera] + 1);
             }
             match what {
                 Incident::Damage {
@@ -474,11 +475,11 @@ impl Session {
                     let time = time.then_some(DeviceNanos(1));
                     good_frame(slot).timestamp_ns = time;
                 }
-                Incident::OldReceiveTime { is_far } if incidents.received[camera] > 1 => {
+                Incident::OldReceiveTime { is_far } if incidents.received[camera] > 0 => {
                     let time = if is_far {
                         1
                     } else {
-                        incidents.received[camera] - 1
+                        incidents.received[camera]
                     };
                     good_frame(slot).received_ns = HostNanos(time);
                     went_back.push(camera_id(camera));
@@ -529,11 +530,12 @@ impl Session {
         self.incidents().refused &= !self.rig.reads;
         self.incidents().was_read |= self.rig.reads;
         let is_impossible = self.note_contradictions(&observed.faults);
-        // Only a frame that came too early can contradict its own reading.
+        // Only a frame that came too early can contradict its own reading. A wrong count is
+        // also compared with the groups that come later.
         let incidents = self.incidents();
         let may_be_uncounted =
             is_uncounted || incidents.has_wrong_group && incidents.ended.is_some();
-        assert!(!is_impossible || incidents.unclear || may_be_uncounted);
+        assert!(!is_impossible || incidents.unclear || may_be_uncounted || incidents.stuck);
         assert!(incidents.impossible || !is_uncounted);
         if observed.window_complete {
             assert!(self.usable && self.capturing);
@@ -1039,12 +1041,17 @@ impl Session {
             Counts::ImpossiblePulses => self.rig.end_showing(pulses + 1000, pulses),
         };
         let has_new = self.note_contradictions(fault.as_slice());
+        // It is the second count in a row that cannot be true. After a stuck one the right
+        // one may be such a count too.
+        let may_be_lost = self.incidents().refused && !self.incidents().lost;
+        let finds_loss = fault.is_some_and(|fault| fault.reason.contains("no longer be counted"));
+        assert!(!finds_loss || may_be_lost);
+        let is_impossible = counts == Counts::ImpossiblePulses;
+        assert!(finds_loss || has_new || !may_be_lost || !is_impossible);
         let incidents = self.incidents.last_mut().unwrap();
         assert!(!has_new || incidents.skipped.is_some() || is_short || is_early);
         assert!(incidents.impossible || !has_too_few);
         incidents.ended = Some(counts);
-        // No reading may follow.
-        incidents.stuck = true;
         if counts != Counts::Unread {
             // A frame is still queued for a pulse that only another camera skipped.
             let most = self.rig.skipped.iter().max().unwrap();

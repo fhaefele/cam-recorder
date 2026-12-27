@@ -69,8 +69,9 @@ impl SessionRecord {
             return Err(UnstorableSession(problem));
         }
         let settings = applied.settings();
-        let timing = settings.check_timing();
-        timing.map_err(|error| UnstorableSession(error.to_string()))?;
+        if let Some(error) = settings.timing_errors().first() {
+            return Err(UnstorableSession(error.to_string()));
+        }
         let (mut group_bytes, mut group_chunks) = (0, 0);
         for (camera, declared) in &settings.cameras {
             let characters = declared.hardware_id.chars().count();

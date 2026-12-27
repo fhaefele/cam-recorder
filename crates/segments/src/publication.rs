@@ -1,6 +1,26 @@
 use crate::{Segment, SegmentOutcome, claim::Claim};
 use std::{fmt, sync::Weak};
 
+/// Names one segment that was handed over. No other one has the same, also not one with the
+/// same number in another session, and only the selector makes it.
+///
+/// It holds no image, so a writer can keep it after the [`Segment`] is dropped and compare
+/// it with that of the [`Clearance`].
+#[derive(Clone, Debug)]
+pub struct HandoffId(
+    /// Dead once the segment is dropped. Its address is not used again before that of the last
+    /// copy.
+    pub(crate) Weak<()>,
+);
+
+impl PartialEq for HandoffId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for HandoffId {}
+
 /// A segment for the writer.
 #[derive(Debug)]
 pub struct Handoff<H> {
@@ -20,6 +40,7 @@ pub struct Handoff<H> {
 #[must_use = "a lost slot reduces the recording capacity"]
 pub struct Slot {
     pub(crate) recording_number: u64,
+    pub(crate) id: HandoffId,
 }
 
 impl Slot {
@@ -33,8 +54,10 @@ impl Slot {
 /// Code that gives a recording its final name should demand a clearance. There
 /// is no other source of one than
 /// [`Selector::clear_for_publication`](crate::Selector::clear_for_publication),
-/// so the question cannot be forgotten. Use it at once, because it says what was
-/// known when it was given.
+/// so the question cannot be forgotten. It counts only for the segment with the same
+/// [`HandoffId`], because the numbers of recordings begin anew in every session.
+///
+/// Use it at once, because it says what was known when it was given.
 #[derive(Debug)]
 #[must_use = "it holds the slot of the segment"]
 pub struct Clearance {
@@ -45,6 +68,11 @@ pub struct Clearance {
 impl Clearance {
     pub const fn recording_number(&self) -> u64 {
         self.slot.recording_number
+    }
+
+    /// The segment that this permits to publish. Publish no other one.
+    pub const fn handoff_id(&self) -> &HandoffId {
+        &self.slot.id
     }
 
     /// The outcome of the segment for the session log and the summary.
@@ -79,13 +107,13 @@ impl fmt::Display for NotCleared {
 impl std::error::Error for NotCleared {}
 
 /// The slot cannot be free yet, because the [`Segment`] with its images still
-/// exists.
+/// exists, or it is not one of this selector.
 #[derive(Debug)]
 pub struct StillHeld<T>(pub T);
 
 impl<T> fmt::Display for StillHeld<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the images of the recording are still in use")
+        f.write_str("the images of the recording are still in use, or it is not of this session")
     }
 }
 
@@ -93,10 +121,8 @@ impl<T: fmt::Debug> std::error::Error for StillHeld<T> {}
 
 /// A segment whose slot is held outside.
 pub(crate) struct Outstanding {
-    pub recording_number: u64,
+    pub id: HandoffId,
     pub standing: Standing,
-    /// Dead once the segment is dropped.
-    pub in_use: Weak<()>,
 }
 
 pub(crate) enum Standing {

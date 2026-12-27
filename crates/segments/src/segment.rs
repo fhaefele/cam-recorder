@@ -1,4 +1,4 @@
-use crate::{Boundary, CameraAccounting, Loss, Received, Rejections, TriggerRequest};
+use crate::{Boundary, CameraAccounting, HandoffId, Loss, Received, Rejections, TriggerRequest};
 use cam_recorder_events::{HostNanos, SegmentRef};
 use cam_recorder_model::SegmentWindow;
 use std::{borrow::Cow, sync::Arc};
@@ -26,6 +26,11 @@ impl<H> Segment<H> {
     /// here, because the slot of the segment is free only when they are released.
     pub fn cameras(&self) -> &[CameraFrames<H>] {
         &self.cameras
+    }
+
+    /// The [`Clearance`](crate::Clearance) of this segment has the same.
+    pub fn handoff_id(&self) -> HandoffId {
+        HandoffId(Arc::downgrade(&self.in_use))
     }
 }
 

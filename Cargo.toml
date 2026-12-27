@@ -18,16 +18,20 @@ unused_must_use = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
+cam-recorder = { path = "crates/recorder" }
 cam-recorder-budget = { path = "crates/budget" }
+cam-recorder-cli = { path = "crates/cli" }
 cam-recorder-config = { path = "crates/config" }
 cam-recorder-events = { path = "crates/events" }
 cam-recorder-images = { path = "crates/images" }
 cam-recorder-model = { path = "crates/model" }
 cam-recorder-output = { path = "crates/output" }
 cam-recorder-recording = { path = "crates/recording" }
+cam-recorder-requests = { path = "crates/requests" }
 cam-recorder-segments = { path = "crates/segments" }
 cam-recorder-timing = { path = "crates/timing" }
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "string", "wrap_help"] }
+clap_complete = "4.6"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 # Builds the HDF5 C library, which needs cmake and a C compiler.
 hdf5-metno-sys = { version = "=0.12.8", default-features = false, features = ["static", "zlib"] }
@@ -43,6 +47,7 @@ serde = { version = "1.0", features = ["derive"] }
 # Without this feature the parser changes the last digit of some numbers.
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.11"
+tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
 toml = { version = "1.2", default-features = false, features = ["parse", "std"] }
 

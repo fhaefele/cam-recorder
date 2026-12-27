@@ -164,7 +164,7 @@ fn a_group_that_never_arrives_is_a_gap_of_every_camera() {
 #[test]
 fn a_group_that_cannot_follow_ends_the_session() {
     type Change = fn(&mut Group<Image>);
-    let cases: [(Change, &str); 2] = [
+    let cases: [(Change, &str); 3] = [
         (
             // Nobody can tell that the damaged frame is not one of the first camera.
             |group| {
@@ -174,11 +174,13 @@ fn a_group_that_cannot_follow_ends_the_session() {
             "expected frames of 2 cameras but got 1",
         ),
         (
-            |group| {
-                let frame = good(group, 1);
-                frame.received_ns = HostNanos(frame.received_ns.0 - 30_000_000);
-            },
-            "the receive time of frames went back for cam-green",
+            |group| good(group, 1).received_ns.0 -= 30_000_000,
+            "the receive time of frames did not advance for cam-green",
+        ),
+        // The same time as before.
+        (
+            |group| good(group, 1).received_ns.0 -= 20_000_000,
+            "the receive time of frames did not advance for cam-green",
         ),
     ];
     for (change, reason) in cases {
@@ -207,29 +209,6 @@ fn a_group_that_cannot_follow_ends_the_session() {
     }
 }
 
-/// The numbers of the frames give their order, not a clock that may be coarse.
-#[test]
-fn frames_of_a_camera_may_have_the_same_receive_time() {
-    let mut rig = Rig::new(2, 1, 2, 1);
-    rig.groups(1);
-    rig.trigger();
-    // The program is late and gets the frames of two groups at once.
-    let mut first = rig.next();
-    let second = rig.next();
-    let times = second
-        .frames
-        .iter()
-        .flatten()
-        .flatten()
-        .map(|frame| frame.received_ns);
-    for (frame, time) in first.frames.iter_mut().flatten().flatten().zip(times) {
-        frame.received_ns = time;
-    }
-    assert_eq!(rig.observe_group(first).faults, []);
-    assert_eq!(rig.observe_group(second).faults, []);
-    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
-}
-
 /// The host clock is no reason to hide what the driver lost.
 #[test]
 fn a_lost_frame_is_reported_even_if_the_receive_time_went_back() {
@@ -245,7 +224,7 @@ fn a_lost_frame_is_reported_even_if_the_receive_time_went_back() {
     assert_eq!(
         reasons,
         [
-            "the receive time of frames went back for cam-red",
+            "the receive time of frames did not advance for cam-red",
             "no frame before the capture deadline from cam-blue",
             "delivery identifier is not consecutive",
         ]

@@ -78,6 +78,8 @@ pub struct Rig {
     pub slow_ppm: f64,
     /// A pulse from which on this is different.
     pub later_ppm: Option<(usize, f64)>,
+    /// A pulse from which on all come this many ns sooner.
+    pub moved_ns: Option<(usize, i64)>,
     /// How long after each pulse the counter shows it.
     pub counter_ns: Vec<i64>,
     pub cameras: Vec<Camera>,
@@ -111,6 +113,8 @@ pub struct Reading {
     pub ended: i64,
     /// When the program passes it on.
     pub passed: i64,
+    /// What the counter shows instead of the number of pulses.
+    pub told: Option<usize>,
 }
 
 impl Reading {
@@ -120,6 +124,7 @@ impl Reading {
             counted: ns,
             ended: ns,
             passed: ns,
+            told: None,
         }
     }
 }
@@ -144,6 +149,17 @@ pub struct Run {
     /// What the run has handed out for each group.
     groups: Vec<CaptureGroups>,
     contradictions: Vec<Contradiction>,
+    taken: Vec<Taken>,
+}
+
+/// A reading that the run did not refuse.
+#[derive(Clone, Copy, Debug)]
+pub struct Taken {
+    pub pulses: usize,
+    pub began: HostNanos,
+    pub ended: HostNanos,
+    /// Groups that the run had received before.
+    pub groups: usize,
 }
 
 impl Deref for Run {
@@ -182,6 +198,26 @@ impl Run {
         self.groups.push(name);
         self.report(contradiction);
         status
+    }
+
+    pub fn taken(&self) -> &[Taken] {
+        &self.taken
+    }
+
+    /// The host clock at a time in ns since the first pulse.
+    pub fn host_time(&self, ns: i64) -> HostNanos {
+        self.clock.at(ns)
+    }
+
+    /// When the program had the frames of the last group.
+    pub fn last_received(&self) -> HostNanos {
+        self.clock.at(self.received)
+    }
+
+    /// Passes on all readings that are left.
+    pub fn pass_all_readings(&mut self) {
+        self.now = i64::MAX;
+        self.pass_readings();
     }
 
     pub fn received_groups(&self) -> u64 {
@@ -257,7 +293,12 @@ impl Run {
 
     fn give_up_of(&mut self, capture: CaptureId) -> Result<(), WrongBoundary> {
         let reason = UnsettledReason::CountsChanged;
-        self.give_up(Unsettled { capture, reason })
+        let cameras = self.cameras;
+        self.give_up(Unsettled {
+            capture,
+            cameras,
+            reason,
+        })
     }
 
     /// The program stops waiting for quiet counts.
@@ -334,7 +375,11 @@ impl Run {
             .readings
             .pop_front_if(|(reading, _)| reading.passed <= self.now)
         {
-            self.read(&reading, pulses);
+            if reading.told.is_some() {
+                let _ = self.try_to_read(&reading, pulses);
+            } else {
+                self.read(&reading, pulses);
+            }
         }
     }
 
@@ -351,13 +396,19 @@ impl Run {
             began: self.clock.at(reading.began),
             ended: self.clock.at(reading.ended),
         };
-        let counted = self.read_pulses(reading);
+        let counted = PulseRun::read_pulses(self, reading);
         let counted = counted.map_err(|refused| match refused {
             Refused::Failed(error) => error,
             Refused::OtherCapture(_) => unreachable!("the reading is of this capture"),
         })?;
         let (_, contradiction) = counted.into_parts();
         self.report(contradiction);
+        self.taken.push(Taken {
+            pulses,
+            began: reading.began,
+            ended: reading.ended,
+            groups: self.groups.len(),
+        });
         Ok(())
     }
 }
@@ -402,6 +453,7 @@ impl Rig {
             rate_hz,
             slow_ppm: 0.0,
             later_ppm: None,
+            moved_ns: None,
             counter_ns: Vec::new(),
             cameras,
             early_ns: Vec::new(),
@@ -443,12 +495,13 @@ impl Rig {
             waits_ns: self.host.waits_ns.clone(),
             readings: readings
                 .iter()
-                .map(|reading| (*reading, count(reading)))
+                .map(|reading| (*reading, reading.told.unwrap_or_else(|| count(reading))))
                 .collect(),
             received: 0,
             now: 0,
             groups: Vec::new(),
             contradictions: Vec::new(),
+            taken: Vec::new(),
         }
     }
 
@@ -463,7 +516,8 @@ impl Rig {
         let (change, later_ppm) = self.later_ppm.unwrap_or((usize::MAX, 0.0));
         let before = pulse.min(change) as i128 * period_fs(self.slow_ppm);
         let after = pulse.saturating_sub(change) as i128 * period_fs(later_ppm);
-        (before + after) / 1_000_000
+        let moved_ns = self.moved_ns.filter(|&(first, _)| pulse >= first);
+        (before + after) / 1_000_000 - i128::from(moved_ns.map_or(0, |(_, ns)| ns))
     }
 
     /// When the counter shows each pulse. It counts one after the other.
