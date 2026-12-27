@@ -123,7 +123,7 @@ impl ImageThread {
         excerpts: &Excerpts,
         settings: &BTreeMap<CameraName, Display>,
     ) -> Option<Pictures> {
-        let make = |camera: &CameraName, excerpt: &Excerpt| {
+        let make = |camera: &CameraName, excerpt: &Excerpt, whole| {
             let pixels = excerpt.pixels() as f64;
             let bytes = (pixels * FILE_BYTES_PER_PIXEL) as usize + FILE_OVERHEAD_BYTES;
             if self.board.is_stopping() || !self.memory.has_room(bytes) {
@@ -133,24 +133,25 @@ impl ImageThread {
             let Picture {
                 region,
                 step,
-                histogram,
+                analysis,
                 file,
-            } = excerpt.picture(&settings);
+            } = excerpt.picture(&settings, whole);
             let file = Arc::new(self.memory.count(file));
             Some(Sent {
                 region,
                 step,
-                histogram,
+                analysis,
                 file,
             })
         };
         let whole = excerpts.cameras.iter();
         let whole: Option<BTreeMap<_, _>> = whole
-            .map(|(camera, excerpt)| Some((*camera, make(camera, excerpt)?)))
+            .map(|(camera, excerpt)| Some((*camera, make(camera, excerpt, true)?)))
             .collect();
         // A page whose part is missing here gets the next images.
         let crops = excerpts.crops.iter();
-        let crops = crops.filter_map(|(crop, excerpt)| Some((*crop, make(&crop.camera, excerpt)?)));
+        let crops =
+            crops.filter_map(|(crop, excerpt)| Some((*crop, make(&crop.camera, excerpt, false)?)));
         Some((whole?, crops.collect()))
     }
 }
