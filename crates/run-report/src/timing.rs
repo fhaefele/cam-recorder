@@ -3,48 +3,33 @@
 use crate::problems::plural;
 use cam_recorder_events::FrameTiming;
 
-/// The numbers of a camera that only rise until it is started again.
+/// The numbers of a camera that only rise until it is started again: its frames,
+/// and those of an [`Irregularity`]. Nothing where no line tells them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Totals {
-    frames: u64,
-    /// Those of an [`Irregularity`], if a line tells them.
-    irregular: Option<[u64; 3]>,
-}
+pub(crate) struct Totals([Option<u64>; 4]);
 
 impl Totals {
     pub(crate) fn of(timing: &FrameTiming) -> Self {
-        Self {
-            frames: timing.observed_frames,
-            irregular: Some(irregular_counts(timing)),
-        }
+        let [gaps, disorder, stalls] = irregular_counts(timing);
+        Self([timing.observed_frames, gaps, disorder, stalls].map(Some))
     }
 
-    pub(crate) fn of_frames(frames: u64) -> Self {
-        Self {
-            frames,
-            irregular: None,
-        }
+    pub(crate) fn of_frames(count: u64) -> Self {
+        Self([Some(count), None, None, None])
     }
 
     pub(crate) fn has_gap(&self) -> bool {
-        self.irregular.is_some_and(|[gaps, ..]| gaps > 0)
+        self.0[1].is_some_and(|gaps| gaps > 0)
     }
 
     /// Takes later numbers. Returns whether none of them is lower than before.
     pub(crate) fn go_on(&mut self, now: Self) -> bool {
-        let mut all_rose = now.frames >= self.frames;
-        self.frames = self.frames.max(now.frames);
-        for (known, now) in self
-            .irregular
-            .iter_mut()
-            .flatten()
-            .zip(now.irregular.iter().flatten())
-        {
-            all_rose &= *now >= *known;
-            *known = *now.max(known);
+        let mut rose = true;
+        for (known, now) in self.0.iter_mut().zip(now.0) {
+            rose &= now.is_none() || now >= *known;
+            *known = now.max(*known);
         }
-        self.irregular = self.irregular.or(now.irregular);
-        all_rose
+        rose
     }
 }
 

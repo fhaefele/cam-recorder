@@ -388,7 +388,7 @@ impl History {
                 let totals = cameras.map(|(camera, timing)| (camera, Totals::of(timing)));
                 self.go_on(at.line, record.acquisition_index, totals, problems);
             }
-            // The recording can be written while the cameras go on.
+            // The cameras delivered at least these images until now.
             EventBody::CaptureComplete(event) => {
                 let acquisition = event.segment.capture_acquisition_index;
                 for (camera, images) in &event.frame_counts {

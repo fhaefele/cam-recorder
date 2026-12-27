@@ -314,9 +314,9 @@ impl Faults {
         }
     }
 
-    /// Notes that the counters and the counts can begin again. The frame numbers of a fault need
-    /// no such note, because the recorder does not start the cameras again after
-    /// a fault without a new acquisition.
+    /// Notes that all counts can begin again. The frame numbers of a fault need no
+    /// such note, because the recorder does not start the cameras again after a
+    /// fault without a new acquisition.
     pub(crate) fn restarted(&mut self, record: &Record) {
         if let Some(acquisition) = self.acquisitions.get_mut(&record.acquisition_index) {
             acquisition.totals.clear();
