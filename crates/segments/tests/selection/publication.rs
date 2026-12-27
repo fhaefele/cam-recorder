@@ -39,6 +39,41 @@ fn an_audit_refutes_a_segment_that_is_being_written() {
     assert_eq!(rig.selector.capacity().outstanding_segments, 0);
 }
 
+/// A log has to say that a window was complete before it says that something failed.
+#[test]
+fn a_complete_segment_stays_so_after_a_fault_that_comes_later() {
+    let mut rig = Rig::new(2, 1, 1, 3);
+    let (slot, _) = written(&mut rig);
+    let id = rig
+        .selector
+        .clear_for_publication(slot, &SegmentOutcome::Valid);
+    let id = id.unwrap().handoff_id().clone();
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    let waits = |rig: &Rig| {
+        let segments = rig.selector.captured();
+        let facts = segments.map(|one| (one.recording_number, one.is_full, one.is_refuted));
+        facts.collect::<Vec<_>>()
+    };
+    assert_eq!(waits(&rig), [(2, true, false)]);
+    assert_eq!(rig.selector.captured().next().unwrap().images, [2, 2]);
+
+    // It concerns only what comes now, so a third one is cut off.
+    rig.groups(1);
+    rig.trigger();
+    let groups = rig.selector.received_groups();
+    rig.fault("synthetic", groups, AfterFault::Stop);
+    assert_eq!(waits(&rig), [(2, true, false), (3, false, true)]);
+    assert_eq!(rig.selector.outcome_of(&id), Some(SegmentOutcome::Valid));
+
+    // This one can concern all of them.
+    rig.fault("another", 0, AfterFault::Stop);
+    assert_eq!(waits(&rig), [(2, true, true), (3, false, true)]);
+    let outcome = rig.selector.outcome_of(&id).unwrap();
+    assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+}
+
 /// The recordings of every session are counted from 1.
 #[test]
 fn a_clearance_counts_for_one_segment_and_not_for_its_number() {

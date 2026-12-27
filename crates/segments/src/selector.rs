@@ -1,8 +1,8 @@
 use crate::{
-    Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
-    EndRefused, Group, Handoff, HandoffId, NoAcknowledgementExpected, NoFinalCounts, NotCleared,
-    NotReady, NotRecording, NotReleased, Obstacle, OutputSwitch, Rejection, RestartRefused,
-    SegmentOutcome, Slot, StartRefused, Ticket, TriggerRequest, UnknownTicket,
+    Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, CapturedSegment, Clearance,
+    Commitment, EndRefused, Group, Handoff, HandoffId, NoAcknowledgementExpected, NoFinalCounts,
+    NotCleared, NotReady, NotRecording, NotReleased, Obstacle, OutputSwitch, Rejection,
+    RestartRefused, SegmentOutcome, Slot, StartRefused, Ticket, TriggerRequest, UnknownTicket,
     acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
     publication::{Outstanding, Standing},
@@ -694,6 +694,44 @@ impl<H> Selector<H> {
             && last_received.is_some_and(|time| pairing.has_waited_too_long(time))
     }
 
+    /// The segments that wait for [`hand_over`](Self::hand_over), oldest first.
+    ///
+    /// Whoever writes a log can tell from this that a window was complete before a
+    /// fault came, and which segments the fault spoils.
+    pub fn captured(&self) -> impl Iterator<Item = CapturedSegment<'_>> {
+        self.captured.iter().map(|segment| CapturedSegment {
+            recording_number: segment.recording_number,
+            identity: &segment.identity,
+            images: segment.images().collect(),
+            is_full: segment.is_full(),
+            is_refuted: self.is_refuted(segment),
+        })
+    }
+
+    fn is_refuted(&self, segment: &Capture<H>) -> bool {
+        let evidence = &self.acquisition.evidence;
+        let mut faults = evidence.faults.iter();
+        let objections = evidence.objections(&segment.whole_groups(), &self.camera_ids);
+        !segment.is_full()
+            || faults.any(|fault| fault.first_group < segment.end_group())
+            || objections.is_some_and(|objections| !objections.is_empty())
+            || !segment.frame_losses(&self.camera_ids).is_empty()
+    }
+
+    /// The outcome of a segment that was handed over, as it stands now. Nothing if it is
+    /// not one of this selector or its slot is free already.
+    ///
+    /// This is no permission to publish it, see
+    /// [`clear_for_publication`](Self::clear_for_publication).
+    pub fn outcome_of(&self, segment: &HandoffId) -> Option<SegmentOutcome> {
+        let mut segments = self.handed_over.iter();
+        let segment = segments.find(|outstanding| outstanding.id == *segment)?;
+        Some(match &segment.standing {
+            Standing::Current(claim) => self.acquisition.evidence.judge(claim, &self.camera_ids),
+            Standing::Settled(outcome) => outcome.clone(),
+        })
+    }
+
     /// Asks for the outcome of a segment again. Do this immediately before it
     /// is published, because later groups, faults and the end of the acquisition
     /// can still speak against it. `written` is the outcome in the file.
@@ -702,13 +740,8 @@ impl<H> Selector<H> {
         slot: Slot,
         written: &SegmentOutcome,
     ) -> Result<Clearance, NotCleared> {
-        let mut segments = self.handed_over.iter();
-        let Some(segment) = segments.find(|segment| segment.id == slot.id) else {
+        let Some(outcome) = self.outcome_of(&slot.id) else {
             return Err(NotCleared::Unknown(slot));
-        };
-        let outcome = match &segment.standing {
-            Standing::Current(claim) => self.acquisition.evidence.judge(claim, &self.camera_ids),
-            Standing::Settled(outcome) => outcome.clone(),
         };
         if outcome == *written {
             Ok(Clearance { slot, outcome })
