@@ -408,10 +408,12 @@ fn aborting_an_unanswered_open_preserves_its_cleanup_evidence() {
         (ended.exit, ended.outputs),
         (Exit::Signal(9), Outputs::Unknown)
     );
+    assert!(supervisor.recheck().is_err());
     let cleanup = supervisor.settle().unwrap();
     assert_eq!(cleanup.launch.as_ref(), Some(&launch));
     assert!(cleanup.is_complete(), "{cleanup:?}");
     assert!(bench.board().is_safe());
+    supervisor.recheck().unwrap();
 }
 
 #[test]

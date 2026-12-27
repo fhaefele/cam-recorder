@@ -178,6 +178,7 @@ pub struct Supervisor {
     limits: Limits,
     /// Open and locked.
     device: Arc<File>,
+    device_path: PathBuf,
     clean_up: Option<CleanUp>,
     /// Of the last process that used the board, if one was necessary.
     last_clean_up: Option<CleanUpEnd>,
@@ -210,11 +211,42 @@ impl Supervisor {
             program,
             limits,
             device: Arc::new(file),
+            device_path: device.to_owned(),
             clean_up: None,
             last_clean_up: None,
             stuck: None,
             settled_at: None,
         })
+    }
+
+    /// Before launching a replacement, verify that the locked device is still
+    /// the same and nobody else has opened it. Call [`Self::settle`] first.
+    ///
+    /// An unreadable count or a check taking over a second ends recovery.
+    /// A vendor program can still open the device after this check.
+    pub fn recheck(&self) -> Result<(), DeviceError> {
+        let failed = |problem| DeviceError {
+            path: self.device_path.clone(),
+            problem,
+        };
+        if self.stuck.is_some()
+            || self.clean_up.is_some()
+            || self.settled_at.is_some()
+            || self
+                .last_clean_up
+                .as_ref()
+                .is_some_and(|end| !end.is_complete())
+        {
+            return Err(failed(DeviceProblem::Check(io::Error::other(
+                "the previous camera process or its cleanup has not released the board",
+            ))));
+        }
+        let free = users::recheck(Arc::clone(&self.device), self.device_path.clone())
+            .map_err(|error| failed(DeviceProblem::Check(error)))?;
+        if !free {
+            return Err(failed(DeviceProblem::Shared("another program".into())));
+        }
+        Ok(())
     }
 
     /// Starts a process and checks its version. No camera is used before
@@ -419,6 +451,7 @@ pub struct DeviceError {
 enum DeviceProblem {
     Open(io::Error),
     Lock(io::Error),
+    Check(io::Error),
     InUse,
     /// With a program that does not know the lock.
     Shared(String),
@@ -446,6 +479,10 @@ impl fmt::Display for DeviceError {
                  that you have access"
             ),
             DeviceProblem::Lock(_) => write!(f, "cannot lock the frame grabber {path}"),
+            DeviceProblem::Check(error) => write!(
+                f,
+                "cannot verify exclusive access to the frame grabber {path} before recovery: {error}"
+            ),
             DeviceProblem::InUse => write!(
                 f,
                 "the frame grabber {path} is in use by another recording or another search \
@@ -465,7 +502,9 @@ impl fmt::Display for DeviceError {
 impl Error for DeviceError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match &self.problem {
-            DeviceProblem::Open(error) | DeviceProblem::Lock(error) => Some(error),
+            DeviceProblem::Open(error)
+            | DeviceProblem::Lock(error)
+            | DeviceProblem::Check(error) => Some(error),
             DeviceProblem::InUse | DeviceProblem::Shared(_) => None,
         }
     }
@@ -614,6 +653,27 @@ mod tests {
             busy.contains("camera process") && busy.contains("restart"),
             "{busy}"
         );
+    }
+
+    #[test]
+    fn recovery_requires_the_same_locked_simulated_device_and_a_complete_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("device");
+        let original = root.path().join("original");
+        File::create(&path).unwrap();
+        let mut supervisor =
+            Supervisor::new(CameraProgram::default(), &path, Limits::default()).unwrap();
+        supervisor.recheck().unwrap();
+        std::fs::rename(&path, &original).unwrap();
+        assert!(supervisor.recheck().is_err());
+        File::create(&path).unwrap();
+        assert!(supervisor.recheck().is_err());
+        std::fs::rename(&original, &path).unwrap();
+        supervisor.recheck().unwrap();
+        supervisor.last_clean_up = Some(CleanUpEnd::failed("synthetic".into()));
+        let error = supervisor.recheck().unwrap_err();
+        assert!(error.to_string().contains("cleanup"));
+        assert!(!error.is_in_use());
     }
 
     #[test]
