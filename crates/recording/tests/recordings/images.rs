@@ -354,6 +354,8 @@ fn chunks_can_have_several_images_and_parts_of_lines() {
     });
     assert_eq!(copy.problems(), [""; 0]);
     let recording = copy.open();
+    assert_eq!(recording.chunk_bytes(0), Some(2 * 3 * 4));
+    assert_eq!(recording.chunk_bytes(2), None);
     for frame in 0..5 {
         let image = recording.read_image(0, frame as u64).unwrap();
         assert_eq!(image, first_camera(frame));

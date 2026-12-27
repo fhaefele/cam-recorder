@@ -7,7 +7,8 @@ use crate::{
     findings::{Findings, Impact},
     images::{FrameError, Images, Samples},
     load::load,
-    loader,
+    loader::{self, Loader},
+    observed::{self, ObservedFrame},
     timeline::Timeline,
     value::Value,
 };
@@ -30,7 +31,7 @@ pub struct Recording {
     findings: Findings,
     metadata: MetadataUse,
     images: Result<Vec<Images>, FrameError>,
-    is_published: bool,
+    is_unfinished: bool,
     playback: Playback,
 }
 
@@ -192,7 +193,7 @@ impl Recording {
             images: readable(images, &findings),
             findings,
             metadata,
-            is_published: is_complete && !is_unfinished,
+            is_unfinished,
             playback,
         })
     }
@@ -200,7 +201,8 @@ impl Recording {
     /// Whether the recorder verified the file and then gave it its final name.
     /// This says nothing about losses.
     pub fn is_published(&self) -> bool {
-        self.is_published
+        let is_complete = self.contents.completion_state() == Some(CompletionState::Complete);
+        is_complete && !self.is_unfinished
     }
 
     pub fn contents(&self) -> &Contents {
@@ -217,11 +219,6 @@ impl Recording {
 
     pub fn file_bytes(&self) -> u64 {
         self.file.bytes()
-    }
-
-    /// Of the file when it was opened.
-    pub fn file_state(&self) -> FileState {
-        self.file.state()
     }
 
     pub fn playback(&self) -> &Playback {
@@ -245,6 +242,55 @@ impl Recording {
         // A change can also be the reason of an error.
         self.file.require_unchanged()?;
         samples
+    }
+
+    /// How large the parts of the file are, uncompressed, that have to be read as a
+    /// whole for an image of a camera. While one is decoded, it is in memory twice.
+    pub fn chunk_bytes(&self, camera: usize) -> Option<u64> {
+        let images = self.images.as_ref().ok()?.get(camera)?;
+        Some(images.chunk_bytes())
+    }
+
+    /// The frames that the recorder waited for from a camera, in the order of
+    /// their arrival. `clock` names the source of the wanted timestamps.
+    pub fn observed_frames(
+        &self,
+        camera: usize,
+        clock: &str,
+    ) -> Result<Vec<ObservedFrame>, String> {
+        let camera = self.contents.cameras.get(camera);
+        let camera = camera.ok_or("there is no such camera")?;
+        let group = format!("/Video/{}/observations", camera.group);
+        let frames = observed::read(
+            &mut Loader::new(&self.container, MetadataUse::default()),
+            &group,
+            clock,
+        )
+        .map_err(|error| error.to_string())?;
+        let images = frames.iter().filter(|frame| frame.image.is_some()).count() as u64;
+        if camera.stored_images.as_ref().map(|images| images.count) != Some(images) {
+            return Err("the observations do not cover every stored image".into());
+        }
+        self.file.require_unchanged()?;
+        Ok(frames)
+    }
+
+    /// What the system said about the file before it was read.
+    pub fn file_state(&self) -> FileState {
+        self.file.state()
+    }
+
+    /// Whether nothing at all happened to the file since then. The other methods
+    /// accept that it was deleted, but that could hide an earlier change.
+    pub fn is_untouched(&self) -> bool {
+        let now = self.file.state_now();
+        now.is_ok_and(|now| now == self.file.state())
+    }
+
+    /// Reads the open file as it is now, wherever it was moved to and even if it
+    /// was deleted.
+    pub fn open_again(&self) -> Result<Self, OpenError> {
+        Self::of_file(Arc::new(self.file.again()?), self.is_unfinished)
     }
 
     /// The exact session file with which the recording can be repeated. Fails if

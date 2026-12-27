@@ -29,7 +29,15 @@ impl PinnedFile {
 
     /// The second look is about the file that was really opened.
     fn open_checked(path: &Path) -> io::Result<Self> {
-        let file = system::open(path)?;
+        Self::of(system::open(path)?)
+    }
+
+    /// The same file as it is now, whatever happened to it since it was opened.
+    pub(crate) fn again(&self) -> io::Result<Self> {
+        Self::of(self.file.try_clone()?)
+    }
+
+    fn of(file: File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         require_regular(&metadata)?;
         let state = FileState::of(&metadata);
@@ -47,6 +55,10 @@ impl PinnedFile {
 
     pub(crate) fn state(&self) -> FileState {
         self.state
+    }
+
+    pub(crate) fn state_now(&self) -> io::Result<FileState> {
+        Ok(FileState::of(&self.file.metadata()?))
     }
 
     /// Fails from the first noticed change on, and says what to do.

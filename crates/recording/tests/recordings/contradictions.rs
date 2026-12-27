@@ -324,6 +324,59 @@ fn what_cannot_be_checked_is_only_a_note() {
     assert_eq!(contradictory[0].0, Impact::Evidence);
 }
 
+/// The images can still be shown, but nobody may conclude anything from the
+/// numbers, the times or the settings.
+#[test]
+fn contradictions_about_the_frames_are_told_from_other_damage() {
+    type Case = (fn(&H5Group), &'static str);
+    let cases: [Case; 4] = [
+        (
+            |root| {
+                let settings = root.at(CAMERA_1).at("settings");
+                let region = [0_i64, 8, 7, 5];
+                settings.set_attr_array_numeric("roi", &region).unwrap();
+            },
+            "Camera_1: settings/roi contradicts the applied configuration",
+        ),
+        (
+            |root| {
+                let timing = root.at(CAMERA_1).at("timing");
+                timing.number("configured_rate_hz", 199);
+            },
+            "Camera_1: timing/configured_rate_hz contradicts configuration/fps",
+        ),
+        (
+            |root| {
+                let times = [1_i64, 2, 3, 5, 4];
+                root.at(CAMERA_1).column("timestamp_ns", &times);
+            },
+            "/Video/Camera_1/timestamp_ns: the times of the frames do not increase",
+        ),
+        (
+            |root| {
+                let boundaries = [1002_u64, 2002];
+                root.at(TRIGGER).column("boundary_frame_id", &boundaries);
+            },
+            "Camera_1: last pre-trigger boundary contradicts ordinal positions",
+        ),
+    ];
+    for (change, problem) in cases {
+        let copy = Copy::of("valid.h5").edit(change);
+        let recording = copy.open();
+        let found = recording.findings();
+        let against = found.against_frames().map(ToString::to_string);
+        assert_eq!(against.as_deref(), Some(problem));
+        assert!(found.against_images().is_none());
+    }
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let rejected = root.at(RECORDING).at("rejected_triggers");
+        rejected.number("omitted_count", 7);
+    });
+    let recording = copy.open();
+    assert_eq!(recording.findings().errors().count(), 1);
+    assert!(recording.findings().against_frames().is_none());
+}
+
 #[test]
 fn text_of_variable_length_is_never_read() {
     let found = findings(|root| {
