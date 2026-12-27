@@ -1,12 +1,13 @@
 //! The files with the settings that the session applied.
 
 use crate::{
-    Excerpt,
     directory::{FileState, open_listed},
     history::History,
+    logged_settings::SettingsRevision,
     problems::{Problems, Severity, shortened},
 };
 use cam_recorder_config::{DeclaredSession, MAX_DOCUMENT_BYTES};
+use serde_json::{Map, Value};
 use std::{
     io::{self, Read},
     path::Path,
@@ -15,7 +16,7 @@ use std::{
 /// Whether a settings file holds what the session applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsState {
-    /// It has the hash that the log gives for this revision.
+    /// It holds the settings that the log has for this revision.
     AsApplied(u64),
     /// It holds other settings than those of this revision.
     Changed(u64),
@@ -55,14 +56,12 @@ impl SettingsState {
                 Self::NeverUsed
             };
         };
-        let applied = history.revisions.get(&revision);
-        match (sha256(path, listed), applied) {
+        let applied = history.settings.revision(revision);
+        match (Saved::read(path, listed), applied) {
             (Err(problem), _) => Self::Unreadable(shortened(problem)),
             (Ok(None), _) => Self::ForeignPath,
             (Ok(_), None) => Self::Unexplained,
-            (Ok(Some(found)), Some(applied)) if Excerpt::new(&found) == applied.sha256 => {
-                Self::AsApplied(revision)
-            }
+            (Ok(Some(saved)), Some(applied)) if saved.are(applied) => Self::AsApplied(revision),
             (Ok(_), Some(_)) => Self::Changed(revision),
         }
     }
@@ -103,21 +102,37 @@ impl SettingsState {
     }
 }
 
-/// The hash of the settings, which does not depend on how they are written.
-/// Nothing if the recording directory is a path of another system.
-fn sha256(path: &Path, listed: &FileState) -> Result<Option<String>, String> {
-    let content = read(path, listed).map_err(|error| error.to_string())?;
-    let declared = DeclaredSession::parse(&content).map_err(|error| error.to_string())?;
-    // A saved file has the absolute path of the recordings. It only counts as
-    // text here and need not exist.
-    let directory = declared.directory().to_owned();
-    if directory.has_root() && !directory.is_absolute() {
-        return Ok(None);
+/// The settings in a file. They do not depend on how they are written.
+struct Saved {
+    sha256: String,
+    settings: Map<String, Value>,
+}
+
+impl Saved {
+    /// Nothing if the recording directory is a path of another system.
+    fn read(path: &Path, listed: &FileState) -> Result<Option<Self>, String> {
+        let content = read(path, listed).map_err(|error| error.to_string())?;
+        let declared = DeclaredSession::parse(&content).map_err(|error| error.to_string())?;
+        // A saved file has the absolute path of the recordings. It only counts
+        // as text here and need not exist.
+        let directory = declared.directory().to_owned();
+        if directory.has_root() && !directory.is_absolute() {
+            return Ok(None);
+        }
+        let session = declared
+            .with_directory(&directory)
+            .map_err(|error| error.to_string())?;
+        let settings = serde_json::from_str(session.canonical_json());
+        Ok(Some(Self {
+            sha256: session.sha256().to_owned(),
+            settings: settings.map_err(|error| error.to_string())?,
+        }))
     }
-    let session = declared.with_directory(&directory);
-    session
-        .map(|session| Some(session.sha256().to_owned()))
-        .map_err(|error| error.to_string())
+
+    /// The log has the settings themselves and their hash.
+    fn are(&self, logged: &SettingsRevision) -> bool {
+        logged.sha256.as_ref() == Some(&self.sha256) && !logged.is_other_than(&self.settings)
+    }
 }
 
 fn read(path: &Path, listed: &FileState) -> io::Result<Vec<u8>> {

@@ -3,18 +3,19 @@
 use crate::{
     Excerpt, Incidents, Tally,
     clock::{Position, SinceStart},
+    conflicts::{Verdict, only_lacks_line},
     counters::{self, Readings},
     faults::{self, Doubt, Faults, Place},
     harmless::Meaning,
     incidents::Described,
+    logged_settings::LoggedSettings,
     problems::{Problems, shortened},
 };
 use cam_recorder_events::{
     AcknowledgementPhase, Conflict, Decision, Decoded, EventBody, EventId, FrameLoss, HostNanos,
     LineProblem, LogReader, LoggedRecording, PerCamera, ReadLimits, Record, Request, SegmentRef,
-    SessionEnd, ShutdownComplete, UnknownEnd, Validity,
+    SessionEnd, ShutdownComplete, Validity,
 };
-use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
     fmt,
@@ -34,11 +35,7 @@ pub(crate) struct History {
     by_name: HashMap<String, usize>,
     pub(crate) rejected: Tally,
     pub(crate) sources: Tally,
-    pub(crate) revisions: BTreeMap<u64, LoggedSettings>,
-    /// The serial numbers in the first settings.
-    pub(crate) cameras: Vec<String>,
-    /// How many cameras the last start had.
-    camera_count: Option<u64>,
+    pub(crate) settings: LoggedSettings,
     /// The revision that each settings file must hold, by the name of the file.
     pub(crate) saved_settings: BTreeMap<String, u64>,
     pub(crate) incidents: Incidents,
@@ -53,7 +50,7 @@ pub(crate) struct History {
     pub(crate) first_ns: Option<HostNanos>,
     pub(crate) last_ns: Option<HostNanos>,
     pub(crate) shutdown: Option<ShutdownComplete>,
-    pub(crate) end: SessionEnd,
+    pub(crate) verdict: Verdict,
     /// Nothing in the log was read because it has this version, or none.
     pub(crate) other_version: Option<Option<String>>,
     /// Lines about recordings for which there was no room.
@@ -106,46 +103,6 @@ pub(crate) struct LoggedConflict {
     pub(crate) only_lacks_line: bool,
 }
 
-/// Settings as the session applied them.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct LoggedSettings {
-    pub(crate) line: u64,
-    pub(crate) sha256: Excerpt,
-    /// Not in every event with settings.
-    pub(crate) requested_sha256: Option<Excerpt>,
-    pub(crate) capture: Capture,
-}
-
-/// What the settings say about the images of a recording.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Capture {
-    pub(crate) frame_rate_hz: Option<f64>,
-    pub(crate) pre_trigger_frames: Option<u64>,
-    pub(crate) post_trigger_frames: Option<u64>,
-}
-
-impl Capture {
-    fn of(settings: &Map<String, Value>) -> Self {
-        let value = |section: &str, key: &str| settings.get(section)?.get(key);
-        let frames = |key| value("recording", key)?.as_u64();
-        Self {
-            frame_rate_hz: value("hardware", "frame_rate_hz").and_then(Value::as_f64),
-            pre_trigger_frames: frames("pre_trigger_frames"),
-            post_trigger_frames: frames("post_trigger_frames"),
-        }
-    }
-}
-
-impl LoggedSettings {
-    fn agrees(&self, other: &Self) -> bool {
-        let requested = self
-            .requested_sha256
-            .as_ref()
-            .zip(other.requested_sha256.as_ref());
-        self.sha256 == other.sha256 && requested.is_none_or(|(a, b)| a == b)
-    }
-}
-
 impl LoggedRequest {
     pub(crate) fn id(&self) -> &EventId {
         &self.recording.segment().event_id
@@ -155,12 +112,7 @@ impl LoggedRequest {
         self.conflict.get_or_insert(LoggedConflict {
             line,
             conflict,
-            only_lacks_line: match conflict {
-                Conflict::NoVerdict => true,
-                // Without damage, two lines name different recordings.
-                Conflict::NeverAccepted => has_damage,
-                _ => false,
-            },
+            only_lacks_line: only_lacks_line(conflict, has_damage),
         });
     }
 }
@@ -204,9 +156,12 @@ impl History {
                 problem => problems.error(damaged(entry.line, &problem)),
             }
         }
-        history.end = reader.session_end();
+        history.verdict = Verdict::of(&reader);
+        if let Some((line, conflict)) = history.verdict.contradiction() {
+            history.contradicts(line, &conflict, problems);
+        }
         let without_stop = history.without_stop.or(history.running);
-        if let (Some(index), SessionEnd::Stopped(_)) = (without_stop, history.end) {
+        if let (Some(index), SessionEnd::Stopped(_)) = (without_stop, history.verdict.end) {
             problems.warning(format!(
                 "The log does not tell how acquisition {index} ended, so its faults and counts \
                  are not all known"
@@ -237,9 +192,7 @@ impl History {
             by_name: HashMap::new(),
             rejected: Tally::default(),
             sources: Tally::default(),
-            revisions: BTreeMap::new(),
-            cameras: Vec::new(),
-            camera_count: None,
+            settings: LoggedSettings::default(),
             saved_settings: BTreeMap::new(),
             incidents: Incidents::default(),
             faults: Faults::default(),
@@ -252,7 +205,7 @@ impl History {
             first_ns: None,
             last_ns: None,
             shutdown: None,
-            end: SessionEnd::Unknown(UnknownEnd::NotRead),
+            verdict: Verdict::not_read(),
             other_version: None,
             lines_left_out: 0,
             held_bytes: 0,
@@ -266,7 +219,7 @@ impl History {
 
     /// The log has one whole session without a contradiction.
     pub(crate) fn is_whole(&self) -> bool {
-        matches!(self.end, SessionEnd::Stopped(_)) && self.lines_left_out == 0
+        matches!(self.verdict.end, SessionEnd::Stopped(_)) && self.lines_left_out == 0
     }
 
     /// The request that reserved the name of a finished recording.
@@ -308,6 +261,7 @@ impl History {
         let at = self.position(line, record);
         self.faults(at, record, body);
         let revision = record.configuration_revision;
+        self.settings(line, revision, body, problems);
         match body {
             EventBody::Request(request) => self.request(line, request),
             EventBody::AcquisitionStopped(_) => {
@@ -317,31 +271,11 @@ impl History {
             EventBody::Startup(startup) => {
                 let before = self.running.replace(record.acquisition_index);
                 self.without_stop = self.without_stop.or(before);
-                self.camera_count = Some(startup.camera_count);
-                let settings = LoggedSettings {
-                    line,
-                    sha256: Excerpt::new(&startup.configuration_sha256),
-                    requested_sha256: Some(Excerpt::new(&startup.requested_configuration_sha256)),
-                    capture: Capture {
-                        frame_rate_hz: startup.frame_rate_hz,
-                        pre_trigger_frames: Some(startup.pre_trigger_frames),
-                        post_trigger_frames: Some(startup.post_trigger_frames),
-                    },
-                };
-                if self.cameras.is_empty() {
-                    self.cameras = cameras(&startup.resolved_configuration);
-                }
                 let path = &startup.effective_configuration_path;
-                self.settings(revision, settings, path, problems);
+                self.saved(line, revision, path, problems);
             }
             EventBody::ConfigurationApplied(applied) => {
-                let settings = LoggedSettings {
-                    line,
-                    sha256: Excerpt::new(&applied.configuration_sha256),
-                    requested_sha256: None,
-                    capture: Capture::of(&applied.resolved_configuration),
-                };
-                self.settings(revision, settings, &applied.snapshot, problems);
+                self.saved(line, revision, &applied.snapshot, problems);
             }
             EventBody::ShutdownComplete(shutdown) => self.shutdown = Some(shutdown.clone()),
             _ => {
@@ -454,7 +388,7 @@ impl History {
 
     fn recording(&mut self, line: u64, segment: &SegmentRef, body: &EventBody) {
         let has_damage = self.unreadable_lines > 0;
-        let cameras = self.camera_count;
+        let cameras = self.settings.camera_count();
         let Some(request) = self.about(line, segment) else {
             return;
         };
@@ -463,6 +397,17 @@ impl History {
         }
         if let Err(conflict) = request.recording.observe(body, cameras) {
             request.disagrees(line, conflict, has_damage);
+        }
+        let counts = match body {
+            EventBody::CaptureComplete(complete) => Some(&complete.frame_counts),
+            EventBody::SegmentIncomplete(incomplete) => Some(&incomplete.frame_counts),
+            _ => None,
+        };
+        if let Some(counts) = counts.and_then(plausible) {
+            let first = request.frame_counts.get_or_insert_with(|| counts.clone());
+            if *first != counts {
+                request.disagrees(line, Conflict::FrameCounts, has_damage);
+            }
         }
         match body {
             EventBody::WriterComplete(complete) => {
@@ -474,11 +419,8 @@ impl History {
             EventBody::WriterFailure(failure) => request.cause = Some(Excerpt::new(&failure.error)),
             EventBody::SegmentIncomplete(incomplete) => {
                 request.cause = Some(Excerpt::new(&incomplete.failure_cause));
-                request.frame_counts = plausible(&incomplete.frame_counts);
             }
-            EventBody::CaptureComplete(complete) => {
-                request.frame_counts = plausible(&complete.frame_counts);
-            }
+            EventBody::CaptureComplete(_) => {}
             EventBody::FrameLoss(FrameLoss::SegmentSummary(_)) => {
                 let index = self.by_id[&segment.event_id];
                 let acquisition = segment.capture_acquisition_index;
@@ -540,39 +482,38 @@ impl History {
         self.requests.last_mut()
     }
 
-    fn settings(
-        &mut self,
-        revision: u64,
-        settings: LoggedSettings,
-        path: &str,
-        problems: &mut Problems,
-    ) {
-        let line = settings.line;
-        match self.revisions.get_mut(&revision) {
-            Some(known) if !known.agrees(&settings) => {
-                return problems.error(format!(
-                    "Line {line} of the log has other settings for revision {revision} than \
-                     line {}",
-                    known.line
-                ));
-            }
-            Some(known) => {
-                if known.requested_sha256.is_none() {
-                    known.requested_sha256 = settings.requested_sha256;
-                }
-            }
-            None if self.held_bytes > self.max_held_bytes => {
-                self.lines_left_out += 1;
-                return;
-            }
-            None => {
-                let requested = settings.requested_sha256.as_ref();
-                self.held_bytes += settings.sha256.held_bytes()
-                    + requested.map_or(0, Excerpt::held_bytes)
-                    + size_of::<LoggedSettings>();
-                self.revisions.insert(revision, settings);
-            }
+    /// Notes a line that contradicts others about more than one recording. Any of
+    /// them can be the wrong one.
+    fn contradicts(&mut self, line: u64, what: &impl fmt::Display, problems: &mut Problems) {
+        self.faults
+            .doubt_everything(format!("line {line} of the log {what}"));
+        problems.error(format!("Line {line} of the log {what}"));
+    }
+
+    fn settings(&mut self, line: u64, revision: u64, body: &EventBody, problems: &mut Problems) {
+        let tells_settings = matches!(
+            body,
+            EventBody::Startup(_) | EventBody::ConfigurationApplied(_)
+        );
+        if tells_settings
+            && self.settings.revision(revision).is_none()
+            && self.held_bytes > self.max_held_bytes
+        {
+            self.lines_left_out += 1;
+            return;
         }
+        let held = self.settings.held_bytes();
+        let agrees = self.settings.observe(revision, body);
+        self.held_bytes = self.held_bytes + self.settings.held_bytes() - held;
+        if !agrees {
+            let what =
+                "has other settings or cameras than an earlier line, or gives one of them twice";
+            self.contradicts(line, &what, problems);
+        }
+    }
+
+    /// Takes the path of the file with the settings of a revision.
+    fn saved(&mut self, line: u64, revision: u64, path: &str, problems: &mut Problems) {
         // The recorder writes the paths of Linux, wherever the report is made.
         let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
         if name.is_empty() || name.len() > MAX_ID_BYTES {
@@ -589,21 +530,13 @@ impl History {
         }
         let first = *self.saved_settings.entry(name.into()).or_insert(revision);
         if first != revision {
-            problems.error(format!(
-                "Line {line} of the log says that {name} has the settings of revision {revision}, \
-                 but an earlier line says {first}"
-            ));
+            let what = format!(
+                "says that {name} has the settings of revision {revision}, but an earlier line \
+                 says {first}"
+            );
+            self.contradicts(line, &what, problems);
         }
     }
-}
-
-/// The serial numbers in the settings of a session.
-fn cameras(settings: &Map<String, Value>) -> Vec<String> {
-    let id = |section: &Value| Some(section.get("hardware_id")?.as_str()?.to_owned());
-    let ids = settings.values().filter_map(id);
-    ids.filter(|id| id.len() <= MAX_ID_BYTES)
-        .take(MAX_CAMERAS)
-        .collect()
 }
 
 /// Nothing if no recorder has so many cameras or such names.

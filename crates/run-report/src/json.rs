@@ -7,7 +7,7 @@
 use crate::{
     Condition, Excerpt, Facts, Incident, Omitted, OtherRole, Outcome, RecordingReport,
     RequestReport, RequestState, RunReport, SettingsState, Tally, accounting::FileRole,
-    history::LoggedSettings, tally::OTHERS,
+    logged_settings::SettingsRevision, tally::OTHERS,
 };
 use cam_recorder_events::{RecordingResult, SessionEnd, ShutdownComplete};
 use cam_recorder_recording::report;
@@ -412,7 +412,7 @@ struct Runtime<'a> {
     /// The accepted requests and the others by the reason.
     request_decisions: BTreeMap<&'a str, u64>,
     request_sources: &'a Tally,
-    configuration_revisions: Vec<Revision<'a>>,
+    configuration_revisions: Vec<Revision>,
     /// Kinds of faults and lost frames by the serial number of the camera.
     camera_faults: BTreeMap<&'a str, &'a Tally>,
     failures: Vec<Failure<'a>>,
@@ -434,10 +434,10 @@ struct OmittedFailures<'a> {
 }
 
 #[derive(Serialize)]
-struct Revision<'a> {
+struct Revision {
     configuration_revision: u64,
-    configuration_sha256: &'a Excerpt,
-    requested_configuration_sha256: Option<&'a Excerpt>,
+    configuration_sha256: Option<Excerpt>,
+    requested_configuration_sha256: Option<Excerpt>,
     fps: Option<f64>,
     pre_trigger_frames: Option<u64>,
     post_trigger_frames: Option<u64>,
@@ -471,16 +471,16 @@ impl<'a> Runtime<'a> {
         if history.rejected.others() > 0 {
             request_decisions.insert("others", history.rejected.others());
         }
-        let revisions = history.revisions.iter();
-        let revisions = revisions.map(|(&revision, settings)| Revision::new(revision, settings));
+        let revisions = history.settings.revisions();
+        let revisions = revisions.map(|(revision, settings)| Revision::new(revision, settings));
         let version = history.other_version.as_ref();
         Self {
             path: path_of(report, crate::directory::LOG_NAME),
             available: log.absence.is_none(),
             size_bytes: log.state.as_ref().map(|state| state.bytes),
             unsupported_event_version: version.map(|version| version.as_deref().unwrap_or("none")),
-            session_end_known: matches!(history.end, SessionEnd::Stopped(_)),
-            session_end_unknown_reason: match history.end {
+            session_end_known: matches!(history.verdict.end, SessionEnd::Stopped(_)),
+            session_end_unknown_reason: match history.verdict.end {
                 SessionEnd::Unknown(reason) if log.absence.is_none() => Some(reason.to_string()),
                 _ => None,
             },
@@ -520,15 +520,15 @@ impl<'a> OmittedFailures<'a> {
     }
 }
 
-impl<'a> Revision<'a> {
-    fn new(configuration_revision: u64, settings: &'a LoggedSettings) -> Self {
+impl Revision {
+    fn new(configuration_revision: u64, settings: &SettingsRevision) -> Self {
         Self {
             configuration_revision,
-            configuration_sha256: &settings.sha256,
-            requested_configuration_sha256: settings.requested_sha256.as_ref(),
-            fps: settings.capture.frame_rate_hz,
-            pre_trigger_frames: settings.capture.pre_trigger_frames,
-            post_trigger_frames: settings.capture.post_trigger_frames,
+            configuration_sha256: settings.sha256.as_deref().map(Excerpt::new),
+            requested_configuration_sha256: settings.requested_sha256.as_deref().map(Excerpt::new),
+            fps: settings.frame_rate_hz,
+            pre_trigger_frames: settings.pre_trigger_frames,
+            post_trigger_frames: settings.post_trigger_frames,
         }
     }
 }

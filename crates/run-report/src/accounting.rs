@@ -3,11 +3,12 @@
 use crate::{
     Condition, Excerpt, Facts,
     history::{History, LoggedConflict, LoggedRequest},
+    logged_settings::SettingsRevision,
     problems::{Problems, Severity, shortened},
 };
 use cam_recorder_events::{HostNanos, LoggedRecording, PerCamera, RecordingResult};
 use cam_recorder_recording::CompletionState;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// What became of an accepted request, as far as log and files prove it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -160,6 +161,7 @@ pub(crate) struct Knowledge {
 pub(crate) fn account(
     history: &History,
     files: &[Candidate],
+    changed_settings: &BTreeSet<u64>,
     known: Knowledge,
     problems: &mut Problems,
 ) -> Accounts {
@@ -214,6 +216,7 @@ pub(crate) fn account(
             history,
             request,
             files,
+            changed_settings,
             known,
         };
         let judged = judge.judge(&own[index], renamed[index]);
@@ -375,6 +378,8 @@ struct Judge<'a> {
     history: &'a History,
     request: &'a LoggedRequest,
     files: &'a [Candidate],
+    /// The revisions whose settings file holds something else than the log.
+    changed_settings: &'a BTreeSet<u64>,
     known: Knowledge,
 }
 
@@ -513,9 +518,7 @@ impl Judge<'_> {
             return (RequestState::Unconfirmed, Some(missing));
         }
         let state = match result {
-            Some(Valid) => {
-                return self.valid();
-            }
+            Some(Valid) => return self.valid(),
             Some(Invalid) => RequestState::Invalid,
             Some(Incomplete) => RequestState::Incomplete,
             None => {
@@ -538,8 +541,21 @@ impl Judge<'_> {
     fn valid(&self) -> (RequestState, Option<String>) {
         let segment = self.request.recording.segment();
         let everywhere = self.history.faults.doubt(segment.capture_acquisition_index);
-        let doubt = everywhere.map(str::to_owned);
-        match doubt.or_else(|| self.request.doubt.map(|doubt| doubt.to_string())) {
+        let revision = segment.configuration_revision;
+        let has_other_settings = self.changed_settings.contains(&revision);
+        let other_settings = || {
+            has_other_settings.then(|| {
+                format!(
+                    "the settings of revision {revision} are not the same in their file and in \
+                     the log"
+                )
+            })
+        };
+        let doubt = everywhere
+            .map(str::to_owned)
+            .or_else(|| self.request.doubt.map(|doubt| doubt.to_string()))
+            .or_else(other_settings);
+        match doubt {
             Some(doubt) => (RequestState::Doubtful, Some(doubt)),
             None => (RequestState::Valid, None),
         }
@@ -555,7 +571,7 @@ impl Judge<'_> {
         let is_over = self.known.log_is_whole;
         let missing = if result == RecordingResult::Failed {
             return None;
-        } else if !self.history.revisions.contains_key(&revision) {
+        } else if self.history.settings.revision(revision).is_none() {
             format!("the settings of revision {revision}")
         } else if self.request.frame_counts.is_none() {
             "how many images were captured".into()
@@ -609,13 +625,9 @@ impl Judge<'_> {
         let revision = i128::from(segment.configuration_revision);
         let stored = facts.configuration_revision.as_ref();
         found.compare("configuration_revision", stored, Some(&revision));
-        if let Some(settings) = self.history.revisions.get(&segment.configuration_revision) {
-            let stored = facts.configuration_sha256.as_ref();
-            found.compare("configuration_sha256", stored, Some(&settings.sha256));
-            if let Some(requested) = &settings.requested_sha256 {
-                let stored = facts.requested_configuration_sha256.as_ref();
-                found.compare("requested_configuration_sha256", stored, Some(requested));
-            }
+        let revision = segment.configuration_revision;
+        if let Some(settings) = self.history.settings.revision(revision) {
+            self.compare_settings(facts, settings, &mut found);
         }
         if let Some(name) = &facts.output_filename {
             let reserved = LoggedRecording::reserved_name(&segment.event_id);
@@ -627,6 +639,49 @@ impl Judge<'_> {
         }
         self.compare_result(facts, &mut found);
         found.0
+    }
+
+    fn compare_settings(
+        &self,
+        facts: &Facts,
+        settings: &SettingsRevision,
+        found: &mut Differences,
+    ) {
+        for (what, stored, logged) in [
+            (
+                "configuration_sha256",
+                &facts.configuration_sha256,
+                &settings.sha256,
+            ),
+            (
+                "requested_configuration_sha256",
+                &facts.requested_configuration_sha256,
+                &settings.requested_sha256,
+            ),
+        ] {
+            let logged = logged.as_deref().map(Excerpt::new);
+            if logged.is_some() {
+                found.compare(what, stored.as_ref(), logged.as_ref());
+            }
+        }
+        if let Some(rate) = &settings.frame_rate_hz {
+            let stored = facts.frame_rate_hz.as_ref();
+            found.compare("frame_rate_hz", stored, Some(rate));
+        }
+        let logged = settings
+            .pre_trigger_frames
+            .zip(settings.post_trigger_frames);
+        if logged.is_some() {
+            let stored = facts.window.map(|(pre, post)| Window { pre, post });
+            let logged = logged.map(|(pre, post)| Window { pre, post });
+            found.compare("the window", stored.as_ref(), logged.as_ref());
+        }
+        if let Some(cameras) = self.history.settings.cameras() {
+            let stored = facts.cameras.iter();
+            let stored: Option<BTreeSet<_>> =
+                stored.map(|camera| camera.hardware_id.clone()).collect();
+            found.compare("the set of cameras", stored.as_ref(), Some(cameras));
+        }
     }
 
     fn compare_result(&self, facts: &Facts, found: &mut Differences) {
@@ -779,7 +834,25 @@ macro_rules! shown_as_displayed {
     };
 }
 
-shown_as_displayed!(Excerpt, i128, bool);
+shown_as_displayed!(Excerpt, i128, bool, f64);
+
+#[derive(PartialEq)]
+struct Window {
+    pre: u64,
+    post: u64,
+}
+
+impl Shown for Window {
+    fn shown(&self) -> String {
+        format!("{} frames before and {} after", self.pre, self.post)
+    }
+}
+
+impl Shown for BTreeSet<String> {
+    fn shown(&self) -> String {
+        format!("{self:?}")
+    }
+}
 
 impl Shown for PerCamera<u64> {
     fn shown(&self) -> String {

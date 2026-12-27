@@ -27,6 +27,7 @@
 
 mod accounting;
 mod clock;
+mod conflicts;
 mod counters;
 mod directory;
 mod excerpt;
@@ -36,6 +37,7 @@ mod harmless;
 mod history;
 mod incidents;
 mod json;
+mod logged_settings;
 mod problems;
 mod settings;
 mod tally;
@@ -240,7 +242,13 @@ impl RunReport {
             requests,
             files,
             first_names,
-        } = account(&log.history, &candidates, known, &mut problems);
+        } = account(
+            &log.history,
+            &candidates,
+            &changed_settings(&other_files),
+            known,
+            &mut problems,
+        );
         check_settings(&log.history, &other_files, has_all_names, &mut problems);
 
         let requests = requests.into_iter().zip(&log.history.requests);
@@ -284,7 +292,14 @@ impl RunReport {
         let is_of_request = |file: &&RecordingReport| matches!(file.role, FileRole::OfRequest(_));
         let files = self.recordings.iter().filter(is_of_request);
         let mut cameras = serial_numbers(files);
-        cameras.extend(history.cameras.iter().map(String::as_str));
+        cameras.extend(
+            history
+                .settings
+                .cameras()
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        );
         if let Some(problem) = history.readings.problem(&cameras) {
             self.problems.warning(problem);
         }
@@ -334,6 +349,7 @@ impl RunReport {
         } else if self.requests.iter().all(is_valid)
             && !history.incidents.are_serious()
             && !self.problems.has_doubt
+            && history.verdict.trouble.is_none()
         {
             Outcome::Complete
         } else {
@@ -395,7 +411,7 @@ impl RunReport {
 
     /// How the session ended, as far as the log proves it.
     pub fn session_end(&self) -> SessionEnd {
-        self.log.history.end
+        self.log.history.verdict.end
     }
 
     /// The first 256 sentences about what is damaged, missing or contradictory.
@@ -481,9 +497,10 @@ impl Log {
             ));
         } else {
             let is_open = history.shutdown.is_none();
-            match history.end {
+            match history.verdict.end {
                 // The line has a sentence of its own.
                 SessionEnd::Unknown(UnknownEnd::NoShutdown | UnknownEnd::Unreadable { .. }) => {}
+                SessionEnd::Unknown(_) if history.verdict.contradiction().is_some() => {}
                 SessionEnd::Unknown(UnknownEnd::Truncated) if is_open => {}
                 SessionEnd::Unknown(reason) => {
                     problems.error(format!("How the session ended is unknown: {reason}"));
@@ -582,6 +599,15 @@ fn serial_numbers<'a>(files: impl Iterator<Item = &'a RecordingReport>) -> BTree
     let cameras = facts.flat_map(|facts| &facts.cameras);
     let ids = cameras.filter_map(|camera| camera.hardware_id.as_deref());
     ids.collect()
+}
+
+/// The revisions whose settings are not the same in their file and in the log.
+fn changed_settings(files: &[OtherFile]) -> BTreeSet<u64> {
+    let revisions = files.iter().filter_map(|file| match file.role {
+        OtherRole::Settings(SettingsState::Changed(revision)) => Some(revision),
+        _ => None,
+    });
+    revisions.collect()
 }
 
 /// Settings that the log names must be there.

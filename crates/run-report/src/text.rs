@@ -25,11 +25,12 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
         let duration = shown(history.since_start(last));
         let duration = format!("Duration: {duration}, from the first to the last event of the log");
         line(1, duration);
-        let cameras = if history.cameras.is_empty() {
-            let stored = report.stored_cameras().into_iter();
-            stored.map(str::to_owned).collect()
-        } else {
-            history.cameras.clone()
+        let cameras = match history.settings.cameras() {
+            Some(cameras) => cameras.iter().cloned().collect(),
+            None => {
+                let stored = report.stored_cameras().into_iter();
+                stored.map(str::to_owned).collect()
+            }
         };
         line(1, format!("Cameras: {}", list(cameras)));
     }
@@ -122,7 +123,7 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
     }
 
     line(1, "Runtime log:".into());
-    let ended = match (&report.log.absence, history.end) {
+    let ended = match (&report.log.absence, history.verdict.end) {
         (Some(_), _) => format!("there is no readable {LOG_NAME}"),
         (None, SessionEnd::Unknown(reason)) => format!("unknown, {reason}"),
         (None, SessionEnd::Stopped(_)) => "as the log says".into(),
@@ -209,23 +210,27 @@ fn happened(incident: &Incident, history: &History) -> String {
 /// The settings of the images, and each change of them.
 fn captures(history: &History) -> Vec<String> {
     let mut before = None;
-    let changes = history.revisions.iter().filter_map(|(revision, settings)| {
-        let capture = settings.capture;
-        if before.replace(capture) == Some(capture) {
-            return None;
-        }
-        let since = match revision {
-            0 => String::new(),
-            _ => format!(" since revision {revision} of the settings"),
-        };
-        let rate = capture.frame_rate_hz.map(|rate| format!("{rate} Hz"));
-        Some(format!(
-            "Capture{since}: {}; {} frames before and {} after each request",
-            shown(rate),
-            shown(capture.pre_trigger_frames),
-            shown(capture.post_trigger_frames)
-        ))
-    });
+    let changes = history
+        .settings
+        .revisions()
+        .filter_map(|(revision, settings)| {
+            let window = (settings.pre_trigger_frames, settings.post_trigger_frames);
+            let capture = (settings.frame_rate_hz, window);
+            if before.replace(capture) == Some(capture) {
+                return None;
+            }
+            let since = match revision {
+                0 => String::new(),
+                _ => format!(" since revision {revision} of the settings"),
+            };
+            let rate = settings.frame_rate_hz.map(|rate| format!("{rate} Hz"));
+            Some(format!(
+                "Capture{since}: {}; {} frames before and {} after each request",
+                shown(rate),
+                shown(settings.pre_trigger_frames),
+                shown(settings.post_trigger_frames)
+            ))
+        });
     changes.collect()
 }
 

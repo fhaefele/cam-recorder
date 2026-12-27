@@ -149,10 +149,21 @@ fn an_end_alone_does_not_make_a_log_whole() {
     end["summary"]["rejected"] = json!(1);
     let report = run.report();
     assert_eq!(report.outcome(), Outcome::Unknown);
+    // It is not known which of the two is wrong, or what else is.
+    assert_eq!(states(&report), [("one", Doubtful)]);
+    assert_eq!(is_final(&report), json!(false));
+    run.events.last_mut().unwrap()["summary"]["rejected"] = json!(0);
+
+    // Nothing in it is wrong, but it goes on.
+    let last = run.events.last().unwrap().clone();
+    run.event("lifecycle", json!({"state": "stopped"}));
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Unknown);
     assert_eq!(states(&report), [("one", Valid)]);
     assert_eq!(is_final(&report), json!(false));
     assert!(report.text().contains("\n  Valid recordings: "));
-    run.events.last_mut().unwrap()["summary"]["rejected"] = json!(0);
+    run.events.pop();
+    assert_eq!(run.events.last(), Some(&last));
 
     let log = run.log();
     let (first, others) = log.split_once('\n').unwrap();

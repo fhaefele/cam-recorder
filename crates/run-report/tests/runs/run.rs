@@ -53,6 +53,7 @@ orientation_degrees = 270
 directory = "/data"
 pre_trigger_frames = 2
 post_trigger_frames = 3
+recording_capacity = 2
 "#,
         12 + revision
     );

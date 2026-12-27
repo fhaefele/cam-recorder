@@ -320,7 +320,7 @@ impl Faults {
         (true, Vec::new())
     }
 
-    fn doubt_everything(&mut self, reason: String) {
+    pub(crate) fn doubt_everything(&mut self, reason: String) {
         self.everywhere.get_or_insert(reason);
     }
 

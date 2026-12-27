@@ -844,6 +844,8 @@ fn more_acquisitions_than_can_be_compared_raise_doubt() {
         let mut run = Run::start();
         run.record("one", End::Valid);
         for acquisition in 2..=acquisitions {
+            let next = json!({"next_acquisition_index": acquisition});
+            run.event("recovery-restarting", next);
             run.acquisition = acquisition;
             run.event("integrity-fault", correspondence(41));
         }
@@ -1448,9 +1450,10 @@ fn a_revision_has_the_same_settings_everywhere_in_the_log() {
         let second = events.rfind(|one| one["event"] == "startup").unwrap();
         second[key] = json!("ef".repeat(32));
         let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)], "{key}");
         assert_eq!(report.outcome(), Outcome::Inconsistent, "{key}");
         let error = &report.errors()[0];
-        assert!(error.contains("other settings for revision 0"), "{error}");
+        assert!(error.contains("has other settings"), "{error}");
     }
 }
 
