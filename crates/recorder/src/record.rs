@@ -4,6 +4,7 @@ mod budget;
 mod connected;
 mod live;
 mod log;
+mod preflight;
 mod readback;
 mod recovery;
 mod startup;
