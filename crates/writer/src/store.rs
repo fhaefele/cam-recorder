@@ -21,7 +21,7 @@ use crate::{
     CapturedImage, Failure, SessionRecord,
     content::{CameraContent, Content},
     probe::{Probe, Production, Step},
-    text::{MAX_ATTRIBUTE_BYTES, storable},
+    text::{MAX_ATTRIBUTE_BYTES, storable_cause},
     verify::verify,
     write,
 };
@@ -304,7 +304,7 @@ fn report(content: &Content) -> Publication {
             segment,
             path: String::new(),
             // The file may have only the beginning of it.
-            failure_cause: storable(cause, MAX_ATTRIBUTE_BYTES).into_owned(),
+            failure_cause: storable_cause(cause, MAX_ATTRIBUTE_BYTES).into_owned(),
             frame_counts: counts.collect(),
             camera_timing: cameras
                 .map(|camera| (id(camera), camera.timing.clone()))

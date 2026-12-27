@@ -4,7 +4,7 @@ use cam_recorder_events::{FrameIdSource, FrameSource, FrameStatus};
 use cam_recorder_segments::{DamageKind, Loss};
 use serde_json::{Value, json};
 
-use crate::text::storable;
+use crate::text::{storable, storable_cause};
 
 /// The most bytes of a list of texts that readers accept. All entries take as
 /// many bytes as the longest.
@@ -33,7 +33,7 @@ impl Losses {
         let mut width = 100;
         let mut losses = losses.peekable();
         while let Some(loss) = losses.peek() {
-            let loss = with_storable_description(loss);
+            let loss = with_storable_text(loss);
             let text = storable(&loss.to_string(), MAX_LOSS_BYTES).into_owned();
             let evidence = evidence(&loss);
             width = width
@@ -59,12 +59,18 @@ impl Losses {
     }
 }
 
-fn with_storable_description(loss: &Loss) -> Loss {
+fn with_storable_text(loss: &Loss) -> Loss {
     let mut loss = loss.clone();
-    if let Loss::Reported { damage, .. } = &mut loss
-        && let Some(description) = &mut damage.error_description
-    {
-        *description = storable(description, MAX_DESCRIPTION_BYTES).into_owned();
+    match &mut loss {
+        Loss::Reported { damage, .. } => {
+            if let Some(description) = &mut damage.error_description {
+                *description = storable(description, MAX_DESCRIPTION_BYTES).into_owned();
+            }
+        }
+        Loss::CaptureEnded { cause } => {
+            *cause = storable_cause(cause, MAX_LOSS_BYTES).into_owned();
+        }
+        _ => {}
     }
     loss
 }

@@ -26,6 +26,15 @@ pub(crate) fn storable(text: &str, limit: usize) -> Cow<'_, str> {
     text.into()
 }
 
+/// Why a capture ended early. Readers take a recording without a reason for
+/// one that did not end early.
+pub(crate) fn storable_cause(cause: &str, limit: usize) -> Cow<'_, str> {
+    if cause.trim().is_empty() {
+        return "unknown reason".into();
+    }
+    storable(cause, limit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

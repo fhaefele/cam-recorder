@@ -9,7 +9,7 @@ use cam_recorder_segments::{CameraFrames, Received, Segment, SegmentOutcome};
 use crate::{
     CapturedImage, Failure, SessionRecord,
     losses::Losses,
-    text::{MAX_ATTRIBUTE_BYTES, storable},
+    text::{MAX_ATTRIBUTE_BYTES, storable, storable_cause},
     timing::frame_timing,
 };
 
@@ -139,7 +139,7 @@ impl<'a> Content<'a> {
             outcome,
             losses: Losses::new(outcome.losses()),
             failure_cause: match outcome {
-                SegmentOutcome::Incomplete { cause, .. } => storable(cause, MAX_CAUSE_BYTES),
+                SegmentOutcome::Incomplete { cause, .. } => storable_cause(cause, MAX_CAUSE_BYTES),
                 SegmentOutcome::Valid | SegmentOutcome::Invalid { .. } => "".into(),
             },
             acknowledgement_failure: failure
