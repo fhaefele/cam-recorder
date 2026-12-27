@@ -1,5 +1,7 @@
 //! Who is in control, what state the cameras are in, and when recording is allowed.
 
+use std::sync::{Arc, Weak};
+
 use cam_recorder_config::{AppliedSession, RequestedSession, Session, TunedValues};
 use cam_recorder_events::{HostNanos, RejectionReason};
 use cam_recorder_model::CameraName;
@@ -90,6 +92,38 @@ struct Controller {
     lease: Lease,
 }
 
+// Only this state machine owns the strong reference. A copy of Tuning
+// must not keep an old tab in control when the original changes hands.
+#[derive(Debug, Default)]
+struct ControlPeriod(Arc<()>);
+
+impl Clone for ControlPeriod {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Who could edit Live when the web server took its snapshot.
+pub struct LiveControl {
+    period: Weak<()>,
+    lease: Option<Lease>,
+    leases: u64,
+}
+
+impl LiveControl {
+    /// The controller's lease while this snapshot is current. Keep it private
+    /// to the server and check it at the point of editing.
+    pub fn lease(&self) -> Option<Lease> {
+        self.lease.filter(|_| self.period.strong_count() != 0)
+    }
+
+    /// Names the current stretch without a controller, starting at zero.
+    /// A release always follows a fresh lease, even for the same tab.
+    pub fn unclaimed_epoch(&self) -> Option<u64> {
+        (self.lease.is_none() && self.period.strong_count() != 0).then_some(self.leases)
+    }
+}
+
 /// The state machine of Camera Tuning.
 ///
 /// It also is what allows recordings outside of tuning, because a camera that comes
@@ -113,6 +147,7 @@ pub struct Tuning {
     /// The settings that were tried in vain and why they cannot work.
     tried: Option<(RequestedSession, Conflict)>,
     controller: Option<Controller>,
+    control_period: ControlPeriod,
     leases: u64,
     actions: u64,
     version: u64,
@@ -156,6 +191,7 @@ impl Tuning {
             images: None,
             recovery: None,
             controller: None,
+            control_period: ControlPeriod::default(),
             leases: 0,
             actions: 0,
             version: 0,
@@ -204,6 +240,20 @@ impl Tuning {
     /// The ranges available to the operator for this camera group.
     pub fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// Revoked immediately on a claim, takeover, release or stop, even if
+    /// the web server cannot publish the new status yet.
+    pub fn live_control(&self) -> LiveControl {
+        LiveControl {
+            period: if self.stopping {
+                Weak::new()
+            } else {
+                Arc::downgrade(&self.control_period.0)
+            },
+            lease: self.controller.as_ref().map(|tab| tab.lease),
+            leases: self.leases,
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -326,6 +376,7 @@ impl Tuning {
         if other && !take_over {
             return Err(no(RefusalReason::OtherController));
         }
+        self.control_period = ControlPeriod::default();
         self.leases += 1;
         let lease = Lease {
             run: self.run,
@@ -356,6 +407,7 @@ impl Tuning {
 
     fn request(&mut self, client: &str, id: &str, request: &Request) -> Result<Option<Action>, No> {
         if *request == Request::Release {
+            self.control_period = ControlPeriod::default();
             self.controller = None;
             return Ok(None);
         }
@@ -937,6 +989,7 @@ impl Tuning {
     /// The recorder stops. From now on no recording may start and no command is accepted.
     /// Results of actions that still run can be reported, but need not be.
     pub fn stop(&mut self) {
+        self.control_period = ControlPeriod::default();
         self.stopping = true;
         self.version += 1;
         self.images = None;

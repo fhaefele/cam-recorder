@@ -21,7 +21,7 @@ use std::{
     collections::VecDeque,
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -30,7 +30,7 @@ use std::{
 use cam_recorder_config::LoadedSession;
 use cam_recorder_session_file::Export;
 use cam_recorder_tuning::{
-    Accepted, Action, LastingTask, Operation, OperationState, Refusal, Status, Tuning,
+    Accepted, Action, LastingTask, LiveControl, Operation, OperationState, Refusal, Status, Tuning,
 };
 use cam_recorder_web::{Method, Piece, Request, Response};
 use files::Work;
@@ -44,6 +44,7 @@ struct Message(protocol::Order, SyncSender<Receipt>);
 
 struct Snapshot {
     status: Status,
+    control: LiveControl,
     // Downloads share the settings of this revision, even if the disk is stuck.
     export: Arc<String>,
     // Preserve completion across intervening edits. Tuning itself answers retries.
@@ -54,12 +55,15 @@ type Published = Arc<Mutex<Arc<Snapshot>>>;
 
 #[derive(Clone)]
 pub struct Routes {
+    owner: Weak<()>,
     limits: Arc<serde_json::Value>,
     sender: SyncSender<Message>,
     published: Published,
 }
 
 pub struct Owner {
+    // Routes check this without keeping the owner alive.
+    _lifetime: Arc<()>,
     inbox: Receiver<Message>,
     files: files::Files,
     latest: Arc<Snapshot>,
@@ -79,16 +83,20 @@ pub fn connect(tuning: &Tuning, file: LoadedSession) -> io::Result<(Routes, Owne
     let (sender, inbox) = mpsc::sync_channel(CAPACITY);
     let latest = Arc::new(Snapshot {
         status: tuning.status(),
+        control: tuning.live_control(),
         export: Arc::new(Export::new(&tuning.current().applied).content),
         recent: VecDeque::new(),
     });
     let published = Arc::new(Mutex::new(latest.clone()));
+    let lifetime = Arc::new(());
     let routes = Routes {
+        owner: Arc::downgrade(&lifetime),
         limits: Arc::new(protocol::limits(tuning.limits())),
         sender,
         published: published.clone(),
     };
     let owner = Owner {
+        _lifetime: lifetime,
         inbox,
         files: files::Files::start(file)?,
         latest,
@@ -99,12 +107,59 @@ pub fn connect(tuning: &Tuning, file: LoadedSession) -> io::Result<(Routes, Owne
 }
 
 impl Routes {
+    /// Check under the Live edit lock, immediately before changing shared state.
+    /// Use the client, run and decimal lease number from when the edit was made.
+    /// Only edits made while nobody held control may instead send the decimal
+    /// `unclaimed_epoch` from that status. A controlled tab must never use it as
+    /// a fallback for a missing or expired lease.
+    ///
+    /// Contention or a delayed status update can temporarily refuse an edit.
+    /// A refusal must not be retried under a new lease or unclaimed epoch.
+    pub fn may_edit(
+        &self,
+        client: &str,
+        run: &str,
+        lease: Option<&str>,
+        unclaimed_epoch: Option<&str>,
+    ) -> bool {
+        if !protocol::valid_name(client) {
+            return false;
+        }
+        let Some(number) = lease.xor(unclaimed_epoch) else {
+            return false;
+        };
+        let Some((run, number)) = protocol::parse_counter(run, number) else {
+            return false;
+        };
+        let Ok(snapshot) = self.published.try_lock() else {
+            return false;
+        };
+        if self.owner.strong_count() == 0 || snapshot.status.version.run != run {
+            return false;
+        }
+        // The owner never waits for this lock. Its last published snapshot
+        // can still name an earlier controller after a successful takeover.
+        if lease.is_some() {
+            snapshot.status.controller.as_deref() == Some(client)
+                && snapshot
+                    .control
+                    .lease()
+                    .is_some_and(|held| held.number == number)
+        } else {
+            snapshot.control.unclaimed_epoch() == Some(number)
+        }
+    }
+
     /// None leaves the request for another route.
     pub fn answer(&self, request: &Request) -> Option<Response> {
         let response = match (request.path.as_str(), request.method) {
             ("/api/tuning", Method::Get) => {
                 let snapshot = self.published.lock().ok()?.clone();
-                let mut status = protocol::status(&snapshot.status, &self.limits);
+                let mut status = protocol::status(
+                    &snapshot.status,
+                    &self.limits,
+                    snapshot.control.unclaimed_epoch(),
+                );
                 if let (Some(client), Some(id)) =
                     (request.query.get("client"), request.query.get("id"))
                 {
@@ -212,6 +267,7 @@ impl Owner {
             };
             self.latest = Arc::new(Snapshot {
                 status,
+                control: tuning.live_control(),
                 export,
                 recent,
             });

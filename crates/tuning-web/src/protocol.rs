@@ -59,15 +59,23 @@ struct Counter {
 
 impl Counter {
     fn parse(&self) -> Option<(RunId, u64)> {
-        if self.run.len() != 32
-            || !self.run.bytes().all(|b| b.is_ascii_hexdigit())
-            || !self.number.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let bytes = u128::from_str_radix(&self.run, 16).ok()?.to_be_bytes();
-        Some((RunId::from_bytes(bytes), self.number.parse().ok()?))
+        parse_counter(&self.run, &self.number)
     }
+}
+
+pub(crate) fn parse_counter(run: &str, number: &str) -> Option<(RunId, u64)> {
+    if run.len() != 32
+        || !run.bytes().all(|b| b.is_ascii_hexdigit())
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let bytes = u128::from_str_radix(run, 16).ok()?.to_be_bytes();
+    Some((RunId::from_bytes(bytes), number.parse().ok()?))
+}
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
 }
 
 fn counter(run: RunId, number: u64) -> Value {
@@ -102,10 +110,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Order> {
         lease,
         request,
     }) = serde_json::from_slice(bytes).ok()?;
-    for name in [&client, &id] {
-        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
-            return None;
-        }
+    if !valid_name(&client) || !valid_name(&id) {
+        return None;
     }
     let (run, number) = version.parse()?;
     let version = Version { run, number };
@@ -277,7 +283,7 @@ fn suggestion(s: &Suggestion) -> Value {
     }
 }
 
-pub(crate) fn status(s: &Status, limits: &Value) -> Value {
+pub(crate) fn status(s: &Status, limits: &Value, unclaimed_epoch: Option<u64>) -> Value {
     let cameras = match &s.cameras {
         CameraState::Unverified(reason) => json!({"state": "Unverified", "message": reason}),
         CameraState::Previewing(camera) => {
@@ -292,6 +298,7 @@ pub(crate) fn status(s: &Status, limits: &Value) -> Value {
     };
     json!({
         "version": counter(s.version.run, s.version.number), "phase": format!("{:?}", s.phase),
+        "unclaimed_epoch": unclaimed_epoch.map(|epoch| epoch.to_string()),
         "limits": limits, "controller": s.controller, "cameras": cameras, "revision": s.revision,
         "applied": draft(&s.applied), "rounded": errors(&s.rounded),
         "draft": draft(&s.draft), "saved": draft(&s.saved), "file": file,
