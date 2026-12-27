@@ -574,18 +574,25 @@ impl<C: Cameras> Context<C> {
     /// Has a thread of its own, so that no image waits for a reading and no reading for
     /// an image.
     fn watch_pulses(&self, interval: Duration) {
-        let mut last: Option<Instant> = None;
+        let mut due: Option<Instant> = None;
         while !self.ending() && !self.has_failed() {
-            let rest = match last {
-                _ if self.pulses_since().is_none() => CHECK_INTERVAL,
-                Some(last) => interval.saturating_sub(last.elapsed()),
-                None => Duration::ZERO,
-            };
+            if self.pulses_since().is_none() {
+                thread::sleep(CHECK_INTERVAL);
+                continue;
+            }
+            let now = Instant::now();
+            let rest = due.map_or(Duration::ZERO, |due| due.saturating_duration_since(now));
             if !rest.is_zero() {
                 thread::sleep(rest.min(CHECK_INTERVAL));
                 continue;
             }
-            last = Some(Instant::now());
+            // Every wait takes a little too long. If that added up, the readings could stay
+            // at a few parts of a period, which the interval is chosen to avoid.
+            let next = due.unwrap_or(now).checked_add(interval);
+            due = match next.filter(|&next| next > now) {
+                None => now.checked_add(interval),
+                next => next,
+            };
             let began = MonotonicNanos::now();
             let count = self.cameras.pulse_count();
             self.send(FromCameras::Pulses(PulseReading {
@@ -593,6 +600,10 @@ impl<C: Cameras> Context<C> {
                 ended: MonotonicNanos::now(),
                 count,
             }));
+            if due.is_none() {
+                // The interval is longer than any recording.
+                return;
+            }
         }
     }
 
