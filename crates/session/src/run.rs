@@ -447,9 +447,24 @@ impl<S: EventSink> Session<S> {
         } else {
             None
         };
-        let problem = problem.map(|message| Problem {
-            kind: ErrorType::Hardware,
-            message: message.into(),
+        // A panic always forbids recovery. When the prior acquisition
+        // released the board safely, it failed while recording, not closing.
+        let panic_after_capture = !attempt
+            && end.exit == Exit::Reason(ExitReason::Panicked)
+            && !matches!(end.failure, Some(Failure::WrongMessage(_)))
+            && released(end.outputs, end.release.as_ref(), clean_up);
+        let problem = problem.map(|message| {
+            if panic_after_capture {
+                Problem {
+                    kind: ErrorType::Acquisition,
+                    message: "The camera process panicked during acquisition".into(),
+                }
+            } else {
+                Problem {
+                    kind: ErrorType::Hardware,
+                    message: message.into(),
+                }
+            }
         });
         if let Some(problem) = &problem {
             self.fail(problem.clone());
@@ -702,7 +717,6 @@ fn safe_release(
     release: Option<&ReleaseReport>,
     cleanup: Option<&CleanUpEnd>,
 ) -> bool {
-    let complete = |report: &ReleaseReport| report.outputs_are_safe() && report.released.is_ok();
     match exit {
         Exit::StillRunning
         | Exit::Reason(
@@ -712,11 +726,19 @@ fn safe_release(
             | ExitReason::OtherVersion
             | ExitReason::OutputsUnknown,
         ) => false,
-        _ if release.is_some() => outputs == Outputs::Safe && release.is_some_and(complete),
-        _ => {
-            outputs == Outputs::Unknown
-                && cleanup.is_some_and(|end| end.report.as_ref().is_ok_and(complete))
-        }
+        _ => released(outputs, release, cleanup),
+    }
+}
+
+fn released(
+    outputs: Outputs,
+    release: Option<&ReleaseReport>,
+    cleanup: Option<&CleanUpEnd>,
+) -> bool {
+    if let Some(report) = release {
+        outputs == Outputs::Safe && report.outputs_are_safe() && report.released.is_ok()
+    } else {
+        outputs == Outputs::Unknown && cleanup.is_some_and(CleanUpEnd::is_complete)
     }
 }
 
