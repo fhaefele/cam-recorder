@@ -303,7 +303,7 @@ fn a_missing_camera_does_not_leave_the_outputs_on() {
     let missing = vec!["synthetic-2".to_owned()];
     assert_eq!(
         recorder.next(),
-        FromCameras::Opened(Err(CameraError::CamerasMissing { missing }))
+        FromCameras::Opened(Err(CameraError::CamerasMissing { missing }.into()))
     );
     close(recorder);
     assert!(bench.board().is_safe());
@@ -358,7 +358,7 @@ fn an_opening_that_leaves_the_outputs_unknown_ends_the_process() {
     recorder.send(ToCameras::Open(request(2)));
     let messages = recorder.until_end();
     let error = CameraError::Failed("lost".to_owned());
-    assert_eq!(messages[0], FromCameras::Opened(Err(error)));
+    assert_eq!(messages[0], FromCameras::Opened(Err(error.into())));
     assert!(!closed(&messages).outputs_are_safe());
     assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
 }

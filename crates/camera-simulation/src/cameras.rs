@@ -14,7 +14,7 @@ use cam_recorder_camera_process::{
 };
 use cam_recorder_camera_protocol::{
     CameraCounters, CameraError, CameraFacts, CounterReading, Discovery, FailedImage, ImageStatus,
-    MonotonicNanos, OpenRequest, Opened, ReleaseReport, driver_buffers,
+    MonotonicNanos, OpenRefusal, OpenRequest, Opened, ReleaseReport, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::ImageShape;
@@ -69,6 +69,7 @@ impl CameraDriver for SimulatedDriver {
     fn open(self, request: &OpenRequest) -> Result<(SimulatedCameras, Opened), OpenFailure> {
         let untouched = |error| OpenFailure {
             error,
+            readback: None,
             released: None,
         };
         let hardware = Hardware::connect(self.script).map_err(untouched)?;
@@ -80,6 +81,7 @@ impl CameraDriver for SimulatedDriver {
         opened.map_err(|error| OpenFailure {
             // A failure after the effect leaves the board as it was found.
             released: is_open.then(|| Box::new(unknown(&error))),
+            readback: None,
             error,
         })?;
         // Before anything can fail, because an earlier process may have left them on.
@@ -90,6 +92,7 @@ impl CameraDriver for SimulatedDriver {
         if !missing.is_empty() {
             return Err(OpenFailure {
                 error: CameraError::CamerasMissing { missing },
+                readback: None,
                 released: Some(Box::new(safe)),
             });
         }
@@ -102,8 +105,9 @@ impl CameraDriver for SimulatedDriver {
                 let cameras = SimulatedCameras::new(hardware, &opened, cameras);
                 Ok((cameras, opened))
             }
-            Err(error) => Err(OpenFailure {
+            Err(OpenRefusal { error, readback }) => Err(OpenFailure {
                 error,
+                readback,
                 released: Some(Box::new(safe)),
             }),
         }
@@ -352,7 +356,7 @@ struct Arrived {
 fn set_up(
     script: &Script,
     request: &OpenRequest,
-) -> Result<(Opened, BTreeMap<CameraName, Camera>), CameraError> {
+) -> Result<(Opened, BTreeMap<CameraName, Camera>), OpenRefusal> {
     let mut applied = BTreeMap::new();
     let mut facts = BTreeMap::new();
     let mut cameras = BTreeMap::new();
@@ -373,6 +377,7 @@ fn set_up(
         };
         cameras.insert(name, simulated);
         let camera_facts = CameraFacts {
+            serial: camera.hardware_id.clone(),
             model: "simulated".to_owned(),
             connector,
             channel: connector - 1,
@@ -389,9 +394,15 @@ fn set_up(
         };
         applied.insert(camera.hardware_id.clone(), readback);
     }
-    let generator = cameras.keys().next().copied();
-    let opened = Opened {
-        board: inventory().board,
+    let generator = facts
+        .iter()
+        .min_by_key(|(_, facts)| &facts.serial)
+        .map(|(&name, _)| name);
+    let search = script.inventory.clone().unwrap_or_else(inventory);
+    let shapes: Vec<_> = cameras.values().map(|camera| camera.shape).collect();
+    let mut opened = Opened {
+        board: search.board,
+        board_hz: search.connection.map(|link| link.highest_rate_hz(&shapes)),
         applied: Readback {
             frame_rate_hz: request.hardware.frame_rate_hz,
             pulse_width_us: request.hardware.pulse_width_us,
@@ -401,6 +412,20 @@ fn set_up(
         generator: generator.ok_or_else(|| CameraError::failed("no camera was requested"))?,
         warnings: Vec::new(),
     };
+    if let Some((name, hz)) = script.acquisition_limit_hz
+        && let Some(camera) = opened.cameras.get_mut(&name)
+    {
+        camera.highest_acquisition_rate_hz = hz;
+        let exposure_us = opened.applied.cameras[&camera.serial]
+            .settings
+            .exposure_time_us;
+        if let Err(error) = camera
+            .limits(exposure_us)
+            .check(name, opened.applied.frame_rate_hz)
+        {
+            return Err(opened.refused(CameraError::failed(error)));
+        }
+    }
     Ok((opened, cameras))
 }
 

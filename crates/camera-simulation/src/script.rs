@@ -15,6 +15,9 @@ pub struct Script {
     /// Settings that read back with another value. A difference above
     /// [`TOLERANCE`](crate::TOLERANCE) is refused, as by real cameras.
     pub different_settings: Vec<DifferentSetting>,
+    /// A camera whose acquisition speed must be respected at open. By default
+    /// scripts can also simulate rates far above what the hardware can reach.
+    pub acquisition_limit_hz: Option<(CameraName, f64)>,
     pub incidents: Vec<Incident>,
     pub faults: Vec<PlannedFault>,
     /// Levels of the front input with their time since the start of the capture.
@@ -223,6 +226,7 @@ wire_struct!(Script {
     pace,
     absent,
     different_settings,
+    acquisition_limit_hz,
     incidents,
     faults,
     front_input,

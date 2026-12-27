@@ -113,6 +113,7 @@ fn is_started_as_a_camera_process() {
 fn opened() -> Opened {
     let synthetic = || "synthetic".to_owned();
     Opened {
+        board_hz: None,
         board: BoardFacts {
             serial: synthetic(),
             model: synthetic(),

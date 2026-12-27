@@ -12,8 +12,8 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureStart, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
-    LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading, ReadError,
-    ReleaseReport, StartCapture, StopCapture, SwitchError, Switched, ToCameras,
+    LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRefusal, OpenRequest, Opened, PulseReading,
+    ReadError, ReleaseReport, StartCapture, StopCapture, SwitchError, Switched, ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 use cam_recorder_model::CameraName;
@@ -286,17 +286,17 @@ impl<D: CameraDriver> Session<D> {
         self.shared.outputs.exit(reason)
     }
 
-    fn open(&mut self, request: &OpenRequest) -> Result<Opened, CameraError> {
+    fn open(&mut self, request: &OpenRequest) -> Result<Opened, OpenRefusal> {
         let driver = match mem::replace(&mut self.state, State::Released(None)) {
             State::Unopened(driver) => driver,
             other => {
                 self.state = other;
-                return Err(not_now("the cameras were opened before"));
+                return Err(not_now("the cameras were opened before").into());
             }
         };
         if let Err(error) = check(request) {
             self.state = State::Unopened(driver);
-            return Err(error);
+            return Err(error.into());
         }
         let outputs = &self.shared.outputs;
         outputs.opening();
@@ -316,11 +316,15 @@ impl<D: CameraDriver> Session<D> {
                 });
                 Ok(opened)
             }
-            Err(OpenFailure { error, released }) => {
+            Err(OpenFailure {
+                error,
+                released,
+                readback,
+            }) => {
                 let released = released.map(|report| *report);
                 outputs.not_opened(released.as_ref());
                 self.state = State::Released(released);
-                Err(error)
+                Err(OpenRefusal { error, readback })
             }
         }
     }

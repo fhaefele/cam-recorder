@@ -70,6 +70,45 @@ fn assert_cleaned_up(bench: &Bench, supervisor: &mut Supervisor) {
 }
 
 #[test]
+fn a_rate_refusal_preserves_the_measurements_and_requires_release() {
+    let bench = Bench::new();
+    let script = Script {
+        acquisition_limit_hz: Some((Camera1, 150.0)),
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    assert!(process.refusal().is_none());
+    process.open(request(2)).unwrap();
+    let Event::Opened(Err(error)) = next(&mut process).unwrap() else {
+        panic!("the excessive rate was accepted");
+    };
+    assert!(error.to_string().contains("camera1 cannot deliver 200 Hz"));
+    assert!(process.opened().is_none());
+    let refusal = process.refusal().unwrap();
+    assert_eq!(error, refusal.error);
+    let measurements = refusal.readback.as_ref().unwrap();
+    assert_eq!(measurements.applied.frame_rate_hz, 200.0);
+    assert_eq!(
+        measurements.cameras[&Camera1].highest_acquisition_rate_hz,
+        150.0
+    );
+    assert_eq!(measurements.cameras[&Camera2].serial, "synthetic-2");
+    assert_eq!(
+        measurements.applied.cameras["synthetic-2"]
+            .settings
+            .exposure_time_us,
+        301.0
+    );
+    assert!(measurements.board_hz.is_some());
+    let end = process.finish();
+    assert!(end.release.unwrap().outputs_are_safe());
+    assert_eq!(end.outputs, Outputs::Safe);
+    assert!(supervisor.settle().is_none());
+    assert!(!bench.board().has_begun(Step::StartTriggers));
+}
+
+#[test]
 fn a_session_with_two_pools_ends_as_asked() {
     let bench = Bench::new();
     let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
@@ -1402,7 +1441,7 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
     let valid = (0..10_u8).prop_map(move |kind| {
         let message = match kind {
             0 => FromCameras::PoolTaken { handover: 1 },
-            1 => FromCameras::Opened(Err(failed())),
+            1 => FromCameras::Opened(Err(failed().into())),
             2 => FromCameras::PoolReturned {
                 handover: Some(1),
                 result: Ok(()),

@@ -130,6 +130,7 @@ fn from_cameras() -> Vec<FromCameras> {
     vec![
         FromCameras::Opened(Ok(Opened {
             board: board(),
+            board_hz: Some(713.25),
             applied: Readback {
                 frame_rate_hz: 199.5,
                 pulse_width_us: 40.0,
@@ -144,6 +145,7 @@ fn from_cameras() -> Vec<FromCameras> {
             cameras: BTreeMap::from([(
                 CameraName::Camera2,
                 CameraFacts {
+                    serial: "left".to_owned(),
                     model: "synthetic".to_owned(),
                     connector: 3,
                     channel: 1,
@@ -159,7 +161,8 @@ fn from_cameras() -> Vec<FromCameras> {
         })),
         FromCameras::Opened(Err(CameraError::CamerasMissing {
             missing: vec!["left".to_owned(), "right".to_owned()],
-        })),
+        }
+        .into())),
         FromCameras::PoolTaken { handover: 32 },
         FromCameras::Started(Err(CameraError::UnsettledBaseline)),
         FromCameras::Started(Ok(CaptureStart {
@@ -445,7 +448,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (14, 2_447_540_114_590_129_661, 6_149_844_340_255_996_121),
+        (15, 17_423_838_062_580_960_477, 13_648_715_560_615_802_874),
         "{structure}"
     );
 }
