@@ -197,7 +197,8 @@ fn whole_session(process: &mut CameraProcess<'_>) -> Result<(), Failure> {
     Ok(())
 }
 
-const STEPS: [(Step, Operation); 9] = [
+/// The steps in which only the recorder notices a hang.
+const STEPS: [(Step, Operation); 7] = [
     (Step::Open, Operation::Open),
     (Step::StartAcquisition, Operation::Start),
     (Step::StartTriggers, Operation::Start),
@@ -209,23 +210,31 @@ const STEPS: [(Step, Operation); 9] = [
         Operation::DeliverGroup,
     ),
     (Step::RaiseAcknowledgement, Operation::RaiseAcknowledgement),
-    (Step::LowerAcknowledgement, Operation::LowerAcknowledgement),
-    (Step::StopTriggers, Operation::Stop),
     (Step::StopAcquisition, Operation::Stop),
     (Step::Close, Operation::Close),
 ];
+/// The camera process limits these itself.
+const SWITCHING_OFF: [(Step, Operation); 2] = [
+    (Step::LowerAcknowledgement, Operation::LowerAcknowledgement),
+    (Step::StopTriggers, Operation::Stop),
+];
 
 /// Runs a session for each step with this fault in it, all at the same time.
-fn with_fault_at_each_step(fault: Fault, check: fn(Operation, Option<Failure>, Exit)) {
-    let tests = STEPS.map(|(step, operation)| {
-        let fault = fault.clone();
+fn with_fault_at_each_step(
+    steps: impl IntoIterator<Item = (Step, Operation)>,
+    fault: Fault,
+    limits: &Limits,
+    check: fn(Operation, Option<Failure>, Exit),
+) {
+    let tests = steps.into_iter().map(|(step, operation)| {
+        let (fault, limits) = (fault.clone(), limits.clone());
         std::thread::spawn(move || {
             let bench = Bench::new();
             let script = Script {
                 faults: vec![PlannedFault::new(step, fault)],
                 ..bench.script()
             };
-            let mut supervisor = bench.supervisor(simulated(script), short_limits());
+            let mut supervisor = bench.supervisor(simulated(script), limits);
             let mut process = supervisor.start().unwrap();
             let failure = whole_session(&mut process).err();
             let id = process.id().to_string();
@@ -240,7 +249,7 @@ fn with_fault_at_each_step(fault: Fault, check: fn(Operation, Option<Failure>, E
             assert_cleaned_up(&bench, &mut supervisor);
         })
     });
-    for test in tests {
+    for test in tests.collect::<Vec<_>>() {
         test.join().unwrap();
     }
 }
@@ -248,15 +257,27 @@ fn with_fault_at_each_step(fault: Fault, check: fn(Operation, Option<Failure>, E
 /// Acceptance: a hanging call ends in a kill and an unknown state of the outputs.
 #[test]
 fn a_call_that_hangs_at_any_step_ends_in_a_kill() {
-    with_fault_at_each_step(Fault::Hang, |operation, failure, exit| {
+    let limits = short_limits();
+    with_fault_at_each_step(STEPS, Fault::Hang, &limits, |operation, failure, exit| {
         assert_eq!(failure, Some(Failure::TimedOut(operation)));
         assert_eq!(exit, Exit::Signal(9));
     });
 }
 
+/// It does not need the recorder for that.
+#[test]
+fn a_process_that_cannot_switch_an_output_off_says_so_at_its_end() {
+    let limits = long_limits();
+    with_fault_at_each_step(SWITCHING_OFF, Fault::Hang, &limits, |_, failure, exit| {
+        assert_eq!(failure, Some(Failure::Ended));
+        assert_eq!(exit, Exit::Reason(ExitReason::OutputsUnknown));
+    });
+}
+
 #[test]
 fn a_crash_at_any_step_is_reported() {
-    with_fault_at_each_step(Fault::Crash, |operation, failure, exit| {
+    let (steps, limits) = (STEPS.into_iter().chain(SWITCHING_OFF), short_limits());
+    with_fault_at_each_step(steps, Fault::Crash, &limits, |operation, failure, exit| {
         assert_eq!(failure, Some(Failure::Ended), "{operation:?}");
         assert_eq!(exit, Exit::Signal(6));
     });
@@ -414,6 +435,33 @@ fn the_cameras_end_themselves_if_the_recorder_hangs() {
     for (pulse, group) in (2..).zip(&others) {
         assert_group(group, pulse);
     }
+}
+
+/// Until the answer to the stop, the recorder does not know that the pulses are off.
+#[test]
+fn the_cameras_end_themselves_if_the_recorder_hangs_during_a_stop() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::StopAcquisition, Fault::Hang)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 40, START).unwrap();
+    group(&mut process).unwrap();
+    process.pulse_acknowledgement(FOREVER).unwrap();
+    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
+    process.stop_capture(STOP).unwrap();
+    bench.wait_for_board("the stop", |board| board.has_begun(Step::StopAcquisition));
+    // From here on the recorder does nothing.
+    let id = process.id().to_string();
+    eventually("the end of the camera process", || {
+        has_ended(&id).then_some(())
+    });
+    assert!(bench.board().is_safe());
+    // The call that hangs keeps it from its usual end.
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Reason(ExitReason::Hung));
 }
 
 #[test]

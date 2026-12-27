@@ -3,7 +3,6 @@ use std::{
     os::unix::net::UnixStream,
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering::Relaxed},
         mpsc::{Receiver, RecvTimeoutError},
     },
     time::Duration,
@@ -23,8 +22,6 @@ const ALIVE_INTERVAL: Duration = Duration::from_millis(500);
 pub struct Connection {
     socket: UnixStream,
     writing: Mutex<Writing>,
-    /// How many messages were read.
-    read: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +36,6 @@ impl Connection {
         Self {
             socket,
             writing: Mutex::new(Writing::BetweenMessages),
-            read: AtomicU64::new(0),
         }
     }
 
@@ -62,16 +58,11 @@ impl Connection {
         Ok(())
     }
 
-    pub fn count_message(&self) {
-        self.read.fetch_add(1, Relaxed);
-    }
-
-    /// Shows the camera process that the recorder lives and what it has read, until
-    /// `ended` is closed or nobody can hear it.
-    pub fn show_life(&self, ended: &Receiver<()>) {
+    /// Shows the camera process that the recorder lives and how many messages it has `read`,
+    /// until `ended` is closed or nobody can hear it.
+    pub fn show_life(&self, ended: &Receiver<()>, read: impl Fn() -> u64) {
         while ended.recv_timeout(ALIVE_INTERVAL) == Err(RecvTimeoutError::Timeout) {
-            let read = self.read.load(Relaxed);
-            let Ok(alive) = encode(ToCameras::Alive { read }) else {
+            let Ok(alive) = encode(ToCameras::Alive { read: read() }) else {
                 unreachable!("a number fits into a message");
             };
             if self.write(|socket| send_at_once(socket, &alive)).is_err() {
@@ -110,7 +101,7 @@ mod tests {
         let length = Duration::from_secs(7);
         let shown = &connection;
         thread::scope(|scope| {
-            scope.spawn(move || shown.show_life(&ended));
+            scope.spawn(move || shown.show_life(&ended, || 12));
             let message = encode(ToCameras::PulseAcknowledgement { length }).unwrap();
             let (first, second) = message.split_at(message.len() / 2);
             let sent = connection.write(|socket| {
@@ -122,7 +113,7 @@ mod tests {
             let mut reader = MessageReader::new();
             let mut next = || reader.read::<ToCameras>(&theirs).unwrap().unwrap();
             assert_eq!(next(), ToCameras::PulseAcknowledgement { length });
-            assert_eq!(next(), ToCameras::Alive { read: 0 });
+            assert_eq!(next(), ToCameras::Alive { read: 12 });
             drop(end);
         });
     }
