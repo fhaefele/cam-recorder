@@ -84,15 +84,24 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
         camera,
         after: Duration::ZERO,
     };
-    for (incidents, expected) in [
-        (vec![stray(Camera2)], missing),
+    let later = |camera| Incident::StrayImage {
+        camera,
+        after: Duration::from_millis(100),
+    };
+    let step = Step::ReadLinkErrors { camera: Camera1 };
+    let slow = PlannedFault::new(step, Fault::Slow(Duration::from_millis(250)));
+    for (incidents, faults, expected) in [
+        (vec![stray(Camera2)], vec![], missing),
         // Together they look like the first group.
-        (vec![stray(Camera1), stray(Camera2)], not_quiet),
-        (vec![Incident::ForeignPulses], not_quiet),
+        (vec![stray(Camera1), stray(Camera2)], vec![], not_quiet),
+        (vec![Incident::ForeignPulses], vec![], not_quiet),
+        // While the counters of the connections are read.
+        (vec![later(Camera1), later(Camera2)], vec![slow], not_quiet),
     ] {
         let bench = Bench::new();
         let mut recorder = Recorder::start(Script {
             incidents,
+            faults,
             ..bench.script()
         });
         let pool = recorder.capture(&request(2), 4, start);

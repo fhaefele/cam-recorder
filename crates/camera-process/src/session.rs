@@ -480,6 +480,11 @@ impl<C: Cameras> Open<C> {
         let Acquisition::Captured(capture) = &self.acquisition else {
             unreachable!("it was assigned just now");
         };
+        // This can take long, so it comes before the proof that no image arrives.
+        let cameras = self.layout.iter().flat_map(SlotLayout::shapes);
+        self.link_errors = cameras
+            .map(|(camera, _)| (camera, self.cameras.link_errors(camera)))
+            .collect();
         let limit = BASELINE_LIMIT.max(2 * request.quiet);
         let boundaries = capture.boundaries(limit);
         // It must not go on without somebody who takes the images.
@@ -491,10 +496,6 @@ impl<C: Cameras> Open<C> {
             let error = boundaries.failure().cloned();
             return Err(error.unwrap_or_else(|| CameraError::failed(arriving)));
         }
-        let cameras = self.layout.iter().flat_map(SlotLayout::shapes);
-        self.link_errors = cameras
-            .map(|(camera, _)| (camera, self.cameras.link_errors(camera)))
-            .collect();
         let still_on = |error: CameraError, off: Result<_, CameraError>| match off {
             Ok(_) => error,
             Err(off) => CameraError::failed(format_args!(
