@@ -37,7 +37,7 @@ use tuning::Tuning;
 /// | `startup` | cameras `Unopened`, `FrontGpio` or `Opening` | the same run and the same settings as before; cameras and windows that agree with them | cameras `Running` |
 /// | `tuning-unlocked` with explicit restarts | cameras `Running`, all recordings drained | | no acceptance until `tuning-locked` |
 /// | `tuning-restarting` | unlocked, cameras `Stopped`, no fault | low output, stopped triggers, no recordings outstanding | next acquisition, cameras `Unopened` |
-/// | `tuning-roi-context` with explicit restarts | tuning restart, cameras `FrontGpio` | the same cameras and window with a temporary rate | cameras `Running`, restore before Apply or Lock |
+/// | `tuning-roi-context` with explicit restarts | tuning restart, cameras `FrontGpio` | the same camera positions and recording settings, a temporary rate and the selected region at the origin | cameras `Running`, restore before Apply or Lock |
 /// | `configuration-applied` | before the new acquisition opens, or for legacy logs while running outside recovery | a later revision, the same cameras | |
 /// | `request` accepted | cameras `Running` | the running acquisition and settings, a new file in the directory of the others | |
 /// | `integrity-fault`, `frame-loss` observed, `shutdown-requested` for a fault | cameras not `Stopped` | | recovery `Fault`, cameras `Opening` unless already `Running` |

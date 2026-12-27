@@ -33,17 +33,20 @@ fn restart(run: &mut Recorder) {
 
 fn start(run: &mut Recorder) {
     run.emit("front-gpio-startup", json!({}));
-    run.emit_startup();
-    if let Some(applied) = run
+    let committed = run
         .events
         .iter()
         .rev()
-        .find(|line| line["event"] == "configuration-applied")
-        .cloned()
-    {
-        for field in ["requested_configuration", "configuration_sha256"] {
-            run.events.last_mut().unwrap()[field] = applied[field].clone();
-        }
+        .find(|line| line["event"] == "configuration-applied" || line["event"] == "startup")
+        .unwrap()
+        .clone();
+    run.emit_startup();
+    for field in [
+        "resolved_configuration",
+        "requested_configuration",
+        "configuration_sha256",
+    ] {
+        run.events.last_mut().unwrap()[field] = committed[field].clone();
     }
     run.emit("hardware-configuration", json!({}));
     run.emit("acknowledgement-startup", json!({}));
@@ -347,8 +350,15 @@ fn preview() -> Recorder {
     let mut run = unlocked();
     restart(&mut run);
     run.emit("front-gpio-startup", json!({}));
-    let mut temporary = run.last("startup")["resolved_configuration"].clone();
-    temporary["hardware"] = json!({"frame_rate_hz": 25.0});
+    let at = run.place("startup");
+    let committed = &mut run.events[at]["resolved_configuration"];
+    committed["hardware"] = json!({"frame_rate_hz": 100.0});
+    committed["camera1"]["roi"] = json!([16, 8, 320, 240]);
+    committed["camera2"]["roi"] = json!([32, 16, 640, 480]);
+    committed["recording"]["recording_capacity"] = json!(2);
+    committed["recording"]["filename"] = json!("clip");
+    let mut temporary = committed.clone();
+    temporary["hardware"]["frame_rate_hz"] = json!(25.0);
     temporary["camera1"]["roi"] = json!([0, 0, 1920, 1080]);
     run.emit(
         "tuning-roi-context",
@@ -413,6 +423,54 @@ fn roi_context_is_a_temporary_startup_and_never_supplies_lock_history() {
     let stop = run.place("acquisition-stopped");
     run.events[stop]["trigger_eligible"] = json!(true);
     verify(&run.events, None);
+}
+
+#[test]
+fn a_preview_preserves_the_camera_positions_and_all_recording_settings() {
+    let run = preview().stop();
+    let at = run.place("tuning-roi-context");
+    let mut lines = run.events.clone();
+    let temporary = &mut lines[at]["temporary_configuration"];
+    // Swap entire sections so even the target ID and its rectangle agree.
+    let left = temporary["camera1"].clone();
+    temporary["camera1"] = temporary["camera2"].clone();
+    temporary["camera2"] = left;
+    verify(&lines, None);
+
+    for (field, wrong) in [
+        ("recording_capacity", json!(1)),
+        ("filename", json!("other")),
+    ] {
+        let mut lines = run.events.clone();
+        lines[at]["temporary_configuration"]["recording"][field] = wrong;
+        verify(&lines, None);
+    }
+}
+
+#[test]
+fn only_the_selected_camera_must_have_a_valid_region_at_the_sensor_origin() {
+    let run = preview().stop();
+    let at = run.place("tuning-roi-context");
+    let mut lines = run.events.clone();
+    lines[at]["camera_id"] = json!("SYN-RIGHT");
+    verify(&lines, None);
+    lines[at]["temporary_configuration"]["camera2"]["roi"] = json!([0, 0, 1280, 960]);
+    verify(&lines, Some(Outcome::Ok));
+
+    for wrong in [
+        json!([1, 0, 320, 240]),
+        json!([0, 1, 320, 240]),
+        json!([0, 0, 0, 240]),
+        json!([0, 0, 320, 0]),
+        json!([0, 0, 320]),
+        json!([0, 0, 320, 1.5]),
+        json!([0, 0, 320, u64::MAX]),
+        Value::Null,
+    ] {
+        let mut lines = run.events.clone();
+        lines[at]["temporary_configuration"]["camera1"]["roi"] = wrong;
+        verify(&lines, None);
+    }
 }
 
 #[test]

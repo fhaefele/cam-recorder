@@ -6,6 +6,7 @@ use crate::{
     AcquisitionStopped, ConfigurationApplied, Startup, TuningLocked, TuningRestarting,
     TuningRoiContext,
 };
+use cam_recorder_model::{CameraName, ReadoutRegion};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -14,7 +15,7 @@ pub(super) struct Tuning {
     phase: Phase,
     /// Compare the next startup with the last announced settings, including
     /// on Lock when the revision does not change. Retain no settings trees.
-    snapshot: Option<[u8; 32]>,
+    snapshot: Option<Snapshot>,
     /// A release counts once per recording, after a result.
     pub released: usize,
     clean_stop: bool,
@@ -112,8 +113,17 @@ impl Run {
             committed.frames.contains_key(&context.camera_id)
                 && Settings::read(temporary).as_ref() == Some(committed)
         });
+        let same_recording = self
+            .tuning
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.preview_base == preview_base(temporary));
         agree(
-            same_group && rate.is_some_and(|hz| hz > 0.0 && (1e9 / hz).is_finite()),
+            same_group
+                && same_recording
+                && selected_region(context)
+                    .is_some_and(|region| region.x() == 0 && region.y() == 0)
+                && rate.is_some_and(|hz| hz > 0.0 && (1e9 / hz).is_finite()),
             Conflict::Settings,
         )?;
         self.tuning.phase = Phase::Started(Restart::RoiContext);
@@ -302,14 +312,51 @@ impl Tuning {
     }
 }
 
+/// Only the sensor origin and the shape can be checked here. The camera
+/// reports its maximum size to the recorder, outside this event.
+fn selected_region(context: &TuningRoiContext) -> Option<ReadoutRegion> {
+    let selected = CameraName::ALL
+        .into_iter()
+        .filter_map(|name| context.temporary_configuration.get(name.as_str()))
+        .find(|camera| {
+            camera.get("hardware_id").and_then(Value::as_str) == Some(context.camera_id.as_str())
+        })?;
+    let [x, y, width, height] = selected.get("roi")?.as_array()?.as_slice() else {
+        return None;
+    };
+    ReadoutRegion::new(x.as_u64()?, y.as_u64()?, width.as_u64()?, height.as_u64()?).ok()
+}
+
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    full: [u8; 32],
+    preview_base: [u8; 32],
+}
+
+/// Keep the position of every camera, including gaps, and all recording
+/// settings. Temporary readout parameters and the frame rate can differ.
+fn preview_base(resolved: &Map<String, Value>) -> [u8; 32] {
+    let positions = CameraName::ALL.map(|name| {
+        resolved
+            .get(name.as_str())
+            .map(|camera| (name.as_str(), camera.get("hardware_id")))
+    });
+    let facts = (positions, resolved.get("recording"));
+    let bytes = serde_json::to_vec(&facts).expect("JSON values serialize");
+    Sha256::digest(bytes).into()
+}
+
 /// A stable representation of just the values common to both event types.
 fn snapshot(
     path: &str,
     digest: &str,
     resolved: &Map<String, Value>,
     requested: &Map<String, Value>,
-) -> [u8; 32] {
+) -> Snapshot {
     let facts = (path, digest, resolved, requested);
     let bytes = serde_json::to_vec(&facts).expect("strings and JSON values serialize");
-    Sha256::digest(bytes).into()
+    Snapshot {
+        full: Sha256::digest(bytes).into(),
+        preview_base: preview_base(resolved),
+    }
 }
