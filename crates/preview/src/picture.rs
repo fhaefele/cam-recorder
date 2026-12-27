@@ -87,21 +87,17 @@ impl Excerpt {
         self.samples.len()
     }
 
-    pub(crate) fn picture(&self, settings: &Settings) -> Picture {
+    pub(crate) fn picture(&self, settings: &Settings, whole: bool) -> Picture {
         let region = self.region;
         let image = Image {
             width: region.width.div_ceil(self.step),
             height: region.height.div_ceil(self.step),
             samples: Samples::Eight(&self.samples),
         };
-        let mut histogram = [0; 256];
-        for &sample in &self.samples {
-            histogram[usize::from(sample)] += 1;
-        }
         Picture {
             region,
             step: self.step,
-            histogram,
+            analysis: whole.then(|| Analysis::of(&self.samples, image.width)),
             file: png(&image, settings, Reduction::None),
         }
     }
@@ -110,14 +106,113 @@ impl Excerpt {
 pub(crate) struct Picture {
     pub(crate) region: Region,
     pub(crate) step: usize,
-    /// Of the samples before any display setting.
-    pub(crate) histogram: [u32; 256],
+    pub(crate) analysis: Option<Analysis>,
     pub(crate) file: Vec<u8>,
+}
+
+/// Measured on the reduced whole image before any display adjustments, even
+/// when the browser shows a native crop.
+pub(crate) struct Analysis {
+    pub(crate) histogram: [u32; 256],
+    pub(crate) auto_clahe: Option<Clahe>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Clahe {
+    clip_limit: u8,
+    tile_grid_size: u16,
+}
+
+impl Analysis {
+    fn of(pixels: &[u8], width: usize) -> Self {
+        // Use the smallest stride that brings the area down to about
+        // 512 × 512 samples. No second image or gradient buffer is needed.
+        let stride = ((pixels.len() - 1) / (512 * 512)).isqrt() + 1;
+        let mut histogram = [0; 256];
+        let mut probes = 0_u32;
+        let mut edges = 0;
+        let mut noise = 0;
+        let down = width * stride;
+        let height = pixels.len() / width;
+        for (r, y) in (0..height).step_by(stride).enumerate() {
+            let row = y * width;
+            let probe_row = y + 2 * stride < height && r.is_multiple_of(2);
+            for (c, x) in (0..width).step_by(stride).enumerate() {
+                let i = row + x;
+                let level = pixels[i];
+                histogram[usize::from(level)] += 1;
+                if probe_row && x + 2 * stride < width && c.is_multiple_of(2) {
+                    // Sharp changes warrant more contrast. Gentle variations
+                    // in the shadows are more likely to be sensor noise.
+                    let difference = |offset| level.abs_diff(pixels[i + offset]);
+                    let across = difference(stride).max(difference(2 * stride));
+                    let below = difference(down).max(difference(2 * down));
+                    let change = across.max(below);
+                    probes += 1;
+                    edges += u32::from(change >= 24);
+                    noise += u32::from(level < 64 && (2..=8).contains(&change));
+                }
+            }
+        }
+        let varied = histogram.iter().filter(|&&count| count > 0).count() > 1;
+        let auto_clahe = (varied && probes > 0).then(|| {
+            let fraction = |count: u32| f64::from(count) / f64::from(probes);
+            let density = (20.0 * fraction(edges)).min(1.0);
+            let noise = (10.0 * fraction(noise)).min(1.0);
+            let detail = density / (1.0 + noise);
+            let side = (4.0 - 2.0 * detail + 2.0 * noise).round_ties_even() as usize * 8;
+            // Nearest power of two on a logarithmic scale. The boundary
+            // between grids g and 2g is sqrt(2) * g.
+            let tile_grid_size = [8_u16, 16, 32, 64, 128]
+                .into_iter()
+                .find(|&grid| pixels.len() <= 2 * (usize::from(grid) * side).pow(2))
+                .unwrap_or(256);
+            Clahe {
+                clip_limit: (3.0 + 13.0 * detail).round_ties_even() as u8,
+                tile_grid_size,
+            }
+        });
+        Self {
+            histogram,
+            auto_clahe,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_contrast_distinguishes_edges_from_noise_in_shadows() {
+        // Alternating columns put the same change at every probe.
+        let stripes = |low, high| {
+            let pixels = [low, high].repeat(512 * 256);
+            let choice = Analysis::of(&pixels, 512).auto_clahe.unwrap();
+            (choice.clip_limit, choice.tile_grid_size)
+        };
+        assert_eq!(stripes(16, 40), (16, 32));
+        assert_eq!(stripes(16, 20), (3, 8));
+        assert_eq!(stripes(100, 104), (3, 16));
+    }
+
+    #[test]
+    fn automatic_contrast_needs_a_varied_sample_with_room_for_neighbours() {
+        assert!(Analysis::of(&[30; 9], 3).auto_clahe.is_none());
+        assert!(
+            Analysis::of(&[0, 100, 0, 100, 0, 100], 2)
+                .auto_clahe
+                .is_none()
+        );
+        // Just beyond the analysis budget the stride becomes two. All odd
+        // columns differ, but neither automatic control should see them.
+        let pixels: Vec<_> = (0..513 * 513).map(|i| (i % 513 % 2) as u8).collect();
+        let sample = Analysis::of(&pixels, 513);
+        assert_eq!(sample.histogram[0], 257 * 257);
+        assert_eq!(sample.histogram[1], 0);
+        assert!(sample.auto_clahe.is_none());
+    }
 
     #[test]
     fn a_picture_is_never_larger_than_wanted() {

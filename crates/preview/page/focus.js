@@ -1,0 +1,290 @@
+// One focus measurement shared by the live pages. Only the box moves while
+// dragging. The recorder gets the final region in the stored image.
+
+const MIN_SIDE = 8;
+const $ = id => document.getElementById(id);
+const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
+const value = n => Number.isFinite(n) ? String(Number(n.toPrecision(5))) : '—';
+const quality = {
+  reliable: 'Reliable',
+  dark: 'Too dark',
+  clipped: 'Clipped highlights',
+  'low-detail': 'Too little detail',
+  noisy: 'Too noisy',
+};
+
+function initial(card) {
+  const {width, height} = card.camera;
+  const [x, y, w, h] = card.isNative ? card.visiblePart(1) : [0, 0, width, height];
+  const side = clamp(Math.floor(Math.min(w, h) / 2), MIN_SIDE, 512);
+  return [
+    clamp(x + Math.floor((w - side) / 2), 0, width - side),
+    clamp(y + Math.floor((h - side) / 2), 0, height - side), side, side,
+  ];
+}
+
+/** Turn a stored rectangle the same way as the image. */
+function upright({width, height, turn_clockwise: turn}, [x, y, w, h]) {
+  const right = width - x - w;
+  const bottom = height - y - h;
+  return {
+    0: [x, y, w, h],
+    90: [bottom, x, h, w],
+    180: [right, bottom, w, h],
+    270: [y, right, h, w],
+  }[turn];
+}
+
+/** Move a whole interval or either of its ends in upright pixels. */
+function adjust(start, length, limit, delta, edge) {
+  const end = start + length;
+  if (edge < 0) {
+    const moved = clamp(start + delta, 0, end - MIN_SIDE);
+    return [moved, end - moved];
+  }
+  if (edge > 0) return [start, clamp(length + delta, MIN_SIDE, limit - start)];
+  return [clamp(start + delta, 0, limit - length), length];
+}
+
+function move(card, region, corner, dx, dy) {
+  const [x, y, w, h] = upright(card.camera, region);
+  const horizontal = corner.endsWith('w') ? -1 : corner.endsWith('e') ? 1 : 0;
+  const vertical = corner.startsWith('n') ? -1 : corner.startsWith('s') ? 1 : 0;
+  const [left, width] = adjust(x, w, card.width, dx, horizontal);
+  const [top, height] = adjust(y, h, card.height, dy, vertical);
+  return card.stored([left, top, width, height]);
+}
+
+export class FocusPanel {
+  constructor(stage, send) {
+    this.stage = stage;
+    this.send = send;
+    this.boxes = new Map();
+    this.panel = $('focus');
+    this.enable = $('focus-enabled');
+    this.reset = $('focus-reset');
+    this.problem = $('focus-problem');
+    this.enable.addEventListener('change', () => {
+      this.change(this.enable.checked ? this.preferred() : null);
+    });
+    this.reset.addEventListener('click', () => this.change(this.active.region, true));
+
+    const box = document.createElement('div');
+    box.className = 'focus-box';
+    box.tabIndex = 0;
+    box.ariaLabel = 'Focus region. Arrow keys move, Shift and arrow keys resize.';
+    for (const corner of ['nw', 'ne', 'sw', 'se']) {
+      const handle = document.createElement('span');
+      handle.dataset.corner = corner;
+      box.append(handle);
+    }
+    this.box = box;
+    box.addEventListener('pointerdown', event => this.start(event));
+    box.addEventListener('pointermove', event => this.move(event));
+    box.addEventListener('pointerup', event => this.end(event));
+    box.addEventListener('lostpointercapture', event => this.cancel(event));
+    box.addEventListener('click', event => event.stopPropagation());
+    box.addEventListener('keydown', event => this.key(event));
+  }
+
+  update({generation, version, focus}) {
+    if (this.generation !== generation) {
+      this.generation = generation;
+      this.version = 0;
+      this.boxes.clear();
+      this.card = this.pending = this.active = null;
+      this.problem.textContent = '';
+      this.stopDrag();
+    }
+    this.accept(version, focus);
+  }
+
+  /** A delayed POST reply must never replace a newer live state. */
+  accept(version, focus) {
+    if (!focus || version < this.version) return;
+    this.version = version;
+    const {revision, camera, region} = focus;
+    if (this.active?.revision === revision) return;
+    this.stopDrag();
+    const box = region && [region.x, region.y, region.width, region.height];
+    this.active = {revision, camera, region: box};
+    if (box) this.boxes.set(camera, box);
+  }
+
+  preferred() {
+    return this.boxes.get(this.stage.selected) ?? initial(this.card);
+  }
+
+  get target() {
+    return this.pending ?? this.active;
+  }
+
+  select(reason) {
+    this.reason = reason;
+    if (reason) this.stopDrag();
+    const card = this.stage.selectedCard;
+    if (card !== this.card) {
+      const follow = this.target?.region && this.target.camera === this.card?.camera.name;
+      this.card = card;
+      this.stopDrag();
+      this.problem.textContent = '';
+      if (follow && !this.panel.hidden && !reason && this.canMeasure()) {
+        this.change(this.preferred());
+      }
+    }
+    this.render();
+  }
+
+  canMeasure() {
+    return this.card && Math.min(this.card.width, this.card.height) >= MIN_SIDE;
+  }
+
+  change(region, reset = false) {
+    const camera = this.stage.selected;
+    this.pending = {camera, region, reset};
+    this.problem.textContent = '';
+    this.render();
+    if (!this.sending) this.sendChanges();
+  }
+
+  /** Coalesce repeated keys. Never retry a stale edit on another tab's region. */
+  async sendChanges() {
+    this.sending = true;
+    while (this.pending) {
+      const change = this.pending;
+      const {camera, region, reset} = change;
+      const {generation} = this;
+      try {
+        const {version, focus} = await this.send({
+          revision: this.active.revision, camera, enabled: Boolean(region), reset,
+          ...(region && {region: region.join()}),
+        });
+        if (this.generation !== generation) continue;
+        if (!focus) throw Error('the answer is incomplete');
+        this.accept(version, focus);
+        if (focus.revision !== this.active.revision) throw Error('another viewer changed focus');
+        if (this.pending === change) this.pending = null;
+      } catch (error) {
+        if (this.generation !== generation) continue;
+        this.problem.textContent = `Focus change failed. ${error.message}`;
+        this.pending = null;
+      }
+    }
+    this.sending = false;
+    this.render();
+  }
+
+  render() {
+    const camera = this.stage.selected;
+    const target = this.target;
+    const selected = target?.camera === camera && target?.region;
+    const region = this.drag?.region ?? selected;
+    const changed = region !== this.region || this.step !== this.card?.step;
+    this.region = region;
+    this.step = this.card?.step;
+    if (this.panel.hidden || !this.region || !this.card || this.card.canvas.hidden) {
+      this.stopDrag();
+      this.box.remove();
+    } else if (changed || this.box.parentNode !== this.card.view) {
+      if (this.box.parentNode !== this.card.view) this.card.view.append(this.box);
+      this.place();
+    }
+    if (this.panel.hidden) return;
+    $('focus-camera').textContent = camera ?? '';
+    this.enable.checked = Boolean(selected);
+    this.enable.disabled = Boolean(this.pending || !this.active || this.reason || !this.canMeasure());
+    this.reset.disabled = this.enable.disabled || !selected;
+    const other = target?.camera;
+    const status = $('focus-state');
+    const text = this.reason ?? (!this.canMeasure() ? 'Needs at least 8 × 8 pixels'
+      : this.pending ? 'Applying…' : !selected && other ? `Measuring ${other}` : '');
+    if (status.textContent !== text) status.textContent = text;
+    const [x, y, w, h] = this.region || [];
+    $('focus-region').textContent = this.region ? `${w} × ${h} at (${x}, ${y})` : '';
+
+    // The sample belongs to the image on this card, never to the last POST.
+    const card = this.card;
+    const fresh = selected && !this.pending && !this.drag && !this.reason && !card.isMissing
+      && !card.element.hasAttribute('data-stale') && card.focus?.revision === this.active.revision;
+    const sample = fresh ? card.focus : null;
+    const score = sample?.score;
+    const peak = sample?.peak;
+    $('focus-score').textContent = value(score);
+    $('focus-peak').textContent = value(peak);
+    $('focus-ratio').textContent = Number.isFinite(score) && peak > 0
+      ? `${clamp(100 * score / peak, 0, 100).toFixed(1)}%` : '—';
+    $('focus-age').textContent = sample ? `${Math.round(performance.now() - card.taken)} ms` : '—';
+    $('focus-quality').textContent = sample ? quality[sample.quality] ?? 'Unknown quality'
+      : selected && !this.reason ? 'Waiting for a fresh sample' : '';
+    $('focus-quality').toggleAttribute('data-warning', Boolean(sample && sample.quality !== 'reliable'));
+  }
+
+  /** Match the contained bitmap in Fit and the scrolling canvas at 1:1. */
+  place() {
+    if (!this.box.isConnected) return;
+    const {view, canvas, camera, width, height} = this.card;
+    const frame = view.getBoundingClientRect();
+    const rect = canvas.getBoundingClientRect();
+    const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+    const w = canvas.width * scale;
+    const h = canvas.height * scale;
+    const left = rect.left - frame.left + view.scrollLeft + (rect.width - w) / 2;
+    const top = rect.top - frame.top + view.scrollTop + (rect.height - h) / 2;
+    const [x, y, columns, rows] = upright(camera, this.region);
+    this.sx = w / width;
+    this.sy = h / height;
+    Object.assign(this.box.style, {
+      left: `${left + x * this.sx}px`, top: `${top + y * this.sy}px`,
+      width: `${columns * this.sx}px`, height: `${rows * this.sy}px`,
+    });
+  }
+
+  start(event) {
+    event.stopPropagation();
+    if (event.button !== 0 || this.drag || this.pending || this.reason || !this.sx || !this.sy) return;
+    this.box.focus({preventScroll: true});
+    this.box.setPointerCapture(event.pointerId);
+    this.drag = {event, original: this.region, region: this.region};
+    this.render();
+  }
+
+  move(event) {
+    if (event.pointerId !== this.drag?.event.pointerId) return;
+    const {event: start, original} = this.drag;
+    const dx = Math.round((event.clientX - start.clientX) / this.sx);
+    const dy = Math.round((event.clientY - start.clientY) / this.sy);
+    this.drag.region = move(this.card, original, start.target.dataset.corner ?? '', dx, dy);
+    this.render();
+  }
+
+  end(event) {
+    if (event.pointerId !== this.drag?.event.pointerId) return;
+    this.move(event);
+    const {original, region} = this.drag;
+    this.stopDrag();
+    if (region.join() !== original.join()) this.change(region);
+    else this.render();
+  }
+
+  stopDrag() {
+    if (!this.drag) return;
+    const {event} = this.drag;
+    this.drag = null;
+    if (this.box.hasPointerCapture(event.pointerId)) this.box.releasePointerCapture(event.pointerId);
+  }
+
+  cancel(event) {
+    if (event.pointerId !== this.drag?.event.pointerId) return;
+    this.stopDrag();
+    this.render();
+  }
+
+  key(event) {
+    const direction = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[event.key];
+    if (!direction || this.drag || this.reason) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const region = move(this.card, this.region, event.shiftKey ? 'se' : '', ...direction);
+    if (region.join() !== this.region.join()) this.change(region);
+  }
+}

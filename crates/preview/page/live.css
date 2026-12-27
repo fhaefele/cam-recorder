@@ -22,6 +22,12 @@ body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 .panel output { min-width: 18px; text-align: right; }
 .panel select { padding: 4px 6px; }
 #histogram { width: 100%; height: 48px; background: var(--soft); }
+#display-settings .clip {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) 56px;
+  gap: 8px; align-items: center; color: var(--muted);
+}
+#display-settings .clip input { min-width: 0; }
+#display-settings .clip input[type="number"] { padding: 4px; color: var(--text); }
 #display-problem { color: var(--problem); }
 #reset-display { margin: 4px 0 12px; }
 
@@ -41,3 +47,24 @@ body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 @media (max-width: 800px) {
   body { grid-template-rows: auto minmax(0, 1fr); }
 }
+
+#focus-values { display: grid; grid-template-columns: repeat(2, 1fr); gap: 2px 12px; }
+#focus-values dt { margin: 0; }
+#focus-values dt:nth-of-type(2) { grid-area: 1 / 2; }
+#focus-values dt:nth-of-type(4) { grid-area: 3 / 2; }
+#focus-values dd { font-size: 16px; }
+#focus-quality[data-warning] { color: var(--warning); }
+#focus-problem { color: var(--problem); }
+
+.view { position: relative; }
+.focus-box {
+  position: absolute;
+  box-shadow: inset 0 0 0 2px #69e8cb, inset 0 0 0 3px #000b;
+  touch-action: none; cursor: move;
+}
+.focus-box:focus-visible { outline: 2px solid white; }
+.focus-box span { position: absolute; width: min(12px, 30%); height: min(12px, 30%); background: #69e8cb; }
+.focus-box [data-corner="nw"] { top: 0; left: 0; cursor: nwse-resize; }
+.focus-box [data-corner="se"] { bottom: 0; right: 0; cursor: nwse-resize; }
+.focus-box [data-corner="ne"] { top: 0; right: 0; cursor: nesw-resize; }
+.focus-box [data-corner="sw"] { bottom: 0; left: 0; cursor: nesw-resize; }

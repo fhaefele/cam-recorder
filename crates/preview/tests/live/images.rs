@@ -113,6 +113,12 @@ fn display_settings_hold_for_all_pages_and_one_camera() {
         let (header, files) = page.images();
         assert_eq!(decode(&files[1], 1).samples[0], 255);
         assert!(header["cameras"][0].get("histogram").is_none());
+        assert!(header["cameras"][0].get("auto_clahe").is_none());
+        // One of the 31 rows of probes crosses the change in brightness.
+        assert_eq!(
+            header["cameras"][1]["auto_clahe"],
+            json!({"clipLimit": 11, "tileGridSize": 8})
+        );
         let histogram = &header["cameras"][1]["histogram"];
         assert_eq!(
             (&histogram[255], &histogram[100]),
@@ -142,6 +148,7 @@ fn display_settings_hold_for_all_pages_and_one_camera() {
         assert_eq!(colours[3 * 64 * 40..][..3], [100, 100, 100]);
         // The histogram is that of the image without the settings.
         assert_eq!(header["cameras"][1]["histogram"][255], 2048);
+        assert_eq!(header["cameras"][1]["auto_clahe"]["clipLimit"], 11);
     }
 }
 

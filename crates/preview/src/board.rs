@@ -8,7 +8,7 @@ use crate::{
     configuration::{Configuration, Generation},
     focus::live::{Comparisons, Report, Sample, Selection},
     limits::Counted,
-    picture::Region,
+    picture::{Analysis, Region},
     status::{Outcome, Reports, Status},
 };
 use cam_recorder_display::Settings;
@@ -45,7 +45,7 @@ pub(crate) struct Frame {
 pub(crate) struct Sent {
     pub(crate) region: Region,
     pub(crate) step: usize,
-    pub(crate) histogram: [u32; 256],
+    pub(crate) analysis: Option<Analysis>,
     pub(crate) file: Arc<Counted>,
 }
 
@@ -580,7 +580,7 @@ mod tests {
         Sent {
             region: crop(1).region,
             step: 1,
-            histogram: [0; 256],
+            analysis: None,
             file: Arc::new(crate::limits::Memory::new(9).count(Vec::new())),
         }
     }

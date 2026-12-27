@@ -18,7 +18,8 @@
 //! `client` is a random name of the page. `seen` and `version` are the numbers
 //! of the last answer. `crop` is `camera1:x,y,width,height` in sensor pixels of
 //! the image that is not turned. That camera is then shown pixel by pixel.
-//! `histogram` names a camera.
+//! `histogram` names a camera for the source histogram and, when there is
+//! enough variation, an automatic CLAHE recommendation.
 //!
 //! Enabling focus takes `x,y,width,height` relative to the stored readout.
 //! Omit the region when disabling. Send the revision from the current state
@@ -35,7 +36,7 @@ use crate::{
     image_thread::{ImageThread, MAX_CROP_PIXELS},
     limits::Memory,
     page,
-    picture::Region,
+    picture::{Clahe, Region},
 };
 use cam_recorder_display::Settings as Display;
 use cam_recorder_web::{Method, Piece, Query, Request, Response, packet};
@@ -167,13 +168,15 @@ impl Routes {
                 };
                 let file: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::clone(&sent.file) as _;
                 files.push(Piece::Shared(file));
+                let analysis = whole.analysis.as_ref().filter(|_| histogram == Some(name));
                 cameras.push(ImageDocument {
                     name: name.as_str(),
                     image: files.len() - 1,
                     age_ms: age.as_secs_f64() * 1000.0,
                     region: sent.region,
                     step: sent.step,
-                    histogram: (histogram == Some(name)).then_some(&whole.histogram[..]),
+                    histogram: analysis.map(|source| &source.histogram[..]),
+                    auto_clahe: analysis.and_then(|source| source.auto_clahe),
                     focus: update
                         .focus
                         .filter(|report| report.camera == name)
@@ -327,6 +330,8 @@ struct ImageDocument<'a> {
     step: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     histogram: Option<&'a [u32]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_clahe: Option<Clahe>,
     #[serde(skip_serializing_if = "Option::is_none")]
     focus: Option<Value>,
 }

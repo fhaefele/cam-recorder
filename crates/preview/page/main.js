@@ -2,6 +2,7 @@
 
 import {Connection, LOST_MS} from './connection.js';
 import {DisplayPanel} from './display.js';
+import {FocusPanel} from './focus.js';
 import {LiveStage} from './stage.js';
 import {WarningsPanel} from './warnings.js';
 import {setUpView} from '/shared/view.js';
@@ -14,13 +15,15 @@ const $ = id => document.getElementById(id);
 /** What the recorder said last, or `null`. */
 let state = null;
 
-const stage = new LiveStage($('stage'));
+const stage = new LiveStage($('stage'), () => focus.place());
+const focus = new FocusPanel(stage, fields => post('focus', fields));
 const warnings = new WarningsPanel({
   list: $('warning-list'), none: $('no-warnings'), omitted: $('omitted-warnings'), badge: $('warning-count'),
 });
 const display = new DisplayPanel({
   form: $('display-settings'), camera: $('adjusted-camera'), histogram: $('histogram'),
-  problem: $('display-problem'), progress: $('display-progress'), autoHdr: $('auto-hdr'), reset: $('reset-display'),
+  problem: $('display-problem'), progress: $('display-progress'),
+  autoHdr: $('auto-hdr'), autoClahe: $('auto-clahe'), reset: $('reset-display'),
 }, sendDisplay);
 const connection = new Connection({
   wish() {
@@ -38,33 +41,39 @@ const connection = new Connection({
       display.clear();
     }
     state = newState;
+    focus.update(state);
     display.update(state.display, state.version);
     warnings.update(state.status?.warnings ?? [], state.status?.omitted_warnings ?? 0);
     showState();
   },
   draw(images, displayVersion) {
     if (!stage.draw(images)) return;
+    focus.render();
     display.drawn(displayVersion);
-    const selected = images.find(({name}) => name === stage.selected);
-    if (!selected || selected.histogram) display.showHistogram(selected?.histogram ?? null);
+    display.source(images.find(({name}) => name === stage.selected));
   },
 });
 
 async function sendDisplay(camera, settings) {
+  const answer = await post('display', {camera, settings: JSON.stringify(settings)});
+  return answer.version;
+}
+
+async function post(path, change) {
   const {session, generation} = connection;
-  const fields = new URLSearchParams({session, generation, camera, settings: JSON.stringify(settings)});
+  const fields = new URLSearchParams({session, generation, ...change});
   const options = {method: 'POST', signal: AbortSignal.timeout(5000)};
   let response;
   let answer;
   try {
-    response = await fetch(`/api/display?${fields}`, options);
+    response = await fetch(`/api/${path}?${fields}`, options);
     answer = await response.json();
   } catch {
     throw Error('the recorder does not answer');
   }
   if (!response.ok) throw Error(answer.error);
   if (!Number.isSafeInteger(answer.version)) throw Error('the answer is incomplete');
-  return answer.version;
+  return answer;
 }
 
 // ---- The state ----
@@ -85,6 +94,7 @@ function showState() {
     : link === 'lost' ? 'disconnected'
     : state?.failure ? 'the preview has stopped' : null;
   stage.showAges(state?.target_rate_hz, reason, connection.imageProblem);
+  focus.select(reason);
 
   const {items, isProblem} = headline(link);
   $('status').toggleAttribute('data-problem', isProblem);
@@ -145,11 +155,13 @@ function counts({accepted, saved_valid, saved_invalid, incomplete, publication_f
 
 // ---- Start ----
 
-const showPanel = setUpView(stage, {adjustments: $('display'), warnings: $('show-warnings')});
+const showPanel = setUpView(stage, {
+  adjustments: $('display'), focus: $('show-focus'), warnings: $('show-warnings'),
+}, () => focus.render());
 addEventListener('keydown', event => {
   if (event.key === 'Escape') showPanel(null);
 });
-stage.element.addEventListener('click', showState);
+for (const event of ['pointerdown', 'click', 'keydown']) stage.element.addEventListener(event, showState);
 document.addEventListener('visibilitychange', showState);
 setInterval(showState, 200);
 connection.run();
