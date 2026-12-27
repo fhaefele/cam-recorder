@@ -148,6 +148,67 @@ fn at_one_to_one_every_visible_pixel_is_a_sample() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_held_native_drag_cannot_pan_in_a_new_control_epoch() {
+    let cameras = [(1, 32, 32, 0), (2, 32, 32, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = open(&recorder, "");
+    // A separate stage lets the test transfer control between real pointer
+    // events without racing the page's stream of images or status updates.
+    let center = tab.run(
+        "import('/live/stage.js').then(({LiveStage, SharedView}) => {
+           const root = document.body.appendChild(document.createElement('div'));
+           root.style.cssText = 'display:grid; position:fixed; inset:120px; z-index:100';
+           const stage = new LiveStage(root, () => {});
+           const sent = [];
+           const shared = new SharedView(stage, async (edit, owner) => {
+             sent.push(owner.unclaimed_epoch);
+             const [x, y, width, height] = edit.region.split(',').map(Number);
+             return {viewport: {...edit, revision: edit.revision + 1, region: {x, y, width, height}}};
+           });
+           const name = 'camera1';
+           const region = {x: 400, y: 200, width: 800, height: 600};
+           const viewport = {camera: name, mode: 'native', region, scale: 1, revision: 1};
+           stage.open([{name, width: 1600, height: 1000, turn_clockwise: 0}]);
+           shared.update(viewport, {unclaimed_epoch: '1'});
+           const bitmap = new OffscreenCanvas(region.width, region.height);
+           bitmap.getContext('2d').fillRect(0, 0, region.width, region.height);
+           stage.draw([{name, bitmap, region, step: 1, taken: performance.now()}], viewport);
+           const {view, canvas} = stage.selectedCard;
+           const left = view.scrollLeft;
+           if (view.scrollWidth - view.clientWidth - left < 100) throw Error('no room to pan');
+           let transferred = false;
+           // Bubble after the card has begun dragging and captured the pointer.
+           root.addEventListener('pointerdown', event => {
+             if (event.target !== canvas || !view.hasPointerCapture(event.pointerId)) return;
+             shared.update(viewport, null);
+             shared.update(viewport, {unclaimed_epoch: '2'});
+             transferred = true;
+           }, {once: true});
+           window.pan = () => ({
+             transferred, distance: view.scrollLeft - left, unchanged: shared.matches(viewport), sent,
+           });
+           const box = view.getBoundingClientRect();
+           return [box.x + box.width / 2, box.y + box.height / 2];
+         })",
+    );
+    let [x, y] = [0, 1].map(|i: usize| center[i].as_f64().unwrap());
+    tab.drag([x, y], [x - 96.0, y]);
+    // Allow scroll events to run. The old viewport still matches only if
+    // there is neither an outstanding edit nor one waiting to be sent.
+    assert_eq!(
+        tab.run("new Promise(done => requestAnimationFrame(() => done(pan())))"),
+        json!({"transferred": true, "distance": 0, "unchanged": true, "sent": []})
+    );
+    tab.drag([x, y], [x - 96.0, y]);
+    tab.wait_for("pan().sent.length > 0");
+    assert_eq!(
+        tab.run("pan()"),
+        json!({"transferred": true, "distance": 96, "unchanged": false, "sent": ["2"]})
+    );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn a_tall_view_shows_the_last_row_at_one_to_one() {
     // The last column of the stored image is the last row on screen.
     let cameras = [(1, 2400, 320, 90), (2, 64, 64, 0)];
