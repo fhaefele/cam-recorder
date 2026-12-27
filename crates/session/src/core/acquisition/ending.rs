@@ -8,9 +8,9 @@ use cam_recorder_events::{
     LifecycleState, RequestGate, SkippedFrameTriggers, StopReason,
 };
 use cam_recorder_segments::NoFinalCounts;
-use cam_recorder_timing::{CaptureId, QuietBoundary};
+use cam_recorder_timing::QuietBoundary;
 
-use super::{Capture, Phase, acquisition_error, lost_images};
+use super::{Phase, acquisition_error, lost_images};
 use crate::{
     core::{Closed, Core, Disposition, Problem, faults::Found},
     counters::events_since,
@@ -20,33 +20,21 @@ use crate::{
 impl Core {
     pub(super) fn stopped(&mut self, result: Result<Box<CaptureEnd>, CameraError>) {
         self.capture.resources = Some(resources::read(&self.processes));
-        if self.managed
-            && let Ok(end) = &result
-            && let Err(error) = end
-                .triggers_stopped
-                .as_ref()
-                .and(end.acquisition_stopped.as_ref())
-        {
-            self.fail(ErrorType::Hardware, format!("Camera stop failed: {error}"));
+        if self.capture.phase != Phase::Stopping {
+            return;
         }
-        match (self.capture.phase, result) {
-            // Somebody has stopped the session in the meantime. Nothing was accepted.
-            (Phase::Restarting, Ok(end)) if self.is_stopping() => {
-                self.request_shutdown(StopReason::IntegrityFault);
-                self.capture.phase = Phase::Ended;
-                self.capture.queued = self.queued(&end.boundaries.later);
-                self.show_stop(&end.triggers_stopped);
-            }
-            (Phase::Restarting, Ok(end))
-                if end.acquisition_stopped.is_ok() && end.triggers_stopped.is_ok() =>
-            {
-                let id = CaptureId(self.capture.id.0 + 1);
-                let settings = self.plan.revision.settings();
-                self.capture = Capture::new(id, &self.cameras, settings, self.now);
-                self.capture.retried = true;
-                self.start_capture();
-            }
-            (Phase::Stopping, Ok(end)) => {
+        match result {
+            Ok(end) => {
+                if let Err(error) = end
+                    .triggers_stopped
+                    .as_ref()
+                    .and(end.acquisition_stopped.as_ref())
+                {
+                    if self.managed {
+                        self.fail(ErrorType::Hardware, format!("Camera stop failed: {error}"));
+                    }
+                    self.shorten_pulse();
+                }
                 self.capture_ended(&end);
                 if let Err(error) = &end.acquisition_stopped {
                     // Closing the cameras is the next step anyway, and it tries this again.
@@ -56,21 +44,13 @@ impl Core {
                 self.show_stop(&end.triggers_stopped);
             }
             // There was nothing to stop, because the start had failed.
-            (Phase::Stopping, Err(error)) => {
+            Err(error) => {
                 self.capture.early.clear();
                 if self.managed {
                     self.fail(ErrorType::Hardware, error.to_string());
                 }
                 self.end_acquisition(Err(error.to_string()), Vec::new());
             }
-            (Phase::Restarting, _) => {
-                self.capture.phase = Phase::Ended;
-                self.start_failed(
-                    ErrorType::Hardware,
-                    "The cameras cannot be stopped to start them again.".into(),
-                );
-            }
-            _ => {}
         }
     }
 

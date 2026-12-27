@@ -14,7 +14,7 @@ mod requests;
 
 use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
 
-use cam_recorder_camera_protocol::{CameraError, Opened, StartCapture, StopCapture};
+use cam_recorder_camera_protocol::{CameraError, Opened, StartCapture, StopCapture, SwitchError};
 use cam_recorder_camera_supervisor::Event as CameraEvent;
 use cam_recorder_events::{
     AcknowledgementOutput, CameraTiming, Capacity, ErrorType, Event, EventBody, Fault, HostNanos,
@@ -40,6 +40,10 @@ use crate::{
     writers::{WriteJob, WriterAnswer, WriterOrder},
 };
 
+fn since(earlier: HostNanos, now: HostNanos) -> Duration {
+    Duration::from_nanos(now.0.saturating_sub(earlier.0))
+}
+
 /// Something that has to be done outside of the session. None of it may block.
 pub(crate) enum Effect {
     Log(Box<Event>),
@@ -56,7 +60,7 @@ pub(crate) enum Effect {
 pub(crate) enum CameraOrder {
     Start(StartCapture),
     Stop(StopCapture),
-    RaiseAcknowledgement(std::time::Duration),
+    RaiseAcknowledgement(Duration),
     /// For the request with this number.
     FindBoundary(u64),
     LowerAcknowledgement,
@@ -135,6 +139,8 @@ pub(crate) struct Core {
     /// The requests that were given to the files thread and to the camera process.
     asked: u64,
     pulse: Pulse,
+    /// When we stopped frame triggers and began waiting for the last acknowledgement.
+    waiting_for_pulse: Option<HostNanos>,
 
     /// Accepted recordings that still have a slot, oldest first.
     recordings: Vec<Recording>,
@@ -205,6 +211,7 @@ impl Core {
             pending: None,
             asked: 0,
             pulse: Pulse::Idle,
+            waiting_for_pulse: None,
             recordings: Vec::new(),
             handoffs: Vec::new(),
             stored: Vec::new(),
@@ -271,7 +278,10 @@ impl Core {
         self.advance(now);
         match order {
             CameraOrder::RaiseAcknowledgement(_) => {
-                self.raised(Err(CameraError::NotPossibleNow(reason)));
+                self.raised(Err(SwitchError {
+                    error: CameraError::NotPossibleNow(reason),
+                    timing: None,
+                }));
             }
             // The pulse ends by itself, and the request has a deadline.
             CameraOrder::LowerAcknowledgement | CameraOrder::FindBoundary(_) => {}
@@ -657,6 +667,7 @@ impl Core {
         if self.is_stopping() {
             self.stop_pulses();
         }
+        self.check_last_pulse();
         self.hand_over();
         self.permit();
         self.free_slots();

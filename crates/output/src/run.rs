@@ -148,7 +148,7 @@ impl RunDirectory {
             source,
             retained: what_remains(leftovers),
         };
-        // Reading is only needed to compare the content before removal.
+        // Reading is only needed to check the content at the end of the run.
         let file = self
             .directory
             .create_file(LOG_NAME, OFlags::RDWR | OFlags::APPEND)
@@ -284,6 +284,25 @@ impl RunDirectory {
         }
     }
 
+    /// Checks that the log and first settings still have their original names
+    /// and contents. Call after closing the log, with the hash of its writes.
+    /// Reads both files through the original handles and leaves everything in place.
+    pub fn check_session_files(self, log_sha256: [u8; 32]) -> Result<(), KeptReason> {
+        let log = OwnFile {
+            file: self.log.ok_or(KeptReason::FileChanged(LOG_NAME))?,
+            sha256: Some(log_sha256),
+        };
+        let settings = self
+            .settings
+            .ok_or(KeptReason::FileChanged(SETTINGS_NAME))?;
+        check_unchanged(&self.directory, LOG_NAME, &log)?;
+        check_unchanged(&self.directory, SETTINGS_NAME, &settings)?;
+        if !self.directory.is_at_its_path() {
+            return Err(KeptReason::Moved);
+        }
+        Ok(())
+    }
+
     /// Removes the directory if the run left nothing worth keeping in it: no
     /// file at all, or only the log and the first settings, unchanged.
     ///
@@ -391,7 +410,8 @@ fn check_unchanged(
     let fingerprint = directory::fingerprint(&own.file)?;
     let unchanged = directory.state_of(name, &own.file) == NameState::ThisFile
         && directory::link_count(&own.file)? == 1
-        && own.sha256 == Some(sha256(&own.file)?);
+        && own.sha256 == Some(sha256(&own.file)?)
+        && directory::fingerprint(&own.file)? == fingerprint;
     if unchanged {
         Ok(fingerprint)
     } else {

@@ -5,7 +5,7 @@ use std::{
 };
 
 use cam_recorder_images::Image;
-use cam_recorder_recording::{Recording, Samples};
+use cam_recorder_recording::{ImageBuffer, Recording, Samples};
 use cam_recorder_segments::Frame;
 
 use super::{differs, metadata::group_name};
@@ -51,10 +51,11 @@ pub(super) fn compare(
     let problem = || first_problem.lock().unwrap_or_else(PoisonError::into_inner);
     let work = || {
         let mut captured = Vec::new();
+        let mut stored = ImageBuffer::default();
         while problem().is_none()
             && let Some(task) = next()
         {
-            if let Err(error) = task.compare(recording, &mut captured) {
+            if let Err(error) = task.compare(recording, &mut captured, &mut stored) {
                 problem().get_or_insert(error);
             }
         }
@@ -76,12 +77,17 @@ pub(super) fn compare(
 }
 
 impl Task<'_> {
-    fn compare(&self, recording: &Recording, captured: &mut Vec<u8>) -> Result<(), Failure> {
+    fn compare(
+        &self,
+        recording: &Recording,
+        captured: &mut Vec<u8>,
+        stored: &mut ImageBuffer,
+    ) -> Result<(), Failure> {
         let place = || format!("image {} of {}", self.row, self.group);
         let samples = recording
-            .read_image(self.camera, self.row)
+            .read_image_into(self.camera, self.row, stored)
             .map_err(|error| format!("{}: {error}", place()))?;
-        if is_equal(&self.frame.image.image.image(), &samples, captured) {
+        if is_equal(&self.frame.image.image.image(), samples, captured) {
             Ok(())
         } else {
             Err(differs(place()))
@@ -104,12 +110,18 @@ fn is_equal(image: &Image, stored: &Samples, captured: &mut Vec<u8>) -> bool {
         captured.resize(rows.len() * shape.row_bytes(), 0);
         image.copy_rows(rows.clone(), captured);
         let samples = rows.start * width..rows.end * width;
+        // musl compares equal slices one byte at a time. Without an early
+        // end the compiler can use vector instructions for both formats.
         match stored {
-            Samples::Eight(stored) => stored[samples] == captured[..],
+            Samples::Eight(stored) => {
+                let pairs = stored[samples].iter().zip(captured.iter());
+                pairs.fold(0, |difference, (&stored, &captured)| {
+                    difference | (stored ^ captured)
+                }) == 0
+            }
             Samples::Sixteen(stored) => {
                 let captured = captured.as_chunks().0.iter();
                 let pairs = stored[samples].iter().zip(captured);
-                // Without an early end the compiler can use vector instructions.
                 pairs.fold(0, |difference, (&stored, &captured)| {
                     difference | (stored ^ u16::from_le_bytes(captured))
                 }) == 0

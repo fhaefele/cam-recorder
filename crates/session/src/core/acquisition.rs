@@ -22,7 +22,7 @@ use cam_recorder_timing::{
     BoundaryReading, CameraDeliveries, CaptureId, PulseReading, QuietBoundary,
 };
 
-use super::{CameraOrder, Core, Disposition, Effect, faults::Found};
+use super::{CameraOrder, Core, Disposition, Effect, faults::Found, since};
 use crate::{
     counters::Counters,
     groups::{self, Deliveries},
@@ -42,9 +42,6 @@ enum Phase {
     Running,
     /// It was asked to stop and has not answered.
     Stopping,
-    /// The counts from before the first pulse were of no use, so the capture is stopped to
-    /// start another one.
-    Restarting,
     /// The counts of the end were judged. Nothing more is taken.
     Ended,
 }
@@ -194,10 +191,7 @@ impl Capture {
 
     /// Whether pulses come or are about to, and nobody has asked for their end.
     pub fn is_wanted(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Starting | Phase::Running | Phase::Restarting
-        )
+        matches!(self.phase, Phase::Starting | Phase::Running)
     }
 
     pub fn waiting(&self) -> bool {
@@ -214,6 +208,17 @@ impl Capture {
 
     pub fn is_lost(&self) -> bool {
         self.lost.is_some()
+    }
+
+    /// Only counter reports can precede a start that failed without an image or pulse.
+    fn can_retry(&self) -> bool {
+        self.phase == Phase::Starting
+            && !self.retried
+            && !self.is_lost()
+            && self
+                .early
+                .iter()
+                .all(|event| matches!(event, CameraEvent::Counters(_)))
     }
 
     pub fn watches_input(&self) -> bool {
@@ -317,11 +322,13 @@ impl Core {
         match self.capture.phase {
             Phase::Waiting => self.capture.phase = Phase::Ended,
             Phase::Starting | Phase::Running => {
-                self.shorten_pulse();
+                if !self.pulse.is_idle() {
+                    self.waiting_for_pulse = Some(self.now);
+                }
                 self.capture.phase = Phase::Stopping;
                 self.order_stop();
             }
-            Phase::Stopping | Phase::Restarting | Phase::Ended => {}
+            Phase::Stopping | Phase::Ended => {}
         }
     }
 
@@ -381,8 +388,30 @@ impl Core {
     fn started(&mut self, result: Result<CaptureStart, CameraError>) {
         let start = match result {
             Ok(start) => start,
+            Err(error @ CameraError::UnsettledBaseline)
+                if !self.is_stopping() && self.capture.can_retry() =>
+            {
+                // Only this answer confirms that acquisition already stopped without
+                // an image. Start afresh, including the counters and the front input.
+                self.acquisition_notice(format!(
+                    "The cameras were started a second time, because {error}."
+                ));
+                let settings = self.plan.revision.settings();
+                let id = CaptureId(self.capture.id.0 + 1);
+                self.capture = Capture::new(id, &self.cameras, settings, self.now);
+                self.capture.retried = true;
+                self.start_capture();
+                return;
+            }
             Err(error) => {
                 self.capture.early.clear();
+                if self.capture.phase == Phase::Stopping && error == CameraError::UnsettledBaseline
+                {
+                    // This reply already confirms a clean stop. The queued stop has
+                    // nothing left to do and will be refused.
+                    self.capture.phase = Phase::Ended;
+                    return;
+                }
                 // Otherwise the answer to the stop follows.
                 if self.capture.phase == Phase::Starting {
                     self.capture.phase = Phase::Ended;
@@ -400,20 +429,11 @@ impl Core {
         }
         if let Err(reason) = self.begin_selection(&start.boundaries) {
             self.capture.early.clear();
-            match self.capture.phase {
-                // Nothing was accepted, so nothing needs the counts.
-                Phase::Stopping => {}
-                _ if !self.capture.retried => {
-                    self.capture.phase = Phase::Restarting;
-                    self.order_stop();
-                    self.acquisition_notice(format!(
-                        "The cameras were started a second time, because {reason}."
-                    ));
-                }
-                _ => self.start_failed(
+            if self.capture.phase != Phase::Stopping {
+                self.start_failed(
                     ErrorType::Acquisition,
                     format!("No recording could be proven to be complete, because {reason}."),
-                ),
+                );
             }
             return;
         }
@@ -738,10 +758,6 @@ fn acquisition_error(reason: String, error_type: ErrorType) -> Fault {
         reason,
         evidence: FaultEvidence::AcquisitionError { error_type },
     }
-}
-
-fn since(earlier: HostNanos, now: HostNanos) -> Duration {
-    Duration::from_nanos(now.0.saturating_sub(earlier.0))
 }
 
 #[cfg(test)]

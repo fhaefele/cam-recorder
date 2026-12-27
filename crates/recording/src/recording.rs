@@ -5,7 +5,7 @@ use crate::{
     file::PinnedFile,
     file_state::FileState,
     findings::{Findings, Impact},
-    images::{FrameError, Images, Samples},
+    images::{FrameError, ImageBuffer, Images, Samples},
     load::load,
     loader::{self, Loader},
     observed::{self, ObservedFrame},
@@ -261,15 +261,28 @@ impl Recording {
     /// return samples that were never written. It always fails if a finding has
     /// [`Impact::Images`].
     pub fn read_image(&self, camera: usize, image: u64) -> Result<Samples, FrameError> {
+        let mut buffer = ImageBuffer::default();
+        self.read_image_into(camera, image, &mut buffer)?;
+        Ok(buffer.samples)
+    }
+
+    /// Like [`Self::read_image`], reusing the space for previous images.
+    pub fn read_image_into<'a>(
+        &self,
+        camera: usize,
+        image: u64,
+        buffer: &'a mut ImageBuffer,
+    ) -> Result<&'a Samples, FrameError> {
         let images = self.images.as_ref().map_err(Clone::clone)?;
         let found = images.get(camera).zip(self.contents.cameras.get(camera));
         let (images, camera) = found.ok_or(FrameError::from("there is no such camera"))?;
         let format = camera.pixel_format();
         let format = format.ok_or(FrameError::from("the pixel format is unknown"))?;
-        let samples = images.read(&self.container, image, format);
+        let read = images.read(&self.container, image, format, buffer);
         // A change can also be the reason of an error.
         self.file.require_unchanged()?;
-        samples
+        read?;
+        Ok(&buffer.samples)
     }
 
     /// How large the parts of the file are, uncompressed, that have to be read as a

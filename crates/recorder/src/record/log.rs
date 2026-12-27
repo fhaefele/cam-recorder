@@ -5,8 +5,9 @@ use crate::{RecordError, RecordProblem};
 use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos};
 use cam_recorder_camera_supervisor::{End, Exit, Outputs};
 use cam_recorder_events::{
-    AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, HostNanos,
-    LifecycleState, LogStorage, Notice, RecordStatus, SessionFailure, SessionLog, ShutdownComplete,
+    AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, Failure,
+    HostNanos, LifecycleState, LogStorage, Notice, RecordStatus, SessionFailure, SessionLog,
+    ShutdownComplete,
 };
 use cam_recorder_output::{Removal, RunDirectory};
 use cam_recorder_requests::Step;
@@ -22,8 +23,8 @@ use std::{
 
 const CLOSE: Duration = Duration::from_secs(3);
 
-/// Hash the actual writes on the log thread. Reopening the path could hash somebody
-/// else's changes and give permission to remove them.
+/// Hash the actual writes on the log thread. Reopening the path could make
+/// somebody else's changes look like part of the log.
 struct Hashed {
     file: File,
     hash: Sha256,
@@ -130,7 +131,7 @@ impl<'a> Log<'a> {
 
     pub fn failed(&mut self, error: &RecordError) {
         let error_type = match error.problem {
-            RecordProblem::Interrupted => return,
+            RecordProblem::Interrupted => ErrorType::Interrupted,
             RecordProblem::Hardware | RecordProblem::HardwareFault => ErrorType::Hardware,
             RecordProblem::Configuration => ErrorType::Configuration,
             RecordProblem::Resources => ErrorType::Resources,
@@ -139,9 +140,15 @@ impl<'a> Log<'a> {
             RecordProblem::Discovery => ErrorType::Discovery,
             RecordProblem::Other => ErrorType::Internal,
         };
+        // For an interruption the reason alone says only what went wrong during cleanup.
+        let message = if error.problem == RecordProblem::Interrupted {
+            Failure::from(error.clone()).to_string()
+        } else {
+            error.reason.clone()
+        };
         self.emit(EventBody::Failure(SessionFailure {
             error_type,
-            message: error.reason.clone(),
+            message,
             diagnostic: error.diagnostic.clone(),
         }));
     }
@@ -165,12 +172,32 @@ impl<'a> Log<'a> {
         if let Some(error) = self.log.close(CLOSE).failure {
             return Err(resources(error));
         }
-        let Some(run) = run.filter(|_| self.routine) else {
+        let Some(run) = run else {
             return Ok(false);
         };
-        let hash = self.saved.try_recv().ok();
+        let hash = self
+            .saved
+            .try_recv()
+            .map_err(|_| resources("missing session log hash"))?;
+        if !self.routine {
+            let path = run.path().to_owned();
+            let check = Step::start("check-run", move || run.check_session_files(hash))
+                .map_err(resources)?;
+            check
+                .within(CLOSE)
+                .ok_or_else(|| {
+                    resources("the disk did not finish checking the session files in time")
+                })?
+                .map_err(|reason| {
+                    resources(format!(
+                        "Cannot verify the session files in {}: {reason}",
+                        path.display()
+                    ))
+                })?;
+            return Ok(false);
+        }
         let removal =
-            Step::start("unused-run", move || run.remove_unused(hash)).map_err(resources)?;
+            Step::start("unused-run", move || run.remove_unused(Some(hash))).map_err(resources)?;
         let result = removal
             .within(CLOSE)
             .ok_or_else(|| resources("the disk has not finished removing the unused run"))?;

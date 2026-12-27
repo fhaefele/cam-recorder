@@ -77,6 +77,31 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # Run alongside the workspace so building HDF5 for musl need not wait for GNU.
+  writer:
+    needs: select
+    if: fromJSON(needs.select.outputs.plan).writer
+    name: Writer on Linux with musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_musl: ${{ github.workspace }}/scripts/archive.cmake
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the tools to build HDF5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools cmake
+      - run: cargo --version && rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ env.TARGET }}
+      - run: cargo test --locked --release --target "$TARGET" -p cam-recorder-writer
+
   # Recordings are reviewed on machines without cameras, drivers or the SDK.
   viewer:
     needs: select
@@ -131,7 +156,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [select, workspace, viewer, archive, dependencies]
+    needs: [select, workspace, writer, viewer, archive, dependencies]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

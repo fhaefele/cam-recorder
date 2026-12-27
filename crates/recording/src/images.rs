@@ -8,8 +8,8 @@ use crate::{
     layout::MAX_IMAGE_BYTES,
 };
 use cam_recorder_model::PixelFormat;
-use flate2::bufread::ZlibDecoder;
-use std::{fmt, io::Read, ops::Range, sync::Arc};
+use flate2::{Decompress, FlushDecompress, Status};
+use std::{fmt, ops::Range, sync::Arc};
 
 /// Work for one frame, which can be much more than the frame if it shares its
 /// chunks with others.
@@ -29,6 +29,58 @@ pub enum Samples {
     Eight(Vec<u8>),
     /// 10 or 12 bits, right-aligned.
     Sixteen(Vec<u16>),
+}
+
+/// Space for a frame and its chunks, reused by [`crate::Recording::read_image_into`].
+/// Keep one per reader thread and drop it after the last frame.
+pub struct ImageBuffer {
+    pub(crate) samples: Samples,
+    wide_bytes: Vec<u8>,
+    chunk: ChunkBuffer,
+}
+
+#[derive(Default)]
+struct ChunkBuffer {
+    data: Vec<u8>,
+    scratch: Vec<u8>,
+    decoder: Option<Decompress>,
+}
+
+impl Default for ImageBuffer {
+    fn default() -> Self {
+        Self {
+            samples: Samples::Eight(Vec::new()),
+            wide_bytes: Vec::new(),
+            chunk: ChunkBuffer::default(),
+        }
+    }
+}
+
+impl ImageBuffer {
+    fn prepare(&mut self, sample_bytes: usize) {
+        match (&self.samples, sample_bytes) {
+            (Samples::Eight(_), 2) => self.samples = Samples::Sixteen(Vec::new()),
+            (Samples::Sixteen(_), 1) => self.samples = Samples::Eight(Vec::new()),
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self, format: PixelFormat) -> Result<(), FrameError> {
+        let Samples::Sixteen(samples) = &mut self.samples else {
+            return Ok(());
+        };
+        let pairs = self.wide_bytes.as_chunks().0.iter().copied();
+        samples.clear();
+        samples.extend(pairs.map(u16::from_le_bytes));
+        // Swapped bytes and other mistakes of a writer show here.
+        if samples.iter().fold(0, |all, sample| all | sample) > format.max_sample() {
+            return Err(FrameError(format!(
+                "the image has samples with more than {} bits",
+                format.significant_bits()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Why an image cannot be shown.
@@ -237,7 +289,8 @@ impl Images {
         container: &Container,
         row: u64,
         format: PixelFormat,
-    ) -> Result<Samples, FrameError> {
+        buffer: &mut ImageBuffer,
+    ) -> Result<(), FrameError> {
         if row >= self.rows {
             return Err("there is no such image".into());
         }
@@ -254,36 +307,30 @@ impl Images {
         let (down, across) = (self.height.div_ceil(height), self.width.div_ceil(width));
         let of_image = (row / rows * self.chunks_per_layer()) as usize;
         let mut chunks = self.chunks[of_image..].iter();
-        let mut frame = vec![0; self.height as usize * line_bytes];
+        buffer.prepare(sample_bytes);
+        let frame = match &mut buffer.samples {
+            Samples::Eight(samples) => samples,
+            Samples::Sixteen(_) => &mut buffer.wide_bytes,
+        };
+        frame.resize(self.height as usize * line_bytes, 0);
         for down in 0..down {
             for (across, &chunk) in (0..across).zip(&mut chunks) {
                 let chunk = chunk.ok_or_else(|| {
                     FrameError(missing_image(row, self.missing_reason(container)))
                 })?;
-                let stored = container.read_chunk(chunk)?;
-                let chunk = undo_filters(stored, &self.filters, self.chunk_bytes() as usize)?;
+                let stored = &mut buffer.chunk;
+                container.read_chunk(chunk, &mut stored.data)?;
+                stored.undo_filters(&self.filters, self.chunk_bytes() as usize)?;
                 let tile = Tile {
                     top: (down * height) as usize,
                     left: (across * width) as usize * sample_bytes,
                     line_bytes: width as usize * sample_bytes,
                 };
-                let plane = &chunk[(row % rows) as usize * plane_bytes..][..plane_bytes];
-                tile.copy_visible(plane, &mut frame, line_bytes);
+                let plane = &stored.data[(row % rows) as usize * plane_bytes..][..plane_bytes];
+                tile.copy_visible(plane, frame, line_bytes);
             }
         }
-        if sample_bytes == 1 {
-            return Ok(Samples::Eight(frame));
-        }
-        let pairs = frame.as_chunks().0.iter().copied();
-        let samples: Vec<_> = pairs.map(u16::from_le_bytes).collect();
-        // Swapped bytes and other mistakes of a writer show here.
-        if samples.iter().fold(0, |all, sample| all | sample) > format.max_sample() {
-            return Err(FrameError(format!(
-                "the image has samples with more than {} bits",
-                format.significant_bits()
-            )));
-        }
-        Ok(Samples::Sixteen(samples))
+        buffer.finish(format)
     }
 }
 
@@ -389,72 +436,83 @@ impl Tile {
     }
 }
 
-/// Undoes the filters from the last to the first.
-fn undo_filters(
-    mut data: Vec<u8>,
-    filters: &[Filter],
-    chunk_bytes: usize,
-) -> Result<Vec<u8>, FrameError> {
-    for filter in filters.iter().rev() {
-        data = match filter {
-            // A checksum of the uncompressed samples may still follow them.
-            Filter::Deflate { .. } => inflate(&data, chunk_bytes + CHECKSUM_BYTES)?,
-            Filter::Shuffle { element_bytes } => unshuffle(&data, *element_bytes as usize),
-            Filter::Fletcher32 => {
-                let Some((samples, stored)) = data.split_last_chunk::<CHECKSUM_BYTES>() else {
-                    return Err("the checksum of a chunk is missing".into());
-                };
-                if fletcher32(samples) != u32::from_le_bytes(*stored) {
-                    return Err("the checksum of a chunk does not match".into());
+impl ChunkBuffer {
+    /// Undoes the filters from the last to the first.
+    fn undo_filters(&mut self, filters: &[Filter], chunk_bytes: usize) -> Result<(), FrameError> {
+        let Self {
+            data,
+            scratch,
+            decoder,
+        } = self;
+        for filter in filters.iter().rev() {
+            match filter {
+                // A checksum of the uncompressed samples may still follow them.
+                Filter::Deflate { .. } => {
+                    let decoder = decoder.get_or_insert_with(|| Decompress::new(true));
+                    inflate(decoder, data, chunk_bytes + CHECKSUM_BYTES, scratch)?;
+                    std::mem::swap(data, scratch);
                 }
-                data.truncate(data.len() - CHECKSUM_BYTES);
-                data
-            }
-            Filter::Lzf | Filter::Other(_) => return Err("unknown image filter".into()),
-        };
-    }
-    if data.len() == chunk_bytes {
-        Ok(data)
-    } else {
-        Err("a chunk does not have its declared size".into())
+                Filter::Shuffle { element_bytes } => {
+                    unshuffle(data, *element_bytes as usize, scratch);
+                }
+                Filter::Fletcher32 => {
+                    let Some((samples, stored)) = data.split_last_chunk::<CHECKSUM_BYTES>() else {
+                        return Err("the checksum of a chunk is missing".into());
+                    };
+                    if fletcher32(samples) != u32::from_le_bytes(*stored) {
+                        return Err("the checksum of a chunk does not match".into());
+                    }
+                    data.truncate(data.len() - CHECKSUM_BYTES);
+                }
+                Filter::Lzf | Filter::Other(_) => return Err("unknown image filter".into()),
+            };
+        }
+        if data.len() == chunk_bytes {
+            Ok(())
+        } else {
+            Err("a chunk does not have its declared size".into())
+        }
     }
 }
 
-fn inflate(compressed: &[u8], limit: usize) -> Result<Vec<u8>, FrameError> {
-    let mut decoder = ZlibDecoder::new(compressed);
-    let mut data = Vec::new();
-    // One byte more than allowed tells a full chunk from one that is too long.
-    let read = decoder
-        .by_ref()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut data);
-    if let Err(error) = read {
-        return Err(FrameError(format!(
-            "a chunk cannot be decompressed: {error}"
-        )));
-    }
-    if data.len() > limit || !decoder.into_inner().is_empty() {
+fn inflate(
+    decoder: &mut Decompress,
+    compressed: &[u8],
+    limit: usize,
+    data: &mut Vec<u8>,
+) -> Result<(), FrameError> {
+    decoder.reset(true);
+    // Give the decoder room to finish the stream even for a full chunk.
+    // The limit applies even when the previous image had larger chunks.
+    data.resize(limit + 1, 0);
+    let status = decoder
+        .decompress(compressed, data, FlushDecompress::Finish)
+        .map_err(|error| FrameError(format!("a chunk cannot be decompressed: {error}")))?;
+    let bytes = decoder.total_out() as usize;
+    if status != Status::StreamEnd || bytes > limit || decoder.total_in() != compressed.len() as u64
+    {
         return Err("a chunk does not have its declared size".into());
     }
-    Ok(data)
+    data.truncate(bytes);
+    Ok(())
 }
 
 /// Shuffled data has the first bytes of all elements, then the second bytes and
 /// so on. Bytes that do not fill an element stay at the end.
-fn unshuffle(data: &[u8], element_bytes: usize) -> Vec<u8> {
+fn unshuffle(data: &mut Vec<u8>, element_bytes: usize, elements: &mut Vec<u8>) {
     let count = data.len() / element_bytes;
     if element_bytes == 1 || count == 0 {
-        return data.to_vec();
+        return;
     }
     let (planes, rest) = data.split_at(count * element_bytes);
-    let mut elements = vec![0; planes.len()];
+    elements.resize(planes.len(), 0);
     for (byte, plane) in planes.chunks_exact(count).enumerate() {
         for (element, &value) in elements.chunks_exact_mut(element_bytes).zip(plane) {
             element[byte] = value;
         }
     }
     elements.extend_from_slice(rest);
-    elements
+    std::mem::swap(data, elements);
 }
 
 /// The checksum of the HDF5 filter: 16-bit big-endian words, an odd last byte
@@ -491,6 +549,15 @@ mod tests {
     use flate2::{Compression, write::ZlibEncoder};
     use proptest::prelude::*;
     use std::io::Write;
+
+    fn decoded(data: Vec<u8>, filters: &[Filter], bytes: usize) -> Result<Vec<u8>, FrameError> {
+        let mut chunk = ChunkBuffer {
+            data,
+            ..ChunkBuffer::default()
+        };
+        chunk.undo_filters(filters, bytes)?;
+        Ok(chunk.data)
+    }
 
     fn deflate(data: &[u8]) -> Vec<u8> {
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(4));
@@ -538,16 +605,16 @@ mod tests {
     fn filters_are_undone_in_reverse() {
         let samples = [1, 2, 3, 4, 5, 6];
         let stored = with_checksum(deflate(&[1, 3, 5, 2, 4, 6]));
-        assert_eq!(undo_filters(stored, &ALL, 6).unwrap(), samples);
+        assert_eq!(decoded(stored, &ALL, 6).unwrap(), samples);
 
         let checksum_first = [Filter::Fletcher32, Filter::Deflate { level: None }];
         let stored = deflate(&with_checksum(samples.into()));
-        assert_eq!(undo_filters(stored, &checksum_first, 6).unwrap(), samples);
+        assert_eq!(decoded(stored, &checksum_first, 6).unwrap(), samples);
     }
 
     #[test]
     fn damaged_chunks_are_never_shown() {
-        let undo = |stored| undo_filters(stored, &ALL, 6);
+        let undo = |stored| decoded(stored, &ALL, 6);
         let good = with_checksum(deflate(&[1, 3, 5, 2, 4, 6]));
         for position in 0..good.len() {
             let mut damaged = good.clone();
@@ -557,6 +624,12 @@ mod tests {
         assert!(undo(vec![1, 2, 3]).is_err(), "shorter than a checksum");
         assert!(undo(with_checksum(deflate(&[1; 5]))).is_err(), "too short");
         assert!(undo(with_checksum(deflate(&[1; 7]))).is_err(), "too long");
+        let mut truncated = deflate(&[1; 6]);
+        truncated.pop();
+        assert!(
+            undo(with_checksum(truncated)).is_err(),
+            "missing zlib trailer"
+        );
         let mut trailing = deflate(&[1; 6]);
         trailing.push(0);
         assert!(
@@ -565,14 +638,30 @@ mod tests {
         );
         let unfiltered = with_checksum(vec![1; 7]);
         let checksum = [Filter::Fletcher32];
-        assert!(undo_filters(unfiltered, &checksum, 6).is_err(), "too long");
+        assert!(decoded(unfiltered, &checksum, 6).is_err(), "too long");
+    }
+
+    #[test]
+    fn the_next_chunk_reuses_the_buffers_but_no_previous_samples() {
+        let mut chunk = ChunkBuffer::default();
+        for n in [500, 3, 0, 7] {
+            let samples = vec![n as u8; n];
+            chunk.data = with_checksum(deflate(&samples));
+            chunk.undo_filters(&ALL, n).unwrap();
+            assert_eq!(chunk.data, samples);
+
+            chunk.data = with_checksum(vec![0xff; 8]);
+            assert!(chunk.undo_filters(&ALL, n).is_err());
+        }
     }
 
     #[test]
     fn a_chunk_cannot_grow_beyond_its_declared_size() {
         let bomb = deflate(&vec![0; 40 << 20]);
         assert!(bomb.len() < 200_000);
-        assert!(inflate(&bomb, 100).is_err());
+        let mut bytes = vec![0; 1024];
+        assert!(inflate(&mut Decompress::new(true), &bomb, 100, &mut bytes).is_err());
+        assert_eq!(bytes.len(), 101);
     }
 
     fn dataset(shape: [u64; 3], chunk: [u64; 3], filters: &[Filter]) -> Dataset {

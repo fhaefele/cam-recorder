@@ -6,7 +6,7 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, ExitReason, MonotonicNanos, ReleaseReport, Switched,
+    CameraError, ExitReason, MonotonicNanos, ReleaseReport, SwitchError, Switched,
 };
 
 use crate::{
@@ -132,8 +132,8 @@ pub enum NotOn {
     Refused(CameraError),
     /// The attempt failed, and the output was switched off again with this result.
     Failed {
-        error: CameraError,
-        off: Box<Result<Switched, CameraError>>,
+        failure: SwitchError,
+        off: Box<Result<Switched, SwitchError>>,
     },
 }
 
@@ -265,7 +265,10 @@ impl Outputs {
         match result {
             Ok(()) => Ok(Switched { started, completed }),
             Err(error) => Err(NotOn::Failed {
-                error,
+                failure: SwitchError {
+                    error,
+                    timing: Some(Switched { started, completed }),
+                },
                 off: Box::new(self.turn_off(output)),
             }),
         }
@@ -273,26 +276,31 @@ impl Outputs {
 
     /// Switches an output off and reads that back. If this fails again and again or takes
     /// too long, the process ends.
-    pub fn turn_off(&self, output: Output) -> Result<Switched, CameraError> {
+    pub fn turn_off(&self, output: Output) -> Result<Switched, SwitchError> {
         let began = self.state().line(output).begin_attempt();
+        let started = MonotonicNanos::now();
         let result = self.try_until_off(output);
+        let completed = MonotonicNanos::now();
+        if let Err(error) = &result {
+            self.alarm.raise_with(ExitReason::OutputsUnknown, error);
+        }
         self.state().line(output).end_attempt(began);
-        result
+        let timing = Switched { started, completed };
+        match result {
+            Ok(()) => Ok(timing),
+            Err(error) => Err(SwitchError {
+                error,
+                timing: Some(timing),
+            }),
+        }
     }
 
-    fn try_until_off(&self, output: Output) -> Result<Switched, CameraError> {
-        let started = MonotonicNanos::now();
+    fn try_until_off(&self, output: Output) -> Result<(), CameraError> {
         let mut attempt = 1;
         loop {
             match self.try_off(output) {
-                Ok(()) => {
-                    let completed = MonotonicNanos::now();
-                    return Ok(Switched { started, completed });
-                }
-                Err(error) if attempt == ATTEMPTS => {
-                    self.alarm.raise_with(ExitReason::OutputsUnknown, &error);
-                    return Err(error);
-                }
+                Ok(()) => return Ok(()),
+                Err(error) if attempt == ATTEMPTS => return Err(error),
                 Err(_) => attempt += 1,
             }
             thread::sleep(RETRY_PAUSE);

@@ -11,7 +11,8 @@ use std::{
 use cam_recorder_camera_protocol::{
     BoundaryReading, CameraCounters, CameraError, CaptureEnd, CaptureFault, CaptureStart,
     CounterReading, CounterReport, Deliveries, FailedImage, Frame, FrameFacts, ImageStatus,
-    InputSample, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, Switched,
+    InputSample, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, SwitchError,
+    Switched,
 };
 use cam_recorder_camera_supervisor::{Event as CameraEvent, Group};
 use cam_recorder_images::{CameraPool, ImagePool};
@@ -221,8 +222,8 @@ struct Running {
     has_fault: bool,
     /// When the images of the group before were copied.
     copied: u64,
-    /// The number of a request, and how many groups come before its answer.
-    boundary: Option<(u64, usize)>,
+    /// The newest request that is waiting for the driver to drain.
+    boundary: Option<u64>,
     /// When the pulses were stopped.
     stopped: Option<u64>,
 }
@@ -331,7 +332,18 @@ impl Cameras {
         match order {
             CameraOrder::Start(start) => self.start(start, now),
             CameraOrder::Stop(_) => {
-                let running = self.running.as_mut().expect("nothing to stop");
+                let Some(running) = self.running.as_mut() else {
+                    // The start failed before the stop reached the camera process.
+                    assert!(
+                        self.messages
+                            .iter()
+                            .any(|(_, event)| matches!(event, CameraEvent::Started(Err(_)))),
+                        "nothing to stop"
+                    );
+                    let error = CameraError::NotPossibleNow("no capture is running".into());
+                    self.send(now, CameraEvent::Stopped(Err(error)));
+                    return Ok(());
+                };
                 assert!(running.stopped.is_none(), "stopped twice");
                 running.stopped = Some(now + MS / 10);
             }
@@ -342,18 +354,20 @@ impl Cameras {
                     completed: MonotonicNanos(now + 20_000),
                 };
                 let result = if self.troubles.contains(&Trouble::RaiseFails) {
-                    Err(CameraError::failed("cannot raise"))
+                    Err(SwitchError {
+                        error: CameraError::failed("cannot raise"),
+                        timing: Some(times),
+                    })
                 } else {
                     Ok(times)
                 };
                 self.send(now + 30_000, CameraEvent::AcknowledgementRaised(result));
-                self.pulse_low_at = Some(now + length.as_nanos() as u64);
+                self.pulse_low_at =
+                    Some(times.completed.0.saturating_add(length.as_nanos() as u64));
             }
             CameraOrder::FindBoundary(request) => {
                 if let Some(running) = &mut self.running {
-                    let arrived = running.complete_groups();
-                    let is_old = |received: &u64| *received <= now;
-                    running.boundary = Some((request, arrived.filter(is_old).count()));
+                    running.boundary = Some(request);
                 }
             }
             CameraOrder::LowerAcknowledgement => {
@@ -373,6 +387,12 @@ impl Cameras {
         self.first_group = self.groups.len();
         self.starts += 1;
         self.send_report(now + MS, None);
+        if self.troubles.iter().any(|trouble| {
+            matches!(trouble, Trouble::UnsettledStart { starts } if self.starts <= *starts)
+        }) {
+            self.send(first_pulse, CameraEvent::Started(Err(CameraError::UnsettledBaseline)));
+            return;
+        }
         self.running = Some(Running {
             first_pulse,
             made: 0,
@@ -425,7 +445,10 @@ impl Cameras {
                 completed: MonotonicNanos(at + 5_000),
             };
             let result = if self.troubles.contains(&Trouble::LowerFails) {
-                Err(CameraError::failed("cannot lower"))
+                Err(SwitchError {
+                    error: CameraError::failed("cannot lower"),
+                    timing: Some(times),
+                })
             } else {
                 Ok(times)
             };
@@ -557,18 +580,17 @@ impl Cameras {
                 return;
             }
             running.copied = at;
-            if let Some((_, groups)) = &mut running.boundary {
-                *groups = groups.saturating_sub(1);
-            }
             self.send_group(running, at);
         }
     }
 
     fn answer_boundary(&mut self, running: &mut Running, now: u64) {
         let is_silent = running.has_fault || self.troubles.contains(&Trouble::NoBoundary);
-        if let Some((request, _)) = running.boundary.take_if(|(_, groups)| *groups == 0)
-            && !is_silent
+        if !is_silent
+            && let Some(request) = running.boundary
+            && !running.complete_groups().any(|received| received <= now)
         {
+            running.boundary = None;
             self.send(now, CameraEvent::BoundaryFound { request });
         }
     }
@@ -582,11 +604,8 @@ impl Cameras {
 
     fn start_answered(&mut self, running: &mut Running, at: u64) {
         if !std::mem::replace(&mut running.is_started, true) {
-            let is_final = !self.troubles.iter().any(|trouble| {
-                matches!(trouble, Trouble::UnsettledStart { starts } if self.starts <= *starts)
-            });
             let start = CaptureStart {
-                boundaries: self.boundaries(COUNT_BEFORE, &vec![0; self.names.len()], is_final),
+                boundaries: self.boundaries(COUNT_BEFORE, &vec![0; self.names.len()], true),
                 has_first_images: true,
             };
             self.send(at, CameraEvent::Started(Ok(start)));

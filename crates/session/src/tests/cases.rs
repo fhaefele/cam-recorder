@@ -6,7 +6,7 @@ use cam_recorder_events::{Decision, ErrorType, EventBody, Outcome, RejectionReas
 use cam_recorder_run_report::{Outcome as RunOutcome, RequestState};
 
 use super::{
-    bench::{DiskTurn, Done, Fate, Story, opened, play, settings},
+    bench::{DiskTurn, Done, Fate, Story, opened, play, play_with_inputs, settings},
     camera::Trouble,
     random::check,
 };
@@ -68,6 +68,18 @@ fn counts_that_are_not_final_before_the_first_pulse_cost_one_more_start() {
     let done = play(&story(2));
     assert!(done.outcome.problem.is_some());
     assert_eq!(done.outcome.summary.accepted(), 0);
+
+    for replacements in [vec![], vec![vec![]]] {
+        let done = play(&Story {
+            stop_ms: 5,
+            replacements,
+            ..story(1)
+        });
+        assert_eq!(done.outcome.problem, None);
+        assert!(done.outcome.notices.is_empty());
+        assert_eq!(done.count("notice"), 0);
+        assert_eq!(done.outcome.summary.accepted(), 0);
+    }
 }
 
 /// Case d of the second review of #41, for the name of a file.
@@ -204,6 +216,47 @@ fn a_fault_after_the_proof_leaves_a_recording_valid() {
     assert_eq!(done.report.outcome(), RunOutcome::Explained);
 }
 
+/// At 403 ms the boundary has arrived and the camera inbox first goes quiet.
+#[test]
+fn a_stop_at_commit_counts_even_behind_several_batches_of_keys() {
+    for with_signals in [false, true] {
+        for keys in [0, 150] {
+            let mut requests_ms = vec![400];
+            requests_ms.extend(std::iter::repeat_n(403, keys));
+            let story = Story {
+                requests_ms,
+                stop_ms: 403,
+                pauses_us: vec![1000],
+                ..Story::default()
+            };
+            let done = play_with_inputs(&story, with_signals);
+            assert_eq!(done.outcome.summary.accepted(), 0, "{}", done.log());
+            assert_eq!(done.count("acknowledgement"), 0);
+            assert_eq!(
+                rejections(&done).last(),
+                Some(&RejectionReason::ShuttingDown)
+            );
+            let start = done.events[0].monotonic_ns.0;
+            assert!(time_of(&done, "shutdown-requested") <= start + 405_000_000);
+        }
+    }
+}
+
+#[test]
+fn a_clear_stop_flag_allows_commit_while_keys_are_still_queued() {
+    let mut requests_ms = vec![400];
+    requests_ms.extend(std::iter::repeat_n(403, 150));
+    let story = Story {
+        requests_ms,
+        stop_ms: 404,
+        pauses_us: vec![1000],
+        ..Story::default()
+    };
+    let done = play_with_inputs(&story, true);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    assert_eq!(done.accepted.len(), 1);
+}
+
 /// The images of the pulse are there at 404.7 ms, but the session gets them long after the
 /// request. An empty inbox does not show that.
 #[test]
@@ -219,6 +272,36 @@ fn no_image_from_before_the_request_comes_after_the_boundary() {
     assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
     // The next image waited in the driver at that time.
     assert!(done.accepted[0].boundary >= 80, "{:?}", done.accepted);
+}
+
+/// The copy stalls after the key press, while the disk looks for a name.
+#[test]
+fn groups_queued_during_reservation_are_drained_before_commit() {
+    let story = Story {
+        requests_ms: vec![400],
+        disk: vec![DiskTurn {
+            before_ms: 20,
+            ..DiskTurn::PROMPT
+        }],
+        troubles: vec![Trouble::SlowCopy {
+            pulse: 80,
+            us: 35_000,
+        }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    assert!(!done.accepted[0].group_waiting, "{:?}", done.accepted);
+    check(&story, &done);
+
+    // Reserving the name does not restart the deadline.
+    let done = play(&Story {
+        boundary_timeout_ms: 30,
+        ..story
+    });
+    assert_eq!(rejections(&done), [RejectionReason::BoundaryUnavailable]);
+    assert_eq!(done.count("acknowledgement"), 0);
+    assert_eq!(done.usage.retained, 0);
 }
 
 #[test]
@@ -729,6 +812,42 @@ fn a_skipped_trigger_is_found_at_every_place_of_a_window() {
             assert!(done.outcome.problem.is_some());
         }
     }
+}
+
+#[test]
+fn a_pulse_longer_than_the_shutdown_wait_is_cut_short_and_the_recording_is_invalid() {
+    let story = Story {
+        post: 1,
+        acknowledgement_ms: 18_446_744_073_709,
+        requests_ms: vec![400],
+        stop_ms: 450,
+        ..Story::default()
+    };
+    let done = play(&story);
+    let stop = time_of(&done, "shutdown-requested");
+    let waited = time_of(&done, "acquisition-stopped") - stop;
+    let limit = crate::Limits::default().final_counts.as_nanos() as u64;
+    assert!((limit..limit + 10_000_000).contains(&waited), "{waited}");
+    assert_eq!(done.outcome.summary.saved_invalid, 1, "{}", done.log());
+    assert_eq!(done.report.count(RequestState::Invalid), 1);
+    assert!(done.events.iter().any(|event| matches!(&event.body,
+        EventBody::Acknowledgement(pulse) if pulse.failure.is_some() && pulse.low_completed_ns.is_some()
+    )));
+}
+
+#[test]
+fn a_fault_that_spoils_the_recording_ends_the_shutdown_wait_for_its_pulse() {
+    let done = play(&Story {
+        post: 1,
+        acknowledgement_ms: 10_000,
+        requests_ms: vec![400],
+        stop_ms: 450,
+        accused_ms: Some(480),
+        ..Story::default()
+    });
+    let fault = time_of(&done, "integrity-fault");
+    assert!(time_of(&done, "acquisition-stopped") < fault + 10_000_000);
+    assert_eq!(done.outcome.summary.saved_invalid, 1, "{}", done.log());
 }
 
 /// Its window is full, but the acknowledgement is still high, so no writer has it yet. The log

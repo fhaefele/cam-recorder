@@ -34,7 +34,7 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 const PULSES_WITHOUT_WRAP: f64 = 65_000.0;
 const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
 /// Why the pulses do not start if the cameras are too slow to tell that no image comes.
-pub const IMAGES_UNKNOWN: &str = "it is not known whether images still arrive before the pulses, \
+const IMAGES_UNKNOWN: &str = "it is not known whether images still arrive before the pulses, \
      because a call to the cameras did not return in time";
 /// How long a start waits at most for the first images.
 const FIRST_IMAGES_LIMIT: Duration = Duration::from_secs(1);
@@ -99,7 +99,7 @@ impl BoundaryRequest {
 #[derive(Debug)]
 struct Boundary {
     request: u64,
-    /// Complete in the driver when the request was seen, and not sent yet.
+    /// Complete in the driver at the last check, and not sent yet.
     groups: u64,
 }
 
@@ -131,6 +131,8 @@ struct Sent {
     images: BTreeMap<CameraName, Delivered>,
     /// An image without a number was counted, which may have been none.
     is_uncertain: bool,
+    /// When the most recent report before the final one finished.
+    counters_reported: Option<Instant>,
     /// The counters of the board were read once more after the pulses, and reported.
     has_last_counters: bool,
     /// The last counts were read, so nothing may follow that they do not contain.
@@ -218,6 +220,7 @@ impl<C: Cameras> Capture<C> {
             sent: Mutex::new(Sent {
                 images: images.collect(),
                 is_uncertain: false,
+                counters_reported: None,
                 has_last_counters: false,
                 is_final: false,
             }),
@@ -283,7 +286,7 @@ impl<C: Cameras> Capture<C> {
 
     /// Reads the counts until two readings agree and no image can be on its way, and at
     /// most until `limit` has passed or the process has to end. The pulses must be stopped.
-    pub fn boundaries(&self, limit: Duration) -> QuietBoundaries {
+    fn boundaries(&self, limit: Duration) -> QuietBoundaries {
         let stopped = Instant::now();
         let give_up = stopped + limit;
         let mut earlier = self.read_counts();
@@ -316,12 +319,57 @@ impl<C: Cameras> Capture<C> {
         self.context.read_counts(false, || self.has_call_returned())
     }
 
+    /// Only an image call that returned late and empty permits a fresh start. The
+    /// caller still has to stop acquisition before it can report that to the recorder.
+    pub fn baseline(&mut self, limit: Duration) -> Result<QuietBoundaries, CameraError> {
+        let boundaries = self.boundaries(limit.max(2 * self.context.quiet));
+        self.check()?;
+        let unexpected =
+            || CameraError::failed("images or pulses arrive although the generator is stopped");
+        if boundaries.settled() {
+            // An image may have come while the pulses were counted.
+            if self.has_image(limit)? {
+                return Err(unexpected());
+            }
+            return Ok(boundaries);
+        }
+        if let Some(error) = boundaries.failure() {
+            return Err(error.clone());
+        }
+        let Some(earlier) = &boundaries.earlier else {
+            return Err(CameraError::failed(IMAGES_UNKNOWN));
+        };
+        let has_image = |camera: &Deliveries| camera.received > 0 || camera.queued != Ok(0);
+        if boundaries.is_complete
+            || !boundaries.is_none_on_its_way
+            || earlier != &boundaries.later
+            || earlier.cameras.values().any(has_image)
+        {
+            return Err(unexpected());
+        }
+        // The outstanding call could still hold an image or fail. Join it and
+        // check the driver again while the acquisition is still open.
+        self.context.shared.outputs.turn_off(Output::Pulses)?;
+        self.end_delivery();
+        if self.has_image(Duration::ZERO)?
+            || earlier.pulse_count != Ok(self.context.cameras.pulse_count()?)
+        {
+            return Err(unexpected());
+        }
+        for &camera in &self.context.names {
+            if self.context.cameras.lost_images(camera)? != 0 {
+                return Err(unexpected());
+            }
+        }
+        Err(CameraError::UnsettledBaseline)
+    }
+
     /// Whether an image has come. The boundaries read the pulses last, which can take long, and
     /// do not have an image that comes meanwhile.
     ///
     /// A call that has not returned yet may have one. That proves nothing on a busy computer,
     /// so this asks again until it is known, and fails only after `limit`.
-    pub fn has_image(&self, limit: Duration) -> Result<bool, CameraError> {
+    fn has_image(&self, limit: Duration) -> Result<bool, CameraError> {
         let give_up = Instant::now() + limit;
         loop {
             self.check()?;
@@ -375,6 +423,13 @@ impl<C: Cameras> Capture<C> {
         let has_ended = wait_until(give_up.max(least), || self.has_delivered());
         // Without their last reading of the counters nobody can prove the last images.
         self.wait_for_observers(give_up.max(least));
+        // A periodic reading can still have been in progress at the stop. Give the
+        // final reading that time back, within the extra second for ending the threads.
+        let reported = self.context.sent().counters_reported;
+        if let Some(at) = reported.filter(|&at| at > stopped) {
+            let overlap = (at - stopped).min(ENDING_TIME);
+            wait_until(give_up + overlap, || self.context.sent().has_last_counters);
+        }
         let later = self.context.read_counts(true, || has_ended);
         let lost = self.context.names.iter();
         let last = LastCounts {
@@ -430,7 +485,7 @@ impl<C: Cameras> Capture<C> {
     }
 
     /// Fails if the capture has failed.
-    pub fn check(&self) -> Result<(), CameraError> {
+    fn check(&self) -> Result<(), CameraError> {
         match &*self.context.phase() {
             Phase::Failed(error) => Err(error.clone()),
             Phase::Starting | Phase::Started | Phase::Reported => Ok(()),
@@ -475,13 +530,17 @@ impl<C: Cameras> Capture<C> {
     /// Ends the capture. Afterwards no image is held, nothing writes to the pool, and
     /// nothing is reported.
     pub fn end(&mut self) {
+        self.end_delivery();
+        self.wait_for_observers(Instant::now() + ENDING_TIME);
+        self.context.sent().is_final = true;
+    }
+
+    fn end_delivery(&mut self) {
         self.ask_to_end();
         if let Some(delivery) = self.delivery.take() {
             // A panic has raised the alarm already.
             let _ = delivery.join();
         }
-        self.wait_for_observers(Instant::now() + ENDING_TIME);
-        self.context.sent().is_final = true;
     }
 }
 
@@ -844,23 +903,31 @@ impl<C: Cameras> Context<C> {
         Ok(group)
     }
 
-    /// Answers a request for the boundary once nothing from before it is left. Call this only
-    /// while no image is in hand. Then every group that is complete and was not sent waits in
-    /// the driver.
+    /// Called between groups, with no image in hand. After sending a batch, check again
+    /// for groups that arrived while it was being copied. Never wait here for a drain.
     fn find_boundary(&self, boundary: &mut Option<Boundary>) {
-        if let Some(request) = self.shared.boundary.take() {
-            let waiting = self.names.iter();
-            let waiting = waiting.map(|&camera| self.cameras.waiting_images(camera));
-            // A group is complete if every camera has an image for it. If the driver does not
-            // answer, nothing is known, and the recorder gives the request up.
-            let groups = waiting.collect::<Result<Vec<_>, _>>().ok();
-            let groups = groups.and_then(|waiting| waiting.into_iter().min());
-            *boundary = groups.map(|groups| Boundary { request, groups });
-        }
-        if let Some(found) = boundary.take_if(|boundary| boundary.groups == 0) {
-            let request = found.request;
-            self.send(FromCameras::BoundaryFound { request });
-        }
+        let request = self.shared.boundary.take().or_else(|| {
+            boundary
+                .take_if(|batch| batch.groups == 0)
+                .map(|batch| batch.request)
+        });
+        let Some(request) = request else {
+            return;
+        };
+        // If a driver cannot answer, leave the recorder to time out the request.
+        let groups = self.names.iter().try_fold(u64::MAX, |fewest, &camera| {
+            self.cameras
+                .waiting_images(camera)
+                .map(|count| fewest.min(count))
+        });
+        *boundary = match groups {
+            Ok(0) => {
+                self.send(FromCameras::BoundaryFound { request });
+                None
+            }
+            Ok(groups) => Some(Boundary { request, groups }),
+            Err(_) => None,
+        };
     }
 
     fn take_in_hand(&self, camera: CameraName) -> MonotonicNanos {
@@ -933,6 +1000,9 @@ impl<C: Cameras> Context<C> {
         if !sent.is_final {
             self.shared.out.send(report);
             sent.has_last_counters = is_last;
+            if !is_last {
+                sent.counters_reported = Some(Instant::now());
+            }
         }
     }
 }

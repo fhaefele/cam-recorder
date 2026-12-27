@@ -87,7 +87,8 @@ pub struct Limits {
     /// Without a good reading of the pulse counter, of each transport counter or of the front
     /// input. Only the time counts in which the camera process sends images.
     pub counters: Duration,
-    /// For counts that do not change any more after the pulses were stopped.
+    /// For counts that do not change any more after the frame triggers were stopped.
+    /// Also bounds the wait for the last acknowledgement once raised during shutdown.
     pub final_counts: Duration,
     /// For the writers once the cameras are closed. It begins again whenever one of them
     /// has reached something, and grows with the images that they still have.

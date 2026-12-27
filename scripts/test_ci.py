@@ -30,6 +30,8 @@ METADATA = {
         package("playback", events="dev"),
         package("viewer", playback=None),
         package("preview"),
+        package("recording"),
+        package("writer", recording=None),
         package("timing"),
         package("install"),
         {"name": "cam-recorder", "manifest_path": "/repo/crates/recorder/Cargo.toml",
@@ -49,6 +51,11 @@ class Selection(unittest.TestCase):
         self.assertFalse(result["preview"])
         self.assertEqual(result["archive"], "all")
         self.assertEqual(result["viewer"], "-p cam-recorder-events -p cam-recorder-playback -p cam-recorder-viewer")
+
+    def test_musl_writer_follows_its_dependencies(self):
+        for path in ("crates/writer/src/lib.rs", "crates/recording/src/images.rs", "scripts/archive.cmake"):
+            self.assertTrue(ci.select([path], METADATA)["writer"], path)
+        self.assertFalse(ci.select(["crates/preview/src/lib.rs"], METADATA)["writer"])
 
     def test_shared_browser_driver(self):
         path = "crates/playback/tests/player/chromium.rs"
@@ -103,11 +110,11 @@ class Selection(unittest.TestCase):
         self.assertIn("--no-renames", command)
 
     def test_ci_accepts_exactly_the_planned_results(self):
-        jobs = ("workspace", "viewer", "archive", "dependencies")
+        jobs = ("workspace", "writer", "viewer", "archive", "dependencies")
         for plan in (ci.plan(), ci.plan(set()), ci.plan(ci.packages("timing"))):
             selection = {"outputs": {"plan": json.dumps(plan)}}
             expected = ("success",) + tuple("success" if plan[j] else "skipped" for j in jobs)
-            for results in itertools.product(("success", "skipped", "failure", "cancelled"), repeat=5):
+            for results in itertools.product(("success", "skipped", "failure", "cancelled"), repeat=len(jobs) + 1):
                 needs = {"select": dict(selection, result=results[0])}
                 needs.update({j: {"result": r} for j, r in zip(jobs, results[1:])})
                 self.assertEqual(ci.passed(needs), results == expected, results)

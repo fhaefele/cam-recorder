@@ -33,6 +33,7 @@ use crate::{
     Limits, Outcome, Plan, Revision,
     core::{Closed, Core, Effect},
     files::{FilesAnswer, FilesOrder, follow as follow_files},
+    run::Inputs,
     writers::{Followed, WriteJob, WriterAnswer, WriterOrder, follow, work, write},
 };
 
@@ -175,6 +176,8 @@ pub struct Accepted {
     pub path: String,
     /// The pulse of the newest image that the session had when it accepted this.
     pub boundary: u64,
+    /// Another complete group was still waiting for a copy at commit.
+    pub group_waiting: bool,
 }
 
 /// A session that is over.
@@ -250,12 +253,16 @@ pub fn settings(story: &Story, takes: &Path) -> (RequestedSession, Readback) {
 }
 
 pub fn play(story: &Story) -> Done {
-    let (bench, root) = captured(story, !story.replacements.is_empty());
+    play_with_inputs(story, false)
+}
+
+pub fn play_with_inputs(story: &Story, with_signals: bool) -> Done {
+    let (bench, root) = captured(story, !story.replacements.is_empty(), with_signals);
     let directory = bench.run.path().to_owned();
     bench.finish(directory, root)
 }
 
-fn captured(story: &Story, managed: bool) -> (Bench, tempfile::TempDir) {
+fn captured(story: &Story, managed: bool, with_signals: bool) -> (Bench, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(root.path()).unwrap();
     let takes = base.join("takes");
@@ -330,12 +337,22 @@ fn captured(story: &Story, managed: bool) -> (Bench, tempfile::TempDir) {
     }
     bench.core.begin(HostNanos(START));
     bench.perform(true);
-    (bench.capture(story, &plan, &begin), root)
+    (bench.capture(story, &plan, &begin, with_signals), root)
 }
 
 impl Bench {
-    fn capture(mut self, story: &Story, plan: &Plan, begin: &[EventBody]) -> Self {
+    fn capture(
+        mut self,
+        story: &Story,
+        plan: &Plan,
+        begin: &[EventBody],
+        with_signals: bool,
+    ) -> Self {
         let mut replacements = story.replacements.iter();
+        let (sender, queue) = mpsc::channel();
+        let stopping = Cell::new(false);
+        let stopped = || stopping.get();
+        let mut controls = Inputs::new(&queue, if with_signals { Some(&stopped) } else { None });
         let requests = story.requests_ms.iter().zip(story.keys_ms.iter().cycle());
         let requests = requests.map(|(&ms, key)| (ms + key, ms, None));
         let mut inputs: Vec<_> = requests.collect();
@@ -363,14 +380,14 @@ impl Bench {
                 self.disk_works(false);
                 self.perform(true);
             }
+            let idle = !self.cameras.is_dead && self.now >= caught_up + story.busy_ms * MS;
             if self.cameras.is_dead {
                 self.core
                     .camera_failed("synthetic end", true, HostNanos(self.now));
                 assert!(!self.core.is_deciding(), "lost process left a live ticket");
-            } else if self.now >= caught_up + story.busy_ms * MS {
+            } else if idle {
                 caught_up = self.now;
                 self.now += story.late_us * 1000;
-                self.core.caught_up(HostNanos(self.now));
             }
             self.perform(true);
             while let Some((_, ms, cause)) =
@@ -378,15 +395,19 @@ impl Bench {
             {
                 let detected = MonotonicNanos(START + ms * MS);
                 let input = match cause {
-                    Some(cause) => Input::Stop(StopRequest { cause, detected }),
+                    Some(cause) => {
+                        stopping.set(true);
+                        Input::Stop(StopRequest { cause, detected })
+                    }
                     None => Input::Request(RecordingRequest {
                         source: RequestSource::Keyboard,
                         detected,
                     }),
                 };
-                self.core.input(input, HostNanos(self.now));
-                self.perform(true);
+                sender.send(input).unwrap();
             }
+            controls.take(&mut self.core, idle, || HostNanos(self.now));
+            self.perform(true);
             if log_fails.take_if(|at| *at <= self.now).is_some() {
                 self.core.log_failed("synthetic", HostNanos(self.now));
             }
@@ -589,6 +610,7 @@ impl Bench {
                 path: segment.event_id.as_str().to_owned(),
                 // Camera zero may already have skipped a pulse without detection.
                 boundary: (self.groups_taken - self.cameras.first_group) as u64,
+                group_waiting: self.cameras.keeps_group_from(event.monotonic_ns.0),
             });
         }
         let _ = self.log.append(&event);
@@ -917,6 +939,7 @@ fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
             ..Story::default()
         },
         true,
+        false,
     );
     // Switch from simulated time to the host clock without expiring the writer.
     bench.core.plan.limits.writers = Duration::from_nanos(u64::MAX);
@@ -961,7 +984,7 @@ fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
 #[test]
 fn finishing_never_replays_a_retirement_or_infers_one_from_an_earlier_shutdown() {
     for retired in [false, true] {
-        let (bench, _root) = captured(&Story::default(), true);
+        let (bench, _root) = captured(&Story::default(), true, false);
         let mut ended = safely_ended(bench.cameras.pool);
         let mut session =
             crate::Session::with_core(bench.core, bench.run, None, &bench.log).unwrap();
@@ -993,6 +1016,7 @@ fn an_unretired_open_cannot_reuse_the_last_safe_outputs() {
                 ..Story::default()
             },
             true,
+            false,
         );
         let pool = bench.cameras.pool;
         let mut session =
@@ -1098,6 +1122,23 @@ fn explicit_acknowledgement_errors_end_a_managed_session() {
         assert_eq!(done.count("startup"), 1);
         assert_eq!(done.accepted.len(), 1);
         assert_eq!(done.outcome.summary.saved_valid, 0);
+        let pulse = done
+            .events
+            .iter()
+            .find_map(|event| match &event.body {
+                EventBody::Acknowledgement(pulse)
+                    if pulse.phase == cam_recorder_events::AcknowledgementPhase::Completed =>
+                {
+                    Some(pulse)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(pulse.high_completed_ns.0 - pulse.high_started_ns.0, 10_000);
+        assert_eq!(
+            pulse.low_completed_ns.unwrap().0 - pulse.low_started_ns.unwrap().0,
+            5_000
+        );
         assert!(done.outcome.problem.unwrap().message.contains(message));
     }
 }
@@ -1128,7 +1169,7 @@ fn retiring_a_process_lost_while_high_requires_safe_cleanup_and_exit() {
         (died, Some(release), false),
         (Exit::Reason(ExitReason::WrongMessage), Some(safe), false),
     ] {
-        let (mut bench, _root) = captured(&dies_while_high(), true);
+        let (mut bench, _root) = captured(&dies_while_high(), true, false);
         assert_eq!(bench.core.disposition, Disposition::Recovering);
         // The simulated clock can be far behind the host clock used by Session.
         bench.core.plan.limits.writers = Duration::from_nanos(u64::MAX);

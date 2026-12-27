@@ -53,8 +53,14 @@ impl Allocated {
     }
 
     pub(super) fn read(&self, address: u64, bytes: u64) -> io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        self.read_into(address, bytes, &mut data)?;
+        Ok(data)
+    }
+
+    pub(super) fn read_into(&self, address: u64, bytes: u64, data: &mut Vec<u8>) -> io::Result<()> {
         self.part(address, bytes)?;
-        self.file.read(address, bytes)
+        self.file.read_into(address, bytes, data)
     }
 }
 

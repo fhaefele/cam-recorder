@@ -83,17 +83,22 @@ impl PinnedFile {
 
     /// Reads a part of the file. The caller has checked that the length is
     /// reasonable, here it only must lie inside the file.
-    pub(crate) fn read(&self, offset: u64, length: u64) -> io::Result<Vec<u8>> {
+    pub(crate) fn read_into(
+        &self,
+        offset: u64,
+        length: u64,
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<()> {
         let is_inside = offset
             .checked_add(length)
             .is_some_and(|end| end <= self.bytes());
-        let mut bytes = Vec::new();
         let length = usize::try_from(length).ok().filter(|_| is_inside);
         let length = length.ok_or(io::ErrorKind::UnexpectedEof)?;
-        bytes.try_reserve_exact(length)?;
+        if bytes.capacity() < length {
+            bytes.try_reserve_exact(length - bytes.len())?;
+        }
         bytes.resize(length, 0);
-        system::read_exact_at(&self.file, &mut bytes, offset)?;
-        Ok(bytes)
+        system::read_exact_at(&self.file, bytes, offset)
     }
 }
 
@@ -210,7 +215,9 @@ mod tests {
             assert_eq!(file.require_unchanged(), Ok(()));
         }
         assert_eq!(file.bytes(), 7);
-        assert_eq!(file.read(1, 3).unwrap(), b"hec");
+        let mut bytes = Vec::new();
+        file.read_into(1, 3, &mut bytes).unwrap();
+        assert_eq!(bytes, b"hec");
     }
 
     #[test]
@@ -219,9 +226,14 @@ mod tests {
         let path = directory.path().join("a.h5");
         std::fs::write(&path, "checked").unwrap();
         let file = PinnedFile::open(&path).unwrap();
-        assert_eq!(file.read(7, 0).unwrap(), b"");
+        let mut bytes = vec![42];
+        file.read_into(7, 0, &mut bytes).unwrap();
+        assert!(bytes.is_empty());
         for (offset, length) in [(0, 8), (8, 0), (1, u64::MAX), (u64::MAX, 1)] {
-            assert!(file.read(offset, length).is_err(), "{offset} {length}");
+            assert!(
+                file.read_into(offset, length, &mut bytes).is_err(),
+                "{offset} {length}"
+            );
         }
     }
 
