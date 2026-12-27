@@ -342,6 +342,39 @@ mod tests {
     }
 
     #[test]
+    fn the_image_thread_limits_its_measured_processor_share() {
+        use rustix::time::{ClockId, clock_gettime};
+        use std::time::Instant;
+
+        let preview = "worker_cpu_percent = 25";
+        let settings = settings(
+            &[(1, 16, 8, 0), (2, 16, 8, 0)],
+            PixelFormat::Mono8,
+            200,
+            preview,
+        );
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let images = ImageThread::new(&settings, board, handover::channel(Duration::ZERO).1);
+
+        // Measure the work in processor time. Waiting to be scheduled already
+        // counts towards the required rest on a busy machine.
+        let cpu = || Duration::try_from(clock_gettime(ClockId::ThreadCPUTime)).unwrap();
+        let start = Instant::now();
+        let before = cpu();
+        let work = images.share.start();
+        let busy = Duration::from_millis(5);
+        let until = cpu() + busy;
+        while cpu() < until {
+            std::hint::spin_loop();
+        }
+        let rest = images.share.rest(&work);
+        assert!(rest <= (cpu() - before) * 4);
+        images.board.pause(rest);
+        assert!(start.elapsed() >= busy * 4);
+    }
+
+    #[test]
     fn files_have_room_beside_the_working_memory() {
         let preview = "max_width = 1920\nmax_height = 1080\nworker_memory_mib = 256";
         let cameras = [(1, 8192, 8192, 0), (2, 8192, 8192, 0)];
