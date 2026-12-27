@@ -823,6 +823,43 @@ fn a_flood_of_recordings_or_settings_is_refused_before_it_fills_the_memory() {
     }
 }
 
+/// Each start of the cameras can name other ones, and the recordings after it
+/// remember them.
+#[test]
+fn a_flood_of_cameras_is_refused_before_it_fills_the_memory() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    recorder.accept();
+    let [startup, request] = ["startup", "request"].map(|name| recorder.last(name));
+    let mut events = recorder.events;
+    let recordings = 50;
+    for number in 0..recordings {
+        let mut startup = startup.clone();
+        let settings = &mut startup["resolved_configuration"];
+        for camera in 1..=100 {
+            let id = format!("SYN-{number}-{camera}");
+            settings[format!("camera{camera}")] = json!({"hardware_id": id});
+        }
+        startup["camera_count"] = json!(100);
+        let mut request = request.clone();
+        let path = request["event_id"].as_str().unwrap();
+        request["event_id"] = json!(path.replace(".h5", &format!("-{number}.h5")));
+        events.extend([startup, request]);
+    }
+    let read = |session_bytes| {
+        let limits = ReadLimits {
+            session_bytes,
+            ..ReadLimits::default()
+        };
+        let log = text(&events);
+        let mut reader = LogReader::with_limits(log.as_bytes(), limits);
+        assert_eq!(reader.by_ref().count(), events.len());
+        reader.recordings().len()
+    };
+    assert_eq!(read(10_000_000), recordings + 1);
+    assert!(read(100_000) < 20);
+}
+
 /// The lines after the limit are not compared with anything.
 #[test]
 fn a_reader_that_is_full_does_not_repeat_the_last_contradiction() {

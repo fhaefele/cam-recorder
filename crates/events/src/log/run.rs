@@ -98,7 +98,7 @@ pub(super) struct Run {
     /// The directory of the recordings, exactly as the first one spells it.
     recordings_directory: Option<String>,
     pub accepted: HashMap<EventId, Recording>,
-    paths_bytes: usize,
+    held_text_bytes: usize,
     pub troubles: Troubles,
     /// From `shutdown-complete`, if it agrees with the lines before it.
     pub summary: Option<RecordingSummary>,
@@ -196,7 +196,7 @@ impl Run {
             rejected: 0,
             recordings_directory: None,
             accepted: HashMap::new(),
-            paths_bytes: 0,
+            held_text_bytes: 0,
             troubles: Troubles::default(),
             summary: None,
         }
@@ -593,9 +593,13 @@ impl Run {
                 slot.into_mut()
             }
             Slot::Vacant(slot) => {
-                let settings = self.settings.as_ref();
-                let expected = settings.map(|settings| settings.frames.clone());
-                self.paths_bytes += 2 * segment.event_id.as_str().len();
+                let expected = self.settings.as_ref().map(|settings| &settings.frames);
+                // All recordings with these settings share them.
+                let new = expected.filter(|frames| Arc::strong_count(frames) == 1);
+                let new = new.into_iter().flat_map(|frames| frames.keys());
+                let new = new.map(|camera| camera.len() + 2 * size_of::<(String, u64)>());
+                self.held_text_bytes += 2 * segment.event_id.as_str().len() + new.sum::<usize>();
+                let expected = expected.cloned();
                 slot.insert(Recording::new(number, segment, expected))
             }
         };
@@ -647,7 +651,7 @@ impl Run {
                 (recording, agree(is_same, Conflict::Acceptance))
             }
             Slot::Vacant(slot) => {
-                self.paths_bytes += 2 * segment.event_id.as_str().len();
+                self.held_text_bytes += 2 * segment.event_id.as_str().len();
                 let recording = slot.insert(Recording::new(number, segment, None));
                 (recording, Err(Conflict::NeverAccepted))
             }
@@ -662,7 +666,7 @@ impl Run {
     /// is also its key.
     pub fn held_bytes(&self) -> usize {
         let steps = self.revisions.len() + self.disputed.len();
-        self.paths_bytes + self.accepted.len() * size_of::<(EventId, Recording)>() + 32 * steps
+        self.held_text_bytes + self.accepted.len() * size_of::<(EventId, Recording)>() + 32 * steps
     }
 
     fn confirm(&self, summary: &RecordingSummary) -> Result<(), Conflict> {
