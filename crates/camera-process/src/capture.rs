@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     io,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
@@ -34,25 +34,46 @@ const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
 /// that needs longer, a camera that skips pulses is a fault instead.
 const FIRST_PULSES_LIMIT: Duration = Duration::from_secs(1);
 /// How long the threads of a capture have at least to end. They notice it within
-/// some milliseconds, unless a call to the cameras takes longer.
+/// some milliseconds, unless a call to the cameras takes longer. Only one that can have
+/// an image is waited for any longer.
 const ENDING_TIME: Duration = Duration::from_secs(1);
 
 /// The threads between a start and a stop of the acquisition.
+///
+/// Everything that they report goes through [`Context::send`]. It is silent once the last
+/// counts were read, so a call that returns later cannot disturb the next capture.
 ///
 /// Dropping it only asks the threads to end. [`Self::end`] waits for them.
 #[derive(Debug)]
 pub struct Capture<C: Cameras> {
     context: Arc<Context<C>>,
-    threads: Vec<JoinHandle<()>>,
+    /// The only thread that has images and writes to the pool. Acquisition cannot stop
+    /// before it has ended.
+    delivery: Option<JoinHandle<()>>,
+    /// Those that only read, and have something to say at the end. No stop fails because
+    /// of them.
+    observers: Vec<JoinHandle<()>>,
     /// Closing it ends the reading of the counters at once.
     counters: Option<Sender<()>>,
+    /// Present once the last counts were read with all images in them.
+    last: Option<LastCounts>,
+}
+
+/// They stay right when stopping the acquisition fails.
+#[derive(Clone, Debug)]
+pub struct LastCounts {
+    pub boundaries: QuietBoundaries,
+    /// Images that the driver discarded.
+    pub lost: BTreeMap<CameraName, Result<u64, CameraError>>,
+    /// Whether no thread can have an image any more.
+    pub has_ended: bool,
 }
 
 #[derive(Debug)]
 struct Context<C: Cameras> {
     cameras: Arc<C>,
     shared: Arc<Shared>,
-    pool: Arc<CameraPool>,
+    names: Vec<CameraName>,
     /// Time between two readings of the counts.
     quiet: Duration,
     ending: AtomicBool,
@@ -65,6 +86,8 @@ struct Context<C: Cameras> {
     waits: AtomicU64,
     /// Since when images have to come, while pulses do.
     pulses_since: Mutex<Option<Instant>>,
+    /// The count of the pulses before the first one of this capture.
+    count_before: OnceLock<u64>,
 }
 
 /// What the recorder has been told.
@@ -81,6 +104,16 @@ struct Delivered {
     sent: u64,
     /// Taken from the driver, and neither in a group nor in a fault yet.
     in_hand: u64,
+    /// In a fault, because they cannot be used.
+    failed: u64,
+}
+
+/// One reading of all counts.
+#[derive(Debug)]
+struct Counts {
+    reading: BoundaryReading,
+    /// Whether each camera has made as many images as pulses came.
+    all_answered: bool,
 }
 
 /// Who hears about an error of the capture thread.
@@ -104,8 +137,8 @@ impl<C: Cameras> Capture<C> {
         frame_rate_hz: f64,
         request: StartCapture,
     ) -> io::Result<Self> {
-        let shapes = pool.layout().shapes();
-        let images = shapes.map(|(camera, _)| (camera, Delivered::default()));
+        let names: Vec<_> = pool.layout().shapes().map(|(camera, _)| camera).collect();
+        let images = names.iter().map(|&camera| (camera, Delivered::default()));
         let context = Arc::new(Context {
             cameras: Arc::clone(cameras),
             phase: Mutex::new(Phase::Starting),
@@ -114,20 +147,23 @@ impl<C: Cameras> Capture<C> {
                 images: images.collect(),
                 is_final: false,
             }),
-            pool,
+            names,
             quiet: request.quiet,
             ending: AtomicBool::new(false),
             frame_rate_hz,
             confirmed: AtomicBool::new(false),
             waits: AtomicU64::new(0),
             pulses_since: Mutex::new(None),
+            count_before: OnceLock::new(),
         });
         let mut capture = Self {
             context,
-            threads: Vec::new(),
+            delivery: None,
+            observers: Vec::new(),
             counters: None,
+            last: None,
         };
-        match capture.spawn_all(request) {
+        match capture.spawn_all(pool, request) {
             Ok(()) => Ok(capture),
             Err(error) => {
                 capture.end();
@@ -136,43 +172,46 @@ impl<C: Cameras> Capture<C> {
         }
     }
 
-    fn spawn_all(&mut self, request: StartCapture) -> io::Result<()> {
-        self.spawn("capture", move |context| {
-            context.deliver_groups(request.group_limit);
-        })?;
+    fn spawn_all(&mut self, pool: Arc<CameraPool>, request: StartCapture) -> io::Result<()> {
+        self.delivery = Some(self.spawn("capture", move |context| {
+            context.deliver_groups(&pool, request.group_limit);
+        })?);
         self.context.report_counters();
         let (counters, closed) = channel();
         self.counters = Some(counters);
-        self.spawn("read counters", move |context| {
+        let observer = self.spawn("read counters", move |context| {
             context.watch_counters(&closed);
         })?;
+        self.observers.push(observer);
+        if request.watch_front_input {
+            let observer = self.spawn("read front input", |context| {
+                let stopped = || context.ending() || context.has_failed();
+                front_input::watch(&*context.cameras, stopped, |message| context.send(message));
+            })?;
+            self.observers.push(observer);
+        }
+        // Nobody waits for its end. A reading that is still under way then has nothing to
+        // say any more.
         self.spawn("read pulses", move |context| {
             context.watch_pulses(request.pulse_reading_interval);
         })?;
-        if request.watch_front_input {
-            self.spawn("read front input", |context| {
-                let stopped = || context.ending() || context.has_failed();
-                front_input::watch(&*context.cameras, stopped, &context.shared.out);
-            })?;
-        }
         Ok(())
     }
 
     fn spawn(
-        &mut self,
+        &self,
         name: &str,
         work: impl FnOnce(&Context<C>) + Send + 'static,
-    ) -> io::Result<()> {
+    ) -> io::Result<JoinHandle<()>> {
         let context = Arc::clone(&self.context);
-        self.threads.push(spawn(name, move || work(&context))?);
-        Ok(())
+        spawn(name, move || work(&context))
     }
 
-    /// Reads the counts until two readings agree, and at most until `limit` has
-    /// passed or the process has to end. The pulses must be stopped.
+    /// Reads the counts until two readings agree and no image can be on its way, and at
+    /// most until `limit` has passed or the process has to end. The pulses must be stopped.
     pub fn boundaries(&self, limit: Duration) -> QuietBoundaries {
-        let give_up = Instant::now() + limit;
-        let capture_ended = || self.threads.first().is_none_or(JoinHandle::is_finished);
+        let stopped = Instant::now();
+        let give_up = stopped + limit;
         let mut earlier = self.context.read_counts(false);
         loop {
             // An image that was just taken is in no count for a moment. If the
@@ -182,51 +221,73 @@ impl<C: Cameras> Capture<C> {
             if !self.context.sleep(self.context.quiet) {
                 return QuietBoundaries {
                     earlier: None,
-                    later: earlier,
+                    later: earlier.reading,
                     is_complete: false,
+                    is_none_on_its_way: false,
                 };
             }
-            let counted = self.context.waits.load(SeqCst) != waits || capture_ended();
+            let counted = self.context.waits.load(SeqCst) != waits || self.has_delivered();
+            let later = self.context.read_counts(false);
             let boundaries = QuietBoundaries {
-                earlier: Some(earlier),
-                later: self.context.read_counts(false),
+                earlier: Some(earlier.reading),
+                is_none_on_its_way: later.is_none_on_its_way(stopped),
+                later: later.reading.clone(),
                 is_complete: counted,
             };
             if boundaries.settled() || Instant::now() >= give_up {
                 return boundaries;
             }
-            earlier = boundaries.later;
+            earlier = later;
         }
     }
 
     /// Reads the counts for the last time, once no more images come or `limit` has
     /// passed. The pulses must be stopped.
     ///
-    /// All threads end before the last reading, so that every image is in it. If one
-    /// does not end in time, the reading is not complete and no group is sent any
-    /// more. Returns whether all have ended.
-    pub fn finish(&mut self, limit: Duration) -> (QuietBoundaries, bool) {
-        let give_up = Instant::now() + limit;
+    /// The thread with the images ends before the last reading, so that every image is in
+    /// it. If it does not end in time, the reading is not complete and no group is sent any
+    /// more. This can be called again then. Otherwise the same counts are returned again.
+    pub fn finish(&mut self, limit: Duration) -> LastCounts {
+        if let Some(last) = &self.last {
+            return last.clone();
+        }
+        let stopped = Instant::now();
+        let give_up = stopped + limit;
         let quiet = self.boundaries(limit);
-        let has_ended = self.end_until(give_up.max(Instant::now() + ENDING_TIME));
-        let boundaries = QuietBoundaries {
-            earlier: quiet.earlier,
-            later: self.context.read_counts(true),
-            is_complete: has_ended,
+        self.ask_to_end();
+        let least = Instant::now() + ENDING_TIME;
+        let has_ended = wait_until(give_up.max(least), || self.has_delivered());
+        self.wait_for_observers(least);
+        let later = self.context.read_counts(true);
+        let lost = self.context.names.iter();
+        let last = LastCounts {
+            boundaries: QuietBoundaries {
+                earlier: quiet.earlier,
+                is_none_on_its_way: later.is_none_on_its_way(stopped),
+                later: later.reading,
+                is_complete: has_ended,
+            },
+            // Last, because the driver can still lose an image of the last pulses.
+            lost: lost
+                .map(|&camera| (camera, self.context.cameras.lost_images(camera)))
+                .collect(),
+            has_ended,
         };
-        (boundaries, has_ended)
+        if has_ended {
+            self.last = Some(last.clone());
+        }
+        last
     }
 
-    /// Asks all threads to end, and returns whether they have ended until then.
-    fn end_until(&mut self, give_up: Instant) -> bool {
-        self.ask_to_end();
-        while !self.threads.iter().all(JoinHandle::is_finished) {
-            if Instant::now() >= give_up {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        true
+    /// Whether the thread with the images has ended.
+    fn has_delivered(&self) -> bool {
+        self.delivery.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    fn wait_for_observers(&self, give_up: Instant) {
+        wait_until(give_up, || {
+            self.observers.iter().all(JoinHandle::is_finished)
+        });
     }
 
     fn ask_to_end(&mut self) {
@@ -234,10 +295,19 @@ impl<C: Cameras> Capture<C> {
         self.counters = None;
     }
 
-    /// Says whether pulses come now. While they do, they are counted, and silence of all
-    /// cameras is a fault. Call this after they have started and before they stop.
-    pub fn expect_images(&self, expected: bool) {
-        *self.context.pulses_since() = expected.then(Instant::now);
+    /// The pulses have started, so from now on they are counted, and silence of all cameras
+    /// is a fault. `before` has the counts from before the first pulse.
+    pub fn expect_images(&self, before: &QuietBoundaries) {
+        if let Ok(count) = before.later.pulse_count {
+            // Only the first start of a capture counts.
+            let _ = self.context.count_before.set(count);
+        }
+        *self.context.pulses_since() = Some(Instant::now());
+    }
+
+    /// Call this before the pulses stop.
+    pub fn expect_silence(&self) {
+        *self.context.pulses_since() = None;
     }
 
     /// Fails if the capture has failed.
@@ -279,13 +349,35 @@ impl<C: Cameras> Capture<C> {
         Ok(())
     }
 
-    /// Ends all threads. Afterwards no image is held.
-    pub fn end(mut self) {
+    /// Ends the capture. Afterwards no image is held, nothing writes to the pool, and
+    /// nothing is reported.
+    pub fn end(&mut self) {
         self.ask_to_end();
-        for thread in self.threads.drain(..) {
+        if let Some(delivery) = self.delivery.take() {
             // A panic has raised the alarm already.
-            let _ = thread.join();
+            let _ = delivery.join();
         }
+        self.wait_for_observers(Instant::now() + ENDING_TIME);
+        self.context.sent().is_final = true;
+    }
+}
+
+/// Returns whether it became true in time.
+fn wait_until(give_up: Instant, is_true: impl Fn() -> bool) -> bool {
+    while !is_true() {
+        if Instant::now() >= give_up {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+impl Counts {
+    /// Whether no image can come any more after the pulses have `stopped`. Nothing shows an
+    /// image that is being transferred, so a missing one has some time to come.
+    fn is_none_on_its_way(&self, stopped: Instant) -> bool {
+        self.all_answered || stopped.elapsed() >= QuietBoundaries::LATEST_IMAGE
     }
 }
 
@@ -343,45 +435,64 @@ impl<C: Cameras> Context<C> {
     }
 
     /// After the last reading nothing of this capture is sent any more.
-    fn read_counts(&self, is_last: bool) -> BoundaryReading {
+    fn read_counts(&self, is_last: bool) -> Counts {
         // Images only move from the driver to this process, so reading in this
         // order can count one twice but cannot leave one out.
-        let cameras = self.pool.layout().shapes();
-        let waiting = cameras.map(|(camera, _)| (camera, self.cameras.waiting_images(camera)));
+        let cameras = self.names.iter();
+        let waiting = cameras.map(|&camera| (camera, self.cameras.waiting_images(camera)));
         let waiting: Vec<_> = waiting.collect();
         let delivered = {
             let mut sent = self.sent();
             sent.is_final |= is_last;
             sent.images.clone()
         };
+        let pulse_count = self.cameras.pulse_count();
+        // Before the first pulse no image is expected.
+        let pulses = self.count_before.get().zip(pulse_count.as_ref().ok());
+        // The counter has at least 16 bits and wraps.
+        let pulses = pulses.map(|(before, count)| count.wrapping_sub(*before) as u16);
+        let mut all_answered = true;
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
-            let Delivered { sent, in_hand } = delivered[&camera];
+            let delivered = delivered[&camera];
+            let queued = waiting.map(|waiting| waiting + delivered.in_hand);
+            if let Some(pulses) = pulses {
+                let lost = self.cameras.lost_images(camera);
+                let known = queued.as_ref().ok().zip(lost.ok());
+                let made =
+                    known.map(|(queued, lost)| delivered.sent + delivered.failed + queued + lost);
+                all_answered &= made.map(|made| made as u16) == Some(pulses);
+            }
             let deliveries = Deliveries {
-                received: sent,
-                queued: waiting.map(|waiting| waiting + in_hand),
+                received: delivered.sent,
+                queued,
             };
             (camera, deliveries)
         });
-        BoundaryReading {
+        let reading = BoundaryReading {
             cameras: cameras.collect(),
-            pulse_count: self.cameras.pulse_count(),
+            pulse_count,
+        };
+        Counts {
+            reading,
+            all_answered,
         }
     }
 
-    fn deliver_groups(&self, group_limit: Duration) {
-        let cameras = self.pool.layout().shapes().map(|(camera, _)| camera);
+    fn deliver_groups(&self, pool: &CameraPool, group_limit: Duration) {
+        let cameras = self.names.iter().copied();
         let mut first = FirstPulses::new(cameras, self.frame_rate_hz);
-        let copying = Copying::new(self.pool.layout());
+        let copying = Copying::new(pool.layout());
         let result: Result<(), Box<CaptureFault>> = thread::scope(|scope| {
             let helpers = copying.start_helpers(scope);
             let _helpers = helpers.map_err(|error| boxed(CameraError::failed(error)))?;
-            while self.deliver_group(group_limit, &copying, &mut first)? {}
+            while self.deliver_group(pool, group_limit, &copying, &mut first)? {}
             Ok(())
         });
         if let Err(fault) = result
             && self.report(*fault)
         {
-            // Nobody takes the images any more. If this fails, the alarm is raised.
+            // Nobody takes the images any more. If this fails or takes too long, the alarm
+            // is raised.
             let _ = self.shared.outputs.turn_off(Output::Pulses);
         }
     }
@@ -398,7 +509,9 @@ impl<C: Cameras> Context<C> {
         let mut sent = self.sent();
         if !sent.is_final {
             for (camera, _) in fault.images() {
-                sent.images.entry(camera).or_default().in_hand = 0;
+                let images = sent.images.entry(camera).or_default();
+                images.in_hand = 0;
+                images.failed += 1;
             }
             self.shared.out.send(FromCameras::Fault(fault));
         }
@@ -410,6 +523,7 @@ impl<C: Cameras> Context<C> {
     /// an error nothing says any more which images belong together.
     fn deliver_group<'a>(
         &'a self,
+        pool: &'a CameraPool,
         limit: Duration,
         copying: &Copying<'a, C::Image<'a>>,
         first: &mut FirstPulses,
@@ -441,7 +555,7 @@ impl<C: Cameras> Context<C> {
         // short delay of the recorder loses nothing. A failure must not wait for
         // long, and without a slot its images stay in the count of the queued ones.
         let give_up = failures.any().then(|| Instant::now() + limit);
-        let slot = self.shared.slots.begin(&self.pool, || {
+        let slot = self.shared.slots.begin(pool, || {
             self.ending() || give_up.is_some_and(|give_up| Instant::now() >= give_up)
         });
         let slot = match slot {
@@ -500,7 +614,7 @@ impl<C: Cameras> Context<C> {
         };
         let began = Instant::now();
         let mut deadline = None;
-        for (camera, _) in self.pool.layout().shapes() {
+        for &camera in &self.names {
             let image = loop {
                 if self.ending() {
                     group.has_ended = true;
@@ -563,7 +677,7 @@ impl<C: Cameras> Context<C> {
     }
 
     fn other_image_waits(&self, camera: CameraName) -> Result<bool, CameraError> {
-        for (other, _) in self.pool.layout().shapes() {
+        for &other in &self.names {
             if other != camera && self.cameras.waiting_images(other)? > 0 {
                 return Ok(true);
             }
@@ -618,8 +732,8 @@ impl<C: Cameras> Context<C> {
 
     fn report_counters(&self) {
         let at = MonotonicNanos::now();
-        let cameras = self.pool.layout().shapes();
-        let cameras = cameras.map(|(camera, _)| (camera, self.cameras.counters(camera)));
+        let cameras = self.names.iter();
+        let cameras = cameras.map(|&camera| (camera, self.cameras.counters(camera)));
         let cameras = cameras.collect();
         self.send(FromCameras::Counters(CounterReport { at, cameras }));
     }

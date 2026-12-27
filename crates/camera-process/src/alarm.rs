@@ -88,7 +88,8 @@ pub struct Sources {
     pub signals: OwnedFd,
 }
 
-/// Raises the alarm if the recorder is gone or frozen or if a signal arrives.
+/// Raises the alarm if the recorder is gone or frozen, if a signal arrives, or if switching
+/// an output off hangs.
 /// After any alarm it sees to it that the process ends.
 ///
 /// The end of the socket is the first sign of a dead recorder: the kernel closes
@@ -124,6 +125,9 @@ pub fn watch(
             alarm.raise(ExitReason::Terminated);
         } else if out.has_stopped() {
             alarm.raise(ExitReason::RecorderNotReading);
+        } else if outputs.is_overdue() {
+            // The guards try it themselves now.
+            alarm.raise(ExitReason::Hung);
         }
     }
     let _ = work.send(Work::End);

@@ -2,7 +2,7 @@ use std::{thread, time::Duration};
 
 use cam_recorder_camera_protocol::{FromCameras, InputSample, MonotonicNanos};
 
-use crate::{Cameras, outbox::Outbox};
+use crate::Cameras;
 
 const READ_INTERVAL: Duration = Duration::from_micros(100);
 /// While the level stays the same.
@@ -12,7 +12,11 @@ const LONGEST_PAUSE: Duration = Duration::from_millis(2);
 
 /// Reads the front input until `stopped`, and reports the first and the last
 /// sample of every level.
-pub fn watch(cameras: &impl Cameras, stopped: impl Fn() -> bool, out: &Outbox) {
+pub fn watch(
+    cameras: &impl Cameras,
+    stopped: impl Fn() -> bool,
+    mut report: impl FnMut(FromCameras),
+) {
     let mut thinning = Thinning::default();
     while !stopped() {
         let began = MonotonicNanos::now();
@@ -23,16 +27,16 @@ pub fn watch(cameras: &impl Cameras, stopped: impl Fn() -> bool, out: &Outbox) {
                     ended: MonotonicNanos::now(),
                     high,
                 };
-                thinning.add(reading, |message| out.send(message));
+                thinning.add(reading, &mut report);
             }
             Err(error) => {
-                thinning.finish(|message| out.send(message));
-                return out.send(FromCameras::InputFailed(error));
+                thinning.finish(&mut report);
+                return report(FromCameras::InputFailed(error));
             }
         }
         thread::sleep(READ_INTERVAL);
     }
-    thinning.finish(|message| out.send(message));
+    thinning.finish(report);
 }
 
 /// The input had this level at some moment between the two times, which can be far

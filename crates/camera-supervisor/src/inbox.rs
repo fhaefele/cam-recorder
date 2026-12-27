@@ -1,55 +1,73 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-/// How old the first message may get during a capture before no more are read.
-///
-/// The camera process ends itself if nobody reads for some seconds. It could not
-/// know that nobody takes its images if a thread read on for the recorder. Without a
-/// capture the recorder may be busy for as long as it likes.
-const OLDEST: Duration = Duration::from_secs(1);
-/// Bounds the memory if the camera process sends without end. Far more than what
-/// arrives within [`OLDEST`].
+use cam_recorder_camera_protocol::{FromCameras, MonotonicNanos};
+
+use crate::pulses::Pulses;
+
+/// Bounds the memory if the camera process sends without end. While pulses can come it is
+/// far more than what arrives until the process gives up a recorder that takes nothing.
 const MOST: usize = 1 << 14;
 
 /// Passes messages from the thread that reads them to the recorder.
 ///
-/// Returns the two ends. Each of them ends the work of the other one when it is
+/// Messages are read as soon as they come, so whatever has arrived is in here. Returns the
+/// two ends and how far they are. Each end ends the work of the other one when it is
 /// dropped.
-pub fn inbox<T>() -> (Sender<T>, Receiver<T>) {
+pub fn inbox() -> (Sender, Receiver, Progress) {
     let shared = Arc::new(Shared {
-        state: Mutex::new(State {
-            messages: VecDeque::new(),
-            is_closed: false,
-            is_capturing: false,
-        }),
+        state: Mutex::default(),
         changed: Condvar::new(),
     });
-    (Sender(Arc::clone(&shared)), Receiver(shared))
+    (
+        Sender(Arc::clone(&shared)),
+        Receiver(Arc::clone(&shared)),
+        Progress(shared),
+    )
+}
+
+/// A message with the time when it was complete.
+#[derive(Debug)]
+pub struct Arrival {
+    pub at: MonotonicNanos,
+    /// The same time.
+    pub arrived: Instant,
+    /// The text says what is wrong with it. Nothing follows then.
+    pub message: Result<FromCameras, String>,
 }
 
 #[derive(Debug)]
-pub struct Sender<T>(Arc<Shared<T>>);
+pub struct Sender(Arc<Shared>);
 
 #[derive(Debug)]
-pub struct Receiver<T>(Arc<Shared<T>>);
+pub struct Receiver(Arc<Shared>);
+
+/// What the camera process hears about the recorder.
+#[derive(Debug)]
+pub struct Progress(Arc<Shared>);
 
 #[derive(Debug)]
-struct Shared<T> {
-    state: Mutex<State<T>>,
+struct Shared {
+    state: Mutex<State>,
     /// One thread at most waits for it, because the inbox is not empty and full at
     /// the same time.
     changed: Condvar,
 }
 
-#[derive(Debug)]
-struct State<T> {
-    messages: VecDeque<(Instant, T)>,
+#[derive(Debug, Default)]
+struct State {
+    messages: VecDeque<Arrival>,
+    /// How many of them are groups.
+    groups: usize,
+    /// How many messages have arrived.
+    arrived: u64,
+    /// The highest number that [`Progress::read`] has returned.
+    shown: u64,
+    pulses: Pulses,
     is_closed: bool,
-    /// Whether [`OLDEST`] applies.
-    is_capturing: bool,
 }
 
 /// Why there is no message.
@@ -61,15 +79,10 @@ pub enum Nothing {
     More,
 }
 
-impl<T> Shared<T> {
-    fn lock(&self) -> MutexGuard<'_, State<T>> {
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
         // Every change is complete before anything can panic.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn set_capturing(&self, is_capturing: bool) {
-        self.lock().is_capturing = is_capturing;
-        self.changed.notify_one();
     }
 
     fn close(&self) {
@@ -78,16 +91,18 @@ impl<T> Shared<T> {
     }
 }
 
-impl<T> Sender<T> {
+impl Sender {
     /// Returns when the next message may be read, or `false` if nobody takes it.
-    pub fn send(&self, message: T) -> bool {
+    pub fn send(&self, arrival: Arrival) -> bool {
         let mut state = self.0.lock();
-        state.messages.push_back((Instant::now(), message));
+        if let Ok(message) = &arrival.message {
+            state.pulses.note(message);
+        }
+        state.groups += usize::from(is_group(&arrival));
+        state.messages.push_back(arrival);
+        state.arrived += 1;
         self.0.changed.notify_one();
-        while !state.is_closed
-            && let Some((added, _)) = state.messages.front()
-            && ((state.is_capturing && added.elapsed() > OLDEST) || state.messages.len() >= MOST)
-        {
+        while !state.is_closed && state.messages.len() >= MOST {
             let woken = self.0.changed.wait(state);
             state = woken.unwrap_or_else(PoisonError::into_inner);
         }
@@ -95,32 +110,26 @@ impl<T> Sender<T> {
     }
 }
 
-impl<T> Sender<T> {
-    /// No more images come from the capture.
-    pub fn capture_has_ended(&self) {
-        self.0.set_capturing(false);
-    }
-}
-
-impl<T> Drop for Sender<T> {
+impl Drop for Sender {
     fn drop(&mut self) {
         self.0.close();
     }
 }
 
-impl<T> Receiver<T> {
-    /// Says whether the recorder has to take the messages promptly from now on.
-    pub fn set_capturing(&self, is_capturing: bool) {
-        self.0.set_capturing(is_capturing);
+impl Receiver {
+    /// Call this before a request to start a capture is sent.
+    pub fn starting(&self) {
+        self.0.lock().pulses.starting();
     }
 
     /// The next message. Returns one that is there also if the time is over.
-    pub fn receive(&self, until: Instant) -> Result<T, Nothing> {
+    pub fn receive(&self, until: Instant) -> Result<Arrival, Nothing> {
         let mut state = self.0.lock();
         loop {
-            if let Some((_, message)) = state.messages.pop_front() {
+            if let Some(arrival) = state.messages.pop_front() {
+                state.groups -= usize::from(is_group(&arrival));
                 self.0.changed.notify_one();
-                return Ok(message);
+                return Ok(arrival);
             }
             if state.is_closed {
                 return Err(Nothing::More);
@@ -133,10 +142,81 @@ impl<T> Receiver<T> {
             state = woken.unwrap_or_else(PoisonError::into_inner).0;
         }
     }
+
+    /// Whether such a message has arrived and was not taken yet. If no more can arrive, the
+    /// end of the messages says enough, so this is true as well.
+    pub fn has(&self, wanted: impl Fn(&FromCameras) -> bool) -> bool {
+        let state = self.0.lock();
+        let mut messages = state.messages.iter();
+        // Whoever takes a wrong message knows more.
+        state.is_closed || messages.any(|arrival| arrival.message.as_ref().is_ok_and(&wanted))
+    }
 }
 
-impl<T> Drop for Receiver<T> {
+impl Receiver {
+    /// How many groups wait here.
+    pub fn groups(&self) -> usize {
+        self.0.lock().groups
+    }
+}
+
+const fn is_group(arrival: &Arrival) -> bool {
+    matches!(arrival.message, Ok(FromCameras::Group(_)))
+}
+
+impl Drop for Receiver {
     fn drop(&mut self) {
         self.0.close();
+    }
+}
+
+impl Progress {
+    /// How many messages the recorder has read, for the camera process, which ends itself
+    /// if this stands still for some seconds.
+    ///
+    /// While pulses can come these are the messages that were taken. Otherwise the process
+    /// could not know that nobody takes its images. At any other time the recorder may be
+    /// busy for as long as it likes, so every message counts that has arrived.
+    pub fn read(&self) -> u64 {
+        let mut state = self.0.lock();
+        let read = if state.pulses.may_run() {
+            state.arrived - state.messages.len() as u64
+        } else {
+            state.arrived
+        };
+        // A number that was shown before stays true.
+        state.shown = state.shown.max(read);
+        state.shown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arrival(message: FromCameras) -> Arrival {
+        Arrival {
+            at: MonotonicNanos::now(),
+            arrived: Instant::now(),
+            message: Ok(message),
+        }
+    }
+
+    #[test]
+    fn only_what_was_taken_is_progress_while_pulses_can_come() {
+        let (sender, receiver, progress) = inbox();
+        for _ in 0..3 {
+            sender.send(arrival(FromCameras::PoolTaken));
+        }
+        assert_eq!(progress.read(), 3);
+        receiver.starting();
+        sender.send(arrival(FromCameras::PoolTaken));
+        // The number does not go back.
+        assert_eq!(progress.read(), 3);
+        for _ in 0..4 {
+            assert_eq!(progress.read(), 3);
+            receiver.receive(Instant::now()).unwrap();
+        }
+        assert_eq!(progress.read(), 4);
     }
 }

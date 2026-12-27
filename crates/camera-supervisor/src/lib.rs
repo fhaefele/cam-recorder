@@ -43,6 +43,9 @@
 //! 3. Take back the slots that it had.
 //! 4. If the state of the outputs is unknown, start a cleanup process.
 //!
+//! A process that contradicts itself or breaks the rules is not believed. The outputs are
+//! unknown then, whatever it says about them.
+//!
 //! The next process starts only after the cleanup has ended. It gets a new pair of
 //! sockets, so it cannot read anything that was meant for the previous one.
 //!
@@ -60,6 +63,7 @@ mod expectations;
 mod inbox;
 mod output;
 mod process;
+mod pulses;
 
 use std::{
     error::Error,
@@ -88,8 +92,9 @@ pub use process::{
 /// How long the board may write after its process was killed.
 const BOARD_SETTLES: Duration = Duration::from_secs(1);
 
-/// How long the recorder waits for each step. A step begins when those before it are
-/// done, and time in which the recorder itself was late does not count.
+/// How long the recorder waits for each step, by its own clock. A step begins when it is
+/// asked for and those before it are done. If its time is over, whatever has arrived until
+/// half a second later still counts.
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// From the start of the program to its version.

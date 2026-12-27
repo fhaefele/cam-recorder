@@ -108,6 +108,33 @@ fn a_recorder_that_pauses_does_not_blame_the_process() {
     });
 }
 
+/// It takes far longer until it reads the answer than the process had for it.
+#[test]
+fn an_answer_that_waits_here_counts_also_for_a_recorder_that_reads_slowly() {
+    let bench = Bench::new();
+    let limits = Limits {
+        acknowledgement: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    group(&mut process).unwrap();
+    // In this time the pulses are read about twenty times.
+    let length = Duration::from_millis(400);
+    process.pulse_acknowledgement(length).unwrap();
+    thread::sleep(2 * length);
+    let begin = Instant::now();
+    loop {
+        match process.next(Instant::now()).unwrap() {
+            Some(Event::AcknowledgementLowered(Ok(_))) => break,
+            _ => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    assert!(begin.elapsed() > Duration::from_secs(1));
+    assert_ends_well(process);
+}
+
 #[test]
 fn closing_during_a_capture_may_take_its_whole_time() {
     let script = |script| Script {
@@ -311,4 +338,71 @@ fn a_stop_may_take_the_quiet_time_of_its_start() {
     process.stop_capture(StopCapture { limit }).unwrap();
     while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
     assert_ends_well(process);
+}
+
+/// A recorder that does not stay here for long still has to notice a hang.
+#[test]
+fn a_hang_is_noticed_however_rarely_the_recorder_looks() {
+    let tests = [100, 700].map(|pause| {
+        thread::spawn(move || {
+            let step = Step::TakeImage {
+                camera: Camera1,
+                pulse: 9,
+            };
+            let hang = |script| Script {
+                faults: vec![PlannedFault::new(step, Fault::Hang)],
+                ..script
+            };
+            with(hang, |mut process| {
+                capture(&mut process, &request(2), 4, START).unwrap();
+                let begin = Instant::now();
+                let failure = loop {
+                    match process.next(Instant::now()) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => thread::sleep(Duration::from_millis(pause)),
+                        Err(failure) => break failure,
+                    }
+                    assert!(begin.elapsed() < Duration::from_secs(9), "{pause} ms");
+                };
+                assert_eq!(failure, Failure::TimedOut(Operation::DeliverGroup));
+            });
+        })
+    });
+    for test in tests {
+        test.join().unwrap();
+    }
+}
+
+/// Its times are not those of the capture that has to stop.
+#[test]
+fn a_refused_start_does_not_make_a_stop_longer() {
+    let bench = Bench::new();
+    let limits = Limits {
+        stop: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::StopAcquisition, Fault::Hang)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    let long = StartCapture {
+        quiet: Duration::from_secs(60),
+        ..START
+    };
+    process.start_capture(long).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Started(Err(_))) {}
+    let limit = Duration::from_millis(100);
+    process.stop_capture(StopCapture { limit }).unwrap();
+    let begin = Instant::now();
+    let failure = loop {
+        if let Err(failure) = next(&mut process) {
+            break failure;
+        }
+    };
+    assert_eq!(failure, Failure::TimedOut(Operation::Stop));
+    assert!(begin.elapsed() < Duration::from_secs(6));
 }

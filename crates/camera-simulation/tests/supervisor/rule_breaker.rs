@@ -1,17 +1,19 @@
-//! A camera process that reports other frames than it has copied. This test
-//! program starts itself again for that.
+//! Camera processes that break the rules. This test program starts itself again for that.
 
 use std::{
+    collections::BTreeMap,
     env,
     io::{self, Read},
     os::{fd::AsFd, unix::net::UnixStream},
+    thread,
+    time::Duration,
 };
 
 use cam_recorder_camera_protocol::{
-    CompletedGroup, Frame, FrameFacts, FromCameras, Hello, MessageReader, MonotonicNanos,
-    ToCameras, encode, send_all,
+    CameraError, CompletedGroup, Frame, FrameFacts, FromCameras, Hello, MessageReader,
+    MonotonicNanos, OpenRequest, Opened, ReleaseReport, ToCameras, encode, send_all,
 };
-use cam_recorder_camera_supervisor::{CameraProgram, Failure};
+use cam_recorder_camera_supervisor::{CameraProgram, Event, Failure, Limits, Outputs};
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::CameraPool;
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
@@ -23,7 +25,6 @@ use crate::{
 
 const CASE: &str = "SYNTHETIC_CASE";
 
-/// Copies an image of camera 1 only.
 #[test]
 #[ignore = "another test starts this as a camera process"]
 fn is_started_as_a_camera_process() {
@@ -41,9 +42,73 @@ fn is_started_as_a_camera_process() {
             return message;
         }
     };
-    assert_eq!(next(), ToCameras::TakePool);
-    let pool = CameraPool::receive_from(&socket).unwrap();
-    send_all(&socket, &encode(FromCameras::PoolTaken).unwrap()).unwrap();
+    let send = |message| send_all(&socket, &encode(message).unwrap()).unwrap();
+    match case.as_str() {
+        "pool returned twice" => {
+            assert_eq!(next(), ToCameras::TakePool);
+            CameraPool::receive_from(&socket).unwrap();
+            send(FromCameras::PoolTaken);
+            assert_eq!(next(), ToCameras::ReturnPool);
+            send(FromCameras::PoolReturned(Ok(())));
+            send(FromCameras::PoolReturned(Ok(())));
+        }
+        "denies the board" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Ok(opened())));
+            send(FromCameras::Closed(None));
+            return;
+        }
+        "closes twice" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Ok(opened())));
+            let error = CameraError::Failed("still high".to_owned());
+            send(FromCameras::Closed(Some(ReleaseReport {
+                acknowledgement_low: Err(error),
+                ..safe()
+            })));
+            send(FromCameras::Closed(Some(safe())));
+            return;
+        }
+        "closes once" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Ok(opened())));
+            send(FromCameras::Closed(Some(safe())));
+            return;
+        }
+        frames => {
+            assert_eq!(next(), ToCameras::TakePool);
+            send_frames(&socket, next, frames);
+        }
+    }
+    // Until the recorder closes the connection.
+    while matches!(socket.read(&mut [0; 64]), Ok(1..)) {}
+}
+
+fn opened() -> Opened {
+    Opened {
+        applied: Readback {
+            frame_rate_hz: 200.0,
+            pulse_width_us: 20.0,
+            cameras: BTreeMap::new(),
+        },
+        cameras: BTreeMap::new(),
+        generator: Camera1,
+        warnings: vec![],
+    }
+}
+
+fn safe() -> ReleaseReport {
+    ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Ok(()),
+    }
+}
+
+/// Copies an image of camera 1 only.
+fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &str) {
+    let pool = CameraPool::receive_from(socket).unwrap();
+    send_all(socket, &encode(FromCameras::PoolTaken).unwrap()).unwrap();
     let ToCameras::Grants(grants) = next() else {
         panic!("no grants");
     };
@@ -63,7 +128,7 @@ fn is_started_as_a_camera_process() {
         missing_before: 0,
         lost: 0,
     });
-    let second = match case.as_str() {
+    let second = match case {
         "delivered" => Some((Camera2, delivered.clone())),
         "missing" => Some((Camera2, Frame::Missing)),
         "unknown" => Some((Camera3, Frame::Missing)),
@@ -74,15 +139,11 @@ fn is_started_as_a_camera_process() {
         frames: [(Camera1, delivered)].into_iter().chain(second).collect(),
         finished: MonotonicNanos::now(),
     });
-    send_all(&socket, &encode(group).unwrap()).unwrap();
-    // Until the recorder closes the connection.
-    while matches!(socket.read(&mut [0; 64]), Ok(1..)) {}
+    send_all(socket, &encode(group).unwrap()).unwrap();
 }
 
-#[test]
-fn frames_that_do_not_fit_the_images_are_a_wrong_message() {
-    let bench = Bench::new();
-    let request = request(2);
+/// As if the cameras had taken all settings.
+fn synthetic_readback(request: &OpenRequest) -> Readback {
     let cameras = request.cameras.values().map(|camera| {
         let readback = CameraReadback {
             pixel_format: request.pixel_format,
@@ -90,30 +151,48 @@ fn frames_that_do_not_fit_the_images_are_a_wrong_message() {
         };
         (camera.hardware_id.clone(), readback)
     });
-    let applied = Readback {
+    Readback {
         frame_rate_hz: 200.0,
         pulse_width_us: 20.0,
         cameras: cameras.collect(),
-    };
+    }
+}
+
+/// This program does no cleanup, so waiting for it is of no use.
+fn limits() -> Limits {
+    Limits {
+        clean_up: Duration::from_millis(100),
+        ..long_limits()
+    }
+}
+
+fn rule_breaker(case: &str) -> CameraProgram {
+    CameraProgram {
+        path: env::current_exe().unwrap(),
+        arguments: [
+            "--exact",
+            "rule_breaker::is_started_as_a_camera_process",
+            "--ignored",
+            "--nocapture",
+        ]
+        .map(Into::into)
+        .into(),
+        environment: vec![(CASE.into(), case.into())],
+    }
+}
+
+#[test]
+fn frames_that_do_not_fit_the_images_are_a_wrong_message() {
+    let bench = Bench::new();
+    let request = request(2);
+    let applied = synthetic_readback(&request);
     for (case, fits) in [
         ("missing", true),
         ("delivered", false),
         ("unknown", false),
         ("alone", false),
     ] {
-        let program = CameraProgram {
-            path: env::current_exe().unwrap(),
-            arguments: [
-                "--exact",
-                "rule_breaker::is_started_as_a_camera_process",
-                "--ignored",
-                "--nocapture",
-            ]
-            .map(Into::into)
-            .into(),
-            environment: vec![(CASE.into(), case.into())],
-        };
-        let mut supervisor = bench.supervisor(program, long_limits());
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
         let layout = request.slot_layout(&applied).unwrap();
         process.hand_over(pool(layout, 2)).unwrap();
@@ -125,5 +204,55 @@ fn frames_that_do_not_fit_the_images_are_a_wrong_message() {
             (fits, !fits),
             "{case}: {result:?}"
         );
+    }
+}
+
+/// It would hand out slots that the process can still write to.
+#[test]
+fn an_answer_from_before_a_request_returns_no_other_pool() {
+    let bench = Bench::new();
+    let program = rule_breaker("pool returned twice");
+    let mut supervisor = bench.supervisor(program, limits());
+    let mut process = supervisor.start().unwrap();
+    let layout = || {
+        request(2)
+            .slot_layout(&synthetic_readback(&request(2)))
+            .unwrap()
+    };
+    process.hand_over(pool(layout(), 2)).unwrap();
+    process.request_pool().unwrap();
+    let returned = next(&mut process).unwrap();
+    assert!(matches!(returned, Event::PoolReturned(Ok(_))));
+    // The second answer arrives before the next question.
+    thread::sleep(Duration::from_millis(300));
+    process.hand_over(pool(layout(), 3)).unwrap();
+    process.request_pool().unwrap();
+    let result = next(&mut process);
+    assert!(
+        matches!(result, Err(Failure::WrongMessage(_))),
+        "{result:?}"
+    );
+    // The process has ended, so nobody writes to it any more.
+    assert_eq!(process.finish().pool.unwrap().usage().free, 3);
+}
+
+/// None of the reports counts then.
+#[test]
+fn contradictory_last_messages_leave_the_outputs_unknown() {
+    let bench = Bench::new();
+    for (case, outputs) in [
+        ("closes once", Outputs::Safe),
+        ("closes twice", Outputs::Unknown),
+        ("denies the board", Outputs::Unknown),
+    ] {
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
+        let mut process = supervisor.start().unwrap();
+        process.open(request(2)).unwrap();
+        let opened = next(&mut process).unwrap();
+        assert!(matches!(opened, Event::Opened(Ok(_))));
+        let end = process.finish();
+        assert_eq!(end.outputs, outputs, "{case}");
+        assert_eq!(end.release.is_some(), outputs == Outputs::Safe);
+        assert_eq!(supervisor.settle().is_some(), outputs == Outputs::Unknown);
     }
 }
