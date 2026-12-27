@@ -7,7 +7,7 @@ use std::{
     fmt,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     thread,
@@ -16,7 +16,10 @@ use std::{
 
 use cam_recorder_camera_process::tool;
 use cam_recorder_camera_protocol::CameraError;
-use rustix::fs::{MemfdFlags, memfd_create};
+use rustix::{
+    fs::{MemfdFlags, memfd_create},
+    process::{Pid, Signal, kill_process_group},
+};
 
 const TOOL: &str = "bin/impl/gpioTool";
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -266,18 +269,20 @@ fn run(command: &mut Command, limit: Duration) -> io::Result<Run> {
     let mut errors = File::from(memfd_create("gpioTool errors", MemfdFlags::CLOEXEC)?);
     let deadline = Instant::now() + limit;
     let mut child = command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(errors.try_clone()?)
         .spawn()?;
     let end = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
-            ended => {
-                child.kill()?;
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+            None => {
+                // A wrapper can still be waiting for the actual tool. The
+                // group id belongs to this run until we reap its leader.
+                kill_process_group(Pid::from_child(&child), Signal::KILL)?;
                 child.wait()?;
-                ended?;
                 break None;
             }
         }
@@ -674,6 +679,22 @@ mod tests {
         assert!(error.contains("did not end within 300ms, twice"), "{error}");
         for process in fs::read_to_string(&notes).unwrap_or_default().lines() {
             assert!(!fs::exists(format!("/proc/{process}")).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_tool_behind_a_wrapper_ends_at_the_same_limit() {
+        let wrapper = script("sleep 6 & echo $!; wait", Path::new(""));
+        let result = run(&mut wrapper(), Duration::from_secs(1)).unwrap();
+        assert!(result.end.is_none());
+        let pid = result.output.trim().parse::<u32>().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if stat.rsplit(") ").next().unwrap().starts_with(['Z', 'X']) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the tool survived the wrapper");
+            thread::sleep(POLL_INTERVAL);
         }
     }
 
