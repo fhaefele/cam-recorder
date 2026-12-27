@@ -261,3 +261,21 @@ fn output_that_cannot_be_written_is_a_failure() {
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output.stderr).contains("Cannot write the output"));
 }
+
+#[test]
+fn inspect_reports_a_session_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = Path::new(env!("CARGO_MANIFEST_DIR")).join("../events/tests/session.jsonl");
+    std::fs::copy(log, directory.path().join("runtime.jsonl")).unwrap();
+    let path = directory.path().to_str().unwrap();
+    let output = viewer(&["inspect", path, "--json"]);
+    // The recordings that the log names are not there.
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["kind"], "session");
+    assert_eq!(report["outcome"], "inconsistent");
+    assert_eq!(report["code"], "inspection_failed");
+    let output = viewer(&["inspect", path]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stdout).contains("inconsistent"));
+}
