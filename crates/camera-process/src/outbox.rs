@@ -234,7 +234,7 @@ mod tests {
             alarm: Arc::new(Alarm::new().unwrap()),
         };
         assert!(!out.is_crowded());
-        out.send(FromCameras::PoolTaken);
+        out.send(FromCameras::PoolTaken { handover: 1 });
         std::thread::sleep(2 * A_MOMENT);
         assert!(out.is_crowded());
     }
@@ -245,9 +245,9 @@ mod tests {
         let (socket, theirs) = UnixStream::pair().unwrap();
         let out = Outbox::start(socket, Arc::new(Alarm::new().unwrap())).unwrap();
         for message in [
-            FromCameras::PoolTaken,
+            FromCameras::PoolTaken { handover: 1 },
             FromCameras::Closed(None),
-            FromCameras::PoolTaken,
+            FromCameras::PoolTaken { handover: 1 },
         ] {
             out.send(message);
         }
@@ -255,7 +255,10 @@ mod tests {
         out.socket.shutdown(std::net::Shutdown::Write).unwrap();
         let mut reader = MessageReader::new();
         let received = std::iter::from_fn(|| reader.read::<FromCameras>(&theirs).unwrap());
-        let expected = [FromCameras::PoolTaken, FromCameras::Closed(None)];
+        let expected = [
+            FromCameras::PoolTaken { handover: 1 },
+            FromCameras::Closed(None),
+        ];
         assert!(received.eq(expected));
     }
 }

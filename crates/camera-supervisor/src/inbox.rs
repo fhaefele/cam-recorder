@@ -206,11 +206,11 @@ mod tests {
     fn only_what_was_taken_is_progress_while_pulses_can_come() {
         let (sender, receiver, progress) = inbox();
         for _ in 0..3 {
-            sender.send(arrival(FromCameras::PoolTaken));
+            sender.send(arrival(FromCameras::PoolTaken { handover: 1 }));
         }
         assert_eq!(progress.read(), 3);
         receiver.starting();
-        sender.send(arrival(FromCameras::PoolTaken));
+        sender.send(arrival(FromCameras::PoolTaken { handover: 1 }));
         // The number does not go back.
         assert_eq!(progress.read(), 3);
         for _ in 0..4 {

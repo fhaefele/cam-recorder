@@ -431,7 +431,7 @@ fn only_a_process_that_keeps_the_rules_has_left_the_outputs_untouched() {
     let bench = Bench::new();
     let file = bench.path("messages");
     let hello = Hello::of_this_process().into_bytes().to_vec();
-    let unasked = encode(FromCameras::PoolTaken).unwrap();
+    let unasked = encode(FromCameras::PoolTaken { handover: 1 }).unwrap();
     for (messages, outputs) in [
         (hello.clone(), Outputs::Untouched),
         ([hello, unasked].concat(), Outputs::Unknown),
@@ -1285,9 +1285,12 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
     let time = MonotonicNanos(77);
     let valid = (0..10_u8).prop_map(move |kind| {
         let message = match kind {
-            0 => FromCameras::PoolTaken,
+            0 => FromCameras::PoolTaken { handover: 1 },
             1 => FromCameras::Opened(Err(failed())),
-            2 => FromCameras::PoolReturned(Ok(())),
+            2 => FromCameras::PoolReturned {
+                handover: Some(1),
+                result: Ok(()),
+            },
             3 => FromCameras::AcknowledgementRaised(Err(failed())),
             4 => FromCameras::AcknowledgementLowered(Err(failed())),
             5 => FromCameras::Closed(Some(report.clone())),

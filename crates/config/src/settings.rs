@@ -170,7 +170,8 @@ impl Settings {
     /// Every exposure and the trigger pulse, compared with the frame period.
     ///
     /// Reading a session does not enforce these limits, so that a report can
-    /// show all of them. Whoever starts a camera calls [`Self::check_timing`].
+    /// show all of them. Whoever starts a camera needs [`Self::timing_errors`] to be
+    /// empty.
     ///
     /// An exposure is named after its camera even if it is inherited from
     /// `[camera]`, because the limit applies to what each camera ends up with.
@@ -196,11 +197,10 @@ impl Settings {
             .collect()
     }
 
-    /// The first broken timing limit as an error.
-    pub fn check_timing(&self) -> Result<(), ConfigError> {
-        match self.timing_limits().iter().find(|limit| !limit.is_met()) {
-            None => Ok(()),
-            Some(limit) => Err(limit.error()),
-        }
+    /// Every broken timing limit.
+    pub fn timing_errors(&self) -> Vec<ConfigError> {
+        let limits = self.timing_limits();
+        let broken = limits.iter().filter(|limit| !limit.is_met());
+        broken.map(TimingLimit::error).collect()
     }
 }

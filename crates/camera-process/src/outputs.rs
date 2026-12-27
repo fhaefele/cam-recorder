@@ -12,14 +12,14 @@ use cam_recorder_camera_protocol::{
 use crate::{
     Cameras,
     alarm::{Alarm, exit},
-    switch::{Lowering, Switch},
+    switch::Switch,
 };
 
 /// How often an output is switched off before the process gives up and ends.
 const ATTEMPTS: u32 = 5;
 const RETRY_PAUSE: Duration = Duration::from_millis(10);
-/// How long it may take altogether until an output is off. A call takes milliseconds, so
-/// one that takes longer hangs.
+/// How long it may take altogether until an output is off, and how long a call may take that
+/// switches one on. It takes milliseconds, so one that takes longer hangs.
 pub const SWITCH_OFF_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +35,8 @@ pub enum Output {
 /// [`Switch`] decides what counts as evidence that an output is off. It never stays
 /// without once somebody wants it off: either that succeeds after some attempts and within
 /// [`SWITCH_OFF_LIMIT`], or the alarm is raised and the process ends. This goes for every
-/// caller, also if the call never returns, because the watch looks at the time. If an
+/// caller, also if the call never returns, because the watch looks at the time. It does the
+/// same for a call that switches an output on, which can have its effect and hang. If an
 /// output may still be on at the end, the exit reason is [`ExitReason::OutputsUnknown`],
 /// and the recorder starts a cleanup. An output is switched on only while it is known to
 /// be off, and never after the alarm.
@@ -54,40 +55,34 @@ struct State {
     board: Board,
     pulses: Line,
     acknowledgement: Line,
+    /// The recorder has asked to close, so the acknowledgement is not raised any more.
+    is_closing: bool,
 }
 
 #[derive(Debug, Default)]
 struct Line {
     switch: Switch,
-    /// Since when somebody wants it to be off, while it is not known to be.
-    wanted_off: Option<Instant>,
+    /// When each attempt to switch it began that has not ended. One that succeeds says
+    /// nothing about a thread that hangs in another one.
+    attempts: Vec<Instant>,
 }
 
 impl Line {
-    /// It was read back as off.
-    fn set_off(&mut self) {
-        self.switch.set_off();
-        self.wanted_off = None;
+    fn begin_attempt(&mut self) -> Instant {
+        let began = Instant::now();
+        self.attempts.push(began);
+        began
     }
 
-    fn want_off(&mut self) {
-        if !self.switch.is_off() {
-            self.wanted_off.get_or_insert_with(Instant::now);
+    fn end_attempt(&mut self, began: Instant) {
+        if let Some(index) = self.attempts.iter().position(|&other| other == began) {
+            self.attempts.swap_remove(index);
         }
-    }
-
-    /// See [`Switch::lowered`].
-    fn lowered(&mut self, lowering: Lowering) -> bool {
-        let counts = self.switch.lowered(lowering);
-        if self.switch.is_off() {
-            self.wanted_off = None;
-        }
-        counts
     }
 
     fn is_overdue(&self) -> bool {
-        self.wanted_off
-            .is_some_and(|since| since.elapsed() > SWITCH_OFF_LIMIT)
+        let is_overdue = |began: &Instant| began.elapsed() > SWITCH_OFF_LIMIT;
+        self.attempts.iter().any(is_overdue)
     }
 }
 
@@ -139,8 +134,8 @@ impl State {
 
     /// Both were read back by the driver.
     fn set_both_off(&mut self) {
-        self.pulses.set_off();
-        self.acknowledgement.set_off();
+        self.pulses.switch.set_off();
+        self.acknowledgement.switch.set_off();
     }
 
     fn cameras(&self) -> Result<Arc<dyn Switches>, CameraError> {
@@ -209,8 +204,14 @@ impl Outputs {
             || state.pulses.switch.is_off() && state.acknowledgement.switch.is_off()
     }
 
+    /// From now on the acknowledgement is not raised any more, also not for a request that
+    /// arrived before and still waits.
+    pub fn closing(&self) {
+        self.state().is_closing = true;
+    }
+
     pub fn turn_on(&self, output: Output) -> Result<Switched, NotOn> {
-        let cameras = {
+        let (cameras, began) = {
             let mut state = self.state();
             let cameras = state.cameras().map_err(NotOn::Refused)?;
             let refused =
@@ -220,6 +221,9 @@ impl Outputs {
             if self.alarm.raised().is_some() {
                 return refused("the camera process is ending");
             }
+            if state.is_closing && matches!(output, Output::Acknowledgement) {
+                return refused("the camera process is closing");
+            }
             if !state.line(output).switch.begin_raising() {
                 return refused(match output {
                     Output::Pulses => "the pulses are running already",
@@ -228,12 +232,16 @@ impl Outputs {
                     }
                 });
             }
-            cameras
+            (cameras, state.line(output).begin_attempt())
         };
         let started = MonotonicNanos::now();
         let result = cameras.switch(output, true);
         let completed = MonotonicNanos::now();
-        self.state().line(output).switch.end_raising();
+        {
+            let mut state = self.state();
+            state.line(output).switch.end_raising();
+            state.line(output).end_attempt(began);
+        }
         match result {
             Ok(()) => Ok(Switched { started, completed }),
             Err(error) => Err(NotOn::Failed {
@@ -246,7 +254,13 @@ impl Outputs {
     /// Switches an output off and reads that back. If this fails again and again or takes
     /// too long, the process ends.
     pub fn turn_off(&self, output: Output) -> Result<Switched, CameraError> {
-        self.state().line(output).want_off();
+        let began = self.state().line(output).begin_attempt();
+        let result = self.try_until_off(output);
+        self.state().line(output).end_attempt(began);
+        result
+    }
+
+    fn try_until_off(&self, output: Output) -> Result<Switched, CameraError> {
         let started = MonotonicNanos::now();
         let mut attempt = 1;
         loop {
@@ -271,7 +285,7 @@ impl Outputs {
             (state.cameras()?, state.line(output).switch.begin_lowering())
         };
         cameras.switch(output, false)?;
-        if self.state().line(output).lowered(lowering) {
+        if self.state().line(output).switch.lowered(lowering) {
             Ok(())
         } else {
             Err(CameraError::failed(
@@ -280,7 +294,7 @@ impl Outputs {
         }
     }
 
-    /// Whether an output should be off for too long already. Never blocks for long.
+    /// Whether a thread tries to switch an output for too long already. Never blocks for long.
     pub fn is_overdue(&self) -> bool {
         let state = self.state();
         state.pulses.is_overdue() || state.acknowledgement.is_overdue()

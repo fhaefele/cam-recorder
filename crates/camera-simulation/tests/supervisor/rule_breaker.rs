@@ -45,12 +45,16 @@ fn is_started_as_a_camera_process() {
     let send = |message| send_all(&socket, &encode(message).unwrap()).unwrap();
     match case.as_str() {
         "pool returned twice" => {
-            assert_eq!(next(), ToCameras::TakePool);
+            assert_eq!(next(), ToCameras::TakePool { handover: 1 });
             CameraPool::receive_from(&socket).unwrap();
-            send(FromCameras::PoolTaken);
+            send(FromCameras::PoolTaken { handover: 1 });
             assert_eq!(next(), ToCameras::ReturnPool);
-            send(FromCameras::PoolReturned(Ok(())));
-            send(FromCameras::PoolReturned(Ok(())));
+            let returned = || FromCameras::PoolReturned {
+                handover: Some(1),
+                result: Ok(()),
+            };
+            send(returned());
+            send(returned());
         }
         "denies the board" => {
             assert!(matches!(next(), ToCameras::Open(_)));
@@ -76,7 +80,7 @@ fn is_started_as_a_camera_process() {
             return;
         }
         frames => {
-            assert_eq!(next(), ToCameras::TakePool);
+            assert_eq!(next(), ToCameras::TakePool { handover: 1 });
             send_frames(&socket, next, frames);
         }
     }
@@ -107,7 +111,11 @@ fn safe() -> ReleaseReport {
 /// Copies an image of camera 1 only.
 fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &str) {
     let pool = CameraPool::receive_from(socket).unwrap();
-    send_all(socket, &encode(FromCameras::PoolTaken).unwrap()).unwrap();
+    send_all(
+        socket,
+        &encode(FromCameras::PoolTaken { handover: 1 }).unwrap(),
+    )
+    .unwrap();
     let ToCameras::Grants(grants) = next() else {
         panic!("no grants");
     };

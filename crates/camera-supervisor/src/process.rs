@@ -228,6 +228,8 @@ pub struct CameraProcess<'a> {
     life: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
     /// Present while the process can write to it.
     pool: Option<ImagePool>,
+    /// How many pools were handed over. This is the number of the last handover.
+    handovers: u64,
     /// Whether [`Self::end`] was called.
     is_ending: bool,
     expected: Expectations,
@@ -284,6 +286,7 @@ impl<'a> CameraProcess<'a> {
             reader: Some(reader),
             life: Some((life, showing)),
             pool: None,
+            handovers: 0,
             is_ending: false,
             expected: Expectations::default(),
             failure: None,
@@ -323,8 +326,10 @@ impl<'a> CameraProcess<'a> {
             return Err(HandOverRefused { pool, reason });
         }
         self.expect(Operation::TakePool, self.supervisor.limits.pool);
+        self.handovers += 1;
+        let handover = self.handovers;
         self.write(|socket| {
-            let take = encode(ToCameras::TakePool).map_err(io::Error::other)?;
+            let take = encode(ToCameras::TakePool { handover }).map_err(io::Error::other)?;
             send_all(socket, &take)?;
             pool.send_to(socket)
         });
@@ -610,7 +615,7 @@ impl<'a> CameraProcess<'a> {
                 self.has_used_board |= result.is_ok();
                 Event::Opened(result)
             }
-            FromCameras::PoolTaken => {
+            FromCameras::PoolTaken { .. } => {
                 self.answered(Operation::TakePool, arrived)?;
                 return Ok(None);
             }
@@ -636,7 +641,7 @@ impl<'a> CameraProcess<'a> {
                 self.answered(Operation::Stop, arrived)?;
                 Event::Stopped(result)
             }
-            FromCameras::PoolReturned(result) => {
+            FromCameras::PoolReturned { result, .. } => {
                 self.answered(Operation::ReturnPool, arrived)?;
                 if !self.is_trusted {
                     // The slots stay here until the process has ended.
@@ -844,13 +849,13 @@ fn sending_failed(error: &SendError) -> Failure {
 const fn ends(message: &FromCameras, operation: Operation) -> bool {
     match message {
         FromCameras::Opened(_) => matches!(operation, Operation::Open),
-        FromCameras::PoolTaken => matches!(operation, Operation::TakePool),
+        FromCameras::PoolTaken { .. } => matches!(operation, Operation::TakePool),
         FromCameras::Started(_) => matches!(operation, Operation::Start),
         FromCameras::Group(_) | FromCameras::Fault(_) => {
             matches!(operation, Operation::DeliverGroup)
         }
         FromCameras::Stopped(_) => matches!(operation, Operation::Stop),
-        FromCameras::PoolReturned(_) => matches!(operation, Operation::ReturnPool),
+        FromCameras::PoolReturned { .. } => matches!(operation, Operation::ReturnPool),
         FromCameras::AcknowledgementRaised(_) => {
             matches!(operation, Operation::RaiseAcknowledgement)
         }
