@@ -58,8 +58,8 @@
 //! - For another attempt call [`Tuning::cameras_lost`] again. To give up, report what was
 //!   read back, or [`Trial::unknown`]. The operator can then apply settings, so
 //!   [`CameraTask::Configure`] has to open cameras that are closed.
-//! - After [`Tuning::restart_failed`] without tuning, treat it as a fault: nothing else
-//!   brings the recorder back without an operator.
+//! - If [`Tuning::restart_failed`] returns true, treat it as a fault: nothing else brings
+//!   the recorder back without an operator.
 //!
 //! **Images and recordings**
 //!
@@ -70,7 +70,9 @@
 //! - If the operator unlocks the settings while the history is filled, the images go on.
 //!   [`Tuning::restart_failed`] is still needed if they fail.
 //! - [`CameraTask::Commit`] writes the file of the revision before the images start. If its
-//!   number is taken, use a higher one and report that.
+//!   number is taken, use a higher one and report that. The file stays if the images then
+//!   fail or a fault comes first, so it does not prove that its settings were in effect.
+//!   Only those of [`Tuning::current`] were.
 //!
 //! **The session file**
 //!

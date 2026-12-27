@@ -612,11 +612,13 @@ impl Tuning {
     /// [`CameraTask::Restart`] failed.
     ///
     /// If an operator locked the settings, they are unlocked again and can be applied.
-    /// Otherwise the recorder keeps waiting for its cameras, and the next recovery starts
-    /// the images again: call [`Self::cameras_lost`] and try to open the cameras.
-    pub fn restart_failed(&mut self, id: CameraActionId, reason: String) {
+    /// Otherwise the recorder keeps waiting for its cameras, and only the next recovery
+    /// starts the images again. Then this returns true: call [`Self::cameras_lost`] and
+    /// try to open the cameras.
+    #[must_use = "without another attempt no recording can start"]
+    pub fn restart_failed(&mut self, id: CameraActionId, reason: String) -> bool {
         if self.images != Some(Images::Restart(id)) {
-            return;
+            return false;
         }
         self.images = None;
         self.version += 1;
@@ -637,6 +639,7 @@ impl Tuning {
                 self.cameras = cameras;
             }
         }
+        matches!(self.state, State::Locking { .. })
     }
 
     /// The end of [`LastingTask::Save`] or [`LastingTask::Reload`], with what the file says now.

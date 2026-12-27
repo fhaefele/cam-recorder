@@ -447,8 +447,12 @@ impl World {
                 None
             }
             CameraTask::Restart => {
-                tuning.restart_failed(action.id, "no images".into());
-                assert!(self.stopped || tuning.status().cameras != CameraState::Verified);
+                let waits = !self.stopped && tuning.status().phase == Phase::Locking;
+                let fault = tuning.restart_failed(action.id, "no images".into());
+                let status = tuning.status();
+                assert!(self.stopped || status.cameras != CameraState::Verified);
+                // Either the recorder tries again or an operator can go on.
+                assert_eq!(fault, waits && status.phase == Phase::Locking);
                 None
             }
         };

@@ -432,7 +432,7 @@ fn cameras_whose_settings_are_unknown_need_an_apply() {
         },
         |rig| {
             let restart = rig.begin(Request::Lock);
-            rig.tuning.restart_failed(restart.id, "no images".into());
+            assert!(!rig.tuning.restart_failed(restart.id, "no images".into()));
         },
         |rig| {
             let recovery = rig.lose();
@@ -611,7 +611,7 @@ fn a_failed_restart_without_tuning_waits_for_the_next_recovery() {
             let recovery = rig.lose();
             restart = rig.recover(recovery).unwrap();
         }
-        rig.tuning.restart_failed(restart.id, "no images".into());
+        assert!(rig.tuning.restart_failed(restart.id, "no images".into()));
         let status = rig.tuning.status();
         assert_eq!(status.phase, Phase::Locking);
         assert_eq!(status.cameras, CameraState::Unverified("no images".into()));
@@ -630,7 +630,7 @@ fn a_failed_restart_without_tuning_waits_for_the_next_recovery() {
 
     // An operator can go on as well.
     let (mut rig, restart) = Rig::starting();
-    rig.tuning.restart_failed(restart.id, "no images".into());
+    assert!(rig.tuning.restart_failed(restart.id, "no images".into()));
     rig.take_over(TAB);
     let drain = rig.begin_lasting(Request::Unlock);
     assert!(rig.tuning.drained(drain.id));
@@ -648,7 +648,7 @@ fn images_that_fail_after_an_unlock_are_noticed() {
         if drained_first {
             assert!(rig.tuning.drained(drain.id));
         }
-        rig.tuning.restart_failed(restart.id, "no images".into());
+        assert!(!rig.tuning.restart_failed(restart.id, "no images".into()));
         assert_eq!(rig.tuning.status().cameras, failed);
         if !drained_first {
             assert!(rig.tuning.drained(drain.id));
@@ -669,7 +669,7 @@ fn images_that_fail_after_an_unlock_are_noticed() {
     };
     let not_started = || Err(NotStarted("too little memory".into()));
     let (mut rig, restart, configure) = unlocked_again();
-    rig.tuning.restart_failed(restart.id, "no images".into());
+    assert!(!rig.tuning.restart_failed(restart.id, "no images".into()));
     assert_eq!(rig.tuning.status().cameras, CameraState::Changing);
     assert_eq!(rig.tuning.configured(configure.id, not_started()), None);
     assert_eq!(rig.tuning.status().cameras, failed);
@@ -677,13 +677,13 @@ fn images_that_fail_after_an_unlock_are_noticed() {
     let (mut rig, restart, configure) = unlocked_again();
     assert_eq!(rig.tuning.configured(configure.id, not_started()), None);
     assert_eq!(rig.tuning.status().cameras, CameraState::Verified);
-    rig.tuning.restart_failed(restart.id, "no images".into());
+    assert!(!rig.tuning.restart_failed(restart.id, "no images".into()));
     assert_eq!(rig.tuning.status().cameras, failed);
     // New settings that were written end the old images.
     let (mut rig, restart, configure) = unlocked_again();
     let commit = rig.configure(configure, |_| ()).unwrap();
     let before = rig.tuning.status();
-    rig.tuning.restart_failed(restart.id, "no images".into());
+    assert!(!rig.tuning.restart_failed(restart.id, "no images".into()));
     assert_eq!(rig.tuning.status(), before);
     assert_eq!(rig.tuning.committed(commit.id, Ok(1)), Committed::InEffect);
 }

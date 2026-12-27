@@ -311,7 +311,7 @@ pub fn end_every_way(tuning: &mut Tuning, action: &Action) {
             tuning.resumed(*id, Ok(()));
             tuning.waiting_for_input(*id);
             assert!(!tuning.ready(*id, HostNanos(1)));
-            tuning.restart_failed(*id, "too late".into());
+            assert!(!tuning.restart_failed(*id, "too late".into()));
         }
         Action::Lasting(LastingAction { id, .. }) => {
             assert!(!tuning.drained(*id));
