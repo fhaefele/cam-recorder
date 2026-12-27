@@ -960,6 +960,27 @@ fn settings_that_the_open_cameras_do_not_have_are_refused() {
     let revision = revision.unwrap();
     assert!(Cameras::new(&revision, &opened(&names, readback.clone())).is_ok());
 
+    let mut extra = opened(&names, readback.clone());
+    let unexpected = cam_recorder_model::CameraName::Camera4;
+    assert!(
+        extra
+            .cameras
+            .insert(unexpected, extra.cameras[&names[0]].clone())
+            .is_none()
+    );
+    assert!(matches!(
+        Cameras::new(&revision, &extra),
+        Err(PlanError::OtherCameras(name)) if name == unexpected
+    ));
+
+    let mut swapped = opened(&names, readback.clone());
+    let second = swapped.cameras[&names[1]].serial.clone();
+    swapped.cameras.get_mut(&names[0]).unwrap().serial = second;
+    assert!(matches!(
+        Cameras::new(&revision, &swapped),
+        Err(PlanError::OtherHardware { .. })
+    ));
+
     let mut other = readback;
     let camera = other.cameras.values_mut().next().unwrap();
     camera.settings.gain_db += 1.0;
@@ -1176,6 +1197,53 @@ fn continuity_begins_at_handoff_even_when_the_writer_is_slow() {
 }
 
 #[test]
+fn connectors_and_dma_channels_are_independent_but_each_must_be_unique() {
+    let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
+    let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
+    let applied = requested.applied(&readback).unwrap();
+    let revision = Revision::new(0, requested, applied).unwrap();
+    let mut group = opened(&names, readback);
+    group.cameras.get_mut(&names[0]).unwrap().channel = 1;
+    group.cameras.get_mut(&names[1]).unwrap().channel = 0;
+    assert!(Cameras::new(&revision, &group).is_ok());
+    for (connector, channel) in [(1, 0), (2, 1), (0, 0)] {
+        let second = group.cameras.get_mut(&names[1]).unwrap();
+        second.connector = connector;
+        second.channel = channel;
+        assert!(
+            matches!(Cameras::new(&revision, &group), Err(PlanError::CameraRoute(name)) if name == names[1])
+        );
+    }
+}
+
+#[test]
+fn each_opening_must_fit_the_reported_board_rate() {
+    let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
+    let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
+    let applied = requested.applied(&readback).unwrap();
+    let required = applied.settings().hardware.frame_rate_hz;
+    let revision = Revision::new(0, requested, applied).unwrap();
+    let mut first = opened(&names, readback);
+    first.board_hz = Some(required * 2.0);
+    let mut next = first.clone();
+    for limit in [None, Some(required), Some(required * 1.5)] {
+        next.board_hz = limit;
+        assert!(Cameras::reopened(&revision, &first, &next).is_ok());
+    }
+    for limit in [required - 1.0, 0.0, f64::NAN, f64::INFINITY] {
+        next.board_hz = Some(limit);
+        assert!(matches!(
+            Cameras::new(&revision, &next),
+            Err(PlanError::BoardRate { .. })
+        ));
+        assert!(matches!(
+            Cameras::reopened(&revision, &first, &next),
+            Err(PlanError::BoardRate { .. })
+        ));
+    }
+}
+
+#[test]
 fn restart_requires_the_same_board_cameras_and_readback() {
     let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
     let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
@@ -1186,7 +1254,7 @@ fn restart_requires_the_same_board_cameras_and_readback() {
     next.warnings.push("diagnostic".into());
     next.cameras.get_mut(&names[0]).unwrap().sensor_readout_us += 1.0;
     assert!(Cameras::reopened(&revision, &first, &next).is_ok());
-    for change in 0..10 {
+    for change in 0..11 {
         let mut next = first.clone();
         let camera = next.cameras.get_mut(&names[0]).unwrap();
         match change {
@@ -1198,6 +1266,7 @@ fn restart_requires_the_same_board_cameras_and_readback() {
             5 => camera.driver_buffers += 1,
             6 => camera.connector += 1,
             7 => camera.model.push('2'),
+            9 => camera.serial.push('2'),
             8 => {
                 next.cameras.remove(&names[1]);
             }

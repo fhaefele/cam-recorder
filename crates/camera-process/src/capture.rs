@@ -78,18 +78,20 @@ pub struct LastCounts {
 /// The newest [`ToCameras::FindBoundary`](cam_recorder_camera_protocol::ToCameras::FindBoundary)
 /// that nobody has looked at.
 #[derive(Debug, Default)]
-pub struct BoundaryRequest(Mutex<Option<u64>>);
+pub struct BoundaryRequest(Mutex<Option<(u64, u64)>>);
 
 impl BoundaryRequest {
-    pub fn ask(&self, request: u64) {
-        *self.lock() = Some(request);
+    pub fn ask(&self, capture: u64, request: u64) {
+        *self.lock() = Some((capture, request));
     }
 
-    fn take(&self) -> Option<u64> {
-        self.lock().take()
+    fn take(&self, capture: u64) -> Option<u64> {
+        self.lock()
+            .take_if(|(id, _)| *id == capture)
+            .map(|(_, request)| request)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<u64>> {
+    fn lock(&self) -> MutexGuard<'_, Option<(u64, u64)>> {
         // It only ever changes as a whole.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -105,6 +107,7 @@ struct Boundary {
 
 #[derive(Debug)]
 struct Context<C: Cameras> {
+    id: u64,
     cameras: Arc<C>,
     shared: Arc<Shared>,
     names: Vec<CameraName>,
@@ -203,17 +206,23 @@ enum Phase {
 }
 
 impl<C: Cameras> Capture<C> {
+    pub fn id(&self) -> u64 {
+        self.context.id
+    }
+
     /// Acquisition has started, and the pulses are stopped.
     pub fn start(
         cameras: &Arc<C>,
         shared: &Arc<Shared>,
         pool: Arc<CameraPool>,
         frame_rate_hz: f64,
+        id: u64,
         request: StartCapture,
     ) -> io::Result<Self> {
         let names: Vec<_> = pool.layout().shapes().map(|(camera, _)| camera).collect();
         let images = names.iter().map(|&camera| (camera, Delivered::default()));
         let context = Arc::new(Context {
+            id,
             cameras: Arc::clone(cameras),
             phase: Mutex::new(Phase::Starting),
             shared: Arc::clone(shared),
@@ -263,7 +272,9 @@ impl<C: Cameras> Capture<C> {
         if request.watch_front_input {
             let observer = self.spawn("read front input", |context| {
                 let stopped = || context.ending() || context.has_failed();
-                front_input::watch(&*context.cameras, stopped, |message| context.send(message));
+                front_input::watch(&*context.cameras, context.id, stopped, |message| {
+                    context.send(message)
+                });
             })?;
             self.observers.push(observer);
         }
@@ -527,7 +538,8 @@ impl<C: Cameras> Capture<C> {
             return Err(error.clone());
         }
         *phase = Phase::Started;
-        self.context.send(FromCameras::Started(Ok(start)));
+        self.context
+            .send(FromCameras::Started(self.id(), Ok(start)));
         Ok(())
     }
 
@@ -738,7 +750,7 @@ impl<C: Cameras> Context<C> {
                 images.in_hand = 0;
                 images.reported += 1;
             }
-            self.shared.out.send(FromCameras::Fault(fault));
+            self.shared.out.send(FromCameras::Fault(self.id, fault));
         }
         *phase = Phase::Reported;
         true
@@ -811,11 +823,14 @@ impl<C: Cameras> Context<C> {
             // was not finished, so the next capture can fill it.
             return failures.into_result().map(|()| false);
         }
-        self.shared.out.send(FromCameras::Group(CompletedGroup {
-            slot: slot.finish(),
-            frames,
-            finished: MonotonicNanos::now(),
-        }));
+        self.shared.out.send(FromCameras::Group(
+            self.id,
+            CompletedGroup {
+                slot: slot.finish(),
+                frames,
+                finished: MonotonicNanos::now(),
+            },
+        ));
         // Those that failed stay in hand until the fault is sent.
         for camera in delivered {
             let images = sent.images.entry(camera).or_default();
@@ -910,7 +925,7 @@ impl<C: Cameras> Context<C> {
     /// Called between groups, with no image in hand. After sending a batch, check again
     /// for groups that arrived while it was being copied. Never wait here for a drain.
     fn find_boundary(&self, boundary: &mut Option<Boundary>) {
-        let request = self.shared.boundary.take().or_else(|| {
+        let request = self.shared.boundary.take(self.id).or_else(|| {
             boundary
                 .take_if(|batch| batch.groups == 0)
                 .map(|batch| batch.request)
@@ -926,7 +941,10 @@ impl<C: Cameras> Context<C> {
         });
         *boundary = match groups {
             Ok(0) => {
-                self.send(FromCameras::BoundaryFound { request });
+                self.send(FromCameras::BoundaryFound {
+                    capture: self.id,
+                    request,
+                });
                 None
             }
             Ok(groups) => Some(Boundary { request, groups }),
@@ -968,11 +986,14 @@ impl<C: Cameras> Context<C> {
             if !self.shared.out.is_crowded() {
                 let began = MonotonicNanos::now();
                 let count = self.cameras.pulse_count();
-                self.send(FromCameras::Pulses(PulseReading {
-                    began,
-                    ended: MonotonicNanos::now(),
-                    count,
-                }));
+                self.send(FromCameras::Pulses(
+                    self.id,
+                    PulseReading {
+                        began,
+                        ended: MonotonicNanos::now(),
+                        count,
+                    },
+                ));
             }
             if due.is_none() {
                 // The interval is longer than any recording.
@@ -999,7 +1020,7 @@ impl<C: Cameras> Context<C> {
         let cameras = self.names.iter();
         let cameras = cameras.map(|&camera| (camera, self.cameras.counters(camera)));
         let cameras = cameras.collect();
-        let report = FromCameras::Counters(CounterReport { at, cameras });
+        let report = FromCameras::Counters(self.id, CounterReport { at, cameras });
         let mut sent = self.sent();
         if !sent.is_final {
             self.shared.out.send(report);
@@ -1072,6 +1093,17 @@ mod tests {
     use super::*;
 
     const INTERVAL: Duration = Duration::from_micros(3090);
+
+    #[test]
+    fn a_boundary_request_belongs_to_one_capture() {
+        let boundary = BoundaryRequest::default();
+        boundary.ask(1, 7);
+        assert_eq!(boundary.take(2), None);
+        boundary.ask(2, 8);
+        assert_eq!(boundary.take(1), None);
+        assert_eq!(boundary.take(2), Some(8));
+        assert_eq!(boundary.take(2), None);
+    }
 
     #[test]
     fn readings_that_are_a_little_late_keep_their_average_interval() {

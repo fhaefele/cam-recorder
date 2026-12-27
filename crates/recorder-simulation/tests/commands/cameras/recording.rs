@@ -802,7 +802,9 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     rig.without_recovery();
     rig.trigger();
     let child = rig.start();
-    wait_for(&rig.session, "request");
+    // The acquisition error is primary only once the acknowledgement is
+    // complete. A request alone can still be waiting for either edge.
+    wait_for_all(&rig.session, "acknowledgement", 2);
     let camera = lifetime::watch(&child, CAMERAS).expect("camera process");
     rustix::process::pidfd_send_signal(&camera, Signal::KILL).unwrap();
     let last = rig.finish(child, 1);
@@ -811,7 +813,33 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     assert!(rig.board().has_begun(Step::CleanUp));
     let log = rig.log();
     assert_eq!(one(&log, "failure")["error_type"], "acquisition");
+    assert!(log.iter().any(|e| e["event"] == "acknowledgement"
+        && e["phase"] == "completed"
+        && e["failure"].is_null()));
     assert_eq!(log.last().unwrap()["acknowledgement_output"], "low");
+}
+
+#[test]
+fn a_crash_before_acknowledgement_low_preserves_the_hardware_failure() {
+    let mut rig = Rig::recording();
+    rig.without_recovery();
+    rig.trigger();
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::LowerAcknowledgement, Fault::Crash));
+    let last = rig.finish(rig.start(), 3);
+    assert_eq!(last["code"], "hardware_unavailable");
+    assert_eq!(last["summary"]["accepted"], 1);
+    assert_eq!(last["summary"]["saved_valid"], 0);
+    assert!(rig.board().has_begun(Step::CleanUp));
+    let log = rig.log();
+    assert!(log.iter().any(|e| e["event"] == "acknowledgement"
+        && e["phase"] == "low-failed"
+        && e["failure"].is_string()));
+    // Cleanup can confirm safety without proving the original pulse.
+    let stopped = one(&log, "shutdown-complete");
+    assert_eq!(stopped["acknowledgement_output"], "low");
+    assert_eq!(stopped["frame_triggers_stopped"], true);
 }
 
 #[test]
@@ -936,6 +964,49 @@ fn a_failed_camera_close_is_reported_even_with_both_outputs_low() {
             .contains("cannot release camera")
     );
     assert!(rig.output("stderr").contains("cannot release camera"));
+}
+
+#[test]
+fn a_rate_refusal_preserves_the_error_and_offers_a_measured_group_rate() {
+    let mut rig = Rig::recording();
+    rig.script.acquisition_limit_hz = Some((CameraName::Camera1, 100.0));
+    let last = rig.finish(rig.start(), 3);
+    let message = last["message"].as_str().unwrap();
+    assert!(
+        message.contains("camera1 cannot deliver 125 Hz"),
+        "{message}"
+    );
+    // A rate of 100 Hz needs the 0.5 percent camera margin.
+    assert!(
+        message.contains("Try 99.5 Hz for the whole group"),
+        "{message}"
+    );
+    assert!(!rig.board().has_begun(Step::StartTriggers));
+    assert!(!rig.board().has_begun(Step::CleanUp));
+    let log = rig.log();
+    assert!(!log.iter().any(|event| event["event"] == "startup"));
+    assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
+}
+
+#[test]
+fn the_suggested_rate_uses_the_range_of_the_generator_by_serial() {
+    let mut rig = Rig::recording();
+    let mut found = inventory();
+    let first = found.cameras[0].state.as_mut().unwrap();
+    let rate = first.ranges.frame_rate_hz.as_mut().unwrap();
+    rate.lowest = 1.0;
+    rate.step = Some(1.0);
+    // The generator is the first serial, here the last in discovery order.
+    found.cameras.reverse();
+    rig.script.inventory = Some(found);
+    rig.script.acquisition_limit_hz = Some((CameraName::Camera2, 100.0));
+    let last = rig.finish(rig.start(), 3);
+    let message = last["message"].as_str().unwrap();
+    assert!(
+        message.contains("Try 99 Hz for the whole group"),
+        "{message}"
+    );
+    assert!(!rig.board().has_begun(Step::StartTriggers));
 }
 
 #[test]

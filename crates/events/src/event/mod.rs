@@ -29,7 +29,7 @@ pub struct Event {
     /// When the event was emitted.
     pub monotonic_ns: HostNanos,
     /// The acquisition that was running. It starts at 1 and grows with every
-    /// recovery.
+    /// recovery or explicit tuning restart.
     pub acquisition_index: NonZeroU64,
     /// The settings that were active. It starts at 0 and grows with every
     /// applied change. An event of a [`SegmentRef`] is written with the
@@ -169,8 +169,9 @@ event_bodies! {
     RecoveryFailed(Box<RecoveryFailed>) = "recovery-failed",
     ConfigurationApplied(ConfigurationApplied) = "configuration-applied",
     /// Tuning ended and requests are accepted again.
-    TuningLocked(Capacity) = "tuning-locked",
-    TuningUnlocked(NoFacts) = "tuning-unlocked",
+    TuningLocked(TuningLocked) = "tuning-locked",
+    TuningUnlocked(TuningUnlocked) = "tuning-unlocked",
+    TuningRestarting(TuningRestarting) = "tuning-restarting",
     /// The session TOML was replaced by the applied settings.
     TuningOverwrite(NoFacts) = "tuning-overwrite",
     /// The draft was replaced by the session TOML.

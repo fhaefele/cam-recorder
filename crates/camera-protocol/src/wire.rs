@@ -293,6 +293,18 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
     }
 }
 
+impl<T: Wire> Wire for Box<T> {
+    fn put(self, out: &mut Vec<u8>) {
+        (*self).put(out);
+    }
+    fn take(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        T::take(input).map(Box::new)
+    }
+    fn describe(schema: &mut Schema) {
+        T::describe(schema);
+    }
+}
+
 impl<T: Wire> Wire for Option<T> {
     fn put(self, out: &mut Vec<u8>) {
         self.is_some().put(out);

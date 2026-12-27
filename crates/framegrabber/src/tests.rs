@@ -149,6 +149,7 @@ fn every_setting_is_written_in_the_order_that_the_camera_needs() {
         assert_eq!(applied.settings, wanted.cameras[&name].settings);
         assert_eq!(applied.pixel_format, PixelFormat::Mono12);
         let facts = &opened.cameras[&name];
+        assert_eq!(facts.serial, serial);
         assert_eq!(facts.connector, connector);
         assert_eq!(facts.channel, 4 - connector);
         assert_eq!(facts.sensor_readout_us, 4_700.0);
@@ -345,6 +346,52 @@ fn hardware_that_cannot_do_the_recording_is_refused() {
 }
 
 #[test]
+fn a_slow_first_camera_does_not_hide_the_slower_one_or_the_board() {
+    let fake = Fake::new(&SERIALS);
+    fake.put(0, p::RESULTING_TRANSFER_FRAME_RATE, 200.0);
+    fake.put(1, p::RESULTING_ACQUISITION_FRAME_RATE, 110.0);
+    let failure = error(open(&fake));
+    assert!(failure.error.to_string().contains("camera1 cannot deliver"));
+    let measured = failure.readback.unwrap();
+    assert_eq!(measured.cameras[&Camera1].highest_transfer_rate_hz, 200.0);
+    assert_eq!(
+        measured.cameras[&Camera2].highest_acquisition_rate_hz,
+        110.0
+    );
+    assert_eq!(measured.cameras[&Camera2].serial, SERIALS[1]);
+    assert_eq!(
+        measured.applied.cameras[SERIALS[1]]
+            .settings
+            .exposure_time_us,
+        1500.25
+    );
+    // Two bytes per Mono12 pixel on the board, for both actual shapes.
+    let bytes = 2.0 * (1024.0 * 768.0 + 1280.0 * 512.0);
+    assert!((measured.board_hz.unwrap() - 6520e6 / bytes).abs() < 1e-8);
+    assert!(failure.released.unwrap().outputs_are_safe());
+    assert!(fake.is_given_back());
+}
+
+#[test]
+fn a_slow_board_reports_its_own_limit_and_the_measured_camera_speeds() {
+    let fake = Fake::new(&SERIALS);
+    fake.state().connection = Some(BoardConnection {
+        current: PciLink {
+            gigatransfers_per_s: 2.5,
+            lanes: 1,
+        },
+        highest: Some(PCIE_3_X8),
+    });
+    let failure = error(open(&fake));
+    assert!(failure.error.to_string().contains("over PCIe"));
+    let measured = failure.readback.unwrap();
+    assert_eq!(measured.cameras.len(), 2);
+    assert!(measured.board_hz.unwrap() < 210.0);
+    assert!(failure.released.unwrap().outputs_are_safe());
+    assert!(fake.is_given_back());
+}
+
+#[test]
 fn a_pulse_that_fills_the_time_between_two_frames_is_refused_before_the_board_is_opened() {
     // The period at 210 Hz is 4761.9 us.
     for (width, is_refused) in [(4761.0, false), (5000.0, true)] {
@@ -360,6 +407,7 @@ fn a_pulse_that_fills_the_time_between_two_frames_is_refused_before_the_board_is
                 "hardware.pulse_width_us of 5000 must be shorter than the time between two \
                  frames, which is 4761.9 us at 210 Hz"
             );
+            assert!(failure.readback.is_none());
             assert!(failure.released.is_none() && fake.state().calls.is_empty());
         }
     }
@@ -379,6 +427,9 @@ fn a_pulse_that_the_board_rounds_to_the_time_between_two_frames_is_refused() {
             let failure = error(opening);
             let text = failure.error.to_string();
             assert!(text.contains("5000.0 us at 200 Hz"), "{text}");
+            let measured = failure.readback.unwrap();
+            assert_eq!(measured.applied.pulse_width_us, 5000.0);
+            assert!(measured.cameras.is_empty());
             assert!(failure.released.unwrap().outputs_are_safe());
             assert!(fake.is_given_back());
         }
