@@ -191,6 +191,23 @@ fn lines_around_the_own_ones_stay_apart() {
 }
 
 #[test]
+fn a_repair_separates_its_lines_from_a_file_that_is_another_one_now() {
+    let scene = Scene::new();
+    let file = scene.path(".bashrc");
+    let content = || fs::read_to_string(&file).unwrap();
+    let installation = scene.installation();
+    fs::write(&file, "export FIRST=1\n").unwrap();
+    installation.install(&release(&scene, OLD), &all()).unwrap();
+    // Its last line has no end.
+    fs::write(&file, "export FIRST=2").unwrap();
+    installation.repair().unwrap();
+    assert!(content().starts_with("export FIRST=2\n# >>>"));
+    fs::write(&file, content() + "export SECOND=2\n").unwrap();
+    installation.uninstall().unwrap();
+    assert_eq!(content(), "export FIRST=2\nexport SECOND=2\n");
+}
+
+#[test]
 fn lines_that_a_person_changed_stay() {
     let scene = Scene::new();
     let [bashrc, zshrc, fish] = startup_files(&scene);

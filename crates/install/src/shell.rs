@@ -177,12 +177,17 @@ impl Block {
         }
     }
 
-    /// Writes the block to the end of the file.
+    /// Writes the block to the end of the file, which can be another one than when the
+    /// block was made.
     pub fn write(&self, disk: &Disk) -> Result<(), Error> {
         let before = read(&self.file)?;
         let mut content = before.clone().unwrap_or_default();
         if count(&content, BEGIN.as_bytes()) > 0 {
             return Err(self.changed());
+        }
+        let is_open = !content.is_empty() && !content.ends_with(b"\n");
+        if is_open && !self.text.starts_with('\n') {
+            content.push(b'\n');
         }
         content.extend_from_slice(self.text.as_bytes());
         if let Some(parent) = real(&self.file)?.parent() {
