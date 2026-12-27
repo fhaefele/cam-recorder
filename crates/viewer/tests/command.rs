@@ -211,13 +211,24 @@ struct Serving {
 
 impl Serving {
     fn start(args: &[&str]) -> Self {
-        let mut process = command(args).stdout(Stdio::piped()).spawn().unwrap();
+        Self::run(command(args))
+    }
+
+    fn run(mut command: Command) -> Self {
+        let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         let output = process.stdout.take().unwrap();
         BufReader::new(output).read_line(&mut line).unwrap();
         let port = line.strip_prefix("http://127.0.0.1:").unwrap();
         let port = port.trim_end().strip_suffix('/').unwrap().parse().unwrap();
         Self { process, port }
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, name: &str) {
+        let id = self.process.id().to_string();
+        let mut kill = Command::new("kill");
+        assert!(kill.args(["-s", name, &id]).status().unwrap().success());
     }
 
     fn request(&self, line: &str) -> String {
@@ -304,12 +315,26 @@ fn impossible_ways_to_play_are_usage_errors() {
 fn being_stopped_is_a_normal_end() {
     for signal in ["INT", "TERM"] {
         let mut serving = Serving::start(&[&recording("valid.h5")]);
-        let id = serving.process.id().to_string();
-        let kill = Command::new("kill")
-            .args(["-s", signal, &id])
-            .status()
-            .unwrap();
-        assert!(kill.success());
+        serving.signal(signal);
         assert_eq!(serving.process.wait().unwrap().code(), Some(0), "{signal}");
     }
+}
+
+/// As with `nohup`, which is how a viewer outlives its terminal.
+#[cfg(unix)]
+#[test]
+fn a_viewer_that_ignores_the_end_of_its_terminal_stays() {
+    let mut command = Command::new("sh");
+    command.args(["-c", r#"trap "" HUP && exec "$0" "$@""#]);
+    command.args([
+        env!("CARGO_BIN_EXE_cam-recorder-viewer"),
+        &recording("valid.h5"),
+    ]);
+    let mut serving = Serving::run(command);
+    serving.signal("HUP");
+    // The signal is handled on a thread of its own.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(serving.process.try_wait().unwrap(), None);
+    let list = serving.request("GET /api/collection");
+    assert!(list.starts_with("HTTP/1.1 200 "), "{list}");
 }

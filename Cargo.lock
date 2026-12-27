@@ -190,6 +190,7 @@ dependencies = [
  "cam-recorder-web",
  "clap",
  "ctrlc",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
