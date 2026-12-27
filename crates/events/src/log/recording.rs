@@ -50,6 +50,8 @@ pub(super) struct Recording {
     /// Of the segment summary.
     verdict: Option<bool>,
     pub result: Option<RecordingResult>,
+    /// Only a release after the result proves the slot was drained for tuning.
+    pub released: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +90,7 @@ impl Recording {
             is_disputed: false,
             verdict: None,
             result: None,
+            released: false,
         }
     }
 

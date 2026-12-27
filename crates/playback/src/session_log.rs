@@ -1,7 +1,7 @@
 //! What a recording does not know about its cameras but the log of its session
 //! does.
 
-use cam_recorder_events::{Decision, Decoded, EventBody, LogReader, Request};
+use cam_recorder_events::{Decision, Decoded, EventBody, LogReader, Request, SegmentRef};
 use cam_recorder_recording::{Attributes, Contents, FileState};
 use serde_json::{Map, Value};
 use std::{
@@ -49,8 +49,8 @@ impl<'a> AcceptedRequest<'a> {
         })
     }
 
-    /// The number of the configuration if this is the request.
-    fn revision_in(&self, request: &Request) -> Option<u64> {
+    /// The acquisition and revision of this request, if it matches.
+    fn segment_in<'log>(&self, request: &'log Request) -> Option<&'log SegmentRef> {
         let Decision::Accepted {
             segment,
             boundary_committed_ns,
@@ -61,7 +61,7 @@ impl<'a> AcceptedRequest<'a> {
         let is_this = segment.event_id.as_str() == self.event_id
             && i128::from(request.detected_ns.0) == self.detected_ns
             && i128::from(boundary_committed_ns.0) == self.boundary_committed_ns;
-        is_this.then_some(segment.configuration_revision)
+        is_this.then_some(segment)
     }
 }
 
@@ -70,7 +70,8 @@ impl<'a> AcceptedRequest<'a> {
 struct Configured {
     /// By hardware ID, when the capture started.
     hardware: Map<String, Value>,
-    /// The configuration that the hardware had then.
+    /// The acquisition and settings that the hardware description belongs to.
+    acquisition: u64,
     started_with: u64,
     /// All that were applied later, by their number.
     applied: BTreeMap<u64, Map<String, Value>>,
@@ -129,6 +130,14 @@ pub(crate) fn readout_times_us(path: &Path, contents: &Contents) -> Result<Vec<f
         format!("there is no readable {FILE_NAME} beside the recording: {error}")
     })?;
     let configured = configuration_at(&request, log)?;
+    if let Some(revision) = contents
+        .configuration
+        .attributes
+        .integer("configuration_revision")
+        && revision != i128::from(configured.requested_with)
+    {
+        return Err("the recording and its request have different settings revisions".into());
+    }
     let period_us = contents.configuration.frame_rate().map(|rate| 1e6 / rate);
     let mut times = Vec::new();
     for camera in &contents.cameras {
@@ -182,7 +191,9 @@ fn open_beside(recording: &Path) -> io::Result<BufReader<File>> {
 /// The last configuration before a request.
 fn configuration_at(request: &AcceptedRequest, log: impl BufRead) -> Result<Configured, String> {
     let mut configured = Err("the session log has no hardware configuration".to_owned());
-    for entry in LogReader::new(log) {
+    let mut explicit = false;
+    let mut reader = LogReader::new(log);
+    while let Some(entry) = reader.next() {
         let record = match entry.content {
             Ok(record) => record,
             Err(problem) => {
@@ -192,9 +203,17 @@ fn configuration_at(request: &AcceptedRequest, log: impl BufRead) -> Result<Conf
             }
         };
         match record.body {
+            Decoded::Event(EventBody::TuningUnlocked(event)) => {
+                explicit |= event.explicit_restarts;
+            }
+            Decoded::Event(EventBody::TuningRestarting(_)) => {
+                explicit = true;
+                configured = Err("the new acquisition has no hardware configuration".into());
+            }
             Decoded::Event(EventBody::HardwareConfiguration(hardware)) => {
                 configured = Ok(Configured {
                     hardware: hardware.cameras,
+                    acquisition: record.acquisition_index.get(),
                     started_with: record.configuration_revision,
                     ..Configured::default()
                 });
@@ -207,14 +226,38 @@ fn configuration_at(request: &AcceptedRequest, log: impl BufRead) -> Result<Conf
                 }
             }
             Decoded::Event(EventBody::Request(found)) => {
-                if let Some(requested_with) = request.revision_in(&found) {
-                    return configured.map(|configured| Configured {
-                        requested_with,
+                if let Some(segment) = request.segment_in(&found) {
+                    let configured = configured?;
+                    if configured.acquisition != segment.capture_acquisition_index.get()
+                        || segment.capture_acquisition_index != record.acquisition_index
+                    {
+                        return Err(
+                            "the hardware description belongs to another acquisition".into()
+                        );
+                    }
+                    // Older sessions can apply settings in place. With explicit
+                    // restarts the full transition has to prove this acquisition.
+                    if explicit
+                        && (!reader.is_consistent_so_far()
+                            || configured.started_with != segment.configuration_revision)
+                    {
+                        return Err(
+                            "the log does not confirm the camera settings after tuning".into()
+                        );
+                    }
+                    return Ok(Configured {
+                        requested_with: segment.configuration_revision,
                         ..configured
                     });
                 }
             }
-            Decoded::Invalid(problem) if record.name == "hardware-configuration" => {
+            Decoded::Invalid(problem)
+                if matches!(
+                    record.name.as_str(),
+                    "hardware-configuration" | "tuning-restarting" | "tuning-unlocked"
+                ) =>
+            {
+                explicit |= record.name != "hardware-configuration";
                 configured = Err(format!("line {} of the session log: {problem}", entry.line));
             }
             _ => {}
@@ -344,6 +387,83 @@ mod tests {
         assert!(hidden.starts_with("line 2 "), "{hidden}");
         assert_eq!(found(&log(&[&old, &damaged, &new, &this])), Ok(2.5));
         assert_eq!(found(&log(&[&new, &this, &damaged])), Ok(2.5));
+    }
+
+    #[test]
+    fn a_tuning_restart_needs_fresh_hardware_even_when_the_revision_is_unchanged() {
+        let example = |name| {
+            include_str!("../../events/tests/session.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|entry| entry["event"] == name)
+                .unwrap()
+        };
+        let mut unlocked = example("tuning-unlocked");
+        unlocked["explicit_restarts"] = json!(true);
+        let mut stopped = example("acquisition-stopped");
+        stopped["configuration_revision"] = json!(0);
+        stopped["outstanding_segments"] = json!(0);
+        stopped["integrity_faults"] = json!([]);
+        stopped["observation_losses"] = json!(0);
+        let restart = json!({"event": "tuning-restarting", "event_version": 2, "monotonic_ns": 2000,
+            "acquisition_index": 1, "configuration_revision": 0, "next_acquisition_index": 2,
+            "acknowledgement_output": "low", "frame_triggers_stopped": true, "outstanding_segments": 0});
+        let mut log = vec![
+            example("session-start"),
+            example("startup"),
+            example("hardware-configuration"),
+            unlocked,
+            stopped,
+            restart,
+        ];
+        let first = log.len();
+        for name in [
+            "startup",
+            "hardware-configuration",
+            "acknowledgement-startup",
+            "tuning-locked",
+            "request",
+        ] {
+            let mut line = example(name);
+            line["acquisition_index"] = json!(2);
+            line["configuration_revision"] = json!(0);
+            log.push(line);
+        }
+        let hardware = first + 1;
+        log[hardware + 2]["pre_trigger_frames"] = log[first]["pre_trigger_frames"].clone();
+        log[hardware]["cameras"]["SYN-LEFT"]["camera"]["sensor_readout_time_us"] = json!(23.5);
+        let request = log.last_mut().unwrap();
+        request["capture_acquisition_index"] = json!(2);
+        let request = log.last().unwrap();
+        let accepted = AcceptedRequest {
+            event_id: request["event_id"].as_str().unwrap(),
+            detected_ns: i128::from(request["detected_ns"].as_u64().unwrap()),
+            boundary_committed_ns: i128::from(request["boundary_committed_ns"].as_u64().unwrap()),
+        };
+        let read = |log: &[Value]| {
+            let text: String = log.iter().map(|one| format!("{one}\n")).collect();
+            configuration_at(&accepted, text.as_bytes())
+                .map(|found| found.hardware["SYN-LEFT"]["camera"]["sensor_readout_time_us"].clone())
+        };
+        assert_eq!(read(&log), Ok(json!(23.5)));
+        for index in [first - 1, first, hardware, hardware + 1, hardware + 2] {
+            let mut damaged = log.clone();
+            damaged.remove(index);
+            assert!(read(&damaged).is_err(), "removed {index}");
+        }
+        for after in [hardware, hardware + 1, hardware + 2] {
+            let mut duplicate = log.clone();
+            let mut changed = log[hardware].clone();
+            changed["cameras"]["SYN-LEFT"]["camera"]["sensor_readout_time_us"] = json!(71.0);
+            duplicate.insert(after + 1, changed);
+            assert!(
+                read(&duplicate).is_err(),
+                "second hardware report after {after}"
+            );
+        }
+        let mut wrong = log.clone();
+        wrong[hardware]["acquisition_index"] = json!(1);
+        assert!(read(&wrong).is_err());
     }
 
     #[test]

@@ -79,6 +79,12 @@ const MEASURES: &[&str] = &[
     "integrity-counters",
 ];
 
+const NOTICES: &[&str] = &[
+    "lifecycle hardware-ready",
+    "lifecycle armed",
+    "lifecycle frame-triggers-stopped",
+];
+
 const STEPS: &[&str] = &[
     "recovery-started",
     "recovery-acquisition-stopped",
@@ -195,8 +201,15 @@ const RULES: &[Rule] = &[
     },
     Rule {
         number: 5,
-        text: "can come at any time, but only if a camera was opened.",
-        orders: None,
+        text: NOTICE_ORDER,
+        orders: Some(|first, second| {
+            first.is(NOTICES)
+                && second.is(&["recovery-restarting"])
+                && first.acquisition <= second.acquisition
+                || first.is(&["recovery-restarting"])
+                    && second.is(NOTICES)
+                    && first.acquisition < second.acquisition
+        }),
     },
     Rule {
         number: 6,
@@ -334,6 +347,18 @@ const RULES: &[Rule] = &[
         text: "as the last step of a recovery that is not complete.",
         orders: Some(|first, second| first.step().is_some() && second.is(&["recovery-cancelled"])),
     },
+    // The generator models implicit restarts. tuning_restarts.rs exercises the
+    // explicit transitions, including incomplete and reordered evidence.
+    Rule {
+        number: 15,
+        text: "Before unlocking, finish every recording and release its capacity.",
+        orders: None,
+    },
+    Rule {
+        number: 16,
+        text: "An unchanged restart keeps the revision.",
+        orders: None,
+    },
 ];
 
 /// A broken rule that can go unnoticed, at least in some sessions. None of them
@@ -346,7 +371,21 @@ struct Unnoticed {
     late: &'static [&'static str],
 }
 
+const NOTICE_ORDER: &str =
+    "They can follow `acquisition-stopped` but must stay in their acquisition.";
+
 const UNNOTICED: &[Unnoticed] = &[
+    // A notice can pass for one of another acquisition that also opened cameras.
+    Unnoticed {
+        rule: NOTICE_ORDER,
+        early: &["recovery-restarting"],
+        late: NOTICES,
+    },
+    Unnoticed {
+        rule: NOTICE_ORDER,
+        early: NOTICES,
+        late: &["recovery-restarting"],
+    },
     // The fault counts for the acquisition before. The `acquisition-stopped` of
     // its own repeats it, so it needs its recovery there too.
     Unnoticed {
@@ -864,7 +903,7 @@ fn a_broken_rule_is_noticed_or_listed() {
     let mut unlisted = BTreeSet::new();
     let mut listed = BTreeSet::new();
     let mut needed = BTreeSet::new();
-    for seed in 1..600 {
+    for seed in 1..1200 {
         let mut story = Story::new(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
         let truth = story.unfold();
         let orders = story.orders();

@@ -54,7 +54,7 @@
 //!    recovery it has the same cameras and the same window as before.
 //!    `hardware-configuration` has exactly the cameras of the settings, which name
 //!    each camera once. Every window is one that a `SegmentWindow` can have.
-//! 4. `configuration-applied` comes after `startup`, and after a recovery also
+//! 4. With implicit restarts, `configuration-applied` comes after `startup`, and after a recovery also
 //!    after `recovery-complete`. It comes after the accepted requests with older
 //!    settings and before those with its own, and the revisions rise.
 //! 5. `acquisition-stopped` comes if any camera was opened. What needs the cameras
@@ -65,7 +65,8 @@
 //!    `recovery-history-ready`, `recovery-complete` and all faults. It repeats the
 //!    faults of its acquisition. A `lifecycle` hardware-ready, armed,
 //!    capturing_post, writer_busy or frame-triggers-stopped and an eligible
-//!    `trigger-eligibility` can come at any time, but only if a camera was opened.
+//!    `trigger-eligibility` also show that a camera was opened. They can follow
+//!    `acquisition-stopped` but must stay in their acquisition.
 //!
 //! A recording:
 //!
@@ -112,6 +113,32 @@
 //!     of a recovery that is not complete. The session has failed if the reason is
 //!     not the operator, or if the operator stops it after a fault and before the
 //!     recovery.
+//!
+//! # Explicit tuning restarts
+//!
+//! Version 2 sessions that set `explicit_restarts` on `tuning-unlocked` keep
+//! that choice throughout the run. The older form can reset the counters while
+//! unlocked without announcing another acquisition. Only that form can change
+//! the settings of an acquisition in place.
+//!
+//! 15. Before unlocking, finish every recording and release its capacity.
+//!     Keep admission closed until `tuning-locked`. After a clean
+//!     `acquisition-stopped`, write `tuning-restarting` with the old acquisition
+//!     and revision, the next acquisition number and the safe output states.
+//!     This advances the acquisition in place of rule 5's `recovery-restarting`.
+//!     A fault still requires recovery, with admission closed on return.
+//! 16. After a successful Apply, write `configuration-applied` with the new
+//!     revision before any startup evidence. An unchanged restart keeps the
+//!     revision. In both cases `startup` repeats the applied settings, then
+//!     `hardware-configuration` and `acknowledgement-startup` confirm the new
+//!     acquisition. Apply leaves tuning unlocked. Lock needs a separate restart
+//!     with the same revision. Report the full fresh pre-trigger count on
+//!     `tuning-locked`, including zero for a zero-length window.
+//!     A failed open gets `tuning-operation-failed` with action `apply`,
+//!     `lock` or `restore`. If it used any cameras, stop them and write another
+//!     restart before the next attempt. Restoring settings leaves tuning
+//!     unlocked even when the restoration starts a new acquisition. A file
+//!     error cannot end a camera attempt.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod camera_output;

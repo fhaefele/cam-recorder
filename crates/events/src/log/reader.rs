@@ -204,6 +204,18 @@ impl<R: BufRead> LogReader<R> {
         }
     }
 
+    /// Whether the lines read so far form a consistent prefix of an ongoing
+    /// session. This can be checked at a request before the log has ended.
+    /// Missing, damaged or contradictory evidence and exhausted limits preclude it.
+    pub fn is_consistent_so_far(&self) -> bool {
+        self.position == Position::Reading
+            && !self.is_full
+            && matches!(
+                self.session.end(),
+                SessionEnd::Unknown(UnknownEnd::NoShutdown)
+            )
+    }
+
     /// What the line that was read last says against the lines before it, also if
     /// it is not the first such line. [`session_end`](Self::session_end) only names
     /// the first one.

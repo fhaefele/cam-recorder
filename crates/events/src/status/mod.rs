@@ -559,6 +559,7 @@ fn is_streamed(body: &EventBody, inputs_enabled: bool) -> bool {
         | EventBody::AcquisitionStopped(_)
         | EventBody::ConfigurationApplied(_)
         | EventBody::TuningUnlocked(_)
+        | EventBody::TuningRestarting(_)
         | EventBody::TuningOverwrite(_)
         | EventBody::TuningReload(_)
         | EventBody::TuningRearmWaitingInput(_)
