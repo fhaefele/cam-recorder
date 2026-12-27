@@ -1,11 +1,11 @@
 //! One order for the session log and the status, including failures during startup.
 
 use super::{
-    connected::{Result, resources},
+    connected::{Result, resources, unsafe_outputs},
     live::Live,
 };
 use crate::{RecordError, RecordProblem};
-use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos, ReleaseReport};
+use cam_recorder_camera_protocol::{CameraError, ExitReason, MonotonicNanos, ReleaseReport};
 use cam_recorder_camera_supervisor::{End, Exit, Outputs};
 use cam_recorder_events::{
     AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, Failure,
@@ -34,6 +34,83 @@ pub(super) fn release_failure(report: &ReleaseReport) -> Option<EventBody> {
         error_type: ErrorType::Hardware,
         message: error.to_string(),
     }))
+}
+
+/// Keep the process's own evidence distinct from a later cleanup, which
+/// can establish safe outputs but cannot make the original close succeed.
+fn close_failure(report: &ReleaseReport) -> Option<EventBody> {
+    if report.outputs_are_safe() {
+        return release_failure(report);
+    }
+    // A single driver failure can prevent all three confirmations.
+    let mut failures: Vec<(&CameraError, String)> = Vec::new();
+    for (result, step) in [
+        (
+            &report.triggers_stopped,
+            "the Frame Trigger (Front GPO0) stopped",
+        ),
+        (
+            &report.acknowledgement_low,
+            "the acknowledgement (Front GPO1) was low",
+        ),
+        (&report.released, "camera release completed"),
+    ] {
+        let Err(error) = result else { continue };
+        if let Some((_, steps)) = failures.iter_mut().find(|(cause, _)| *cause == error) {
+            steps.push_str(" and ");
+            steps.push_str(step);
+        } else {
+            failures.push((error, step.into()));
+        }
+    }
+    let reasons = failures
+        .into_iter()
+        .map(|(error, steps)| {
+            format!("The camera process could not confirm that {steps} ({error})")
+        })
+        .collect::<Vec<_>>()
+        .join(". ");
+    Some(unsafe_outputs(reasons))
+}
+
+#[test]
+fn the_original_close_reports_only_failed_steps_and_each_cause_once() {
+    let mut report = ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Err(CameraError::failed("switch failed")),
+        released: Ok(()),
+    };
+    let message = |report: &ReleaseReport| {
+        let Some(EventBody::CleanupFailure(failure)) = close_failure(report) else {
+            panic!("missing camera close failure");
+        };
+        assert_eq!(failure.stage, CleanupStage::HardwareClose);
+        assert_eq!(failure.error_type, ErrorType::Hardware);
+        failure.message
+    };
+    let acknowledgement = message(&report);
+    assert!(acknowledgement.contains("Front GPO1"));
+    assert!(acknowledgement.contains("switch failed"));
+    assert!(!acknowledgement.contains("Front GPO0"));
+    assert!(!acknowledgement.contains("camera release"));
+
+    report.triggers_stopped = Err(CameraError::failed("pulse error"));
+    report.released = report.acknowledgement_low.clone();
+    let combined = message(&report);
+    for expected in [
+        "Front GPO0",
+        "Front GPO1",
+        "camera release",
+        "pulse error",
+        "switch failed",
+    ] {
+        assert_eq!(combined.matches(expected).count(), 1, "{combined}");
+    }
+    report.triggers_stopped = Ok(());
+    report.acknowledgement_low = Ok(());
+    assert_eq!(message(&report), "switch failed");
+    report.released = Ok(());
+    assert!(close_failure(&report).is_none());
 }
 
 #[test]
@@ -174,13 +251,14 @@ impl<'a> Log<'a> {
     }
 
     pub fn end(&mut self, end: &End, failed: bool) {
+        let close = end.release.as_ref().and_then(close_failure);
         let failed = failed
             || end.failure.is_some()
             || end.exit != Exit::Reason(ExitReason::Finished)
-            || end.release.as_ref().is_some_and(|r| r.released.is_err());
+            || close.is_some();
         self.routine &= !failed;
         self.status.camera_output(&end.output.text, failed);
-        if let Some(failure) = end.release.as_ref().and_then(release_failure) {
+        if let Some(failure) = close {
             self.emit(failure);
         }
         match end.exit {

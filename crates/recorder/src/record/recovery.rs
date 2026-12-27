@@ -73,10 +73,37 @@ enum Opening {
     Ready,
     Cancelled,
     Retry(String),
+    /// A missing camera was reported while the open was being aborted.
+    StoppedMissing(String),
     /// An ordinary acquisition error must not mask a failed release.
     Deferred(String),
     /// The session already knows about this failure.
     Failed,
+}
+
+fn classify_open_error(error: &CameraError, hardware: impl FnOnce(&CameraError)) -> Opening {
+    match error {
+        CameraError::CamerasMissing { .. } => Opening::Retry(error.to_string()),
+        CameraError::Failed(_) => Opening::Deferred(error.to_string()),
+        _ => {
+            hardware(error);
+            Opening::Failed
+        }
+    }
+}
+
+// A stop can win the race with a reply already in the socket. abort() drains
+// it into the end report. Keep a failure, but never start or retry this open.
+fn interrupted(reason: Opening, events: &[Event], hardware: impl FnOnce(&CameraError)) -> Opening {
+    for event in events {
+        if let Event::Opened(Err(error)) = event {
+            return match classify_open_error(error, hardware) {
+                Opening::Retry(message) => Opening::StoppedMissing(message),
+                failure => failure,
+            };
+        }
+    }
+    reason
 }
 
 impl Recovery {
@@ -120,8 +147,13 @@ impl Recovery {
                     fail(session, ErrorType::Acquisition, error);
                     break;
                 }
+                Opening::StoppedMissing(message) => {
+                    session.announce(EventBody::Notice(Notice { message }));
+                    break;
+                }
+                Opening::Cancelled | Opening::Failed => break,
                 Opening::Retry(reason) => Some(reason),
-                _ => None,
+                Opening::Ready => None,
             };
             if session.disposition() == Disposition::Recovering {
                 self.tuning.lost(
@@ -193,23 +225,25 @@ impl Recovery {
             }
             let opened = match wait_for_open(session, controls, &mut self.tuning, &mut process) {
                 Err(reason) => {
-                    opening = reason;
                     ended = Ended {
                         process: process.abort(),
                     };
+                    opening = interrupted(reason, &ended.process.events, |error| {
+                        fail(session, ErrorType::Hardware, error)
+                    });
                     continue;
                 }
                 Ok(reply) => reply,
             };
             opening = match opened {
-                Err(error @ CameraError::CamerasMissing { .. }) => {
-                    pool = Some(images);
-                    Opening::Retry(error.to_string())
-                }
-                Err(error @ CameraError::Failed(_)) => Opening::Deferred(error.to_string()),
                 Err(error) => {
-                    fail(session, ErrorType::Hardware, error);
-                    Opening::Failed
+                    let failure = classify_open_error(&error, |error| {
+                        fail(session, ErrorType::Hardware, error)
+                    });
+                    if matches!(failure, Opening::Retry(_)) {
+                        pool = Some(images);
+                    }
+                    failure
                 }
                 Ok(opened) => self.prepare(session, controls, &mut process, opened, images),
             };
@@ -353,4 +387,62 @@ fn wait_for_open(
         }
     }
     Err(Opening::Cancelled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unexpected(error: &CameraError) {
+        panic!("unexpected hardware failure: {error}");
+    }
+
+    #[test]
+    fn cancellation_keeps_a_queued_open_failure_until_release_is_checked() {
+        // The supervisor returned this reply from abort, never from next.
+        let drained = [
+            Event::Input(Vec::new()),
+            Event::Opened(Err(CameraError::failed("open failed after use"))),
+        ];
+        let result = interrupted(Opening::Cancelled, &drained, unexpected);
+        // Only Ready can start pulses. Deferred stops after retirement, so
+        // a failed release has priority over the acquisition error.
+        assert!(matches!(result, Opening::Deferred(message) if message == "open failed after use"));
+    }
+
+    #[test]
+    fn a_missing_camera_after_cancellation_is_a_notice_instead_of_a_retry() {
+        let missing = CameraError::CamerasMissing {
+            missing: vec!["synthetic".into()],
+        };
+        let reason = missing.to_string();
+        assert!(matches!(
+            classify_open_error(&missing, unexpected),
+            Opening::Retry(_)
+        ));
+        let drained = [Event::Opened(Err(missing))];
+        let result = interrupted(Opening::Cancelled, &drained, unexpected);
+        assert!(matches!(result, Opening::StoppedMissing(message) if message == reason));
+    }
+
+    #[test]
+    fn cancellation_reports_a_hardware_error_only_when_one_arrived() {
+        let cancelled = interrupted(Opening::Cancelled, &[], unexpected);
+        assert!(matches!(cancelled, Opening::Cancelled));
+
+        let error = CameraError::SettingDiffers {
+            camera: None,
+            setting: "mode".into(),
+            requested: "a".into(),
+            actual: "b".into(),
+        };
+        let expected = error.to_string();
+        let drained = [Event::Opened(Err(error))];
+        let mut failure = None;
+        let result = interrupted(Opening::Cancelled, &drained, |error| {
+            failure = Some(error.to_string());
+        });
+        assert!(matches!(result, Opening::Failed));
+        assert_eq!(failure, Some(expected));
+    }
 }

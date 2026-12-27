@@ -20,6 +20,9 @@ pub struct CleanUpEnd {
     pub launch: Option<LaunchId>,
     /// Without a report, the reason for the operator.
     pub report: Result<ReleaseReport, String>,
+    /// A valid report can precede a crash or a timeout. It still describes
+    /// the outputs and any release failure, but cannot authorize a restart.
+    pub exit_error: Option<String>,
     pub output: Output,
 }
 
@@ -31,19 +34,20 @@ impl CleanUpEnd {
             .is_ok_and(ReleaseReport::outputs_are_safe)
     }
 
-    /// Whether the cleanup confirmed both safe outputs and release of the board.
+    /// Whether the helper finished normally in time and confirmed safe outputs and release.
     pub fn is_complete(&self) -> bool {
-        self.outputs_are_safe()
+        self.exit_error.is_none()
             && self
                 .report
                 .as_ref()
-                .is_ok_and(|report| report.released.is_ok())
+                .is_ok_and(|report| report.outputs_are_safe() && report.released.is_ok())
     }
 
     pub(crate) fn failed(reason: String) -> Self {
         Self {
             launch: None,
             report: Err(reason),
+            exit_error: None,
             output: Output::default(),
         }
     }
@@ -124,13 +128,16 @@ pub(super) fn run(
     // Another version can mean something else with the same bytes.
     let greeted = child.greet(&socket, deadline, None).is_ok();
     let mut answer = child.report(&socket, deadline, limits.kill);
+    let work = "the cleanup of the cameras";
     let report = match answer.message.take() {
         Some(FromCameras::CleanedUp(report)) if greeted => Ok(report),
-        _ => Err(answer.failure("the cleanup of the cameras")),
+        _ => Err(answer.failure(work)),
     };
+    let exit_error = (report.is_ok() && !answer.finished()).then(|| answer.failure(work));
     let end = CleanUpEnd {
         launch: None,
         report,
+        exit_error,
         output: child.output(),
     };
     if greeted

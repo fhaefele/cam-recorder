@@ -380,6 +380,24 @@ fn an_unsafe_close_preserves_the_missing_camera_reason_without_retrying() {
             .any(|e| e["message"] == reason),
         "{log:?}"
     );
+    let failures = events(&log, "cleanup-failure");
+    assert_eq!(failures.len(), 1, "{log:?}");
+    let close = failures[0];
+    assert_eq!(close["acquisition_index"], 2);
+    assert_eq!(close["stage"], "recording-hardware-close");
+    assert_eq!(close["error_type"], "hardware");
+    let message = close["message"].as_str().unwrap();
+    for expected in ["Front GPO0", "Front GPO1", "could not stop outputs"] {
+        assert_eq!(message.matches(expected).count(), 1, "{message}");
+    }
+    assert!(rig.output("stderr").contains("could not stop outputs"));
+
+    // The failed close prevents another open even though the separate
+    // cleanup established that the outputs are now safe.
+    assert!(rig.board().has_begun(Step::CleanUp));
+    let end = one(&log, "shutdown-complete");
+    assert_eq!(end["frame_triggers_stopped"], true);
+    assert_eq!(end["acknowledgement_output"], "low");
 }
 
 #[test]
@@ -396,12 +414,17 @@ fn a_failed_release_takes_precedence_over_the_failed_open() {
     let last = rig.finish(child, 3);
     assert_eq!(last["code"], "hardware_unavailable", "{last}");
     let log = rig.log();
-    assert!(
-        one(&log, "cleanup-failure")
-            .to_string()
-            .contains("opening failed after use"),
-        "{log:?}"
-    );
+    let failures = events(&log, "cleanup-failure");
+    assert_eq!(failures.len(), 1, "{log:?}");
+    let message = failures[0]["message"].as_str().unwrap();
+    for expected in [
+        "Front GPO0",
+        "Front GPO1",
+        "camera release",
+        "opening failed after use",
+    ] {
+        assert_eq!(message.matches(expected).count(), 1, "{message}");
+    }
     assert!(rig.board().has_begun(Step::CleanUp));
     assert_eq!(rig.board().calls(Step::StartTriggers), 1);
     assert!(events(&log, "recovery-retry").is_empty());
