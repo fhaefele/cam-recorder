@@ -561,7 +561,7 @@ fn a_missing_camera_is_reported_without_a_free_slot() {
         group_limit: limit,
         ..START
     };
-    for wait in [Duration::ZERO, 12 * limit] {
+    for stops_first in [true, false] {
         let silent = Incident::Silent {
             camera: Camera2,
             from_pulse: 2,
@@ -572,9 +572,15 @@ fn a_missing_camera_is_reported_without_a_free_slot() {
         });
         let pool = recorder.capture(&request(2), 1, start);
         let _held = recorder.group(&pool);
-        std::thread::sleep(limit + wait);
-        recorder.send(ToCameras::Stop(SHORT_STOP));
-        let fault = recorder.fault();
+        let fault = if stops_first {
+            std::thread::sleep(limit);
+            recorder.send(ToCameras::Stop(SHORT_STOP));
+            recorder.fault()
+        } else {
+            let fault = recorder.fault();
+            recorder.send(ToCameras::Stop(SHORT_STOP));
+            fault
+        };
         let missing = "camera2 delivered no image within 40 ms after the others";
         assert_eq!(fault.error().to_string(), missing);
         let FromCameras::Stopped(Ok(end)) = recorder.next() else {

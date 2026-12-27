@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cam_recorder_camera_protocol::{
@@ -156,9 +156,12 @@ impl Recorder {
     /// The next message that is not a report of the counters, which come at any
     /// time.
     pub fn next(&mut self) -> FromCameras {
+        let give_up = Instant::now() + PATIENCE;
         loop {
             match self.receive() {
-                Some(FromCameras::Counters(_)) => {}
+                Some(FromCameras::Counters(_)) => {
+                    assert!(Instant::now() < give_up, "nothing but counters arrives");
+                }
                 Some(message) => return message,
                 None => panic!("the camera process ended"),
             }
