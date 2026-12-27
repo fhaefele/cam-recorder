@@ -214,14 +214,14 @@ proptest! {
         // In each acquisition the lines with a count that the skips before it do
         // not explain.
         let mut unexplained: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        // The lines with settings, and their revisions.
-        let mut settings = vec![(1, 0)];
         for (index, step) in steps.iter().enumerate() {
             let name = format!("r{index}");
             let first = run.events.len();
             let (revision, acquisition) = (run.revision, run.acquisition);
             run.record(&name, step.end);
             let proof = ["acknowledgement", "integrity-fault", "capture-complete", "frame-loss", "writer-start"];
+            // A capture that is cut off can end before the writer begins.
+            let proof = &proof[..proof.len() - usize::from(step.end == End::Incomplete)];
             let is_proof = |line: &usize| proof.iter().any(|name| run.events[*line]["event"] == *name);
             let own = (first..run.events.len()).filter(|line| run.events[*line]["event_id"] == id(&name));
             let end = own.max().unwrap() + 1;
@@ -261,11 +261,9 @@ proptest! {
             }
             if step.recovers || !step.faults.is_empty() {
                 run.recover();
-                settings.push((line_of(&run, "startup").unwrap(), run.revision));
             }
             if step.tunes {
                 run.tune();
-                settings.push((line_of(&run, "configuration-applied").unwrap(), run.revision));
             }
         }
         if stranger {
@@ -296,8 +294,10 @@ proptest! {
             // A line that cannot be read can tell of a fault.
             let is_doubtful = matches!(log_damage, LogDamage::Garbled(_))
                 || unexplained.get(&lines.acquisition).into_iter().flatten().any(|line| intact(*line));
-            let mut settings = settings.iter();
-            let has_settings = settings.any(|&(line, revision)| intact(line) && revision == lines.revision);
+            let mut events = run.events.iter().enumerate();
+            let has_settings = events.any(|(line, event)| intact(line)
+                && (event["event"] == "startup" || event["event"] == "configuration-applied")
+                && event["configuration_revision"] == lines.revision);
             if let Some(state) = expected(step, lines, &intact, has_settings, is_doubtful) {
                 model.push((format!("r{index}"), state));
             }

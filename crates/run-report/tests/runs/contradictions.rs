@@ -510,3 +510,30 @@ fn the_end_of_an_acquisition_counts_no_loss_that_no_line_tells_of() {
     run.shut_down();
     assert_eq!(states(&run.report()), [("one", Valid)]);
 }
+
+#[test]
+fn a_recording_of_another_run_raises_doubt_about_all() {
+    let mut run = Run::start();
+    for name in ["one", "two", "three"] {
+        run.record(name, End::Valid);
+    }
+    run.stop();
+    let mut log = run.log();
+    for name in ["two", "three"] {
+        log = log.replace(&id(name), &format!("/elsewhere/{name}.h5"));
+    }
+    run.write("runtime.jsonl", log.as_bytes());
+    let report = RunReport::new(run.path());
+    assert_eq!(states(&report)[0], ("one", Doubtful));
+    // The first line that shows it is enough.
+    let about = |text: &&String| text.contains("another run directory");
+    let errors: Vec<_> = report.errors().iter().filter(about).collect();
+    let line = log.lines().position(|line| line.contains("elsewhere"));
+    let start = format!("Line {} of the log", line.unwrap() + 1);
+    assert!(
+        errors.iter().any(|error| error.starts_with(&start)),
+        "{errors:?}"
+    );
+    let lines = |text: &&&String| text.starts_with("Line ");
+    assert_eq!(errors.iter().filter(lines).count(), 1, "{errors:?}");
+}
