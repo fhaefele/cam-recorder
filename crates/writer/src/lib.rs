@@ -1,20 +1,54 @@
 //! Stores finished Recording Segments as HDF5 files that nobody has to doubt.
 //!
-//! [`store`] takes a segment with its images, writes the recording under a
-//! temporary name, compares the file with the images in memory, and only then
-//! gives it its final name:
+//! A segment goes through three steps, which can run on different threads:
+//!
+//! 1. [`write_segment`] writes the recording under a temporary name and compares
+//!    the file with the images in memory. This takes seconds.
+//! 2. [`Written::publish`] gives the file its final name and releases the images.
+//!    It needs the clearance of the [`Selector`], because a segment can turn out
+//!    to be invalid until then. This is a single system call.
+//! 3. [`Published::finish`] waits until the name is safe on the disk and tells
+//!    what to report.
 //!
 //! ```text
 //! take-000001.incomplete.h5   says "incomplete"
 //!   write, close, verify
 //! take-000001.incomplete.h5   says "complete"
-//!   verify again, sync, link
+//!   verify again, sync
+//!                             the selector clears it
 //! take-000001.h5
 //! ```
 //!
 //! So a file with a final name is always complete, whatever happens to the
 //! process or the disk. A file with a temporary name is never a finished
 //! recording, whatever it says.
+//!
+//! The second step belongs into the same turn of the loop that feeds the
+//! selector:
+//!
+//! ```
+//! use cam_recorder_segments::{NotCleared, Selector, Slot};
+//! use cam_recorder_writer::{CapturedImage, Published, Written};
+//!
+//! enum Next {
+//!     Finish(Published),
+//!     /// The outcome has changed, so call [`Written::rewrite`] and ask again.
+//!     Rewrite(Slot, Written, cam_recorder_segments::SegmentOutcome),
+//! }
+//!
+//! fn publish(selector: &mut Selector<CapturedImage>, slot: Slot, written: Written) -> Next {
+//!     match selector.clear_for_publication(slot, written.outcome()) {
+//!         Ok(clearance) => {
+//!             let published = written.publish(&clearance);
+//!             // The images are released, so nothing holds the slot any more.
+//!             selector.release(clearance).expect("the segment is dropped");
+//!             Next::Finish(published)
+//!         }
+//!         Err(NotCleared::Changed { slot, outcome }) => Next::Rewrite(slot, written, outcome),
+//!         Err(NotCleared::Unknown(slot)) => panic!("{slot:?} is not of this selector"),
+//!     }
+//! }
+//! ```
 //!
 //! # Two ways
 //!
@@ -28,6 +62,8 @@
 //! The length of a recording does not matter. Each of the 8 threads needs four
 //! chunks while it compresses, and about two images and a chunk while it
 //! verifies.
+//!
+//! [`Selector`]: cam_recorder_segments::Selector
 
 mod content;
 mod hdf5;

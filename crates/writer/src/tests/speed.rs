@@ -7,15 +7,40 @@
 //! It needs 6 GB of memory and up to 4 GB of disk, and `SPEED_KEEP` names a
 //! directory that gets the recordings.
 
-use std::{env, fs, path::Path, sync::Arc, time::Instant};
+use std::{
+    env, fs, io,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use cam_recorder_images::ImageShape;
 use cam_recorder_model::{CameraName, PixelFormat};
 
 use super::rig::{Images, Rig, Setup};
-use crate::{Publication, probe::Production};
+use crate::{
+    Publication,
+    probe::{Probe, Step},
+};
 
 const PAIRS: u32 = 480;
+
+/// Writes down when the steps were reached.
+struct Clock {
+    started: Instant,
+    steps: Arc<Mutex<Vec<String>>>,
+}
+
+impl Probe for Clock {
+    fn reached(&self, step: Step) -> io::Result<()> {
+        if !matches!(step, Step::ChunkWritten) {
+            let seconds = self.started.elapsed().as_secs_f64();
+            let text = format!("{step:?} {seconds:.2}");
+            self.steps.lock().unwrap().push(text);
+        }
+        Ok(())
+    }
+}
 
 fn textured(shape: ImageShape, seed: u64) -> Vec<u8> {
     let format = shape.format();
@@ -82,19 +107,23 @@ fn full_size_recordings() {
         });
         let shape = rig.shape(CameraName::Camera1);
         rig = rig.with_images(repeated(make, shape));
-        let started = Instant::now();
-        let publication = rig.store_with(Arc::new(Production));
-        let all = started.elapsed();
+        let (reservation, handoff) = rig.record();
+        let steps = Arc::default();
+        let clock = Clock {
+            started: Instant::now(),
+            steps: Arc::clone(&steps),
+        };
+        let publication = rig.store_handoff(reservation, handoff, Arc::new(clock));
         let Publication::Complete(event) = publication else {
             panic!("{publication:?}");
         };
         let bytes = fs::metadata(&event.path).unwrap().len();
         println!(
-            "{name} {format}: {:.2} s for {} MB in {} MB (capture and store {:.1} s)",
+            "{name} {format}: {:.2} s for {} MB in {} MB ({})",
             event.write_duration_seconds.as_secs_f64(),
             event.uncompressed_bytes / 1_000_000,
             bytes / 1_000_000,
-            all.as_secs_f64(),
+            steps.lock().unwrap().join(", "),
         );
         if let Some(keep) = &keep {
             fs::rename(&event.path, Path::new(keep).join(format!("{name}.h5"))).unwrap();
