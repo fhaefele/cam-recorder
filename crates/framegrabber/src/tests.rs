@@ -694,7 +694,26 @@ fn an_error_of_the_library_says_what_to_do() {
         (
             search(Error::BuiltWithoutSdk),
             "without the Framegrabber SDK",
-            "install",
+            "cam-recorder self update --cameras",
+        ),
+        (
+            search(Error::UnsupportedBoard {
+                model: "other".into(),
+            }),
+            "unsupported frame grabber other",
+            "use an imaWorx CXP-12 Quad",
+        ),
+        (
+            search(Error::UnsupportedSdk {
+                version: "5.9".into(),
+            }),
+            "unsupported Framegrabber SDK 5.9",
+            "install Framegrabber SDK 5.11",
+        ),
+        (
+            search(Error::AmbiguousCameras),
+            "ambiguous",
+            "one camera at a time",
         ),
         (
             search(connect),

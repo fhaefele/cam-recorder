@@ -428,14 +428,17 @@ impl fmt::Display for DeviceError {
         match &self.problem {
             DeviceProblem::Open(_) => write!(
                 f,
-                "cannot open the frame grabber {path}, check that its driver is loaded and \
+                "cannot open the frame grabber {path}. Is the board plugged in? Also \
+                 check that its driver is loaded and \
                  that you have access"
             ),
             DeviceProblem::Lock(_) => write!(f, "cannot lock the frame grabber {path}"),
             DeviceProblem::InUse => write!(
                 f,
                 "the frame grabber {path} is in use by another recording or another search \
-                 for cameras, try again when it has ended"
+                 for cameras, or by a camera process left over from one. Wait for any recording \
+                 or search to finish and try again. If the camera process stays, save your work \
+                 and restart the computer"
             ),
             DeviceProblem::Shared(program) => write!(
                 f,
@@ -539,6 +542,25 @@ mod tests {
     use std::sync::{Mutex, mpsc};
 
     use super::*;
+
+    #[test]
+    fn device_errors_tell_the_operator_what_to_check() {
+        let device = tempfile::NamedTempFile::new().unwrap();
+        let open = |path: &Path| Supervisor::new(CameraProgram::default(), path, Limits::default());
+        let missing = open(&device.path().join("missing"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("plugged in") && missing.contains("driver is loaded"),
+            "{missing}"
+        );
+        let _owner = open(device.path()).unwrap();
+        let busy = open(device.path()).unwrap_err().to_string();
+        assert!(
+            busy.contains("camera process") && busy.contains("restart"),
+            "{busy}"
+        );
+    }
 
     #[test]
     fn a_stalled_spawn_does_not_hold_up_a_start_or_cleanup() {
