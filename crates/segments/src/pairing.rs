@@ -3,7 +3,7 @@
 use crate::{AcquisitionStart, Group, NoFinalCounts};
 use cam_recorder_events::{CorrespondenceFault, DeviceNanos, Fault, FaultEvidence};
 use cam_recorder_timing::{
-    CaptureGroups, CaptureId, Delivery, GroupEvidence, OtherCapture, PairingFault,
+    CaptureGroups, CaptureId, Delivery, FrameEvidence, GroupEvidence, OtherCapture, PairingFault,
     PairingFaultCause, PulseCountError, PulseRun, QuietBoundary, Refused, SegmentProof,
     WrongBoundary,
 };
@@ -13,6 +13,9 @@ use std::time::Duration;
 pub(crate) struct Pairing {
     capture: CaptureId,
     run: PulseRun,
+    period_ns: i64,
+    /// The last known time of each camera.
+    last_times: Vec<Option<DeviceNanos>>,
     /// Why there are no counts of the end.
     counts_failed: Option<String>,
 }
@@ -22,13 +25,17 @@ pub(crate) struct JudgedGroup {
     /// Names it in every later question about its pairing.
     pub name: CaptureGroups,
     pub end: Option<PairingEnd>,
+    /// Images that cannot be paired because of their own time. This is judged for
+    /// every frame, because the pairing check names one cause and ends with it.
+    pub untimed: Vec<Fault>,
 }
 
 /// The end of trustworthy pairing.
 #[derive(Debug)]
 pub(crate) struct PairingEnd {
-    /// Nothing if the frames themselves say why, because they are lost. Then the
-    /// groups after this may still be paired correctly, but nobody can tell.
+    /// Nothing if single frames say why, because they are lost or have no time.
+    /// These are reported for themselves. The groups after this may still be
+    /// paired correctly, but nobody can tell.
     pub fault: Option<Fault>,
     pub first_group: u64,
     /// For `first_group` and those after it, whether the frame of every camera
@@ -47,6 +54,8 @@ impl Pairing {
         } = start;
         Ok(Self {
             capture,
+            period_ns: frame_rate.period_ns(),
+            last_times: vec![None; cameras.len()],
             run: PulseRun::begin(capture, frame_rate, &cameras, baseline)?,
             counts_failed: None,
         })
@@ -92,9 +101,68 @@ impl Pairing {
         let received = self.run.observe(group.capture, &deliveries)?;
         let fault = received.status.err().filter(|_| !had_fault);
         Ok(JudgedGroup {
+            untimed: self.untimed(group, received.group.numbers().start, camera_ids),
             name: received.group,
-            end: fault.map(|fault| PairingEnd::of(&fault, group, camera_ids)),
+            end: fault.map(|fault| PairingEnd::of(&fault, camera_ids)),
         })
+    }
+
+    /// A damaged frame may have no time, because it is lost anyway.
+    fn untimed<H>(&mut self, group: &Group<H>, index: u64, camera_ids: &[String]) -> Vec<Fault> {
+        let mut without_time = Vec::new();
+        let mut went_back = Vec::new();
+        let mut evidence = GroupEvidence {
+            group: index,
+            frames: Vec::new(),
+        };
+        let frames = group.frames.iter().zip(&mut self.last_times);
+        for ((frame, last), id) in frames.zip(camera_ids) {
+            // Drivers report an unknown time as 0.
+            let time = frame.as_ref().and_then(|frame| frame.timestamp_ns);
+            let time = time.filter(|&DeviceNanos(ns)| ns > 0);
+            let is_old = time.zip(*last).is_some_and(|(time, last)| time <= last);
+            if frame.as_ref().is_some_and(|frame| frame.image.is_ok()) {
+                if time.is_none() {
+                    without_time.push(id.as_str());
+                } else if is_old {
+                    went_back.push(id.as_str());
+                }
+            }
+            let interval_ns = time
+                .zip(*last)
+                .map(|(DeviceNanos(now), DeviceNanos(then))| {
+                    let interval = i128::from(now) - i128::from(then);
+                    interval.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+                });
+            evidence.frames.push(FrameEvidence {
+                delivery: frame.as_ref().map(|frame| Delivery {
+                    number: frame.frame_id,
+                    timestamp_ns: time.map(|DeviceNanos(ns)| ns),
+                }),
+                previous_number: None,
+                interval_ns,
+                lag_ns: None,
+                on_time: false,
+            });
+            *last = time.or(*last);
+        }
+        let problems = [
+            ("missing FG timestamp", without_time),
+            ("FG timestamp did not advance", went_back),
+        ];
+        let problems = problems.into_iter().filter(|(_, ids)| !ids.is_empty());
+        let faults = problems.map(|(problem, ids)| Fault {
+            reason: format!(
+                "imaWorx cannot verify Frame Trigger correspondence: {problem} for {}",
+                ids.join(", ")
+            ),
+            evidence: FaultEvidence::FrameTriggerCorrespondence(correspondence(
+                &evidence,
+                self.period_ns,
+                camera_ids,
+            )),
+        });
+        faults.collect()
     }
 
     pub fn sample_pulses(
@@ -196,17 +264,12 @@ impl Pairing {
 }
 
 impl PairingEnd {
-    fn of<H>(fault: &PairingFault, group: &Group<H>, camera_ids: &[String]) -> Self {
-        let is_damaged = |&camera: &usize| {
-            let frame = group.frames.get(camera).and_then(Option::as_ref);
-            frame.is_some_and(|frame| frame.image.is_err())
-        };
+    fn of(fault: &PairingFault, camera_ids: &[String]) -> Self {
         let is_explained = match &fault.cause {
-            PairingFaultCause::DeliveryNumber { .. } | PairingFaultCause::MissingCamera { .. } => {
-                true
-            }
-            PairingFaultCause::MissingTimestamp { cameras }
-            | PairingFaultCause::ClockWentBack { cameras } => cameras.iter().all(is_damaged),
+            PairingFaultCause::DeliveryNumber { .. }
+            | PairingFaultCause::MissingCamera { .. }
+            | PairingFaultCause::MissingTimestamp { .. }
+            | PairingFaultCause::ClockWentBack { .. } => true,
             PairingFaultCause::DifferentFrameTriggers { .. }
             | PairingFaultCause::UnexplainedInterval
             | PairingFaultCause::WrongTimeBase => false,

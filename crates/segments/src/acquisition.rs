@@ -51,7 +51,7 @@ pub(crate) struct Acquisition<H> {
     /// because that can prove the groups before the fault.
     pub failed: bool,
     received_groups: u64,
-    /// Identifier and receive time of the last frame of each camera.
+    /// Number and receive time of the last frame of each camera.
     last_frames: Vec<Option<(u64, HostNanos)>>,
     /// The newest group, if it is complete.
     pub boundary: Option<Boundary>,
@@ -82,7 +82,9 @@ pub(crate) struct Findings {
 }
 
 /// What the frames after a fault are worth.
-#[derive(Clone, Copy, PartialEq, Eq)]
+///
+/// Later ones are worse.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Rest {
     /// Every camera delivers a frame for every group, and nothing shows that they
     /// belong to different Frame Triggers.
@@ -137,9 +139,9 @@ impl<H> Acquisition<H> {
         camera_ids: &[String],
     ) -> Result<(CaptureGroups, Option<Findings>), OtherCapture> {
         let is_usable = self.is_usable();
-        let JudgedGroup { name, end } = self.evidence.pairing.observe(group, camera_ids)?;
+        let judged = self.evidence.pairing.observe(group, camera_ids)?;
+        let JudgedGroup { name, end, untimed } = judged;
         let index = name.numbers().start;
-        let invalid = is_usable.then(|| self.check(group).err()).flatten();
         let mut findings = Findings {
             faults: Vec::new(),
             cuts: Vec::new(),
@@ -148,48 +150,67 @@ impl<H> Acquisition<H> {
         if let Some(end) = end {
             findings.cuts.push((end.first_group, end.on_time));
             if let Some(fault) = end.fault {
-                findings.rest = Rest::Useless;
-                findings.faults.push(fault.clone());
-                self.evidence.add(fault, end.first_group);
+                self.report(&mut findings, fault, end.first_group, Rest::Useless);
             }
         }
-        if let Some(invalid) = invalid {
-            findings.rest = Rest::Impossible;
-            findings.cuts.push((index, Vec::new()));
-            let fault = Fault {
-                reason: invalid.to_string(),
-                evidence: FaultEvidence::InvalidObservation {},
-            };
-            findings.faults.push(fault.clone());
-            self.evidence.add(fault, index);
-        } else if is_usable {
-            if let Some(fault) = missing_cameras(group, camera_ids) {
-                findings.rest = Rest::Useless;
-                if findings.cuts.is_empty() {
-                    // Nothing is known about the frames that did come.
-                    findings.cuts.push((index, Vec::new()));
-                }
-                findings.faults.push(fault.clone());
-                self.evidence.add(fault, index);
-            }
-            let previous = self.last_frames.iter().map(|last| last.map(|(id, _)| id));
-            let lost = FrameFault::find(group, index, &previous.collect::<Vec<_>>());
-            if !lost.is_empty() {
-                findings.cuts.push((index, Vec::new()));
-                findings
-                    .faults
-                    .extend(lost.iter().map(|fault| fault.to_fault(camera_ids)));
-                self.evidence.frame_faults.extend(lost);
-            }
+        if is_usable {
+            self.judge_frames(group, index, untimed, camera_ids, &mut findings);
         }
         self.advance(group, &name);
         Ok((name, (!findings.faults.is_empty()).then_some(findings)))
     }
 
-    /// Whether a group follows the ones before it.
-    fn check(&self, group: &Group<H>) -> Result<(), InvalidGroup> {
+    /// What the frames show without the pairing check.
+    fn judge_frames(
+        &mut self,
+        group: &Group<H>,
+        index: u64,
+        untimed: Vec<Fault>,
+        camera_ids: &[String],
+        findings: &mut Findings,
+    ) {
+        if let Some(invalid) = self.check(group) {
+            let fault = Fault {
+                reason: invalid.to_string(),
+                evidence: FaultEvidence::InvalidObservation {},
+            };
+            self.report(findings, fault, index, Rest::Impossible);
+            findings.cuts.push((index, Vec::new()));
+        }
+        if group.frames.len() != camera_ids.len() {
+            // Nobody knows which cameras these frames are from.
+            return;
+        }
+        for fault in missing_cameras(group, camera_ids)
+            .into_iter()
+            .chain(untimed)
+        {
+            self.report(findings, fault, index, Rest::Useless);
+        }
+        if findings.rest == Rest::Useless && findings.cuts.is_empty() {
+            // The pairing check says nothing about the other frames.
+            findings.cuts.push((index, Vec::new()));
+        }
+        let previous = self.last_frames.iter().map(|last| last.map(|(id, _)| id));
+        let lost = FrameFault::find(group, index, &previous.collect::<Vec<_>>());
+        if !lost.is_empty() {
+            findings.cuts.push((index, Vec::new()));
+            let faults = lost.iter().map(|fault| fault.to_fault(camera_ids));
+            findings.faults.extend(faults);
+            self.evidence.frame_faults.extend(lost);
+        }
+    }
+
+    fn report(&mut self, findings: &mut Findings, fault: Fault, first_group: u64, rest: Rest) {
+        findings.rest = findings.rest.max(rest);
+        findings.faults.push(fault.clone());
+        self.evidence.add(fault, first_group);
+    }
+
+    /// Why a group cannot follow the ones before it.
+    fn check(&self, group: &Group<H>) -> Option<InvalidGroup> {
         if group.frames.len() != self.last_frames.len() {
-            return Err(InvalidGroup::CameraCount {
+            return Some(InvalidGroup::CameraCount {
                 expected: self.last_frames.len(),
                 actual: group.frames.len(),
             });
@@ -199,10 +220,7 @@ impl<H> Acquisition<H> {
             let times = frame.as_ref().zip(*last);
             times.is_some_and(|(frame, (_, last))| frame.received_ns <= last)
         };
-        if pairs.any(is_old) {
-            return Err(InvalidGroup::ReceiveTime);
-        }
-        Ok(())
+        pairs.any(is_old).then_some(InvalidGroup::ReceiveTime)
     }
 
     fn advance(&mut self, group: &Group<H>, name: &CaptureGroups) {

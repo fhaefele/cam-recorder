@@ -5,7 +5,7 @@
 //! incident in every group, also after earlier ones.
 
 use crate::rig::*;
-use cam_recorder_events::{Decision, Fault, FaultEvidence, HostNanos};
+use cam_recorder_events::{Decision, DeviceNanos, Fault, FaultEvidence, HostNanos};
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 use cam_recorder_timing::{CaptureId, Refused};
@@ -70,6 +70,11 @@ enum Incident {
     Damage {
         has_time: bool,
     },
+    /// The image is good, but its time is unknown or before the last one.
+    NoUsableTime {
+        went_back: bool,
+        gap: bool,
+    },
     /// The camera delivers nothing before the deadline.
     Silence,
 }
@@ -113,12 +118,15 @@ struct Writer {
 struct Incidents {
     /// The first groups of the faults that no group shows.
     outside: Vec<u64>,
-    /// Groups with a damaged or missing frame or a gap.
+    /// Groups with a gap or with a frame that is damaged, missing or without a
+    /// usable time.
     losses: Vec<u64>,
     /// By group and camera, the pulse that caused the frame.
     pulses: Vec<Vec<u64>>,
     /// The groups in which the camera was last late.
     late: [Option<u64>; 4],
+    /// Cameras with a frame that had a time.
+    has_time: [bool; 4],
     /// A camera did not answer a pulse, but numbers its frames as if it had.
     skipped: bool,
     /// The timestamps contradicted each other.
@@ -272,6 +280,7 @@ impl Session {
         // Late, lost or damaged in this group.
         let mut local = 0;
         let mut silent = Vec::new();
+        let mut untimed = Vec::new();
         for (camera, &what) in arrival.iter().enumerate().take(self.rig.cameras) {
             let incidents = self.incidents.last_mut().unwrap();
             let was_late = incidents.late[camera].is_some_and(|late| late + 1 == index);
@@ -292,17 +301,26 @@ impl Session {
                     incidents.late[camera] = Some(index);
                 }
                 // Nothing comes before the first frame.
-                Incident::Gap if index > 0 => {
+                Incident::Gap | Incident::NoUsableTime { gap: true, .. } if index > 0 => {
                     self.rig.lose(camera, 1);
                     local += 1;
                 }
                 Incident::Damage { .. } => local += 1,
                 Incident::Silence => silent.push(camera_id(camera)),
-                Incident::Nothing | Incident::TooEarly | Incident::Delay | Incident::Gap => {}
+                Incident::Nothing
+                | Incident::TooEarly
+                | Incident::Delay
+                | Incident::Gap
+                | Incident::NoUsableTime { .. } => {}
+            }
+            if let Incident::NoUsableTime { .. } = what {
+                untimed.push(camera_id(camera));
             }
         }
         let mut group = self.rig.next();
-        for (&what, slot) in arrival.iter().zip(&mut group.frames) {
+        let incidents = self.incidents.last_mut().unwrap();
+        for (camera, slot) in group.frames.iter_mut().enumerate() {
+            let what = arrival[camera];
             match what {
                 Incident::Damage { has_time } => {
                     let frame = slot.as_mut().unwrap();
@@ -311,15 +329,23 @@ impl Session {
                         frame.timestamp_ns = None;
                     }
                 }
+                Incident::NoUsableTime { went_back, .. } => {
+                    let time = went_back && incidents.has_time[camera];
+                    let time = time.then_some(DeviceNanos(1));
+                    slot.as_mut().unwrap().timestamp_ns = time;
+                }
                 Incident::Silence => *slot = None,
                 _ => {}
+            }
+            if let Some(frame) = slot {
+                incidents.has_time[camera] |= frame.timestamp_ns.is_some();
             }
         }
         let pulses = self.rig.skipped.iter().map(|skipped| index + skipped);
         let pulses = pulses.collect();
         let incidents = self.incidents();
         incidents.pulses.push(pulses);
-        if local > 0 || !silent.is_empty() {
+        if local > 0 || !silent.is_empty() || !untimed.is_empty() {
             incidents.losses.push(index);
         }
         // Only these can make the timestamps contradict each other.
@@ -344,8 +370,14 @@ impl Session {
             for camera in &silent {
                 assert!(faults.iter().any(|fault| fault.reason.contains(camera)));
             }
+            for camera in &untimed {
+                let names = |fault: &Fault| {
+                    fault.reason.contains("FG timestamp") && fault.reason.contains(camera)
+                };
+                assert_eq!(faults.iter().filter(|fault| names(fault)).count(), 1);
+            }
         }
-        let is_expected = !silent.is_empty() || may_mispair;
+        let is_expected = !silent.is_empty() || !untimed.is_empty() || may_mispair;
         assert!(others == 0 || is_expected, "{faults:?}");
         if !faults.is_empty() {
             self.close(if self.auto_recovery {
@@ -695,6 +727,10 @@ impl Session {
     }
 }
 
+fn no_usable_time() -> impl Strategy<Value = Incident> {
+    any::<(bool, bool)>().prop_map(|(went_back, gap)| Incident::NoUsableTime { went_back, gap })
+}
+
 fn arrival() -> impl Strategy<Value = Arrival> {
     let incident = || {
         prop_oneof![
@@ -704,6 +740,7 @@ fn arrival() -> impl Strategy<Value = Arrival> {
             1 => Just(Incident::TooEarly),
             2 => Just(Incident::Gap),
             2 => any::<bool>().prop_map(|has_time| Incident::Damage { has_time }),
+            1 => no_usable_time(),
             1 => Just(Incident::Silence),
         ]
     };
@@ -714,6 +751,7 @@ fn arrival() -> impl Strategy<Value = Arrival> {
         1 => Just(Incident::SkippedPulse),
         1 => Just(Incident::Gap),
         1 => any::<bool>().prop_map(|has_time| Incident::Damage { has_time }),
+        1 => no_usable_time(),
         1 => Just(Incident::Silence),
     ];
     prop_oneof![
@@ -804,7 +842,7 @@ fn random_sessions_produce_every_outcome() {
     let mut runner = TestRunner::deterministic();
     let steps = prop::collection::vec(step(), 150);
     let mut total = Published::default();
-    for number in 0..500 {
+    for number in 0..600 {
         let mut session = Session::new(2, (1, 2), 2, number % 4 > 0);
         for step in steps.new_tree(&mut runner).unwrap().current() {
             session.step(step);

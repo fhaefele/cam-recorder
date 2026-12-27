@@ -49,7 +49,10 @@
 //! - *Invalid*: the window is full, but something speaks against it.
 //! - *Incomplete*: the window is not full.
 //!
-//! After the first gap or frame without a time, nobody can tell whether later
+//! An image whose time is unknown or not after the one before cannot be paired. It
+//! is always reported and ends the window, also without recovery.
+//!
+//! After the first gap or lost frame without a time, nobody can tell whether later
 //! frames belong together. A segment that contains them says so in its losses,
 //! next to the lost frames.
 //!

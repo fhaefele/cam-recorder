@@ -311,6 +311,97 @@ fn an_image_without_a_time_ends_the_window() {
     assert!(matches!(rig.publish().1, SegmentOutcome::Incomplete { .. }));
 }
 
+/// The pairing check names one cause per group and none after its first fault, but
+/// an image that cannot be paired must never go unnoticed.
+#[test]
+fn an_image_without_a_usable_time_is_reported_next_to_other_faults() {
+    type Change = fn(&mut Rig, &mut Group<Image>);
+    let without_time = "imaWorx cannot verify Frame Trigger correspondence: \
+                        missing FG timestamp for cam-green";
+    let went_back = "imaWorx cannot verify Frame Trigger correspondence: \
+                     FG timestamp did not advance for cam-green";
+    let damaged = "failed frame observation";
+    let gap = "delivery identifier is not consecutive";
+    fn lose_red(_: &mut Rig, group: &mut Group<Image>) {
+        let frame = group.frames[0].as_mut().unwrap();
+        frame.image = Err(damage(DamageKind::Dropped));
+        frame.timestamp_ns = None;
+    }
+    fn turn_back(_: &mut Rig, group: &mut Group<Image>) {
+        let time = &mut group.frames[1].as_mut().unwrap().timestamp_ns;
+        let periods = 3 * 20_000_000;
+        *time = time.map(|DeviceNanos(ns)| DeviceNanos(ns - periods));
+    }
+    let cases: [(Change, &[&str]); 6] = [
+        (turn_back, &[went_back]),
+        (
+            |rig, group| {
+                lose_red(rig, group);
+                turn_back(rig, group);
+            },
+            &[went_back, damaged],
+        ),
+        (
+            |rig, group| {
+                lose_red(rig, group);
+                group.frames[1].as_mut().unwrap().timestamp_ns = Some(DeviceNanos(0));
+            },
+            &[without_time, damaged],
+        ),
+        (
+            |_, group| {
+                let frame = group.frames[1].as_mut().unwrap();
+                frame.frame_id += 1;
+                frame.timestamp_ns = None;
+            },
+            &[without_time, gap],
+        ),
+        (
+            |rig, group| {
+                group.frames[1].as_mut().unwrap().frame_id += 1;
+                turn_back(rig, group);
+            },
+            &[went_back, gap],
+        ),
+        // The clock is compared with the last known time.
+        (
+            |rig, group| {
+                let frame = group.frames[1].as_mut().unwrap();
+                frame.image = Err(damage(DamageKind::Dropped));
+                frame.timestamp_ns = None;
+                let next = rig.next();
+                let lost = std::mem::replace(group, next);
+                assert_eq!(rig.observe_group(lost).faults.len(), 1);
+                assert!(rig.selector.is_capturing());
+                turn_back(rig, group);
+            },
+            &[went_back],
+        ),
+    ];
+    for (change, expected) in cases {
+        let mut rig = Rig::without_recovery(2, 1, 6, 1);
+        rig.groups(1);
+        rig.trigger();
+        rig.groups(1);
+        let mut group = rig.next();
+        change(&mut rig, &mut group);
+        let faults = rig.observe_group(group).faults;
+        let reasons: Vec<_> = faults.iter().map(|fault| fault.reason.as_str()).collect();
+        assert_eq!(reasons, expected);
+        assert!(!rig.selector.is_capturing());
+        let _ = rig.end();
+        let (_, outcome) = rig.publish();
+        assert_eq!(incomplete_cause(&outcome), expected[0]);
+        for fault in faults {
+            assert!(
+                outcome
+                    .losses()
+                    .any(|loss| *loss == Loss::Integrity(fault.clone()))
+            );
+        }
+    }
+}
+
 /// Every frame of the longest window is lost, and each has a loss and a fault.
 /// Comparing them with each other would take minutes.
 #[test]
