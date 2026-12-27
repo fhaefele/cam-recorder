@@ -141,6 +141,7 @@ impl Player {
         let order = order.ok_or("unknown playback alignment")?;
         let settings = query.get("settings").map(Settings::from_json);
         let settings = settings.transpose().map_err(|error| error.to_string())?;
+        let settings = settings.unwrap_or_default();
         let reduction = match query.get("reduction") {
             None | Some("1") => Reduction::None,
             Some("2") => Reduction::Half,
@@ -148,14 +149,15 @@ impl Player {
             Some(_) => return Err("unknown reduction".into()),
         };
 
-        let turn = self.turns.take().ok_or(Problem::Busy)?;
         let clip = self.collection.clip(id)?;
         let positions = clip.positions(order)?;
         let cells: Option<Vec<_>> = (0..clip.cameras().len())
             .map(|camera| positions.cell(camera, position))
             .collect();
         let cells = cells.ok_or("frame position outside recording")?;
-        let images = render::images(&clip, &cells, &settings.unwrap_or_default(), reduction);
+        let turn = self.turns.take(render::needed_bytes(&clip, &settings));
+        let turn = turn.ok_or(Problem::Busy)?;
+        let images = render::images(&clip, &cells, &settings, reduction);
 
         let mut files = Vec::new();
         let cameras: Vec<_> = clip

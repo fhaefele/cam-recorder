@@ -2,6 +2,7 @@ use crate::{
     browser::{Browser, Picture},
     synthetic::{Camera, Recording},
 };
+use cam_recorder_playback::{Collection, Sources};
 use std::fs;
 
 fn browser(recording: &Recording) -> (tempfile::TempDir, Browser) {
@@ -123,6 +124,29 @@ fn four_full_images_of_pure_noise_are_shown_with_every_adjustment() {
             assert!(cameras.iter().all(|camera| camera["state"] == "image"));
         }
     }
+}
+
+#[test]
+fn images_that_are_too_large_are_refused_with_their_size() {
+    let cameras = [1, 2].map(|slot| {
+        let mut camera = Camera::new(slot, 0..2);
+        (camera.width, camera.height) = (6000, 4000);
+        camera
+    });
+    let mut recording = Recording::new(cameras.into());
+    recording.pre = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let problem = Collection::open(Sources {
+        files: vec![path],
+        ..Sources::default()
+    });
+    let problem = problem.err().unwrap();
+    assert!(
+        problem.contains("has 48.0 megapixels together, and no more than 44.7 can"),
+        "{problem}"
+    );
 }
 
 #[test]

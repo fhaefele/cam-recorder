@@ -248,7 +248,12 @@ fn cameras(contents: &Contents) -> Result<Vec<ClipCamera>, String> {
     });
     let total = bytes.try_fold(0_u64, |total, bytes| total.checked_add(bytes?));
     if total.is_none_or(|total| total > MAX_GROUP_BYTES) {
-        return Err("the images of all cameras are too large to be shown together".into());
+        let megapixels = |bytes: u64| (bytes / SHOWN_BYTES_PER_PIXEL) as f64 / 1e6;
+        return Err(format!(
+            "one image of every camera has {:.1} megapixels together, and no more than {:.1} can be shown",
+            total.map_or(f64::INFINITY, megapixels),
+            megapixels(MAX_GROUP_BYTES),
+        ));
     }
     contents.cameras.iter().map(camera).collect()
 }
