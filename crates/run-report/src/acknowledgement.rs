@@ -69,6 +69,7 @@ impl LoggedPulse {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StoredAcknowledgement {
     pub(crate) high_ns: [Option<i128>; 2],
+    /// Nothing if the output was not switched back, for which the file has a zero.
     pub(crate) low_ns: [Option<i128>; 2],
     pub(crate) has_failed: Option<bool>,
     pub(crate) route_validated: Option<bool>,
@@ -84,7 +85,7 @@ impl StoredAcknowledgement {
         let failure = trigger.text("acknowledgement_failure");
         Self {
             high_ns: ["high_started", "high_completed"].map(time),
-            low_ns: ["low_started", "low_completed"].map(time),
+            low_ns: ["low_started", "low_completed"].map(|name| time(name).filter(|ns| *ns != 0)),
             has_failed: failure.map(|failure| !failure.is_empty()),
             route_validated: trigger.boolean("acknowledgement_route_startup_validated"),
             route_details: details.as_ref().and_then(shown),

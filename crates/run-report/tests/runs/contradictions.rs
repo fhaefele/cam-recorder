@@ -218,6 +218,35 @@ fn both_lines_about_an_acknowledgement_have_its_times() {
     }
 }
 
+/// Log and file have a zero for a time that never came.
+#[test]
+fn an_output_that_was_not_switched_back_has_no_time() {
+    for (is_in_file, state) in [(true, Invalid), (false, Contradictory)] {
+        let mut run = Run::start();
+        run.record("one", End::Invalid);
+        run.stop();
+        for line in &mut run.events {
+            if line["event"] == "acknowledgement" {
+                line["low_started_ns"] = json!(0);
+                line["low_completed_ns"] = json!(0);
+            }
+        }
+        if is_in_file {
+            let content = fs::read(run.file("one.h5")).unwrap();
+            let content = changed(&content, |video| {
+                let recording = video.group("recording").unwrap();
+                let trigger = recording.group("recording_trigger").unwrap();
+                number(&trigger, "acknowledgement_low_started_ns", 0);
+                number(&trigger, "acknowledgement_low_completed_ns", 0);
+            });
+            run.write("one.h5", &content);
+        }
+        let report = run.report();
+        assert_eq!(states(&report), [("one", state)]);
+        assert_eq!(report.has_errors(), !is_in_file, "{:?}", report.errors());
+    }
+}
+
 /// The recorder repeats no line about the end of the pulse.
 #[test]
 fn a_second_end_of_an_acknowledgement_has_the_same_times() {
